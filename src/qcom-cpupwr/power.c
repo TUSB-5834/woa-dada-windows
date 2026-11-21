@@ -1,0 +1,106 @@
+#include "cpupower.h"
+SM_CONTEXT Sm;
+
+VOID SmWake(VOID) {
+    if(!Sm.Stopping && !Sm.Fault && Sm.RegisteredMask==255 && KeGetCurrentIrql()<=DISPATCH_LEVEL)
+        KeSetEvent(&Sm.Wake,0,FALSE);
+}
+VOID SmRequestLevel(ULONG domain,ULONG ceiling) {
+    InterlockedExchange(&Sm.Ceiling[domain],(LONG)SmClampLevel(ceiling));SmWake();
+}
+
+static NTSTATUS ReadLoad(VOID) {
+    SM_CPU_TIME times[8];ULONG bytes=0;
+    NTSTATUS status=ZwQuerySystemInformation(8,times,sizeof(times),&bytes);
+    if(!NT_SUCCESS(status))return status;
+    if(bytes!=sizeof(times))return STATUS_INFO_LENGTH_MISMATCH;
+    Sm.Busy[0]=Sm.Busy[1]=0;
+    for(ULONG c=0;c<8;c++) {
+        SM_CPU_TIME *old=&Sm.Previous[c],*now=&times[c];
+        ULONGLONG total=now->Kernel+now->User-old->Kernel-old->User,idle=now->Idle-old->Idle;
+        ULONG busy=total?(ULONG)((total-min(idle,total))*100/total):0,domain=SmDomain(c);
+        Sm.Busy[domain]=max(Sm.Busy[domain],busy);*old=*now;
+    }
+    Sm.LastSample=KeQueryInterruptTime();return STATUS_SUCCESS;
+}
+
+static VOID Worker(PVOID context) {
+    LARGE_INTEGER timeout;PLARGE_INTEGER wait=NULL;ULONG down[2]={0};
+    UNREFERENCED_PARAMETER(context);
+    for(;;) {
+        KeWaitForSingleObject(&Sm.Wake,Executive,KernelMode,FALSE,wait);wait=NULL;
+        if(Sm.Stopping)break;
+        if(Sm.RegisteredMask!=255 || Sm.Fault)continue;
+        ULONGLONG elapsed=KeQueryInterruptTime()-Sm.LastSample;
+        if(elapsed<200000){timeout.QuadPart=-(LONGLONG)(200000-elapsed);wait=&timeout;continue;}
+        NTSTATUS status=ReadLoad();
+        if(!NT_SUCCESS(status))InterlockedExchange(&Sm.Fault,1);
+        SmThermalUpdate();
+        for(ULONG d=0;d<2;d++) {
+            ULONG current=Sm.Applied[d]<0?0:(ULONG)Sm.Applied[d];
+            ULONG ceiling=SmEffectiveCeiling(d);
+            ULONG target=Sm.Fault?0:SmDemand(d,current,Sm.Busy[d],ceiling);
+            /* Idle and tighter limits take effect immediately. Other downward
+             * transitions require two samples; rising demand never waits. */
+            if(!Sm.Fault && target<current && Sm.Busy[d]>2 && current<=ceiling && ++down[d]<2)target=current;
+            else down[d]=0;
+            if((LONG)target==Sm.Applied[d])continue;
+            if(!NT_SUCCESS(SmScmiSet(d,target)))InterlockedExchange(&Sm.Fault,1);
+        }
+        /* PEP notifications can stop at a constant OS request, even when the
+         * real load changes. Keep a cheap 100 ms idle check to restart DVFS. */
+        if(!Sm.Fault) {
+            timeout.QuadPart=(Sm.Busy[0]>2 || Sm.Busy[1]>2 || Sm.Applied[0]>0 || Sm.Applied[1]>0 || Sm.CoolingBand[0] || Sm.CoolingBand[1])?-200000:-1000000;
+            wait=&timeout;
+        }
+    }
+    for(ULONG d=0;d<2;d++)if(Sm.Applied[d]!=0)SmScmiSet(d,0);
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+static NTSTATUS Finish(PIRP irp,NTSTATUS status) {
+    irp->IoStatus.Status=status;irp->IoStatus.Information=0;IoCompleteRequest(irp,0);return status;
+}
+static NTSTATUS Reject(PDEVICE_OBJECT device,PIRP irp) {
+    UNREFERENCED_PARAMETER(device);return Finish(irp,STATUS_INVALID_DEVICE_REQUEST);
+}
+static NTSTATUS Shutdown(PDEVICE_OBJECT device,PIRP irp) {
+    UNREFERENCED_PARAMETER(device);InterlockedExchange(&Sm.Stopping,1);KeSetEvent(&Sm.Wake,0,FALSE);
+    if(Sm.Thread)KeWaitForSingleObject(Sm.Thread,Executive,KernelMode,FALSE,NULL);
+    return Finish(irp,STATUS_SUCCESS);
+}
+static VOID Unload(PDRIVER_OBJECT driver) {
+    InterlockedExchange(&Sm.Stopping,1);KeSetEvent(&Sm.Wake,0,FALSE);
+    if(Sm.Thread){KeWaitForSingleObject(Sm.Thread,Executive,KernelMode,FALSE,NULL);ObDereferenceObject(Sm.Thread);}
+    if(Sm.ShutdownRegistered)IoUnregisterShutdownNotification(driver->DeviceObject);
+    if(driver->DeviceObject)IoDeleteDevice(driver->DeviceObject);
+    SmScmiClose();
+    SmThermalClose();
+}
+DRIVER_INITIALIZE DriverEntry;
+NTSTATUS DriverEntry(PDRIVER_OBJECT driver,PUNICODE_STRING path) {
+    UNREFERENCED_PARAMETER(path);ULONG midr=(ULONG)_ReadStatusReg(ARM64_SYSREG(3,0,0,0,0));
+    if((midr!=0x513f0014 && midr!=0x514f0014) || KeQueryActiveProcessorCountEx(0)!=8)return STATUS_NOT_SUPPORTED;
+    RtlZeroMemory(&Sm,sizeof(Sm));KeInitializeEvent(&Sm.Wake,SynchronizationEvent,FALSE);
+    for(ULONG c=0;c<8;c++)Sm.Core[c].Number=c;
+    for(ULONG i=0;i<=IRP_MJ_MAXIMUM_FUNCTION;i++)driver->MajorFunction[i]=Reject;
+    driver->MajorFunction[IRP_MJ_SHUTDOWN]=Shutdown;
+    SmThermalInitialize();
+    Sm.Retention=SmPsci(0x8400000Au,SM_CPU_SUSPEND)>=0;
+    NTSTATUS status=SmScmiInitialize();if(!NT_SUCCESS(status))goto fail;
+    SmThermalUpdate();
+    PDEVICE_OBJECT device;HANDLE thread;
+    status=IoCreateDevice(driver,0,NULL,FILE_DEVICE_UNKNOWN,0,FALSE,&device);
+    if(!NT_SUCCESS(status))goto fail;
+    status=IoRegisterShutdownNotification(device);if(!NT_SUCCESS(status))goto fail;Sm.ShutdownRegistered=TRUE;
+    status=PsCreateSystemThread(&thread,THREAD_ALL_ACCESS,NULL,NULL,NULL,Worker,NULL);if(!NT_SUCCESS(status))goto fail;
+    status=ObReferenceObjectByHandle(thread,SYNCHRONIZE,*PsThreadType,KernelMode,(PVOID*)&Sm.Thread,NULL);
+    if(!NT_SUCCESS(status)){InterlockedExchange(&Sm.Stopping,1);KeSetEvent(&Sm.Wake,0,FALSE);ZwWaitForSingleObject(thread,FALSE,NULL);ZwClose(thread);goto fail;}ZwClose(thread);
+    PEP_INFORMATION info={0};PEP_KERNEL_INFORMATION kernel={0};
+    info.Version=PEP_INFORMATION_VERSION;info.Size=sizeof(info);info.AcceptDeviceNotification=SmDeviceNotification;info.AcceptProcessorNotification=SmProcessorNotification;
+    kernel.Version=PEP_KERNEL_INFORMATION_VERSION;kernel.Size=sizeof(kernel);
+    status=PoFxRegisterPlugin(&info,&kernel);if(!NT_SUCCESS(status))goto fail;
+    /* The OS retains PEP callbacks: a successfully registered PEP cannot unload. */
+    device->Flags&=~DO_DEVICE_INITIALIZING;return STATUS_SUCCESS;
+fail:
+    Unload(driver);return status;
+}

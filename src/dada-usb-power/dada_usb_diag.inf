@@ -1,0 +1,50 @@
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider=%Provider%
+DriverVer=11/21/2026,0.1.0.1
+CatalogFile=dada_usb_diag.cat
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Dada,NTarm64.10.0...26100
+
+[Dada.NTarm64.10.0...26100]
+%Device%=Install,ACPI\DAD0001
+
+[Install.NT]
+CopyFiles=DriverFiles
+
+[DriverFiles]
+dada_usb_diag.sys
+
+[DestinationDirs]
+DriverFiles=13
+
+[Install.NT.Services]
+AddService=dada_usb_diag,0x00000002,Service
+
+[Service]
+DisplayName=%Device%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\dada_usb_diag.sys
+
+[Install.NT.Wdf]
+KmdfService=dada_usb_diag,Wdf
+
+[Wdf]
+KmdfLibraryVersion=1.33
+
+[SourceDisksNames]
+1=%Disk%,,
+
+[SourceDisksFiles]
+dada_usb_diag.sys=1
+
+[Strings]
+Provider="dada WoA local adaptation"
+Device="Xiaomi 15 SMEM read-only diagnostic"
+Disk="dada SMEM diagnostic files"
