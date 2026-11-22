@@ -71,6 +71,7 @@
 #define HSP_SRC_CH_IRQ_MSK(n)   (0x23098u + 0x4000u * (n))
 #define HSP_SRC_EV_IRQ_MSK(n)   (0x2309Cu + 0x4000u * (n))
 #define HSP_SRC_IEOB_MSK(n)     (0x230B8u + 0x4000u * (n))
+#define HSP_SRC_IEOB_IRQ_CLR(n) (0x230C0u + 0x4000u * (n))
 
 #define HSP_SE_M_IRQ_EN         0x614u
 #define HSP_SE_M_IRQ_CLEAR      0x618u
@@ -587,7 +588,10 @@ HspMasks(PHSP_CTX Ctx, BOOLEAN Restore)
     }
 
     for (Index = 0; Index < 6; Index++) {
-        HspGpiWr(Ctx, Offsets[Index], Restore ? Ctx->SavedMasks[Index] : Values[Index]);
+        ULONG value = Restore ? Ctx->SavedMasks[Index] : Values[Index];
+        if (Restore) { DadaTrace(150, Offsets[Index]); DadaTrace(151, value); }
+        HspGpiWr(Ctx, Offsets[Index], value);
+        if (Restore) DadaTrace(152, STATUS_SUCCESS);
         if (HspGpiRd(Ctx, Offsets[Index]) != (Restore ? Ctx->SavedMasks[Index] : Values[Index])) {
             Ctx->Faulted = TRUE;
             return;
@@ -631,6 +635,11 @@ HspStopDma(PHSP_CTX Ctx)
     if (Ctx->MasksSaved) {
         HspGpiWr(Ctx, HSP_SRC_CH_IRQ_CLR(Ctx->Gpii), 3);
         HspGpiWr(Ctx, HSP_SRC_EV_CH_IRQ_CLR(Ctx->Gpii), 1);
+        /* Polling consumes event-ring entries but does not clear the latched
+         * IEOB source. Clear it before restoring any interrupt routing. */
+        DadaTrace(153, STATUS_SUCCESS);
+        HspGpiWr(Ctx, HSP_SRC_IEOB_IRQ_CLR(Ctx->Gpii), 1);
+        DadaTrace(154, STATUS_SUCCESS);
         HspMasks(Ctx, TRUE);
         if (Ctx->MasksSaved) return STATUS_IO_DEVICE_ERROR;
     }
