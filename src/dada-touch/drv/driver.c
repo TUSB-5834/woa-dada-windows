@@ -1,0 +1,354 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* HID plumbing derived from Ace 5 Pro syna-touch; board binding is dada-only. */
+#include <ntddk.h>
+#include <wdf.h>
+#include <hidport.h>
+#include "hummer_spi.h"
+#include "hummer_rpmh.h"
+#include "tcm.h"
+#include "public.h"
+
+DRIVER_INITIALIZE DriverEntry;
+EVT_WDF_DRIVER_DEVICE_ADD DadaAdd;
+EVT_WDF_DEVICE_PREPARE_HARDWARE DadaPrepare;
+EVT_WDF_DEVICE_RELEASE_HARDWARE DadaRelease;
+EVT_WDF_DEVICE_D0_ENTRY DadaStart;
+EVT_WDF_DEVICE_D0_EXIT DadaStop;
+EVT_WDF_IO_QUEUE_IO_INTERNAL_DEVICE_CONTROL DadaHid;
+EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL DadaSnapshot;
+EVT_WDF_TIMER DadaPoll;
+EVT_WDF_OBJECT_CONTEXT_CLEANUP DadaCleanup;
+EVT_WDF_OBJECT_CONTEXT_CLEANUP DadaDiagCleanup;
+
+#define POINT_DESC 0x05,0x0d,0x09,0x22,0xa1,0x02,0x09,0x42,0x25,0x01,0x75,0x01,0x81,0x02,0x09,0x32, \
+    0x81,0x02,0x09,0x47,0x81,0x02,0x95,0x05,0x81,0x03,0x75,0x08,0x95,0x01,0x09,0x51, \
+    0x25,0x09,0x81,0x02,0x05,0x01,0x26,0xff,0x7f,0x75,0x10,0x09,0x30,0x81,0x02,0x26,0xff,0x7f, \
+    0x09,0x31,0x81,0x02,0xc0
+static const UCHAR ReportDescriptor[] = {
+    0x05,0x0d,0x09,0x04,0xa1,0x01,0x85,DTC_REPORT_ID,0x15,0x00,0x95,0x01,
+    POINT_DESC,POINT_DESC,POINT_DESC,POINT_DESC,POINT_DESC,
+    POINT_DESC,POINT_DESC,POINT_DESC,POINT_DESC,POINT_DESC,
+    0x05,0x0d,0x09,0x54,0x75,0x08,0x95,0x01,0x25,0x0a,0x81,0x02,
+    0x09,0x55,0xb1,0x02,0xc0
+};
+static const HID_DESCRIPTOR HidDescriptor = {9,0x21,0x0100,0,1,{{0x22,sizeof(ReportDescriptor)}}};
+static const HID_DEVICE_ATTRIBUTES HidAttributes = {sizeof(HID_DEVICE_ATTRIBUTES),0x06cb,0x3910,0x0100,{0}};
+C_ASSERT(sizeof(DTC_HID_REPORT) == 62);
+
+typedef struct {
+    WDFDEVICE device;
+    WDFQUEUE reports;
+    WDFTIMER poll;
+    WDFWAITLOCK lock;
+    WDFDEVICE diagnostic;
+    PVOID mapped[8];
+    ULONG mapped_count;
+    HSP_CTX spi;
+    HRPMH rpmh;
+    DTC_CONTEXT tcm;
+    volatile LONG stopping;
+    DADA_TOUCH_SNAPSHOT snapshot;
+    DTC_HID_REPORT pending;
+    BOOLEAN pending_valid;
+} DADA_CONTEXT;
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DADA_CONTEXT, DadaContext);
+typedef struct { WDFDEVICE target; } DADA_DIAG_CONTEXT;
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DADA_DIAG_CONTEXT, DadaDiagContext);
+
+VOID DadaDiagCleanup(WDFOBJECT object)
+{
+    WDFDEVICE target = DadaDiagContext(object)->target;
+    if (target) WdfObjectDereference(target);
+}
+VOID DadaCleanup(WDFOBJECT object)
+{
+    DADA_CONTEXT *d = DadaContext(object);
+    if (d->diagnostic) { WdfObjectDelete(d->diagnostic); d->diagnostic = NULL; }
+}
+
+static NTSTATUS create_diagnostic(WDFDRIVER driver, WDFDEVICE target)
+{
+    DECLARE_CONST_UNICODE_STRING(security, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+    DECLARE_CONST_UNICODE_STRING(name, L"\\Device\\DadaTouchDiag");
+    DECLARE_CONST_UNICODE_STRING(link, L"\\DosDevices\\DadaTouchDiag");
+    PWDFDEVICE_INIT init = WdfControlDeviceInitAllocate(driver, &security);
+    if (!init) return STATUS_INSUFFICIENT_RESOURCES;
+    WdfDeviceInitSetIoType(init, WdfDeviceIoBuffered);
+    WdfDeviceInitSetExclusive(init, FALSE);
+    NTSTATUS status = WdfDeviceInitAssignName(init, &name);
+    if (!NT_SUCCESS(status)) { WdfDeviceInitFree(init); return status; }
+    WDF_OBJECT_ATTRIBUTES attributes;
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, DADA_DIAG_CONTEXT);
+    attributes.ExecutionLevel = WdfExecutionLevelPassive;
+    attributes.EvtCleanupCallback = DadaDiagCleanup;
+    WDFDEVICE device;
+    status = WdfDeviceCreate(&init, &attributes, &device);
+    if (!NT_SUCCESS(status)) { if (init) WdfDeviceInitFree(init); return status; }
+    WdfObjectReference(target); DadaDiagContext(device)->target = target;
+    DadaContext(target)->diagnostic = device;
+    status = WdfDeviceCreateSymbolicLink(device, &link);
+    if (!NT_SUCCESS(status)) return status;
+    WDF_IO_QUEUE_CONFIG queue;
+    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queue, WdfIoQueueDispatchParallel);
+    queue.PowerManaged = WdfFalse; queue.EvtIoDeviceControl = DadaSnapshot;
+    status = WdfIoQueueCreate(device, &queue, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
+    if (NT_SUCCESS(status)) WdfControlFinishInitializing(device);
+    return status;
+}
+
+static const ULONG Bases[] = {0x00a88000,0x00a14000,0x0f128000,0x00100000,
+                             0x16520000,0x81c60000,0x15000000,0x0f1a1000};
+static const ULONG Sizes[] = {0x4000,0x10000,0x4000,0x60000,0x10000,0x20000,0x1000,0x2000};
+
+static NTSTATUS copy_report(WDFREQUEST request, const VOID *source, size_t bytes)
+{
+    WDFMEMORY memory;
+    NTSTATUS status = WdfRequestRetrieveOutputMemory(request, &memory);
+    if (!NT_SUCCESS(status)) return status;
+    status = WdfMemoryCopyFromBuffer(memory, 0, (PVOID)source, bytes);
+    if (NT_SUCCESS(status)) WdfRequestSetInformation(request, bytes);
+    return status;
+}
+
+NTSTATUS DriverEntry(PDRIVER_OBJECT object, PUNICODE_STRING path)
+{
+    WDF_DRIVER_CONFIG config;
+    WDF_DRIVER_CONFIG_INIT(&config, DadaAdd);
+    return WdfDriverCreate(object, path, WDF_NO_OBJECT_ATTRIBUTES, &config, WDF_NO_HANDLE);
+}
+
+NTSTATUS DadaAdd(WDFDRIVER driver, PWDFDEVICE_INIT init)
+{
+    WDF_PNPPOWER_EVENT_CALLBACKS callbacks;
+    WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&callbacks);
+    callbacks.EvtDevicePrepareHardware = DadaPrepare;
+    callbacks.EvtDeviceReleaseHardware = DadaRelease;
+    callbacks.EvtDeviceD0Entry = DadaStart; callbacks.EvtDeviceD0Exit = DadaStop;
+    WdfFdoInitSetFilter(init); WdfDeviceInitSetPnpPowerEventCallbacks(init, &callbacks);
+    WdfDeviceInitSetIoType(init, WdfDeviceIoBuffered);
+    WDF_OBJECT_ATTRIBUTES attributes;
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, DADA_CONTEXT);
+    attributes.ExecutionLevel = WdfExecutionLevelPassive;
+    attributes.EvtCleanupCallback = DadaCleanup;
+    WDFDEVICE device;
+    NTSTATUS status = WdfDeviceCreate(&init, &attributes, &device);
+    if (!NT_SUCCESS(status)) return status;
+    DADA_CONTEXT *d = DadaContext(device); d->device = device;
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes); attributes.ParentObject = device;
+    status = WdfWaitLockCreate(&attributes, &d->lock);
+    if (!NT_SUCCESS(status)) return status;
+    WDF_IO_QUEUE_CONFIG queue;
+    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queue, WdfIoQueueDispatchParallel);
+    queue.EvtIoInternalDeviceControl = DadaHid;
+    status = WdfIoQueueCreate(device, &queue, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
+    if (!NT_SUCCESS(status)) return status;
+    WDF_IO_QUEUE_CONFIG_INIT(&queue, WdfIoQueueDispatchManual);
+    status = WdfIoQueueCreate(device, &queue, WDF_NO_OBJECT_ATTRIBUTES, &d->reports);
+    if (!NT_SUCCESS(status)) return status;
+    return create_diagnostic(driver, device);
+}
+
+NTSTATUS DadaPrepare(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST resources)
+{
+    UNREFERENCED_PARAMETER(raw);
+    DADA_CONTEXT *d = DadaContext(device); d->snapshot.stage = 1;
+    /* Validate the entire translated resource list before mapping anything. */
+    ULONG count = WdfCmResourceListGetCount(resources), found = 0;
+    for (ULONG i = 0; i < count; i++) {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR r = WdfCmResourceListGetDescriptor(resources, i);
+        if (!r || r->Type != CmResourceTypeMemory || found >= RTL_NUMBER_OF(Bases) ||
+            r->u.Memory.Start.QuadPart != Bases[found] || r->u.Memory.Length != Sizes[found])
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        found++;
+    }
+    if (found != RTL_NUMBER_OF(Bases)) return STATUS_DEVICE_CONFIGURATION_ERROR;
+    for (ULONG i = 0; i < found; i++) {
+        PHYSICAL_ADDRESS address; address.QuadPart = Bases[i];
+        d->mapped[i] = MmMapIoSpaceEx(address, Sizes[i], (i == 5 ? PAGE_READONLY : PAGE_READWRITE) | PAGE_NOCACHE);
+        if (!d->mapped[i]) {
+            for (ULONG j = 0; j < i; j++) MmUnmapIoSpace(d->mapped[j], Sizes[j]);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
+    d->mapped_count = found;
+    return STATUS_SUCCESS;
+}
+
+static int attention(void *cookie)
+{
+    DADA_CONTEXT *d = cookie;
+    return !(READ_REGISTER_ULONG((PULONG)((PUCHAR)d->mapped[7] + 0x1004)) & 1u);
+}
+static void delay(void *cookie, unsigned ms)
+{
+    UNREFERENCED_PARAMETER(cookie);
+    LARGE_INTEGER interval; interval.QuadPart = -(LONGLONG)ms * 10000;
+    KeDelayExecutionThread(KernelMode, FALSE, &interval);
+}
+static int transfer(void *cookie, const uint8_t *tx, uint8_t *rx, size_t bytes)
+{
+    DADA_CONTEXT *d = cookie;
+    struct hsp_cfg cfg = {4,0,0,d->spi.ClockDivider,0,0};
+    return NT_SUCCESS(HspXfer(&d->spi, &cfg, tx, rx, (ULONG)bytes)) ? 0 : -1;
+}
+
+NTSTATUS DadaStart(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
+{
+    UNREFERENCED_PARAMETER(previous);
+    DADA_CONTEXT *d = DadaContext(device);
+    if (d->spi.CommandUncertain) return STATUS_SUCCESS;
+    NTSTATUS status = HspInit(&d->spi, device, d->mapped[0], d->mapped[1], d->mapped[3], d->mapped[6]);
+    if (!NT_SUCCESS(status)) goto done;
+    d->snapshot.stage = 2;
+    status = HrpmhInit(&d->rpmh, d->mapped[4], d->mapped[5]);
+    if (!NT_SUCCESS(status)) goto done;
+    status = HrpmhVoteLdo(&d->rpmh, 12, 1800);
+    if (!NT_SUCCESS(status)) goto done;
+    status = HrpmhVoteLdo(&d->rpmh, 16, 3000);
+    if (!NT_SUCCESS(status)) goto done;
+    d->snapshot.stage = 3;
+    status = HspClocksOn(&d->spi); if (!NT_SUCCESS(status)) goto done;
+    /* Do not run transfers against an unloaded or non-SPI serial-engine image. */
+    if (((READ_REGISTER_ULONG((PULONG)((PUCHAR)d->mapped[0] + 0x68)) >> 8) & 0xffu) != 1) {
+        status = STATUS_DEVICE_CONFIGURATION_ERROR; goto done;
+    }
+    d->snapshot.stage = 4;
+    status = HspResetAndConfigurePins(&d->spi, d->mapped[2], d->mapped[7]);
+    if (!NT_SUCCESS(status)) goto done;
+    d->snapshot.stage = 5;
+    status = HspConfigureSmmu(&d->spi); if (!NT_SUCCESS(status)) goto done;
+    d->snapshot.stage = 6;
+    status = HspStartDma(&d->spi); if (!NT_SUCCESS(status)) goto done;
+    d->snapshot.stage = 7;
+    DTC_IO io = {d, transfer, delay, attention};
+    int result = DtcInitialize(&d->tcm, &io);
+    if (result != DTC_OK) { status = STATUS_DEVICE_PROTOCOL_ERROR; goto done; }
+    WDF_TIMER_CONFIG timer; WDF_TIMER_CONFIG_INIT(&timer, DadaPoll); timer.AutomaticSerialization = FALSE;
+    WDF_OBJECT_ATTRIBUTES attrs; WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
+    attrs.ParentObject = device; attrs.ExecutionLevel = WdfExecutionLevelPassive;
+    if (!d->poll) { status = WdfTimerCreate(&timer, &attrs, &d->poll); if (!NT_SUCCESS(status)) goto done; }
+    InterlockedExchange(&d->stopping, 0); d->snapshot.stage = 8;
+    WdfTimerStart(d->poll, WDF_REL_TIMEOUT_IN_MS(8));
+done:
+    d->snapshot.last_status = (ULONG)status;
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "DadaTouch stage=%lu status=%08lx cmd=%02x response=%02x len=%u\n",
+               d->snapshot.stage, status, d->tcm.last_command, d->tcm.code, d->tcm.length);
+    if (!NT_SUCCESS(status)) {
+        d->tcm.ready = 0;
+        NTSTATUS stopped = HspDeinit(&d->spi);
+        if (NT_SUCCESS(stopped)) HspRestoreBoard(&d->spi);
+    }
+    /* Retain the read-only status endpoint when hardware initialization fails.
+     * No timer or HID input runs until tcm.ready is set. */
+    return STATUS_SUCCESS;
+}
+
+static void deliver(DADA_CONTEXT *d)
+{
+    WDFREQUEST request;
+    if (d->pending_valid && NT_SUCCESS(WdfIoQueueRetrieveNextRequest(d->reports, &request))) {
+        NTSTATUS status = copy_report(request, &d->pending, sizeof(d->pending));
+        WdfRequestComplete(request, status);
+        if (NT_SUCCESS(status)) { d->snapshot.reports_delivered++; d->pending_valid = FALSE; }
+    }
+}
+
+VOID DadaPoll(WDFTIMER timer)
+{
+    DADA_CONTEXT *d = DadaContext(WdfTimerGetParentObject(timer));
+    if (InterlockedCompareExchange(&d->stopping, 0, 0)) return;
+    WdfWaitLockAcquire(d->lock, NULL);
+    deliver(d);
+    /* Keep undelivered lift events; do not advance controller state over them. */
+    if (d->tcm.ready && !d->pending_valid && attention(d)) {
+        int result = DtcRead(&d->tcm);
+        if (result == DTC_OK && d->tcm.code == 0x11) {
+            result = DtcDecode(&d->tcm, d->tcm.payload, d->tcm.length, &d->pending);
+            if (result == DTC_OK) d->pending_valid = TRUE;
+        }
+        if (result < 0) {
+            d->tcm.invalid_frames++; d->snapshot.last_status = STATUS_DEVICE_PROTOCOL_ERROR;
+            DtcRelease(&d->tcm, &d->pending); d->pending_valid = TRUE;
+            if (result == DTC_IO_ERROR) d->tcm.ready = 0;
+        }
+        deliver(d);
+    }
+    BOOLEAN again = d->tcm.ready;
+    WdfWaitLockRelease(d->lock);
+    if (again && !InterlockedCompareExchange(&d->stopping, 0, 0)) WdfTimerStart(timer, WDF_REL_TIMEOUT_IN_MS(8));
+}
+
+NTSTATUS DadaStop(WDFDEVICE device, WDF_POWER_DEVICE_STATE next)
+{
+    UNREFERENCED_PARAMETER(next);
+    DADA_CONTEXT *d = DadaContext(device); InterlockedExchange(&d->stopping, 1);
+    if (d->poll) WdfTimerStop(d->poll, TRUE);
+    d->tcm.ready = 0; d->pending_valid = FALSE;
+    NTSTATUS status = HspDeinit(&d->spi);
+    if (NT_SUCCESS(status)) HspRestoreBoard(&d->spi);
+    return status;
+}
+NTSTATUS DadaRelease(WDFDEVICE device, WDFCMRESLIST resources)
+{
+    UNREFERENCED_PARAMETER(resources);
+    DADA_CONTEXT *d = DadaContext(device);
+    NTSTATUS status = DadaStop(device, WdfPowerDeviceD3Final);
+    if (!NT_SUCCESS(status)) return status;
+    for (ULONG i = 0; i < d->mapped_count; i++) { MmUnmapIoSpace(d->mapped[i], Sizes[i]); d->mapped[i] = NULL; }
+    d->mapped_count = 0; return STATUS_SUCCESS;
+}
+
+VOID DadaHid(WDFQUEUE queue, WDFREQUEST request, size_t output, size_t input, ULONG code)
+{
+    UNREFERENCED_PARAMETER(output); UNREFERENCED_PARAMETER(input);
+    NTSTATUS status;
+    switch (code) {
+    case IOCTL_HID_GET_DEVICE_DESCRIPTOR: status = copy_report(request, &HidDescriptor, sizeof(HidDescriptor)); break;
+    case IOCTL_HID_GET_DEVICE_ATTRIBUTES: status = copy_report(request, &HidAttributes, sizeof(HidAttributes)); break;
+    case IOCTL_HID_GET_REPORT_DESCRIPTOR: status = copy_report(request, ReportDescriptor, sizeof(ReportDescriptor)); break;
+    case IOCTL_HID_READ_REPORT:
+        status = WdfRequestForwardToIoQueue(request, DadaContext(WdfIoQueueGetDevice(queue))->reports);
+        if (NT_SUCCESS(status)) return;
+        break;
+    case IOCTL_HID_GET_FEATURE: {
+        WDF_REQUEST_PARAMETERS params; WDF_REQUEST_PARAMETERS_INIT(&params); WdfRequestGetParameters(request, &params);
+        if (params.Parameters.DeviceIoControl.OutputBufferLength < sizeof(HID_XFER_PACKET)) { status = STATUS_BUFFER_TOO_SMALL; break; }
+        HID_XFER_PACKET packet; RtlCopyMemory(&packet, WdfRequestWdmGetIrp(request)->UserBuffer, sizeof(packet));
+        if (packet.reportId != DTC_REPORT_ID || packet.reportBufferLen < 2) { status = STATUS_INVALID_PARAMETER; break; }
+        packet.reportBuffer[0] = DTC_REPORT_ID; packet.reportBuffer[1] = DTC_CONTACTS;
+        WdfRequestSetInformation(request, 2); status = STATUS_SUCCESS; break;
+    }
+    case IOCTL_HID_GET_STRING: {
+        WDF_REQUEST_PARAMETERS params; WDF_REQUEST_PARAMETERS_INIT(&params); WdfRequestGetParameters(request, &params);
+        ULONG id = PtrToUlong(params.Parameters.DeviceIoControl.Type3InputBuffer) & 0xffff;
+        const WCHAR manufacturer[] = L"Synaptics", product[] = L"Xiaomi 15 S3910 Touchscreen";
+        if (id == HID_STRING_ID_IMANUFACTURER) status = copy_report(request, manufacturer, sizeof(manufacturer));
+        else if (id == HID_STRING_ID_IPRODUCT) status = copy_report(request, product, sizeof(product));
+        else status = STATUS_NOT_SUPPORTED;
+        break;
+    }
+    default: status = STATUS_NOT_SUPPORTED; break;
+    }
+    WdfRequestComplete(request, status);
+}
+
+VOID DadaSnapshot(WDFQUEUE queue, WDFREQUEST request, size_t output, size_t input, ULONG code)
+{
+    UNREFERENCED_PARAMETER(output);
+    if (code != DADA_TOUCH_SNAPSHOT_IOCTL || input) { WdfRequestComplete(request, STATUS_INVALID_DEVICE_REQUEST); return; }
+    DADA_TOUCH_SNAPSHOT *result;
+    NTSTATUS status = WdfRequestRetrieveOutputBuffer(request, sizeof(*result), (PVOID *)&result, NULL);
+    if (NT_SUCCESS(status)) {
+        DADA_CONTEXT *d = DadaContext(DadaDiagContext(WdfIoQueueGetDevice(queue))->target);
+        WdfWaitLockAcquire(d->lock, NULL); *result = d->snapshot;
+        result->size = sizeof(*result); result->version = 1; result->ready = d->tcm.ready;
+        result->gpi_instance = d->spi.Gpii; result->source_clock_hz = d->spi.ClockRate; result->spi_divider = d->spi.ClockDivider;
+        result->messages = d->tcm.messages; result->frames = d->tcm.frames; result->invalid_frames = d->tcm.invalid_frames;
+        result->max_x = d->tcm.max_x; result->max_y = d->tcm.max_y; result->max_contacts = d->tcm.max_contacts;
+        result->firmware_build = d->tcm.build_id; result->last_command = d->tcm.last_command;
+        result->last_response = d->tcm.code; result->last_length = d->tcm.length;
+        RtlCopyMemory(result->part_number, d->tcm.part_number, sizeof(d->tcm.part_number));
+        WdfWaitLockRelease(d->lock); WdfRequestSetInformation(request, sizeof(*result));
+    }
+    WdfRequestComplete(request, status);
+}

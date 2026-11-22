@@ -1,0 +1,150 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* TouchComm v1 only. No flash, bootloader, calibration or firmware-update commands. */
+#include "tcm.h"
+#include <string.h>
+
+static uint16_t le16(const uint8_t *p) { return (uint16_t)(p[0] | ((uint16_t)p[1] << 8)); }
+static int transfer(DTC_CONTEXT *ctx, const uint8_t *tx, uint8_t *rx, size_t bytes)
+{
+    uint8_t dummy[1024];
+    if (!bytes || bytes > sizeof(dummy)) return DTC_PROTOCOL_ERROR;
+    if (!tx) { memset(dummy, 0xff, bytes); tx = dummy; }
+    return ctx->io.transfer(ctx->io.cookie, tx, rx, bytes) == 0 ? DTC_OK : DTC_IO_ERROR;
+}
+
+int DtcRead(DTC_CONTEXT *ctx)
+{
+    uint8_t header[4], chunk[256];
+    size_t remaining, offset = 0;
+    int result = transfer(ctx, NULL, header, sizeof(header));
+    if (result != DTC_OK) return result;
+    if (header[0] == 0xff) return DTC_EMPTY;
+    if (header[0] != 0xa5) return DTC_PROTOCOL_ERROR;
+    ctx->code = header[1];
+    if (ctx->code == 0xff || ctx->code == 0x00) return DTC_EMPTY;
+    if (ctx->code == 0x03) return DTC_PROTOCOL_ERROR;
+    ctx->length = le16(header + 2);
+    if (ctx->length > DTC_MESSAGE_BYTES) return DTC_PROTOCOL_ERROR;
+    remaining = ctx->length ? ctx->length + 1u : 0;
+    while (remaining) {
+        size_t bytes = remaining < sizeof(chunk) - 2 ? remaining : sizeof(chunk) - 2;
+        /* TouchComm v1 treats a final standalone padding byte as implicit. */
+        if (bytes == 1 && remaining == 1) {
+            ctx->payload[offset++] = 0x5a;
+            remaining--;
+            continue;
+        }
+        ctx->io.delay_ms(ctx->io.cookie, 1);
+        result = transfer(ctx, NULL, chunk, bytes + 2);
+        if (result != DTC_OK) return result;
+        if (chunk[0] != 0xa5 || chunk[1] != 0x03) return DTC_PROTOCOL_ERROR;
+        memcpy(ctx->payload + offset, chunk + 2, bytes);
+        offset += bytes;
+        remaining -= bytes;
+    }
+    if (ctx->length && ctx->payload[ctx->length] != 0x5a) return DTC_PROTOCOL_ERROR;
+    ctx->messages++;
+    return DTC_OK;
+}
+
+int DtcCommand(DTC_CONTEXT *ctx, uint8_t command, const uint8_t *payload, size_t bytes)
+{
+    uint8_t tx[1024], rx[1024];
+    /* Only volatile report configuration and identification are allowed. */
+    if (command != 0x02 && command != 0x05 && command != 0x06 &&
+        command != 0x20 && command != 0x25 && command != 0x26) return DTC_UNSUPPORTED;
+    if (bytes > sizeof(tx) - 3 || (bytes && !payload) ||
+        (ctx->max_write && bytes + 3 > ctx->max_write)) return DTC_UNSUPPORTED;
+    tx[0] = command; tx[1] = (uint8_t)bytes; tx[2] = (uint8_t)(bytes >> 8);
+    if (bytes) memcpy(tx + 3, payload, bytes);
+    ctx->last_command = command;
+    int result = transfer(ctx, tx, rx, bytes + 3);
+    if (result != DTC_OK) return result;
+    for (unsigned retry = 0; retry < 100; retry++) {
+        ctx->io.delay_ms(ctx->io.cookie, 5);
+        if (!ctx->io.attention_low(ctx->io.cookie)) continue;
+        result = DtcRead(ctx);
+        if (result == DTC_EMPTY) continue;
+        if (result != DTC_OK) return result;
+        if (command == 0x02 && ctx->code == 0x10) return DTC_OK;
+        if (ctx->code >= 0x10) continue; /* Drain asynchronous frames before the reply. */
+        return ctx->code == 0x01 ? DTC_OK : DTC_PROTOCOL_ERROR;
+    }
+    return DTC_TIMEOUT;
+}
+
+int DtcInitialize(DTC_CONTEXT *ctx, const DTC_IO *io)
+{
+    static const uint8_t format[] = {0x18,8,0x01,0x06,8,0x07,8,0x08,16,0x09,16,0x03,0x00};
+    uint8_t config[512], touch = 0x11, thp = 0xc0;
+    if (!ctx || !io || !io->transfer || !io->delay_ms || !io->attention_low) return DTC_PROTOCOL_ERROR;
+    memset(ctx, 0, sizeof(*ctx)); ctx->io = *io;
+    int result = DtcCommand(ctx, 0x02, NULL, 0);
+    if (result != DTC_OK) return result;
+    if (ctx->length < 24 || ctx->payload[0] != 1 || ctx->payload[1] != 1 ||
+        memcmp(ctx->payload + 2, "S3910", 5)) return DTC_UNSUPPORTED;
+    memcpy(ctx->part_number, ctx->payload + 2, 16);
+    ctx->build_id = (uint32_t)le16(ctx->payload + 18) | ((uint32_t)le16(ctx->payload + 20) << 16);
+    ctx->max_write = le16(ctx->payload + 22);
+    result = DtcCommand(ctx, 0x06, &thp, 1);
+    if (result != DTC_OK) return result;
+    result = DtcCommand(ctx, 0x06, &touch, 1);
+    if (result != DTC_OK) return result;
+    result = DtcCommand(ctx, 0x20, NULL, 0);
+    if (result != DTC_OK) return result;
+    if (ctx->length < 48 || le16(ctx->payload + 2) != 0) return DTC_UNSUPPORTED;
+    ctx->config_size = le16(ctx->payload + 12);
+    ctx->max_x = le16(ctx->payload + 32); ctx->max_y = le16(ctx->payload + 34);
+    unsigned contacts = le16(ctx->payload + 36);
+    if (ctx->max_x != 1200 || ctx->max_y != 2670 || !contacts || contacts > DTC_CONTACTS ||
+        ctx->config_size < sizeof(format) || ctx->config_size > sizeof(config)) return DTC_UNSUPPORTED;
+    ctx->max_contacts = (uint8_t)contacts;
+    memset(config, 0, ctx->config_size); memcpy(config, format, sizeof(format));
+    result = DtcCommand(ctx, 0x26, config, ctx->config_size);
+    if (result != DTC_OK) return result;
+    result = DtcCommand(ctx, 0x25, NULL, 0);
+    if (result != DTC_OK) return result;
+    if (ctx->length < sizeof(format) || memcmp(ctx->payload, format, sizeof(format))) return DTC_PROTOCOL_ERROR;
+    result = DtcCommand(ctx, 0x05, &touch, 1);
+    if (result == DTC_OK) ctx->ready = 1;
+    return result;
+}
+
+static void build_report(DTC_CONTEXT *ctx, uint16_t active, DTC_HID_REPORT *report)
+{
+    uint16_t present = ctx->active | active;
+    memset(report, 0, sizeof(*report)); report->id = DTC_REPORT_ID;
+    for (unsigned id = 0; id < DTC_CONTACTS; id++) {
+        if (!(present & (1u << id))) continue;
+        uint8_t *point = report->points[report->count++];
+        point[0] = active & (1u << id) ? 7 : 4; point[1] = (uint8_t)id;
+        point[2] = (uint8_t)ctx->previous_x[id]; point[3] = (uint8_t)(ctx->previous_x[id] >> 8);
+        point[4] = (uint8_t)ctx->previous_y[id]; point[5] = (uint8_t)(ctx->previous_y[id] >> 8);
+    }
+    ctx->active = active;
+}
+
+int DtcDecode(DTC_CONTEXT *ctx, const uint8_t *payload, size_t bytes, DTC_HID_REPORT *report)
+{
+    uint16_t seen = 0, active = 0, x[DTC_CONTACTS], y[DTC_CONTACTS];
+    if (!ctx || !report || !payload || !bytes || !ctx->max_x || !ctx->max_y ||
+        payload[0] > ctx->max_contacts || payload[0] > DTC_CONTACTS || bytes != 1u + 6u * payload[0]) return DTC_PROTOCOL_ERROR;
+    memcpy(x, ctx->previous_x, sizeof(x)); memcpy(y, ctx->previous_y, sizeof(y));
+    for (unsigned i = 0; i < payload[0]; i++) {
+        const uint8_t *point = payload + 1 + i * 6;
+        unsigned id = point[0];
+        if (id >= ctx->max_contacts || id >= DTC_CONTACTS || (seen & (1u << id))) return DTC_PROTOCOL_ERROR;
+        seen |= (uint16_t)(1u << id);
+        if (point[1] != 1 && point[1] != 2) continue; /* Standard finger/glove classes only. */
+        unsigned raw_x = le16(point + 2), raw_y = le16(point + 4);
+        if (raw_x > ctx->max_x || raw_y > ctx->max_y) return DTC_PROTOCOL_ERROR;
+        x[id] = (uint16_t)(raw_x * 32767u / ctx->max_x);
+        y[id] = (uint16_t)(raw_y * 32767u / ctx->max_y);
+        active |= (uint16_t)(1u << id);
+    }
+    memcpy(ctx->previous_x, x, sizeof(x)); memcpy(ctx->previous_y, y, sizeof(y));
+    build_report(ctx, active, report); ctx->frames++;
+    return DTC_OK;
+}
+
+void DtcRelease(DTC_CONTEXT *ctx, DTC_HID_REPORT *report) { build_report(ctx, 0, report); }

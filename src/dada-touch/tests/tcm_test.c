@@ -1,0 +1,107 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "../drv/tcm.h"
+
+typedef struct {
+    uint8_t payload[DTC_MESSAGE_BYTES + 1], config[512], code;
+    size_t bytes, position;
+    unsigned writes, chunks;
+    int header_pending, fail, attention, wrong_continue;
+} FAKE;
+static FAKE fake;
+static DTC_CONTEXT ctx;
+static const uint8_t format[] = {0x18,8,1,6,8,7,8,8,16,9,16,3,0};
+static void put16(uint8_t *p, unsigned n) { p[0] = (uint8_t)n; p[1] = (uint8_t)(n >> 8); }
+static unsigned get16(const uint8_t *p) { return p[0] | ((unsigned)p[1] << 8); }
+static void message(uint8_t code, size_t bytes)
+{
+    memset(fake.payload, 0, sizeof(fake.payload)); fake.payload[bytes] = 0x5a;
+    fake.code = code; fake.bytes = bytes; fake.position = 0; fake.header_pending = 1;
+}
+static int xfer(void *cookie, const uint8_t *tx, uint8_t *rx, size_t bytes)
+{
+    FAKE *f = cookie; assert(bytes <= 1024);
+    if (f->fail) return -1;
+    memset(rx, 0xff, bytes);
+    if (tx[0] != 0xff) {
+        f->writes++; assert(bytes >= 3 && get16(tx + 1) + 3 == bytes);
+        switch (tx[0]) {
+        case 2:
+            message(0x10, 24); f->payload[0] = 1; f->payload[1] = 1;
+            memcpy(f->payload + 2, "S3910VA0A0-15.20", 15); put16(f->payload + 22, 512); break;
+        case 5: assert(bytes == 4 && tx[3] == 0x11); message(1, 0); break;
+        case 6: assert(bytes == 4 && (tx[3] == 0xc0 || tx[3] == 0x11)); message(1, 0); break;
+        case 0x20:
+            message(1, 48); put16(f->payload + 12, 256);
+            put16(f->payload + 32, 1200); put16(f->payload + 34, 2670); put16(f->payload + 36, 10); break;
+        case 0x26:
+            assert(bytes == 259 && !memcmp(tx + 3, format, sizeof(format)));
+            memcpy(f->config, tx + 3, 256); message(1, 0); break;
+        case 0x25: message(1, 256); memcpy(f->payload, f->config, 256); break;
+        default: assert(!"unexpected command");
+        }
+        return 0;
+    }
+    for (size_t i = 0; i < bytes; i++) assert(tx[i] == 0xff);
+    if (f->header_pending) {
+        assert(bytes == 4); rx[0] = 0xa5; rx[1] = f->code; put16(rx + 2, (unsigned)f->bytes);
+        f->header_pending = 0;
+    } else {
+        assert(bytes >= 3 && bytes <= 256 && f->position + bytes - 2 <= f->bytes + 1);
+        rx[0] = 0xa5; rx[1] = f->wrong_continue ? 0x11 : 3;
+        memcpy(rx + 2, f->payload + f->position, bytes - 2); f->position += bytes - 2; f->chunks++;
+    }
+    return 0;
+}
+static void delay_ms(void *cookie, unsigned ms) { (void)cookie; assert(ms <= 5); }
+static int attention(void *cookie) { return ((FAKE *)cookie)->attention; }
+static void setup(void)
+{
+    memset(&fake, 0, sizeof(fake)); fake.attention = 1;
+    DTC_IO io = {&fake, xfer, delay_ms, attention};
+    assert(DtcInitialize(&ctx, &io) == DTC_OK && ctx.ready);
+    assert(ctx.max_x == 1200 && ctx.max_y == 2670 && ctx.max_contacts == 10);
+    assert(fake.writes == 7); /* Identify, disable THP/touch, app info, set/get format, enable touch. */
+}
+static void decode_tests(void)
+{
+    uint8_t frame[61] = {10}; DTC_HID_REPORT report;
+    for (unsigned i = 0; i < 10; i++) {
+        uint8_t *p = frame + 1 + 6 * i; p[0] = (uint8_t)i; p[1] = 1;
+        put16(p + 2, i * 120); put16(p + 4, i * 267);
+    }
+    assert(DtcDecode(&ctx, frame, sizeof(frame), &report) == DTC_OK);
+    assert(report.id == DTC_REPORT_ID && report.count == 10 && ctx.active == 0x3ff);
+    for (unsigned i = 0; i < 10; i++) assert(report.points[i][0] == 7 && report.points[i][1] == i);
+    uint8_t empty = 0;
+    assert(DtcDecode(&ctx, &empty, 1, &report) == DTC_OK && report.count == 10 && !ctx.active);
+    for (unsigned i = 0; i < 10; i++) assert(report.points[i][0] == 4 && report.points[i][1] == i);
+    uint8_t edge[] = {1,9,2,0,0,0,0}; put16(edge + 3, 1200); put16(edge + 5, 2670);
+    assert(DtcDecode(&ctx, edge, sizeof(edge), &report) == DTC_OK && report.count == 1);
+    assert(get16(report.points[0] + 2) == 32767 && get16(report.points[0] + 4) == 32767);
+    for (size_t length = 0; length < sizeof(edge); length++) assert(DtcDecode(&ctx, edge, length, &report) == DTC_PROTOCOL_ERROR);
+    unsigned active = ctx.active, frames = ctx.frames;
+    edge[1] = 255; assert(DtcDecode(&ctx, edge, sizeof(edge), &report) == DTC_PROTOCOL_ERROR);
+    edge[1] = 9; put16(edge + 3, 1201); assert(DtcDecode(&ctx, edge, sizeof(edge), &report) == DTC_PROTOCOL_ERROR);
+    assert(ctx.active == active && ctx.frames == frames);
+    frame[1 + 6] = frame[1]; assert(DtcDecode(&ctx, frame, sizeof(frame), &report) == DTC_PROTOCOL_ERROR);
+    DtcRelease(&ctx, &report); assert(report.count == 1 && report.points[0][1] == 9 && report.points[0][0] == 4);
+    frame[0] = 11; assert(DtcDecode(&ctx, frame, sizeof(frame), &report) == DTC_PROTOCOL_ERROR);
+}
+int main(void)
+{
+    setup(); decode_tests();
+    unsigned writes = fake.writes;
+    for (unsigned command = 0x10; command <= 0x1f; command++) assert(DtcCommand(&ctx, (uint8_t)command, NULL, 0) == DTC_UNSUPPORTED);
+    assert(fake.writes == writes);
+    message(0xc0, DTC_MESSAGE_BYTES); memset(fake.payload, 0x55, DTC_MESSAGE_BYTES); fake.payload[DTC_MESSAGE_BYTES] = 0x5a;
+    assert(DtcRead(&ctx) == DTC_OK && ctx.length == DTC_MESSAGE_BYTES && fake.chunks > 60);
+    message(0x11, 4); fake.wrong_continue = 1; assert(DtcRead(&ctx) == DTC_PROTOCOL_ERROR); fake.wrong_continue = 0;
+    message(0x11, 3); fake.payload[3] = 0; assert(DtcRead(&ctx) == DTC_PROTOCOL_ERROR);
+    fake.fail = 1; assert(DtcRead(&ctx) == DTC_IO_ERROR); fake.fail = 0;
+    fake.attention = 0; assert(DtcCommand(&ctx, 0x20, NULL, 0) == DTC_TIMEOUT);
+    puts("TCM tests passed: v1 initialization, standard format, ten fingers and explicit lifts, bounds, continued reads, bad padding, I/O/timeouts, flash-command rejection");
+    return 0;
+}
