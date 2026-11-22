@@ -271,6 +271,16 @@ NTSTATUS DadaStart(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
     InterlockedExchange(&d->stopping, 0); d->snapshot.stage = 8;
     WdfTimerStart(d->poll, WDF_REL_TIMEOUT_IN_MS(8));
 done:
+    /* Persist owned protocol state before any failure-path hardware cleanup. */
+    DadaTrace(130, d->tcm.init_stage); DadaTrace(131, d->tcm.last_command);
+    DadaTrace(132, d->tcm.code); DadaTrace(133, d->tcm.length); DadaTrace(134, d->tcm.messages);
+    DadaTrace(135, d->tcm.build_id); DadaTrace(136, d->tcm.max_write); DadaTrace(137, d->tcm.config_size);
+    DadaTrace(138, d->tcm.max_x); DadaTrace(139, d->tcm.max_y); DadaTrace(140, d->tcm.max_contacts);
+    DadaTrace(141, d->tcm.app_status);
+    for (ULONG i = 0; i < 4; i++) {
+        ULONG part; RtlCopyMemory(&part, d->tcm.part_number + 4 * i, sizeof(part));
+        DadaTrace(142 + i, part);
+    }
     DadaTrace(50 + d->snapshot.stage, status);
     d->snapshot.last_status = (ULONG)status;
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "DadaTouch stage=%lu status=%08lx cmd=%02x response=%02x len=%u\n",
@@ -278,7 +288,9 @@ done:
     if (!NT_SUCCESS(status)) {
         d->tcm.ready = 0;
         NTSTATUS stopped = HspDeinit(&d->spi);
-        if (NT_SUCCESS(stopped)) HspRestoreBoard(&d->spi);
+        if (NT_SUCCESS(stopped)) {
+            DadaTrace(127, STATUS_SUCCESS); HspRestoreBoard(&d->spi); DadaTrace(128, STATUS_SUCCESS);
+        }
     }
     /* Retain the read-only status endpoint when hardware initialization fails.
      * No timer or HID input runs until tcm.ready is set. */

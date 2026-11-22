@@ -67,3 +67,17 @@ void DssRead(DSS_SNAPSHOT *s, void *cookie, uint32_t (*read)(void *, uint32_t), 
     }
     if (needed > s->free_slots) s->dma_guard_reason = 8;
 }
+
+int DssRestoreControl(void *cookie, uint32_t (*read)(void *, uint32_t),
+                      void (*write)(void *, uint32_t, uint32_t), uint32_t offset,
+                      uint32_t original, uint32_t banks)
+{
+    if (!read || !write || offset < 0xc00 || offset >= 0xe00 || (offset & 3) || !banks || banks > 255)
+        return DSS_RESTORE_BAD_CONFIG;
+    uint32_t slot = (offset - 0xc00) / 4, type = (original >> 16) & 3;
+    uint32_t smr = read(cookie, 0x800 + slot * 4);
+    if (smr & 0x80000000u) return DSS_RESTORE_BUSY;
+    if (type == 3 || (type == 0 && (original & 255u) >= banks)) return DSS_RESTORE_SKIPPED;
+    write(cookie, offset, original);
+    return read(cookie, offset) == original ? DSS_RESTORE_OK : DSS_RESTORE_IO_ERROR;
+}

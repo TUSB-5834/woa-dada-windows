@@ -5,6 +5,14 @@
 #include "../drv/smmu_snapshot.h"
 static uint32_t regs[0x100000/4], before[0x100000/4];
 static unsigned reads;
+static unsigned writes, write_blocked;
+static void wr(void *cookie, uint32_t offset, uint32_t value)
+{
+    assert(cookie == regs && offset >= 0xc00 && offset < 0xe00 && !(offset & 3));
+    assert(!(((value >> 16) & 3u) == 0 && (value & 255u) >= 83));
+    writes++;
+    if (!write_blocked) regs[offset / 4] = value;
+}
 static uint32_t rd(void *cookie, uint32_t offset)
 {
     assert(cookie == regs && !(offset % 4) && offset < sizeof(regs));
@@ -59,5 +67,17 @@ int main(void)
     regs[0x80000/4] |= 1; DssRead(&s, regs, rd, sizeof(regs)); assert(s.dma_guard_reason == 4);
     regs[0x80000/4] &= ~1u; regs[0x1000/4] = 0x2f000;
     DssRead(&s, regs, rd, sizeof(regs)); assert(s.dma_guard_reason == 4);
+    setup(); regs[0x800/4] = 0; writes = write_blocked = 0;
+    assert(DssRestoreControl(regs, rd, wr, 0xc00, 0xff, 83) == DSS_RESTORE_SKIPPED && !writes);
+    assert(DssRestoreControl(regs, rd, wr, 0xc00, 0x30000, 83) == DSS_RESTORE_SKIPPED && !writes);
+    assert(DssRestoreControl(regs, rd, wr, 0xbfc, 1, 83) == DSS_RESTORE_BAD_CONFIG && !writes);
+    regs[0x800/4] = 0x80000060;
+    assert(DssRestoreControl(regs, rd, wr, 0xc00, 1, 83) == DSS_RESTORE_BUSY && !writes);
+    regs[0x800/4] = 0;
+    assert(DssRestoreControl(regs, rd, wr, 0xc00, 1, 83) == DSS_RESTORE_OK && writes == 1 && regs[0xc00/4] == 1);
+    assert(DssRestoreControl(regs, rd, wr, 0xc00, 0x100ff, 83) == DSS_RESTORE_OK);
+    assert(DssRestoreControl(regs, rd, wr, 0xc00, 0x20000, 83) == DSS_RESTORE_OK);
+    write_blocked = 1;
+    assert(DssRestoreControl(regs, rd, wr, 0xc00, 1, 83) == DSS_RESTORE_IO_ERROR);
     puts("SMMU DMA guard tests passed: hardware/emulated bypass, active translation and fault rejection, 4K/64K layout, read-only bounds and capped stream groups");
 }

@@ -415,6 +415,14 @@ static uint32_t smmu_read(void *cookie, uint32_t offset)
     return value;
 }
 
+static void smmu_write(void *cookie, uint32_t offset, uint32_t value)
+{
+    PHSP_CTX ctx = cookie;
+    DadaTrace(102, offset); DadaTrace(103, value);
+    HspWr(ctx->Smmu, offset, value);
+    DadaTrace(104, STATUS_SUCCESS);
+}
+
 static NTSTATUS HspConfigureSmmuLocked(PHSP_CTX Ctx)
 {
     ULONG Stream[2] = {HSP_GPI_STREAM_ID, HSP_QUP_STREAM_ID};
@@ -430,7 +438,7 @@ static NTSTATUS HspConfigureSmmuLocked(PHSP_CTX Ctx)
     }
     /* Verify the established route still matches the snapshot before writing
      * only previously invalid GPI/QUP slots. UFS and context banks stay intact. */
-    if (HspRd(Ctx->Smmu, HSP_SMMU_S2CR(Ctx->SmmuSnapshot.stream[0].slot)) != UfsS2cr)
+    if (smmu_read(Ctx, HSP_SMMU_S2CR(Ctx->SmmuSnapshot.stream[0].slot)) != UfsS2cr)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     if (Ctx->SmmuSnapshot.stream[0].dma_path == 2) {
         ULONG cbar = (1u << ((Ctx->SmmuSnapshot.idr1 & 0x80000000u) ? 16 : 12)) + (UfsS2cr & 255u) * 4u;
@@ -443,14 +451,14 @@ static NTSTATUS HspConfigureSmmuLocked(PHSP_CTX Ctx)
         if (Ctx->SmmuSnapshot.stream[index + 1].matches) continue;
         ULONG slot = Ctx->SmmuSlot[index];
         if (slot >= 128) goto rollback;
-        Ctx->SmmuSavedSmr[index] = HspRd(Ctx->Smmu, HSP_SMMU_SMR(slot));
-        Ctx->SmmuSavedS2cr[index] = HspRd(Ctx->Smmu, HSP_SMMU_S2CR(slot));
+        Ctx->SmmuSavedSmr[index] = smmu_read(Ctx, HSP_SMMU_SMR(slot));
+        Ctx->SmmuSavedS2cr[index] = smmu_read(Ctx, HSP_SMMU_S2CR(slot));
         if ((Ctx->SmmuSavedSmr[index] & HSP_SMMU_SMR_VALID) || Ctx->SmmuSavedS2cr[index] == MAXULONG) goto rollback;
         Ctx->SmmuChanged[index] = TRUE;
-        HspWr(Ctx->Smmu, HSP_SMMU_S2CR(slot), UfsS2cr);
-        if (HspRd(Ctx->Smmu, HSP_SMMU_S2CR(slot)) != UfsS2cr) goto rollback;
-        HspWr(Ctx->Smmu, HSP_SMMU_SMR(slot), HSP_SMMU_SMR_VALID | Stream[index]);
-        if (HspRd(Ctx->Smmu, HSP_SMMU_SMR(slot)) != (HSP_SMMU_SMR_VALID | Stream[index])) goto rollback;
+        smmu_write(Ctx, HSP_SMMU_S2CR(slot), UfsS2cr);
+        if (smmu_read(Ctx, HSP_SMMU_S2CR(slot)) != UfsS2cr) goto rollback;
+        smmu_write(Ctx, HSP_SMMU_SMR(slot), HSP_SMMU_SMR_VALID | Stream[index]);
+        if (smmu_read(Ctx, HSP_SMMU_SMR(slot)) != (HSP_SMMU_SMR_VALID | Stream[index])) goto rollback;
     }
     Ctx->SmmuReady = TRUE;
     return STATUS_SUCCESS;
@@ -458,10 +466,12 @@ rollback:
     for (ULONG index = 2; index > 0; index--) {
         ULONG item = index - 1, slot = Ctx->SmmuSlot[item];
         if (!Ctx->SmmuChanged[item]) continue;
-        HspWr(Ctx->Smmu, HSP_SMMU_SMR(slot), Ctx->SmmuSavedSmr[item]);
-        if (HspRd(Ctx->Smmu, HSP_SMMU_SMR(slot)) != Ctx->SmmuSavedSmr[item]) { Ctx->Faulted = TRUE; return STATUS_IO_DEVICE_ERROR; }
-        HspWr(Ctx->Smmu, HSP_SMMU_S2CR(slot), Ctx->SmmuSavedS2cr[item]);
-        if (HspRd(Ctx->Smmu, HSP_SMMU_S2CR(slot)) != Ctx->SmmuSavedS2cr[item]) { Ctx->Faulted = TRUE; return STATUS_IO_DEVICE_ERROR; }
+        smmu_write(Ctx, HSP_SMMU_SMR(slot), Ctx->SmmuSavedSmr[item]);
+        if (smmu_read(Ctx, HSP_SMMU_SMR(slot)) != Ctx->SmmuSavedSmr[item]) { Ctx->Faulted = TRUE; return STATUS_IO_DEVICE_ERROR; }
+        int restored = DssRestoreControl(Ctx, smmu_read, smmu_write, HSP_SMMU_S2CR(slot),
+                                         Ctx->SmmuSavedS2cr[item], Ctx->SmmuSnapshot.idr1 & 255u);
+        DadaTrace(121, (ULONG)restored);
+        if (restored < 0) { Ctx->Faulted = TRUE; return STATUS_IO_DEVICE_ERROR; }
         Ctx->SmmuChanged[item] = FALSE;
     }
     return STATUS_IO_DEVICE_ERROR;
@@ -488,13 +498,16 @@ static NTSTATUS HspRestoreSmmu(PHSP_CTX Ctx)
         for (ULONG index = 2; index > 0; index--) {
             ULONG item = index - 1, slot = Ctx->SmmuSlot[item];
             if (!Ctx->SmmuChanged[item]) continue;
-            if (HspRd(Ctx->Smmu, HSP_SMMU_SMR(slot)) != (HSP_SMMU_SMR_VALID | stream[item]) ||
-                HspRd(Ctx->Smmu, HSP_SMMU_S2CR(slot)) != Ctx->SmmuAppliedS2cr) { status = STATUS_DEVICE_BUSY; break; }
+            if (smmu_read(Ctx, HSP_SMMU_SMR(slot)) != (HSP_SMMU_SMR_VALID | stream[item]) ||
+                smmu_read(Ctx, HSP_SMMU_S2CR(slot)) != Ctx->SmmuAppliedS2cr) { status = STATUS_DEVICE_BUSY; break; }
+            DadaTrace(120, (item << 16) | slot);
             /* DMA is stopped. Disable our match before restoring its routing. */
-            HspWr(Ctx->Smmu, HSP_SMMU_SMR(slot), Ctx->SmmuSavedSmr[item]);
-            if (HspRd(Ctx->Smmu, HSP_SMMU_SMR(slot)) != Ctx->SmmuSavedSmr[item]) { status = STATUS_IO_DEVICE_ERROR; break; }
-            HspWr(Ctx->Smmu, HSP_SMMU_S2CR(slot), Ctx->SmmuSavedS2cr[item]);
-            if (HspRd(Ctx->Smmu, HSP_SMMU_S2CR(slot)) != Ctx->SmmuSavedS2cr[item]) { status = STATUS_IO_DEVICE_ERROR; break; }
+            smmu_write(Ctx, HSP_SMMU_SMR(slot), Ctx->SmmuSavedSmr[item]);
+            if (smmu_read(Ctx, HSP_SMMU_SMR(slot)) != Ctx->SmmuSavedSmr[item]) { status = STATUS_IO_DEVICE_ERROR; break; }
+            int restored = DssRestoreControl(Ctx, smmu_read, smmu_write, HSP_SMMU_S2CR(slot),
+                                             Ctx->SmmuSavedS2cr[item], Ctx->SmmuSnapshot.idr1 & 255u);
+            DadaTrace(121, (ULONG)restored);
+            if (restored < 0) { status = STATUS_IO_DEVICE_ERROR; break; }
             Ctx->SmmuChanged[item] = FALSE;
         }
         if (NT_SUCCESS(status)) Ctx->SmmuReady = FALSE;
@@ -621,7 +634,10 @@ HspStopDma(PHSP_CTX Ctx)
         HspMasks(Ctx, TRUE);
         if (Ctx->MasksSaved) return STATUS_IO_DEVICE_ERROR;
     }
-    return HspRestoreSmmu(Ctx);
+    DadaTrace(122, STATUS_SUCCESS);
+    NTSTATUS restored = HspRestoreSmmu(Ctx);
+    DadaTrace(123, restored);
+    return restored;
 }
 
 NTSTATUS
@@ -755,13 +771,16 @@ HspDeinit (_In_ PHSP_CTX Ctx)
         Status = HspStopDma(Ctx);
         if (!NT_SUCCESS(Status)) return Status;
     }
+    DadaTrace(124, STATUS_SUCCESS);
     for (Index = 0; Index < 5; Index++) {
         if (Ctx->Buffers[Index] != NULL) {
+            DadaTrace(125, Index);
             MmFreeContiguousMemory(Ctx->Buffers[Index]);
             Ctx->Buffers[Index] = NULL;
         }
     }
     Ctx->Ready = FALSE;
+    DadaTrace(126, STATUS_SUCCESS);
     return STATUS_SUCCESS;
 }
 

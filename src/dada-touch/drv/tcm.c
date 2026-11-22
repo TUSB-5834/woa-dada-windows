@@ -53,13 +53,26 @@ int DtcCommand(DTC_CONTEXT *ctx, uint8_t command, const uint8_t *payload, size_t
     /* Only volatile report configuration and identification are allowed. */
     if (command != 0x02 && command != 0x05 && command != 0x06 &&
         command != 0x20 && command != 0x25 && command != 0x26) return DTC_UNSUPPORTED;
-    if (bytes > sizeof(tx) - 3 || (bytes && !payload) ||
-        (ctx->max_write && bytes + 3 > ctx->max_write)) return DTC_UNSUPPORTED;
+    if (bytes > DTC_CONFIG_BYTES || (bytes && !payload)) return DTC_UNSUPPORTED;
+    size_t limit = ctx->max_write && ctx->max_write < sizeof(tx) ? ctx->max_write : sizeof(tx);
+    if (limit < 3) return DTC_UNSUPPORTED;
     tx[0] = command; tx[1] = (uint8_t)bytes; tx[2] = (uint8_t)(bytes >> 8);
-    if (bytes) memcpy(tx + 3, payload, bytes);
+    size_t sent = bytes < limit - 3 ? bytes : limit - 3;
+    if (sent) memcpy(tx + 3, payload, sent);
     ctx->last_command = command;
-    int result = transfer(ctx, tx, rx, bytes + 3);
+    int result = transfer(ctx, tx, rx, sent + 3);
     if (result != DTC_OK) return result;
+    while (sent < bytes) {
+        size_t chunk = bytes - sent < limit - 1 ? bytes - sent : limit - 1;
+        /* Continuation is internal to an already allowlisted command. The
+         * first header declares the total payload; continuation has no length. */
+        tx[0] = 0x01;
+        memcpy(tx + 1, payload + sent, chunk);
+        ctx->io.delay_ms(ctx->io.cookie, 1);
+        result = transfer(ctx, tx, rx, chunk + 1);
+        if (result != DTC_OK) return result;
+        sent += chunk;
+    }
     for (unsigned retry = 0; retry < 100; retry++) {
         ctx->io.delay_ms(ctx->io.cookie, 5);
         if (!ctx->io.attention_low(ctx->io.cookie)) continue;
@@ -76,37 +89,57 @@ int DtcCommand(DTC_CONTEXT *ctx, uint8_t command, const uint8_t *payload, size_t
 int DtcInitialize(DTC_CONTEXT *ctx, const DTC_IO *io)
 {
     static const uint8_t format[] = {0x18,8,0x01,0x06,8,0x07,8,0x08,16,0x09,16,0x03,0x00};
-    uint8_t config[512], touch = 0x11, thp = 0xc0;
+    uint8_t touch = 0x11, thp = 0xc0;
     if (!ctx || !io || !io->transfer || !io->delay_ms || !io->attention_low) return DTC_PROTOCOL_ERROR;
     memset(ctx, 0, sizeof(*ctx)); ctx->io = *io;
+    ctx->init_stage = 1;
     int result = DtcCommand(ctx, 0x02, NULL, 0);
     if (result != DTC_OK) return result;
+    ctx->init_stage = 2;
     if (ctx->length < 24 || ctx->payload[0] != 1 || ctx->payload[1] != 1 ||
         memcmp(ctx->payload + 2, "S3910", 5)) return DTC_UNSUPPORTED;
     memcpy(ctx->part_number, ctx->payload + 2, 16);
     ctx->build_id = (uint32_t)le16(ctx->payload + 18) | ((uint32_t)le16(ctx->payload + 20) << 16);
     ctx->max_write = le16(ctx->payload + 22);
+    ctx->init_stage = 3;
     result = DtcCommand(ctx, 0x06, &thp, 1);
     if (result != DTC_OK) return result;
+    ctx->init_stage = 4;
     result = DtcCommand(ctx, 0x06, &touch, 1);
     if (result != DTC_OK) return result;
-    result = DtcCommand(ctx, 0x20, NULL, 0);
-    if (result != DTC_OK) return result;
-    if (ctx->length < 48 || le16(ctx->payload + 2) != 0) return DTC_UNSUPPORTED;
+    ctx->init_stage = 5;
+    for (unsigned retry = 0; retry < 10; retry++) {
+        result = DtcCommand(ctx, 0x20, NULL, 0);
+        if (result != DTC_OK) return result;
+        /* Older S3910 firmware (also handled by Ace) omits optional tail
+         * fields. Only bytes through max_objects at offset 36 are consumed. */
+        if (ctx->length < 38) return DTC_UNSUPPORTED;
+        ctx->app_status = le16(ctx->payload + 2);
+        if (ctx->app_status == 0) break;
+        if (ctx->app_status != 1 && ctx->app_status != 2) return DTC_UNSUPPORTED;
+        if (retry == 9) return DTC_TIMEOUT;
+        ctx->io.delay_ms(ctx->io.cookie, 20);
+    }
+    ctx->init_stage = 6;
     ctx->config_size = le16(ctx->payload + 12);
     ctx->max_x = le16(ctx->payload + 32); ctx->max_y = le16(ctx->payload + 34);
     unsigned contacts = le16(ctx->payload + 36);
     if (ctx->max_x != 1200 || ctx->max_y != 2670 || !contacts || contacts > DTC_CONTACTS ||
-        ctx->config_size < sizeof(format) || ctx->config_size > sizeof(config)) return DTC_UNSUPPORTED;
+        ctx->config_size < sizeof(format) || ctx->config_size > DTC_CONFIG_BYTES) return DTC_UNSUPPORTED;
     ctx->max_contacts = (uint8_t)contacts;
-    memset(config, 0, ctx->config_size); memcpy(config, format, sizeof(format));
-    result = DtcCommand(ctx, 0x26, config, ctx->config_size);
+    /* Reuse owned message storage instead of growing the kernel stack.
+     * DtcCommand consumes the entire payload before reading its response. */
+    memset(ctx->payload, 0, ctx->config_size); memcpy(ctx->payload, format, sizeof(format));
+    ctx->init_stage = 7;
+    result = DtcCommand(ctx, 0x26, ctx->payload, ctx->config_size);
     if (result != DTC_OK) return result;
+    ctx->init_stage = 8;
     result = DtcCommand(ctx, 0x25, NULL, 0);
     if (result != DTC_OK) return result;
     if (ctx->length < sizeof(format) || memcmp(ctx->payload, format, sizeof(format))) return DTC_PROTOCOL_ERROR;
+    ctx->init_stage = 9;
     result = DtcCommand(ctx, 0x05, &touch, 1);
-    if (result == DTC_OK) ctx->ready = 1;
+    if (result == DTC_OK) { ctx->ready = 1; ctx->init_stage = 10; }
     return result;
 }
 

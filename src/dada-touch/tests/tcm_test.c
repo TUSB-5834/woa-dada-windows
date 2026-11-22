@@ -5,9 +5,11 @@
 #include "../drv/tcm.h"
 
 typedef struct {
-    uint8_t payload[DTC_MESSAGE_BYTES + 1], config[512], code;
+    uint8_t payload[DTC_MESSAGE_BYTES + 1], config[DTC_CONFIG_BYTES], code;
     size_t bytes, position;
-    unsigned writes, chunks;
+    unsigned writes, chunks, continuations, config_bytes, max_write, app_booting, app_info_length;
+    size_t write_size, write_position;
+    int continuation_fail;
     int header_pending, fail, attention, wrong_continue;
 } FAKE;
 static FAKE fake;
@@ -26,20 +28,42 @@ static int xfer(void *cookie, const uint8_t *tx, uint8_t *rx, size_t bytes)
     if (f->fail) return -1;
     memset(rx, 0xff, bytes);
     if (tx[0] != 0xff) {
-        f->writes++; assert(bytes >= 3 && get16(tx + 1) + 3 == bytes);
+        f->writes++;
+        assert(!f->max_write || bytes <= f->max_write);
+        if (tx[0] == 1) {
+            f->continuations++;
+            assert(bytes >= 2 && f->write_position < f->write_size);
+            assert(bytes - 1 <= f->write_size - f->write_position);
+            if (f->continuation_fail) return -1;
+            memcpy(f->config + f->write_position, tx + 1, bytes - 1);
+            f->write_position += bytes - 1;
+            if (f->write_position == f->write_size) message(1, 0);
+            return 0;
+        }
+        assert(bytes >= 3);
+        if (tx[0] != 0x26) assert(get16(tx + 1) + 3 == bytes);
         switch (tx[0]) {
         case 2:
             message(0x10, 24); f->payload[0] = 1; f->payload[1] = 1;
-            memcpy(f->payload + 2, "S3910VA0A0-15.20", 15); put16(f->payload + 22, 512); break;
+            memcpy(f->payload + 2, "S3910VA0A0-15.20", 15); put16(f->payload + 22, f->max_write); break;
         case 5: assert(bytes == 4 && tx[3] == 0x11); message(1, 0); break;
         case 6: assert(bytes == 4 && (tx[3] == 0xc0 || tx[3] == 0x11)); message(1, 0); break;
         case 0x20:
-            message(1, 48); put16(f->payload + 12, 256);
-            put16(f->payload + 32, 1200); put16(f->payload + 34, 2670); put16(f->payload + 36, 10); break;
+            message(1, f->app_info_length ? f->app_info_length : 48); put16(f->payload + 12, f->config_bytes);
+            if (f->app_booting) { put16(f->payload + 2, 1); f->app_booting--; }
+            put16(f->payload + 32, 1200); put16(f->payload + 34, 2670); put16(f->payload + 36, 10);
+            f->payload[f->bytes] = 0x5a; break;
         case 0x26:
-            assert(bytes == 259 && !memcmp(tx + 3, format, sizeof(format)));
-            memcpy(f->config, tx + 3, 256); message(1, 0); break;
-        case 0x25: message(1, 256); memcpy(f->payload, f->config, 256); break;
+            f->write_size = get16(tx + 1); f->write_position = bytes - 3;
+            assert(f->write_size == f->config_bytes && f->write_size <= sizeof(f->config));
+            assert(f->write_position <= f->write_size);
+            memcpy(f->config, tx + 3, f->write_position);
+            f->header_pending = 0;
+            if (f->write_position == f->write_size) message(1, 0);
+            break;
+        case 0x25:
+            assert(!memcmp(f->config, format, sizeof(format)));
+            message(1, f->config_bytes); memcpy(f->payload, f->config, f->config_bytes); break;
         default: assert(!"unexpected command");
         }
         return 0;
@@ -55,11 +79,11 @@ static int xfer(void *cookie, const uint8_t *tx, uint8_t *rx, size_t bytes)
     }
     return 0;
 }
-static void delay_ms(void *cookie, unsigned ms) { (void)cookie; assert(ms <= 5); }
+static void delay_ms(void *cookie, unsigned ms) { (void)cookie; assert(ms <= 5 || ms == 20); }
 static int attention(void *cookie) { return ((FAKE *)cookie)->attention; }
 static void setup(void)
 {
-    memset(&fake, 0, sizeof(fake)); fake.attention = 1;
+    memset(&fake, 0, sizeof(fake)); fake.attention = 1; fake.config_bytes = 256; fake.max_write = 512;
     DTC_IO io = {&fake, xfer, delay_ms, attention};
     assert(DtcInitialize(&ctx, &io) == DTC_OK && ctx.ready);
     assert(ctx.max_x == 1200 && ctx.max_y == 2670 && ctx.max_contacts == 10);
@@ -93,6 +117,42 @@ static void decode_tests(void)
 int main(void)
 {
     setup(); decode_tests();
+    const unsigned sizes[] = {512, 1024, DTC_CONFIG_BYTES};
+    const unsigned limits[] = {7, 512, 1024, 0};
+    DTC_IO io = {&fake, xfer, delay_ms, attention};
+    for (unsigned i = 0; i < sizeof(sizes)/sizeof(sizes[0]); i++) {
+        for (unsigned j = 0; j < sizeof(limits)/sizeof(limits[0]); j++) {
+            memset(&fake, 0, sizeof(fake)); fake.attention = 1;
+            fake.config_bytes = sizes[i]; fake.max_write = limits[j];
+            assert(DtcInitialize(&ctx, &io) == DTC_OK && ctx.ready && ctx.init_stage == 10);
+            assert(!memcmp(fake.config, format, sizeof(format)) && fake.write_position == sizes[i]);
+            for (unsigned k = sizeof(format); k < sizes[i]; k++) assert(fake.config[k] == 0);
+            assert(fake.writes == 7 + fake.continuations);
+        }
+    }
+    memset(&fake, 0, sizeof(fake)); fake.attention = 1; fake.config_bytes = 512; fake.max_write = 512;
+    fake.continuation_fail = 1;
+    assert(DtcInitialize(&ctx, &io) == DTC_IO_ERROR && ctx.init_stage == 7 && !ctx.ready && fake.continuations == 1);
+    memset(&fake, 0, sizeof(fake)); fake.attention = 1; fake.config_bytes = 256; fake.max_write = 512; fake.app_booting = 2;
+    assert(DtcInitialize(&ctx, &io) == DTC_OK && ctx.ready && fake.writes == 9);
+    memset(&fake, 0, sizeof(fake)); fake.attention = 1; fake.config_bytes = 256; fake.max_write = 512; fake.app_booting = 10;
+    assert(DtcInitialize(&ctx, &io) == DTC_TIMEOUT && ctx.init_stage == 5 && !ctx.ready && fake.writes == 13);
+    const unsigned app_lengths[] = {38, 46, 48};
+    for (unsigned i = 0; i < sizeof(app_lengths)/sizeof(app_lengths[0]); i++) {
+        memset(&fake, 0, sizeof(fake)); fake.attention = 1; fake.config_bytes = 256; fake.max_write = 512;
+        fake.app_info_length = app_lengths[i];
+        assert(DtcInitialize(&ctx, &io) == DTC_OK && ctx.ready && ctx.max_contacts == 10);
+    }
+    memset(&fake, 0, sizeof(fake)); fake.attention = 1; fake.config_bytes = 256; fake.max_write = 512;
+    fake.app_info_length = 37;
+    assert(DtcInitialize(&ctx, &io) == DTC_UNSUPPORTED && ctx.init_stage == 5 && !ctx.ready);
+    setup(); unsigned before = fake.writes;
+    ctx.max_write = 2;
+    assert(DtcCommand(&ctx, 0x26, format, sizeof(format)) == DTC_UNSUPPORTED && fake.writes == before);
+    ctx.max_write = 512;
+    assert(DtcCommand(&ctx, 0x26, format, DTC_CONFIG_BYTES+1) == DTC_UNSUPPORTED && fake.writes == before);
+    assert(DtcCommand(&ctx, 1, format, sizeof(format)) == DTC_UNSUPPORTED && fake.writes == before);
+    setup();
     unsigned writes = fake.writes;
     for (unsigned command = 0x10; command <= 0x1f; command++) assert(DtcCommand(&ctx, (uint8_t)command, NULL, 0) == DTC_UNSUPPORTED);
     assert(fake.writes == writes);
@@ -102,6 +162,6 @@ int main(void)
     message(0x11, 3); fake.payload[3] = 0; assert(DtcRead(&ctx) == DTC_PROTOCOL_ERROR);
     fake.fail = 1; assert(DtcRead(&ctx) == DTC_IO_ERROR); fake.fail = 0;
     fake.attention = 0; assert(DtcCommand(&ctx, 0x20, NULL, 0) == DTC_TIMEOUT);
-    puts("TCM tests passed: v1 initialization, standard format, ten fingers and explicit lifts, bounds, continued reads, bad padding, I/O/timeouts, flash-command rejection");
+    puts("TCM tests passed: v1 initialization, standard format, ten fingers and explicit lifts, bounds, continued reads, bad padding, I/O/timeouts, flash-command rejection, bounded large configuration writes, continuation failure and app boot readiness");
     return 0;
 }

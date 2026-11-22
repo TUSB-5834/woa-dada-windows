@@ -6,6 +6,7 @@
 
 #define DTC_CONTACTS 10u
 #define DTC_MESSAGE_BYTES 16384u
+#define DTC_CONFIG_BYTES 4096u
 #define DTC_REPORT_ID 0x54u
 #define DTC_OK 0
 #define DTC_EMPTY 1
@@ -29,9 +30,9 @@ typedef struct {
 typedef struct {
     DTC_IO io;
     uint8_t payload[DTC_MESSAGE_BYTES + 1];
-    uint16_t length, max_x, max_y, max_write, config_size, active;
+    uint16_t length, max_x, max_y, max_write, config_size, active, app_status;
     uint16_t previous_x[DTC_CONTACTS], previous_y[DTC_CONTACTS];
-    uint8_t code, last_command, max_contacts, ready;
+    uint8_t code, last_command, max_contacts, ready, init_stage;
     uint32_t messages, frames, invalid_frames, build_id;
     char part_number[17];
 } DTC_CONTEXT;
