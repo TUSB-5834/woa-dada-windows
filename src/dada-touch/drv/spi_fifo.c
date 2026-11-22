@@ -16,10 +16,21 @@
 #define ERROR_MASK ((3u << 24) | (3u << 28) | 0xeu)
 static const uint32_t registers[] = {0x20,0x24,0x28,0x48,0x7c,0x224,0x22c,0x230,
     0x24c,0x250,0x254,0x258,0x25c,0x260,0x264,0x268,0x284,0x288,0x614,
-    0x80c,0x810,0x814,0xe18,0xe1c,0xe30};
+    0x80c,0x810,0x814,0xe18,0xe1c,0xe30,0x644,0xc48,0xd48,0x2008};
+_Static_assert(sizeof(registers) == sizeof(((DSF_CONTEXT *)0)->saved), "Register save array mismatch");
 
 static uint32_t rd(DSF_CONTEXT *c, uint32_t off) { return c->io.read(c->io.cookie, off); }
 static void wr(DSF_CONTEXT *c, uint32_t off, uint32_t val) { c->io.write(c->io.cookie, off, val); }
+static void snapshot(DSF_CONTEXT *c)
+{
+    /* Capture before cancel/restore; never consume RX FIFO data here. */
+    c->interface_disabled = rd(c, 0x64); c->fifo_control = rd(c, 0x2008);
+    c->status = rd(c, STATUS); c->tx_status = rd(c, TX_STATUS); c->command = rd(c, CMD);
+    c->command_error = rd(c, 0x624); c->firmware_error = rd(c, 0x628);
+    c->clock_control = rd(c, 0x60); c->master_clock = rd(c, 0x48);
+    c->dma_mode = rd(c, 0x258); c->ios = rd(c, 0x908);
+    c->firmware_revision = rd(c, 0x68); c->clock_gate = rd(c, 0x28); c->output_control = rd(c, 0x24);
+}
 static int cancel(DSF_CONTEXT *c)
 {
     if (!(rd(c, STATUS) & 1u)) return DSF_OK;
@@ -40,6 +51,7 @@ int DsfStart(DSF_CONTEXT *c, const DSF_IO *io, unsigned divider)
     memset(c, 0, sizeof(*c)); c->io = *io;
     uint32_t version = rd(c, 0x68), tx = rd(c, 0xe24), rx = rd(c, 0xe28);
     c->interface_disabled = rd(c, 0x64);
+    c->initial_interface_disabled = c->interface_disabled;
     c->tx_depth = (tx >> 16) & 255u; c->rx_depth = (rx >> 16) & 255u;
     if (version == UINT32_MAX || ((version >> 8) & 255u) != 1 ||
         ((tx >> 24) & 63u) != 32 || ((rx >> 24) & 63u) != 32 ||
@@ -51,7 +63,10 @@ int DsfStart(DSF_CONTEXT *c, const DSF_IO *io, unsigned divider)
     }
     c->saved_valid = 1;
     wr(c, 0xe18, 0); /* No GSI events; the CPU services the FIFO. */
-    wr(c, 0xe1c, 0); /* Do not raise a GIC IRQ from this polling driver. */
+    /* Match Linux FIFO routing, but mask each source: raw status is polled
+     * and this ACPI device has no GIC interrupt resource. */
+    wr(c, 0x614, 0); wr(c, 0x644, 0); wr(c, 0xc48, 0); wr(c, 0xd48, 0);
+    wr(c, 0xe1c, 15);
     wr(c, 0xe30, c->saved[24] | 15u);
     wr(c, IRQ_CLEAR, 0xffffffffu);
     wr(c, 0x648, 0xffffffffu); wr(c, 0xc44, 0xffffffffu); wr(c, 0xd44, 0xffffffffu);
@@ -63,8 +78,13 @@ int DsfStart(DSF_CONTEXT *c, const DSF_IO *io, unsigned divider)
     wr(c, 0x284, 0x7f8fe); wr(c, 0x288, 0xffefe); wr(c, 0x254, 0); wr(c, 0x268, 4);
     wr(c, 0x7c, 0); wr(c, 0x48, (divider << 4) | 1u);
     wr(c, 0x80c, 1); wr(c, 0x810, 1); wr(c, 0x814, c->rx_depth - 2);
-    wr(c, 0x614, 0x7f00007fu); /* Raw status is polled; no GIC handler needed. */
-    if (rd(c, 0x258) & 1u) { c->reason = 3; return DSF_IO_ERROR; }
+    /* Linux's firmware configuration clears the writable FIFO-disable bit.
+     * Changing DMA_MODE alone can leave the FIFO interface disabled. */
+    wr(c, 0x2008, c->saved[28] & ~1u);
+    snapshot(c);
+    if (c->interface_disabled == UINT32_MAX || c->fifo_control == UINT32_MAX ||
+        (c->interface_disabled & 1u) || (c->fifo_control & 1u)) { c->reason = 8; return DSF_IO_ERROR; }
+    if (c->dma_mode & 1u) { c->reason = 3; return DSF_IO_ERROR; }
     c->ready = 1; return DSF_OK;
 }
 
@@ -112,6 +132,7 @@ int DsfTransfer(DSF_CONTEXT *c, const uint8_t *tx, uint8_t *rx, size_t bytes)
     }
     if (result == DSF_TIMEOUT) c->reason = 6;
 done:
+    snapshot(c);
     if (result != DSF_OK && cancel(c) != DSF_OK) return DSF_BUSY;
     wr(c, IRQ_CLEAR, 0xffffffffu);
     return result;

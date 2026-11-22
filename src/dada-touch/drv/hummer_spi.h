@@ -4,6 +4,7 @@
 #include <ntddk.h>
 #include <wdf.h>
 #include "spi_fifo.h"
+#include "smmu_snapshot.h"
 
 #define HSP_TRE_BYTES   16u
 #define HSP_CH_ELEMS    64u
@@ -42,6 +43,7 @@ typedef struct _HSP_CTX
     BOOLEAN Ready;
     BOOLEAN FifoMode;
     DSF_CONTEXT Fifo;
+    DSS_SNAPSHOT SmmuSnapshot;
 
     ULONG  TxWp;
     ULONG  RxWp;
@@ -83,6 +85,7 @@ HspInit (
     );
 NTSTATUS HspInitFifo(PHSP_CTX Ctx, WDFDEVICE Device, PUCHAR Se, PUCHAR Gcc);
 NTSTATUS HspStartFifo(PHSP_CTX Ctx);
+VOID HspSnapshotSmmu(PHSP_CTX Ctx, PUCHAR Smmu);
 
 NTSTATUS
 HspDeinit (

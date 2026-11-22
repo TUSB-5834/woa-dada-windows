@@ -506,6 +506,17 @@ NTSTATUS HspConfigureSmmu(PHSP_CTX Ctx) {
 static uint32_t fifo_read(void *cookie, uint32_t offset) { return HspSeRd(cookie, offset); }
 static void fifo_write(void *cookie, uint32_t offset, uint32_t value) { HspSeWr(cookie, offset, value); }
 static void fifo_delay(void *cookie, unsigned microseconds) { UNREFERENCED_PARAMETER(cookie); HspWaitUs(microseconds); }
+static uint32_t smmu_read(void *cookie, uint32_t offset) { return HspRd(cookie, offset); }
+VOID HspSnapshotSmmu(PHSP_CTX Ctx, PUCHAR Smmu)
+{
+    PLATFORM_LOCK_GUARD guard = {0};
+    NTSTATUS status = PlatformLockAcquire(&guard, TRUE);
+    if (status == STATUS_SUCCESS) {
+        __try { DssRead(&Ctx->SmmuSnapshot, Smmu, smmu_read); }
+        __finally { status = PlatformLockRelease(&guard); }
+    }
+    Ctx->SmmuSnapshot.status = (ULONG)status;
+}
 NTSTATUS HspInitFifo(PHSP_CTX Ctx, WDFDEVICE Device, PUCHAR Se, PUCHAR Gcc)
 {
     if (!Ctx || !Device || !Se || !Gcc) return STATUS_INVALID_PARAMETER;

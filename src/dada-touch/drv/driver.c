@@ -240,6 +240,7 @@ NTSTATUS DadaStart(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
     if (!NT_SUCCESS(status)) goto done;
     d->snapshot.stage = 3;
     status = HspClocksOn(&d->spi); if (!NT_SUCCESS(status)) goto done;
+    HspSnapshotSmmu(&d->spi, d->mapped[6]); /* Read only, even in FIFO mode. */
     /* Do not run transfers against an unloaded or non-SPI serial-engine image. */
     if (((READ_REGISTER_ULONG((PULONG)((PUCHAR)d->mapped[0] + 0x68)) >> 8) & 0xffu) != 1) {
         status = STATUS_DEVICE_CONFIGURATION_ERROR; goto done;
@@ -385,6 +386,14 @@ VOID DadaSnapshot(WDFQUEUE queue, WDFREQUEST request, size_t output, size_t inpu
         result->fifo_reason = d->spi.Fifo.reason; result->fifo_irq = d->spi.Fifo.last_irq;
         result->fifo_rx_status = d->spi.Fifo.last_rx; result->fifo_tx_bytes = d->spi.Fifo.tx_bytes;
         result->fifo_rx_bytes = d->spi.Fifo.rx_bytes;
+        result->fifo_initial_disabled = d->spi.Fifo.initial_interface_disabled;
+        result->fifo_control = d->spi.Fifo.fifo_control; result->geni_status = d->spi.Fifo.status;
+        result->fifo_tx_status = d->spi.Fifo.tx_status; result->geni_command = d->spi.Fifo.command;
+        result->geni_command_error = d->spi.Fifo.command_error; result->geni_firmware_error = d->spi.Fifo.firmware_error;
+        result->geni_clock_control = d->spi.Fifo.clock_control; result->geni_master_clock = d->spi.Fifo.master_clock;
+        result->geni_dma_mode = d->spi.Fifo.dma_mode; result->geni_ios = d->spi.Fifo.ios;
+        result->geni_firmware_revision = d->spi.Fifo.firmware_revision; result->geni_clock_gate = d->spi.Fifo.clock_gate;
+        result->geni_output_control = d->spi.Fifo.output_control; result->smmu = d->spi.SmmuSnapshot;
         WdfWaitLockRelease(d->lock); WdfRequestSetInformation(request, sizeof(*result));
     }
     WdfRequestComplete(request, status);

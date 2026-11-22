@@ -3,7 +3,7 @@
 #include <windows.h>
 #include "drv/public.h"
 
-static char buffer[2048];
+static char buffer[4096];
 static DADA_TOUCH_SNAPSHOT snapshot;
 static unsigned used;
 static void text(const char *s) { while (*s && used < sizeof(buffer)) buffer[used++] = *s++; }
@@ -28,7 +28,7 @@ void mainCRTStartup(void)
                              &snapshot, sizeof(snapshot), &bytes, NULL)) error = GetLastError();
         CloseHandle(device);
     }
-    text("{\"collectorVersion\":2");
+    text("{\"collectorVersion\":"); number(DADA_TOUCH_SNAPSHOT_VERSION);
     if (!error && (bytes != sizeof(snapshot) || snapshot.size != sizeof(snapshot) || snapshot.version != DADA_TOUCH_SNAPSHOT_VERSION))
         error = ERROR_INVALID_DATA;
     field("error", error);
@@ -46,6 +46,24 @@ void mainCRTStartup(void)
         field("fifoReason", snapshot.fifo_reason); field("fifoIrq", snapshot.fifo_irq);
         field("fifoRxStatus", snapshot.fifo_rx_status); field("fifoTxBytes", snapshot.fifo_tx_bytes);
         field("fifoRxBytes", snapshot.fifo_rx_bytes);
+        field("fifoInitialDisabled", snapshot.fifo_initial_disabled); field("fifoControl", snapshot.fifo_control);
+        field("geniStatus", snapshot.geni_status); field("fifoTxStatus", snapshot.fifo_tx_status);
+        field("geniCommand", snapshot.geni_command); field("geniCommandError", snapshot.geni_command_error);
+        field("geniFirmwareError", snapshot.geni_firmware_error); field("geniClockControl", snapshot.geni_clock_control);
+        field("geniMasterClock", snapshot.geni_master_clock); field("geniDmaMode", snapshot.geni_dma_mode);
+        field("geniIos", snapshot.geni_ios); field("geniFirmwareRevision", snapshot.geni_firmware_revision);
+        field("geniClockGate", snapshot.geni_clock_gate); field("geniOutputControl", snapshot.geni_output_control);
+        field("smmuSnapshotStatus", snapshot.smmu.status); field("smmuIdr0", snapshot.smmu.idr0);
+        field("smmuIdr1", snapshot.smmu.idr1); field("smmuIdr2", snapshot.smmu.idr2);
+        field("smmuDmaGuardReason", snapshot.smmu.dma_guard_reason); field("smmuFreeSlots", snapshot.smmu.free_slots);
+        const char *names[3][4] = {{"ufsSlot", "ufsSmr", "ufsS2cr", "ufsMatches"},
+                                  {"gpiSlot", "gpiSmr", "gpiS2cr", "gpiMatches"},
+                                  {"qupSlot", "qupSmr", "qupS2cr", "qupMatches"}};
+        for (unsigned i = 0; i < 3; i++) {
+            DSS_STREAM *s = &snapshot.smmu.stream[i];
+            field(names[i][0], s->slot); field(names[i][1], s->smr);
+            field(names[i][2], s->s2cr); field(names[i][3], s->matches);
+        }
         text(",\"partNumber\":\"");
         for (unsigned i = 0; i < sizeof(snapshot.part_number) && snapshot.part_number[i]; i++) {
             char c = snapshot.part_number[i];

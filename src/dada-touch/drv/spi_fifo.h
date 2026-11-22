@@ -11,9 +11,12 @@ typedef struct {
 } DSF_IO;
 typedef struct {
     DSF_IO io;
-    uint32_t saved[25];
+    uint32_t saved[29];
     uint32_t tx_depth, rx_depth, interface_disabled, reason, last_irq, last_rx;
     uint32_t tx_bytes, rx_bytes;
+    uint32_t initial_interface_disabled, fifo_control, status, tx_status, command;
+    uint32_t command_error, firmware_error, clock_control, master_clock;
+    uint32_t dma_mode, ios, firmware_revision, clock_gate, output_control;
     int saved_valid, ready, uncertain;
 } DSF_CONTEXT;
 enum { DSF_OK = 0, DSF_BAD_CONFIG = -1, DSF_BUSY = -2, DSF_IO_ERROR = -3, DSF_TIMEOUT = -4 };

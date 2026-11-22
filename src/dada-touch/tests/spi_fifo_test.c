@@ -7,12 +7,13 @@
 typedef struct {
     uint32_t regs[0x1000], tx[256], rx[256];
     unsigned tx_read, tx_write, rx_read, rx_write, sent, bytes, active;
-    unsigned error, stall, cancel_fail, cancels, writes;
+    unsigned error, stall, cancel_fail, cancels, writes, fifo_locked, commands;
 } FAKE;
 static FAKE fake;
 static void step(FAKE *f)
 {
-    if (!f->active || f->stall || f->error || f->tx_read == f->tx_write || f->rx_write - f->rx_read >= 16) return;
+    if (!f->active || f->stall || f->error || (f->regs[0x2008/4] & 1u) ||
+        f->tx_read == f->tx_write || f->rx_write - f->rx_read >= 16) return;
     uint32_t data = f->tx[f->tx_read++ % 256];
     f->rx[f->rx_write++ % 256] = data ^ 0xa5a5a5a5u;
     unsigned left = f->bytes - f->sent; f->sent += left < 4 ? left : 4;
@@ -22,6 +23,7 @@ static uint32_t read_reg(void *cookie, uint32_t off)
 {
     FAKE *f = cookie; assert(off < 0x4000 && off % 4 == 0);
     if (off == 0x40) return f->active;
+    if (off == 0x64) return f->regs[0x2008/4]; /* Read-only alias of FIFO configuration. */
     if (off == 0x610) { step(f); return f->error && f->active ? 4 : f->regs[off/4]; }
     if (off == 0x800) return f->tx_write - f->tx_read;
     if (off == 0x804) {
@@ -40,7 +42,11 @@ static void write_reg(void *cookie, uint32_t off, uint32_t value)
         if (!f->cancel_fail) { f->active = 0; f->tx_read = f->tx_write; f->rx_read = f->rx_write; }
         return;
     }
-    if (off == 0x600) { assert(value == (3u << 27)); f->active = 1; f->bytes = f->regs[0x26c/4]; f->sent = 0; return; }
+    if (off == 0x600) {
+        assert(value == (3u << 27)); f->commands++; f->regs[off/4] = value;
+        f->active = 1; f->bytes = f->regs[0x26c/4]; f->sent = 0; return;
+    }
+    if (off == 0x2008 && f->fifo_locked) return;
     if (off == 0x700) { assert(f->tx_write - f->tx_read < 16); f->tx[f->tx_write++ % 256] = value; return; }
     f->regs[off/4] = value;
 }
@@ -49,11 +55,13 @@ static void setup(DSF_CONTEXT *context)
 {
     memset(&fake, 0, sizeof(fake)); fake.regs[0x68/4] = 0x100;
     fake.regs[0xe24/4] = fake.regs[0xe28/4] = (32u << 24) | (16u << 16);
-    fake.regs[0x64/4] = 1; /* Linux permits FIFO fallback on a GPI-preferred SE. */
+    fake.regs[0x2008/4] = 0xa5; /* Preserve unrelated bits while enabling FIFO. */
     fake.regs[0xe18/4] = 15;
     DSF_IO io = {&fake, read_reg, write_reg, delay};
     assert(DsfStart(context, &io, 2) == DSF_OK);
-    assert(fake.regs[0x258/4] == 0 && fake.regs[0xe18/4] == 0 && fake.regs[0xe1c/4] == 0);
+    assert(fake.regs[0x258/4] == 0 && fake.regs[0xe18/4] == 0 && fake.regs[0xe1c/4] == 15);
+    assert(fake.regs[0x2008/4] == 0xa4 && context->initial_interface_disabled == 0xa5 && context->interface_disabled == 0xa4);
+    assert(fake.regs[0x614/4] == 0 && fake.regs[0x644/4] == 0 && fake.regs[0xc48/4] == 0 && fake.regs[0xd48/4] == 0);
     assert(fake.regs[0x260/4] == 0x7f8fe && fake.regs[0x264/4] == 0xffefe);
 }
 int main(void)
@@ -65,7 +73,7 @@ int main(void)
         assert(DsfTransfer(&context, tx, rx, bytes) == DSF_OK);
         for (unsigned i = 0; i < bytes; i++) assert(rx[i] == (uint8_t)(tx[i] ^ 0xa5));
         assert(context.tx_bytes == bytes && context.rx_bytes == bytes);
-        assert(DsfStop(&context) == DSF_OK && fake.regs[0xe18/4] == 15);
+        assert(DsfStop(&context) == DSF_OK && fake.regs[0xe18/4] == 15 && fake.regs[0x2008/4] == 0xa5);
     }
     setup(&context); assert(DsfTransfer(&context, tx, rx, 1024) == DSF_OK);
     for (unsigned i = 0; i < 1024; i++) assert(rx[i] == (uint8_t)(tx[i] ^ 0xa5));
@@ -75,10 +83,17 @@ int main(void)
     assert(DsfTransfer(&context, tx, rx, 4) == DSF_IO_ERROR && fake.cancels == 1 && !fake.active);
     setup(&context); fake.stall = 1;
     assert(DsfTransfer(&context, tx, rx, 4) == DSF_TIMEOUT && fake.cancels == 1);
+    assert(context.status == 1 && context.tx_status == 1 && context.command == (3u << 27));
+    assert(DsfStop(&context) == DSF_OK && fake.regs[0x2008/4] == 0xa5);
+    setup(&context); assert(DsfStop(&context) == DSF_OK); fake.fifo_locked = 1;
+    DSF_IO io = {&fake, read_reg, write_reg, delay};
+    assert(DsfStart(&context, &io, 2) == DSF_IO_ERROR && context.reason == 8);
+    assert(context.interface_disabled == 0xa5 && fake.commands == 0);
+    assert(DsfStop(&context) == DSF_OK && fake.regs[0xe18/4] == 15);
     setup(&context); fake.stall = fake.cancel_fail = 1;
     assert(DsfTransfer(&context, tx, rx, 4) == DSF_BUSY && context.uncertain && fake.cancels == 2);
     setup(&context); fake.regs[0x68/4] = 0x200;
-    DSF_IO io = {&fake, read_reg, write_reg, delay}; unsigned writes = fake.writes;
+    unsigned writes = fake.writes;
     assert(DsfStart(&context, &io, 2) == DSF_BAD_CONFIG && fake.writes == writes);
-    puts("FIFO tests passed: packing, duplex and partial tails, 1024-byte boundary, errors, timeouts/cancel/abort, state restoration and unsupported protocol");
+    puts("FIFO tests passed: packing, partial tails, boundaries, cancel/abort, disable-bit readback, blocked configuration, masked IRQ sources and pre-cancel diagnostics");
 }

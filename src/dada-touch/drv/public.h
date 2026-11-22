@@ -2,8 +2,9 @@
 #ifndef DADA_TOUCH_PUBLIC_H
 #define DADA_TOUCH_PUBLIC_H
 #include <stdint.h>
+#include "smmu_snapshot.h"
 #define DADA_TOUCH_SNAPSHOT_IOCTL 0x00222000u
-#define DADA_TOUCH_SNAPSHOT_VERSION 2u
+#define DADA_TOUCH_SNAPSHOT_VERSION 3u
 typedef struct {
     uint32_t size, version, stage, last_status, ready;
     uint32_t gpi_instance, source_clock_hz, spi_divider;
@@ -13,5 +14,10 @@ typedef struct {
     char part_number[20];
     uint32_t transport, fifo_disabled, tx_depth, rx_depth, fifo_reason;
     uint32_t fifo_irq, fifo_rx_status, fifo_tx_bytes, fifo_rx_bytes;
+    uint32_t fifo_initial_disabled, fifo_control, geni_status, fifo_tx_status, geni_command;
+    uint32_t geni_command_error, geni_firmware_error, geni_clock_control, geni_master_clock;
+    uint32_t geni_dma_mode, geni_ios, geni_firmware_revision, geni_clock_gate, geni_output_control;
+    DSS_SNAPSHOT smmu;
 } DADA_TOUCH_SNAPSHOT;
+_Static_assert(sizeof(DADA_TOUCH_SNAPSHOT) == 260, "Status ABI changed");
 #endif
