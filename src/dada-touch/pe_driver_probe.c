@@ -12,6 +12,7 @@ static void text(const char *s)
     DWORD bytes = 0, written;
     while (s[bytes]) bytes++;
     WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), s, bytes, &written, NULL);
+    FlushFileBuffers(GetStdHandle(STD_OUTPUT_HANDLE));
 }
 static void hex(ULONG value)
 {

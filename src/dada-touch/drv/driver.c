@@ -55,7 +55,7 @@ typedef struct {
     WDFTIMER poll;
     WDFWAITLOCK lock;
     WDFDEVICE diagnostic;
-    PVOID mapped[8];
+    PVOID mapped[9];
     ULONG mapped_count;
     HSP_CTX spi;
     HRPMH rpmh;
@@ -115,8 +115,8 @@ static NTSTATUS create_diagnostic(WDFDRIVER driver, WDFDEVICE target)
 }
 
 static const ULONG Bases[] = {0x00a88000,0x00a14000,0x0f128000,0x00100000,
-                             0x16520000,0x81c60000,0x15000000,0x0f1a1000};
-static const ULONG Sizes[] = {0x4000,0x10000,0x4000,0x60000,0x10000,0x20000,0x1000,0x2000};
+                             0x16520000,0x81c60000,0x15000000,0x0f1a1000,0x15001000};
+static const ULONG Sizes[] = {0x4000,0x10000,0x4000,0x60000,0x10000,0x20000,0x1000,0x2000,0x1ff000};
 
 static NTSTATUS copy_report(WDFREQUEST request, const VOID *source, size_t bytes)
 {
@@ -194,7 +194,7 @@ NTSTATUS DadaPrepare(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST resources)
     if (found != RTL_NUMBER_OF(Bases)) return STATUS_DEVICE_CONFIGURATION_ERROR;
     for (ULONG i = 0; i < found; i++) {
         PHYSICAL_ADDRESS address; address.QuadPart = Bases[i];
-        d->mapped[i] = MmMapIoSpaceEx(address, Sizes[i], (i == 5 ? PAGE_READONLY : PAGE_READWRITE) | PAGE_NOCACHE);
+        d->mapped[i] = MmMapIoSpaceEx(address, Sizes[i], (i == 5 || i == 8 ? PAGE_READONLY : PAGE_READWRITE) | PAGE_NOCACHE);
         if (!d->mapped[i]) {
             for (ULONG j = 0; j < i; j++) MmUnmapIoSpace(d->mapped[j], Sizes[j]);
             return STATUS_INSUFFICIENT_RESOURCES;
@@ -229,8 +229,11 @@ NTSTATUS DadaStart(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
     UNREFERENCED_PARAMETER(previous);
     DADA_CONTEXT *d = DadaContext(device);
     if (d->spi.CommandUncertain) return STATUS_SUCCESS;
-    NTSTATUS status = HspInitFifo(&d->spi, device, d->mapped[0], d->mapped[3]);
+    DadaTrace(70, STATUS_SUCCESS);
+    NTSTATUS status = HspInit(&d->spi, device, d->mapped[0], d->mapped[1], d->mapped[3], d->mapped[6]);
+    DadaTrace(71, status);
     if (!NT_SUCCESS(status)) goto done;
+    d->spi.SmmuContext = d->mapped[8];
     d->snapshot.stage = 2;
     status = HrpmhInit(&d->rpmh, d->mapped[4], d->mapped[5]);
     if (!NT_SUCCESS(status)) goto done;
@@ -239,8 +242,9 @@ NTSTATUS DadaStart(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
     status = HrpmhVoteLdo(&d->rpmh, 16, 3000);
     if (!NT_SUCCESS(status)) goto done;
     d->snapshot.stage = 3;
+    DadaTrace(72, STATUS_SUCCESS);
     status = HspClocksOn(&d->spi); if (!NT_SUCCESS(status)) goto done;
-    HspSnapshotSmmu(&d->spi, d->mapped[6]); /* Read only, even in FIFO mode. */
+    DadaTrace(73, STATUS_SUCCESS);
     /* Do not run transfers against an unloaded or non-SPI serial-engine image. */
     if (((READ_REGISTER_ULONG((PULONG)((PUCHAR)d->mapped[0] + 0x68)) >> 8) & 0xffu) != 1) {
         status = STATUS_DEVICE_CONFIGURATION_ERROR; goto done;
@@ -249,11 +253,16 @@ NTSTATUS DadaStart(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
     status = HspResetAndConfigurePins(&d->spi, d->mapped[2], d->mapped[7]);
     if (!NT_SUCCESS(status)) goto done;
     d->snapshot.stage = 5;
-    status = HspStartFifo(&d->spi); if (!NT_SUCCESS(status)) goto done;
+    DadaTrace(74, STATUS_SUCCESS);
+    status = HspConfigureSmmu(&d->spi); DadaTrace(75, status); if (!NT_SUCCESS(status)) goto done;
     d->snapshot.stage = 6;
+    DadaTrace(76, STATUS_SUCCESS);
+    status = HspStartDma(&d->spi); DadaTrace(77, status); if (!NT_SUCCESS(status)) goto done;
     d->snapshot.stage = 7;
+    DadaTrace(78, STATUS_SUCCESS);
     DTC_IO io = {d, transfer, delay, attention};
     int result = DtcInitialize(&d->tcm, &io);
+    DadaTrace(79, (ULONG)result);
     if (result != DTC_OK) { status = STATUS_DEVICE_PROTOCOL_ERROR; goto done; }
     WDF_TIMER_CONFIG timer; WDF_TIMER_CONFIG_INIT(&timer, DadaPoll); timer.AutomaticSerialization = FALSE;
     WDF_OBJECT_ATTRIBUTES attrs; WDF_OBJECT_ATTRIBUTES_INIT(&attrs);

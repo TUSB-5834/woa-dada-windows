@@ -1,4 +1,5 @@
 #include "hummer_spi.h"
+#include "entry_trace.h"
 #include "../../platform/lock.h"
 
 #define HSP_C_CONFIG            0x00u
@@ -405,131 +406,94 @@ VOID HspRestoreBoard(PHSP_CTX Ctx)
     }
 }
 
-static
-BOOLEAN
-HspSmmuMatch(ULONG Smr, ULONG StreamId)
+static uint32_t smmu_read(void *cookie, uint32_t offset)
 {
-    return (Smr & HSP_SMMU_SMR_VALID) != 0 &&
-        (((Smr ^ StreamId) & ~(Smr >> 16) & 0x7FFFu) == 0);
+    PHSP_CTX ctx = cookie;
+    DadaTrace(100, offset);
+    ULONG value = offset < 0x1000 ? HspRd(ctx->Smmu, offset) : HspRd(ctx->SmmuContext, offset - 0x1000);
+    DadaTrace(101, value);
+    return value;
 }
 
-static
-NTSTATUS
-HspConfigureSmmuLocked (_Inout_ PHSP_CTX Ctx)
+static NTSTATUS HspConfigureSmmuLocked(PHSP_CTX Ctx)
 {
-    ULONG Count, Slot, Index, Stream[2] = { HSP_GPI_STREAM_ID, HSP_QUP_STREAM_ID };
-    ULONG FoundUfs = MAXULONG, FreeSlot[2] = { MAXULONG, MAXULONG };
-    ULONG FreeCount = 0, Needed = 0;
-    ULONG UfsS2cr = 0;
-    ULONG ExistingSlot[2] = { MAXULONG, MAXULONG };
-    ULONG ExistingS2cr[2] = { 0, 0 };
-    ULONG Id;
-
-    if (Ctx == NULL || Ctx->Smmu == NULL) return STATUS_INVALID_PARAMETER;
-    Count = HspRd(Ctx->Smmu, HSP_SMMU_IDR0) & 0xFFu;
-    Id = HspRd(Ctx->Smmu, HSP_SMMU_IDR0);
-    if (Id == MAXULONG || Count == 0 || Count > HSP_SMMU_MAX_SMR) return STATUS_DEVICE_CONFIGURATION_ERROR;
-    for (Slot = 0; Slot < Count; Slot++) {
-        ULONG Smr = HspRd(Ctx->Smmu, HSP_SMMU_SMR(Slot));
-        if (Smr == MAXULONG) return STATUS_IO_DEVICE_ERROR;
-        if (HspSmmuMatch(Smr, HSP_UFS_STREAM_ID)) {
-            FoundUfs = Slot;
-            UfsS2cr = HspRd(Ctx->Smmu, HSP_SMMU_S2CR(Slot));
-            /* Physical DMA requires the firmware's established bypass path.
-             * A translating UFS context cannot safely serve another device. */
-            if (UfsS2cr == MAXULONG || (UfsS2cr & HSP_SMMU_TYPE_MASK) != HSP_SMMU_TYPE_BYPASS) return STATUS_DEVICE_CONFIGURATION_ERROR;
-        }
-        if ((Smr & HSP_SMMU_SMR_VALID) == 0 && Slot < HSP_SMMU_ALLOC_LIMIT) {
-            if (FreeCount < RTL_NUMBER_OF(FreeSlot)) FreeSlot[FreeCount++] = Slot;
-        }
-        for (Index = 0; Index < 2; Index++) {
-            if (HspSmmuMatch(Smr, Stream[Index])) {
-                ExistingSlot[Index] = Slot;
-                ExistingS2cr[Index] = HspRd(Ctx->Smmu, HSP_SMMU_S2CR(Slot));
-                if (ExistingS2cr[Index] == MAXULONG || (ExistingS2cr[Index] & HSP_SMMU_TYPE_MASK) != HSP_SMMU_TYPE_BYPASS) return STATUS_DEVICE_CONFIGURATION_ERROR;
-            }
-        }
+    ULONG Stream[2] = {HSP_GPI_STREAM_ID, HSP_QUP_STREAM_ID};
+    ULONG Needed = 0;
+    if (!Ctx || !Ctx->Smmu || !Ctx->SmmuContext || Ctx->SmmuReady) return STATUS_INVALID_DEVICE_STATE;
+    DssRead(&Ctx->SmmuSnapshot, Ctx, smmu_read, 0x200000);
+    if (Ctx->SmmuSnapshot.dma_guard_reason) return STATUS_DEVICE_CONFIGURATION_ERROR;
+    ULONG UfsS2cr = Ctx->SmmuSnapshot.stream[0].s2cr;
+    Ctx->SmmuAppliedS2cr = UfsS2cr;
+    for (ULONG index = 0; index < 2; index++) {
+        DSS_STREAM *t = &Ctx->SmmuSnapshot.stream[index + 1];
+        Ctx->SmmuSlot[index] = t->matches ? t->slot : Ctx->SmmuSnapshot.first_free[Needed++];
     }
-    Ctx->SmmuSlot[0] = ExistingSlot[0];
-    Ctx->SmmuSlot[1] = ExistingSlot[1];
-    if (FoundUfs == MAXULONG) return STATUS_NOT_FOUND;
-    for (Index = 0; Index < 2; Index++) {
-        if (ExistingSlot[Index] != MAXULONG && ExistingS2cr[Index] != UfsS2cr) return STATUS_DEVICE_CONFIGURATION_ERROR;
-        if (ExistingSlot[Index] == MAXULONG) {
-            if (Needed >= FreeCount) return STATUS_INSUFFICIENT_RESOURCES;
-            Ctx->SmmuSlot[Index] = FreeSlot[Needed++];
-        }
-    }
-    if (Ctx->SmmuReady) return STATUS_INVALID_DEVICE_STATE;
-
-    for (Index = 0; Index < 2; Index++) {
-        if (ExistingSlot[Index] != MAXULONG) continue;
-        Slot = Ctx->SmmuSlot[Index];
-        Ctx->SmmuSavedSmr[Index] = HspRd(Ctx->Smmu, HSP_SMMU_SMR(Slot));
-        Ctx->SmmuSavedS2cr[Index] = HspRd(Ctx->Smmu, HSP_SMMU_S2CR(Slot));
-        if ((Ctx->SmmuSavedSmr[Index] & HSP_SMMU_SMR_VALID) != 0 || Ctx->SmmuSavedS2cr[Index] == MAXULONG) goto rollback;
-        Ctx->SmmuSlot[Index] = Slot;
-        Ctx->SmmuChanged[Index] = TRUE;
-        HspWr(Ctx->Smmu, HSP_SMMU_S2CR(Slot), UfsS2cr);
-        if (HspRd(Ctx->Smmu, HSP_SMMU_S2CR(Slot)) != UfsS2cr) goto rollback;
-        HspWr(Ctx->Smmu, HSP_SMMU_SMR(Slot), HSP_SMMU_SMR_VALID | Stream[Index]);
-        if (HspRd(Ctx->Smmu, HSP_SMMU_SMR(Slot)) != (HSP_SMMU_SMR_VALID | Stream[Index])) goto rollback;
+    /* Verify the established route still matches the snapshot before writing
+     * only previously invalid GPI/QUP slots. UFS and context banks stay intact. */
+    if (HspRd(Ctx->Smmu, HSP_SMMU_S2CR(Ctx->SmmuSnapshot.stream[0].slot)) != UfsS2cr)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    for (ULONG index = 0; index < 2; index++) {
+        if (Ctx->SmmuSnapshot.stream[index + 1].matches) continue;
+        ULONG slot = Ctx->SmmuSlot[index];
+        if (slot >= 128) goto rollback;
+        Ctx->SmmuSavedSmr[index] = HspRd(Ctx->Smmu, HSP_SMMU_SMR(slot));
+        Ctx->SmmuSavedS2cr[index] = HspRd(Ctx->Smmu, HSP_SMMU_S2CR(slot));
+        if ((Ctx->SmmuSavedSmr[index] & HSP_SMMU_SMR_VALID) || Ctx->SmmuSavedS2cr[index] == MAXULONG) goto rollback;
+        Ctx->SmmuChanged[index] = TRUE;
+        HspWr(Ctx->Smmu, HSP_SMMU_S2CR(slot), UfsS2cr);
+        if (HspRd(Ctx->Smmu, HSP_SMMU_S2CR(slot)) != UfsS2cr) goto rollback;
+        HspWr(Ctx->Smmu, HSP_SMMU_SMR(slot), HSP_SMMU_SMR_VALID | Stream[index]);
+        if (HspRd(Ctx->Smmu, HSP_SMMU_SMR(slot)) != (HSP_SMMU_SMR_VALID | Stream[index])) goto rollback;
     }
     Ctx->SmmuReady = TRUE;
     return STATUS_SUCCESS;
-
 rollback:
-    for (Index = 2; Index > 0; Index--) {
-        ULONG Item = Index - 1;
-        if (!Ctx->SmmuChanged[Item]) continue;
-        Slot = Ctx->SmmuSlot[Item];
-        HspWr(Ctx->Smmu, HSP_SMMU_SMR(Slot), Ctx->SmmuSavedSmr[Item]);
-        HspWr(Ctx->Smmu, HSP_SMMU_S2CR(Slot), Ctx->SmmuSavedS2cr[Item]);
-        if (HspRd(Ctx->Smmu, HSP_SMMU_SMR(Slot)) != Ctx->SmmuSavedSmr[Item] ||
-            HspRd(Ctx->Smmu, HSP_SMMU_S2CR(Slot)) != Ctx->SmmuSavedS2cr[Item]) {
-            Ctx->Faulted = TRUE;
-            return STATUS_IO_DEVICE_ERROR;
-        }
-        Ctx->SmmuChanged[Item] = FALSE;
+    for (ULONG index = 2; index > 0; index--) {
+        ULONG item = index - 1, slot = Ctx->SmmuSlot[item];
+        if (!Ctx->SmmuChanged[item]) continue;
+        HspWr(Ctx->Smmu, HSP_SMMU_SMR(slot), Ctx->SmmuSavedSmr[item]);
+        if (HspRd(Ctx->Smmu, HSP_SMMU_SMR(slot)) != Ctx->SmmuSavedSmr[item]) { Ctx->Faulted = TRUE; return STATUS_IO_DEVICE_ERROR; }
+        HspWr(Ctx->Smmu, HSP_SMMU_S2CR(slot), Ctx->SmmuSavedS2cr[item]);
+        if (HspRd(Ctx->Smmu, HSP_SMMU_S2CR(slot)) != Ctx->SmmuSavedS2cr[item]) { Ctx->Faulted = TRUE; return STATUS_IO_DEVICE_ERROR; }
+        Ctx->SmmuChanged[item] = FALSE;
     }
     return STATUS_IO_DEVICE_ERROR;
 }
 
-NTSTATUS HspConfigureSmmu(PHSP_CTX Ctx) {
-    PLATFORM_LOCK_GUARD guard={0};NTSTATUS status=PlatformLockAcquire(&guard,TRUE);
-    if(status!=STATUS_SUCCESS)return status;
-    __try {status=HspConfigureSmmuLocked(Ctx);}
-    __finally {NTSTATUS released=PlatformLockRelease(&guard);if(NT_SUCCESS(status))status=released;}
+NTSTATUS HspConfigureSmmu(PHSP_CTX Ctx)
+{
+    PLATFORM_LOCK_GUARD guard = {0}; NTSTATUS status = PlatformLockAcquire(&guard, TRUE);
+    if (status == STATUS_SUCCESS) {
+        __try { status = HspConfigureSmmuLocked(Ctx); }
+        __finally { NTSTATUS released = PlatformLockRelease(&guard); if (NT_SUCCESS(status)) status = released; }
+    }
+    Ctx->SmmuSnapshot.status = (ULONG)status;
     return status;
 }
 
-static uint32_t fifo_read(void *cookie, uint32_t offset) { return HspSeRd(cookie, offset); }
-static void fifo_write(void *cookie, uint32_t offset, uint32_t value) { HspSeWr(cookie, offset, value); }
-static void fifo_delay(void *cookie, unsigned microseconds) { UNREFERENCED_PARAMETER(cookie); HspWaitUs(microseconds); }
-static uint32_t smmu_read(void *cookie, uint32_t offset) { return HspRd(cookie, offset); }
-VOID HspSnapshotSmmu(PHSP_CTX Ctx, PUCHAR Smmu)
+static NTSTATUS HspRestoreSmmu(PHSP_CTX Ctx)
 {
-    PLATFORM_LOCK_GUARD guard = {0};
-    NTSTATUS status = PlatformLockAcquire(&guard, TRUE);
-    if (status == STATUS_SUCCESS) {
-        __try { DssRead(&Ctx->SmmuSnapshot, Smmu, smmu_read); }
-        __finally { status = PlatformLockRelease(&guard); }
+    if (!Ctx->SmmuChanged[0] && !Ctx->SmmuChanged[1]) { Ctx->SmmuReady = FALSE; return STATUS_SUCCESS; }
+    PLATFORM_LOCK_GUARD guard = {0}; NTSTATUS status = PlatformLockAcquire(&guard, TRUE);
+    if (status != STATUS_SUCCESS) return status;
+    __try {
+        ULONG stream[2] = {HSP_GPI_STREAM_ID, HSP_QUP_STREAM_ID};
+        for (ULONG index = 2; index > 0; index--) {
+            ULONG item = index - 1, slot = Ctx->SmmuSlot[item];
+            if (!Ctx->SmmuChanged[item]) continue;
+            if (HspRd(Ctx->Smmu, HSP_SMMU_SMR(slot)) != (HSP_SMMU_SMR_VALID | stream[item]) ||
+                HspRd(Ctx->Smmu, HSP_SMMU_S2CR(slot)) != Ctx->SmmuAppliedS2cr) { status = STATUS_DEVICE_BUSY; break; }
+            /* DMA is stopped. Disable our match before restoring its routing. */
+            HspWr(Ctx->Smmu, HSP_SMMU_SMR(slot), Ctx->SmmuSavedSmr[item]);
+            if (HspRd(Ctx->Smmu, HSP_SMMU_SMR(slot)) != Ctx->SmmuSavedSmr[item]) { status = STATUS_IO_DEVICE_ERROR; break; }
+            HspWr(Ctx->Smmu, HSP_SMMU_S2CR(slot), Ctx->SmmuSavedS2cr[item]);
+            if (HspRd(Ctx->Smmu, HSP_SMMU_S2CR(slot)) != Ctx->SmmuSavedS2cr[item]) { status = STATUS_IO_DEVICE_ERROR; break; }
+            Ctx->SmmuChanged[item] = FALSE;
+        }
+        if (NT_SUCCESS(status)) Ctx->SmmuReady = FALSE;
     }
-    Ctx->SmmuSnapshot.status = (ULONG)status;
-}
-NTSTATUS HspInitFifo(PHSP_CTX Ctx, WDFDEVICE Device, PUCHAR Se, PUCHAR Gcc)
-{
-    if (!Ctx || !Device || !Se || !Gcc) return STATUS_INVALID_PARAMETER;
-    RtlZeroMemory(Ctx, sizeof(*Ctx));
-    Ctx->Device = Device; Ctx->Se = Se; Ctx->Gcc = Gcc; Ctx->FifoMode = TRUE;
-    return STATUS_SUCCESS;
-}
-NTSTATUS HspStartFifo(PHSP_CTX Ctx)
-{
-    DSF_IO io = {Ctx, fifo_read, fifo_write, fifo_delay};
-    int result = DsfStart(&Ctx->Fifo, &io, Ctx->ClockDivider);
-    Ctx->Ready = result == DSF_OK;
-    return result == DSF_OK ? STATUS_SUCCESS : result == DSF_BUSY ? STATUS_DEVICE_BUSY : STATUS_DEVICE_CONFIGURATION_ERROR;
+    __finally { NTSTATUS released = PlatformLockRelease(&guard); if (NT_SUCCESS(status)) status = released; }
+    return status;
 }
 
 static
@@ -614,7 +578,6 @@ HspStopDma(PHSP_CTX Ctx)
     ULONG Channel;
     ULONG State;
     NTSTATUS Status;
-    ULONG Index;
 
     Ctx->Ready = FALSE;
     if (Ctx->CommandUncertain) {
@@ -644,12 +607,9 @@ HspStopDma(PHSP_CTX Ctx)
         HspGpiWr(Ctx, HSP_SRC_CH_IRQ_CLR(Ctx->Gpii), 3);
         HspGpiWr(Ctx, HSP_SRC_EV_CH_IRQ_CLR(Ctx->Gpii), 1);
         HspMasks(Ctx, TRUE);
+        if (Ctx->MasksSaved) return STATUS_IO_DEVICE_ERROR;
     }
-    for (Index = 0; Index < 2; Index++) {
-        Ctx->SmmuChanged[Index] = FALSE;
-    }
-    Ctx->SmmuReady = FALSE;
-    return STATUS_SUCCESS;
+    return HspRestoreSmmu(Ctx);
 }
 
 NTSTATUS
@@ -774,12 +734,6 @@ HspDeinit (_In_ PHSP_CTX Ctx)
     NTSTATUS Status;
 
     if (Ctx == NULL) return STATUS_INVALID_PARAMETER;
-    if (Ctx->FifoMode) {
-        Ctx->Ready = FALSE;
-        int result = DsfStop(&Ctx->Fifo);
-        Ctx->CommandUncertain = Ctx->Fifo.uncertain != 0;
-        return result == DSF_OK ? STATUS_SUCCESS : STATUS_DEVICE_BUSY;
-    }
     if (Ctx->MasksSaved || Ctx->EventOwned || Ctx->ChannelOwned[0] || Ctx->ChannelOwned[1] ||
         Ctx->SmmuChanged[0] || Ctx->SmmuChanged[1]) {
         Status = HspStopDma(Ctx);
@@ -859,11 +813,6 @@ HspXfer (
 
     if (Ctx == NULL || Cfg == NULL || Tx == NULL || Rx == NULL || Len == 0 || Len > HSP_DATA_BYTES) return STATUS_INVALID_PARAMETER;
     if (!Ctx->Ready || Ctx->Faulted) return STATUS_INVALID_DEVICE_STATE;
-    if (Ctx->FifoMode) {
-        int result = DsfTransfer(&Ctx->Fifo, Tx, Rx, Len);
-        if (result != DSF_OK) Ctx->Faulted = TRUE;
-        return result == DSF_OK ? STATUS_SUCCESS : result == DSF_TIMEOUT ? STATUS_IO_TIMEOUT : STATUS_IO_DEVICE_ERROR;
-    }
     RtlCopyMemory(Ctx->TxData, Tx, Len);
     RtlZeroMemory(Ctx->RxData, Len);
     Tx0 = Ctx->TxWp; Tx1 = (Tx0 + 1) % HSP_CH_ELEMS; Tx2 = (Tx0 + 2) % HSP_CH_ELEMS;

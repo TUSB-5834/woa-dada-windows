@@ -33,6 +33,7 @@ typedef struct _HSP_CTX
     PUCHAR Gpi;
     PUCHAR Gcc;
     PUCHAR Smmu;
+    PUCHAR SmmuContext; /* Read-only GR1/context banks, R36 ACPI resource. */
 
     ULONG  Gpii;
     ULONG ClockDivider, ClockRate, ChangedVotes[2];
@@ -70,6 +71,7 @@ typedef struct _HSP_CTX
     ULONG SmmuSlot[2];
     ULONG SmmuSavedSmr[2];
     ULONG SmmuSavedS2cr[2];
+    ULONG SmmuAppliedS2cr;
     BOOLEAN SmmuReady;
     BOOLEAN SmmuChanged[2];
 } HSP_CTX, *PHSP_CTX;
@@ -83,9 +85,6 @@ HspInit (
     _In_  PUCHAR   Gcc,
     _In_  PUCHAR   Smmu
     );
-NTSTATUS HspInitFifo(PHSP_CTX Ctx, WDFDEVICE Device, PUCHAR Se, PUCHAR Gcc);
-NTSTATUS HspStartFifo(PHSP_CTX Ctx);
-VOID HspSnapshotSmmu(PHSP_CTX Ctx, PUCHAR Smmu);
 
 NTSTATUS
 HspDeinit (

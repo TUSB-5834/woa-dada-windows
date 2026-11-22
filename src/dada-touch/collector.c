@@ -56,6 +56,8 @@ void mainCRTStartup(void)
         field("smmuSnapshotStatus", snapshot.smmu.status); field("smmuIdr0", snapshot.smmu.idr0);
         field("smmuIdr1", snapshot.smmu.idr1); field("smmuIdr2", snapshot.smmu.idr2);
         field("smmuDmaGuardReason", snapshot.smmu.dma_guard_reason); field("smmuFreeSlots", snapshot.smmu.free_slots);
+        field("smmuGlobalControl", snapshot.smmu.global_control); field("smmuScannedGroups", snapshot.smmu.scanned_groups);
+        field("smmuFirstFree0", snapshot.smmu.first_free[0]); field("smmuFirstFree1", snapshot.smmu.first_free[1]);
         const char *names[3][4] = {{"ufsSlot", "ufsSmr", "ufsS2cr", "ufsMatches"},
                                   {"gpiSlot", "gpiSmr", "gpiS2cr", "gpiMatches"},
                                   {"qupSlot", "qupSmr", "qupS2cr", "qupMatches"}};
@@ -63,6 +65,12 @@ void mainCRTStartup(void)
             DSS_STREAM *s = &snapshot.smmu.stream[i];
             field(names[i][0], s->slot); field(names[i][1], s->smr);
             field(names[i][2], s->s2cr); field(names[i][3], s->matches);
+            const char *prefix[] = {"ufs", "gpi", "qup"};
+            const char *suffix[] = {"Cbar", "Sctlr", "CbOffset", "DmaPath"};
+            uint32_t values[] = {s->cbar, s->sctlr, s->cb_offset, s->dma_path};
+            for (unsigned j = 0; j < 4; j++) {
+                text(",\""); text(prefix[i]); text(suffix[j]); text("\":"); number(values[j]);
+            }
         }
         text(",\"partNumber\":\"");
         for (unsigned i = 0; i < sizeof(snapshot.part_number) && snapshot.part_number[i]; i++) {
@@ -74,5 +82,6 @@ void mainCRTStartup(void)
     }
     text("}\r\n");
     WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), buffer, used, &written, NULL);
+    FlushFileBuffers(GetStdHandle(STD_OUTPUT_HANDLE));
     ExitProcess(error ? 1 : 0);
 }

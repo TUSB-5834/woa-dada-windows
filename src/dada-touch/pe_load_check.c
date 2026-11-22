@@ -9,6 +9,7 @@ static void text(const char *s)
     DWORD count = 0, written;
     while (s[count]) count++;
     WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), s, count, &written, NULL);
+    FlushFileBuffers(GetStdHandle(STD_OUTPUT_HANDLE));
 }
 static void number(DWORD value)
 {
