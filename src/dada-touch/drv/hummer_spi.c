@@ -420,7 +420,7 @@ static NTSTATUS HspConfigureSmmuLocked(PHSP_CTX Ctx)
     ULONG Stream[2] = {HSP_GPI_STREAM_ID, HSP_QUP_STREAM_ID};
     ULONG Needed = 0;
     if (!Ctx || !Ctx->Smmu || !Ctx->SmmuContext || Ctx->SmmuReady) return STATUS_INVALID_DEVICE_STATE;
-    DssRead(&Ctx->SmmuSnapshot, Ctx, smmu_read, 0x200000);
+    DssRead(&Ctx->SmmuSnapshot, Ctx, smmu_read, 0x100000);
     if (Ctx->SmmuSnapshot.dma_guard_reason) return STATUS_DEVICE_CONFIGURATION_ERROR;
     ULONG UfsS2cr = Ctx->SmmuSnapshot.stream[0].s2cr;
     Ctx->SmmuAppliedS2cr = UfsS2cr;

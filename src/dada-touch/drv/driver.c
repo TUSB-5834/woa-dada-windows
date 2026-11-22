@@ -116,7 +116,7 @@ static NTSTATUS create_diagnostic(WDFDRIVER driver, WDFDEVICE target)
 
 static const ULONG Bases[] = {0x00a88000,0x00a14000,0x0f128000,0x00100000,
                              0x16520000,0x81c60000,0x15000000,0x0f1a1000,0x15001000};
-static const ULONG Sizes[] = {0x4000,0x10000,0x4000,0x60000,0x10000,0x20000,0x1000,0x2000,0x1ff000};
+static const ULONG Sizes[] = {0x4000,0x10000,0x4000,0x60000,0x10000,0x20000,0x1000,0x2000,0xff000};
 
 static NTSTATUS copy_report(WDFREQUEST request, const VOID *source, size_t bytes)
 {

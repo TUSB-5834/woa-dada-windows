@@ -3,7 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "../drv/smmu_snapshot.h"
-static uint32_t regs[0x200000/4], before[0x200000/4];
+static uint32_t regs[0x100000/4], before[0x100000/4];
 static unsigned reads;
 static uint32_t rd(void *cookie, uint32_t offset)
 {
@@ -45,8 +45,8 @@ int main(void)
     regs[0x40000/4] = 0; regs[0x1000/4] = 0; DssRead(&s, regs, rd, sizeof(regs)); assert(s.dma_guard_reason == 4);
     regs[0x1000/4] = 0x10000; DssRead(&s, regs, rd, 0x1000); assert(s.dma_guard_reason == 10);
     regs[0x40000/4] = UINT32_MAX; DssRead(&s, regs, rd, sizeof(regs)); assert(s.dma_guard_reason == 2);
-    setup(); regs[0x24/4] = 0xb0000008; regs[0xc00/4] = 7; regs[(0x10000 + 7*4)/4] = 0x10000;
-    DssRead(&s, regs, rd, sizeof(regs)); assert(!s.dma_guard_reason && s.stream[0].cb_offset == 0x170000);
+    setup(); regs[0x24/4] = 0xa0000008; regs[0xc00/4] = 7; regs[(0x10000 + 7*4)/4] = 0x10000;
+    DssRead(&s, regs, rd, sizeof(regs)); assert(!s.dma_guard_reason && s.stream[0].cb_offset == 0xf0000);
     regs[0x24/4] = 0xf0000008; DssRead(&s, regs, rd, sizeof(regs)); assert(s.dma_guard_reason == 10);
     setup(); regs[0xc00/4] = 0x100ff; DssRead(&s, regs, rd, sizeof(regs));
     assert(!s.dma_guard_reason && s.stream[0].dma_path == 1 && s.stream[0].cb_offset == UINT32_MAX);

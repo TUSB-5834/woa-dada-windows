@@ -33,7 +33,7 @@ typedef struct _HSP_CTX
     PUCHAR Gpi;
     PUCHAR Gcc;
     PUCHAR Smmu;
-    PUCHAR SmmuContext; /* Read-only GR1/context banks, R36 ACPI resource. */
+    PUCHAR SmmuContext; /* Read-only GR1/context banks, R37 live-DTB resource. */
 
     ULONG  Gpii;
     ULONG ClockDivider, ClockRate, ChangedVotes[2];
