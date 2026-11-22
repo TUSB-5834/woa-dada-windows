@@ -52,10 +52,17 @@ int DtcRead(DTC_CONTEXT *ctx)
     if (ctx->length && ctx->last_padding != 0x5a) return DTC_PROTOCOL_ERROR;
     ctx->read_complete = 1;
     ctx->messages++;
+    if (ctx->code == 0x11) ctx->touch_reports++;
+    else if (ctx->code == 0xc0) {
+        ctx->raw_reports++;
+        memset(ctx->raw_prefix, 0, sizeof(ctx->raw_prefix));
+        ctx->raw_prefix_bytes = (uint8_t)(ctx->length < sizeof(ctx->raw_prefix) ? ctx->length : sizeof(ctx->raw_prefix));
+        memcpy(ctx->raw_prefix, ctx->payload, ctx->raw_prefix_bytes);
+    } else if (ctx->code >= 0x10) ctx->other_reports++;
     return DTC_OK;
 }
 
-int DtcCommand(DTC_CONTEXT *ctx, uint8_t command, const uint8_t *payload, size_t bytes)
+static int command_impl(DTC_CONTEXT *ctx, uint8_t command, const uint8_t *payload, size_t bytes)
 {
     uint8_t tx[1024], rx[1024];
     /* Only volatile report configuration and identification are allowed. */
@@ -68,6 +75,7 @@ int DtcCommand(DTC_CONTEXT *ctx, uint8_t command, const uint8_t *payload, size_t
     size_t sent = bytes < limit - 3 ? bytes : limit - 3;
     if (sent) memcpy(tx + 3, payload, sent);
     ctx->last_command = command;
+    ctx->code = 0xff; ctx->length = 0; ctx->read_complete = 0;
     int result = transfer(ctx, tx, rx, sent + 3);
     if (result != DTC_OK) return result;
     while (sent < bytes) {
@@ -92,6 +100,24 @@ int DtcCommand(DTC_CONTEXT *ctx, uint8_t command, const uint8_t *payload, size_t
         return ctx->code == 0x01 ? DTC_OK : DTC_PROTOCOL_ERROR;
     }
     return DTC_TIMEOUT;
+}
+
+int DtcCommand(DTC_CONTEXT *ctx, uint8_t command, const uint8_t *payload, size_t bytes)
+{
+    /* Capture request data before a response overwrites shared payload storage.
+     * The fixed history and raw prefix never allocate or write during polling. */
+    uint32_t request = command | ((uint32_t)(payload && bytes && bytes <= DTC_CONFIG_BYTES ? payload[0] : 0) << 8) |
+                       ((uint32_t)(bytes <= DTC_CONFIG_BYTES ? bytes : 0xffffu) << 16);
+    int result = command_impl(ctx, command, payload, bytes);
+    ctx->last_command_response = ctx->code;
+    ctx->last_command_length = ctx->length;
+    if (ctx->command_log_count < DTC_COMMAND_LOG_ENTRIES) {
+        DTC_COMMAND_RECORD *record = &ctx->command_log[ctx->command_log_count++];
+        record->request = request;
+        record->response = ctx->code | ((uint32_t)ctx->length << 8) | ((uint32_t)ctx->read_complete << 24);
+        record->result = result; record->messages = ctx->messages;
+    }
+    return result;
 }
 
 int DtcInitialize(DTC_CONTEXT *ctx, const DTC_IO *io)
@@ -150,6 +176,11 @@ int DtcInitialize(DTC_CONTEXT *ctx, const DTC_IO *io)
      * the validated program returned by the controller rather than byte equality. */
     if (DtrCompile(ctx->report_config, ctx->report_config_bytes, &ctx->layout)) return DTC_UNSUPPORTED;
     ctx->init_stage = 9;
+    /* Match stock syna_tcm_enable_touch_raw(0): disable THP immediately before
+     * enabling touch, after report configuration has finished. An early
+     * disable is insufficient if configuring reports restores the raw stream. */
+    result = DtcCommand(ctx, 0x06, &thp, 1);
+    if (result != DTC_OK) return result;
     result = DtcCommand(ctx, 0x05, &touch, 1);
     if (result == DTC_OK) { ctx->ready = 1; ctx->init_stage = 10; }
     return result;

@@ -277,6 +277,11 @@ done:
     DadaTrace(135, d->tcm.build_id); DadaTrace(136, d->tcm.max_write); DadaTrace(137, d->tcm.config_size);
     DadaTrace(138, d->tcm.max_x); DadaTrace(139, d->tcm.max_y); DadaTrace(140, d->tcm.max_contacts);
     DadaTrace(141, d->tcm.app_status);
+    for (ULONG i = 0; i < d->tcm.command_log_count; i++) {
+        const DTC_COMMAND_RECORD *command = &d->tcm.command_log[i];
+        DadaTrace(240, command->request); DadaTrace(241, command->response);
+        DadaTrace(242, (ULONG)command->result); DadaTrace(243, command->messages);
+    }
     for (ULONG i = 0; i < 4; i++) {
         ULONG part; RtlCopyMemory(&part, d->tcm.part_number + 4 * i, sizeof(part));
         DadaTrace(142 + i, part);
@@ -417,6 +422,13 @@ VOID DadaSnapshot(WDFQUEUE queue, WDFREQUEST request, size_t output, size_t inpu
         result->max_x = d->tcm.max_x; result->max_y = d->tcm.max_y; result->max_contacts = d->tcm.max_contacts;
         result->firmware_build = d->tcm.build_id; result->last_command = d->tcm.last_command;
         result->last_response = d->tcm.code; result->last_length = d->tcm.length;
+        result->initialization_stage = d->tcm.init_stage;
+        result->touch_reports = d->tcm.touch_reports; result->raw_reports = d->tcm.raw_reports;
+        result->other_reports = d->tcm.other_reports;
+        result->last_command_response = d->tcm.last_command_response;
+        result->last_command_length = d->tcm.last_command_length;
+        result->raw_prefix_bytes = d->tcm.raw_prefix_bytes;
+        RtlCopyMemory(result->raw_prefix, d->tcm.raw_prefix, sizeof(result->raw_prefix));
         RtlCopyMemory(result->part_number, d->tcm.part_number, sizeof(d->tcm.part_number));
         result->transport = d->spi.FifoMode ? 1 : 2; result->fifo_disabled = d->spi.Fifo.interface_disabled;
         result->tx_depth = d->spi.Fifo.tx_depth; result->rx_depth = d->spi.Fifo.rx_depth;

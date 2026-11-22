@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include "smmu_snapshot.h"
 #define DADA_TOUCH_SNAPSHOT_IOCTL 0x00222000u
-#define DADA_TOUCH_SNAPSHOT_VERSION 4u
+#define DADA_TOUCH_SNAPSHOT_VERSION 5u
 typedef struct {
     uint32_t size, version, stage, last_status, ready;
     uint32_t gpi_instance, source_clock_hz, spi_divider;
@@ -18,6 +18,9 @@ typedef struct {
     uint32_t geni_command_error, geni_firmware_error, geni_clock_control, geni_master_clock;
     uint32_t geni_dma_mode, geni_ios, geni_firmware_revision, geni_clock_gate, geni_output_control;
     DSS_SNAPSHOT smmu;
+    uint32_t initialization_stage, touch_reports, raw_reports, other_reports;
+    uint32_t last_command_response, last_command_length, raw_prefix_bytes;
+    uint8_t raw_prefix[64];
 } DADA_TOUCH_SNAPSHOT;
-_Static_assert(sizeof(DADA_TOUCH_SNAPSHOT) == 324, "Status ABI changed");
+_Static_assert(sizeof(DADA_TOUCH_SNAPSHOT) == 416, "Status ABI changed");
 #endif

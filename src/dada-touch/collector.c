@@ -41,6 +41,19 @@ void mainCRTStartup(void)
         field("maxY", snapshot.max_y); field("maxContacts", snapshot.max_contacts);
         field("firmwareBuild", snapshot.firmware_build); field("lastCommand", snapshot.last_command);
         field("lastResponse", snapshot.last_response); field("lastLength", snapshot.last_length);
+        field("initializationStage", snapshot.initialization_stage);
+        field("touchReports", snapshot.touch_reports); field("rawReports", snapshot.raw_reports);
+        field("otherReports", snapshot.other_reports);
+        field("lastCommandResponse", snapshot.last_command_response);
+        field("lastCommandLength", snapshot.last_command_length);
+        field("rawPrefixBytes", snapshot.raw_prefix_bytes);
+        text(",\"rawPrefixHex\":\"");
+        const char hex[] = "0123456789abcdef";
+        for (unsigned i = 0; i < snapshot.raw_prefix_bytes && i < sizeof(snapshot.raw_prefix); i++) {
+            char pair[] = {hex[snapshot.raw_prefix[i] >> 4], hex[snapshot.raw_prefix[i] & 15], 0};
+            text(pair);
+        }
+        text("\"");
         field("transport", snapshot.transport); field("fifoDisabled", snapshot.fifo_disabled);
         field("txDepth", snapshot.tx_depth); field("rxDepth", snapshot.rx_depth);
         field("fifoReason", snapshot.fifo_reason); field("fifoIrq", snapshot.fifo_irq);

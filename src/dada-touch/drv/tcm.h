@@ -9,6 +9,8 @@
 #define DTC_MESSAGE_BYTES 16384u
 #define DTC_CONFIG_BYTES 4096u
 #define DTC_REPORT_ID 0x54u
+#define DTC_COMMAND_LOG_ENTRIES 16u
+#define DTC_RAW_PREFIX_BYTES 64u
 #define DTC_OK 0
 #define DTC_EMPTY 1
 #define DTC_IO_ERROR -1
@@ -29,6 +31,12 @@ typedef struct {
 } DTC_HID_REPORT;
 
 typedef struct {
+    uint32_t request, response;
+    int32_t result;
+    uint32_t messages;
+} DTC_COMMAND_RECORD;
+
+typedef struct {
     DTC_IO io;
     uint8_t payload[DTC_MESSAGE_BYTES + 1];
     uint8_t report_config[DTC_CONFIG_BYTES];
@@ -41,6 +49,12 @@ typedef struct {
     uint16_t previous_x[DTC_CONTACTS], previous_y[DTC_CONTACTS];
     uint8_t code, last_command, max_contacts, ready, init_stage;
     uint32_t messages, frames, invalid_frames, build_id;
+    uint32_t touch_reports, raw_reports, other_reports;
+    uint16_t last_command_length;
+    uint8_t last_command_response, raw_prefix_bytes;
+    uint8_t raw_prefix[DTC_RAW_PREFIX_BYTES];
+    DTC_COMMAND_RECORD command_log[DTC_COMMAND_LOG_ENTRIES];
+    unsigned command_log_count;
     char part_number[17];
 } DTC_CONTEXT;
 

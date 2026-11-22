@@ -11,6 +11,7 @@ typedef struct {
     size_t write_size, write_position;
     int continuation_fail;
     int native_reply;
+    int thp_enabled, touch_enabled, format_read, fail_final_thp;
     int header_pending, fail, attention, wrong_continue;
 } FAKE;
 static FAKE fake;
@@ -47,14 +48,25 @@ static int xfer(void *cookie, const uint8_t *tx, uint8_t *rx, size_t bytes)
         case 2:
             message(0x10, 24); f->payload[0] = 1; f->payload[1] = 1;
             memcpy(f->payload + 2, "S3910VA0A0-15.20", 15); put16(f->payload + 22, f->max_write); break;
-        case 5: assert(bytes == 4 && tx[3] == 0x11); message(1, 0); break;
-        case 6: assert(bytes == 4 && (tx[3] == 0xc0 || tx[3] == 0x11)); message(1, 0); break;
+        case 5:
+            assert(bytes == 4 && tx[3] == 0x11);
+            assert(!f->thp_enabled && f->format_read);
+            f->touch_enabled = 1; message(1, 0); break;
+        case 6:
+            assert(bytes == 4 && (tx[3] == 0xc0 || tx[3] == 0x11));
+            if (tx[3] == 0xc0) {
+                if (f->format_read && f->fail_final_thp) { message(0x0f, 0); break; }
+                f->thp_enabled = 0;
+            } else f->touch_enabled = 0;
+            message(1, 0); break;
         case 0x20:
             message(1, f->app_info_length ? f->app_info_length : 48); put16(f->payload + 12, f->config_bytes);
             if (f->app_booting) { put16(f->payload + 2, 1); f->app_booting--; }
             put16(f->payload + 32, 1200); put16(f->payload + 34, 2670); put16(f->payload + 36, 10);
             f->payload[f->bytes] = 0x5a; break;
         case 0x26:
+            /* Model firmware returning to THP while updating report format. */
+            f->thp_enabled = 1;
             f->write_size = get16(tx + 1); f->write_position = bytes - 3;
             assert(f->write_size == f->config_bytes && f->write_size <= sizeof(f->config));
             assert(f->write_position <= f->write_size);
@@ -63,6 +75,7 @@ static int xfer(void *cookie, const uint8_t *tx, uint8_t *rx, size_t bytes)
             if (f->write_position == f->write_size) message(1, 0);
             break;
         case 0x25:
+            f->format_read = 1;
             assert(!memcmp(f->config, format, sizeof(format)));
             message(1, f->config_bytes);
             if (f->native_reply == 2) {
@@ -96,7 +109,10 @@ static void setup(void)
     DTC_IO io = {&fake, xfer, delay_ms, attention};
     assert(DtcInitialize(&ctx, &io) == DTC_OK && ctx.ready);
     assert(ctx.max_x == 1200 && ctx.max_y == 2670 && ctx.max_contacts == 10);
-    assert(fake.writes == 7); /* Identify, disable THP/touch, app info, set/get format, enable touch. */
+    assert(fake.writes == 8 && !fake.thp_enabled && fake.touch_enabled);
+    assert(ctx.command_log_count == 8);
+    assert(ctx.command_log[6].request == 0x0001c006 && ctx.command_log[6].result == DTC_OK);
+    assert(ctx.command_log[7].request == 0x00011105 && ctx.last_command_response == 1 && !ctx.last_command_length);
 }
 static void decode_tests(void)
 {
@@ -136,14 +152,14 @@ int main(void)
             assert(DtcInitialize(&ctx, &io) == DTC_OK && ctx.ready && ctx.init_stage == 10);
             assert(!memcmp(fake.config, format, sizeof(format)) && fake.write_position == sizes[i]);
             for (unsigned k = sizeof(format); k < sizes[i]; k++) assert(fake.config[k] == 0);
-            assert(fake.writes == 7 + fake.continuations);
+            assert(fake.writes == 8 + fake.continuations && !fake.thp_enabled && fake.touch_enabled);
         }
     }
     memset(&fake, 0, sizeof(fake)); fake.attention = 1; fake.config_bytes = 512; fake.max_write = 512;
     fake.continuation_fail = 1;
     assert(DtcInitialize(&ctx, &io) == DTC_IO_ERROR && ctx.init_stage == 7 && !ctx.ready && fake.continuations == 1);
     memset(&fake, 0, sizeof(fake)); fake.attention = 1; fake.config_bytes = 256; fake.max_write = 512; fake.app_booting = 2;
-    assert(DtcInitialize(&ctx, &io) == DTC_OK && ctx.ready && fake.writes == 9);
+    assert(DtcInitialize(&ctx, &io) == DTC_OK && ctx.ready && fake.writes == 10);
     memset(&fake, 0, sizeof(fake)); fake.attention = 1; fake.config_bytes = 256; fake.max_write = 512; fake.app_booting = 10;
     assert(DtcInitialize(&ctx, &io) == DTC_TIMEOUT && ctx.init_stage == 5 && !ctx.ready && fake.writes == 13);
     const unsigned app_lengths[] = {38, 46, 48};
@@ -155,6 +171,11 @@ int main(void)
     memset(&fake, 0, sizeof(fake)); fake.attention = 1; fake.config_bytes = 256; fake.max_write = 512;
     fake.app_info_length = 37;
     assert(DtcInitialize(&ctx, &io) == DTC_UNSUPPORTED && ctx.init_stage == 5 && !ctx.ready);
+    memset(&fake, 0, sizeof(fake)); fake.attention = 1; fake.config_bytes = 128; fake.max_write = 1024;
+    fake.fail_final_thp = 1;
+    assert(DtcInitialize(&ctx, &io) == DTC_PROTOCOL_ERROR && ctx.init_stage == 9 && !ctx.ready);
+    assert(fake.thp_enabled && !fake.touch_enabled && fake.writes == 7);
+    assert(ctx.last_command == 6 && ctx.last_command_response == 0x0f && !ctx.last_command_length);
     memset(&fake, 0, sizeof(fake)); fake.attention = 1; fake.config_bytes = 128; fake.max_write = 1024; fake.native_reply = 1;
     assert(DtcInitialize(&ctx, &io) == DTC_OK && ctx.ready && ctx.report_config_bytes == 128);
     uint8_t native_frame[] = {0,0,0,0,1,0x12,120,0xb0,16,80};
@@ -177,11 +198,22 @@ int main(void)
     assert(fake.writes == writes);
     message(0xc0, DTC_MESSAGE_BYTES); memset(fake.payload, 0x55, DTC_MESSAGE_BYTES); fake.payload[DTC_MESSAGE_BYTES] = 0x5a;
     assert(DtcRead(&ctx) == DTC_OK && ctx.length == DTC_MESSAGE_BYTES && fake.chunks > 60);
+    assert(ctx.raw_reports == 1 && !ctx.touch_reports && ctx.raw_prefix_bytes == DTC_RAW_PREFIX_BYTES);
+    for (unsigned i = 0; i < DTC_RAW_PREFIX_BYTES; i++) assert(ctx.raw_prefix[i] == 0x55);
+    message(0xc0, 2); fake.payload[0] = 0x12; fake.payload[1] = 0x34;
+    assert(DtcRead(&ctx) == DTC_OK && ctx.raw_reports == 2 && ctx.raw_prefix_bytes == 2);
+    assert(ctx.raw_prefix[0] == 0x12 && ctx.raw_prefix[1] == 0x34);
+    for (unsigned i = 2; i < DTC_RAW_PREFIX_BYTES; i++) assert(!ctx.raw_prefix[i]);
+    message(0x11, 0); assert(DtcRead(&ctx) == DTC_OK && ctx.touch_reports == 1 && !ctx.frames);
+    unsigned other = ctx.other_reports;
+    message(0x10, 0); assert(DtcRead(&ctx) == DTC_OK && ctx.other_reports == other + 1);
     message(0x11, 4); fake.wrong_continue = 1; assert(DtcRead(&ctx) == DTC_PROTOCOL_ERROR); fake.wrong_continue = 0;
     message(0x11, 3); fake.payload[3] = 0; assert(DtcRead(&ctx) == DTC_PROTOCOL_ERROR);
     assert(!ctx.read_complete && ctx.read_payload_bytes == 4 && ctx.last_padding == 0 && ctx.last_header == 0x000311a5);
+    assert(ctx.touch_reports == 1); /* Failed packets are not valid touch reports. */
     fake.fail = 1; assert(DtcRead(&ctx) == DTC_IO_ERROR); fake.fail = 0;
     fake.attention = 0; assert(DtcCommand(&ctx, 0x20, NULL, 0) == DTC_TIMEOUT);
+    assert(ctx.command_log_count == DTC_COMMAND_LOG_ENTRIES);
     puts("TCM tests passed: v1 initialization, standard format, ten fingers and explicit lifts, bounds, continued reads, bad padding, I/O/timeouts, flash-command rejection, bounded large configuration writes, continuation failure and app boot readiness");
     return 0;
 }
