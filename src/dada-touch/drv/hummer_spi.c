@@ -333,7 +333,8 @@ NTSTATUS HspClocksOn(PHSP_CTX Ctx)
     else if (source == 1) parent = 600000000;
     else if (source == 6) parent = 300000000;
     else return STATUS_NOT_SUPPORTED;
-    rate = parent * 2 / ((cfg & 31u) + 1u);
+    /* HID divider 0 is bypass, rather than a divide-by-one-half. */
+    rate = (cfg & 31u) ? parent * 2 / ((cfg & 31u) + 1u) : parent;
     if (((cfg >> 12) & 3u) != 0) {
         ULONG m = HspRd(Ctx->Gcc, 0x188C8) & 0xffffu;
         ULONG n = (~HspRd(Ctx->Gcc, 0x188CC) & 0xffffu) + m;
@@ -500,6 +501,24 @@ NTSTATUS HspConfigureSmmu(PHSP_CTX Ctx) {
     __try {status=HspConfigureSmmuLocked(Ctx);}
     __finally {NTSTATUS released=PlatformLockRelease(&guard);if(NT_SUCCESS(status))status=released;}
     return status;
+}
+
+static uint32_t fifo_read(void *cookie, uint32_t offset) { return HspSeRd(cookie, offset); }
+static void fifo_write(void *cookie, uint32_t offset, uint32_t value) { HspSeWr(cookie, offset, value); }
+static void fifo_delay(void *cookie, unsigned microseconds) { UNREFERENCED_PARAMETER(cookie); HspWaitUs(microseconds); }
+NTSTATUS HspInitFifo(PHSP_CTX Ctx, WDFDEVICE Device, PUCHAR Se, PUCHAR Gcc)
+{
+    if (!Ctx || !Device || !Se || !Gcc) return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(Ctx, sizeof(*Ctx));
+    Ctx->Device = Device; Ctx->Se = Se; Ctx->Gcc = Gcc; Ctx->FifoMode = TRUE;
+    return STATUS_SUCCESS;
+}
+NTSTATUS HspStartFifo(PHSP_CTX Ctx)
+{
+    DSF_IO io = {Ctx, fifo_read, fifo_write, fifo_delay};
+    int result = DsfStart(&Ctx->Fifo, &io, Ctx->ClockDivider);
+    Ctx->Ready = result == DSF_OK;
+    return result == DSF_OK ? STATUS_SUCCESS : result == DSF_BUSY ? STATUS_DEVICE_BUSY : STATUS_DEVICE_CONFIGURATION_ERROR;
 }
 
 static
@@ -744,6 +763,12 @@ HspDeinit (_In_ PHSP_CTX Ctx)
     NTSTATUS Status;
 
     if (Ctx == NULL) return STATUS_INVALID_PARAMETER;
+    if (Ctx->FifoMode) {
+        Ctx->Ready = FALSE;
+        int result = DsfStop(&Ctx->Fifo);
+        Ctx->CommandUncertain = Ctx->Fifo.uncertain != 0;
+        return result == DSF_OK ? STATUS_SUCCESS : STATUS_DEVICE_BUSY;
+    }
     if (Ctx->MasksSaved || Ctx->EventOwned || Ctx->ChannelOwned[0] || Ctx->ChannelOwned[1] ||
         Ctx->SmmuChanged[0] || Ctx->SmmuChanged[1]) {
         Status = HspStopDma(Ctx);
@@ -823,6 +848,11 @@ HspXfer (
 
     if (Ctx == NULL || Cfg == NULL || Tx == NULL || Rx == NULL || Len == 0 || Len > HSP_DATA_BYTES) return STATUS_INVALID_PARAMETER;
     if (!Ctx->Ready || Ctx->Faulted) return STATUS_INVALID_DEVICE_STATE;
+    if (Ctx->FifoMode) {
+        int result = DsfTransfer(&Ctx->Fifo, Tx, Rx, Len);
+        if (result != DSF_OK) Ctx->Faulted = TRUE;
+        return result == DSF_OK ? STATUS_SUCCESS : result == DSF_TIMEOUT ? STATUS_IO_TIMEOUT : STATUS_IO_DEVICE_ERROR;
+    }
     RtlCopyMemory(Ctx->TxData, Tx, Len);
     RtlZeroMemory(Ctx->RxData, Len);
     Tx0 = Ctx->TxWp; Tx1 = (Tx0 + 1) % HSP_CH_ELEMS; Tx2 = (Tx0 + 2) % HSP_CH_ELEMS;

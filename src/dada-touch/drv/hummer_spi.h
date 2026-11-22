@@ -3,6 +3,7 @@
 
 #include <ntddk.h>
 #include <wdf.h>
+#include "spi_fifo.h"
 
 #define HSP_TRE_BYTES   16u
 #define HSP_CH_ELEMS    64u
@@ -39,6 +40,8 @@ typedef struct _HSP_CTX
     BOOLEAN PinsSaved, ClocksSaved;
 
     BOOLEAN Ready;
+    BOOLEAN FifoMode;
+    DSF_CONTEXT Fifo;
 
     ULONG  TxWp;
     ULONG  RxWp;
@@ -78,6 +81,8 @@ HspInit (
     _In_  PUCHAR   Gcc,
     _In_  PUCHAR   Smmu
     );
+NTSTATUS HspInitFifo(PHSP_CTX Ctx, WDFDEVICE Device, PUCHAR Se, PUCHAR Gcc);
+NTSTATUS HspStartFifo(PHSP_CTX Ctx);
 
 NTSTATUS
 HspDeinit (

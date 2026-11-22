@@ -4,6 +4,7 @@
 #include "drv/public.h"
 
 static char buffer[2048];
+static DADA_TOUCH_SNAPSHOT snapshot;
 static unsigned used;
 static void text(const char *s) { while (*s && used < sizeof(buffer)) buffer[used++] = *s++; }
 static void number(uint32_t value)
@@ -20,15 +21,15 @@ void mainCRTStartup(void)
 {
     HANDLE device = CreateFileW(L"\\\\.\\DadaTouchDiag", GENERIC_READ,
                                FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-    DADA_TOUCH_SNAPSHOT snapshot = {0}; DWORD bytes = 0, error = 0, written;
+    DWORD bytes = 0, error = 0, written;
     if (device == INVALID_HANDLE_VALUE) error = GetLastError();
     else {
         if (!DeviceIoControl(device, DADA_TOUCH_SNAPSHOT_IOCTL, NULL, 0,
                              &snapshot, sizeof(snapshot), &bytes, NULL)) error = GetLastError();
         CloseHandle(device);
     }
-    text("{\"collectorVersion\":1");
-    if (!error && (bytes != sizeof(snapshot) || snapshot.size != sizeof(snapshot) || snapshot.version != 1))
+    text("{\"collectorVersion\":2");
+    if (!error && (bytes != sizeof(snapshot) || snapshot.size != sizeof(snapshot) || snapshot.version != DADA_TOUCH_SNAPSHOT_VERSION))
         error = ERROR_INVALID_DATA;
     field("error", error);
     if (!error) {
@@ -40,6 +41,11 @@ void mainCRTStartup(void)
         field("maxY", snapshot.max_y); field("maxContacts", snapshot.max_contacts);
         field("firmwareBuild", snapshot.firmware_build); field("lastCommand", snapshot.last_command);
         field("lastResponse", snapshot.last_response); field("lastLength", snapshot.last_length);
+        field("transport", snapshot.transport); field("fifoDisabled", snapshot.fifo_disabled);
+        field("txDepth", snapshot.tx_depth); field("rxDepth", snapshot.rx_depth);
+        field("fifoReason", snapshot.fifo_reason); field("fifoIrq", snapshot.fifo_irq);
+        field("fifoRxStatus", snapshot.fifo_rx_status); field("fifoTxBytes", snapshot.fifo_tx_bytes);
+        field("fifoRxBytes", snapshot.fifo_rx_bytes);
         text(",\"partNumber\":\"");
         for (unsigned i = 0; i < sizeof(snapshot.part_number) && snapshot.part_number[i]; i++) {
             char c = snapshot.part_number[i];

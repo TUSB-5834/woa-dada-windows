@@ -229,7 +229,7 @@ NTSTATUS DadaStart(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
     UNREFERENCED_PARAMETER(previous);
     DADA_CONTEXT *d = DadaContext(device);
     if (d->spi.CommandUncertain) return STATUS_SUCCESS;
-    NTSTATUS status = HspInit(&d->spi, device, d->mapped[0], d->mapped[1], d->mapped[3], d->mapped[6]);
+    NTSTATUS status = HspInitFifo(&d->spi, device, d->mapped[0], d->mapped[3]);
     if (!NT_SUCCESS(status)) goto done;
     d->snapshot.stage = 2;
     status = HrpmhInit(&d->rpmh, d->mapped[4], d->mapped[5]);
@@ -248,9 +248,8 @@ NTSTATUS DadaStart(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
     status = HspResetAndConfigurePins(&d->spi, d->mapped[2], d->mapped[7]);
     if (!NT_SUCCESS(status)) goto done;
     d->snapshot.stage = 5;
-    status = HspConfigureSmmu(&d->spi); if (!NT_SUCCESS(status)) goto done;
+    status = HspStartFifo(&d->spi); if (!NT_SUCCESS(status)) goto done;
     d->snapshot.stage = 6;
-    status = HspStartDma(&d->spi); if (!NT_SUCCESS(status)) goto done;
     d->snapshot.stage = 7;
     DTC_IO io = {d, transfer, delay, attention};
     int result = DtcInitialize(&d->tcm, &io);
@@ -374,13 +373,18 @@ VOID DadaSnapshot(WDFQUEUE queue, WDFREQUEST request, size_t output, size_t inpu
     if (NT_SUCCESS(status)) {
         DADA_CONTEXT *d = DadaContext(DadaDiagContext(WdfIoQueueGetDevice(queue))->target);
         WdfWaitLockAcquire(d->lock, NULL); *result = d->snapshot;
-        result->size = sizeof(*result); result->version = 1; result->ready = d->tcm.ready;
+        result->size = sizeof(*result); result->version = DADA_TOUCH_SNAPSHOT_VERSION; result->ready = d->tcm.ready;
         result->gpi_instance = d->spi.Gpii; result->source_clock_hz = d->spi.ClockRate; result->spi_divider = d->spi.ClockDivider;
         result->messages = d->tcm.messages; result->frames = d->tcm.frames; result->invalid_frames = d->tcm.invalid_frames;
         result->max_x = d->tcm.max_x; result->max_y = d->tcm.max_y; result->max_contacts = d->tcm.max_contacts;
         result->firmware_build = d->tcm.build_id; result->last_command = d->tcm.last_command;
         result->last_response = d->tcm.code; result->last_length = d->tcm.length;
         RtlCopyMemory(result->part_number, d->tcm.part_number, sizeof(d->tcm.part_number));
+        result->transport = d->spi.FifoMode ? 1 : 2; result->fifo_disabled = d->spi.Fifo.interface_disabled;
+        result->tx_depth = d->spi.Fifo.tx_depth; result->rx_depth = d->spi.Fifo.rx_depth;
+        result->fifo_reason = d->spi.Fifo.reason; result->fifo_irq = d->spi.Fifo.last_irq;
+        result->fifo_rx_status = d->spi.Fifo.last_rx; result->fifo_tx_bytes = d->spi.Fifo.tx_bytes;
+        result->fifo_rx_bytes = d->spi.Fifo.rx_bytes;
         WdfWaitLockRelease(d->lock); WdfRequestSetInformation(request, sizeof(*result));
     }
     WdfRequestComplete(request, status);
