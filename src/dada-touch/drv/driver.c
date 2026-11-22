@@ -7,8 +7,22 @@
 #include "hummer_rpmh.h"
 #include "tcm.h"
 #include "public.h"
+#include "entry_trace.h"
 
 DRIVER_INITIALIZE DriverEntry;
+DRIVER_INITIALIZE DadaImageEntry;
+DRIVER_INITIALIZE FxDriverEntry;
+void __security_init_cookie(void);
+
+/* Initialize GS before any protected helper or the WDF entry stub runs. */
+__declspec(safebuffers) NTSTATUS DadaImageEntry(PDRIVER_OBJECT object, PUNICODE_STRING path)
+{
+    __security_init_cookie();
+    DadaTraceInit(path); DadaTrace(1, STATUS_SUCCESS);
+    NTSTATUS status = FxDriverEntry(object, path);
+    DadaTrace(3, status);
+    return status;
+}
 EVT_WDF_DRIVER_DEVICE_ADD DadaAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE DadaPrepare;
 EVT_WDF_DEVICE_RELEASE_HARDWARE DadaRelease;
@@ -76,6 +90,7 @@ static NTSTATUS create_diagnostic(WDFDRIVER driver, WDFDEVICE target)
     WdfDeviceInitSetIoType(init, WdfDeviceIoBuffered);
     WdfDeviceInitSetExclusive(init, FALSE);
     NTSTATUS status = WdfDeviceInitAssignName(init, &name);
+    DadaTrace(41, status);
     if (!NT_SUCCESS(status)) { WdfDeviceInitFree(init); return status; }
     WDF_OBJECT_ATTRIBUTES attributes;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, DADA_DIAG_CONTEXT);
@@ -83,15 +98,18 @@ static NTSTATUS create_diagnostic(WDFDRIVER driver, WDFDEVICE target)
     attributes.EvtCleanupCallback = DadaDiagCleanup;
     WDFDEVICE device;
     status = WdfDeviceCreate(&init, &attributes, &device);
+    DadaTrace(42, status);
     if (!NT_SUCCESS(status)) { if (init) WdfDeviceInitFree(init); return status; }
     WdfObjectReference(target); DadaDiagContext(device)->target = target;
     DadaContext(target)->diagnostic = device;
     status = WdfDeviceCreateSymbolicLink(device, &link);
+    DadaTrace(43, status);
     if (!NT_SUCCESS(status)) return status;
     WDF_IO_QUEUE_CONFIG queue;
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queue, WdfIoQueueDispatchParallel);
     queue.PowerManaged = WdfFalse; queue.EvtIoDeviceControl = DadaSnapshot;
     status = WdfIoQueueCreate(device, &queue, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
+    DadaTrace(44, status);
     if (NT_SUCCESS(status)) WdfControlFinishInitializing(device);
     return status;
 }
@@ -112,13 +130,19 @@ static NTSTATUS copy_report(WDFREQUEST request, const VOID *source, size_t bytes
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT object, PUNICODE_STRING path)
 {
+    DadaTrace(10, STATUS_SUCCESS);
     WDF_DRIVER_CONFIG config;
     WDF_DRIVER_CONFIG_INIT(&config, DadaAdd);
-    return WdfDriverCreate(object, path, WDF_NO_OBJECT_ATTRIBUTES, &config, WDF_NO_HANDLE);
+    NTSTATUS status = WdfDriverCreate(object, path, WDF_NO_OBJECT_ATTRIBUTES, &config, WDF_NO_HANDLE);
+    DadaTrace(11, status); return status;
 }
 
 NTSTATUS DadaAdd(WDFDRIVER driver, PWDFDEVICE_INIT init)
 {
+    UNICODE_STRING service_path;
+    RtlInitUnicodeString(&service_path, WdfDriverGetRegistryPath(driver));
+    DadaTraceInit(&service_path);
+    DadaTrace(20, STATUS_SUCCESS);
     WDF_PNPPOWER_EVENT_CALLBACKS callbacks;
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&callbacks);
     callbacks.EvtDevicePrepareHardware = DadaPrepare;
@@ -132,24 +156,30 @@ NTSTATUS DadaAdd(WDFDRIVER driver, PWDFDEVICE_INIT init)
     attributes.EvtCleanupCallback = DadaCleanup;
     WDFDEVICE device;
     NTSTATUS status = WdfDeviceCreate(&init, &attributes, &device);
+    DadaTrace(21, status);
     if (!NT_SUCCESS(status)) return status;
     DADA_CONTEXT *d = DadaContext(device); d->device = device;
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes); attributes.ParentObject = device;
     status = WdfWaitLockCreate(&attributes, &d->lock);
+    DadaTrace(22, status);
     if (!NT_SUCCESS(status)) return status;
     WDF_IO_QUEUE_CONFIG queue;
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queue, WdfIoQueueDispatchParallel);
     queue.EvtIoInternalDeviceControl = DadaHid;
     status = WdfIoQueueCreate(device, &queue, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
+    DadaTrace(23, status);
     if (!NT_SUCCESS(status)) return status;
     WDF_IO_QUEUE_CONFIG_INIT(&queue, WdfIoQueueDispatchManual);
     status = WdfIoQueueCreate(device, &queue, WDF_NO_OBJECT_ATTRIBUTES, &d->reports);
+    DadaTrace(24, status);
     if (!NT_SUCCESS(status)) return status;
-    return create_diagnostic(driver, device);
+    status = create_diagnostic(driver, device);
+    DadaTrace(25, status); return status;
 }
 
 NTSTATUS DadaPrepare(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST resources)
 {
+    DadaTrace(30, STATUS_SUCCESS);
     UNREFERENCED_PARAMETER(raw);
     DADA_CONTEXT *d = DadaContext(device); d->snapshot.stage = 1;
     /* Validate the entire translated resource list before mapping anything. */
@@ -171,6 +201,7 @@ NTSTATUS DadaPrepare(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST resources)
         }
     }
     d->mapped_count = found;
+    DadaTrace(31, STATUS_SUCCESS);
     return STATUS_SUCCESS;
 }
 
@@ -194,6 +225,7 @@ static int transfer(void *cookie, const uint8_t *tx, uint8_t *rx, size_t bytes)
 
 NTSTATUS DadaStart(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
 {
+    DadaTrace(50, STATUS_SUCCESS);
     UNREFERENCED_PARAMETER(previous);
     DADA_CONTEXT *d = DadaContext(device);
     if (d->spi.CommandUncertain) return STATUS_SUCCESS;
@@ -230,6 +262,7 @@ NTSTATUS DadaStart(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
     InterlockedExchange(&d->stopping, 0); d->snapshot.stage = 8;
     WdfTimerStart(d->poll, WDF_REL_TIMEOUT_IN_MS(8));
 done:
+    DadaTrace(50 + d->snapshot.stage, status);
     d->snapshot.last_status = (ULONG)status;
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "DadaTouch stage=%lu status=%08lx cmd=%02x response=%02x len=%u\n",
                d->snapshot.stage, status, d->tcm.last_command, d->tcm.code, d->tcm.length);
