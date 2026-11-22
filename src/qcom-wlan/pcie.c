@@ -175,7 +175,13 @@ WcnPcieSetup (
         return STATUS_DEVICE_NOT_CONNECTED;
     }
 
+#ifdef DADA_WLAN
+    /* No endpoint DMA before its SMMU route and all initial buffers validate. */
+    WcnCfgWrite(Dev, 0x04, (WcnCfgRead(Dev, 0x04) & 0xffff & ~4u) | 0x0402);
+    if (WcnCfgRead(Dev, 0x04) & 4u) return STATUS_DEVICE_BUSY;
+#else
     WcnCfgWrite (Dev, 0x04, (WcnCfgRead (Dev, 0x04) & 0xFFFF) | 0x0406);
+#endif
 
     Express = WcnCfgFindCapability (Dev, 0x10);
     if (Express != 0) {
@@ -409,6 +415,9 @@ WcnSmmuSetupLocked (VOID)
     }
 
     Count = READ_REGISTER_ULONG (&Smmu[SMMU_IDR0 / 4]) & 0xFF;
+#ifdef DADA_WLAN
+    if (Count > 127) Count = 127; /* Match the touch path's reliable emulated groups. */
+#endif
 
     if (Count == 0 || Count > 256) {
         Status = STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -467,10 +476,30 @@ out:
     return Status;
 }
 
+#ifdef DADA_WLAN
+static uint32_t DadaWlanSmmuRead(void *cookie, uint32_t offset)
+{
+    PWCN_DEVICE d = cookie;
+    if (offset >= 0x100000 || (offset & 3)) return UINT32_MAX;
+    PUCHAR base = offset < 0x1000 ? d->DadaSmmuRegs : d->DadaSmmuContext;
+    return READ_REGISTER_ULONG((volatile ULONG *)(base + (offset < 0x1000 ? offset : offset - 0x1000)));
+}
+NTSTATUS WcnSmmuSetup(PWCN_DEVICE Dev) {
+#else
 NTSTATUS WcnSmmuSetup(VOID) {
+#endif
     PLATFORM_LOCK_GUARD guard={0};NTSTATUS status=PlatformLockAcquire(&guard,TRUE);
     if(status!=STATUS_SUCCESS)return status;
-    __try {status=WcnSmmuSetupLocked();}
+    __try {
+#ifdef DADA_WLAN
+        DssRead(&Dev->DadaSmmu, Dev, DadaWlanSmmuRead, 0x100000);
+        Dev->DadaDmaGuardReason = Dev->DadaSmmu.dma_guard_reason;
+        if (Dev->DadaDmaGuardReason) status = STATUS_DEVICE_CONFIGURATION_ERROR;
+        else status = WcnSmmuSetupLocked();
+#else
+        status=WcnSmmuSetupLocked();
+#endif
+    }
     __finally {NTSTATUS released=PlatformLockRelease(&guard);if(NT_SUCCESS(status))status=released;}
     return status;
 }

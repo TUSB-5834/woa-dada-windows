@@ -1,0 +1,74 @@
+;
+; WCN7861 (Qualcomm PEACH, 17cb:110e) on Xiaomi dada, exposed by UEFI as the WLN0
+; ACPI node (ACPI\DADW7861). Firmware is read from
+; %SystemRoot%\System32\drivers\wcn7861\ (amss.bin and friends).
+;
+[Version]
+Signature="$WINDOWS NT$"
+Class=Net
+ClassGuid={4d36e972-e325-11ce-bfc1-08002be10318}
+Provider=%ProviderString%
+DriverVer=11/22/2026,26.11.22.1
+CatalogFile=dada_wlan.cat
+PnpLockdown=1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskDesc%,,,
+
+[SourceDisksFiles]
+dada_wlan.sys = 1
+
+[Manufacturer]
+%ManufacturerString% = Qualcomm, NTarm64.10.0...22000
+
+[Qualcomm.NTarm64.10.0...22000]
+%DeviceDesc% = dada_wlan_Device, ACPI\DADW7861
+
+[dada_wlan_Device.NT]
+CopyFiles = dada_wlan_CopyFiles
+Characteristics = 0x84
+BusType = 0
+AddReg = dada_wlan_Ndi
+*IfType = 71
+*MediaType = 16
+*PhysicalMediaType = 9
+NumberOfNetworkInterfaces = 1
+
+[dada_wlan_CopyFiles]
+dada_wlan.sys
+
+[dada_wlan_Device.NT.Services]
+AddService = dada_wlan, 0x00000002, dada_wlan_Service_Inst
+
+[dada_wlan_Service_Inst]
+DisplayName   = %ServiceDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\dada_wlan.sys
+
+[dada_wlan_Device.NT.Wdf]
+KmdfService = dada_wlan, dada_wlan_wdfsect
+
+[dada_wlan_wdfsect]
+KmdfLibraryVersion = 1.33
+
+[dada_wlan_Ndi]
+HKR, Ndi, Service, 0, "dada_wlan"
+HKR, Ndi\Interfaces, UpperRange, 0, "ndis5"
+HKR, Ndi\Interfaces, LowerRange, 0, "wlan"
+HKR, NetworkInterface, *IfConnectorPresent, 0x00010001, 1
+HKR, NetworkInterface, *ConnectionType, 0x00010001, 1
+HKR, NetworkInterface, *DirectionType, 0x00010001, 0
+HKR, NetworkInterface, *AccessType, 0x00010001, 2
+HKR, NetworkInterface, *HardwareLoopback, 0x00010001, 0
+
+[Strings]
+ProviderString     = "AnyLaySys"
+ManufacturerString = "Qualcomm"
+DiskDesc           = "AnyLaySys WCN7861 Wi-Fi Driver"
+DeviceDesc         = "Qualcomm WCN7861 Wi-Fi Adapter"
+ServiceDesc        = "Qualcomm WCN7861 Wi-Fi Driver"

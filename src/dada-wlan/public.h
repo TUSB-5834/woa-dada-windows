@@ -1,0 +1,21 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#ifndef DADA_WLAN_PUBLIC_H
+#define DADA_WLAN_PUBLIC_H
+#include <stdint.h>
+#include "../dada-touch/drv/smmu_snapshot.h"
+#define DADA_WLAN_SNAPSHOT_IOCTL 0x00222004u
+#define DADA_WLAN_SNAPSHOT_VERSION 1u
+typedef struct {
+    uint32_t size, version, stage, last_status, interrupts, worker_ticks;
+    uint32_t mhi_ready, mission_mode, execution_environment, system_error;
+    uint32_t qmi_step, qmi_failed, board_id, wmi_ready, scan_state, ap_count;
+    uint32_t runtime_ready, runtime_errors, join_state, join_failed, dma_guard_reason;
+    uint32_t qmi_message, qmi_result, qmi_error;
+    DSS_SNAPSHOT smmu;
+} DADA_WLAN_SNAPSHOT;
+#ifdef __cplusplus
+static_assert(sizeof(DADA_WLAN_SNAPSHOT) == 232, "WLAN diagnostic ABI changed");
+#else
+_Static_assert(sizeof(DADA_WLAN_SNAPSHOT) == 232, "WLAN diagnostic ABI changed");
+#endif
+#endif

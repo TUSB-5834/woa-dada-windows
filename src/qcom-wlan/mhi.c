@@ -764,6 +764,15 @@ WcnMhiPowerDown (
     _In_ PWCN_DEVICE Dev
     )
 {
+#ifdef DADA_WLAN
+    if (Dev->Config) {
+        ULONG command = WcnCfgRead(Dev, 0x04);
+        if (command != MAXULONG) {
+            WcnCfgWrite(Dev, 0x04, (command & 0xffff) & ~4u);
+            (VOID)WcnCfgRead(Dev, 0x04);
+        }
+    }
+#endif
     if (Dev->Bar == NULL || Dev->Mhi.Bhi == 0) {
         return;
     }

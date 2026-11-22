@@ -19,6 +19,9 @@
 #include <ntddk.h>
 #include <ntstrsafe.h>
 #include <wdf.h>
+#ifdef DADA_WLAN
+#include "../dada-wlan/public.h"
+#endif
 
 #define WCN_HOTSPOT_CLIENTS 8u
 #define WCN_TAG                     'nCWh'
@@ -488,6 +491,12 @@ typedef struct _WCN_JOIN {
 } WCN_JOIN, *PWCN_JOIN;
 
 typedef struct _WCN_DEVICE {
+#ifdef DADA_WLAN
+    WDFDEVICE DadaDiag;
+    PUCHAR DadaSmmuRegs, DadaSmmuContext;
+    DSS_SNAPSHOT DadaSmmu;
+    volatile ULONG DadaStage, DadaStatus, DadaInterrupts, DadaWorkerTicks, DadaDmaGuardReason, DadaQmiMsg, DadaQmiResult, DadaQmiError;
+#endif
     PVOID Stage8,SecondaryStage8,RoleStage8,Hotspot,Tdls,P2p;
     BOOLEAN P2pClient;
     ULONG MgmtSequence,MgmtInUse[4];
@@ -599,7 +608,18 @@ ULONG WcnDbiRead (_In_ PWCN_DEVICE Dev, _In_ ULONG Offset);
 VOID WcnDbiWrite (_In_ PWCN_DEVICE Dev, _In_ ULONG Offset, _In_ ULONG Value);
 NTSTATUS WcnPcieSetup (_In_ PWCN_DEVICE Dev);
 NTSTATUS WcnPcieConfigSid (_In_ PWCN_DEVICE Dev);
+#ifdef DADA_WLAN
+NTSTATUS WcnSmmuSetup (PWCN_DEVICE Dev);
+VOID DadaWlanStage(PWCN_DEVICE Dev, ULONG Stage, NTSTATUS Status);
+NTSTATUS DadaWlanDiagCreate(WDFDRIVER Driver, WDFDEVICE Target);
+VOID DadaWlanDeviceCleanup(WDFOBJECT Object);
+NTSTATUS DadaWlanPrepare(PWCN_DEVICE Dev, WDFCMRESLIST Resources);
+VOID DadaWlanUnmap(PWCN_DEVICE Dev);
+#define WCN_RECORD(D,S,R) DadaWlanStage(D,S,R)
+#else
 NTSTATUS WcnSmmuSetup (VOID);
+#define WCN_RECORD(D,S,R) ((void)0)
+#endif
 VOID WcnPcieSwReset (_In_ PWCN_DEVICE Dev, _In_ BOOLEAN PowerOn);
 VOID WcnPcieMsiEnable (_In_ PWCN_DEVICE Dev, _In_ BOOLEAN Enable);
 

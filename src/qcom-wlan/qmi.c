@@ -47,7 +47,11 @@
 #define QMI_FW_CAP_AUX_UC           (1ULL << 2)
 #define QMI_ERR_HARDWARE_RESTRICTED 0x53
 
-#define WCN_FIRMWARE_DIR            L"\\SystemRoot\\System32\\drivers\\wcn7861\\"
+#ifdef DADA_WLAN
+#define WCN_FIRMWARE_DIR L"\\SystemRoot\\System32\\drivers\\dada-wlan\\"
+#else
+#define WCN_FIRMWARE_DIR L"\\SystemRoot\\System32\\drivers\\wcn7861\\"
+#endif
 #define WCN_REGDB_FILE              WCN_FIRMWARE_DIR L"regdb.bin"
 #define WCN_BOARD_FILE              WCN_FIRMWARE_DIR L"board.bin"
 #define WCN_M3_FILE                 WCN_FIRMWARE_DIR L"m3.bin"
@@ -776,6 +780,9 @@ QmiResponse (
         return;
     }
     Qmi->Outstanding = 0;
+#ifdef DADA_WLAN
+    Dev->DadaQmiMsg = MsgId; Dev->DadaQmiResult = Result; Dev->DadaQmiError = Error;
+#endif
 
     switch (MsgId) {
     case QMI_WLFW_PHY_CAP:

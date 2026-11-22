@@ -2,7 +2,20 @@
 #include <ntifs.h> /* documented ZwWaitForSingleObject for thread-create rollback */
 #include "wcn7861.h"
 
-#define WCN_FIRMWARE_PATH   L"\\SystemRoot\\System32\\drivers\\wcn7861\\amss.bin"
+#ifdef DADA_WLAN
+#include "../dada-touch/drv/entry_trace.h"
+#define WCN_FIRMWARE_PATH L"\\SystemRoot\\System32\\drivers\\dada-wlan\\amss.bin"
+DRIVER_INITIALIZE DadaWlanImageEntry;
+DRIVER_INITIALIZE FxDriverEntry;
+void __security_init_cookie(void);
+__declspec(safebuffers) NTSTATUS DadaWlanImageEntry(PDRIVER_OBJECT object, PUNICODE_STRING path)
+{
+    __security_init_cookie(); DadaTraceInit(path); DadaTrace(1, STATUS_SUCCESS);
+    NTSTATUS status = FxDriverEntry(object, path); DadaTrace(3, status); return status;
+}
+#else
+#define WCN_FIRMWARE_PATH L"\\SystemRoot\\System32\\drivers\\wcn7861\\amss.bin"
+#endif
 
 DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD WcnEvtDeviceAdd;
@@ -132,6 +145,18 @@ WcnDmaAllocAligned (
         RtlZeroMemory (Dma, sizeof (*Dma));
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+#ifdef DADA_WLAN
+    /* The selected SMMU path is physical bypass. Reject translated/nonlinear
+     * logical buffers before handing any address to the endpoint. */
+    for (SIZE_T off = 0; off < Length; off += PAGE_SIZE) {
+        PHYSICAL_ADDRESS physical = MmGetPhysicalAddress((PUCHAR)Dma->Va + off);
+        if ((ULONG64)physical.QuadPart != Dma->La + off) {
+            Dev->DadaDmaGuardReason = 30;
+            WdfObjectDelete(Dma->Buffer); RtlZeroMemory(Dma, sizeof(*Dma));
+            return STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+    }
+#endif
     RtlZeroMemory (Dma->Va, Length);
     return STATUS_SUCCESS;
 }
@@ -154,26 +179,37 @@ WcnThread (
     PWCN_DEVICE Dev = Context;
     NTSTATUS Status;
 
-    Status = WcnPcieSetup (Dev);
+    Status = WcnPcieSetup (Dev); WCN_RECORD(Dev, 2, Status);
     if (NT_SUCCESS (Status)) {
-        Status = WcnPcieConfigSid (Dev);
+        Status = WcnPcieConfigSid (Dev); WCN_RECORD(Dev, 3, Status);
     }
     if (NT_SUCCESS (Status)) {
+#ifdef DADA_WLAN
+        Status = WcnSmmuSetup (Dev);
+#else
         Status = WcnSmmuSetup ();
+#endif
+        WCN_RECORD(Dev, 4, Status);
     }
     if (NT_SUCCESS (Status)) {
-        Status = WcnReadFile (WCN_FIRMWARE_PATH, &Dev->Firmware, &Dev->FirmwareSize);
+        Status = WcnReadFile (WCN_FIRMWARE_PATH, &Dev->Firmware, &Dev->FirmwareSize); WCN_RECORD(Dev, 5, Status);
     }
     if (NT_SUCCESS (Status)) {
         WcnPcieSwReset (Dev, TRUE);
         WcnPcieMsiEnable (Dev, TRUE);
-        Status = WcnMhiPrepare (Dev);
+        Status = WcnMhiPrepare (Dev); WCN_RECORD(Dev, 6, Status);
     }
     if (NT_SUCCESS (Status)) {
+#ifdef DADA_WLAN
+        WcnCfgWrite(Dev, 0x04, (WcnCfgRead(Dev, 0x04) & 0xffff) | 4u);
+        if (!(WcnCfgRead(Dev, 0x04) & 4u)) Status = STATUS_DEVICE_HARDWARE_ERROR;
+        else
+#endif
         Status = WcnMhiPowerUp (Dev);
+        WCN_RECORD(Dev, 7, Status);
     }
     if (NT_SUCCESS (Status)) {
-        Status = WcnMhiStartChannels (Dev);
+        Status = WcnMhiStartChannels (Dev); WCN_RECORD(Dev, 8, Status);
     }
 
     if (Dev->Firmware != NULL) {
@@ -182,6 +218,10 @@ WcnThread (
     }
 
     while (!Dev->Stop) {
+#ifdef DADA_WLAN
+        InterlockedIncrement((volatile LONG *)&Dev->DadaWorkerTicks);
+        if (Dev->Ce.WmiReady && Dev->DadaStage < 10) WCN_RECORD(Dev, 10, STATUS_SUCCESS);
+#endif
         WcnWait (Dev, 100);
         if (Dev->Stop) {
             break;
@@ -214,6 +254,9 @@ WcnEvtIsr (
     if (Pending == 0 || Pending == MAXULONG) {
         return FALSE;
     }
+#ifdef DADA_WLAN
+    InterlockedIncrement((volatile LONG *)&Dev->DadaInterrupts);
+#endif
     WcnDbiWrite (Dev, DBI_MSI_INTR0_STATUS, Pending);
     WdfInterruptQueueDpcForIsr (Interrupt);
     return TRUE;
@@ -238,6 +281,10 @@ WcnEvtPrepareHardware (
     _In_ WDFCMRESLIST ResourcesTranslated
     )
 {
+#ifdef DADA_WLAN
+    UNREFERENCED_PARAMETER(ResourcesRaw);
+    return DadaWlanPrepare(WcnGetDevice(Device), ResourcesTranslated);
+#else
     PWCN_DEVICE Dev = WcnGetDevice (Device);
     PCM_PARTIAL_RESOURCE_DESCRIPTOR Desc;
     ULONG Index;
@@ -252,7 +299,11 @@ WcnEvtPrepareHardware (
         if (Desc == NULL || Desc->Type != CmResourceTypeMemory) {
             continue;
         }
-        Mapped = MmMapIoSpaceEx (Desc->u.Memory.Start, Desc->u.Memory.Length, PAGE_READWRITE | PAGE_NOCACHE);
+        ULONG protection = PAGE_READWRITE;
+#ifdef DADA_WLAN
+        if (Desc->u.Memory.Start.QuadPart == 0x15001000) protection = PAGE_READONLY;
+#endif
+        Mapped = MmMapIoSpaceEx (Desc->u.Memory.Start, Desc->u.Memory.Length, protection | PAGE_NOCACHE);
         if (Mapped == NULL) {
             return STATUS_INSUFFICIENT_RESOURCES;
         }
@@ -269,6 +320,18 @@ WcnEvtPrepareHardware (
             Dev->Dbi = Mapped;
             Dev->DbiLength = Desc->u.Memory.Length;
             break;
+#ifdef DADA_WLAN
+        case 0x15000000:
+            if (Desc->u.Memory.Length != 0x1000 || Dev->DadaSmmuRegs) {
+                MmUnmapIoSpace(Mapped, Desc->u.Memory.Length); return STATUS_DEVICE_CONFIGURATION_ERROR;
+            }
+            Dev->DadaSmmuRegs = Mapped; break;
+        case 0x15001000:
+            if (Desc->u.Memory.Length != 0xff000 || Dev->DadaSmmuContext) {
+                MmUnmapIoSpace(Mapped, Desc->u.Memory.Length); return STATUS_DEVICE_CONFIGURATION_ERROR;
+            }
+            Dev->DadaSmmuContext = Mapped; break;
+#endif
         case 0x01C00000:
             Dev->Parf = Mapped;
             Dev->ParfLength = Desc->u.Memory.Length;
@@ -282,7 +345,12 @@ WcnEvtPrepareHardware (
     if (Dev->Bar == NULL || Dev->Config == NULL || Dev->Dbi == NULL) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
+#ifdef DADA_WLAN
+    if (!Dev->DadaSmmuRegs || !Dev->DadaSmmuContext) return STATUS_DEVICE_CONFIGURATION_ERROR;
+    WCN_RECORD(Dev, 1, STATUS_SUCCESS);
+#endif
     return STATUS_SUCCESS;
+#endif
 }
 
 NTSTATUS
@@ -295,6 +363,9 @@ WcnEvtReleaseHardware (
 
     UNREFERENCED_PARAMETER (ResourcesTranslated);
 
+#ifdef DADA_WLAN
+    DadaWlanUnmap(Dev);
+#endif
     WcnStage7Cleanup (Dev);
     WcnDpCleanup (Dev);
     if (Dev->Bar != NULL) {
@@ -344,7 +415,7 @@ WcnEvtD0EntryPostInterruptsEnabled (
         return Status;
     }
     ZwClose (Thread);
-    Status = WcnStage8Ready (Dev);
+    Status = WcnStage8Ready (Dev); WCN_RECORD(Dev, 20, Status);
     if (!NT_SUCCESS (Status)) {
         Dev->Stop = TRUE;
         KeSetEvent (&Dev->WorkEvent, IO_NO_INCREMENT, FALSE);
@@ -410,6 +481,9 @@ WcnEvtDeviceAdd (
     WdfDeviceInitSetPnpPowerEventCallbacks (DeviceInit, &PnpPower);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE (&Attributes, WCN_DEVICE);
+#ifdef DADA_WLAN
+    Attributes.EvtCleanupCallback = DadaWlanDeviceCleanup;
+#endif
     Status = WdfDeviceCreate (&DeviceInit, &Attributes, &Device);
     if (!NT_SUCCESS (Status)) {
         return Status;
@@ -417,6 +491,10 @@ WcnEvtDeviceAdd (
 
     Dev = WcnGetDevice (Device);
     Dev->Device = Device;
+#ifdef DADA_WLAN
+    Status = DadaWlanDiagCreate(Driver, Device);
+    if (!NT_SUCCESS(Status)) return Status;
+#endif
     KeInitializeSpinLock (&Dev->WindowLock);
     KeInitializeEvent (&Dev->WorkEvent, SynchronizationEvent, FALSE);
     Status = WcnStage8Create (Dev);

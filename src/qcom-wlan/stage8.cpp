@@ -669,7 +669,8 @@ static void S8ScanService(S8 *S)
     if(S->ScanPending&&!S->ScanAborting){
         NTSTATUS St=STATUS_SUCCESS;bool Finish=false;
         if(!S->Radio||D->Scan.Failed){St=STATUS_DEVICE_NOT_READY;Finish=true;}
-        else if(!(!S->ScanIssued&&(S->J->CsaState||S->ActionPending||S->RoamPending||S->ConnectPending||S->KeyRequest||(S->Connect&&!S->J->Authorized)))) if(!S->ScanIssued&&(OtherScan||WcnP2pScanOwned(D))){}
+        else if(!S->ScanIssued&&(S->J->CsaState||S->ActionPending||S->RoamPending||S->ConnectPending||S->KeyRequest||(S->Connect&&!S->J->Authorized))){}
+        else if(!S->ScanIssued&&(OtherScan||WcnP2pScanOwned(D))){}
         else if(!S->ScanIssued&&S->P2pRole&&!WcnStage8SecondaryIdle(D)){}
         else if(!S->ScanIssued&&!S->J->Created){St=WcnStage7EnsureVdev(D,S->J);if(St!=STATUS_DEVICE_BUSY&&!NT_SUCCESS(St))Finish=true;}
         else if(!S->ScanIssued&&S->J->VdevAt&&WcnNowMs()-S->J->VdevAt<200){}
