@@ -16,8 +16,11 @@ int DtcRead(DTC_CONTEXT *ctx)
 {
     uint8_t header[4], chunk[256];
     size_t remaining, offset = 0;
+    ctx->read_payload_bytes = ctx->continuation_header = 0;
+    ctx->read_complete = ctx->last_padding = 0; ctx->last_header = 0;
     int result = transfer(ctx, NULL, header, sizeof(header));
     if (result != DTC_OK) return result;
+    memcpy(&ctx->last_header, header, sizeof(header));
     if (header[0] == 0xff) return DTC_EMPTY;
     if (header[0] != 0xa5) return DTC_PROTOCOL_ERROR;
     ctx->code = header[1];
@@ -31,18 +34,23 @@ int DtcRead(DTC_CONTEXT *ctx)
         /* TouchComm v1 treats a final standalone padding byte as implicit. */
         if (bytes == 1 && remaining == 1) {
             ctx->payload[offset++] = 0x5a;
+            ctx->read_payload_bytes = (uint16_t)offset;
             remaining--;
             continue;
         }
         ctx->io.delay_ms(ctx->io.cookie, 1);
         result = transfer(ctx, NULL, chunk, bytes + 2);
         if (result != DTC_OK) return result;
+        ctx->continuation_header = le16(chunk);
         if (chunk[0] != 0xa5 || chunk[1] != 0x03) return DTC_PROTOCOL_ERROR;
         memcpy(ctx->payload + offset, chunk + 2, bytes);
         offset += bytes;
+        ctx->read_payload_bytes = (uint16_t)offset;
         remaining -= bytes;
     }
-    if (ctx->length && ctx->payload[ctx->length] != 0x5a) return DTC_PROTOCOL_ERROR;
+    if (ctx->length) ctx->last_padding = ctx->payload[ctx->length];
+    if (ctx->length && ctx->last_padding != 0x5a) return DTC_PROTOCOL_ERROR;
+    ctx->read_complete = 1;
     ctx->messages++;
     return DTC_OK;
 }

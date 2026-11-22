@@ -281,11 +281,20 @@ done:
         ULONG part; RtlCopyMemory(&part, d->tcm.part_number + 4 * i, sizeof(part));
         DadaTrace(142 + i, part);
     }
+    DadaTrace(190, d->tcm.last_header); DadaTrace(191, d->tcm.continuation_header);
+    DadaTrace(192, d->tcm.read_complete); DadaTrace(193, d->tcm.last_padding); DadaTrace(194, d->tcm.read_payload_bytes);
     DadaTrace(198, d->tcm.report_config_bytes);
-    ULONG format_bytes = d->tcm.report_config_bytes < 128 ? d->tcm.report_config_bytes : 128;
+    const UCHAR *format_data = d->tcm.report_config;
+    ULONG format_bytes = d->tcm.report_config_bytes;
+    if (!format_bytes && d->tcm.init_stage == 8 && d->tcm.last_command == 0x25) {
+        format_data = d->tcm.payload;
+        format_bytes = d->tcm.length < d->tcm.read_payload_bytes ? d->tcm.length : d->tcm.read_payload_bytes;
+    }
+    if (format_bytes > 128) format_bytes = 128;
+    DadaTrace(199, format_bytes);
     for (ULONG i = 0; i < format_bytes; i += 4) {
         ULONG value = 0, bytes = format_bytes - i < 4 ? format_bytes - i : 4;
-        RtlCopyMemory(&value, d->tcm.report_config + i, bytes);
+        RtlCopyMemory(&value, format_data + i, bytes);
         DadaTrace(200 + i / 4, value);
     }
     DadaTrace(50 + d->snapshot.stage, status);

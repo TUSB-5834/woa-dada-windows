@@ -179,6 +179,7 @@ int main(void)
     assert(DtcRead(&ctx) == DTC_OK && ctx.length == DTC_MESSAGE_BYTES && fake.chunks > 60);
     message(0x11, 4); fake.wrong_continue = 1; assert(DtcRead(&ctx) == DTC_PROTOCOL_ERROR); fake.wrong_continue = 0;
     message(0x11, 3); fake.payload[3] = 0; assert(DtcRead(&ctx) == DTC_PROTOCOL_ERROR);
+    assert(!ctx.read_complete && ctx.read_payload_bytes == 4 && ctx.last_padding == 0 && ctx.last_header == 0x000311a5);
     fake.fail = 1; assert(DtcRead(&ctx) == DTC_IO_ERROR); fake.fail = 0;
     fake.attention = 0; assert(DtcCommand(&ctx, 0x20, NULL, 0) == DTC_TIMEOUT);
     puts("TCM tests passed: v1 initialization, standard format, ten fingers and explicit lifts, bounds, continued reads, bad padding, I/O/timeouts, flash-command rejection, bounded large configuration writes, continuation failure and app boot readiness");

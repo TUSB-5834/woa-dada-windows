@@ -34,6 +34,9 @@ typedef struct {
     uint8_t report_config[DTC_CONFIG_BYTES];
     DTR_LAYOUT layout;
     uint16_t report_config_bytes;
+    uint16_t read_payload_bytes, continuation_header;
+    uint32_t last_header;
+    uint8_t read_complete, last_padding;
     uint16_t length, max_x, max_y, max_write, config_size, active, app_status;
     uint16_t previous_x[DTC_CONTACTS], previous_y[DTC_CONTACTS];
     uint8_t code, last_command, max_contacts, ready, init_stage;
