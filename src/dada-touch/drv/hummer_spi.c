@@ -432,6 +432,13 @@ static NTSTATUS HspConfigureSmmuLocked(PHSP_CTX Ctx)
      * only previously invalid GPI/QUP slots. UFS and context banks stay intact. */
     if (HspRd(Ctx->Smmu, HSP_SMMU_S2CR(Ctx->SmmuSnapshot.stream[0].slot)) != UfsS2cr)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
+    if (Ctx->SmmuSnapshot.stream[0].dma_path == 2) {
+        ULONG cbar = (1u << ((Ctx->SmmuSnapshot.idr1 & 0x80000000u) ? 16 : 12)) + (UfsS2cr & 255u) * 4u;
+        /* Recheck both translation stages immediately before publishing our
+         * stream matches. Read-only context registers are never changed. */
+        if ((smmu_read(Ctx, Ctx->SmmuSnapshot.stream[0].cb_offset) & 1u) ||
+            ((smmu_read(Ctx, cbar) >> 16) & 3u) != 1) return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
     for (ULONG index = 0; index < 2; index++) {
         if (Ctx->SmmuSnapshot.stream[index + 1].matches) continue;
         ULONG slot = Ctx->SmmuSlot[index];
@@ -515,29 +522,34 @@ HspWriteTre (
     Words[3] = (Type << HSP_TRE_TYPE_SHIFT) | Flags;
 }
 
-static
-NTSTATUS
-HspCommand(PHSP_CTX Ctx, BOOLEAN Event, ULONG Channel, ULONG Opcode, ULONG Want)
+static ULONG HspObserveGpi(PHSP_CTX Ctx, ULONG offset)
 {
-    ULONG Index;
+    DadaTrace(110, offset);
+    ULONG value = HspGpiRd(Ctx, offset);
+    DadaTrace(111, value);
+    return value;
+}
+
+static NTSTATUS HspCommand(PHSP_CTX Ctx, BOOLEAN Event, ULONG Channel, ULONG Opcode, ULONG Want)
+{
     ULONG Source = Event ? HSP_SRC_EV_CH_IRQ(Ctx->Gpii) : HSP_SRC_CH_IRQ(Ctx->Gpii);
     ULONG Bit = Event ? 1u : 1u << Channel;
+    DadaTrace(112, (Event ? 0x80000000u : 0) | (Ctx->Gpii << 16) | (Channel << 12) | (Opcode << 4) | Want);
     HspGpiWr(Ctx, Event ? HSP_SRC_EV_CH_IRQ_CLR(Ctx->Gpii) : HSP_SRC_CH_IRQ_CLR(Ctx->Gpii), Bit);
-    if (Event) {
-        HspGpiWr(Ctx, HSP_EV_CMD(Ctx->Gpii), (Opcode << 24) | HSP_EV_CHID);
-    } else {
-        HspChanCmd(Ctx, Channel, Opcode);
-    }
+    if (Event) HspGpiWr(Ctx, HSP_EV_CMD(Ctx->Gpii), (Opcode << 24) | HSP_EV_CHID);
+    else HspChanCmd(Ctx, Channel, Opcode);
+    NTSTATUS status = STATUS_IO_TIMEOUT;
     if (Opcode == HSP_CH_DE_ALLOC) {
-        for (Index = 0; Index < HSP_POLL_TRIES; Index++) {
-            ULONG Value = HspGpiRd(Ctx, Source);
-            if (Value != MAXULONG && (Value & Bit) != 0) return STATUS_SUCCESS;
+        for (ULONG index = 0; index < HSP_POLL_TRIES; index++) {
+            ULONG value = HspGpiRd(Ctx, Source);
+            if (value != MAXULONG && (value & Bit)) { status = STATUS_SUCCESS; break; }
             HspWaitUs(100);
         }
-        Ctx->CommandUncertain = TRUE;
-        return STATUS_IO_TIMEOUT;
-    }
-    return HspCmdWait(Ctx, Event ? HSP_EV_CNTXT(Ctx->Gpii) : HSP_CH_CNTXT(Ctx->Gpii, Channel), Want);
+        if (!NT_SUCCESS(status)) Ctx->CommandUncertain = TRUE;
+    } else status = HspCmdWait(Ctx, Event ? HSP_EV_CNTXT(Ctx->Gpii) : HSP_CH_CNTXT(Ctx->Gpii, Channel), Want);
+    (VOID)HspObserveGpi(Ctx, Event ? HSP_EV_CNTXT(Ctx->Gpii) : HSP_CH_CNTXT(Ctx->Gpii, Channel));
+    DadaTrace(113, status);
+    return status;
 }
 
 static
@@ -671,21 +683,25 @@ HspStartDma (_Inout_ PHSP_CTX Ctx)
     if (Ctx == NULL || Ctx->Buffers[4] == NULL || !Ctx->SmmuReady || Ctx->Ready || Ctx->MasksSaved) {
         return STATUS_INVALID_DEVICE_STATE;
     }
+    DadaTrace(114, STATUS_SUCCESS);
     HspSeGpiMode(Ctx);
+    DadaTrace(115, STATUS_SUCCESS);
     if (HspSeRd(Ctx, HSP_SE_OUTPUT_CTRL) != 0x7Fu ||
         (HspSeRd(Ctx, HSP_SE_CGC_CTRL) & 0x7Fu) != 0x7Fu ||
         (HspSeRd(Ctx, HSP_SE_GENI_DMA_MODE_EN) & 1u) == 0 ||
         (HspSeRd(Ctx, HSP_SE_GSI_EVENT_EN) & 0xFu) != 0xFu) return STATUS_IO_DEVICE_ERROR;
     for (Instance = 1; Instance <= 4; Instance++) {
-        Value = HspGpiRd(Ctx, HSP_EE_STATUS(Instance));
+        Value = HspObserveGpi(Ctx, HSP_EE_STATUS(Instance));
         if (Value == MAXULONG || (Value & 1) == 0) continue;
-        if (HSP_C0_CHSTATE(HspGpiRd(Ctx, HSP_CH_CNTXT(Instance, 0))) != 0 ||
-            HSP_C0_CHSTATE(HspGpiRd(Ctx, HSP_CH_CNTXT(Instance, 1))) != 0 ||
-            HSP_C0_CHSTATE(HspGpiRd(Ctx, HSP_EV_CNTXT(Instance))) != 0) continue;
+        ULONG tx = HspObserveGpi(Ctx, HSP_CH_CNTXT(Instance, 0));
+        ULONG rx = HspObserveGpi(Ctx, HSP_CH_CNTXT(Instance, 1));
+        ULONG ev = HspObserveGpi(Ctx, HSP_EV_CNTXT(Instance));
+        if (HSP_C0_CHSTATE(tx) || HSP_C0_CHSTATE(rx) || HSP_C0_CHSTATE(ev)) continue;
         break;
     }
     if (Instance > 4) return STATUS_DEVICE_BUSY;
     Ctx->Gpii = Instance;
+    DadaTrace(116, Instance);
     HspMasks(Ctx, FALSE);
     if (Ctx->Faulted || !Ctx->MasksSaved) {
         if (Ctx->MasksSaved) {
@@ -813,6 +829,8 @@ HspXfer (
 
     if (Ctx == NULL || Cfg == NULL || Tx == NULL || Rx == NULL || Len == 0 || Len > HSP_DATA_BYTES) return STATUS_INVALID_PARAMETER;
     if (!Ctx->Ready || Ctx->Faulted) return STATUS_INVALID_DEVICE_STATE;
+    BOOLEAN trace = Ctx->TraceXfers < 8;
+    if (trace) { Ctx->TraceXfers++; DadaTrace(117, Len); }
     RtlCopyMemory(Ctx->TxData, Tx, Len);
     RtlZeroMemory(Ctx->RxData, Len);
     Tx0 = Ctx->TxWp; Tx1 = (Tx0 + 1) % HSP_CH_ELEMS; Tx2 = (Tx0 + 2) % HSP_CH_ELEMS;
@@ -832,7 +850,15 @@ HspXfer (
     HspGpiWr(Ctx, HSP_CH_DB(Ctx->Gpii, 1), (ULONG)(Ctx->RxPhys.QuadPart + Ctx->RxWp * HSP_TRE_BYTES));
     HspGpiWr(Ctx, HSP_CH_DB(Ctx->Gpii, 0), (ULONG)(Ctx->TxPhys.QuadPart + Ctx->TxWp * HSP_TRE_BYTES));
     Status = HspTakeEvent(Ctx, Tx2, Rx0, Len);
+    if (trace || !NT_SUCCESS(Status)) DadaTrace(118, Status);
     if (!NT_SUCCESS(Status)) {
+        (VOID)HspObserveGpi(Ctx, HSP_EV_CNTXT(Ctx->Gpii) + HSP_C_RING_BASE_LSB);
+        (VOID)HspObserveGpi(Ctx, HSP_EV_CNTXT(Ctx->Gpii) + HSP_C_RING_RP_LSB);
+        (VOID)HspObserveGpi(Ctx, HSP_CH_CNTXT(Ctx->Gpii, 0) + HSP_C_RING_BASE_LSB);
+        (VOID)HspObserveGpi(Ctx, HSP_CH_CNTXT(Ctx->Gpii, 0) + HSP_C_RING_RP_LSB);
+        (VOID)HspObserveGpi(Ctx, HSP_CH_CNTXT(Ctx->Gpii, 1) + HSP_C_RING_BASE_LSB);
+        (VOID)HspObserveGpi(Ctx, HSP_CH_CNTXT(Ctx->Gpii, 1) + HSP_C_RING_RP_LSB);
+        (VOID)HspObserveGpi(Ctx, HSP_ERRL(Ctx->Gpii));
         (VOID)HspStopDma(Ctx);
         return Status;
     }

@@ -19,9 +19,9 @@ static void path(DSS_SNAPSHOT *s, DSS_STREAM *t, void *cookie,
     t->cb_offset = (uint32_t)offset;
     t->cbar = read(cookie, (uint32_t)cbar); t->sctlr = read(cookie, (uint32_t)offset);
     if (t->cbar == UINT32_MAX || t->sctlr == UINT32_MAX) { s->dma_guard_reason = 2; return; }
-    /* Linux qcom_smmu's bypass quirk uses exactly this non-translating context.
-     * CBNDX=0 alone is not evidence of bypass; never copy active page tables. */
-    if (t->sctlr == 0 && ((t->cbar >> 16) & 3u) == 1) t->dma_path = 2;
+    /* SCTLR.M disables stage-1 translation; fault/interrupt control bits may
+     * remain set. CBAR must also bypass stage 2. Never copy an active context. */
+    if (!(t->sctlr & 1u) && ((t->cbar >> 16) & 3u) == 1) t->dma_path = 2;
 }
 void DssRead(DSS_SNAPSHOT *s, void *cookie, uint32_t (*read)(void *, uint32_t), uint32_t bytes)
 {

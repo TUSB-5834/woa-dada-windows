@@ -41,7 +41,7 @@ int main(void)
     assert(!s.dma_guard_reason && s.stream[0].dma_path == 2 && s.stream[0].cb_offset == 0x40000);
     memcpy(before, regs, sizeof(regs)); DssRead(&s, regs, rd, sizeof(regs)); assert(!memcmp(before, regs, sizeof(regs)));
     regs[0x40000/4] = 1; DssRead(&s, regs, rd, sizeof(regs)); assert(s.dma_guard_reason == 4);
-    regs[0x40000/4] = 0x80; DssRead(&s, regs, rd, sizeof(regs)); assert(s.dma_guard_reason == 4);
+    regs[0x40000/4] = 0x80; DssRead(&s, regs, rd, sizeof(regs)); assert(!s.dma_guard_reason && s.stream[0].dma_path == 2);
     regs[0x40000/4] = 0; regs[0x1000/4] = 0; DssRead(&s, regs, rd, sizeof(regs)); assert(s.dma_guard_reason == 4);
     regs[0x1000/4] = 0x10000; DssRead(&s, regs, rd, 0x1000); assert(s.dma_guard_reason == 10);
     regs[0x40000/4] = UINT32_MAX; DssRead(&s, regs, rd, sizeof(regs)); assert(s.dma_guard_reason == 2);
@@ -50,5 +50,14 @@ int main(void)
     regs[0x24/4] = 0xf0000008; DssRead(&s, regs, rd, sizeof(regs)); assert(s.dma_guard_reason == 10);
     setup(); regs[0xc00/4] = 0x100ff; DssRead(&s, regs, rd, sizeof(regs));
     assert(!s.dma_guard_reason && s.stream[0].dma_path == 1 && s.stream[0].cb_offset == UINT32_MAX);
+    /* Exact dma7 device values: stage 1 disabled despite nonzero controls. */
+    setup(); regs[0x20/4] = 0x4c017e7f; regs[0x24/4] = 0x60000053; regs[0x28/4] = 0x5111;
+    regs[0/4] = 0x2c0406; regs[0xc00/4] = 0; regs[0x1000/4] = 0x1f000; regs[0x80000/4] = 0x0a9f00e0;
+    memcpy(before, regs, sizeof(regs)); DssRead(&s, regs, rd, sizeof(regs));
+    assert(!s.dma_guard_reason && s.stream[0].dma_path == 2 && s.stream[0].cb_offset == 0x80000);
+    assert(!memcmp(before, regs, sizeof(regs)));
+    regs[0x80000/4] |= 1; DssRead(&s, regs, rd, sizeof(regs)); assert(s.dma_guard_reason == 4);
+    regs[0x80000/4] &= ~1u; regs[0x1000/4] = 0x2f000;
+    DssRead(&s, regs, rd, sizeof(regs)); assert(s.dma_guard_reason == 4);
     puts("SMMU DMA guard tests passed: hardware/emulated bypass, active translation and fault rejection, 4K/64K layout, read-only bounds and capped stream groups");
 }

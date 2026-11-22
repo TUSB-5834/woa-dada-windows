@@ -47,6 +47,7 @@ typedef struct _HSP_CTX
     DSS_SNAPSHOT SmmuSnapshot;
 
     ULONG  TxWp;
+    ULONG TraceXfers;
     ULONG  RxWp;
     ULONG  EvRp;
     ULONG  EvWp;

@@ -11,7 +11,7 @@ typedef struct {
     uint32_t global_control, scanned_groups, first_free[2];
     DSS_STREAM stream[3]; /* UFS 0x60, GPI 0xb6, QUP 0xa3. */
 } DSS_SNAPSHOT;
-/* Only SCTLR=0 with CBAR S1_TRANS_S2_BYPASS is an emulated physical bypass.
+/* SCTLR.M=0 with CBAR S1_TRANS_S2_BYPASS is a non-translating physical path.
  * Register offsets are derived from IDR1 and bounded by the ACPI aperture. */
 void DssRead(DSS_SNAPSHOT *, void *, uint32_t (*read)(void *, uint32_t), uint32_t aperture_bytes);
 #endif
