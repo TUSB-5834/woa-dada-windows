@@ -3,6 +3,7 @@
 #define DADA_TOUCH_TCM_H
 #include <stddef.h>
 #include <stdint.h>
+#include "report_format.h"
 
 #define DTC_CONTACTS 10u
 #define DTC_MESSAGE_BYTES 16384u
@@ -30,6 +31,9 @@ typedef struct {
 typedef struct {
     DTC_IO io;
     uint8_t payload[DTC_MESSAGE_BYTES + 1];
+    uint8_t report_config[DTC_CONFIG_BYTES];
+    DTR_LAYOUT layout;
+    uint16_t report_config_bytes;
     uint16_t length, max_x, max_y, max_write, config_size, active, app_status;
     uint16_t previous_x[DTC_CONTACTS], previous_y[DTC_CONTACTS];
     uint8_t code, last_command, max_contacts, ready, init_stage;

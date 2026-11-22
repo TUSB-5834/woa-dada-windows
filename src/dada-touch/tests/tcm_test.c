@@ -10,6 +10,7 @@ typedef struct {
     unsigned writes, chunks, continuations, config_bytes, max_write, app_booting, app_info_length;
     size_t write_size, write_position;
     int continuation_fail;
+    int native_reply;
     int header_pending, fail, attention, wrong_continue;
 } FAKE;
 static FAKE fake;
@@ -63,7 +64,15 @@ static int xfer(void *cookie, const uint8_t *tx, uint8_t *rx, size_t bytes)
             break;
         case 0x25:
             assert(!memcmp(f->config, format, sizeof(format)));
-            message(1, f->config_bytes); memcpy(f->payload, f->config, f->config_bytes); break;
+            message(1, f->config_bytes);
+            if (f->native_reply == 2) {
+                static const uint8_t invalid[] = {0x18,8,1,6,8,7,8,8,16,3,0};
+                memcpy(f->payload, invalid, sizeof(invalid));
+            } else if (f->native_reply) {
+                static const uint8_t native[] = {5,32,0x18,8,1,6,4,7,4,8,12,9,12,0x0a,8,3,0};
+                memcpy(f->payload, native, sizeof(native));
+            } else memcpy(f->payload, f->config, f->config_bytes);
+            break;
         default: assert(!"unexpected command");
         }
         return 0;
@@ -146,6 +155,16 @@ int main(void)
     memset(&fake, 0, sizeof(fake)); fake.attention = 1; fake.config_bytes = 256; fake.max_write = 512;
     fake.app_info_length = 37;
     assert(DtcInitialize(&ctx, &io) == DTC_UNSUPPORTED && ctx.init_stage == 5 && !ctx.ready);
+    memset(&fake, 0, sizeof(fake)); fake.attention = 1; fake.config_bytes = 128; fake.max_write = 1024; fake.native_reply = 1;
+    assert(DtcInitialize(&ctx, &io) == DTC_OK && ctx.ready && ctx.report_config_bytes == 128);
+    uint8_t native_frame[] = {0,0,0,0,1,0x12,120,0xb0,16,80};
+    DTC_HID_REPORT native_report;
+    assert(DtcDecode(&ctx, native_frame, sizeof(native_frame), &native_report) == DTC_OK);
+    assert(native_report.count == 1 && native_report.points[0][1] == 2 && get16(native_report.points[0]+2) == 3276);
+    uint8_t lifted[] = {0,0,0,0,0};
+    assert(DtcDecode(&ctx, lifted, sizeof(lifted), &native_report) == DTC_OK && native_report.points[0][0] == 4);
+    memset(&fake, 0, sizeof(fake)); fake.attention = 1; fake.config_bytes = 128; fake.max_write = 1024; fake.native_reply = 2;
+    assert(DtcInitialize(&ctx, &io) == DTC_UNSUPPORTED && !ctx.ready && ctx.init_stage == 8 && fake.writes == 6);
     setup(); unsigned before = fake.writes;
     ctx.max_write = 2;
     assert(DtcCommand(&ctx, 0x26, format, sizeof(format)) == DTC_UNSUPPORTED && fake.writes == before);

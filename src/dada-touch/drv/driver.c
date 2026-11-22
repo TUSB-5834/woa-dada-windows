@@ -281,6 +281,13 @@ done:
         ULONG part; RtlCopyMemory(&part, d->tcm.part_number + 4 * i, sizeof(part));
         DadaTrace(142 + i, part);
     }
+    DadaTrace(198, d->tcm.report_config_bytes);
+    ULONG format_bytes = d->tcm.report_config_bytes < 128 ? d->tcm.report_config_bytes : 128;
+    for (ULONG i = 0; i < format_bytes; i += 4) {
+        ULONG value = 0, bytes = format_bytes - i < 4 ? format_bytes - i : 4;
+        RtlCopyMemory(&value, d->tcm.report_config + i, bytes);
+        DadaTrace(200 + i / 4, value);
+    }
     DadaTrace(50 + d->snapshot.stage, status);
     d->snapshot.last_status = (ULONG)status;
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "DadaTouch stage=%lu status=%08lx cmd=%02x response=%02x len=%u\n",

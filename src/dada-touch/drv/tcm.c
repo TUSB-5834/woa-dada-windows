@@ -136,7 +136,11 @@ int DtcInitialize(DTC_CONTEXT *ctx, const DTC_IO *io)
     ctx->init_stage = 8;
     result = DtcCommand(ctx, 0x25, NULL, 0);
     if (result != DTC_OK) return result;
-    if (ctx->length < sizeof(format) || memcmp(ctx->payload, format, sizeof(format))) return DTC_PROTOCOL_ERROR;
+    if (!ctx->length || ctx->length > ctx->config_size || ctx->length > sizeof(ctx->report_config)) return DTC_PROTOCOL_ERROR;
+    memcpy(ctx->report_config, ctx->payload, ctx->length); ctx->report_config_bytes = ctx->length;
+    /* Firmware may normalize fields or preserve its native format. Decode
+     * the validated program returned by the controller rather than byte equality. */
+    if (DtrCompile(ctx->report_config, ctx->report_config_bytes, &ctx->layout)) return DTC_UNSUPPORTED;
     ctx->init_stage = 9;
     result = DtcCommand(ctx, 0x05, &touch, 1);
     if (result == DTC_OK) { ctx->ready = 1; ctx->init_stage = 10; }
@@ -159,24 +163,16 @@ static void build_report(DTC_CONTEXT *ctx, uint16_t active, DTC_HID_REPORT *repo
 
 int DtcDecode(DTC_CONTEXT *ctx, const uint8_t *payload, size_t bytes, DTC_HID_REPORT *report)
 {
-    uint16_t seen = 0, active = 0, x[DTC_CONTACTS], y[DTC_CONTACTS];
-    if (!ctx || !report || !payload || !bytes || !ctx->max_x || !ctx->max_y ||
-        payload[0] > ctx->max_contacts || payload[0] > DTC_CONTACTS || bytes != 1u + 6u * payload[0]) return DTC_PROTOCOL_ERROR;
-    memcpy(x, ctx->previous_x, sizeof(x)); memcpy(y, ctx->previous_y, sizeof(y));
-    for (unsigned i = 0; i < payload[0]; i++) {
-        const uint8_t *point = payload + 1 + i * 6;
-        unsigned id = point[0];
-        if (id >= ctx->max_contacts || id >= DTC_CONTACTS || (seen & (1u << id))) return DTC_PROTOCOL_ERROR;
-        seen |= (uint16_t)(1u << id);
-        if (point[1] != 1 && point[1] != 2) continue; /* Standard finger/glove classes only. */
-        unsigned raw_x = le16(point + 2), raw_y = le16(point + 4);
-        if (raw_x > ctx->max_x || raw_y > ctx->max_y) return DTC_PROTOCOL_ERROR;
-        x[id] = (uint16_t)(raw_x * 32767u / ctx->max_x);
-        y[id] = (uint16_t)(raw_y * 32767u / ctx->max_y);
-        active |= (uint16_t)(1u << id);
+    if (!ctx || !report || !ctx->report_config_bytes || !ctx->max_x || !ctx->max_y) return DTC_PROTOCOL_ERROR;
+    DTR_FRAME frame;
+    if (DtrDecode(ctx->report_config, &ctx->layout, payload, bytes, ctx->max_contacts, ctx->max_x, ctx->max_y, &frame))
+        return DTC_PROTOCOL_ERROR;
+    for (unsigned id = 0; id < DTC_CONTACTS; id++) {
+        if (!(frame.active & (1u << id))) continue;
+        ctx->previous_x[id] = (uint16_t)((uint32_t)frame.x[id] * 32767u / ctx->max_x);
+        ctx->previous_y[id] = (uint16_t)((uint32_t)frame.y[id] * 32767u / ctx->max_y);
     }
-    memcpy(ctx->previous_x, x, sizeof(x)); memcpy(ctx->previous_y, y, sizeof(y));
-    build_report(ctx, active, report); ctx->frames++;
+    build_report(ctx, frame.active, report); ctx->frames++;
     return DTC_OK;
 }
 
