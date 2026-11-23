@@ -179,6 +179,9 @@ WcnThread (
     PWCN_DEVICE Dev = Context;
     NTSTATUS Status;
 
+#ifdef DADA_WLAN
+    DadaTrace(810, STATUS_SUCCESS);
+#endif
     Status = WcnPcieSetup (Dev); WCN_RECORD(Dev, 2, Status);
     if (NT_SUCCESS (Status)) {
         Status = WcnPcieConfigSid (Dev); WCN_RECORD(Dev, 3, Status);
@@ -191,6 +194,12 @@ WcnThread (
 #endif
         WCN_RECORD(Dev, 4, Status);
     }
+#ifdef DADA_WLAN_AUDIT_ONLY
+    /* Probe the guarded PCIe/SMMU path without firmware or endpoint DMA. */
+    DadaTrace(890, Status);
+    PsTerminateSystemThread(Status);
+    return;
+#else
     if (NT_SUCCESS (Status)) {
         Status = WcnReadFile (WCN_FIRMWARE_PATH, &Dev->Firmware, &Dev->FirmwareSize); WCN_RECORD(Dev, 5, Status);
     }
@@ -201,6 +210,10 @@ WcnThread (
     }
     if (NT_SUCCESS (Status)) {
 #ifdef DADA_WLAN
+        InterlockedExchange(&Dev->DadaMsiActive, 1);
+        WcnDbiWrite(Dev, DBI_MSI_INTR0_STATUS, MAXULONG);
+        WcnDbiWrite(Dev, DBI_MSI_INTR0_MASK, 0);
+        WcnDbiWrite(Dev, DBI_MSI_INTR0_ENABLE, MAXULONG);
         WcnCfgWrite(Dev, 0x04, (WcnCfgRead(Dev, 0x04) & 0xffff) | 4u);
         if (!(WcnCfgRead(Dev, 0x04) & 4u)) Status = STATUS_DEVICE_HARDWARE_ERROR;
         else
@@ -237,6 +250,7 @@ WcnThread (
     }
 
     PsTerminateSystemThread (STATUS_SUCCESS);
+#endif
 }
 
 BOOLEAN
@@ -250,6 +264,9 @@ WcnEvtIsr (
 
     UNREFERENCED_PARAMETER (MessageID);
 
+#ifdef DADA_WLAN
+    if (!InterlockedCompareExchange(&Dev->DadaMsiActive, 0, 0) || !Dev->Dbi) return FALSE;
+#endif
     Pending = WcnDbiRead (Dev, DBI_MSI_INTR0_STATUS);
     if (Pending == 0 || Pending == MAXULONG) {
         return FALSE;
@@ -399,22 +416,42 @@ WcnEvtD0EntryPostInterruptsEnabled (
 
     UNREFERENCED_PARAMETER (PreviousState);
 
+#ifdef DADA_WLAN
+    DadaTrace(800, STATUS_SUCCESS);
+#endif
     Dev->Stop = FALSE;
     Status = PsCreateSystemThread (&Thread, THREAD_ALL_ACCESS, NULL, NULL, NULL, WcnThread, Dev);
+#ifdef DADA_WLAN
+    DadaTrace(801, Status);
+#endif
     if (!NT_SUCCESS (Status)) {
         return Status;
     }
     Status = ObReferenceObjectByHandle (Thread, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID *)&Dev->Thread, NULL);
+#ifdef DADA_WLAN
+    DadaTrace(802, Status);
+#endif
     if (!NT_SUCCESS (Status)) {
         Dev->Stop = TRUE;
         KeSetEvent (&Dev->WorkEvent, IO_NO_INCREMENT, FALSE);
         ZwWaitForSingleObject (Thread, FALSE, NULL);
         ZwClose (Thread);
+#ifndef DADA_WLAN_AUDIT_ONLY
         WcnMhiPowerDown (Dev);
     WcnTdlsPowerDown (Dev);
+#endif
         return Status;
     }
     ZwClose (Thread);
+#ifdef DADA_WLAN_AUDIT_ONLY
+    KeWaitForSingleObject(Dev->Thread, Executive, KernelMode, FALSE, NULL);
+    ObDereferenceObject(Dev->Thread); Dev->Thread = NULL;
+    DadaTrace(891, STATUS_DEVICE_NOT_READY);
+    return STATUS_DEVICE_NOT_READY;
+#else
+#ifdef DADA_WLAN
+    DadaTrace(803, STATUS_SUCCESS);
+#endif
     Status = WcnStage8Ready (Dev); WCN_RECORD(Dev, 20, Status);
     if (!NT_SUCCESS (Status)) {
         Dev->Stop = TRUE;
@@ -427,6 +464,7 @@ WcnEvtD0EntryPostInterruptsEnabled (
     WcnTdlsPowerDown (Dev);
     }
     return Status;
+#endif
 }
 
 NTSTATUS
@@ -448,8 +486,10 @@ WcnEvtD0ExitPreInterruptsDisabled (
 
     WcnStage8Stop (Dev);
 
+#ifndef DADA_WLAN_AUDIT_ONLY
     WcnMhiPowerDown (Dev);
     WcnTdlsPowerDown (Dev);
+#endif
 
     return STATUS_SUCCESS;
 }

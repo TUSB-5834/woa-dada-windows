@@ -40,6 +40,10 @@ NTSTATUS DadaWlanPrepare(PWCN_DEVICE d, WDFCMRESLIST resources)
     }
     d->BarLength = memory[0].bytes; d->ConfigLength = memory[1].bytes;
     d->DbiLength = memory[2].bytes; d->ParfLength = memory[3].bytes;
+    DadaTrace(820, STATUS_SUCCESS);
+    WcnDbiWrite(d, DBI_MSI_INTR0_MASK, MAXULONG);
+    WcnDbiWrite(d, DBI_MSI_INTR0_ENABLE, 0);
+    DadaTrace(821, STATUS_SUCCESS);
     DadaWlanStage(d, 1, STATUS_SUCCESS); return STATUS_SUCCESS;
 }
 

@@ -6,6 +6,8 @@
 #include "wcn7861.h"
 #ifndef DADA_WLAN
 #include "../platform/lock.h"
+#else
+#include "../dada-touch/drv/entry_trace.h"
 #endif
 
 ULONG
@@ -171,7 +173,13 @@ WcnPcieSetup (
     BOOLEAN Is64;
     ULONG Version;
 
+#ifdef DADA_WLAN
+    DadaTrace(840, STATUS_SUCCESS);
+#endif
     Id = WcnCfgRead (Dev, 0x00);
+#ifdef DADA_WLAN
+    DadaTrace(841, Id);
+#endif
 
     if (Id != WCN_PCI_ID) {
         return STATUS_DEVICE_NOT_CONNECTED;
@@ -179,18 +187,26 @@ WcnPcieSetup (
 
 #ifdef DADA_WLAN
     /* No endpoint DMA before its SMMU route and all initial buffers validate. */
+    DadaTrace(842, STATUS_SUCCESS);
     WcnCfgWrite(Dev, 0x04, (WcnCfgRead(Dev, 0x04) & 0xffff & ~4u) | 0x0402);
+    DadaTrace(843, WcnCfgRead(Dev, 0x04));
     if (WcnCfgRead(Dev, 0x04) & 4u) return STATUS_DEVICE_BUSY;
 #else
     WcnCfgWrite (Dev, 0x04, (WcnCfgRead (Dev, 0x04) & 0xFFFF) | 0x0406);
 #endif
 
     Express = WcnCfgFindCapability (Dev, 0x10);
+#ifdef DADA_WLAN
+    DadaTrace(844, Express);
+#endif
     if (Express != 0) {
         WcnCfgWrite (Dev, Express + 0x10, WcnCfgRead (Dev, Express + 0x10) & ~0x3UL);
     }
 
     Msi = WcnCfgFindCapability (Dev, 0x05);
+#ifdef DADA_WLAN
+    DadaTrace(845, Msi);
+#endif
     if (Msi == 0) {
 
         return STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -198,8 +214,14 @@ WcnPcieSetup (
     Control = WcnCfgRead (Dev, Msi) >> 16;
     Mmc = (Control >> 1) & 0x7;
     Is64 = (Control & 0x80) != 0;
+#ifdef DADA_WLAN
+    DadaTrace(846, STATUS_SUCCESS);
+#endif
     AddressLow = WcnDbiRead (Dev, DBI_MSI_ADDR_LO);
     AddressHigh = WcnDbiRead (Dev, DBI_MSI_ADDR_HI);
+#ifdef DADA_WLAN
+    DadaTrace(847, AddressLow);
+#endif
     if (AddressLow == 0 && AddressHigh == 0) {
 
         return STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -222,11 +244,22 @@ WcnPcieSetup (
     Dev->MultiMsi = (Mme == 5);
     WcnCfgWrite (Dev, Msi, (WcnCfgRead (Dev, Msi) & ~((0x7UL << 20) | (1UL << 16))) | (Mme << 20));
 
+#ifdef DADA_WLAN
+    WcnDbiWrite (Dev, DBI_MSI_INTR0_MASK, MAXULONG);
+    WcnDbiWrite (Dev, DBI_MSI_INTR0_ENABLE, 0);
+#else
     WcnDbiWrite (Dev, DBI_MSI_INTR0_MASK, 0);
     WcnDbiWrite (Dev, DBI_MSI_INTR0_STATUS, MAXULONG);
     WcnDbiWrite (Dev, DBI_MSI_INTR0_ENABLE, MAXULONG);
+#endif
 
+#ifdef DADA_WLAN
+    DadaTrace(848, STATUS_SUCCESS);
+#endif
     Version = WcnRead (Dev, WCN_TCSR_SOC_HW_VERSION);
+#ifdef DADA_WLAN
+    DadaTrace(849, Version);
+#endif
 
     if (((Version >> 8) & 0xF) != 2) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -240,6 +273,13 @@ WcnPcieMsiEnable (
     _In_ BOOLEAN Enable
     )
 {
+#ifdef DADA_WLAN
+    if (!Enable) {
+        InterlockedExchange(&Dev->DadaMsiActive, 0);
+        WcnDbiWrite(Dev, DBI_MSI_INTR0_MASK, MAXULONG);
+        WcnDbiWrite(Dev, DBI_MSI_INTR0_ENABLE, 0);
+    }
+#endif
     ULONG Msi = WcnCfgFindCapability (Dev, 0x05);
     ULONG Value;
 

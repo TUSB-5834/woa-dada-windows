@@ -495,6 +495,7 @@ typedef struct _WCN_DEVICE {
     WDFDEVICE DadaDiag;
     DSS_SNAPSHOT DadaSmmu;
     volatile ULONG DadaStage, DadaStatus, DadaInterrupts, DadaWorkerTicks, DadaDmaGuardReason, DadaQmiMsg, DadaQmiResult, DadaQmiError;
+    volatile LONG DadaMsiActive;
 #endif
     PVOID Stage8,SecondaryStage8,RoleStage8,Hotspot,Tdls,P2p;
     BOOLEAN P2pClient;
