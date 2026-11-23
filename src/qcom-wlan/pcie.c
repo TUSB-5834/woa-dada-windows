@@ -4,7 +4,9 @@
  * ath12k_pci_msi_alloc; wifi7/pci.c PEACH probe).
  */
 #include "wcn7861.h"
+#ifndef DADA_WLAN
 #include "../platform/lock.h"
+#endif
 
 ULONG
 WcnBarRead (
