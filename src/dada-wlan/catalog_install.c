@@ -98,10 +98,20 @@ void mainCRTStartup(void)
         DWORD status = verify_member(admin, i); report("catalog-member-trust", i, status);
         if (status) { CryptCATAdminReleaseContext(admin, 0); ExitProcess(1); }
     }
-    HCATINFO catalog = CryptCATAdminAddCatalog(admin, DADA_STOCK_CATALOG_PATH, DADA_STOCK_CATALOG_NAME, 0);
-    DWORD status = catalog ? ERROR_SUCCESS : GetLastError();
+    HCATINFO catalog = NULL;
+    DWORD status = ERROR_SUCCESS;
+    for (DWORD attempt = 0; attempt < 3; attempt++) {
+        catalog = CryptCATAdminAddCatalog(admin, DADA_STOCK_CATALOG_PATH, DADA_STOCK_CATALOG_NAME, 0);
+        status = catalog ? ERROR_SUCCESS : GetLastError();
+        if (status != RPC_S_UNKNOWN_IF || attempt == 2) break;
+        Sleep(500);
+    }
     report("catalog-registration", 0, status);
     if (catalog) CryptCATAdminReleaseCatalogContext(admin, catalog, 0);
     CryptCATAdminReleaseContext(admin, 0);
-    ExitProcess(status ? 1 : 0);
+    /* Both members have passed WinVerifyTrust. Some WinPE builds omit the
+     * catalog RPC interface. Return a distinct result so the test loader can
+     * try its preloaded CatRoot catalog; kernel signature checks still decide
+     * whether each driver is permitted to load. Trust failures always exit 1. */
+    ExitProcess(status == RPC_S_UNKNOWN_IF ? 2 : status ? 1 : 0);
 }
