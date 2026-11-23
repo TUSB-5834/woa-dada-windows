@@ -471,6 +471,9 @@ WcnEvtDeviceAdd (
     UNREFERENCED_PARAMETER (Driver);
 
     Status = WcnStage8Init (DeviceInit);
+#ifdef DADA_WLAN
+    DadaTrace(700, Status);
+#endif
     if (!NT_SUCCESS (Status)) return Status;
 
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT (&PnpPower);
@@ -485,6 +488,9 @@ WcnEvtDeviceAdd (
     Attributes.EvtCleanupCallback = DadaWlanDeviceCleanup;
 #endif
     Status = WdfDeviceCreate (&DeviceInit, &Attributes, &Device);
+#ifdef DADA_WLAN
+    DadaTrace(701, Status);
+#endif
     if (!NT_SUCCESS (Status)) {
         return Status;
     }
@@ -493,15 +499,22 @@ WcnEvtDeviceAdd (
     Dev->Device = Device;
 #ifdef DADA_WLAN
     Status = DadaWlanDiagCreate(Driver, Device);
+    DadaTrace(702, Status);
     if (!NT_SUCCESS(Status)) return Status;
 #endif
     KeInitializeSpinLock (&Dev->WindowLock);
     KeInitializeEvent (&Dev->WorkEvent, SynchronizationEvent, FALSE);
     Status = WcnStage8Create (Dev);
+#ifdef DADA_WLAN
+    DadaTrace(703, Status);
+#endif
     if (!NT_SUCCESS (Status)) return Status;
 
     WDF_INTERRUPT_CONFIG_INIT (&InterruptConfig, WcnEvtIsr, WcnEvtDpc);
     Status = WdfInterruptCreate (Device, &InterruptConfig, WDF_NO_OBJECT_ATTRIBUTES, &Dev->Interrupt);
+#ifdef DADA_WLAN
+    DadaTrace(704, Status);
+#endif
     if (!NT_SUCCESS (Status)) {
         return Status;
     }
@@ -510,7 +523,11 @@ WcnEvtDeviceAdd (
     WDF_DMA_ENABLER_CONFIG_INIT (&DmaConfig, WdfDmaProfileScatterGather64, MHI_SEG_LEN);
     /* below 4 GB, like the s3910 GPI buffers and Linux iommu-dma's PCI SAC IOVAs */
     DmaConfig.AddressWidthOverride = 32;
-    return WdfDmaEnablerCreate (Device, &DmaConfig, WDF_NO_OBJECT_ATTRIBUTES, &Dev->DmaEnabler);
+    Status = WdfDmaEnablerCreate (Device, &DmaConfig, WDF_NO_OBJECT_ATTRIBUTES, &Dev->DmaEnabler);
+#ifdef DADA_WLAN
+    DadaTrace(705, Status);
+#endif
+    return Status;
 }
 
 NTSTATUS
