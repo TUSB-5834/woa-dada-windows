@@ -363,11 +363,11 @@ WcnEvtReleaseHardware (
 
     UNREFERENCED_PARAMETER (ResourcesTranslated);
 
+    WcnStage7Cleanup (Dev);
+    WcnDpCleanup (Dev);
 #ifdef DADA_WLAN
     DadaWlanUnmap(Dev);
 #endif
-    WcnStage7Cleanup (Dev);
-    WcnDpCleanup (Dev);
     if (Dev->Bar != NULL) {
         MmUnmapIoSpace (Dev->Bar, Dev->BarLength);
         Dev->Bar = NULL;
