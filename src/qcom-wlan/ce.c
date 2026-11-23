@@ -3,6 +3,7 @@
 #include "hotspot.h"
 #ifdef DADA_WLAN
 #include "../dada-touch/drv/entry_trace.h"
+#include "../dada-wlan/wmi_ready.h"
 #endif
 
 #define HTC_HEADER_SIZE             8
@@ -652,6 +653,22 @@ WcnWmiReceive (
     if (EventId == WMI_SERVICE_READY_EXT2_EVENT) {
         Dev->Ce.WmiServiceReadyExt2 = TRUE;
     } else if (EventId == WMI_READY_EVENT) {
+#ifdef DADA_WLAN
+        ULONG prerequisites = (Dev->Ce.WmiInitSent ? 1u : 0) | (Dev->Dp.ReadyForWmi ? 2u : 0) |
+                              (Dev->Ce.WmiReady ? 4u : 0);
+        DadaTrace(944, prerequisites);
+        if (prerequisites != 3u) return;
+        DWR_READY ready;
+        int result = DwrParseReady(Data + 4, Length - 4, &ready);
+        DadaTrace(940, ready.first_header);
+        DadaTrace(941, ready.fixed_bytes);
+        DadaTrace(942, ready.firmware_status);
+        DadaTrace(943, result);
+        if (result != DWR_OK) return;
+        RtlCopyMemory(Dev->Ce.MacAddress, ready.mac, sizeof(ready.mac));
+        Dev->Ce.WmiReady = TRUE;
+        DadaTrace(923, STATUS_SUCCESS);
+#else
         if (!Dev->Ce.WmiInitSent || !Dev->Dp.ReadyForWmi || Dev->Ce.WmiReady) return;
         if (Length >= 4 + 4 + 52) {
             ULONG Tlv = *(const ULONG *)(Data + 4);
@@ -672,9 +689,7 @@ WcnWmiReceive (
                 return;
             }
             Dev->Ce.WmiReady = TRUE;
-#ifdef DADA_WLAN
-            DadaTrace(923, STATUS_SUCCESS);
-#endif
         }
+#endif
     }
 }
