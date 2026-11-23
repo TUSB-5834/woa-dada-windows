@@ -1,6 +1,9 @@
 /* WCN7861 PEACH CE SRNG setup and HTC/WMI event decoding. */
 #include "wcn7861.h"
 #include "hotspot.h"
+#ifdef DADA_WLAN
+#include "../dada-touch/drv/entry_trace.h"
+#endif
 
 #define HTC_HEADER_SIZE             8
 #define HTC_MSG_READY               1
@@ -53,6 +56,9 @@ WcnCeProgramRing (
     ULONG64 Address;
     ULONG ShadowId;
     ULONG EntryDwords;
+    ULONG MiscValue;
+    ULONG MiscMask;
+    ULONG Readback;
 
     if (CeSource[Pipe]) {
         Base = WCN_CE_SRC_BASE + Pipe * WCN_CE_STRIDE;
@@ -91,7 +97,16 @@ WcnCeProgramRing (
     WcnWrite (Dev, Base + PointerLsb + 4, (ULONG)(Address >> 32));
     WcnWrite (Dev, Base + Head, 0);
     WcnWrite (Dev, Base + Tail, 0);
-    WcnWrite (Dev, Base + Misc, WCN_CE_RING_ENABLE | (CeSource[Pipe] ? (1u << 1) : 0));
+    /* CE destination buffers are host-produced SRC rings too. Only the
+     * completion/status ring is a DST ring with hardware loop counts. */
+    MiscValue = WCN_CE_RING_ENABLE | (!StatusRing ? (1u << 1) : 0);
+    MiscMask = WCN_CE_RING_ENABLE | (!StatusRing ? (1u << 1) : 0);
+    WcnWrite (Dev, Base + Misc, MiscValue);
+    Readback = WcnRead (Dev, Base + Misc);
+#ifdef DADA_WLAN
+    DadaTrace(911, (Readback & 0xffffu) | (Pipe << 16) | ((ULONG)StatusRing << 24));
+#endif
+    if ((Readback & MiscMask) != MiscValue) return STATUS_DEVICE_HARDWARE_ERROR;
     return STATUS_SUCCESS;
 }
 
@@ -112,6 +127,9 @@ WcnCeInitialize (
     if (Dev->Ce.Initialized) {
         return STATUS_SUCCESS;
     }
+#ifdef DADA_WLAN
+    DadaTrace(910, STATUS_SUCCESS);
+#endif
 
     Status = WcnDmaAllocAligned (Dev, 128 * sizeof (ULONG), 0xFFF, &Dev->Ce.Rdp);
     if (!NT_SUCCESS (Status)) {
@@ -175,6 +193,9 @@ WcnCeInitialize (
     }
 
     Dev->Ce.Initialized = TRUE;
+#ifdef DADA_WLAN
+    DadaTrace(912, STATUS_SUCCESS);
+#endif
 
     return STATUS_SUCCESS;
 }
@@ -393,7 +414,9 @@ WcnWmiSendInitPeach (
 
     Status = WcnDpPrepareWmi (Dev);
     if (!NT_SUCCESS (Status)) {
-
+#ifdef DADA_WLAN
+        DadaTrace(922, Status);
+#endif
         return;
     }
 
@@ -410,6 +433,9 @@ WcnWmiSendInitPeach (
     Packet[81] = WMI_TAG_ARRAY_STRUCT << 16;
 
     Status = WcnWmiSend (Dev, WMI_CMD_HDR_INIT, Packet, sizeof (Packet));
+#ifdef DADA_WLAN
+    DadaTrace(922, Status);
+#endif
     if (NT_SUCCESS (Status)) {
         Dev->Ce.WmiInitSent = TRUE;
     }
@@ -490,6 +516,10 @@ WcnHtcReceive (
         return;
     }
     Message = *(const ULONG *)(Data + HTC_HEADER_SIZE) & 0xFFFF;
+#ifdef DADA_WLAN
+    if (Message == HTC_MSG_READY || Message == HTC_MSG_CONNECT_RESPONSE)
+        DadaTrace(920, *(const ULONG *)(Data + HTC_HEADER_SIZE));
+#endif
     if (Message == HTC_MSG_READY && PayloadLength >= 8) {
         ULONG CreditSize = *(const ULONG *)(Data + HTC_HEADER_SIZE + 4) & 0xFFFF;
 
@@ -591,6 +621,10 @@ WcnWmiReceive (
     }
     Header = *(const ULONG *)Data;
     EventId = Header & 0x00FFFFFF;
+#ifdef DADA_WLAN
+    if (EventId == WMI_SERVICE_READY_EVENT || EventId == WMI_SERVICE_READY_EXT2_EVENT || EventId == WMI_READY_EVENT)
+        DadaTrace(921, EventId);
+#endif
     if(EventId==0x1d011)return;
     WcnCapabilitiesEvent(Dev,EventId,Data+4,Length-4);
     WcnStage6Receive (Dev, EventId, Data + 4, Length - 4);
@@ -638,6 +672,9 @@ WcnWmiReceive (
                 return;
             }
             Dev->Ce.WmiReady = TRUE;
+#ifdef DADA_WLAN
+            DadaTrace(923, STATUS_SUCCESS);
+#endif
         }
     }
 }
