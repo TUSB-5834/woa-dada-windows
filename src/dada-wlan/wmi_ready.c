@@ -6,11 +6,29 @@ static uint32_t le32(const uint8_t *p)
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+int DwrMacValid(const uint8_t *mac, size_t bytes)
+{
+    uint8_t any = 0;
+    if (!mac || bytes != 6) return 0;
+    for (unsigned i = 0; i < 6; i++) any |= mac[i];
+    return any && !(mac[0] & 1);
+}
+
+int DwrApplyFactoryMac(DWR_READY *ready, int result, const uint8_t *mac, size_t bytes)
+{
+    /* Only substitute an invalid address in an otherwise successful READY.
+     * The caller still owns the WMI INIT and datapath readiness checks. */
+    if (!ready || result != DWR_INVALID_MAC || ready->firmware_status ||
+        ready->fixed_bytes < 36 || DwrMacValid(ready->mac, sizeof(ready->mac)) ||
+        !DwrMacValid(mac, bytes)) return result;
+    for (unsigned i = 0; i < sizeof(ready->mac); i++) ready->mac[i] = mac[i];
+    return DWR_OK;
+}
+
 int DwrParseReady(const uint8_t *data, size_t bytes, DWR_READY *ready)
 {
     size_t offset = 0;
     int found = 0;
-    uint8_t any = 0;
     if (!ready) return DWR_INVALID_INPUT;
     *ready = (DWR_READY){0};
     if (!data || bytes < 4) return DWR_INVALID_INPUT;
@@ -35,7 +53,6 @@ int DwrParseReady(const uint8_t *data, size_t bytes, DWR_READY *ready)
     }
     if (!found) return DWR_MISSING_FIXED;
     if (ready->firmware_status) return DWR_FIRMWARE_REJECTED;
-    for (unsigned i = 0; i < sizeof(ready->mac); i++) any |= ready->mac[i];
-    if (!any || (ready->mac[0] & 1)) return DWR_INVALID_MAC;
+    if (!DwrMacValid(ready->mac, sizeof(ready->mac))) return DWR_INVALID_MAC;
     return DWR_OK;
 }

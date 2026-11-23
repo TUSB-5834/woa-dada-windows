@@ -494,6 +494,8 @@ typedef struct _WCN_DEVICE {
 #ifdef DADA_WLAN
     WDFDEVICE DadaDiag;
     DSS_SNAPSHOT DadaSmmu;
+    UCHAR DadaFactoryMac[6];
+    BOOLEAN DadaFactoryMacValid;
     volatile ULONG DadaStage, DadaStatus, DadaInterrupts, DadaWorkerTicks, DadaDmaGuardReason, DadaQmiMsg, DadaQmiResult, DadaQmiError;
     volatile LONG DadaMsiActive;
 #endif

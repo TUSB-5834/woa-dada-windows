@@ -664,6 +664,10 @@ WcnWmiReceive (
         DadaTrace(941, ready.fixed_bytes);
         DadaTrace(942, ready.firmware_status);
         DadaTrace(943, result);
+        if (result == DWR_INVALID_MAC && Dev->DadaFactoryMacValid) {
+            result = DwrApplyFactoryMac(&ready, result, Dev->DadaFactoryMac, sizeof(Dev->DadaFactoryMac));
+            DadaTrace(946, result == DWR_OK ? 1u : 0);
+        } else if (result == DWR_OK) DadaTrace(946, 0);
         if (result != DWR_OK) return;
         RtlCopyMemory(Dev->Ce.MacAddress, ready.mac, sizeof(ready.mac));
         Dev->Ce.WmiReady = TRUE;

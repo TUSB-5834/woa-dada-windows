@@ -16,6 +16,7 @@ static void fixed(uint8_t *p, size_t length)
 int main(void)
 {
     uint8_t data[200]; DWR_READY r;
+    const uint8_t factory[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
     fixed(data, 52);
     assert(DwrParseReady(data, 56, &r) == DWR_OK && r.mac[0] == 2 && r.mac[5] == 0x55);
     fixed(data + 1, 36);
@@ -40,5 +41,37 @@ int main(void)
     assert(DwrParseReady(data, 4, &r) == DWR_MISSING_FIXED);
     assert(DwrParseReady(NULL, 4, &r) == DWR_INVALID_INPUT);
     assert(DwrParseReady(data, 4, NULL) == DWR_INVALID_INPUT);
+    assert(DwrMacValid(factory, sizeof(factory)));
+    assert(!DwrMacValid(NULL, 6));
+    assert(!DwrMacValid(factory, 5) && !DwrMacValid(factory, 7));
+    const uint8_t zero[6] = {0}, multicast[6] = {1, 2, 3, 4, 5, 6};
+    assert(!DwrMacValid(zero, 6) && !DwrMacValid(multicast, 6));
+    fixed(data, 76); memset(data + 28, 0, 6);
+    int result = DwrParseReady(data, 80, &r);
+    assert(result == DWR_INVALID_MAC);
+    assert(DwrApplyFactoryMac(&r, result, factory, 5) == result);
+    assert(DwrApplyFactoryMac(&r, result, factory, 7) == result);
+    assert(DwrApplyFactoryMac(&r, result, NULL, 6) == result);
+    assert(DwrApplyFactoryMac(&r, result, zero, 6) == result);
+    assert(DwrApplyFactoryMac(&r, result, multicast, 6) == result);
+    assert(DwrApplyFactoryMac(&r, result, factory, 6) == DWR_OK);
+    assert(memcmp(r.mac, factory, 6) == 0);
+    fixed(data, 36);
+    assert(DwrParseReady(data, 40, &r) == DWR_OK);
+    assert(DwrApplyFactoryMac(&r, DWR_OK, factory, 6) == DWR_OK);
+    assert(r.mac[1] == 0); /* A valid firmware address wins. */
+    assert(DwrApplyFactoryMac(&r, DWR_INVALID_MAC, factory, 6) == DWR_INVALID_MAC);
+    for (int failure = DWR_INVALID_INPUT; failure <= DWR_DUPLICATE_FIXED; failure++) {
+        if (failure == DWR_INVALID_MAC) continue;
+        fixed(data, 36); memset(data + 28, 0, 6);
+        assert(DwrParseReady(data, 40, &r) == DWR_INVALID_MAC);
+        assert(DwrApplyFactoryMac(&r, failure, factory, 6) == failure);
+        assert(memcmp(r.mac, zero, 6) == 0);
+    }
+    r.firmware_status = 7;
+    assert(DwrApplyFactoryMac(&r, DWR_INVALID_MAC, factory, 6) == DWR_INVALID_MAC);
+    r.firmware_status = 0; r.fixed_bytes = 35;
+    assert(DwrApplyFactoryMac(&r, DWR_INVALID_MAC, factory, 6) == DWR_INVALID_MAC);
+    assert(DwrApplyFactoryMac(NULL, DWR_INVALID_MAC, factory, 6) == DWR_INVALID_MAC);
     return 0;
 }

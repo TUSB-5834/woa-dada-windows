@@ -3,11 +3,35 @@
 #include "../qcom-wlan/wcn7861.h"
 #include "../dada-touch/drv/entry_trace.h"
 #include "resource_contract.h"
+#include "wmi_ready.h"
 
 typedef struct { WDFDEVICE target; } DADA_WLAN_DIAG_CONTEXT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DADA_WLAN_DIAG_CONTEXT, DadaWlanDiagContext);
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL DadaWlanSnapshot;
 EVT_WDF_OBJECT_CONTEXT_CLEANUP DadaWlanDiagCleanup;
+
+static VOID DadaWlanReadFactoryMac(WDFDRIVER driver, PWCN_DEVICE d)
+{
+    DECLARE_CONST_UNICODE_STRING(value, L"FactoryMacAddress");
+    WDFKEY key;
+    ULONG bytes = 0, type = 0;
+    d->DadaFactoryMacValid = FALSE;
+    RtlZeroMemory(d->DadaFactoryMac, sizeof(d->DadaFactoryMac));
+    NTSTATUS status = WdfDriverOpenParametersRegistryKey(driver, KEY_READ,
+                                                        WDF_NO_OBJECT_ATTRIBUTES, &key);
+    if (NT_SUCCESS(status)) {
+        status = WdfRegistryQueryValue(key, &value, sizeof(d->DadaFactoryMac),
+                                      d->DadaFactoryMac, &bytes, &type);
+        WdfRegistryClose(key);
+        if (NT_SUCCESS(status)) {
+            if (type == REG_BINARY && DwrMacValid(d->DadaFactoryMac, bytes))
+                d->DadaFactoryMacValid = TRUE;
+            else status = STATUS_INVALID_PARAMETER;
+        }
+    }
+    if (!d->DadaFactoryMacValid) RtlZeroMemory(d->DadaFactoryMac, sizeof(d->DadaFactoryMac));
+    DadaTrace(945, status);
+}
 
 VOID DadaWlanUnmap(PWCN_DEVICE d)
 {
@@ -68,6 +92,7 @@ VOID DadaWlanDiagCleanup(WDFOBJECT object)
 
 NTSTATUS DadaWlanDiagCreate(WDFDRIVER driver, WDFDEVICE target)
 {
+    DadaWlanReadFactoryMac(driver, WcnGetDevice(target));
     DECLARE_CONST_UNICODE_STRING(security, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
     DECLARE_CONST_UNICODE_STRING(name, L"\\Device\\DadaWlanDiag");
     DECLARE_CONST_UNICODE_STRING(link, L"\\DosDevices\\DadaWlanDiag");

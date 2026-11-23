@@ -13,4 +13,6 @@ typedef struct {
     uint8_t mac[6];
 } DWR_READY;
 int DwrParseReady(const uint8_t *data, size_t bytes, DWR_READY *ready);
+int DwrMacValid(const uint8_t *mac, size_t bytes);
+int DwrApplyFactoryMac(DWR_READY *ready, int result, const uint8_t *mac, size_t bytes);
 #endif
