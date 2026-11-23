@@ -1,0 +1,37 @@
+[Version]
+Signature="$WINDOWS NT$"
+Class=Battery
+ClassGuid={72631e54-78a4-11d0-bcf7-00aa00b7b32a}
+Provider=%Provider%
+DriverVer=11/24/2026,26.11.24.1
+CatalogFile=dada_battery.cat
+PnpLockdown=1
+[Manufacturer]
+%Provider%=Models,NTarm64.10.0...22000
+[Models.NTarm64.10.0...22000]
+%Description%=Install,ROOT\DADABATTERY
+[Install.NT]
+CopyFiles=CopyDriver
+[DestinationDirs]
+CopyDriver=13
+[CopyDriver]
+dada_battery.sys
+[Install.NT.Services]
+AddService=dada_battery,0x00000002,Service
+[Service]
+DisplayName=%Description%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\dada_battery.sys
+[Install.NT.Wdf]
+KmdfService=dada_battery,Wdf
+[Wdf]
+KmdfLibraryVersion=1.33
+[SourceDisksNames]
+1=%Description%,,,
+[SourceDisksFiles]
+dada_battery.sys=1
+[Strings]
+Provider="Dada WoA"
+Description="Xiaomi 15 BQ27Z561 Battery"
