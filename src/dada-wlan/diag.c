@@ -11,10 +11,10 @@ EVT_WDF_OBJECT_CONTEXT_CLEANUP DadaWlanDiagCleanup;
 
 VOID DadaWlanUnmap(PWCN_DEVICE d)
 {
-    PVOID pointers[] = {d->Bar, d->Config, d->Dbi, d->Parf, d->DadaSmmuRegs, d->DadaSmmuContext};
+    PVOID pointers[] = {d->Bar, d->Config, d->Dbi, d->Parf};
     for (ULONG i = 0; i < DWL_MEMORY_RESOURCES; i++)
         if (pointers[i]) MmUnmapIoSpace(pointers[i], DwlMemoryResources[i].bytes);
-    d->Bar = d->Config = d->Dbi = d->Parf = d->DadaSmmuRegs = d->DadaSmmuContext = NULL;
+    d->Bar = d->Config = d->Dbi = d->Parf = NULL;
 }
 
 NTSTATUS DadaWlanPrepare(PWCN_DEVICE d, WDFCMRESLIST resources)
@@ -31,7 +31,7 @@ NTSTATUS DadaWlanPrepare(PWCN_DEVICE d, WDFCMRESLIST resources)
         memory[count].read_only = !!(r->Flags & CM_RESOURCE_MEMORY_READ_ONLY); count++;
     }
     if (interrupts != 1 || !DwlMemoryContractValid(memory, count)) return STATUS_DEVICE_CONFIGURATION_ERROR;
-    PUCHAR *pointers[] = {&d->Bar, &d->Config, &d->Dbi, &d->Parf, &d->DadaSmmuRegs, &d->DadaSmmuContext};
+    PUCHAR *pointers[] = {&d->Bar, &d->Config, &d->Dbi, &d->Parf};
     for (ULONG i = 0; i < count; i++) {
         PHYSICAL_ADDRESS address; address.QuadPart = memory[i].base;
         *pointers[i] = MmMapIoSpaceEx(address, memory[i].bytes,

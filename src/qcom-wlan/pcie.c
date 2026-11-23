@@ -371,6 +371,7 @@ WcnPcieConfigSid (
     return STATUS_SUCCESS;
 }
 
+#ifndef DADA_WLAN
 static
 BOOLEAN
 WcnSmrOverlaps (
@@ -476,30 +477,48 @@ out:
     return Status;
 }
 
-#ifdef DADA_WLAN
-static uint32_t DadaWlanSmmuRead(void *cookie, uint32_t offset)
-{
-    PWCN_DEVICE d = cookie;
-    if (offset >= 0x100000 || (offset & 3)) return UINT32_MAX;
-    PUCHAR base = offset < 0x1000 ? d->DadaSmmuRegs : d->DadaSmmuContext;
-    return READ_REGISTER_ULONG((volatile ULONG *)(base + (offset < 0x1000 ? offset : offset - 0x1000)));
-}
-NTSTATUS WcnSmmuSetup(PWCN_DEVICE Dev) {
-#else
 NTSTATUS WcnSmmuSetup(VOID) {
-#endif
     PLATFORM_LOCK_GUARD guard={0};NTSTATUS status=PlatformLockAcquire(&guard,TRUE);
     if(status!=STATUS_SUCCESS)return status;
     __try {
-#ifdef DADA_WLAN
-        DssRead(&Dev->DadaSmmu, Dev, DadaWlanSmmuRead, 0x100000);
-        Dev->DadaDmaGuardReason = Dev->DadaSmmu.dma_guard_reason;
-        if (Dev->DadaDmaGuardReason) status = STATUS_DEVICE_CONFIGURATION_ERROR;
-        else status = WcnSmmuSetupLocked();
-#else
         status=WcnSmmuSetupLocked();
-#endif
     }
     __finally {NTSTATUS released=PlatformLockRelease(&guard);if(NT_SUCCESS(status))status=released;}
     return status;
 }
+#else
+#include "../dada-touch/drv/smmu_broker.h"
+NTSTATUS WcnSmmuSetup(PWCN_DEVICE Dev)
+{
+    DECLARE_CONST_UNICODE_STRING(name, L"\\Device\\DadaTouchDiag");
+    WDFIOTARGET target;
+    NTSTATUS status = WdfIoTargetCreate(Dev->Device, WDF_NO_OBJECT_ATTRIBUTES, &target);
+    if (!NT_SUCCESS(status)) return status;
+    WDF_IO_TARGET_OPEN_PARAMS open;
+    WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(&open, &name, GENERIC_READ | GENERIC_WRITE);
+    open.ShareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE;
+    status = WdfIoTargetOpen(target, &open);
+    if (NT_SUCCESS(status)) {
+        DSB_REQUEST request = {sizeof(request), DADA_SMMU_BROKER_VERSION};
+        DSB_REPLY reply = {0}; ULONG_PTR bytes = 0;
+        WDF_MEMORY_DESCRIPTOR input, output;
+        WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&input, &request, sizeof(request));
+        WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&output, &reply, sizeof(reply));
+        WDF_REQUEST_SEND_OPTIONS options;
+        WDF_REQUEST_SEND_OPTIONS_INIT(&options, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+        options.Timeout = WDF_REL_TIMEOUT_IN_SEC(2);
+        status = WdfIoTargetSendIoctlSynchronously(target, NULL, DADA_SMMU_WLAN_IOCTL,
+                                                  &input, &output, &options, &bytes);
+        if (bytes == sizeof(reply) && reply.size == sizeof(reply) && reply.version == DADA_SMMU_BROKER_VERSION) {
+            Dev->DadaSmmu = reply.snapshot;
+            Dev->DadaDmaGuardReason = reply.snapshot.dma_guard_reason ? reply.snapshot.dma_guard_reason : reply.route_reason;
+            if (NT_SUCCESS(status) && (Dev->DadaDmaGuardReason || reply.smr != 0x80011400u ||
+                                       reply.s2cr != reply.snapshot.stream[0].s2cr)) status = STATUS_DEVICE_CONFIGURATION_ERROR;
+        } else if (NT_SUCCESS(status)) {
+            Dev->DadaDmaGuardReason = 40; status = STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        WdfIoTargetClose(target);
+    }
+    WdfObjectDelete(target); return status;
+}
+#endif

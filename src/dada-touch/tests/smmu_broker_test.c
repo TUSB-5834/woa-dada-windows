@@ -1,0 +1,50 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#include <assert.h>
+#include <string.h>
+#include <stdio.h>
+#include "../drv/smmu_broker.h"
+static uint32_t memory[0x100000 / 4], reads, writes, drop;
+static uint32_t read_register(void *cookie, uint32_t offset)
+{
+    (void)cookie; assert(!(offset & 3) && offset < sizeof(memory));
+    reads++; return memory[offset / 4];
+}
+static void write_register(void *cookie, uint32_t offset, uint32_t value)
+{
+    (void)cookie; assert(!(offset & 3));
+    assert(offset >= 0x800 && offset < 0x1000); /* Context banks stay read-only. */
+    writes++; if (offset != drop) memory[offset / 4] = value;
+}
+static void reset(void)
+{
+    memset(memory, 0, sizeof(memory)); reads = writes = 0; drop = UINT32_MAX;
+    memory[0x20 / 4] = 8; memory[0x24 / 4] = 1;
+    memory[0x800 / 4] = 0x80000060u; /* UFS, context bank 0. */
+    memory[0x1000 / 4] = 0x10000; /* Stage 1 with stage 2 bypass. */
+    memory[0x2000 / 4] = 0; /* Translation disabled. */
+}
+int main(void)
+{
+    DSB_REPLY reply;
+    reset();
+    assert(DsbConfigureWlan(&reply, NULL, read_register, write_register, sizeof(memory)) == DSB_OK);
+    assert(reply.size == sizeof(reply) && reply.version == DADA_SMMU_BROKER_VERSION);
+    assert(reply.snapshot.stream[0].dma_path == 2 && reply.slot == 7);
+    assert(reply.smr == 0x80011400u && memory[0x800 / 4] == 0x80000060u && writes == 2);
+    writes = 0;
+    assert(DsbConfigureWlan(&reply, NULL, read_register, write_register, sizeof(memory)) == DSB_OK && writes == 0);
+    reset(); memory[0x2000 / 4] = 1;
+    assert(DsbConfigureWlan(&reply, NULL, read_register, write_register, sizeof(memory)) == DSB_BAD_CONFIG && writes == 0);
+    reset(); memory[0x804 / 4] = 0x80001400u; /* Existing exact SID conflicts with the pair. */
+    assert(DsbConfigureWlan(&reply, NULL, read_register, write_register, sizeof(memory)) == DSB_CONFLICT && writes == 0);
+    reset(); memory[0x804 / 4] = memory[0x808 / 4] = 0x80011400u;
+    assert(DsbConfigureWlan(&reply, NULL, read_register, write_register, sizeof(memory)) == DSB_CONFLICT && writes == 0);
+    reset(); memory[0x804 / 4] = 0x80011400u; memory[0xc04 / 4] = 1;
+    assert(DsbConfigureWlan(&reply, NULL, read_register, write_register, sizeof(memory)) == DSB_CONFLICT && writes == 0);
+    reset(); reads = 0;
+    assert(DsbConfigureWlan(&reply, NULL, read_register, write_register, 0x1000) == DSB_BAD_CONFIG && reads == 0 && writes == 0);
+    reset(); drop = 0x81c;
+    assert(DsbConfigureWlan(&reply, NULL, read_register, write_register, sizeof(memory)) == DSB_IO_ERROR);
+    assert(!(memory[0x81c / 4] & 0x80000000u) && memory[0x800 / 4] == 0x80000060u);
+    puts("SMMU broker tests passed: physical bypass, overlap rejection, bounds, idempotence and rollback");
+}

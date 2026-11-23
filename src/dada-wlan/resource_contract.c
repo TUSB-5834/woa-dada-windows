@@ -2,8 +2,7 @@
 #include "resource_contract.h"
 const DWL_MEMORY_RESOURCE DwlMemoryResources[DWL_MEMORY_RESOURCES] = {
     {0x40400000, 0x200000, 0}, {0x40100000, 0x1000, 0},
-    {0x40000000, 0x1000, 0}, {0x01c00000, 0x3000, 0},
-    {0x15000000, 0x1000, 0}, {0x15001000, 0xff000, 1}
+    {0x40000000, 0x1000, 0}, {0x01c00000, 0x3000, 0}
 };
 int DwlMemoryContractValid(const DWL_MEMORY_RESOURCE *resources, size_t count)
 {

@@ -493,7 +493,6 @@ typedef struct _WCN_JOIN {
 typedef struct _WCN_DEVICE {
 #ifdef DADA_WLAN
     WDFDEVICE DadaDiag;
-    PUCHAR DadaSmmuRegs, DadaSmmuContext;
     DSS_SNAPSHOT DadaSmmu;
     volatile ULONG DadaStage, DadaStatus, DadaInterrupts, DadaWorkerTicks, DadaDmaGuardReason, DadaQmiMsg, DadaQmiResult, DadaQmiError;
 #endif

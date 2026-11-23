@@ -16,9 +16,9 @@ int main(void)
         resources[i].bytes++; assert(!DwlMemoryContractValid(resources, DWL_MEMORY_RESOURCES)); resources[i].bytes--;
         resources[i].read_only ^= 1; assert(!DwlMemoryContractValid(resources, DWL_MEMORY_RESOURCES)); resources[i].read_only ^= 1;
     }
-    resources[5].bytes = 0x200000; /* Reject legacy wider SMMU apertures. */
+    resources[3].bytes = 0x200000; /* Reject an unrelated wider aperture. */
     assert(!DwlMemoryContractValid(resources, DWL_MEMORY_RESOURCES));
     memcpy(resources, DwlMemoryResources, sizeof(resources));
     resources[1] = resources[0]; assert(!DwlMemoryContractValid(resources, DWL_MEMORY_RESOURCES));
-    puts("WLAN resource tests passed: exact board apertures, readonly context, duplicates and malformed lists");
+    puts("WLAN resource tests passed: four owned apertures, duplicates and malformed lists");
 }
