@@ -42,7 +42,24 @@ transactions, reset toggles, interrupt connection, or child enumeration.
 `EnableBluetooth=1` under the driver's service `Parameters` key enables runtime
 mode on device-stack recreation; resource translation must be verified first.
 `tools/windows11/read-bluetooth.ps1` reports probe values and initialization
-stages. Set `EnableBluetooth=0` and disable/enable the device to return to probes.
+stages. Set `EnableBluetooth=0` and run `pnputil /restart-device` on the ACPI
+instance to return to probes. Windows accepts device restart on this fixed ACPI
+node; direct disable is rejected. Runtime activation uses
+`tools/windows11/enable-bluetooth.ps1` after validating interrupt translation.
+
+## Device acceptance, 2026-11-24
+
+R44 booted Windows 11 ARM64 with this driver package (`oem6.inf`, version
+`26.11.24.2`). ACPI translated GSI493 into vector2560, level10. BRAHMA reported
+identity `0x40210200`, board zero, and LMP subversion `0x80ab`; the selected NVM
+was `brhbtnv20.bin`. All firmware initialization stages completed successfully.
+The Windows radio address matched the original Android address.
+
+Bluetooth Radio, the Microsoft classic/LE enumerators, BthMini, and BTHPORT
+loaded successfully. The user confirmed discovery and pairing, and the desktop
+API independently returned an authenticated peer. WLAN, touch, and battery
+drivers remained running. Audio, separate BLE peripheral use, sleep/wake, and
+subsequent system-reboot persistence still require device acceptance.
 
 ## Host validation
 
