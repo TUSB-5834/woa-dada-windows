@@ -1,0 +1,51 @@
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider=%Provider%
+DriverVer=11/24/2026,26.11.24.1
+CatalogFile=dada_bluetooth.cat
+PnpLockdown=1
+
+[DestinationDirs]
+DefaultDestDir=13
+
+[SourceDisksNames]
+1=%Disk%,,,
+
+[SourceDisksFiles]
+dada_bluetooth.sys=1
+
+[Manufacturer]
+%Manufacturer%=Qualcomm,NTarm64.10.0...26100
+
+[Qualcomm.NTarm64.10.0...26100]
+%Device%=Qbt,ROOT\DADABLUETOOTH
+
+[Qbt.NT]
+CopyFiles=Qbt.Files
+
+[Qbt.Files]
+dada_bluetooth.sys
+
+[Qbt.NT.Services]
+AddService=dada_bluetooth,0x00000002,Qbt.Service
+
+[Qbt.Service]
+DisplayName=%Device%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\dada_bluetooth.sys
+
+[Qbt.NT.Wdf]
+KmdfService=dada_bluetooth,Qbt.Wdf
+
+[Qbt.Wdf]
+KmdfLibraryVersion=1.33
+
+[Strings]
+Provider="Dada WoA"
+Manufacturer="Qualcomm"
+Device="Xiaomi 15 WCN7861 Bluetooth UART Controller"
+Disk="Dada WoA Bluetooth Driver"
