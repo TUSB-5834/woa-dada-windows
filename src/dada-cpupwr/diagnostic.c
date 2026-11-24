@@ -90,7 +90,7 @@ NTSTATUS SmControl(PDEVICE_OBJECT device, PIRP irp) {
             ULONG *out = irp->AssociatedIrp.SystemBuffer;
             RtlZeroMemory(out, SNAPSHOT_WORDS * sizeof(ULONG));
             out[0] = SNAPSHOT_WORDS * sizeof(ULONG);
-            out[1] = 1;
+            out[1] = 2;
             out[2] = Sm.Runtime;
             out[3] = (ULONG)Sm.InitStatus;
             out[4] = Sm.Fault;
@@ -122,6 +122,16 @@ NTSTATUS SmControl(PDEVICE_OBJECT device, PIRP irp) {
             if (Sm.Mailbox)
                 out[34] = READ_REGISTER_ULONG((PULONG)(Sm.Mailbox + 4));
             out[88] = Sm.PluginRegistered;
+            out[30] = (ULONG)Sm.LastFirmwareStatus;
+            out[31] = Sm.Errors;
+            out[35] = Sm.Recovery.Recoveries;
+            out[89] = (ULONG)Sm.ErrorFirmwareStatus;
+            out[90] = Sm.ErrorCommand;
+            out[91] = Sm.ErrorDomain;
+            out[92] = Sm.ErrorIndex;
+            out[93] = (ULONG)Sm.ErrorResult;
+            out[94] = Sm.Recovery.HealthySamples;
+            out[95] = Sm.LastObservation ? (ULONG)min((KeQueryInterruptTime() - Sm.LastObservation) / 10000, MAXULONG) : MAXULONG;
             bytes = SNAPSHOT_WORDS * sizeof(ULONG);
             status = STATUS_SUCCESS;
         }

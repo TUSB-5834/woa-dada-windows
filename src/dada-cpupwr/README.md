@@ -10,7 +10,7 @@ Every firmware table entry must match the expected factory table before use.
 `EnableRuntime=0` under `Services\dada_cpupwr\Parameters` enables observation
 only. SCMI queries verify protocol4.0, domains, indexed performance levels, and
 current firmware-selected levels. This mode cannot issue a level setter or
-register a PEP; it can unload. The admin-only `\\.\DadaCpuPower` interface
+register a PEP; it can unload. Queries continue at a bounded rate after errors. The admin-only `\\.\DadaCpuPower` interface
 provides a fixed 384-byte snapshot, including thermal validity and RPC counts.
 
 Runtime is installed as a primitive boot-start service, before processor
@@ -25,6 +25,15 @@ is never overwritten. Responses require matching headers/tokens, bounded
 aligned lengths, successful firmware status, and a 100 ms deadline. One worker
 owns all runtime requests. No voltage, firmware power-limit, or thermal setup
 register is written.
+
+A busy firmware/channel response gets at most three same-command attempts.
+Other errors enter recovery: request minimum levels, keep temperature and
+current-level sampling alive, and resume demand only after three healthy
+cycles. A stuck channel is never reset or overwritten. Snapshot version2
+preserves raw SCMI error status, the failed command/domain, recovery counts,
+and observation age; feedback older than 500 ms is unavailable. The first
+runtime boot exposed a permanent-stop bug after a current-level query error;
+this recovery path replaces that stop. Reboot acceptance remains separate.
 
 ## Thermal and idle behavior
 
@@ -48,6 +57,6 @@ clang-18 -std=c17 -Wall -Wextra -Werror -fsanitize=address,undefined \
 ```
 
 Tests exercise state ordering, all demand/ceiling combinations, thermal
-hysteresis, and malformed SCMI replies. Device acceptance separately requires
+hysteresis, error/recovery sequences, busy classification, and malformed SCMI replies. Device acceptance separately requires
 original table verification, cold-boot PEP registration, changing idle/load
 frequencies, thermal limits, and continued operation of existing drivers.

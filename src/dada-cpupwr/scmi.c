@@ -12,7 +12,7 @@ static VOID Write(ULONG offset, ULONG value) {
  * The mailbox is shared with firmware: never overwrite an occupied channel,
  * including after a timeout, and validate every response's token and length.
  */
-NTSTATUS SmScmiRequest(ULONG command, ULONG domain, ULONG index, SM_REPLY *reply) {
+static NTSTATUS RequestOnce(ULONG command, ULONG domain, ULONG index, SM_REPLY *reply) {
     ULONG bytes, header, status, i;
     LARGE_INTEGER begin, frequency, now, delay;
     NTSTATUS result = STATUS_SUCCESS;
@@ -47,6 +47,7 @@ NTSTATUS SmScmiRequest(ULONG command, ULONG domain, ULONG index, SM_REPLY *reply
     Sm.LastDomain = domain;
     Sm.LastIndex = index;
     Sm.Queries++;
+    Sm.LastFirmwareStatus = MINLONG;
     RtlZeroMemory(reply, sizeof(*reply));
     /* Initialization precedes the worker; all runtime requests use that one
        worker, so no second host-side transport lock is needed. */
@@ -88,11 +89,38 @@ NTSTATUS SmScmiRequest(ULONG command, ULONG domain, ULONG index, SM_REPLY *reply
     reply->Count = (bytes - 8) / 4;
     for (i = 0; i < reply->Count; i++)
         reply->Words[i] = Read(32 + i * 4);
-    if ((LONG)Read(28) != 0)
-        result = STATUS_UNSUCCESSFUL;
+    Sm.LastFirmwareStatus = (LONG)Read(28);
+    if (Sm.LastFirmwareStatus != 0)
+        result = SmFirmwareBusy(Sm.LastFirmwareStatus) ? STATUS_DEVICE_BUSY : STATUS_UNSUCCESSFUL;
 done:
     Sm.LastResult = result;
     return result;
+}
+
+VOID SmRecordError(ULONG command, ULONG domain, ULONG index, NTSTATUS result, LONG firmware) {
+    Sm.ErrorCommand = command;
+    Sm.ErrorDomain = domain;
+    Sm.ErrorIndex = index;
+    Sm.ErrorResult = result;
+    Sm.ErrorFirmwareStatus = firmware;
+    Sm.Errors++;
+}
+
+NTSTATUS SmScmiRequest(ULONG command, ULONG domain, ULONG index, SM_REPLY *reply) {
+    NTSTATUS result;
+    LARGE_INTEGER delay;
+    delay.QuadPart = -10000;
+    for (ULONG attempt = 0;; attempt++) {
+        result = RequestOnce(command, domain, index, reply);
+        if (NT_SUCCESS(result))
+            return result;
+        SmRecordError(command, domain, index, result, Sm.LastFirmwareStatus);
+        if (result != STATUS_DEVICE_BUSY || attempt >= 2)
+            return result;
+        /* Never reset a busy/error channel. A retry starts only when the
+         * firmware has released the slot; setters repeat the same level. */
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    }
 }
 
 NTSTATUS SmScmiSet(ULONG domain, ULONG index) {
@@ -151,18 +179,25 @@ NTSTATUS SmScmiInitialize(VOID) {
     return STATUS_SUCCESS;
 }
 NTSTATUS SmObserve(VOID) {
+    NTSTATUS result = STATUS_SUCCESS;
     for (ULONG d = 0; d < 2; d++) {
         SM_REPLY reply;
         NTSTATUS status = SmScmiRequest(8, d, 0, &reply);
-        if (!NT_SUCCESS(status))
-            return status;
-        if (reply.Count < 1 || reply.Words[0] >= SM_LEVEL_COUNT)
-            return STATUS_DEVICE_PROTOCOL_ERROR;
+        if (!NT_SUCCESS(status)) {
+            if (NT_SUCCESS(result)) result = status;
+            continue;
+        }
+        if (reply.Count < 1 || reply.Words[0] >= SM_LEVEL_COUNT) {
+            SmRecordError(8, d, 0, STATUS_DEVICE_PROTOCOL_ERROR, Sm.LastFirmwareStatus);
+            result = STATUS_DEVICE_PROTOCOL_ERROR;
+            continue;
+        }
         ULONG level = reply.Words[0];
         InterlockedExchange((volatile LONG *)&Sm.ObservedLevel[d], (LONG)level);
         InterlockedExchange((volatile LONG *)&Sm.ObservedKhz[d], (LONG)Sm.FirmwareKhz[d][level]);
     }
-    return STATUS_SUCCESS;
+    if (NT_SUCCESS(result)) Sm.LastObservation = KeQueryInterruptTime();
+    return result;
 }
 VOID SmScmiClose(VOID) {
     if (Sm.Mailbox)

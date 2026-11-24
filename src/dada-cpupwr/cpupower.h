@@ -3,6 +3,7 @@
 #define PEP_KERNEL_INFORMATION_VERSION 3
 #include <pepfx.h>
 #include "policy.h"
+#include "recovery.h"
 
 #define SM_CPU_SUSPEND 0xC4000001u
 
@@ -44,6 +45,11 @@ typedef struct {
     LONG Temperature[2];
     ULONG SensorMask[2];
     LONG SensorTemperature[2][16];
+    SM_RECOVERY Recovery;
+    LONG LastFirmwareStatus, ErrorFirmwareStatus;
+    ULONG Errors, ErrorCommand, ErrorDomain, ErrorIndex;
+    NTSTATUS ErrorResult;
+    ULONGLONG LastObservation;
 } SM_CONTEXT;
 extern SM_CONTEXT Sm;
 
@@ -59,6 +65,7 @@ VOID SmThermalClose(VOID);
 VOID SmThermalUpdate(VOID);
 ULONG SmEffectiveCeiling(ULONG domain);
 NTSTATUS SmObserve(VOID);
+VOID SmRecordError(ULONG command, ULONG domain, ULONG index, NTSTATUS result, LONG firmware);
 ULONG SmReadRuntimeMode(PUNICODE_STRING);
 NTSTATUS SmCreateControlDevice(PDRIVER_OBJECT);
 VOID SmDeleteControlDevice(PDRIVER_OBJECT);

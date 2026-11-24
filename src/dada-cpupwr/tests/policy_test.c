@@ -3,7 +3,30 @@
 typedef uint32_t ULONG;
 #include "../policy.h"
 #include "../protocol.h"
+#include "../recovery.h"
 int main(void) {
+    SM_RECOVERY recovery = {0};
+    assert(SmRecoverySample(&recovery, 1) == 0);
+    assert(SmRecoverySample(&recovery, 0) == 1);
+    assert(SmRecoverySample(&recovery, 1) == 1);
+    assert(SmRecoverySample(&recovery, 1) == 1);
+    assert(SmRecoverySample(&recovery, 0) == 1);
+    assert(recovery.HealthySamples == 0 && recovery.Recoveries == 0);
+    for (unsigned i = 0; i < 1000; i++) assert(SmRecoverySample(&recovery, 0) == 1);
+    assert(SmRecoverySample(&recovery, 1) == 1);
+    assert(SmRecoverySample(&recovery, 1) == 1);
+    assert(SmRecoverySample(&recovery, 1) == 0);
+    assert(recovery.Recoveries == 1 && recovery.HealthySamples == 0);
+    assert(SmRecoverySample(&recovery, 1) == 0);
+    assert(SmRecoverySample(&recovery, 0) == 1);
+    assert(SmRecoverySample(&recovery, 1) == 1);
+    assert(SmRecoverySample(&recovery, 1) == 1);
+    assert(SmRecoverySample(&recovery, 1) == 0);
+    assert(recovery.Recoveries == 2);
+    assert(SmFirmwareBusy(-6));
+    assert(!SmFirmwareBusy(0));
+    assert(!SmFirmwareBusy(-3));
+    assert(!SmFirmwareBusy(-8));
     assert(SmReplyValid(1, 0x41300, 0x41300, 8));
     assert(SmReplyValid(1, 0x41300, 0x41300, 488));
     assert(!SmReplyValid(0, 1, 1, 8));

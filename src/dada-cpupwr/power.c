@@ -2,7 +2,7 @@
 SM_CONTEXT Sm;
 
 VOID SmWake(VOID) {
-    if (!Sm.Stopping && !Sm.Fault && (!Sm.Runtime || Sm.RegisteredMask == 255) &&
+    if (!Sm.Stopping && (!Sm.Runtime || Sm.RegisteredMask == 255) &&
         KeGetCurrentIrql() <= DISPATCH_LEVEL)
         KeSetEvent(&Sm.Wake, 0, FALSE);
 }
@@ -31,71 +31,81 @@ static NTSTATUS ReadLoad(VOID) {
     return STATUS_SUCCESS;
 }
 
+/* All setters, observations and recovery attempts stay on this worker. */
+static BOOLEAN SafeLevels(VOID) {
+    BOOLEAN healthy = TRUE;
+    for (ULONG d = 0; d < 2; d++)
+        if (Sm.Applied[d] != 0 && !NT_SUCCESS(SmScmiSet(d, 0)))
+            healthy = FALSE;
+    return healthy;
+}
 static VOID Worker(PVOID context) {
     LARGE_INTEGER timeout;
-    PLARGE_INTEGER wait = &timeout;
     timeout.QuadPart = -1000000;
     ULONG down[2] = {0};
     UNREFERENCED_PARAMETER(context);
     for (;;) {
-        KeWaitForSingleObject(&Sm.Wake, Executive, KernelMode, FALSE, wait);
-        wait = NULL;
+        KeWaitForSingleObject(&Sm.Wake, Executive, KernelMode, FALSE, &timeout);
         if (Sm.Stopping)
             break;
         if (!Sm.Runtime) {
             SmThermalUpdate();
             NTSTATUS probe = SmObserve();
-            if (!NT_SUCCESS(probe)) {
-                Sm.InitStatus = probe;
-                InterlockedExchange(&Sm.Fault, 1);
-                break;
-            }
+            InterlockedExchange(&Sm.Fault, SmRecoverySample(&Sm.Recovery, NT_SUCCESS(probe)));
             timeout.QuadPart = -1000000;
-            wait = &timeout;
             continue;
         }
-        if (Sm.RegisteredMask != 255 || Sm.Fault)
+        if (Sm.RegisteredMask != 255) {
+            SmThermalUpdate();
+            timeout.QuadPart = -1000000;
             continue;
+        }
+        ULONGLONG interval = Sm.Fault ? 1000000 : 200000;
         ULONGLONG elapsed = KeQueryInterruptTime() - Sm.LastSample;
-        if (elapsed < 200000) {
-            timeout.QuadPart = -(LONGLONG)(200000 - elapsed);
-            wait = &timeout;
+        if (elapsed < interval) {
+            timeout.QuadPart = -(LONGLONG)(interval - elapsed);
             continue;
         }
+        /* Even a failed load query must not turn PEP wakeups into a hot loop. */
+        Sm.LastSample = KeQueryInterruptTime();
         NTSTATUS status = ReadLoad();
-        if (!NT_SUCCESS(status))
-            InterlockedExchange(&Sm.Fault, 1);
+        BOOLEAN healthy = NT_SUCCESS(status);
+        if (!healthy) SmRecordError(MAXULONG, MAXULONG, 0, status, MINLONG);
         SmThermalUpdate();
-        for (ULONG d = 0; d < 2; d++) {
-            ULONG current = Sm.Applied[d] < 0 ? 0 : (ULONG)Sm.Applied[d];
-            ULONG ceiling = SmEffectiveCeiling(d);
-            ULONG target = Sm.Fault ? 0 : SmDemand(d, current, Sm.Busy[d], ceiling);
-            /* Idle and tighter limits take effect immediately. Other downward
-             * transitions require two samples; rising demand never waits. */
-            if (!Sm.Fault && target < current && Sm.Busy[d] > 2 && current <= ceiling && ++down[d] < 2)
-                target = current;
-            else
-                down[d] = 0;
-            if ((LONG)target == Sm.Applied[d])
-                continue;
-            if (!NT_SUCCESS(SmScmiSet(d, target)))
-                InterlockedExchange(&Sm.Fault, 1);
+        if (Sm.Fault || !healthy) {
+            BOOLEAN safe = SafeLevels();
+            NTSTATUS observed = SmObserve();
+            healthy = healthy && safe && NT_SUCCESS(observed);
+            down[0] = down[1] = 0;
+        } else {
+            for (ULONG d = 0; d < 2; d++) {
+                ULONG current = Sm.Applied[d] < 0 ? 0 : (ULONG)Sm.Applied[d];
+                ULONG ceiling = SmEffectiveCeiling(d);
+                ULONG target = SmDemand(d, current, Sm.Busy[d], ceiling);
+                if (target < current && Sm.Busy[d] > 2 && current <= ceiling && ++down[d] < 2)
+                    target = current;
+                else
+                    down[d] = 0;
+                if ((LONG)target != Sm.Applied[d] && !NT_SUCCESS(SmScmiSet(d, target))) {
+                    healthy = FALSE;
+                    break;
+                }
+            }
+            if (!NT_SUCCESS(SmObserve())) healthy = FALSE;
+            if (!healthy) {
+                /* A failed observer must not leave the last high request in
+                 * place forever. Keep cooling/polling while recovering. */
+                SafeLevels();
+                SmObserve();
+                down[0] = down[1] = 0;
+            }
         }
-        if (!Sm.Fault && !NT_SUCCESS(SmObserve()))
-            InterlockedExchange(&Sm.Fault, 1);
-        /* PEP notifications can stop at a constant OS request, even when the
-         * real load changes. Keep a cheap 100 ms idle check to restart DVFS. */
-        if (!Sm.Fault) {
-            timeout.QuadPart = (Sm.Busy[0] > 2 || Sm.Busy[1] > 2 || Sm.Applied[0] > 0 || Sm.Applied[1] > 0 ||
-                                Sm.CoolingBand[0] || Sm.CoolingBand[1])
-                                   ? -200000
-                                   : -1000000;
-            wait = &timeout;
-        }
+        InterlockedExchange(&Sm.Fault, SmRecoverySample(&Sm.Recovery, healthy));
+        timeout.QuadPart = Sm.Fault ? -1000000 :
+            (Sm.Busy[0] > 2 || Sm.Busy[1] > 2 || Sm.Applied[0] > 0 || Sm.Applied[1] > 0 ||
+             Sm.CoolingBand[0] || Sm.CoolingBand[1]) ? -200000 : -1000000;
     }
-    for (ULONG d = 0; d < 2; d++)
-        if (Sm.Runtime && Sm.Applied[d] > 0)
-            SmScmiSet(d, 0);
+    if (Sm.Runtime && Sm.RegisteredMask == 255) SafeLevels();
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 static NTSTATUS Finish(PIRP irp, NTSTATUS status) {

@@ -148,7 +148,8 @@ BOOLEAN SmProcessorNotification(PEPHANDLE handle, ULONG notification, PVOID data
     case PEP_NOTIFY_PPM_FEEDBACK_READ: {
         PPEP_PPM_FEEDBACK_READ read = data;
         ULONG khz = (ULONG)InterlockedCompareExchange((volatile LONG *)&Sm.ObservedKhz[domain], 0, 0);
-        if (read->CounterIndex >= 2 || !khz)
+        if (read->CounterIndex >= 2 || !khz || !Sm.LastObservation ||
+            KeQueryInterruptTime() - Sm.LastObservation > 5000000)
             return FALSE;
         /* Report the firmware's current level, including firmware-side limits. */
         read->InstantaneousValue = read->CounterIndex ? khz : (khz + 500) / 1000;
