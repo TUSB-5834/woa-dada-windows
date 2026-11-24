@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=11/24/2026,26.11.24.7
+DriverVer=11/24/2026,26.11.24.8
 CatalogFile=dada_display_probe.cat
 PnpLockdown=1
 [DestinationDirs]

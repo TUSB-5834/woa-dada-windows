@@ -1,5 +1,7 @@
 #include <ntifs.h>
 #include "packet.h"
+#include "rates.h"
+NTSTATUS DadaMeasureTe(PULONG out);
 
 static ULONG Read(PUCHAR base, ULONG offset) {
     return READ_REGISTER_ULONG((PULONG)(base + offset));
@@ -106,6 +108,46 @@ NTSTATUS DadaPanelBrightness(ULONG dbv, PULONG response, PULONG irq, PULONG prev
             data[1] = (UCHAR)(*previous >> 8); data[2] = (UCHAR)*previous;
             (void)Transfer(base, 0x39, data, sizeof(data), FALSE, irq);
         }
+    }
+    MmUnmapIoSpace(base, 0x1000);
+    return status;
+}
+
+static NTSTATUS Rate(PUCHAR base, ULONG hz, PULONG completed, PULONG irq) {
+    DADA_MODE_COMMAND commands[7];
+    ULONG count = DadaRateCommands(hz, commands);
+    if (!count) return STATUS_INVALID_PARAMETER;
+    *completed = 0;
+    for (ULONG i = 0; i < count; i++) {
+        NTSTATUS status = Transfer(base, commands[i].Type, commands[i].Data, commands[i].Length, TRUE, irq);
+        if (!NT_SUCCESS(status)) return status;
+        (*completed)++;
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS DadaPanelRefresh(ULONG hz, PULONG out) {
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || (hz != 60 && hz != 90 && hz != 120))
+        return STATUS_INVALID_PARAMETER;
+    NTSTATUS status = DadaMeasureTe(out + 8);
+    if (!NT_SUCCESS(status)) return status;
+    ULONG previous = DadaRateFromPeriod(out[15]);
+    out[6] = previous;
+    if (!previous) return STATUS_NOT_SUPPORTED;
+    PHYSICAL_ADDRESS p;
+    p.QuadPart = 0xae94000;
+    PUCHAR base = MmMapIoSpaceEx(p, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
+    if (!base) return STATUS_INSUFFICIENT_RESOURCES;
+    status = Rate(base, hz, out + 4, out + 7);
+    if (NT_SUCCESS(status)) {
+        LARGE_INTEGER pause; pause.QuadPart = -1000000;
+        KeDelayExecutionThread(KernelMode, FALSE, &pause);
+        status = DadaMeasureTe(out + 24);
+        if (NT_SUCCESS(status) && DadaRateFromPeriod(out[31]) != hz) status = STATUS_IO_DEVICE_ERROR;
+    }
+    if (!NT_SUCCESS(status)) {
+        ULONG restored = 0;
+        out[5] = (ULONG)Rate(base, previous, &restored, out + 7);
     }
     MmUnmapIoSpace(base, 0x1000);
     return status;

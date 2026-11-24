@@ -6,9 +6,11 @@
 #define READ_PANEL CTL_CODE(FILE_DEVICE_UNKNOWN, 0x842, METHOD_BUFFERED, FILE_READ_ACCESS)
 #define SET_BRIGHTNESS CTL_CODE(FILE_DEVICE_UNKNOWN, 0x843, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 #define MEASURE_TE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x845, METHOD_BUFFERED, FILE_READ_ACCESS)
+#define SET_REFRESH CTL_CODE(FILE_DEVICE_UNKNOWN, 0x844, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 NTSTATUS DadaPanelRead(UCHAR command, PULONG response, PULONG irq);
 NTSTATUS DadaPanelBrightness(ULONG dbv, PULONG response, PULONG irq, PULONG previous);
 NTSTATUS DadaMeasureTe(PULONG out);
+NTSTATUS DadaPanelRefresh(ULONG hz, PULONG out);
 static const GUID ControlGuid = {
     0xe6b34fc9, 0x83d2, 0x4961, {0xb3, 0x31, 0x02, 0xad, 0x40, 0x25, 0x27, 0x01}};
 static PUCHAR Clocks, Mdss, Mdp, Dsi;
@@ -78,6 +80,23 @@ static NTSTATUS Control(PDEVICE_OBJECT device, PIRP irp) {
     UNREFERENCED_PARAMETER(device);
     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
     ULONG code = stack->Parameters.DeviceIoControl.IoControlCode;
+    if (code == SET_REFRESH) {
+        if (stack->Parameters.DeviceIoControl.InputBufferLength != 4 || stack->Parameters.DeviceIoControl.OutputBufferLength < 192)
+            return Complete(irp, STATUS_INVALID_PARAMETER, 0);
+        if (!DebugMode || !NT_SUCCESS(ClockStatus) || KeGetCurrentIrql() != PASSIVE_LEVEL)
+            return Complete(irp, STATUS_DEVICE_NOT_READY, 0);
+        PULONG out = irp->AssociatedIrp.SystemBuffer;
+        ULONG hz = out[0];
+        if (hz != 60 && hz != 90 && hz != 120) return Complete(irp, STATUS_INVALID_PARAMETER, 0);
+        RtlZeroMemory(out, 192); out[0] = 192; out[1] = 1; out[2] = hz;
+        KeWaitForSingleObject(&Lock, Executive, KernelMode, FALSE, NULL);
+        if (Read(Mdss, 0) != 0xc0000000 || Read(Mdp, 0x4000) != ((2670u << 16) | 600u) ||
+            Read(Mdp, 0x4024) != 4800 || !(Read(Mdp, 0x35284) & 1))
+            out[3] = (ULONG)STATUS_DEVICE_CONFIGURATION_ERROR;
+        else out[3] = (ULONG)DadaPanelRefresh(hz, out);
+        KeReleaseMutex(&Lock, FALSE);
+        return Complete(irp, STATUS_SUCCESS, 192);
+    }
     if (code == MEASURE_TE) {
         if (stack->Parameters.DeviceIoControl.InputBufferLength || stack->Parameters.DeviceIoControl.OutputBufferLength < 64)
             return Complete(irp, STATUS_INVALID_PARAMETER, 0);

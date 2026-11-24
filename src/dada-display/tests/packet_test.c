@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <string.h>
 #include "../packet.h"
+#include "../rates.h"
 
 int main(void) {
     DADA_PACKET p;
@@ -30,5 +31,21 @@ int main(void) {
     assert(!DadaPacketBuild(&p, 0x44, bytes, 2));
     assert(!DadaPacketBuild(&p, 5, 0, 1));
     assert(!DadaPacketBuild(0, 5, read, 1));
+    DADA_MODE_COMMAND commands[7];
+    const uint32_t rates[] = {60, 90, 120};
+    for (uint32_t i = 0; i < 3; i++) {
+        uint32_t n = DadaRateCommands(rates[i], commands);
+        assert(n == (rates[i] == 120 ? 5u : 7u));
+        for (uint32_t j = 0; j < n; j++)
+            assert(DadaPacketBuild(&p, commands[j].Type, commands[j].Data, commands[j].Length));
+        assert(commands[3].Data[1] == (rates[i] == 90 ? 3 : 2));
+        assert(commands[4].Data[1] == (rates[i] == 60 ? 1 : 0));
+        assert(DadaRateFromPeriod(10000000 / rates[i]) == rates[i]);
+    }
+    assert(!DadaRateCommands(144, commands));
+    assert(!DadaRateCommands(60, 0));
+    assert(!DadaRateFromPeriod(0));
+    assert(!DadaRateFromPeriod(500000));
+    assert(DadaRateFromPeriod(82105) == 120);
     return 0;
 }
