@@ -4,7 +4,9 @@
 #define SNAPSHOT_WORDS 192u
 #define READ_STATE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x841, METHOD_BUFFERED, FILE_READ_ACCESS)
 #define READ_PANEL CTL_CODE(FILE_DEVICE_UNKNOWN, 0x842, METHOD_BUFFERED, FILE_READ_ACCESS)
+#define SET_BRIGHTNESS CTL_CODE(FILE_DEVICE_UNKNOWN, 0x843, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 NTSTATUS DadaPanelRead(UCHAR command, PULONG response, PULONG irq);
+NTSTATUS DadaPanelBrightness(ULONG dbv, PULONG response, PULONG irq, PULONG previous);
 static const GUID ControlGuid = {
     0xe6b34fc9, 0x83d2, 0x4961, {0xb3, 0x31, 0x02, 0xad, 0x40, 0x25, 0x27, 0x01}};
 static PUCHAR Clocks, Mdss, Mdp, Dsi;
@@ -73,7 +75,8 @@ static NTSTATUS Reject(PDEVICE_OBJECT device, PIRP irp) {
 static NTSTATUS Control(PDEVICE_OBJECT device, PIRP irp) {
     UNREFERENCED_PARAMETER(device);
     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
-    if (stack->Parameters.DeviceIoControl.IoControlCode == READ_PANEL) {
+    ULONG code = stack->Parameters.DeviceIoControl.IoControlCode;
+    if (code == READ_PANEL || code == SET_BRIGHTNESS) {
         if (stack->Parameters.DeviceIoControl.InputBufferLength != 4 ||
             stack->Parameters.DeviceIoControl.OutputBufferLength < 64)
             return Complete(irp, STATUS_INVALID_PARAMETER, 0);
@@ -81,11 +84,14 @@ static NTSTATUS Control(PDEVICE_OBJECT device, PIRP irp) {
             return Complete(irp, STATUS_DEVICE_NOT_READY, 0);
         ULONG *out = irp->AssociatedIrp.SystemBuffer;
         ULONG command = out[0];
-        if (command > 255) return Complete(irp, STATUS_INVALID_PARAMETER, 0);
+        if ((code == READ_PANEL && command > 255) ||
+            (code == SET_BRIGHTNESS && (command < 25 || command > 2731)))
+            return Complete(irp, STATUS_INVALID_PARAMETER, 0);
         RtlZeroMemory(out, 64);
         out[0] = 64; out[1] = 1; out[2] = command;
         KeWaitForSingleObject(&Lock, Executive, KernelMode, FALSE, NULL);
-        out[3] = (ULONG)DadaPanelRead((UCHAR)command, out + 4, out + 8);
+        if (code == READ_PANEL) out[3] = (ULONG)DadaPanelRead((UCHAR)command, out + 4, out + 8);
+        else out[3] = (ULONG)DadaPanelBrightness(command, out + 4, out + 8, out + 9);
         KeReleaseMutex(&Lock, FALSE);
         return Complete(irp, STATUS_SUCCESS, 64);
     }

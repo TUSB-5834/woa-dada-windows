@@ -1,4 +1,5 @@
 #include <ntifs.h>
+#include "packet.h"
 
 static ULONG Read(PUCHAR base, ULONG offset) {
     return READ_REGISTER_ULONG((PULONG)(base + offset));
@@ -6,7 +7,7 @@ static ULONG Read(PUCHAR base, ULONG offset) {
 static VOID Write(PUCHAR base, ULONG offset, ULONG value) {
     WRITE_REGISTER_ULONG((PULONG)(base + offset), value);
 }
-static NTSTATUS Packet(PUCHAR base, ULONG header, BOOLEAN receive, PULONG irq) {
+static NTSTATUS Packet(PUCHAR base, const DADA_PACKET *packet, BOOLEAN receive, BOOLEAN lp, PULONG irq) {
     if (Read(base, 8) & 2) return STATUS_DEVICE_BUSY;
     ULONG control = Read(base, 4);
     if ((control & 7) != 5 || Read(base, 0) != 0x20090000) return STATUS_DEVICE_NOT_READY;
@@ -24,12 +25,10 @@ static NTSTATUS Packet(PUCHAR base, ULONG header, BOOLEAN receive, PULONG irq) {
     Write(base, 0x104, 0);
     Write(base, 0x110, (saved[6] & 0xaaaaaaaau) | 0x100001);
     Write(base, 0x15c, 0x30006);
-    Write(base, 0x17c, header);
-    // Qualcomm FIFO requires an extra zero DWORD for an odd word count.
-    Write(base, 0x17c, 0);
-    Write(base, 0x3c, (saved[2] & 0x00ffffffu) | 0x14000000u);
+    for (ULONG i = 0; i < packet->FifoWords; i++) Write(base, 0x17c, packet->Words[i]);
+    Write(base, 0x3c, (saved[2] & 0x00ffffffu) | (lp ? 0x14000000u : 0x10000000u));
     Write(base, 0x390, saved[8] & ~2u);
-    Write(base, 0x4c, 4);
+    Write(base, 0x4c, packet->DmaBytes);
     KeMemoryBarrier();
     Write(base, 0x90, 1);
     NTSTATUS status = STATUS_IO_TIMEOUT;
@@ -41,8 +40,10 @@ static NTSTATUS Packet(PUCHAR base, ULONG header, BOOLEAN receive, PULONG irq) {
         if (*irq & 1) { status = STATUS_SUCCESS; break; }
         KeDelayExecutionThread(KernelMode, FALSE, &pause);
     } while (KeQueryInterruptTime() < deadline);
-    // No engine or PHY reset. Only drain the FIFO once DMA is no longer active.
-    if (!(Read(base, 8) & 2)) {
+    // An unfinished DMA owns its configuration. Leave it untouched and block
+    // subsequent packets on the busy/TPG checks rather than reset the link.
+    if (Read(base, 8) & 2) return STATUS_IO_TIMEOUT;
+    {
         Write(base, 0x15c, 0);
         Write(base, 0x1ec, 1);
         KeStallExecutionProcessor(1);
@@ -55,6 +56,23 @@ static NTSTATUS Packet(PUCHAR base, ULONG header, BOOLEAN receive, PULONG irq) {
     return status;
 }
 
+static NTSTATUS Transfer(PUCHAR base, ULONG type, const UCHAR *data, ULONG length,
+                         BOOLEAN lp, PULONG irq) {
+    DADA_PACKET p;
+    if (!DadaPacketBuild(&p, type, data, length)) return STATUS_INVALID_PARAMETER;
+    return Packet(base, &p, type == 6, lp, irq);
+}
+
+static NTSTATUS ReadPanel(PUCHAR base, UCHAR command, PULONG response, PULONG irq) {
+    const UCHAR maximum[] = {2, 0};
+    NTSTATUS status = Transfer(base, 0x37, maximum, sizeof(maximum), TRUE, irq);
+    if (NT_SUCCESS(status)) status = Transfer(base, 6, &command, 1, TRUE, irq);
+    for (ULONG i = 0; i < 4; i++) response[i] = Read(base, 0x6c + 4 * i);
+    ULONG type = response[0] >> 24;
+    if (NT_SUCCESS(status) && type != 0x21 && type != 0x22) status = STATUS_IO_DEVICE_ERROR;
+    return status;
+}
+
 NTSTATUS DadaPanelRead(UCHAR command, PULONG response, PULONG irq) {
     if (KeGetCurrentIrql() != PASSIVE_LEVEL ||
         (command != 0x0a && command != 0x52 && command != 0xda && command != 0xdb && command != 0xdc))
@@ -63,10 +81,32 @@ NTSTATUS DadaPanelRead(UCHAR command, PULONG response, PULONG irq) {
     p.QuadPart = 0xae94000;
     PUCHAR base = MmMapIoSpaceEx(p, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
     if (!base) return STATUS_INSUFFICIENT_RESOURCES;
-    NTSTATUS status = Packet(base, 0x80370002, FALSE, irq); // Set maximum return size to two bytes.
-    if (NT_SUCCESS(status)) status = Packet(base, 0xa0060000u | command, TRUE, irq);
-    for (ULONG i = 0; i < 4; i++) response[i] = Read(base, 0x6c + 4 * i);
-    if (NT_SUCCESS(status) && !(response[0] | response[1] | response[2] | response[3])) status = STATUS_IO_TIMEOUT;
+    NTSTATUS status = ReadPanel(base, command, response, irq);
+    MmUnmapIoSpace(base, 0x1000);
+    return status;
+}
+
+NTSTATUS DadaPanelBrightness(ULONG dbv, PULONG response, PULONG irq, PULONG previous) {
+    // Board factory limit (2731), not Ace's curve nor the panel's HBM ceiling.
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || dbv < 25 || dbv > 2731) return STATUS_INVALID_PARAMETER;
+    PHYSICAL_ADDRESS p;
+    p.QuadPart = 0xae94000;
+    PUCHAR base = MmMapIoSpaceEx(p, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
+    if (!base) return STATUS_INSUFFICIENT_RESOURCES;
+    NTSTATUS status = ReadPanel(base, 0x52, response, irq);
+    if (NT_SUCCESS(status) && (response[0] >> 24) != 0x22) status = STATUS_IO_DEVICE_ERROR;
+    if (NT_SUCCESS(status)) {
+        *previous = (response[0] >> 8) & 0xffffu; // DCS 16-bit big-endian DBV.
+        UCHAR data[] = {0x51, (UCHAR)(dbv >> 8), (UCHAR)dbv};
+        status = Transfer(base, 0x39, data, sizeof(data), FALSE, irq); // DT bl-dsc-cmd-state=HS.
+        if (NT_SUCCESS(status)) status = ReadPanel(base, 0x52, response, irq);
+        if (NT_SUCCESS(status) && ((response[0] >> 24) != 0x22 || ((response[0] >> 8) & 0xffffu) != dbv))
+            status = STATUS_IO_DEVICE_ERROR;
+        if (!NT_SUCCESS(status) && *previous >= 25 && *previous <= 2731) {
+            data[1] = (UCHAR)(*previous >> 8); data[2] = (UCHAR)*previous;
+            (void)Transfer(base, 0x39, data, sizeof(data), FALSE, irq);
+        }
+    }
     MmUnmapIoSpace(base, 0x1000);
     return status;
 }
