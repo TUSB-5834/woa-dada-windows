@@ -1,0 +1,30 @@
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider=%Provider%
+DriverVer=11/24/2026,26.11.24.1
+CatalogFile=dada_display_probe.cat
+PnpLockdown=1
+[DestinationDirs]
+DefaultDestDir=13
+[SourceDisksNames]
+1=%Disk%,,,
+[SourceDisksFiles]
+dada_display_probe.sys=1
+[DefaultInstall.NTarm64]
+CopyFiles=CopyDriver
+[CopyDriver]
+dada_display_probe.sys
+[DefaultInstall.NTarm64.Services]
+AddService=dada_display_probe,0x00000002,ProbeService
+[ProbeService]
+DisplayName=%Service%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\dada_display_probe.sys
+[Strings]
+Provider="Dada WoA"
+Disk="Xiaomi 15 display diagnostic driver"
+Service="Xiaomi 15 Display State Probe"
