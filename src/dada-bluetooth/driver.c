@@ -405,14 +405,36 @@ failed:
 static NTSTATUS QbtPrepare(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST translated) {
     QBT *c = QbtDevice(device);
     BOOLEAN uart = FALSE, irq = FALSE;
+    ULONG snapshot[8] = {0};
     for (ULONG i = 0; i < WdfCmResourceListGetCount(raw); i++) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR r = WdfCmResourceListGetDescriptor(raw, i);
         if (r->Type == CmResourceTypeMemory && r->u.Memory.Start.QuadPart == 0x898000 &&
             r->u.Memory.Length == 0x4000)
             uart = TRUE;
-        if (r->Type == CmResourceTypeInterrupt && r->u.Interrupt.Vector == 493 &&
-            !(r->Flags & CM_RESOURCE_INTERRUPT_LATCHED))
-            irq = TRUE;
+        if (r->Type == CmResourceTypeInterrupt) {
+            snapshot[0] = r->u.Interrupt.Vector;
+            snapshot[1] = r->u.Interrupt.Level;
+            snapshot[2] = r->Flags;
+            snapshot[3] = (ULONG)r->u.Interrupt.Affinity;
+            if (r->u.Interrupt.Vector == 493 && !(r->Flags & CM_RESOURCE_INTERRUPT_LATCHED))
+                irq = TRUE;
+        }
+    }
+    for (ULONG i = 0; i < WdfCmResourceListGetCount(translated); i++) {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR r = WdfCmResourceListGetDescriptor(translated, i);
+        if (r->Type == CmResourceTypeInterrupt) {
+            snapshot[4] = r->u.Interrupt.Vector;
+            snapshot[5] = r->u.Interrupt.Level;
+            snapshot[6] = r->Flags;
+            snapshot[7] = (ULONG)r->u.Interrupt.Affinity;
+        }
+    }
+    WDFKEY key;
+    if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_SET_VALUE,
+                                                       WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        DECLARE_CONST_UNICODE_STRING(name, L"DadaBtInterruptResource");
+        WdfRegistryAssignValue(key, &name, REG_BINARY, sizeof(snapshot), snapshot);
+        WdfRegistryClose(key);
     }
     if (!uart || (c->Enabled && !irq)) {
         QbtRecord(c, 1, STATUS_DEVICE_CONFIGURATION_ERROR);
