@@ -291,6 +291,7 @@ static NTSTATUS Add(WDFDRIVER driver, PWDFDEVICE_INIT init) {
     WDF_TIMER_CONFIG_INIT(&timer, Poll);
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
     attrs.ParentObject = device;
+    attrs.ExecutionLevel = WdfExecutionLevelPassive;
     status = WdfTimerCreate(&timer, &attrs, &c->timer);
     if (!NT_SUCCESS(status))
         return status;
