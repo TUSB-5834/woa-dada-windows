@@ -53,15 +53,34 @@ frequency write is used.
 `ACPI\DADG8750` adapter introduced by R49. The original attempt to replace the
 `ROOT\BasicDisplay` fallback stalled boot and was withdrawn; never bind this
 driver to the fallback node. It acquires the POST framebuffer through
-dxgkrnl and validates 1200x2670/4800-byte stride, exposes the internal monitor's
-brightness interface and three VidPn target modes, and implements bounded CPU
+dxgkrnl and validates 1200x2670/4800-byte stride, implements the internal monitor's
+brightness interface and bounded CPU
 dirty/move blits. It keeps software rendering. Stop the diagnostic probe before
 installing this miniport to give it sole panel-transport/clock-lease ownership.
 Initialization now includes the interrupt/DPC callbacks and display-capability
 extension query used by Microsoft's KMDOD sample. It does not access panel
 registers or measure TE in StartDevice. Stop/shutdown has no panel transactions.
-`EnablePanelControl=0` initially exposes only the inherited 120 Hz mode. After
-the adapter starts reliably, enable controls and restart its device to expose
-brightness and 60/90/120 modes. The driver records bounded registry breadcrumbs
+The current native desktop candidate omits both GetScanLine and ControlInterrupt
+and leaves all target frequencies unspecified, retaining the inherited physical
+120 Hz cadence. Windows refresh selection is disabled until real VSync support
+is separately validated. `EnablePanelControl=0` defers brightness panel access;
+enable it only after successful StartDevice, CommitVidPn and first Present.
+The driver records bounded registry breadcrumbs
 including failed startup stage and returned POST display information.
 Windows UI/device acceptance of this revision is still pending.
+
+Ace's `qcom-gpu/wddm/display.c` fills only the V1 target-mode fields returned by
+the OS factory. Follow that ownership rule: do not zero the whole modern SDK
+structure or assign its WDDM 2.9 `MinimumVSyncFreq` tail. The captured 0x113/7
+crash occurs in V1 `AddModeImpl` when that tail differs from its UNINITIALIZED
+sentinel (`0xffffffff`); NOTSPECIFIED (`0xfffffffe`) also fails this check.
+The failure is a DDI contract violation, not evidence of a VSync timer fault.
+SYS VERSIONINFO must also match INF DriverVer, and GetScanLine/ControlInterrupt
+must be registered together or both omitted.
+
+Run the Windows x64 host ABI regression from the parent repository under WSL:
+`python3 tools/test-dada-display-target-mode.py --build artifacts/display-build-new --output artifacts/display-target-test-new`.
+It uses the real SDK structure, protects its factory ID/tail and surrounding
+canaries, and replays both rejected frequency-tail inputs. This does not replace
+device acceptance. Ace's registry 60/120 reporting and panel-specific DSI reset
+sequence are not Xiaomi refresh commands; retain Xiaomi's validated transport.

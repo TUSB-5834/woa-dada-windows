@@ -1,4 +1,5 @@
 #include "adapter.h"
+#include "target-mode.h"
 
 D3DKMDT_VIDEO_SIGNAL_INFO DadaSignal(ULONG hz) {
     D3DKMDT_VIDEO_SIGNAL_INFO s={0};s.VideoStandard=D3DKMDT_VSS_OTHER;
@@ -97,17 +98,13 @@ static NTSTATUS TargetModes(DADA_ADAPTER *a,D3DKMDT_HVIDPN h,const DXGK_VIDPN_IN
     for(ULONG n=0;n<rateCount;n++) {
         D3DKMDT_VIDPN_TARGET_MODE *m=NULL;status=i->pfnCreateNewModeInfo(set,&m);
         if(!NT_SUCCESS(status))break;
-        D3DKMDT_VIDEO_PRESENT_TARGET_MODE_ID id=m->Id;
-        RtlZeroMemory(m,sizeof(*m));m->Id=id;
-        m->VideoSignalInfo=DadaSignal(rates[n]);
+        D3DKMDT_VIDEO_SIGNAL_INFO signal=DadaSignal(rates[n]);
         // KMDOD without VSync control must leave every target frequency
         // unspecified. Keep this native desktop path independent of panel I/O.
-        m->VideoSignalInfo.PixelRate=D3DKMDT_FREQUENCY_NOTSPECIFIED;
-        m->VideoSignalInfo.VSyncFreq.Numerator=m->VideoSignalInfo.VSyncFreq.Denominator=D3DKMDT_FREQUENCY_NOTSPECIFIED;
-        m->VideoSignalInfo.HSyncFreq.Numerator=m->VideoSignalInfo.HSyncFreq.Denominator=D3DKMDT_FREQUENCY_NOTSPECIFIED;
-        // Initialize the newer field consistently with the unspecified mode.
-        m->MinimumVSyncFreq=m->VideoSignalInfo.VSyncFreq;
-        m->Preference=rates[n]==120?D3DKMDT_MP_PREFERRED:D3DKMDT_MP_NOTPREFERRED;
+        signal.PixelRate=D3DKMDT_FREQUENCY_NOTSPECIFIED;
+        signal.VSyncFreq.Numerator=signal.VSyncFreq.Denominator=D3DKMDT_FREQUENCY_NOTSPECIFIED;
+        signal.HSyncFreq.Numerator=signal.HSyncFreq.Denominator=D3DKMDT_FREQUENCY_NOTSPECIFIED;
+        DadaInitializeTargetModeV1(m,signal,rates[n]==120?D3DKMDT_MP_PREFERRED:D3DKMDT_MP_NOTPREFERRED);
         DadaDisplayTraceData(L"LastTargetMode",m,sizeof(*m));
         status=i->pfnAddMode(set,m);
         DadaDisplayTrace(344,status,NULL);
