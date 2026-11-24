@@ -1,7 +1,15 @@
 #include "adapter.h"
 
 static HANDLE TraceKey;
+typedef struct {
+    ULONG Stage, Status, Irql;
+    volatile LONG Sequence;
+} DADA_TRACE_EVENT;
+static DADA_TRACE_EVENT Events[128];
+static volatile LONG EventCount;
 BOOLEAN DadaDisplayTraceInit(PUNICODE_STRING path) {
+    EventCount = 0;
+    RtlZeroMemory(Events, sizeof(Events));
     WCHAR buffer[512]; UNICODE_STRING key;
     RtlInitEmptyUnicodeString(&key, buffer, sizeof(buffer));
     if (!NT_SUCCESS(RtlAppendUnicodeStringToString(&key, path)) ||
@@ -11,6 +19,10 @@ BOOLEAN DadaDisplayTraceInit(PUNICODE_STRING path) {
     ULONG disposition;
     NTSTATUS status = ZwCreateKey(&TraceKey, KEY_SET_VALUE | KEY_QUERY_VALUE, &attributes, 0, NULL, REG_OPTION_NON_VOLATILE, &disposition);
     if (!NT_SUCCESS(status)) return FALSE;
+    UNICODE_STRING name;
+    ULONG build = 7;
+    RtlInitUnicodeString(&name, L"TraceBuild");
+    (void)ZwSetValueKey(TraceKey, &name, 0, REG_DWORD, &build, sizeof(build));
     return DadaDisplayControlsRequested();
 }
 BOOLEAN DadaDisplayControlsRequested(VOID) {
@@ -24,8 +36,22 @@ BOOLEAN DadaDisplayControlsRequested(VOID) {
 VOID DadaDisplayTraceClose(VOID) { if (TraceKey) { ZwClose(TraceKey); TraceKey = NULL; } }
 // A registry breadcrumb has no filesystem open/flush in graphics callbacks.
 VOID DadaDisplayTrace(ULONG stage, NTSTATUS status, const DXGK_DISPLAY_INFORMATION *display) {
-    if (!TraceKey || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    // Graphics callbacks can run above PASSIVE_LEVEL. Keep their order/status
+    // in nonpaged memory, then publish at the next passive lifecycle callback.
+    // Never issue a registry call or schedule asynchronous work at raised IRQL.
+    KIRQL irql = KeGetCurrentIrql();
+    LONG sequence = InterlockedIncrement(&EventCount);
+    if (sequence > 0 && sequence <= (LONG)RTL_NUMBER_OF(Events)) {
+        DADA_TRACE_EVENT *event = &Events[sequence - 1];
+        event->Stage = stage; event->Status = (ULONG)status; event->Irql = irql;
+        KeMemoryBarrier();
+        InterlockedExchange(&event->Sequence, sequence);
+    }
+    if (!TraceKey || irql != PASSIVE_LEVEL) return;
     UNICODE_STRING name;
+    LONG count = min(sequence, (LONG)RTL_NUMBER_OF(Events));
+    RtlInitUnicodeString(&name, L"LifecycleTrace");
+    (void)ZwSetValueKey(TraceKey, &name, 0, REG_BINARY, Events, count * sizeof(Events[0]));
     RtlInitUnicodeString(&name, L"LastStatus");
     (void)ZwSetValueKey(TraceKey, &name, 0, REG_DWORD, &status, sizeof(status));
     RtlInitUnicodeString(&name, L"LastStage");

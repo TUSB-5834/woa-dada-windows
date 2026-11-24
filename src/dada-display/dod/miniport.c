@@ -6,9 +6,12 @@ static ULONG Read(PUCHAR base, ULONG off) { return READ_REGISTER_ULONG((PULONG)(
 static BOOLEAN ControlsEnabled;
 static NTSTATUS Add(PDEVICE_OBJECT pdo, PVOID *context) {
     UNREFERENCED_PARAMETER(pdo);
+    DadaDisplayTrace(19, STATUS_SUCCESS, NULL);
     ULONG midr = (ULONG)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 0, 0));
-    if ((midr != 0x513f0014 && midr != 0x514f0014) || KeQueryActiveProcessorCountEx(0) != 8)
+    if ((midr != 0x513f0014 && midr != 0x514f0014) || KeQueryActiveProcessorCountEx(0) != 8) {
+        DadaDisplayTrace(21, STATUS_NOT_SUPPORTED, NULL);
         return STATUS_NOT_SUPPORTED;
+    }
     DADA_ADAPTER *a = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*a), DADA_TAG);
     if (!a) return STATUS_INSUFFICIENT_RESOURCES;
     KeInitializeMutex(&a->Lock, 0);
@@ -107,6 +110,7 @@ fail:
 }
 static NTSTATUS Remove(PVOID context) {
     DADA_ADAPTER *a = context;
+    DadaDisplayTrace(91, STATUS_SUCCESS, &a->Display);
     DadaAdapterStop(a); ExFreePoolWithTag(a, DADA_TAG);
     return STATUS_SUCCESS;
 }
@@ -134,7 +138,7 @@ static NTSTATUS Dispatch(PVOID context, ULONG source, PVIDEO_REQUEST_PACKET pack
     UNREFERENCED_PARAMETER(context); UNREFERENCED_PARAMETER(source);
     packet->StatusBlock->Status = 1; return STATUS_NOT_SUPPORTED;
 }
-static NTSTATUS APIENTRY Query(HANDLE context, const DXGKARG_QUERYADAPTERINFO *q) {
+static NTSTATUS QueryInfo(HANDLE context, const DXGKARG_QUERYADAPTERINFO *q) {
     UNREFERENCED_PARAMETER(context);
     if (q->Type == DXGKQAITYPE_DISPLAY_DRIVERCAPS_EXTENSION) {
         if (!q->pOutputData || q->OutputDataSize < sizeof(DXGK_DISPLAY_DRIVERCAPS_EXTENSION)) return STATUS_BUFFER_TOO_SMALL;
@@ -150,6 +154,11 @@ static NTSTATUS APIENTRY Query(HANDLE context, const DXGKARG_QUERYADAPTERINFO *q
     c->SupportNonVGA = TRUE;
     c->SupportSmoothRotation = TRUE;
     return STATUS_SUCCESS;
+}
+static NTSTATUS APIENTRY Query(HANDLE context, const DXGKARG_QUERYADAPTERINFO *q) {
+    NTSTATUS status = QueryInfo(context, q);
+    DadaDisplayTrace(200 + (ULONG)q->Type, status, NULL);
+    return status;
 }
 NTSTATUS DadaSetRate(DADA_ADAPTER *a, ULONG hz) {
     if (!a->Started || !a->PanelOn) return STATUS_DEVICE_NOT_READY;
@@ -231,7 +240,7 @@ NTSTATUS DadaBrightnessInterface(PVOID context, PQUERY_INTERFACE query) {
     return STATUS_SUCCESS;
 }
 VOID DadaDisplayTraceClose(VOID);
-static VOID Unload(VOID) { DadaDisplayTraceClose(); }
+static VOID Unload(VOID) { DadaDisplayTrace(99, STATUS_SUCCESS, NULL); DadaDisplayTraceClose(); }
 static BOOLEAN Interrupt(PVOID context, ULONG message) { UNREFERENCED_PARAMETER(context); UNREFERENCED_PARAMETER(message); return FALSE; }
 static VOID Dpc(PVOID context) {
     DADA_ADAPTER *a = context;
