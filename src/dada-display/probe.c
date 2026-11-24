@@ -5,8 +5,10 @@
 #define READ_STATE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x841, METHOD_BUFFERED, FILE_READ_ACCESS)
 #define READ_PANEL CTL_CODE(FILE_DEVICE_UNKNOWN, 0x842, METHOD_BUFFERED, FILE_READ_ACCESS)
 #define SET_BRIGHTNESS CTL_CODE(FILE_DEVICE_UNKNOWN, 0x843, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+#define MEASURE_TE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x845, METHOD_BUFFERED, FILE_READ_ACCESS)
 NTSTATUS DadaPanelRead(UCHAR command, PULONG response, PULONG irq);
 NTSTATUS DadaPanelBrightness(ULONG dbv, PULONG response, PULONG irq, PULONG previous);
+NTSTATUS DadaMeasureTe(PULONG out);
 static const GUID ControlGuid = {
     0xe6b34fc9, 0x83d2, 0x4961, {0xb3, 0x31, 0x02, 0xad, 0x40, 0x25, 0x27, 0x01}};
 static PUCHAR Clocks, Mdss, Mdp, Dsi;
@@ -76,6 +78,18 @@ static NTSTATUS Control(PDEVICE_OBJECT device, PIRP irp) {
     UNREFERENCED_PARAMETER(device);
     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
     ULONG code = stack->Parameters.DeviceIoControl.IoControlCode;
+    if (code == MEASURE_TE) {
+        if (stack->Parameters.DeviceIoControl.InputBufferLength || stack->Parameters.DeviceIoControl.OutputBufferLength < 64)
+            return Complete(irp, STATUS_INVALID_PARAMETER, 0);
+        if (!DebugMode || !NT_SUCCESS(ClockStatus) || KeGetCurrentIrql() != PASSIVE_LEVEL)
+            return Complete(irp, STATUS_DEVICE_NOT_READY, 0);
+        PULONG out = irp->AssociatedIrp.SystemBuffer;
+        RtlZeroMemory(out, 64); out[0] = 64; out[1] = 1;
+        KeWaitForSingleObject(&Lock, Executive, KernelMode, FALSE, NULL);
+        out[3] = (ULONG)DadaMeasureTe(out);
+        KeReleaseMutex(&Lock, FALSE);
+        return Complete(irp, STATUS_SUCCESS, 64);
+    }
     if (code == READ_PANEL || code == SET_BRIGHTNESS) {
         if (stack->Parameters.DeviceIoControl.InputBufferLength != 4 ||
             stack->Parameters.DeviceIoControl.OutputBufferLength < 64)
