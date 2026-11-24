@@ -12,6 +12,8 @@ typedef struct {
     KMUTEX Lock;
     BOOLEAN AddedAhb, Started, Visible, PanelOn;
     BOOLEAN MonitorOn, AdapterOn;
+    BOOLEAN PanelReady;
+    BOOLEAN ControlsEnabled;
     ULONG Refresh, Dbv;
     UCHAR Brightness;
 } DADA_ADAPTER;
@@ -25,6 +27,13 @@ VOID DadaModesDdi(PKMDDOD_INITIALIZATION_DATA d);
 NTSTATUS DadaAdapterStop(PVOID context);
 NTSTATUS APIENTRY DadaPresent(HANDLE context, const DXGKARG_PRESENT_DISPLAYONLY *p);
 NTSTATUS DadaSetRate(DADA_ADAPTER *a, ULONG hz);
+NTSTATUS DadaPanelReady(DADA_ADAPTER *a);
+BOOLEAN DadaDisplayTraceInit(PUNICODE_STRING path);
+VOID DadaDisplayTrace(ULONG stage, NTSTATUS status, const DXGK_DISPLAY_INFORMATION *display);
 NTSTATUS DadaBrightnessInterface(PVOID context, PQUERY_INTERFACE query);
 D3DKMDT_VIDEO_SIGNAL_INFO DadaSignal(ULONG hz);
+static inline ULONG DadaModeRates(const DADA_ADAPTER *a, PULONG rates) {
+    if (!a->ControlsEnabled) { rates[0] = 120; return 1; }
+    rates[0] = 60; rates[1] = 90; rates[2] = 120; return 3;
+}
 #endif

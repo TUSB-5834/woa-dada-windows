@@ -1,7 +1,9 @@
 #include "adapter.h"
 #include "../rates.h"
+#include "contract.h"
 
 static ULONG Read(PUCHAR base, ULONG off) { return READ_REGISTER_ULONG((PULONG)(base + off)); }
+static BOOLEAN ControlsEnabled;
 static NTSTATUS Add(PDEVICE_OBJECT pdo, PVOID *context) {
     UNREFERENCED_PARAMETER(pdo);
     ULONG midr = (ULONG)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 0, 0));
@@ -10,12 +12,14 @@ static NTSTATUS Add(PDEVICE_OBJECT pdo, PVOID *context) {
     DADA_ADAPTER *a = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*a), DADA_TAG);
     if (!a) return STATUS_INSUFFICIENT_RESOURCES;
     KeInitializeMutex(&a->Lock, 0);
+    a->ControlsEnabled = ControlsEnabled;
+    DadaDisplayTrace(20, STATUS_SUCCESS, NULL);
     *context = a;
     return STATUS_SUCCESS;
 }
 static NTSTATUS ClockStart(DADA_ADAPTER *a) {
     PHYSICAL_ADDRESS p; p.QuadPart = 0xaf08000;
-    a->Clocks = MmMapIoSpaceEx(p, 0x2000, PAGE_READWRITE | PAGE_NOCACHE);
+    if (!a->Clocks) a->Clocks = MmMapIoSpaceEx(p, 0x2000, PAGE_READWRITE | PAGE_NOCACHE);
     if (!a->Clocks) return STATUS_INSUFFICIENT_RESOURCES;
     ULONG power = Read(a->Clocks, 0x1004), clock = Read(a->Clocks, 0xb0);
     if (power == MAXULONG || clock == MAXULONG || !(power & (1u << 16))) return STATUS_DEVICE_NOT_READY;
@@ -35,11 +39,8 @@ NTSTATUS DadaAdapterStop(PVOID context) {
     DADA_ADAPTER *a = context;
     KeWaitForSingleObject(&a->Lock, Executive, KernelMode, FALSE, NULL);
     a->Started = FALSE;
-    // Restore firmware's fixed 120 Hz before returning its framebuffer.
-    if (a->Clocks && a->PanelOn && a->Refresh && a->Refresh != 120) {
-        ULONG result[48] = {0};
-        (void)DadaPanelRefresh(120, result);
-    }
+    DadaDisplayTrace(90, STATUS_SUCCESS, &a->Display);
+    // Stop/shutdown returns ownership without panel transactions or waits.
     if (a->Framebuffer) MmUnmapIoSpace(a->Framebuffer, a->Bytes);
     a->Framebuffer = NULL; a->Bytes = 0;
     if (a->Clocks) {
@@ -51,6 +52,7 @@ NTSTATUS DadaAdapterStop(PVOID context) {
         MmUnmapIoSpace(a->Clocks, 0x2000);
     }
     a->Clocks = NULL; a->AddedAhb = FALSE;
+    a->PanelReady = FALSE;
     KeReleaseMutex(&a->Lock, FALSE);
     return STATUS_SUCCESS;
 }
@@ -58,32 +60,46 @@ static NTSTATUS Start(PVOID context, PDXGK_START_INFO start, PDXGKRNL_INTERFACE 
                        PULONG sources, PULONG children) {
     UNREFERENCED_PARAMETER(start);
     DADA_ADAPTER *a = context; a->Dxgk = *dxgk; *sources = *children = 0;
-    NTSTATUS status = ClockStart(a);
+    DadaDisplayTrace(30, STATUS_SUCCESS, NULL);
+    DXGK_DEVICE_INFO info = {0};
+    NTSTATUS status = dxgk->DxgkCbGetDeviceInformation(dxgk->DeviceHandle, &info);
     if (!NT_SUCCESS(status)) goto fail;
+    ULONGLONG framebufferResource = 0, framebufferBytes = 0;
+    if (info.TranslatedResourceList) {
+        for (ULONG list = 0; list < info.TranslatedResourceList->Count; list++) {
+            PCM_PARTIAL_RESOURCE_LIST resources = &info.TranslatedResourceList->List[list].PartialResourceList;
+            for (ULONG i = 0; i < resources->Count; i++) {
+                PCM_PARTIAL_RESOURCE_DESCRIPTOR r = resources->PartialDescriptors + i;
+                if (r->Type == CmResourceTypeMemory && r->u.Memory.Start.QuadPart == DADA_FRAMEBUFFER_BASE) {
+                    framebufferResource = (ULONGLONG)r->u.Memory.Start.QuadPart;
+                    framebufferBytes = r->u.Memory.Length;
+                }
+            }
+        }
+    }
+    DadaDisplayTrace(40, status, NULL);
+    a->Display.TargetId = D3DDDI_ID_UNINITIALIZED;
     status = dxgk->DxgkCbAcquirePostDisplayOwnership(dxgk->DeviceHandle, &a->Display);
+    DadaDisplayTrace(50, status, &a->Display);
     if (!NT_SUCCESS(status)) goto fail;
     DXGK_DISPLAY_INFORMATION *d = &a->Display;
-    if (d->Width != 1200 || d->Height != 2670 || d->Pitch != 4800 || !d->PhysicAddress.QuadPart ||
+    if (!DadaFramebufferValid(d->Width, d->Height, d->Pitch, (ULONGLONG)d->PhysicAddress.QuadPart,
+                              framebufferResource, framebufferBytes) ||
         (d->ColorFormat != D3DDDIFMT_X8R8G8B8 && d->ColorFormat != D3DDDIFMT_A8R8G8B8)) {
         status = STATUS_DEVICE_CONFIGURATION_ERROR; goto fail;
     }
     a->Bytes = (SIZE_T)d->Pitch * d->Height;
     a->Framebuffer = MmMapIoSpaceEx(d->PhysicAddress, a->Bytes, PAGE_READWRITE | PAGE_WRITECOMBINE);
     if (!a->Framebuffer) { status = STATUS_INSUFFICIENT_RESOURCES; goto fail; }
-    ULONG response[4] = {0}, irq = 0, te[16] = {0};
-    status = DadaPanelRead(0x52, response, &irq);
-    if (!NT_SUCCESS(status)) goto fail;
-    if (response[0] >> 24 != 0x22) { status = STATUS_IO_DEVICE_ERROR; goto fail; }
-    a->Dbv = (response[0] >> 8) & 0xffff;
-    a->Brightness = (UCHAR)(a->Dbv <= 25 ? 0 : min((a->Dbv - 25) * 100 / 2706, 100u));
-    status = DadaMeasureTe(te);
-    if (!NT_SUCCESS(status)) goto fail;
-    a->Refresh = DadaRateFromPeriod(te[7]);
-    if (!a->Refresh) { status = STATUS_NOT_SUPPORTED; goto fail; }
+    // The accepted firmware initializes 120 Hz/DBV307. Panel I/O is deferred
+    // until a normal control request after the desktop has started.
+    a->Refresh = 120; a->Dbv = 307; a->Brightness = 10;
     a->Started = a->Visible = a->PanelOn = a->MonitorOn = a->AdapterOn = TRUE;
     *sources = *children = 1;
+    DadaDisplayTrace(60, STATUS_SUCCESS, &a->Display);
     return STATUS_SUCCESS;
 fail:
+    DadaDisplayTrace(61, status, &a->Display);
     DadaAdapterStop(a);
     return status;
 }
@@ -118,6 +134,12 @@ static NTSTATUS Dispatch(PVOID context, ULONG source, PVIDEO_REQUEST_PACKET pack
 }
 static NTSTATUS APIENTRY Query(HANDLE context, const DXGKARG_QUERYADAPTERINFO *q) {
     UNREFERENCED_PARAMETER(context);
+    if (q->Type == DXGKQAITYPE_DISPLAY_DRIVERCAPS_EXTENSION) {
+        if (!q->pOutputData || q->OutputDataSize < sizeof(DXGK_DISPLAY_DRIVERCAPS_EXTENSION)) return STATUS_BUFFER_TOO_SMALL;
+        // Native modes only. Do not claim unimplemented virtual scaling.
+        RtlZeroMemory(q->pOutputData, q->OutputDataSize);
+        return STATUS_SUCCESS;
+    }
     if (q->Type != DXGKQAITYPE_DRIVERCAPS) return STATUS_NOT_SUPPORTED;
     if (!q->pOutputData || q->OutputDataSize < sizeof(DXGK_DRIVERCAPS)) return STATUS_BUFFER_TOO_SMALL;
     DXGK_DRIVERCAPS *c = q->pOutputData;
@@ -129,21 +151,38 @@ static NTSTATUS APIENTRY Query(HANDLE context, const DXGKARG_QUERYADAPTERINFO *q
 NTSTATUS DadaSetRate(DADA_ADAPTER *a, ULONG hz) {
     if (!a->Started || !a->PanelOn) return STATUS_DEVICE_NOT_READY;
     if (a->Refresh == hz) return STATUS_SUCCESS;
+    if (!a->ControlsEnabled) return STATUS_NOT_SUPPORTED;
+    NTSTATUS ready = DadaPanelReady(a);
+    if (!NT_SUCCESS(ready)) return ready;
     ULONG result[48] = {0};
     NTSTATUS status = DadaPanelRefresh(hz, result);
     if (NT_SUCCESS(status)) a->Refresh = hz;
     return status;
 }
+NTSTATUS DadaPanelReady(DADA_ADAPTER *a) {
+    if (a->PanelReady) return STATUS_SUCCESS;
+    if (!a->Started || KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_DEVICE_NOT_READY;
+    NTSTATUS status = ClockStart(a);
+    if (!NT_SUCCESS(status)) return status;
+    ULONG response[4] = {0}, irq = 0;
+    status = DadaPanelRead(0x52, response, &irq);
+    if (NT_SUCCESS(status) && response[0] >> 24 != 0x22) status = STATUS_IO_DEVICE_ERROR;
+    if (NT_SUCCESS(status)) { a->Dbv = (response[0] >> 8) & 0xffff; a->PanelReady = TRUE; }
+    DadaDisplayTrace(75, status, &a->Display);
+    return status;
+}
 static NTSTATUS Power(PVOID context, ULONG uid, DEVICE_POWER_STATE state, POWER_ACTION action) {
     UNREFERENCED_PARAMETER(action);
     DADA_ADAPTER *a = context;
+    if (!a->Started || action == PowerActionShutdown || action == PowerActionShutdownReset || action == PowerActionShutdownOff)
+        return STATUS_SUCCESS;
     if ((uid && uid != DISPLAY_ADAPTER_HW_ID) || state < PowerDeviceD0 || state > PowerDeviceD3)
         return STATUS_INVALID_PARAMETER;
     KeWaitForSingleObject(&a->Lock, Executive, KernelMode, FALSE, NULL);
     if (uid) a->AdapterOn = state == PowerDeviceD0; else a->MonitorOn = state == PowerDeviceD0;
     BOOLEAN on = a->AdapterOn && a->MonitorOn;
     NTSTATUS status = STATUS_SUCCESS;
-    if (a->Started && on != a->PanelOn) {
+    if (a->PanelReady && on != a->PanelOn) {
         status = DadaPanelPower(on);
         if (NT_SUCCESS(status)) a->PanelOn = on;
     }
@@ -171,13 +210,15 @@ static NTSTATUS Set(PVOID context, UCHAR brightness) {
     NTSTATUS status = STATUS_DEVICE_NOT_READY;
     if (a->Started && a->PanelOn) {
         ULONG response[4] = {0}, irq = 0, previous = 0, dbv = 25 + (2706 * brightness + 50) / 100;
-        status = DadaPanelBrightness(dbv, response, &irq, &previous);
+        status = DadaPanelReady(a);
+        if (NT_SUCCESS(status)) status = DadaPanelBrightness(dbv, response, &irq, &previous);
         if (NT_SUCCESS(status)) { a->Dbv = dbv; a->Brightness = brightness; }
     }
     KeReleaseMutex(&a->Lock, FALSE);
     return status;
 }
 NTSTATUS DadaBrightnessInterface(PVOID context, PQUERY_INTERFACE query) {
+    if (!((DADA_ADAPTER *)context)->ControlsEnabled) return STATUS_NOT_SUPPORTED;
     static const GUID guid = {0xfde5bba4, 0xb3f9, 0x46fb, {0xbd, 0xaa, 7, 0x28, 0xce, 0x31, 0, 0xb4}};
     if (!query->InterfaceType || !RtlEqualMemory(query->InterfaceType, &guid, sizeof(guid)) || query->Version != 1)
         return STATUS_NOT_SUPPORTED;
@@ -186,7 +227,10 @@ NTSTATUS DadaBrightnessInterface(PVOID context, PQUERY_INTERFACE query) {
     *(DXGK_BRIGHTNESS_INTERFACE *)query->Interface = value;
     return STATUS_SUCCESS;
 }
-static VOID Unload(VOID) { }
+VOID DadaDisplayTraceClose(VOID);
+static VOID Unload(VOID) { DadaDisplayTraceClose(); }
+static BOOLEAN Interrupt(PVOID context, ULONG message) { UNREFERENCED_PARAMETER(context); UNREFERENCED_PARAMETER(message); return FALSE; }
+static VOID Dpc(PVOID context) { UNREFERENCED_PARAMETER(context); }
 static VOID Reset(PVOID context) { UNREFERENCED_PARAMETER(context); }
 DRIVER_INITIALIZE DriverEntry;
 DRIVER_INITIALIZE DadaDisplayEntry;
@@ -195,6 +239,8 @@ __declspec(safebuffers) NTSTATUS DadaDisplayEntry(PDRIVER_OBJECT object, PUNICOD
     __security_init_cookie(); return DriverEntry(object, path);
 }
 NTSTATUS DriverEntry(PDRIVER_OBJECT object, PUNICODE_STRING path) {
+    ControlsEnabled = DadaDisplayTraceInit(path);
+    DadaDisplayTrace(10, STATUS_SUCCESS, NULL);
     KMDDOD_INITIALIZATION_DATA d = {0};
     d.Version = DXGKDDI_INTERFACE_VERSION_WIN8;
     d.DxgkDdiAddDevice = Add; d.DxgkDdiStartDevice = Start;
@@ -203,7 +249,11 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT object, PUNICODE_STRING path) {
     d.DxgkDdiQueryChildStatus = ChildStatus; d.DxgkDdiQueryDeviceDescriptor = Descriptor;
     d.DxgkDdiSetPowerState = Power; d.DxgkDdiResetDevice = Reset;
     d.DxgkDdiUnload = Unload; d.DxgkDdiQueryInterface = DadaBrightnessInterface;
+    d.DxgkDdiInterruptRoutine = Interrupt; d.DxgkDdiDpcRoutine = Dpc;
     d.DxgkDdiQueryAdapterInfo = Query; d.DxgkDdiPresentDisplayOnly = DadaPresent;
     DadaModesDdi(&d);
-    return DxgkInitializeDisplayOnlyDriver(object, path, &d);
+    NTSTATUS status = DxgkInitializeDisplayOnlyDriver(object, path, &d);
+    DadaDisplayTrace(11, status, NULL);
+    if (!NT_SUCCESS(status)) DadaDisplayTraceClose();
+    return status;
 }

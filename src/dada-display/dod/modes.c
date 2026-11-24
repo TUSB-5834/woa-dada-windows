@@ -61,7 +61,6 @@ static NTSTATUS SourceModes(DADA_ADAPTER *a,D3DKMDT_HVIDPN h,const DXGK_VIDPN_IN
     if(!NT_SUCCESS(status))v->pfnReleaseSourceModeSet(h,set);return status;
 }
 static NTSTATUS TargetModes(DADA_ADAPTER *a,D3DKMDT_HVIDPN h,const DXGK_VIDPN_INTERFACE *v) {
-    UNREFERENCED_PARAMETER(a);
     D3DKMDT_HVIDPNTARGETMODESET set;const DXGK_VIDPNTARGETMODESET_INTERFACE *i;
     NTSTATUS acquired=v->pfnAcquireTargetModeSet(h,0,&set,&i);
     if(NT_SUCCESS(acquired)) {
@@ -75,8 +74,8 @@ static NTSTATUS TargetModes(DADA_ADAPTER *a,D3DKMDT_HVIDPN h,const DXGK_VIDPN_IN
         if(!NT_SUCCESS(pinnedStatus) && pinnedStatus!=STATUS_GRAPHICS_MODE_NOT_PINNED)return pinnedStatus;
     }
     NTSTATUS status=v->pfnCreateNewTargetModeSet(h,0,&set,&i);if(!NT_SUCCESS(status))return status;
-    const ULONG rates[]={60,90,120};
-    for(ULONG n=0;n<RTL_NUMBER_OF(rates);n++) {
+    ULONG rates[3]; ULONG rateCount=DadaModeRates(a,rates);
+    for(ULONG n=0;n<rateCount;n++) {
         D3DKMDT_VIDPN_TARGET_MODE *m=NULL;status=i->pfnCreateNewModeInfo(set,&m);
         if(!NT_SUCCESS(status))break;
         m->VideoSignalInfo=DadaSignal(rates[n]);
@@ -179,10 +178,10 @@ static NTSTATUS APIENTRY Update(HANDLE adapter,const DXGKARG_UPDATEACTIVEVIDPNPR
     return STATUS_SUCCESS;
 }
 static NTSTATUS APIENTRY MonitorModes(HANDLE adapter,const DXGKARG_RECOMMENDMONITORMODES *p) {
-    UNREFERENCED_PARAMETER(adapter);if(p->VideoPresentTargetId)return STATUS_INVALID_PARAMETER;
-    const ULONG rates[]={60,90,120};
+    DADA_ADAPTER *a=adapter;if(p->VideoPresentTargetId)return STATUS_INVALID_PARAMETER;
+    ULONG rates[3];ULONG rateCount=DadaModeRates(a,rates);
     const DXGK_MONITORSOURCEMODESET_INTERFACE *i=p->pMonitorSourceModeSetInterface;
-    for(ULONG n=0;n<RTL_NUMBER_OF(rates);n++) {
+    for(ULONG n=0;n<rateCount;n++) {
         D3DKMDT_MONITOR_SOURCE_MODE *m;
         NTSTATUS status=i->pfnCreateNewModeInfo(p->hMonitorSourceModeSet,&m);if(!NT_SUCCESS(status))return status;
         m->VideoSignalInfo=DadaSignal(rates[n]);m->Origin=D3DKMDT_MCO_DRIVER;
