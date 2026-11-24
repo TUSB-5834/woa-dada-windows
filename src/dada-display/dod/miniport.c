@@ -114,7 +114,7 @@ static NTSTATUS Remove(PVOID context) {
     DadaAdapterStop(a); ExFreePoolWithTag(a, DADA_TAG);
     return STATUS_SUCCESS;
 }
-static NTSTATUS Children(PVOID context, PDXGK_CHILD_DESCRIPTOR descriptors, ULONG bytes) {
+static NTSTATUS ChildrenInfo(PVOID context, PDXGK_CHILD_DESCRIPTOR descriptors, ULONG bytes) {
     UNREFERENCED_PARAMETER(context);
     if (bytes < 2 * sizeof(*descriptors)) return STATUS_BUFFER_TOO_SMALL;
     RtlZeroMemory(descriptors, bytes);
@@ -123,16 +123,25 @@ static NTSTATUS Children(PVOID context, PDXGK_CHILD_DESCRIPTOR descriptors, ULON
     descriptors[0].ChildCapabilities.Type.VideoOutput.InterfaceTechnology = D3DKMDT_VOT_INTERNAL;
     return STATUS_SUCCESS;
 }
-static NTSTATUS ChildStatus(PVOID context, PDXGK_CHILD_STATUS status, BOOLEAN nondestructive) {
+static NTSTATUS Children(PVOID context, PDXGK_CHILD_DESCRIPTOR descriptors, ULONG bytes) {
+    NTSTATUS status = ChildrenInfo(context, descriptors, bytes);
+    DadaDisplayTrace(310, status, NULL); return status;
+}
+static NTSTATUS ChildStatusInfo(PVOID context, PDXGK_CHILD_STATUS status, BOOLEAN nondestructive) {
     UNREFERENCED_PARAMETER(context); UNREFERENCED_PARAMETER(nondestructive);
     if (status->ChildUid) return STATUS_INVALID_PARAMETER;
     if (status->Type != StatusConnection) return STATUS_NOT_SUPPORTED;
     status->HotPlug.Connected = TRUE;
     return STATUS_SUCCESS;
 }
+static NTSTATUS ChildStatus(PVOID context, PDXGK_CHILD_STATUS child, BOOLEAN nondestructive) {
+    NTSTATUS status = ChildStatusInfo(context, child, nondestructive);
+    DadaDisplayTrace(311, status, NULL); return status;
+}
 static NTSTATUS Descriptor(PVOID context, ULONG child, PDXGK_DEVICE_DESCRIPTOR descriptor) {
     UNREFERENCED_PARAMETER(context); UNREFERENCED_PARAMETER(descriptor);
-    return child ? STATUS_INVALID_PARAMETER : STATUS_MONITOR_NO_DESCRIPTOR;
+    NTSTATUS status = child ? STATUS_INVALID_PARAMETER : STATUS_MONITOR_NO_DESCRIPTOR;
+    DadaDisplayTrace(312, status, NULL); return status;
 }
 static NTSTATUS Dispatch(PVOID context, ULONG source, PVIDEO_REQUEST_PACKET packet) {
     UNREFERENCED_PARAMETER(context); UNREFERENCED_PARAMETER(source);
@@ -236,7 +245,7 @@ static NTSTATUS Set(PVOID context, UCHAR brightness) {
     KeReleaseMutex(&a->Lock, FALSE);
     return status;
 }
-NTSTATUS DadaBrightnessInterface(PVOID context, PQUERY_INTERFACE query) {
+static NTSTATUS BrightnessInterface(PVOID context, PQUERY_INTERFACE query) {
     if (!((DADA_ADAPTER *)context)->ControlsEnabled) return STATUS_NOT_SUPPORTED;
     static const GUID guid = {0xfde5bba4, 0xb3f9, 0x46fb, {0xbd, 0xaa, 7, 0x28, 0xce, 0x31, 0, 0xb4}};
     if (!query->InterfaceType || !RtlEqualMemory(query->InterfaceType, &guid, sizeof(guid)) || query->Version != 1)
@@ -245,6 +254,10 @@ NTSTATUS DadaBrightnessInterface(PVOID context, PQUERY_INTERFACE query) {
     DXGK_BRIGHTNESS_INTERFACE value = {sizeof(value), 1, context, Reference, Reference, Levels, Set, Get};
     *(DXGK_BRIGHTNESS_INTERFACE *)query->Interface = value;
     return STATUS_SUCCESS;
+}
+NTSTATUS DadaBrightnessInterface(PVOID context, PQUERY_INTERFACE query) {
+    NTSTATUS status = BrightnessInterface(context, query);
+    DadaDisplayTrace(313, status, NULL); return status;
 }
 VOID DadaDisplayTraceClose(VOID);
 static VOID Unload(VOID) { DadaDisplayTrace(99, STATUS_SUCCESS, NULL); DadaDisplayTraceClose(); }

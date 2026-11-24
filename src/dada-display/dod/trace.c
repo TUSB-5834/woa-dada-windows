@@ -20,7 +20,7 @@ BOOLEAN DadaDisplayTraceInit(PUNICODE_STRING path) {
     NTSTATUS status = ZwCreateKey(&TraceKey, KEY_SET_VALUE | KEY_QUERY_VALUE, &attributes, 0, NULL, REG_OPTION_NON_VOLATILE, &disposition);
     if (!NT_SUCCESS(status)) return FALSE;
     UNICODE_STRING name;
-    ULONG build = 9;
+    ULONG build = 10;
     RtlInitUnicodeString(&name, L"TraceBuild");
     (void)ZwSetValueKey(TraceKey, &name, 0, REG_DWORD, &build, sizeof(build));
     return DadaDisplayControlsRequested();

@@ -93,7 +93,7 @@ static NTSTATUS TargetModes(DADA_ADAPTER *a,D3DKMDT_HVIDPN h,const DXGK_VIDPN_IN
     if(NT_SUCCESS(status))status=v->pfnAssignTargetModeSet(h,0,set);
     if(!NT_SUCCESS(status))v->pfnReleaseTargetModeSet(h,set);return status;
 }
-static NTSTATUS APIENTRY Supported(HANDLE adapter,DXGKARG_ISSUPPORTEDVIDPN *p) {
+static NTSTATUS SupportedInfo(HANDLE adapter,DXGKARG_ISSUPPORTEDVIDPN *p) {
     DADA_ADAPTER *a=adapter;p->IsVidPnSupported=FALSE;if(!p->hDesiredVidPn){p->IsVidPnSupported=TRUE;return STATUS_SUCCESS;}
     const DXGK_VIDPN_INTERFACE *v;NTSTATUS status=Interface(a,p->hDesiredVidPn,&v);if(!NT_SUCCESS(status))return status;
     D3DKMDT_HVIDPNTOPOLOGY topology;const DXGK_VIDPNTOPOLOGY_INTERFACE *t;
@@ -107,6 +107,10 @@ static NTSTATUS APIENTRY Supported(HANDLE adapter,DXGKARG_ISSUPPORTEDVIDPN *p) {
         (path->ContentTransformation.Scaling==D3DKMDT_VPPS_IDENTITY || path->ContentTransformation.Scaling==D3DKMDT_VPPS_UNPINNED);
 
     t->pfnReleasePathInfo(topology,path);return STATUS_SUCCESS;
+}
+static NTSTATUS APIENTRY Supported(HANDLE adapter,DXGKARG_ISSUPPORTEDVIDPN *p) {
+    NTSTATUS status=SupportedInfo(adapter,p);
+    DadaDisplayTrace(p->IsVidPnSupported?320:321,status,NULL);return status;
 }
 static NTSTATUS CofuncModes(HANDLE adapter,const DXGKARG_ENUMVIDPNCOFUNCMODALITY *p) {
     DADA_ADAPTER *a=adapter;const DXGK_VIDPN_INTERFACE *v;
@@ -190,7 +194,7 @@ static NTSTATUS APIENTRY Update(HANDLE adapter,const DXGKARG_UPDATEACTIVEVIDPNPR
     a->Rotation=p->VidPnPresentPathInfo.ContentTransformation.Rotation;
     KeReleaseMutex(&a->Lock,FALSE);return STATUS_SUCCESS;
 }
-static NTSTATUS APIENTRY MonitorModes(HANDLE adapter,const DXGKARG_RECOMMENDMONITORMODES *p) {
+static NTSTATUS MonitorModesInfo(HANDLE adapter,const DXGKARG_RECOMMENDMONITORMODES *p) {
     DADA_ADAPTER *a=adapter;if(p->VideoPresentTargetId)return STATUS_INVALID_PARAMETER;
     ULONG rates[3];ULONG rateCount=DadaModeRates(a,rates);
     const DXGK_MONITORSOURCEMODESET_INTERFACE *i=p->pMonitorSourceModeSetInterface;
@@ -207,9 +211,13 @@ static NTSTATUS APIENTRY MonitorModes(HANDLE adapter,const DXGKARG_RECOMMENDMONI
     }
     return STATUS_SUCCESS;
 }
+static NTSTATUS APIENTRY MonitorModes(HANDLE adapter,const DXGKARG_RECOMMENDMONITORMODES *p) {
+    NTSTATUS status=MonitorModesInfo(adapter,p);
+    DadaDisplayTrace(322,status,NULL);return status;
+}
 static NTSTATUS APIENTRY HardwareCaps(HANDLE adapter,DXGKARG_QUERYVIDPNHWCAPABILITY *p) {
     UNREFERENCED_PARAMETER(adapter);if(p->SourceId || p->TargetId)return STATUS_INVALID_PARAMETER;
-    RtlZeroMemory(&p->VidPnHWCaps,sizeof(p->VidPnHWCaps));p->VidPnHWCaps.DriverRotation=TRUE;return STATUS_SUCCESS;
+    RtlZeroMemory(&p->VidPnHWCaps,sizeof(p->VidPnHWCaps));p->VidPnHWCaps.DriverRotation=TRUE;DadaDisplayTrace(323,STATUS_SUCCESS,NULL);return STATUS_SUCCESS;
 }
 static NTSTATUS APIENTRY Palette(HANDLE adapter,const DXGKARG_SETPALETTE *p) {
     UNREFERENCED_PARAMETER(adapter);UNREFERENCED_PARAMETER(p);return STATUS_NOT_SUPPORTED;
@@ -218,10 +226,11 @@ static NTSTATUS APIENTRY PointerPosition(HANDLE adapter,const DXGKARG_SETPOINTER
     UNREFERENCED_PARAMETER(adapter);
     if(p->VidPnSourceId)return STATUS_INVALID_PARAMETER;
     // A software-cursor driver still has to acknowledge hiding the HW cursor.
-    return p->Flags.Visible?STATUS_NOT_SUPPORTED:STATUS_SUCCESS;
+    NTSTATUS status=p->Flags.Visible?STATUS_NOT_SUPPORTED:STATUS_SUCCESS;
+    DadaDisplayTrace(324,status,NULL);return status;
 }
 static NTSTATUS APIENTRY PointerShape(HANDLE adapter,const DXGKARG_SETPOINTERSHAPE *p) {
-    UNREFERENCED_PARAMETER(adapter);UNREFERENCED_PARAMETER(p);return STATUS_NOT_SUPPORTED;
+    UNREFERENCED_PARAMETER(adapter);UNREFERENCED_PARAMETER(p);DadaDisplayTrace(325,STATUS_NOT_SUPPORTED,NULL);return STATUS_NOT_SUPPORTED;
 }
 static NTSTATUS APIENTRY ScanLine(HANDLE adapter,DXGKARG_GETSCANLINE *p) {
     UNREFERENCED_PARAMETER(adapter);
