@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=11/24/2026,26.11.24.1
+DriverVer=11/24/2026,26.11.24.2
 CatalogFile=dada_bluetooth.cat
 PnpLockdown=1
 
@@ -21,6 +21,7 @@ dada_bluetooth.sys=1
 
 [Qualcomm.NTarm64.10.0...26100]
 %Device%=Qbt,ROOT\DADABLUETOOTH
+%Device%=Qbt,ACPI\DADB7861
 
 [Qbt.NT]
 CopyFiles=Qbt.Files

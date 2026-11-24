@@ -436,7 +436,9 @@ static NTSTATUS QbtPrepare(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST tran
         WdfRegistryAssignValue(key, &name, REG_BINARY, sizeof(snapshot), snapshot);
         WdfRegistryClose(key);
     }
-    if (!uart || (c->Enabled && !irq)) {
+    /* A ROOT device can report untranslated GSI values as an interrupt level.
+     * Reject that resource before KMDF can connect it during the D0 transition. */
+    if (!uart || (c->Enabled && (!irq || snapshot[5] <= DISPATCH_LEVEL || snapshot[5] > HIGH_LEVEL))) {
         QbtRecord(c, 1, STATUS_DEVICE_CONFIGURATION_ERROR);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }

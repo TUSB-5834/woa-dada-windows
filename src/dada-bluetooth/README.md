@@ -34,7 +34,10 @@ board response. Board zero uses `brhbtnv20.bin`; known nonzero board IDs use
 their corresponding `.bXX` file. Missing or unknown boards fail explicitly.
 
 Use `ROOT\DADABLUETOOTH` with `tools/windows11/prepare-bluetooth-root.ps1` for
-initial online diagnostics. The default mode probes GCC and SPMI without UART
+initial online diagnostics. Runtime uses `ACPI\DADB7861` in the updated boot
+firmware: this Windows build leaves ROOT GSI 493 untranslated as level 493,
+which cannot be connected. Invalid translated levels are rejected before D0.
+The default mode probes GCC and SPMI without UART
 transactions, reset toggles, interrupt connection, or child enumeration.
 `EnableBluetooth=1` under the driver's service `Parameters` key enables runtime
 mode on device-stack recreation; resource translation must be verified first.
