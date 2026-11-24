@@ -230,7 +230,10 @@ NTSTATUS DadaBrightnessInterface(PVOID context, PQUERY_INTERFACE query) {
 VOID DadaDisplayTraceClose(VOID);
 static VOID Unload(VOID) { DadaDisplayTraceClose(); }
 static BOOLEAN Interrupt(PVOID context, ULONG message) { UNREFERENCED_PARAMETER(context); UNREFERENCED_PARAMETER(message); return FALSE; }
-static VOID Dpc(PVOID context) { UNREFERENCED_PARAMETER(context); }
+static VOID Dpc(PVOID context) {
+    DADA_ADAPTER *a = context;
+    if (a->Dxgk.DxgkCbNotifyDpc) a->Dxgk.DxgkCbNotifyDpc(a->Dxgk.DeviceHandle);
+}
 static VOID Reset(PVOID context) { UNREFERENCED_PARAMETER(context); }
 DRIVER_INITIALIZE DriverEntry;
 DRIVER_INITIALIZE DadaDisplayEntry;

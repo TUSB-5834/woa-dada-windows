@@ -41,7 +41,7 @@ static NTSTATUS SourceModes(DADA_ADAPTER *a,D3DKMDT_HVIDPN h,const DXGK_VIDPN_IN
         const D3DKMDT_VIDPN_SOURCE_MODE *pinned=NULL;NTSTATUS pinnedStatus=i->pfnAcquirePinnedModeInfo(set,&pinned);
         if(NT_SUCCESS(pinnedStatus) && pinned) {
             BOOLEAN valid=pinned->Type==D3DKMDT_RMT_GRAPHICS && pinned->Format.Graphics.PrimSurfSize.cx==a->Display.Width &&
-                pinned->Format.Graphics.PrimSurfSize.cy==a->Display.Height && pinned->Format.Graphics.PixelFormat==a->Display.ColorFormat;
+                pinned->Format.Graphics.PrimSurfSize.cy==a->Display.Height && pinned->Format.Graphics.PixelFormat==D3DDDIFMT_A8R8G8B8;
             i->pfnReleaseModeInfo(set,pinned);v->pfnReleaseSourceModeSet(h,set);
             return valid?STATUS_SUCCESS:STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
         }
@@ -53,7 +53,8 @@ static NTSTATUS SourceModes(DADA_ADAPTER *a,D3DKMDT_HVIDPN h,const DXGK_VIDPN_IN
     if(NT_SUCCESS(status)) {
         m->Type=D3DKMDT_RMT_GRAPHICS;m->Format.Graphics.PrimSurfSize.cx=a->Display.Width;
         m->Format.Graphics.PrimSurfSize.cy=a->Display.Height;m->Format.Graphics.VisibleRegionSize=m->Format.Graphics.PrimSurfSize;
-        m->Format.Graphics.Stride=a->Display.Pitch;m->Format.Graphics.PixelFormat=a->Display.ColorFormat;
+        // Display-only presents receive ARGB32 even when GOP scanout is XRGB.
+        m->Format.Graphics.Stride=a->Display.Pitch;m->Format.Graphics.PixelFormat=D3DDDIFMT_A8R8G8B8;
         m->Format.Graphics.ColorBasis=D3DKMDT_CB_SCRGB;m->Format.Graphics.PixelValueAccessMode=D3DKMDT_PVAM_DIRECT;
         status=i->pfnAddMode(set,m);if(!NT_SUCCESS(status))i->pfnReleaseModeInfo(set,m);
     }
@@ -145,7 +146,7 @@ static NTSTATUS APIENTRY Commit(HANDLE adapter,const DXGKARG_COMMITVIDPN *p) {
     if(status==STATUS_GRAPHICS_MODE_NOT_PINNED && !m)status=STATUS_SUCCESS;
     if(NT_SUCCESS(status) && m) {
         if(m->Type!=D3DKMDT_RMT_GRAPHICS || m->Format.Graphics.PrimSurfSize.cx!=a->Display.Width ||
-            m->Format.Graphics.PrimSurfSize.cy!=a->Display.Height || m->Format.Graphics.PixelFormat!=a->Display.ColorFormat)
+            m->Format.Graphics.PrimSurfSize.cy!=a->Display.Height || m->Format.Graphics.PixelFormat!=D3DDDIFMT_A8R8G8B8)
             status=STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
         i->pfnReleaseModeInfo(set,m);
     }
