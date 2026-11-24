@@ -65,6 +65,20 @@ static NTSTATUS Transfer(PUCHAR base, ULONG type, const UCHAR *data, ULONG lengt
     return Packet(base, &p, type == 6, lp, irq);
 }
 
+NTSTATUS DadaPanelPower(BOOLEAN on) {
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+    PHYSICAL_ADDRESS p; p.QuadPart = 0xae94000;
+    PUCHAR base = MmMapIoSpaceEx(p, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
+    if (!base) return STATUS_INSUFFICIENT_RESOURCES;
+    UCHAR command = on ? 0x29 : 0x28; ULONG irq = 0;
+    NTSTATUS status = Transfer(base, 5, &command, 1, FALSE, &irq);
+    if (NT_SUCCESS(status)) {
+        LARGE_INTEGER delay; delay.QuadPart = -200000;
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    }
+    MmUnmapIoSpace(base, 0x1000); return status;
+}
+
 static NTSTATUS ReadPanel(PUCHAR base, UCHAR command, PULONG response, PULONG irq) {
     const UCHAR maximum[] = {2, 0};
     NTSTATUS status = Transfer(base, 0x37, maximum, sizeof(maximum), TRUE, irq);

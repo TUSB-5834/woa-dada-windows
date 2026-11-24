@@ -1,0 +1,40 @@
+[Version]
+Signature="$WINDOWS NT$"
+Class=Display
+ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
+Provider=%Provider%
+DriverVer=11/24/2026,26.11.24.1
+CatalogFile=dada_display.cat
+PnpLockdown=1
+[DestinationDirs]
+CopyDriver=13
+[SourceDisksNames]
+1=%Disk%,,,
+[SourceDisksFiles]
+dada_display.sys=1
+[Manufacturer]
+%Provider%=Dada,NTarm64.10.0
+[Dada.NTarm64.10.0]
+%Adapter%=DadaDisplay,ROOT\BasicDisplay
+[DadaDisplay.NT]
+FeatureScore=F8
+CopyFiles=CopyDriver
+[CopyDriver]
+dada_display.sys
+[DadaDisplay.NT.Services]
+AddService=dada_display,0x00000002,DisplayService
+[DisplayService]
+DisplayName=%Adapter%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\dada_display.sys
+[DadaDisplay.NT.SoftwareSettings]
+AddReg=SoftwareSettings
+[SoftwareSettings]
+HKR,,InstalledDisplayDrivers,0x00010000,""
+HKR,,VgaCompatible,0x00010001,0
+[Strings]
+Provider="Dada WoA"
+Disk="Xiaomi 15 display-only driver"
+Adapter="Xiaomi 15 DPU Display"
