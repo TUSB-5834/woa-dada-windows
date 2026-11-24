@@ -57,17 +57,30 @@ dxgkrnl and validates 1200x2670/4800-byte stride, implements the internal monito
 brightness interface and bounded CPU
 dirty/move blits. It keeps software rendering. Stop the diagnostic probe before
 installing this miniport to give it sole panel-transport/clock-lease ownership.
-Initialization now includes the interrupt/DPC callbacks and display-capability
-extension query used by Microsoft's KMDOD sample. It does not access panel
-registers or measure TE in StartDevice. Stop/shutdown has no panel transactions.
-The current native desktop candidate omits both GetScanLine and ControlInterrupt
-and leaves all target frequencies unspecified, retaining the inherited physical
-120 Hz cadence. Windows refresh selection is disabled until real VSync support
-is separately validated. `EnablePanelControl=0` defers brightness panel access;
-enable it only after successful StartDevice, CommitVidPn and first Present.
-The driver records bounded registry breadcrumbs
-including failed startup stage and returned POST display information.
-Windows UI/device acceptance of this revision is still pending.
+Initialization includes the interrupt/DPC callbacks and display-capability
+extension query used by Microsoft's KMDOD sample. StartDevice leases the display
+AHB branch and maps inherited command-mode INTF registers read-only; it sends no
+panel commands and does not measure TE. Stop drains the timer before unmapping
+registers and releasing that clock lease, without panel transactions.
+
+Revision 19 passed desktop/touch and Windows brightness-slider acceptance.
+Revision 20 pairs GetScanLine with ControlInterrupt, samples actual INTF frame
+increments at 1 ms while VSync is enabled, and notifies display-only VSync through
+DxgkCbSynchronizeExecution. Stalled, invalid or discontinuous counters generate
+no notification. No DPU interrupt configuration, acknowledgement, reset or clock
+frequency write is performed. Full logical raster timing describes the stock
+1264x2760 total size, separately from DSI lane/PHY clocks.
+`EnablePanelControl=0` initially exposes only 120 Hz and defers brightness panel
+access. Enable it after successful StartDevice, CommitVidPn and first Present
+then restart the adapter to expose brightness and 60/90/120 Hz selection.
+Startup milestones survive the bounded trace filling during mode enumeration.
+
+On-device desktop mode changes to 90, 120, 60, then 120 Hz succeeded; measured
+panel TE was approximately 90.7, 121.9, 60.9, and 121.9 Hz. The current panel is
+120 Hz. The user confirmed all three refresh options, brightness, display and touch.
+A subsequent manual boot remains to be recorded.
+When auditing over SSH, run the parent `read-display-console.ps1` in the logged-in
+user's session; session 0 display enumeration is not the physical desktop.
 
 Ace's `qcom-gpu/wddm/display.c` fills only the V1 target-mode fields returned by
 the OS factory. Follow that ownership rule: do not zero the whole modern SDK
