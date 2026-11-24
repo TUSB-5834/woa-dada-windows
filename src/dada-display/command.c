@@ -25,7 +25,7 @@ static NTSTATUS Packet(PUCHAR base, ULONG header, BOOLEAN receive, PULONG irq) {
     Write(base, 0x110, (saved[6] & 0xaaaaaaaau) | 0x100001);
     Write(base, 0x15c, 0x30006);
     Write(base, 0x17c, header);
-    Write(base, 0x3c, (saved[2] & 0x00ffffffu) | 0x10000000u);
+    Write(base, 0x3c, (saved[2] & 0x00ffffffu) | 0x14000000u);
     Write(base, 0x390, saved[8] & ~2u);
     Write(base, 0x4c, 4);
     KeMemoryBarrier();
@@ -36,7 +36,7 @@ static NTSTATUS Packet(PUCHAR base, ULONG header, BOOLEAN receive, PULONG irq) {
     pause.QuadPart = -10000;
     do {
         *irq = Read(base, 0x110);
-        if ((*irq & 1) && (!receive || (*irq & 0x100000))) { status = STATUS_SUCCESS; break; }
+        if (*irq & 1) { status = STATUS_SUCCESS; break; }
         KeDelayExecutionThread(KernelMode, FALSE, &pause);
     } while (KeQueryInterruptTime() < deadline);
     // No engine or PHY reset. Only drain the FIFO once DMA is no longer active.
@@ -64,6 +64,7 @@ NTSTATUS DadaPanelRead(UCHAR command, PULONG response, PULONG irq) {
     NTSTATUS status = Packet(base, 0x80370002, FALSE, irq); // Set maximum return size to two bytes.
     if (NT_SUCCESS(status)) status = Packet(base, 0xa0060000u | command, TRUE, irq);
     for (ULONG i = 0; i < 4; i++) response[i] = Read(base, 0x6c + 4 * i);
+    if (NT_SUCCESS(status) && !(response[0] | response[1] | response[2] | response[3])) status = STATUS_IO_TIMEOUT;
     MmUnmapIoSpace(base, 0x1000);
     return status;
 }
