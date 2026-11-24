@@ -42,6 +42,7 @@ NTSTATUS DadaAdapterStop(PVOID context) {
     DADA_ADAPTER *a = context;
     KeWaitForSingleObject(&a->Lock, Executive, KernelMode, FALSE, NULL);
     a->Started = FALSE;
+    DadaVsyncStop(a);
     DadaDisplayTrace(90, STATUS_SUCCESS, &a->Display);
     // Stop/shutdown returns ownership without panel transactions or waits.
     if (a->Framebuffer) MmUnmapIoSpace(a->Framebuffer, a->Bytes);
@@ -98,6 +99,10 @@ static NTSTATUS Start(PVOID context, PDXGK_START_INFO start, PDXGKRNL_INTERFACE 
     // The accepted firmware initializes 120 Hz/DBV307. Panel I/O is deferred
     // until a normal control request after the desktop has started.
     a->Refresh = 120; a->Dbv = 307; a->Brightness = 10;
+    status = ClockStart(a);
+    if (NT_SUCCESS(status)) status = DadaVsyncInit(a);
+    DadaDisplayTrace(55, status, NULL);
+    if (!NT_SUCCESS(status)) goto fail;
     a->FirstPresent = 0;
     a->Rotation = D3DKMDT_VPPR_IDENTITY;
     a->Started = a->Visible = a->PanelOn = a->MonitorOn = a->AdapterOn = TRUE;
@@ -185,6 +190,7 @@ NTSTATUS DadaSetRate(DADA_ADAPTER *a, ULONG hz) {
     if (!NT_SUCCESS(ready)) return ready;
     ULONG result[48] = {0};
     NTSTATUS status = DadaPanelRefresh(hz, result);
+    DadaDisplayTraceData(L"LastRefreshResult", result, sizeof(result));
     if (NT_SUCCESS(status)) a->Refresh = hz;
     return status;
 }
@@ -230,6 +236,7 @@ static NTSTATUS Levels(PVOID context, ULONG bytes, PUCHAR count, PUCHAR levels) 
 static NTSTATUS Get(PVOID context, PUCHAR brightness) {
     if (!brightness) return STATUS_INVALID_PARAMETER;
     *brightness = ((DADA_ADAPTER *)context)->Brightness;
+    DadaVsyncRecord(context);
     return STATUS_SUCCESS;
 }
 static NTSTATUS Set(PVOID context, UCHAR brightness) {
@@ -262,7 +269,6 @@ NTSTATUS DadaBrightnessInterface(PVOID context, PQUERY_INTERFACE query) {
 }
 VOID DadaDisplayTraceClose(VOID);
 static VOID Unload(VOID) { DadaDisplayTrace(99, STATUS_SUCCESS, NULL); DadaDisplayTraceClose(); }
-static BOOLEAN Interrupt(PVOID context, ULONG message) { UNREFERENCED_PARAMETER(context); UNREFERENCED_PARAMETER(message); return FALSE; }
 static VOID Dpc(PVOID context) {
     DADA_ADAPTER *a = context;
     if (a->Dxgk.DxgkCbNotifyDpc) a->Dxgk.DxgkCbNotifyDpc(a->Dxgk.DeviceHandle);
@@ -287,7 +293,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT object, PUNICODE_STRING path) {
     d.DxgkDdiQueryChildStatus = ChildStatus; d.DxgkDdiQueryDeviceDescriptor = Descriptor;
     d.DxgkDdiSetPowerState = Power; d.DxgkDdiResetDevice = Reset;
     d.DxgkDdiUnload = Unload; d.DxgkDdiQueryInterface = DadaBrightnessInterface;
-    d.DxgkDdiInterruptRoutine = Interrupt; d.DxgkDdiDpcRoutine = Dpc;
+    d.DxgkDdiInterruptRoutine = DadaVsyncInterrupt; d.DxgkDdiDpcRoutine = Dpc;
+    d.DxgkDdiControlInterrupt = DadaVsyncControl;
     d.DxgkDdiQueryAdapterInfo = Query; d.DxgkDdiPresentDisplayOnly = DadaPresent;
     DadaModesDdi(&d);
     NTSTATUS status = DxgkInitializeDisplayOnlyDriver(object, path, &d);

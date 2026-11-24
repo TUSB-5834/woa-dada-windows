@@ -4,11 +4,9 @@
 D3DKMDT_VIDEO_SIGNAL_INFO DadaSignal(ULONG hz) {
     D3DKMDT_VIDEO_SIGNAL_INFO s={0};s.VideoStandard=D3DKMDT_VSS_OTHER;
     s.ActiveSize.cx=1200;s.ActiveSize.cy=2670;s.TotalSize.cx=1264;s.TotalSize.cy=2760;
-    // This DSI command-mode panel exposes frame cadence through TE, not a
-    // continuous RGB pixel/line clock. Keep the frame rate explicit while
-    // leaving those video-mode frequencies unspecified, as KMDOD does.
-    s.PixelRate=D3DKMDT_FREQUENCY_NOTSPECIFIED;s.VSyncFreq.Numerator=hz;s.VSyncFreq.Denominator=1;
-    s.HSyncFreq.Numerator=s.HSyncFreq.Denominator=D3DKMDT_FREQUENCY_NOTSPECIFIED;
+    // Logical scanout timing for Windows; this is not the DSI lane/PHY clock.
+    s.PixelRate=(UINT64)1264*2760*hz;s.VSyncFreq.Numerator=hz;s.VSyncFreq.Denominator=1;
+    s.HSyncFreq.Numerator=2760*hz;s.HSyncFreq.Denominator=1;
     s.ScanLineOrdering=D3DDDI_VSSLO_PROGRESSIVE;
     // VSyncFreqDivider is for Miracast and must be zero for an internal panel.
     s.AdditionalSignalInfo.VSyncFreqDivider=0;return s;
@@ -25,9 +23,8 @@ static ULONG SignalRate(const D3DKMDT_VIDEO_SIGNAL_INFO *s) {
     const ULONG rates[]={60,90,120};
     for(ULONG i=0;i<RTL_NUMBER_OF(rates);i++)
         if((UINT64)s->VSyncFreq.Denominator*rates[i]==s->VSyncFreq.Numerator &&
-            s->PixelRate==D3DKMDT_FREQUENCY_NOTSPECIFIED &&
-            s->HSyncFreq.Numerator==D3DKMDT_FREQUENCY_NOTSPECIFIED &&
-            s->HSyncFreq.Denominator==D3DKMDT_FREQUENCY_NOTSPECIFIED)return rates[i];
+            s->PixelRate==(UINT64)1264*2760*rates[i] &&
+            s->HSyncFreq.Numerator==(UINT64)s->HSyncFreq.Denominator*2760*rates[i])return rates[i];
     return 0;
 }
 static BOOLEAN RotationSupported(D3DKMDT_VIDPN_PRESENT_PATH_ROTATION r) {return r>=D3DKMDT_VPPR_IDENTITY && r<=D3DKMDT_VPPR_ROTATE270;}
@@ -99,11 +96,6 @@ static NTSTATUS TargetModes(DADA_ADAPTER *a,D3DKMDT_HVIDPN h,const DXGK_VIDPN_IN
         D3DKMDT_VIDPN_TARGET_MODE *m=NULL;status=i->pfnCreateNewModeInfo(set,&m);
         if(!NT_SUCCESS(status))break;
         D3DKMDT_VIDEO_SIGNAL_INFO signal=DadaSignal(rates[n]);
-        // KMDOD without VSync control must leave every target frequency
-        // unspecified. Keep this native desktop path independent of panel I/O.
-        signal.PixelRate=D3DKMDT_FREQUENCY_NOTSPECIFIED;
-        signal.VSyncFreq.Numerator=signal.VSyncFreq.Denominator=D3DKMDT_FREQUENCY_NOTSPECIFIED;
-        signal.HSyncFreq.Numerator=signal.HSyncFreq.Denominator=D3DKMDT_FREQUENCY_NOTSPECIFIED;
         DadaInitializeTargetModeV1(m,signal,rates[n]==120?D3DKMDT_MP_PREFERRED:D3DKMDT_MP_NOTPREFERRED);
         DadaDisplayTraceData(L"LastTargetMode",m,sizeof(*m));
         status=i->pfnAddMode(set,m);
@@ -272,8 +264,8 @@ static VOID SystemWrite(PVOID context,PVOID source,UINT width,UINT height,UINT s
 }
 VOID DadaModesDdi(PKMDDOD_INITIALIZATION_DATA d) {
     d->DxgkDdiSetPalette=Palette;d->DxgkDdiSetPointerPosition=PointerPosition;d->DxgkDdiSetPointerShape=PointerShape;
-    // A software display has neither scan-line queries nor hardware VSync
-    // interrupt control. dxgkrnl rejects registering only one of this pair.
+    // Pair the physical tear-line query with synchronized hardware sampling.
+    d->DxgkDdiGetScanLine=DadaVsyncScanLine;
     d->DxgkDdiIsSupportedVidPn=Supported;
     d->DxgkDdiRecommendFunctionalVidPn=Recommend;d->DxgkDdiEnumVidPnCofuncModality=Cofunc;
     d->DxgkDdiCommitVidPn=Commit;d->DxgkDdiSetVidPnSourceVisibility=Visible;

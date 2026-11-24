@@ -46,11 +46,18 @@ void TestEntry(void) {
     const UCHAR *expected=(const UCHAR *)&signal;
     for(SIZE_T i=0;i<sizeof(signal);i++)if(actual[i]!=expected[i])ExitProcess(3);
     if(guarded.Mode.WireFormatAndPreference.Value!=(UINT)D3DKMDT_MP_PREFERRED)ExitProcess(4);
+    // A complete 120 Hz signal is valid in the V1 prefix, while its minimum
+    // frequency tail still belongs to the OS factory.
+    signal.VSyncFreq.Numerator=120;signal.VSyncFreq.Denominator=1;
+    signal.HSyncFreq.Numerator=2760*120;signal.HSyncFreq.Denominator=1;
+    signal.PixelRate=(UINT64)1264*2760*120;
+    DadaInitializeTargetModeV1(&guarded.Mode,signal,D3DKMDT_MP_PREFERRED);
+    if(!V1AddModeAcceptsTail(&guarded.Mode) || guarded.Mode.VideoSignalInfo.PixelRate!=signal.PixelRate)ExitProcess(7);
     // Replay the crash and the withdrawn recovery candidate: both violate V1.
     guarded.Mode.MinimumVSyncFreq.Numerator=120;
     guarded.Mode.MinimumVSyncFreq.Denominator=1;
     if(V1AddModeAcceptsTail(&guarded.Mode))ExitProcess(5);
-    guarded.Mode.MinimumVSyncFreq=signal.VSyncFreq;
+    guarded.Mode.MinimumVSyncFreq.Numerator=guarded.Mode.MinimumVSyncFreq.Denominator=D3DKMDT_FREQUENCY_NOTSPECIFIED;
     if(V1AddModeAcceptsTail(&guarded.Mode))ExitProcess(6);
     ExitProcess(0);
 }
