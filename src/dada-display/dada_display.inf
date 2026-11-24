@@ -26,8 +26,9 @@ AddService=dada_display,0x00000002,DisplayService
 [DisplayService]
 DisplayName=%Adapter%
 ServiceType=1
-StartType=3
+StartType=1
 ErrorControl=1
+LoadOrderGroup=Video
 ServiceBinary=%13%\dada_display.sys
 [DadaDisplay.NT.SoftwareSettings]
 AddReg=SoftwareSettings

@@ -41,3 +41,19 @@ Observed DA/DB/DC are C0/46/00; initial brightness 0x0133 matches this board's
 Run the host packet tests with Clang ASan/UBSan, for example:
 `clang -fsanitize=address,undefined tests/packet_test.c -o /tmp/dada-packet-test`.
 Device readback and visible brightness acceptance are separate checks.
+
+Fixed refresh modes use the active stock DT's exact 60/90/120 commands. GPIO86
+TE is sampled read-only for a bounded half second; the median period must match
+the requested nominal rate within 5%. Failed switching attempts restore the
+measured prior mode. Initial hardware validation measured 60.9/90.6/121.7 Hz;
+the host INTF1 count also follows the panel rate. No DPU/PHY/DSC reset or clock
+frequency write is used.
+
+`dod/` provides a WDDM 1.2 display-only miniport for the existing
+`ROOT\BasicDisplay` fallback adapter. It acquires the POST framebuffer through
+dxgkrnl and validates 1200x2670/4800-byte stride, exposes the internal monitor's
+brightness interface and three VidPn target modes, and implements bounded CPU
+dirty/move blits. It keeps software rendering. Stop the diagnostic probe before
+installing this miniport to give it sole panel-transport/clock-lease ownership.
+The installer retains a BasicDisplay rollback path and does not reboot the phone.
+Windows UI/device acceptance of this miniport is still pending.

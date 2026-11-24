@@ -61,6 +61,7 @@ static NTSTATUS SourceModes(DADA_ADAPTER *a,D3DKMDT_HVIDPN h,const DXGK_VIDPN_IN
     if(!NT_SUCCESS(status))v->pfnReleaseSourceModeSet(h,set);return status;
 }
 static NTSTATUS TargetModes(DADA_ADAPTER *a,D3DKMDT_HVIDPN h,const DXGK_VIDPN_INTERFACE *v) {
+    UNREFERENCED_PARAMETER(a);
     D3DKMDT_HVIDPNTARGETMODESET set;const DXGK_VIDPNTARGETMODESET_INTERFACE *i;
     NTSTATUS acquired=v->pfnAcquireTargetModeSet(h,0,&set,&i);
     if(NT_SUCCESS(acquired)) {
