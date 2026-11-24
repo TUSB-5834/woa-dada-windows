@@ -1,0 +1,133 @@
+#include "cpupower.h"
+#include <wdmsec.h>
+
+#define SNAPSHOT_WORDS 96u
+#define GET_CPU_POWER CTL_CODE(FILE_DEVICE_UNKNOWN, 0x830, METHOD_BUFFERED, FILE_READ_ACCESS)
+static const GUID ControlGuid = {
+    0xfca463e1, 0x4d56, 0x4a2c, {0xad, 0x6e, 0xa9, 0x43, 0x33, 0x08, 0x75, 0x01}};
+static UNICODE_STRING Parameters;
+static WCHAR ParameterBuffer[512];
+
+ULONG SmReadRuntimeMode(PUNICODE_STRING path) {
+    RtlInitEmptyUnicodeString(&Parameters, ParameterBuffer, sizeof(ParameterBuffer));
+    if (!NT_SUCCESS(RtlAppendUnicodeStringToString(&Parameters, path)) ||
+        !NT_SUCCESS(RtlAppendUnicodeToString(&Parameters, L"\\Parameters")))
+        return 0;
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &Parameters, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    HANDLE key;
+    NTSTATUS status = ZwOpenKey(&key, KEY_QUERY_VALUE, &oa);
+    if (!NT_SUCCESS(status))
+        return 0;
+    UCHAR buffer[64];
+    ULONG size;
+    UNICODE_STRING name;
+    RtlInitUnicodeString(&name, L"EnableRuntime");
+    status = ZwQueryValueKey(key, &name, KeyValuePartialInformation, buffer, sizeof(buffer), &size);
+    ZwClose(key);
+    if (!NT_SUCCESS(status))
+        return 0;
+    PKEY_VALUE_PARTIAL_INFORMATION value = (PKEY_VALUE_PARTIAL_INFORMATION)buffer;
+    return value->Type == REG_DWORD && value->DataLength == 4 ? *(PULONG)value->Data : 0;
+}
+VOID SmInitRecord(NTSTATUS status) {
+    Sm.InitStatus = status;
+    if (!Parameters.Length)
+        return;
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &Parameters, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    HANDLE key;
+    ULONG disposition;
+    if (!NT_SUCCESS(ZwCreateKey(&key, KEY_SET_VALUE, &oa, 0, NULL, REG_OPTION_NON_VOLATILE, &disposition)))
+        return;
+    UNICODE_STRING name;
+    RtlInitUnicodeString(&name, L"InitializationStatus");
+    ULONG value = (ULONG)status;
+    ZwSetValueKey(key, &name, 0, REG_DWORD, &value, sizeof(value));
+    ZwClose(key);
+}
+NTSTATUS SmCreateControlDevice(PDRIVER_OBJECT driver) {
+    UNICODE_STRING name;
+    RtlInitUnicodeString(&name, L"\\Device\\DadaCpuPower");
+    UNICODE_STRING sddl;
+    RtlInitUnicodeString(&sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+    PDEVICE_OBJECT device;
+    NTSTATUS status = IoCreateDeviceSecure(driver, 0, &name, FILE_DEVICE_UNKNOWN, FILE_DEVICE_SECURE_OPEN,
+                                           FALSE, &sddl, &ControlGuid, &device);
+    if (!NT_SUCCESS(status))
+        return status;
+    device->Flags |= DO_BUFFERED_IO;
+    UNICODE_STRING link;
+    RtlInitUnicodeString(&link, L"\\DosDevices\\DadaCpuPower");
+    status = IoCreateSymbolicLink(&link, &name);
+    Sm.LinkCreated = NT_SUCCESS(status);
+    return status;
+}
+VOID SmDeleteControlDevice(PDRIVER_OBJECT driver) {
+    UNICODE_STRING link;
+    RtlInitUnicodeString(&link, L"\\DosDevices\\DadaCpuPower");
+    if (Sm.LinkCreated)
+        IoDeleteSymbolicLink(&link);
+    if (driver->DeviceObject)
+        IoDeleteDevice(driver->DeviceObject);
+}
+NTSTATUS SmCreateClose(PDEVICE_OBJECT device, PIRP irp) {
+    UNREFERENCED_PARAMETER(device);
+    irp->IoStatus.Status = STATUS_SUCCESS;
+    irp->IoStatus.Information = 0;
+    IoCompleteRequest(irp, IO_NO_INCREMENT);
+    return STATUS_SUCCESS;
+}
+NTSTATUS SmControl(PDEVICE_OBJECT device, PIRP irp) {
+    UNREFERENCED_PARAMETER(device);
+    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
+    NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
+    ULONG_PTR bytes = 0;
+    if (stack->Parameters.DeviceIoControl.IoControlCode == GET_CPU_POWER) {
+        if (stack->Parameters.DeviceIoControl.OutputBufferLength < SNAPSHOT_WORDS * sizeof(ULONG))
+            status = STATUS_BUFFER_TOO_SMALL;
+        else {
+            ULONG *out = irp->AssociatedIrp.SystemBuffer;
+            RtlZeroMemory(out, SNAPSHOT_WORDS * sizeof(ULONG));
+            out[0] = SNAPSHOT_WORDS * sizeof(ULONG);
+            out[1] = 1;
+            out[2] = Sm.Runtime;
+            out[3] = (ULONG)Sm.InitStatus;
+            out[4] = Sm.Fault;
+            out[5] = Sm.RegisteredMask;
+            out[6] = Sm.Queries;
+            out[7] = Sm.Sets;
+            out[8] = Sm.LastCommand;
+            out[9] = Sm.LastDomain;
+            out[10] = Sm.LastIndex;
+            out[11] = (ULONG)Sm.LastResult;
+            for (ULONG d = 0; d < 2; d++) {
+                out[12 + d] = Sm.NominalKhz[d];
+                out[14 + d] = Sm.ObservedLevel[d];
+                out[16 + d] = Sm.ObservedKhz[d];
+                out[18 + d] = Sm.Applied[d];
+                out[20 + d] = Sm.Ceiling[d];
+                out[22 + d] = Sm.Busy[d];
+                out[24 + d] = Sm.CoolingBand[d];
+                out[26 + d] = (ULONG)Sm.Temperature[d];
+                out[28 + d] = Sm.SensorMask[d];
+                out[32 + d] = Sm.FirmwareKhz[d][15];
+                for (ULONG i = 0; i < 16; i++)
+                    out[36 + d * 16 + i] = Sm.FirmwareKhz[d][i];
+            }
+            for (ULONG i = 0; i < 14; i++)
+                out[68 + i] = (ULONG)Sm.SensorTemperature[0][i + 1];
+            for (ULONG i = 0; i < 6; i++)
+                out[82 + i] = (ULONG)Sm.SensorTemperature[1][i + 1];
+            if (Sm.Mailbox)
+                out[34] = READ_REGISTER_ULONG((PULONG)(Sm.Mailbox + 4));
+            out[88] = Sm.PluginRegistered;
+            bytes = SNAPSHOT_WORDS * sizeof(ULONG);
+            status = STATUS_SUCCESS;
+        }
+    }
+    irp->IoStatus.Status = status;
+    irp->IoStatus.Information = bytes;
+    IoCompleteRequest(irp, IO_NO_INCREMENT);
+    return status;
+}
