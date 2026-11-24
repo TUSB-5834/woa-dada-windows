@@ -121,12 +121,13 @@ static NTSTATUS CofuncModes(HANDLE adapter,const DXGKARG_ENUMVIDPNCOFUNCMODALITY
     return status;
 }
 static NTSTATUS APIENTRY Cofunc(HANDLE adapter,const DXGKARG_ENUMVIDPNCOFUNCMODALITY *p) {
-    NTSTATUS status=CofuncModes(adapter,p);return status;
+    NTSTATUS status=CofuncModes(adapter,p);
+    DadaDisplayTrace(70,status,&((DADA_ADAPTER *)adapter)->Display);return status;
 }
 static NTSTATUS APIENTRY Recommend(HANDLE adapter,const DXGKARG_RECOMMENDFUNCTIONALVIDPN *p) {
     UNREFERENCED_PARAMETER(adapter);UNREFERENCED_PARAMETER(p);return STATUS_GRAPHICS_NO_RECOMMENDED_FUNCTIONAL_VIDPN;
 }
-static NTSTATUS APIENTRY Commit(HANDLE adapter,const DXGKARG_COMMITVIDPN *p) {
+static NTSTATUS CommitModes(HANDLE adapter,const DXGKARG_COMMITVIDPN *p) {
     DADA_ADAPTER *a=adapter;if(p->AffectedVidPnSourceId && p->AffectedVidPnSourceId!=D3DDDI_ID_ALL)return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE;
     const DXGK_VIDPN_INTERFACE *v;NTSTATUS status=Interface(a,p->hFunctionalVidPn,&v);if(!NT_SUCCESS(status))return status;
     D3DKMDT_HVIDPNTOPOLOGY topology;const DXGK_VIDPNTOPOLOGY_INTERFACE *t;
@@ -166,6 +167,10 @@ static NTSTATUS APIENTRY Commit(HANDLE adapter,const DXGKARG_COMMITVIDPN *p) {
     status=DadaSetRate(a,hz);if(NT_SUCCESS(status))a->Visible=TRUE;
     KeReleaseMutex(&a->Lock,FALSE);return status;
 }
+static NTSTATUS APIENTRY Commit(HANDLE adapter,const DXGKARG_COMMITVIDPN *p) {
+    NTSTATUS status=CommitModes(adapter,p);
+    DadaDisplayTrace(71,status,&((DADA_ADAPTER *)adapter)->Display);return status;
+}
 static NTSTATUS APIENTRY Visible(HANDLE adapter,const DXGKARG_SETVIDPNSOURCEVISIBILITY *p) {
     DADA_ADAPTER *a=adapter;if(p->VidPnSourceId && p->VidPnSourceId!=D3DDDI_ID_ALL)return STATUS_INVALID_PARAMETER;
     a->Visible=p->Visible;return STATUS_SUCCESS;
@@ -203,7 +208,10 @@ static NTSTATUS APIENTRY Palette(HANDLE adapter,const DXGKARG_SETPALETTE *p) {
     UNREFERENCED_PARAMETER(adapter);UNREFERENCED_PARAMETER(p);return STATUS_NOT_SUPPORTED;
 }
 static NTSTATUS APIENTRY PointerPosition(HANDLE adapter,const DXGKARG_SETPOINTERPOSITION *p) {
-    UNREFERENCED_PARAMETER(adapter);UNREFERENCED_PARAMETER(p);return STATUS_NOT_SUPPORTED;
+    UNREFERENCED_PARAMETER(adapter);
+    if(p->VidPnSourceId)return STATUS_INVALID_PARAMETER;
+    // A software-cursor driver still has to acknowledge hiding the HW cursor.
+    return p->Flags.Visible?STATUS_NOT_SUPPORTED:STATUS_SUCCESS;
 }
 static NTSTATUS APIENTRY PointerShape(HANDLE adapter,const DXGKARG_SETPOINTERSHAPE *p) {
     UNREFERENCED_PARAMETER(adapter);UNREFERENCED_PARAMETER(p);return STATUS_NOT_SUPPORTED;
