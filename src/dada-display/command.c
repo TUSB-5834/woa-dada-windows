@@ -25,6 +25,8 @@ static NTSTATUS Packet(PUCHAR base, ULONG header, BOOLEAN receive, PULONG irq) {
     Write(base, 0x110, (saved[6] & 0xaaaaaaaau) | 0x100001);
     Write(base, 0x15c, 0x30006);
     Write(base, 0x17c, header);
+    // Qualcomm FIFO requires an extra zero DWORD for an odd word count.
+    Write(base, 0x17c, 0);
     Write(base, 0x3c, (saved[2] & 0x00ffffffu) | 0x14000000u);
     Write(base, 0x390, saved[8] & ~2u);
     Write(base, 0x4c, 4);
