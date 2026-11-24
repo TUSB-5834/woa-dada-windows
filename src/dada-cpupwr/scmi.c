@@ -140,11 +140,6 @@ NTSTATUS SmScmiInitialize(VOID) {
         }
         Sm.Ceiling[domain] = SM_LEVEL_COUNT - 1;
         Sm.Applied[domain] = -1;
-        if (Sm.Runtime) {
-            status = SmScmiSet(domain, 0);
-            if (!NT_SUCCESS(status))
-                return status;
-        }
     }
     ULONG bytes = 0;
     status = ZwQuerySystemInformation(8, Sm.Previous, sizeof(Sm.Previous), &bytes);

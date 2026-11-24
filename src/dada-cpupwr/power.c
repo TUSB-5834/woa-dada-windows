@@ -94,7 +94,7 @@ static VOID Worker(PVOID context) {
         }
     }
     for (ULONG d = 0; d < 2; d++)
-        if (Sm.Runtime && Sm.Applied[d] != 0)
+        if (Sm.Runtime && Sm.Applied[d] > 0)
             SmScmiSet(d, 0);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
