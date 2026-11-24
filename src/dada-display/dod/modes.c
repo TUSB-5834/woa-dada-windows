@@ -3,10 +3,14 @@
 D3DKMDT_VIDEO_SIGNAL_INFO DadaSignal(ULONG hz) {
     D3DKMDT_VIDEO_SIGNAL_INFO s={0};s.VideoStandard=D3DKMDT_VSS_OTHER;
     s.ActiveSize.cx=1200;s.ActiveSize.cy=2670;s.TotalSize.cx=1264;s.TotalSize.cy=2760;
-    s.PixelRate=(UINT64)1264*2760*hz;s.VSyncFreq.Numerator=hz;s.VSyncFreq.Denominator=1;
-    s.HSyncFreq.Numerator=2760*hz;s.HSyncFreq.Denominator=1;
+    // This DSI command-mode panel exposes frame cadence through TE, not a
+    // continuous RGB pixel/line clock. Keep the frame rate explicit while
+    // leaving those video-mode frequencies unspecified, as KMDOD does.
+    s.PixelRate=D3DKMDT_FREQUENCY_NOTSPECIFIED;s.VSyncFreq.Numerator=hz;s.VSyncFreq.Denominator=1;
+    s.HSyncFreq.Numerator=s.HSyncFreq.Denominator=D3DKMDT_FREQUENCY_NOTSPECIFIED;
     s.ScanLineOrdering=D3DDDI_VSSLO_PROGRESSIVE;
-    s.AdditionalSignalInfo.VSyncFreqDivider=1;return s;
+    // VSyncFreqDivider is for Miracast and must be zero for an internal panel.
+    s.AdditionalSignalInfo.VSyncFreqDivider=0;return s;
 }
 static ULONG SignalRate(const D3DKMDT_VIDEO_SIGNAL_INFO *s) {
     if(s->ActiveSize.cx!=1200 || s->ActiveSize.cy!=2670 ||
@@ -15,7 +19,9 @@ static ULONG SignalRate(const D3DKMDT_VIDEO_SIGNAL_INFO *s) {
     const ULONG rates[]={60,90,120};
     for(ULONG i=0;i<RTL_NUMBER_OF(rates);i++)
         if((UINT64)s->VSyncFreq.Denominator*rates[i]==s->VSyncFreq.Numerator &&
-            s->PixelRate==(UINT64)1264*2760*rates[i])return rates[i];
+            s->PixelRate==D3DKMDT_FREQUENCY_NOTSPECIFIED &&
+            s->HSyncFreq.Numerator==D3DKMDT_FREQUENCY_NOTSPECIFIED &&
+            s->HSyncFreq.Denominator==D3DKMDT_FREQUENCY_NOTSPECIFIED)return rates[i];
     return 0;
 }
 static BOOLEAN RotationSupported(D3DKMDT_VIDPN_PRESENT_PATH_ROTATION r) {return r>=D3DKMDT_VPPR_IDENTITY && r<=D3DKMDT_VPPR_ROTATE270;}
