@@ -92,7 +92,12 @@ static NTSTATUS TargetModes(DADA_ADAPTER *a,D3DKMDT_HVIDPN h,const DXGK_VIDPN_IN
     for(ULONG n=0;n<rateCount;n++) {
         D3DKMDT_VIDPN_TARGET_MODE *m=NULL;status=i->pfnCreateNewModeInfo(set,&m);
         if(!NT_SUCCESS(status))break;
+        D3DKMDT_VIDEO_PRESENT_TARGET_MODE_ID id=m->Id;
+        RtlZeroMemory(m,sizeof(*m));m->Id=id;
         m->VideoSignalInfo=DadaSignal(rates[n]);
+        // WDDM2.9+ allocates MinimumVSyncFreq as uninitialized. These are
+        // fixed-cadence modes, so the minimum is the nominal frame rate.
+        m->MinimumVSyncFreq=m->VideoSignalInfo.VSyncFreq;
         m->Preference=rates[n]==120?D3DKMDT_MP_PREFERRED:D3DKMDT_MP_NOTPREFERRED;
         DadaDisplayTraceData(L"LastTargetMode",m,sizeof(*m));
         status=i->pfnAddMode(set,m);
