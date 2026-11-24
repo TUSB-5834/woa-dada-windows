@@ -242,7 +242,9 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT object, PUNICODE_STRING path) {
     ControlsEnabled = DadaDisplayTraceInit(path);
     DadaDisplayTrace(10, STATUS_SUCCESS, NULL);
     KMDDOD_INITIALIZATION_DATA d = {0};
-    d.Version = DXGKDDI_INTERFACE_VERSION_WIN8;
+    // Match the WDK layouts used to compile every callback/caps structure.
+    // The display-only capability remains WDDM1.2, as in Microsoft's sample.
+    d.Version = DXGKDDI_INTERFACE_VERSION;
     d.DxgkDdiAddDevice = Add; d.DxgkDdiStartDevice = Start;
     d.DxgkDdiStopDevice = DadaAdapterStop; d.DxgkDdiRemoveDevice = Remove;
     d.DxgkDdiDispatchIoRequest = Dispatch; d.DxgkDdiQueryChildRelations = Children;
