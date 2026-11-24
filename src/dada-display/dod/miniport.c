@@ -140,6 +140,13 @@ static NTSTATUS Dispatch(PVOID context, ULONG source, PVIDEO_REQUEST_PACKET pack
 }
 static NTSTATUS QueryInfo(HANDLE context, const DXGKARG_QUERYADAPTERINFO *q) {
     UNREFERENCED_PARAMETER(context);
+    if (q->Type == DXGKQAITYPE_64BITONLYCAPS) {
+        if (!q->pOutputData || q->OutputDataSize < sizeof(DXGK_64_BIT_ONLY_CAPS)) return STATUS_BUFFER_TOO_SMALL;
+        DXGK_64_BIT_ONLY_CAPS *caps = q->pOutputData;
+        RtlZeroMemory(caps, sizeof(*caps));
+        caps->SupportsOnly64Bit = 1;
+        return STATUS_SUCCESS;
+    }
     if (q->Type == DXGKQAITYPE_DISPLAY_DRIVERCAPS_EXTENSION) {
         if (!q->pOutputData || q->OutputDataSize < sizeof(DXGK_DISPLAY_DRIVERCAPS_EXTENSION)) return STATUS_BUFFER_TOO_SMALL;
         // Native modes only. Do not claim unimplemented virtual scaling.
