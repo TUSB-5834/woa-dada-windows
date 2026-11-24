@@ -48,3 +48,19 @@ atomic wrappers, with concurrent CAS tests in `tests/compat_test.c`.
 Host tests cover decoding, bounce, independent keys, repeat timing, clock wrap,
 startup suppression, and failure recovery. Hardware capture, actual HID input,
 display transitions, and reboot persistence remain separate acceptance steps.
+
+## Device acceptance, 2026-11-24
+
+On Windows 11 ARM64 with R44, package `26.11.24.3` (`oem9.inf`) loaded both VHF
+HID collections. SPMI v7 selected PON APID581 and GPIO APID610; GPIO6 was already
+configured as an enabled input with pull-up and VIN1. Each button produced
+three presses and releases in observation mode, with zero read failures.
+
+The user confirmed volume increment/decrement, hold-to-repeat, and stopping
+on release. Power input was enabled after setting AC/DC `PBUTTONACTION` to 4
+(display off), as requested; the user confirmed short-press display off/on.
+The final snapshot had no read failures, no queued reports, and balanced key
+press/release counts. WLAN, Bluetooth, touch, and battery remained running.
+The driver and resources were installed online without a new boot image or
+Windows partition rewrite. Subsequent reboot persistence and deep sleep/wake
+have not yet been tested.
