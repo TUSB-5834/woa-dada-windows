@@ -60,6 +60,7 @@ static NTSTATUS Start(PVOID context, PDXGK_START_INFO start, PDXGKRNL_INTERFACE 
                        PULONG sources, PULONG children) {
     UNREFERENCED_PARAMETER(start);
     DADA_ADAPTER *a = context; a->Dxgk = *dxgk; *sources = *children = 0;
+    a->ControlsEnabled = DadaDisplayControlsRequested();
     DadaDisplayTrace(30, STATUS_SUCCESS, NULL);
     DXGK_DEVICE_INFO info = {0};
     NTSTATUS status = dxgk->DxgkCbGetDeviceInformation(dxgk->DeviceHandle, &info);
@@ -94,6 +95,7 @@ static NTSTATUS Start(PVOID context, PDXGK_START_INFO start, PDXGKRNL_INTERFACE 
     // The accepted firmware initializes 120 Hz/DBV307. Panel I/O is deferred
     // until a normal control request after the desktop has started.
     a->Refresh = 120; a->Dbv = 307; a->Brightness = 10;
+    a->Rotation = D3DKMDT_VPPR_IDENTITY;
     a->Started = a->Visible = a->PanelOn = a->MonitorOn = a->AdapterOn = TRUE;
     *sources = *children = 1;
     DadaDisplayTrace(60, STATUS_SUCCESS, &a->Display);
@@ -146,6 +148,7 @@ static NTSTATUS APIENTRY Query(HANDLE context, const DXGKARG_QUERYADAPTERINFO *q
     RtlZeroMemory(c, sizeof(*c)); c->WDDMVersion = DXGKDDI_WDDMv1_2;
     c->HighestAcceptableAddress.QuadPart = -1;
     c->SupportNonVGA = TRUE;
+    c->SupportSmoothRotation = TRUE;
     return STATUS_SUCCESS;
 }
 NTSTATUS DadaSetRate(DADA_ADAPTER *a, ULONG hz) {

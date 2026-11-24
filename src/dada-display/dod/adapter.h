@@ -15,6 +15,7 @@ typedef struct {
     BOOLEAN PanelReady;
     BOOLEAN ControlsEnabled;
     ULONG Refresh, Dbv;
+    D3DKMDT_VIDPN_PRESENT_PATH_ROTATION Rotation;
     UCHAR Brightness;
 } DADA_ADAPTER;
 
@@ -29,6 +30,7 @@ NTSTATUS APIENTRY DadaPresent(HANDLE context, const DXGKARG_PRESENT_DISPLAYONLY 
 NTSTATUS DadaSetRate(DADA_ADAPTER *a, ULONG hz);
 NTSTATUS DadaPanelReady(DADA_ADAPTER *a);
 BOOLEAN DadaDisplayTraceInit(PUNICODE_STRING path);
+BOOLEAN DadaDisplayControlsRequested(VOID);
 VOID DadaDisplayTrace(ULONG stage, NTSTATUS status, const DXGK_DISPLAY_INFORMATION *display);
 NTSTATUS DadaBrightnessInterface(PVOID context, PQUERY_INTERFACE query);
 D3DKMDT_VIDEO_SIGNAL_INFO DadaSignal(ULONG hz);

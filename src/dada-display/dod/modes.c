@@ -17,7 +17,8 @@ static ULONG SignalRate(const D3DKMDT_VIDEO_SIGNAL_INFO *s) {
             s->PixelRate==(UINT64)1264*2760*rates[i])return rates[i];
     return 0;
 }
-static BOOLEAN RotationSupported(D3DKMDT_VIDPN_PRESENT_PATH_ROTATION r) {return r==D3DKMDT_VPPR_IDENTITY;}
+static BOOLEAN RotationSupported(D3DKMDT_VIDPN_PRESENT_PATH_ROTATION r) {return r>=D3DKMDT_VPPR_IDENTITY && r<=D3DKMDT_VPPR_ROTATE270;}
+static BOOLEAN SourceShape(const DADA_ADAPTER *a,ULONG w,ULONG h) {return (w==a->Display.Width && h==a->Display.Height) || (w==a->Display.Height && h==a->Display.Width);}
 static BOOLEAN PathSupport(D3DKMDT_VIDPN_PRESENT_PATH *path,const DXGKARG_ENUMVIDPNCOFUNCMODALITY *p) {
     BOOLEAN changed=FALSE;
     BOOLEAN pivot=p->EnumPivot.VidPnSourceId==path->VidPnSourceId && p->EnumPivot.VidPnTargetId==path->VidPnTargetId;
@@ -27,7 +28,8 @@ static BOOLEAN PathSupport(D3DKMDT_VIDPN_PRESENT_PATH *path,const DXGKARG_ENUMVI
     }
     if(!(pivot && p->EnumPivotType==D3DKMDT_EPT_ROTATION) && path->ContentTransformation.Rotation==D3DKMDT_VPPR_UNPINNED) {
         RtlZeroMemory(&path->ContentTransformation.RotationSupport,sizeof(path->ContentTransformation.RotationSupport));
-        path->ContentTransformation.RotationSupport.Identity=1;path->ContentTransformation.RotationSupport.Offset0=1;changed=TRUE;
+        path->ContentTransformation.RotationSupport.Identity=1;path->ContentTransformation.RotationSupport.Offset0=1;
+        path->ContentTransformation.RotationSupport.Rotate90=1;path->ContentTransformation.RotationSupport.Rotate180=1;path->ContentTransformation.RotationSupport.Rotate270=1;changed=TRUE;
     }
     return changed;
 }
@@ -40,8 +42,7 @@ static NTSTATUS SourceModes(DADA_ADAPTER *a,D3DKMDT_HVIDPN h,const DXGK_VIDPN_IN
     if(NT_SUCCESS(acquired)) {
         const D3DKMDT_VIDPN_SOURCE_MODE *pinned=NULL;NTSTATUS pinnedStatus=i->pfnAcquirePinnedModeInfo(set,&pinned);
         if(NT_SUCCESS(pinnedStatus) && pinned) {
-            BOOLEAN valid=pinned->Type==D3DKMDT_RMT_GRAPHICS && pinned->Format.Graphics.PrimSurfSize.cx==a->Display.Width &&
-                pinned->Format.Graphics.PrimSurfSize.cy==a->Display.Height && pinned->Format.Graphics.PixelFormat==D3DDDIFMT_A8R8G8B8;
+            BOOLEAN valid=pinned->Type==D3DKMDT_RMT_GRAPHICS && SourceShape(a,pinned->Format.Graphics.PrimSurfSize.cx,pinned->Format.Graphics.PrimSurfSize.cy) && pinned->Format.Graphics.PixelFormat==D3DDDIFMT_A8R8G8B8;
             i->pfnReleaseModeInfo(set,pinned);v->pfnReleaseSourceModeSet(h,set);
             return valid?STATUS_SUCCESS:STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
         }
@@ -49,14 +50,19 @@ static NTSTATUS SourceModes(DADA_ADAPTER *a,D3DKMDT_HVIDPN h,const DXGK_VIDPN_IN
         if(!NT_SUCCESS(pinnedStatus) && pinnedStatus!=STATUS_GRAPHICS_MODE_NOT_PINNED)return pinnedStatus;
     }
     NTSTATUS status=v->pfnCreateNewSourceModeSet(h,0,&set,&i);if(!NT_SUCCESS(status))return status;
-    D3DKMDT_VIDPN_SOURCE_MODE *m=NULL;status=i->pfnCreateNewModeInfo(set,&m);
-    if(NT_SUCCESS(status)) {
-        m->Type=D3DKMDT_RMT_GRAPHICS;m->Format.Graphics.PrimSurfSize.cx=a->Display.Width;
-        m->Format.Graphics.PrimSurfSize.cy=a->Display.Height;m->Format.Graphics.VisibleRegionSize=m->Format.Graphics.PrimSurfSize;
-        // Display-only presents receive ARGB32 even when GOP scanout is XRGB.
-        m->Format.Graphics.Stride=a->Display.Pitch;m->Format.Graphics.PixelFormat=D3DDDIFMT_A8R8G8B8;
-        m->Format.Graphics.ColorBasis=D3DKMDT_CB_SCRGB;m->Format.Graphics.PixelValueAccessMode=D3DKMDT_PVAM_DIRECT;
-        status=i->pfnAddMode(set,m);if(!NT_SUCCESS(status))i->pfnReleaseModeInfo(set,m);
+    for(ULONG n=0;n<2;n++) {
+        D3DKMDT_VIDPN_SOURCE_MODE *m=NULL;status=i->pfnCreateNewModeInfo(set,&m);
+        if(!NT_SUCCESS(status))break;
+        m->Type=D3DKMDT_RMT_GRAPHICS;
+        m->Format.Graphics.PrimSurfSize.cx=n?a->Display.Height:a->Display.Width;
+        m->Format.Graphics.PrimSurfSize.cy=n?a->Display.Width:a->Display.Height;
+        m->Format.Graphics.VisibleRegionSize=m->Format.Graphics.PrimSurfSize;
+        m->Format.Graphics.Stride=m->Format.Graphics.PrimSurfSize.cx*4;
+        m->Format.Graphics.PixelFormat=D3DDDIFMT_A8R8G8B8;
+        m->Format.Graphics.ColorBasis=D3DKMDT_CB_SCRGB;
+        m->Format.Graphics.PixelValueAccessMode=D3DKMDT_PVAM_DIRECT;
+        status=i->pfnAddMode(set,m);
+        if(!NT_SUCCESS(status)){i->pfnReleaseModeInfo(set,m);break;}
     }
     if(NT_SUCCESS(status))status=v->pfnAssignSourceModeSet(h,0,set);
     if(!NT_SUCCESS(status))v->pfnReleaseSourceModeSet(h,set);return status;
@@ -137,7 +143,8 @@ static NTSTATUS CommitModes(HANDLE adapter,const DXGKARG_COMMITVIDPN *p) {
     if(!count){a->Visible=FALSE;return STATUS_SUCCESS;}
     const D3DKMDT_VIDPN_PRESENT_PATH *path=NULL;
     status=t->pfnAcquireFirstPathInfo(topology,&path);if(!NT_SUCCESS(status))return status;
-    BOOLEAN valid=RotationSupported(path->ContentTransformation.Rotation);
+    D3DKMDT_VIDPN_PRESENT_PATH_ROTATION rotation=path->ContentTransformation.Rotation;
+    BOOLEAN valid=RotationSupported(rotation);
 
     t->pfnReleasePathInfo(topology,path);
     if(!valid)return STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
@@ -146,8 +153,7 @@ static NTSTATUS CommitModes(HANDLE adapter,const DXGKARG_COMMITVIDPN *p) {
     const D3DKMDT_VIDPN_SOURCE_MODE *m=NULL;status=i->pfnAcquirePinnedModeInfo(set,&m);
     if(status==STATUS_GRAPHICS_MODE_NOT_PINNED && !m)status=STATUS_SUCCESS;
     if(NT_SUCCESS(status) && m) {
-        if(m->Type!=D3DKMDT_RMT_GRAPHICS || m->Format.Graphics.PrimSurfSize.cx!=a->Display.Width ||
-            m->Format.Graphics.PrimSurfSize.cy!=a->Display.Height || m->Format.Graphics.PixelFormat!=D3DDDIFMT_A8R8G8B8)
+        if(m->Type!=D3DKMDT_RMT_GRAPHICS || !SourceShape(a,m->Format.Graphics.PrimSurfSize.cx,m->Format.Graphics.PrimSurfSize.cy) || m->Format.Graphics.PixelFormat!=D3DDDIFMT_A8R8G8B8)
             status=STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
         i->pfnReleaseModeInfo(set,m);
     }
@@ -164,7 +170,7 @@ static NTSTATUS CommitModes(HANDLE adapter,const DXGKARG_COMMITVIDPN *p) {
     if(!NT_SUCCESS(status))return status;
     if(!hz)return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET_MODE;
     KeWaitForSingleObject(&a->Lock,Executive,KernelMode,FALSE,NULL);
-    status=DadaSetRate(a,hz);if(NT_SUCCESS(status))a->Visible=TRUE;
+    status=DadaSetRate(a,hz);if(NT_SUCCESS(status)){a->Visible=TRUE;a->Rotation=rotation;}
     KeReleaseMutex(&a->Lock,FALSE);return status;
 }
 static NTSTATUS APIENTRY Commit(HANDLE adapter,const DXGKARG_COMMITVIDPN *p) {
@@ -176,12 +182,13 @@ static NTSTATUS APIENTRY Visible(HANDLE adapter,const DXGKARG_SETVIDPNSOURCEVISI
     a->Visible=p->Visible;return STATUS_SUCCESS;
 }
 static NTSTATUS APIENTRY Update(HANDLE adapter,const DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH *p) {
-    UNREFERENCED_PARAMETER(adapter);
+    DADA_ADAPTER *a=adapter;
     if(p->VidPnPresentPathInfo.VidPnSourceId || p->VidPnPresentPathInfo.VidPnTargetId)return STATUS_INVALID_PARAMETER;
     if(!RotationSupported(p->VidPnPresentPathInfo.ContentTransformation.Rotation) ||
         p->VidPnPresentPathInfo.ContentTransformation.Scaling!=D3DKMDT_VPPS_IDENTITY)return STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
-
-    return STATUS_SUCCESS;
+    KeWaitForSingleObject(&a->Lock,Executive,KernelMode,FALSE,NULL);
+    a->Rotation=p->VidPnPresentPathInfo.ContentTransformation.Rotation;
+    KeReleaseMutex(&a->Lock,FALSE);return STATUS_SUCCESS;
 }
 static NTSTATUS APIENTRY MonitorModes(HANDLE adapter,const DXGKARG_RECOMMENDMONITORMODES *p) {
     DADA_ADAPTER *a=adapter;if(p->VideoPresentTargetId)return STATUS_INVALID_PARAMETER;
@@ -202,7 +209,7 @@ static NTSTATUS APIENTRY MonitorModes(HANDLE adapter,const DXGKARG_RECOMMENDMONI
 }
 static NTSTATUS APIENTRY HardwareCaps(HANDLE adapter,DXGKARG_QUERYVIDPNHWCAPABILITY *p) {
     UNREFERENCED_PARAMETER(adapter);if(p->SourceId || p->TargetId)return STATUS_INVALID_PARAMETER;
-    RtlZeroMemory(&p->VidPnHWCaps,sizeof(p->VidPnHWCaps));return STATUS_SUCCESS;
+    RtlZeroMemory(&p->VidPnHWCaps,sizeof(p->VidPnHWCaps));p->VidPnHWCaps.DriverRotation=TRUE;return STATUS_SUCCESS;
 }
 static NTSTATUS APIENTRY Palette(HANDLE adapter,const DXGKARG_SETPALETTE *p) {
     UNREFERENCED_PARAMETER(adapter);UNREFERENCED_PARAMETER(p);return STATUS_NOT_SUPPORTED;
