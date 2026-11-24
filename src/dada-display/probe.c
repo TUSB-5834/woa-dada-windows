@@ -8,6 +8,8 @@ static const GUID ControlGuid = {
 static PUCHAR Clocks, Mdss, Mdp, Dsi;
 static KMUTEX Lock;
 static BOOLEAN LinkCreated;
+static BOOLEAN DebugMode, AddedAhb;
+static NTSTATUS ClockStatus;
 static ULONG Samples;
 static const ULONG DsiOffsets[] = {
     0, 4, 8, 0xc, 0x24, 0x28, 0x3c, 0x40, 0x44, 0x48, 0x4c,
@@ -17,6 +19,40 @@ static const ULONG DsiOffsets[] = {
 };
 static ULONG Read(PUCHAR base, ULONG offset) {
     return READ_REGISTER_ULONG((PULONG)(base + offset));
+}
+static BOOLEAN DebugRequested(PUNICODE_STRING path) {
+    WCHAR text[512];
+    UNICODE_STRING keyPath, name;
+    RtlInitEmptyUnicodeString(&keyPath, text, sizeof(text));
+    if (!NT_SUCCESS(RtlAppendUnicodeStringToString(&keyPath, path)) ||
+        !NT_SUCCESS(RtlAppendUnicodeToString(&keyPath, L"\\Parameters"))) return FALSE;
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &keyPath, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    HANDLE key;
+    if (!NT_SUCCESS(ZwOpenKey(&key, KEY_QUERY_VALUE, &oa))) return FALSE;
+    UCHAR storage[64];
+    ULONG used;
+    RtlInitUnicodeString(&name, L"EnableAhbDebug");
+    NTSTATUS status = ZwQueryValueKey(key, &name, KeyValuePartialInformation, storage, sizeof(storage), &used);
+    ZwClose(key);
+    PKEY_VALUE_PARTIAL_INFORMATION value = (PVOID)storage;
+    return NT_SUCCESS(status) && value->Type == REG_DWORD && value->DataLength == 4 && *(PULONG)value->Data == 1;
+}
+static NTSTATUS AcquireAhb(VOID) {
+    ULONG power = Read(Clocks, 0x1004), value = Read(Clocks, 0xb0);
+    if (power == MAXULONG || value == MAXULONG || !(power & (1u << 16))) return STATUS_DEVICE_NOT_READY;
+    if (!(value & 1)) {
+        WRITE_REGISTER_ULONG((PULONG)(Clocks + 0xb0), value | 1);
+        KeMemoryBarrier();
+        AddedAhb = TRUE;
+    }
+    for (ULONG i = 0; i < 1000; i++) {
+        value = Read(Clocks, 0xb0);
+        if (value == MAXULONG) return STATUS_IO_DEVICE_ERROR;
+        if ((value & 1) && (!(value & 0x80000000u) || ((value >> 28) & 7u) == 2)) return STATUS_SUCCESS;
+        KeStallExecutionProcessor(10);
+    }
+    return STATUS_IO_TIMEOUT;
 }
 static NTSTATUS Complete(PIRP irp, NTSTATUS status, ULONG bytes) {
     irp->IoStatus.Status = status;
@@ -45,8 +81,8 @@ static NTSTATUS Control(PDEVICE_OBJECT device, PIRP irp) {
     RtlZeroMemory(out, SNAPSHOT_WORDS * 4);
     KeWaitForSingleObject(&Lock, Executive, KernelMode, FALSE, NULL);
     out[0] = SNAPSHOT_WORDS * 4;
-    out[1] = 1;
-    out[2] = 0; // Observation only: no setter, trigger, acknowledgement or reset.
+    out[1] = 2;
+    out[2] = DebugMode; // Mode1 adds only a display AHB software clock lease.
     out[4] = ++Samples;
     ULONGLONG now = KeQueryInterruptTime();
     out[5] = (ULONG)now;
@@ -56,8 +92,11 @@ static NTSTATUS Control(PDEVICE_OBJECT device, PIRP irp) {
     out[9] = Read(Clocks, 0xb0);   // Display AHB branch.
     out[10] = Read(Clocks, 0x10);
     out[11] = Read(Clocks, 0x30);
+    out[13] = AddedAhb;
+    out[14] = (ULONG)ClockStatus;
     NTSTATUS status = STATUS_DEVICE_NOT_READY;
-    if (out[8] != MAXULONG && (out[8] & (1u << 16)) && out[9] != MAXULONG && (out[9] & 1)) {
+    if (out[8] != MAXULONG && (out[8] & (1u << 16)) && out[9] != MAXULONG && (out[9] & 1) &&
+        (!(out[9] & 0x80000000u) || ((out[9] >> 28) & 7u) == 2)) {
         out[12] = Read(Mdss, 0);
         if (out[12] && out[12] != MAXULONG) {
             for (ULONG i = 0; i < RTL_NUMBER_OF(DsiOffsets); i++) {
@@ -87,7 +126,14 @@ static VOID Unload(PDRIVER_OBJECT driver) {
     RtlInitUnicodeString(&link, L"\\DosDevices\\DadaDisplayProbe");
     if (LinkCreated) IoDeleteSymbolicLink(&link);
     if (driver->DeviceObject) IoDeleteDevice(driver->DeviceObject);
-    if (Clocks) MmUnmapIoSpace(Clocks, 0x2000);
+    if (Clocks) {
+        ULONG value = Read(Clocks, 0xb0);
+        if (AddedAhb && value != MAXULONG) {
+            WRITE_REGISTER_ULONG((PULONG)(Clocks + 0xb0), value & ~1u);
+            KeMemoryBarrier();
+        }
+        MmUnmapIoSpace(Clocks, 0x2000);
+    }
     if (Mdss) MmUnmapIoSpace(Mdss, 0x1000);
     if (Mdp) MmUnmapIoSpace(Mdp, 0x90000);
     if (Dsi) MmUnmapIoSpace(Dsi, 0x1000);
@@ -100,18 +146,20 @@ __declspec(safebuffers) NTSTATUS DadaDisplayProbeEntry(PDRIVER_OBJECT driver, PU
     return DriverEntry(driver, path);
 }
 NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path) {
-    UNREFERENCED_PARAMETER(path);
+    DebugMode = DebugRequested(path);
+    ClockStatus = STATUS_SUCCESS;
     ULONG midr = (ULONG)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 0, 0));
     if ((midr != 0x513f0014 && midr != 0x514f0014) || KeQueryActiveProcessorCountEx(0) != 8)
         return STATUS_NOT_SUPPORTED;
     KeInitializeMutex(&Lock, 0);
     PHYSICAL_ADDRESS p;
-    p.QuadPart = 0xaf08000; Clocks = MmMapIoSpaceEx(p, 0x2000, PAGE_READONLY | PAGE_NOCACHE);
+    p.QuadPart = 0xaf08000; Clocks = MmMapIoSpaceEx(p, 0x2000, (DebugMode ? PAGE_READWRITE : PAGE_READONLY) | PAGE_NOCACHE);
     p.QuadPart = 0xae00000; Mdss = MmMapIoSpaceEx(p, 0x1000, PAGE_READONLY | PAGE_NOCACHE);
     p.QuadPart = 0xae01000; Mdp = MmMapIoSpaceEx(p, 0x90000, PAGE_READONLY | PAGE_NOCACHE);
     p.QuadPart = 0xae94000; Dsi = MmMapIoSpaceEx(p, 0x1000, PAGE_READONLY | PAGE_NOCACHE);
     NTSTATUS status = STATUS_INSUFFICIENT_RESOURCES;
     if (!Clocks || !Mdss || !Mdp || !Dsi) goto fail;
+    if (DebugMode) ClockStatus = AcquireAhb();
     for (ULONG i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++) driver->MajorFunction[i] = Reject;
     driver->MajorFunction[IRP_MJ_CREATE] = CreateClose;
     driver->MajorFunction[IRP_MJ_CLOSE] = CreateClose;

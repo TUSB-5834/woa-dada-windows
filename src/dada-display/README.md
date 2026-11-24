@@ -8,7 +8,12 @@ its calibration is not proof of Xiaomi DDIC compatibility.
 The first-stage `dada_display_probe` is an admin-only, unloadable WDM observer.
 It maps display clock, MDSS/MDP and DSI0 registers read-only, checks MDSS power
 and AHB eligibility before sampling, and returns a bounded 768-byte snapshot.
-It has no trigger, acknowledgement, reset, brightness or mode setter. Sampled
+It has no panel trigger, acknowledgement, reset, brightness or mode setter.
+Default mode0 is strictly read-only. Explicit `EnableAhbDebug=1` adds one
+software-enable lease on the display AHB branch at `0xaf080b0`, only with the
+MDSS GDSC already on. It checks the branch transition and removes its added
+bit on unload; panel/link/DSC and other clock fields are preserved. Stop the
+probe before another display driver takes that software clock lease. Sampled
 INTF frame counters allow live cadence measurement without acknowledging IRQs.
 
 Kernel dependencies use normal exported API names and preserve WDK import ABI.
