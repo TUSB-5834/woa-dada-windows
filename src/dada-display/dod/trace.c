@@ -7,8 +7,13 @@ typedef struct {
 } DADA_TRACE_EVENT;
 static DADA_TRACE_EVENT Events[128];
 static volatile LONG EventCount;
+// Mode enumeration can fill the bounded trace before the first Present.
+// Preserve startup acceptance independently without enlarging the log.
+static volatile LONG StartupStart, StartupCommit, StartupPresent, StartupStop, StartupDirty;
 BOOLEAN DadaDisplayTraceInit(PUNICODE_STRING path) {
     EventCount = 0;
+    StartupStart = StartupCommit = StartupPresent = StartupStop = 0;
+    StartupDirty = 1;
     RtlZeroMemory(Events, sizeof(Events));
     WCHAR buffer[512]; UNICODE_STRING key;
     RtlInitEmptyUnicodeString(&key, buffer, sizeof(buffer));
@@ -20,7 +25,7 @@ BOOLEAN DadaDisplayTraceInit(PUNICODE_STRING path) {
     NTSTATUS status = ZwCreateKey(&TraceKey, KEY_SET_VALUE | KEY_QUERY_VALUE, &attributes, 0, NULL, REG_OPTION_NON_VOLATILE, &disposition);
     if (!NT_SUCCESS(status)) return FALSE;
     UNICODE_STRING name;
-    ULONG build = 18;
+    ULONG build = 19;
     RtlInitUnicodeString(&name, L"TraceBuild");
     (void)ZwSetValueKey(TraceKey, &name, 0, REG_DWORD, &build, sizeof(build));
     return DadaDisplayControlsRequested();
@@ -47,6 +52,21 @@ VOID DadaDisplayTrace(ULONG stage, NTSTATUS status, const DXGK_DISPLAY_INFORMATI
     // Never issue a registry call or schedule asynchronous work at raised IRQL.
     KIRQL irql = KeGetCurrentIrql();
     LONG sequence = InterlockedIncrement(&EventCount);
+    if (stage == 60 && NT_SUCCESS(status)) {
+        InterlockedExchange(&StartupStart, sequence);
+        InterlockedExchange(&StartupCommit, 0);
+        InterlockedExchange(&StartupPresent, 0);
+        InterlockedExchange(&StartupDirty, 1);
+    } else if (stage == 71 && NT_SUCCESS(status)) {
+        (void)InterlockedCompareExchange(&StartupCommit, sequence, 0);
+        InterlockedExchange(&StartupDirty, 1);
+    } else if (stage == 80 && NT_SUCCESS(status)) {
+        (void)InterlockedCompareExchange(&StartupPresent, sequence, 0);
+        InterlockedExchange(&StartupDirty, 1);
+    } else if (stage == 90 || stage == 91 || stage == 99) {
+        InterlockedExchange(&StartupStop, sequence);
+        InterlockedExchange(&StartupDirty, 1);
+    }
     if (sequence > 0 && sequence <= (LONG)RTL_NUMBER_OF(Events)) {
         DADA_TRACE_EVENT *event = &Events[sequence - 1];
         event->Stage = stage; event->Status = (ULONG)status; event->Irql = irql;
@@ -55,6 +75,15 @@ VOID DadaDisplayTrace(ULONG stage, NTSTATUS status, const DXGK_DISPLAY_INFORMATI
     }
     if (!TraceKey || irql != PASSIVE_LEVEL) return;
     UNICODE_STRING name;
+    if (InterlockedExchange(&StartupDirty, 0)) {
+        PCWSTR names[] = {L"StartupStartSequence", L"StartupCommitSequence", L"StartupPresentSequence", L"StartupStopSequence"};
+        LONG values[] = {InterlockedCompareExchange(&StartupStart, 0, 0), InterlockedCompareExchange(&StartupCommit, 0, 0),
+                         InterlockedCompareExchange(&StartupPresent, 0, 0), InterlockedCompareExchange(&StartupStop, 0, 0)};
+        for (ULONG i = 0; i < RTL_NUMBER_OF(names); i++) {
+            RtlInitUnicodeString(&name, names[i]);
+            (void)ZwSetValueKey(TraceKey, &name, 0, REG_DWORD, values + i, sizeof(values[i]));
+        }
+    }
     LONG count = min(sequence, (LONG)RTL_NUMBER_OF(Events));
     RtlInitUnicodeString(&name, L"LifecycleTrace");
     (void)ZwSetValueKey(TraceKey, &name, 0, REG_BINARY, Events, count * sizeof(Events[0]));
