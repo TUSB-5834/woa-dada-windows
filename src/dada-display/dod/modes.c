@@ -232,11 +232,6 @@ static NTSTATUS APIENTRY PointerPosition(HANDLE adapter,const DXGKARG_SETPOINTER
 static NTSTATUS APIENTRY PointerShape(HANDLE adapter,const DXGKARG_SETPOINTERSHAPE *p) {
     UNREFERENCED_PARAMETER(adapter);UNREFERENCED_PARAMETER(p);DadaDisplayTrace(325,STATUS_NOT_SUPPORTED,NULL);return STATUS_NOT_SUPPORTED;
 }
-static NTSTATUS APIENTRY ScanLine(HANDLE adapter,DXGKARG_GETSCANLINE *p) {
-    UNREFERENCED_PARAMETER(adapter);
-    if(p->VidPnTargetId)return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET;
-    return STATUS_NOT_SUPPORTED;
-}
 static NTSTATUS StopOwnership(PVOID context,D3DDDI_VIDEO_PRESENT_TARGET_ID target,DXGK_DISPLAY_INFORMATION *display) {
     DADA_ADAPTER *a=context;if(target && target!=D3DDDI_ID_UNINITIALIZED)return STATUS_INVALID_PARAMETER;
     *display=a->Display;return DadaAdapterStop(a);
@@ -256,7 +251,9 @@ static VOID SystemWrite(PVOID context,PVOID source,UINT width,UINT height,UINT s
 }
 VOID DadaModesDdi(PKMDDOD_INITIALIZATION_DATA d) {
     d->DxgkDdiSetPalette=Palette;d->DxgkDdiSetPointerPosition=PointerPosition;d->DxgkDdiSetPointerShape=PointerShape;
-    d->DxgkDdiGetScanLine=ScanLine;d->DxgkDdiIsSupportedVidPn=Supported;
+    // A software display has neither scan-line queries nor hardware VSync
+    // interrupt control. dxgkrnl rejects registering only one of this pair.
+    d->DxgkDdiIsSupportedVidPn=Supported;
     d->DxgkDdiRecommendFunctionalVidPn=Recommend;d->DxgkDdiEnumVidPnCofuncModality=Cofunc;
     d->DxgkDdiCommitVidPn=Commit;d->DxgkDdiSetVidPnSourceVisibility=Visible;
     d->DxgkDdiUpdateActiveVidPnPresentPath=Update;d->DxgkDdiRecommendMonitorModes=MonitorModes;
