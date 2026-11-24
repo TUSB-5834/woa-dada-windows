@@ -20,7 +20,7 @@ BOOLEAN DadaDisplayTraceInit(PUNICODE_STRING path) {
     NTSTATUS status = ZwCreateKey(&TraceKey, KEY_SET_VALUE | KEY_QUERY_VALUE, &attributes, 0, NULL, REG_OPTION_NON_VOLATILE, &disposition);
     if (!NT_SUCCESS(status)) return FALSE;
     UNICODE_STRING name;
-    ULONG build = 13;
+    ULONG build = 14;
     RtlInitUnicodeString(&name, L"TraceBuild");
     (void)ZwSetValueKey(TraceKey, &name, 0, REG_DWORD, &build, sizeof(build));
     return DadaDisplayControlsRequested();
@@ -34,6 +34,12 @@ BOOLEAN DadaDisplayControlsRequested(VOID) {
     return NT_SUCCESS(status) && value->Type == REG_DWORD && value->DataLength == 4 && *(PULONG)value->Data == 1;
 }
 VOID DadaDisplayTraceClose(VOID) { if (TraceKey) { ZwClose(TraceKey); TraceKey = NULL; } }
+VOID DadaDisplayTraceData(PCWSTR name, PVOID data, ULONG bytes) {
+    if (!TraceKey || KeGetCurrentIrql() != PASSIVE_LEVEL || bytes > 256) return;
+    UNICODE_STRING key;
+    RtlInitUnicodeString(&key, name);
+    (void)ZwSetValueKey(TraceKey, &key, 0, REG_BINARY, data, bytes);
+}
 // A registry breadcrumb has no filesystem open/flush in graphics callbacks.
 VOID DadaDisplayTrace(ULONG stage, NTSTATUS status, const DXGK_DISPLAY_INFORMATION *display) {
     // Graphics callbacks can run above PASSIVE_LEVEL. Keep their order/status

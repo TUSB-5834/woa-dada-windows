@@ -94,7 +94,9 @@ static NTSTATUS TargetModes(DADA_ADAPTER *a,D3DKMDT_HVIDPN h,const DXGK_VIDPN_IN
         if(!NT_SUCCESS(status))break;
         m->VideoSignalInfo=DadaSignal(rates[n]);
         m->Preference=rates[n]==120?D3DKMDT_MP_PREFERRED:D3DKMDT_MP_NOTPREFERRED;
+        DadaDisplayTraceData(L"LastTargetMode",m,sizeof(*m));
         status=i->pfnAddMode(set,m);
+        DadaDisplayTrace(344,status,NULL);
         if(!NT_SUCCESS(status)){i->pfnReleaseModeInfo(set,m);break;}
     }
     if(NT_SUCCESS(status))status=v->pfnAssignTargetModeSet(h,0,set);
@@ -122,8 +124,8 @@ static NTSTATUS APIENTRY Supported(HANDLE adapter,DXGKARG_ISSUPPORTEDVIDPN *p) {
 static NTSTATUS CofuncModes(HANDLE adapter,const DXGKARG_ENUMVIDPNCOFUNCMODALITY *p) {
     DADA_ADAPTER *a=adapter;const DXGK_VIDPN_INTERFACE *v;
     NTSTATUS status=Interface(a,p->hConstrainingVidPn,&v);if(!NT_SUCCESS(status))return status;
-    if(p->EnumPivotType!=D3DKMDT_EPT_VIDPNSOURCE){status=SourceModes(a,p->hConstrainingVidPn,v);}
-    if(NT_SUCCESS(status) && p->EnumPivotType!=D3DKMDT_EPT_VIDPNTARGET){status=TargetModes(a,p->hConstrainingVidPn,v);}
+    if(p->EnumPivotType!=D3DKMDT_EPT_VIDPNSOURCE){status=SourceModes(a,p->hConstrainingVidPn,v);DadaDisplayTrace(340,status,NULL);}
+    if(NT_SUCCESS(status) && p->EnumPivotType!=D3DKMDT_EPT_VIDPNTARGET){status=TargetModes(a,p->hConstrainingVidPn,v);DadaDisplayTrace(341,status,NULL);}
     if(NT_SUCCESS(status)) {
         D3DKMDT_HVIDPNTOPOLOGY topology;const DXGK_VIDPNTOPOLOGY_INTERFACE *t;
         status=v->pfnGetTopology(p->hConstrainingVidPn,&topology,&t);if(!NT_SUCCESS(status))return status;
@@ -133,6 +135,7 @@ static NTSTATUS CofuncModes(HANDLE adapter,const DXGKARG_ENUMVIDPNCOFUNCMODALITY
         if(!NT_SUCCESS(status))return status;
         D3DKMDT_VIDPN_PRESENT_PATH supported=*path;
         if(PathSupport(&supported,p))status=t->pfnUpdatePathSupportInfo(topology,&supported);
+        DadaDisplayTrace(342,status,NULL);
         t->pfnReleasePathInfo(topology,path);
     }
     return status;
