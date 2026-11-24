@@ -5,7 +5,8 @@ D3DKMDT_VIDEO_SIGNAL_INFO DadaSignal(ULONG hz) {
     s.ActiveSize.cx=1200;s.ActiveSize.cy=2670;s.TotalSize.cx=1264;s.TotalSize.cy=2760;
     s.PixelRate=(UINT64)1264*2760*hz;s.VSyncFreq.Numerator=hz;s.VSyncFreq.Denominator=1;
     s.HSyncFreq.Numerator=2760*hz;s.HSyncFreq.Denominator=1;
-    s.ScanLineOrdering=D3DDDI_VSSLO_PROGRESSIVE;return s;
+    s.ScanLineOrdering=D3DDDI_VSSLO_PROGRESSIVE;
+    s.AdditionalSignalInfo.VSyncFreqDivider=1;return s;
 }
 static ULONG SignalRate(const D3DKMDT_VIDEO_SIGNAL_INFO *s) {
     if(s->ActiveSize.cx!=1200 || s->ActiveSize.cy!=2670 ||
