@@ -24,3 +24,7 @@ Brightness and refresh switching require device validation before a display
 miniport takes ownership. The active panel is 1200x2670, DCS backlight, and has
 board-specific fixed/adaptive timing sets; the Ace brightness range and its
 registry-only 60/120 reporting must not substitute for physical panel commands.
+
+The third package adds only standard DCS read requests for power mode, brightness,
+and manufacturer ID. They use a bounded LP PIO transaction and restore controller
+configuration; no panel brightness, display-on/off or timing setters exist yet.
