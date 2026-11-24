@@ -40,6 +40,8 @@ NTSTATUS APIENTRY DadaPresent(HANDLE context, const DXGKARG_PRESENT_DISPLAYONLY 
                             p->pSource,(ULONG)p->Pitch,quarter,&r);
         }
         KeMemoryBarrier();
+        if (InterlockedCompareExchange(&a->FirstPresent, 1, 0) == 0)
+            DadaDisplayTrace(80, STATUS_SUCCESS, &a->Display);
     } __except (EXCEPTION_EXECUTE_HANDLER) { status = GetExceptionCode(); }
 done:
     KeReleaseMutex(&a->Lock, FALSE);
