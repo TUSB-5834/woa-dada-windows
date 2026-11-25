@@ -1455,7 +1455,35 @@ VOID DadaTransportControlIo(WDFQUEUE queue, WDFREQUEST request, size_t out_len, 
         WdfRequestCompleteWithInformation(request, status, NT_SUCCESS(status) ? sizeof(*snap) : 0);
         return;
     }
+    if (code == DADA_SENSORS_BOOT_ADSP_IOCTL) {
+        if (in_len != 0) {
+            WdfRequestComplete(request, STATUS_INVALID_PARAMETER);
+            return;
+        }
+        DADA_ADSP_BOOT_REPLY *reply = NULL;
+        NTSTATUS status = WdfRequestRetrieveOutputBuffer(request, sizeof(*reply), (PVOID *)&reply, NULL);
+        if (NT_SUCCESS(status)) {
+            (VOID)DadaAdspBootFromWindows(reply);
+            WdfRequestCompleteWithInformation(request, STATUS_SUCCESS, sizeof(*reply));
+            return;
+        }
+        WdfRequestComplete(request, status);
+        return;
+    }
     WdfRequestComplete(request, STATUS_INVALID_DEVICE_REQUEST);
+}
+
+BOOLEAN DadaTransportIsAdspAlive(VOID) {
+    if (gBus.VersionReady || gBus.RxFifo != NULL) return TRUE;
+    if (gBus.Smem && gBus.Partition) {
+        ULONG rx_len = 0;
+        if (SmemFind(DADA_GLINK_RX_ITEM, &rx_len) != NULL && rx_len >= 32u) return TRUE;
+    }
+    return FALSE;
+}
+
+VOID DadaTransportWake(VOID) {
+    if (gBus.Running) KeSetEvent(&gBus.WakeEvent, IO_NO_INCREMENT, FALSE);
 }
 
 NTSTATUS DadaTransportStart(WDFDEVICE filter_device, ULONG axis_sign_mask) {

@@ -28,8 +28,23 @@ typedef int64_t ds_i64;
 #define DADA_RPC_INVOKE              0x80012004u
 #define DADA_SENSOR_READ             0x80012008u
 #define DADA_SENSORS_SNAPSHOT_IOCTL  0x8001200Cu
+#define DADA_SENSORS_BOOT_ADSP_IOCTL 0x80012010u
 
 #define DADA_SENSORS_SNAPSHOT_VERSION 1u
+
+typedef struct {
+    ds_u32 Size;
+    ds_u32 Step;
+    ds_i32 NtStatus;
+    ds_i32 ScmRet;
+    ds_u64 ScmRes0;
+    ds_u64 ScmRes1;
+    ds_u64 ScmRes2;
+    ds_u32 WaitqSleeps;
+    ds_u32 InterruptedRetries;
+    ds_u32 DtbCrc32;
+    ds_u32 AdspCrc32;
+} DADA_ADSP_BOOT_REPLY;
 
 enum DadaSensorKind {
     DadaLight = 0,

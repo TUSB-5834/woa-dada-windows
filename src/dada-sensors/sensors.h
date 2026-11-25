@@ -60,5 +60,8 @@ VOID DadaTransportControlIo(WDFQUEUE queue, WDFREQUEST request, size_t out_len, 
 VOID DadaTransportFileCleanup(WDFFILEOBJECT file_object);
 NTSTATUS DadaSensorReadSample(ULONG kind, DADA_SENSOR_SAMPLE *out_sample);
 VOID DadaSensorsFillSnapshot(DADA_SENSORS_SNAPSHOT *snap, ULONG hid_active_mask);
+BOOLEAN DadaTransportIsAdspAlive(VOID);
+VOID DadaTransportWake(VOID);
+NTSTATUS DadaAdspBootFromWindows(DADA_ADSP_BOOT_REPLY *reply);
 
 #endif

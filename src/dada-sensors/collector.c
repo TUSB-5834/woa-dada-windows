@@ -66,8 +66,14 @@ void mainCRTStartup(void) {
     gOut = GetStdHandle(STD_OUTPUT_HANDLE);
     const WCHAR *cmd = GetCommandLineW();
     int poll_seconds = 0;
+    int do_boot_adsp = 0;
     if (cmd) {
         for (size_t i = 0; cmd[i]; i++) {
+            if (cmd[i] == L'-' && cmd[i + 1] == L'-' && cmd[i + 2] == L'b' && cmd[i + 3] == L'o' &&
+                cmd[i + 4] == L'o' && cmd[i + 5] == L't' && cmd[i + 6] == L'-' && cmd[i + 7] == L'a' &&
+                cmd[i + 8] == L'd' && cmd[i + 9] == L's' && cmd[i + 10] == L'p') {
+                do_boot_adsp = 1;
+            }
             if (cmd[i] == L'-' && cmd[i + 1] == L'-' && cmd[i + 2] == L'p' && cmd[i + 3] == L'o' &&
                 cmd[i + 4] == L'l' && cmd[i + 5] == L'l') {
                 poll_seconds = 3;
@@ -81,7 +87,6 @@ void mainCRTStartup(void) {
                         break;
                     }
                 }
-                break;
             }
         }
     }
@@ -93,6 +98,32 @@ void mainCRTStartup(void) {
         put_u64(GetLastError());
         puts_raw("}\n");
         ExitProcess(1);
+    }
+
+    if (do_boot_adsp) {
+        DADA_ADSP_BOOT_REPLY boot_rep;
+        DWORD bret = 0;
+        if (!DeviceIoControl(dev, DADA_SENSORS_BOOT_ADSP_IOCTL, NULL, 0, &boot_rep, sizeof(boot_rep), &bret, NULL) ||
+            bret < sizeof(boot_rep)) {
+            puts_raw("{\"error\":\"boot_adsp_ioctl_failed\",\"win32Error\":");
+            put_u64(GetLastError());
+            puts_raw("}\n");
+            CloseHandle(dev);
+            ExitProcess(3);
+        }
+        puts_raw("{\"adspBoot\":{\"step\":"); put_u64(boot_rep.Step);
+        puts_raw(",\"ntStatus\":\""); put_hex64((ds_u32)boot_rep.NtStatus, 8);
+        puts_raw("\",\"scmRet\":"); put_i32(boot_rep.ScmRet);
+        puts_raw(",\"scmRes0\":\""); put_hex64(boot_rep.ScmRes0, 16);
+        puts_raw("\",\"waitqSleeps\":"); put_u64(boot_rep.WaitqSleeps);
+        puts_raw(",\"interruptedRetries\":"); put_u64(boot_rep.InterruptedRetries);
+        puts_raw(",\"dtbCrc32\":\""); put_hex64(boot_rep.DtbCrc32, 8);
+        puts_raw("\",\"adspCrc32\":\""); put_hex64(boot_rep.AdspCrc32, 8);
+        puts_raw("\"}}\n");
+        if (boot_rep.NtStatus < 0) {
+            CloseHandle(dev);
+            ExitProcess(4);
+        }
     }
 
     if (poll_seconds > 0) {
