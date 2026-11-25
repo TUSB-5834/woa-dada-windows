@@ -61,9 +61,22 @@ int DadaSeeMeasurement(DADA_SEE_PB payload, ds_u32 format, ds_u32 count, int req
         if (tag == 1 && data.At) {
             size_t bytes = (size_t)(data.End - data.At);
             if (format == DADA_SEE_FORMAT_LIGHT) {
-                /* Xiaomi 15 ambient_light (sns_ambient_light.proto) emits 1..3 floats with lux at [0].
-                 * Reject 64-byte calibration/gain echo frames (16 floats). */
-                if (bytes >= 4 && bytes <= 16 && !(bytes & 3u)) {
+                /* Xiaomi 15 sns_tcs3720_fb (tcs3720_generate_als_response) emits 16-float (64-byte)
+                 * msg_id=1025 events with [0]=lux, [1]=lux/scale, [2]=current_bk, [3]=boled_lux,
+                 * [4..7]=scale_ch0..3, [8..10]=raw C/R/G. Also accept standard 1..4 float ALS events.
+                 * Ignore only pre-BACKLIGHT=0 BOLED-gated zero placeholders (64B with current_bk!=0 and lux==0). */
+                if (bytes >= 4 && bytes <= 64 && !(bytes & 3u)) {
+                    if (bytes == 64) {
+                        ds_u32 lux_bits = 0, bk_bits = 0, boled_bits = 0;
+                        ds_memcpy(&lux_bits, data.At, 4);
+                        ds_memcpy(&bk_bits, data.At + 8, 4);
+                        ds_memcpy(&boled_bits, data.At + 12, 4);
+                        if ((bk_bits & 0x7fffffffu) != 0 &&
+                            (lux_bits & 0x7fffffffu) == 0 &&
+                            (boled_bits & 0x7fffffffu) == 0) {
+                            return 0;
+                        }
+                    }
                     ds_memcpy(m->Bits, data.At, 4);
                     m->Count = 1;
                 } else {
@@ -137,6 +150,24 @@ void DadaSeeApplyAxisSign(ds_i32 *xyz, ds_u32 sign_mask) {
     if (sign_mask & 1u) xyz[0] = -xyz[0];
     if (sign_mask & 2u) xyz[1] = -xyz[1];
     if (sign_mask & 4u) xyz[2] = -xyz[2];
+}
+
+ds_u32 DadaSeeEncodeOemBacklight(ds_u32 backlight, ds_u8 *out, ds_u32 cap) {
+    /* Xiaomi 15 sns_oem_config: tag 1 (0x08) = config_type (5 = BACKLIGHT), tag 9 (0x48) = backlight varint. */
+    ds_u8 tmp[8];
+    ds_u32 n = 0;
+    tmp[n++] = 0x08u;
+    tmp[n++] = (ds_u8)DADA_SEE_OEM_CONFIG_BACKLIGHT;
+    tmp[n++] = 0x48u;
+    do {
+        ds_u8 b = (ds_u8)(backlight & 0x7fu);
+        backlight >>= 7;
+        if (backlight) b |= 0x80u;
+        tmp[n++] = b;
+    } while (backlight);
+    if (!out || cap < n) return 0;
+    ds_memcpy(out, tmp, n);
+    return n;
 }
 
 ds_u64 DadaFastrpcEncodePageAddr(ds_u64 phys_addr, ds_u32 page_offset) {

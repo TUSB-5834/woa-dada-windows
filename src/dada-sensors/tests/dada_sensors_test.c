@@ -258,17 +258,44 @@ static void test_fastrpc_and_proto(void) {
     const ds_u32 p5[3] = { 0x00000000u, 0x00000000u, 0x411b5c29u };
     assert(DadaSeeSimpleOrientationFromAccel(p5) == 4);
 
-    /* 3. Ambient light decoding: accept 2-float sns_ambient_light_event (lux=125.5f, raw=400.0f),
-     *    and reject 64-byte calibration echo frames! */
-    /* 125.5f = 0x42fb0000, 400.0f = 0x43c80000; tag 1 len 8, tag 2 varint 3 (HIGH accuracy) */
+    /* 3. Ambient light decoding & Xiaomi 15 sns_tcs3720_fb 64-byte ALS / OEM_CONFIG protocol:
+     *    - Accept standard 2-float sns_ambient_light_event (lux=125.5f, raw=400.0f).
+     *    - Reject pre-BACKLIGHT=0 BOLED-gated zero placeholder (64B: [0.0f, 0.0f, 255.0f, 0.0f, ...]).
+     *    - Accept post-BACKLIGHT=0 64-byte hardware ALS events (both lit 185.5f lux and dark 0.0f lux).
+     *    - Verify DadaSeeEncodeOemBacklight(0) encodes exact Xiaomi 15 sns_oem_config bytes 08 05 48 00. */
     const ds_u8 light_ok[] = { 0x0a, 0x08, 0x00, 0x00, 0xfb, 0x42, 0x00, 0x00, 0xc8, 0x43, 0x10, 0x03 };
     DADA_SEE_MEASUREMENT m;
     assert(DadaSeeMeasurement((DADA_SEE_PB){ light_ok, light_ok + sizeof(light_ok) }, DADA_SEE_FORMAT_LIGHT, 1, 1, &m) == 1);
     assert(DadaSeeScaled(m.Bits[0], 65536000u, 1000000000u) == 125500); /* 125.5 lux in millilux */
 
-    ds_u8 cal_echo[68] = { 0x0a, 0x40 };
-    cal_echo[66] = 0x10; cal_echo[67] = 0x03;
-    assert(DadaSeeMeasurement((DADA_SEE_PB){ cal_echo, cal_echo + sizeof(cal_echo) }, DADA_SEE_FORMAT_LIGHT, 1, 1, &m) == 0);
+    /* Pre-BACKLIGHT=0 gated frame: float[0]=0.0f, float[2]=255.0f (0x437f0000), float[3]=0.0f, float[4]=1.001672f */
+    ds_u8 boled_gated[68] = { 0x0a, 0x40 };
+    const ds_u32 bk_255 = 0x437f0000u, scale_ch0 = 0x3f8036caU;
+    memcpy(boled_gated + 2 + 8, &bk_255, 4);
+    memcpy(boled_gated + 2 + 16, &scale_ch0, 4);
+    boled_gated[66] = 0x10; boled_gated[67] = 0x03;
+    assert(DadaSeeMeasurement((DADA_SEE_PB){ boled_gated, boled_gated + sizeof(boled_gated) }, DADA_SEE_FORMAT_LIGHT, 1, 1, &m) == 0);
+
+    /* Post-BACKLIGHT=0 hardware ALS frame in dark room: float[0]=0.0f, float[2]=0.0f */
+    ds_u8 tcs_dark[68] = { 0x0a, 0x40 };
+    memcpy(tcs_dark + 2 + 16, &scale_ch0, 4);
+    tcs_dark[66] = 0x10; tcs_dark[67] = 0x03;
+    assert(DadaSeeMeasurement((DADA_SEE_PB){ tcs_dark, tcs_dark + sizeof(tcs_dark) }, DADA_SEE_FORMAT_LIGHT, 1, 1, &m) == 1);
+    assert(DadaSeeScaled(m.Bits[0], 65536000u, 1000000000u) == 0);
+
+    /* Post-BACKLIGHT=0 hardware ALS frame in lit room: float[0]=185.5f (0x43398000), float[2]=0.0f */
+    ds_u8 tcs_lit[68] = { 0x0a, 0x40 };
+    const ds_u32 lux_185_5 = 0x43398000u;
+    memcpy(tcs_lit + 2 + 0, &lux_185_5, 4);
+    memcpy(tcs_lit + 2 + 4, &lux_185_5, 4);
+    memcpy(tcs_lit + 2 + 16, &scale_ch0, 4);
+    tcs_lit[66] = 0x10; tcs_lit[67] = 0x03;
+    assert(DadaSeeMeasurement((DADA_SEE_PB){ tcs_lit, tcs_lit + sizeof(tcs_lit) }, DADA_SEE_FORMAT_LIGHT, 1, 1, &m) == 1);
+    assert(DadaSeeScaled(m.Bits[0], 65536000u, 1000000000u) == 185500);
+
+    ds_u8 oem_buf[8] = { 0 };
+    assert(DadaSeeEncodeOemBacklight(0u, oem_buf, sizeof(oem_buf)) == 4u);
+    assert(oem_buf[0] == 0x08u && oem_buf[1] == 0x05u && oem_buf[2] == 0x48u && oem_buf[3] == 0x00u);
 
     /* 4. Unit quaternion validation (identity [0, 0, 0, 1.0f]). */
     const ds_u32 quat_in[4] = { 0, 0, 0, 0x3f800000u };

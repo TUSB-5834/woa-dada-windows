@@ -17,13 +17,18 @@ typedef struct {
 
 enum {
     DADA_SEE_FORMAT_FLOATS = 0,      /* Packed float vector + status varint */
-    DADA_SEE_FORMAT_LIGHT = 1,       /* Standard sns_std_sensor_event for ambient_light (1..3 floats; [0]=lux) */
+    DADA_SEE_FORMAT_LIGHT = 1,       /* Xiaomi 15 ambient_light (1..16 floats; [0]=lux, 16-float [2]=current_bk) */
     DADA_SEE_FORMAT_GRAVITY = 2      /* sns_gravity_event: tag 1 gravity[3] + tag 2 lin_accel[3] + tag 3 status */
 };
+
+/* Xiaomi 15 (dada) sns_tcs3720_fb OEM configuration protocol (adsp.b33 sns_oem_config_fields @ 0xb21053a0). */
+#define DADA_SEE_MSGID_OEM_CONFIG     2048u
+#define DADA_SEE_OEM_CONFIG_BACKLIGHT 5u
 
 int DadaSeeVar(DADA_SEE_PB *p, ds_u64 *v);
 int DadaSeeField(DADA_SEE_PB *p, ds_u32 *tag, DADA_SEE_PB *data, ds_u64 *value);
 int DadaSeeMeasurement(DADA_SEE_PB payload, ds_u32 format, ds_u32 count, int required, DADA_SEE_MEASUREMENT *m);
+ds_u32 DadaSeeEncodeOemBacklight(ds_u32 backlight, ds_u8 *out, ds_u32 cap);
 ds_i32 DadaSeeScaled(ds_u32 bits, ds_u32 scale, ds_u32 limit);
 int DadaSeeQuaternion(const ds_u32 *bits, ds_i32 *q);
 ds_i32 DadaSeeSimpleOrientationFromAccel(const ds_u32 *bits);

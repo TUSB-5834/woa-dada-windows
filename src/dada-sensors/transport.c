@@ -129,7 +129,8 @@ static struct {
     ULONG SeePacketsRx;
 
     ULONG AxisSignMask;
-    SEE_SENSOR_STATE Sensors[12];
+    ULONGLONG AlsOemReadyAt;
+    SEE_SENSOR_STATE Sensors[13];
     SEE_SAMPLE_SLOT Samples[DadaSensorCount];
     SEE_SAMPLE_SLOT ActivityAlt;
     volatile LONG64 Demands[DadaSensorCount];
@@ -369,27 +370,36 @@ static VOID EventActivity(ULONG kind, ULONG id, DADA_SEE_PB payload) {
     PublishScalar(kind == DadaSensorCount ? &gBus.ActivityAlt : &gBus.Samples[kind], (LONG)(state & 0xffu), STATUS_SUCCESS);
 }
 
-static const SEE_TYPE_SPEC kSensorSpecs[12] = {
-    { "ambient_light", DadaLight,                  514, EventLight },
-    { "accel",         DadaSimpleOrientation,      513, EventSimpleOrientationAndAccel },
-    { "gyro",          DadaGyro,                   513, EventGyro },
-    { "rotv",          DadaRotation,               513, EventQuaternion },
-    { "gravity",       DadaGravity,                513, EventGravity },
-    { "mag",           DadaMagnetometer,           513, EventMagnetometer },
-    { "game_rv",       DadaRelativeOrientation,    513, EventQuaternion },
-    { "geomag_rv",     DadaGeomagneticOrientation, 513, EventQuaternion },
-    { "proximity",     DadaProximity,              514, EventProximity },
-    { "pedometer",     DadaPedometer,              514, EventPedometer },
-    { "motion_detect", DadaActivity,               514, EventActivity },
-    { "ar",            DadaSensorCount,            514, EventActivity }
+static VOID EventIgnore(ULONG kind, ULONG id, DADA_SEE_PB payload) {
+    UNREFERENCED_PARAMETER(kind);
+    UNREFERENCED_PARAMETER(id);
+    UNREFERENCED_PARAMETER(payload);
+}
+
+static const SEE_TYPE_SPEC kSensorSpecs[13] = {
+    { "ambient_light",          DadaLight,                  514,                        EventLight },
+    { "accel",                  DadaSimpleOrientation,      513,                        EventSimpleOrientationAndAccel },
+    { "gyro",                   DadaGyro,                   513,                        EventGyro },
+    { "rotv",                   DadaRotation,               513,                        EventQuaternion },
+    { "gravity",                DadaGravity,                513,                        EventGravity },
+    { "mag",                    DadaMagnetometer,           513,                        EventMagnetometer },
+    { "game_rv",                DadaRelativeOrientation,    513,                        EventQuaternion },
+    { "geomag_rv",              DadaGeomagneticOrientation, 513,                        EventQuaternion },
+    { "proximity",              DadaProximity,              514,                        EventProximity },
+    { "pedometer",              DadaPedometer,              514,                        EventPedometer },
+    { "motion_detect",          DadaActivity,               514,                        EventActivity },
+    { "ar",                     DadaSensorCount,            514,                        EventActivity },
+    { "ambient_light_raw",      DadaSensorCount,            DADA_SEE_MSGID_OEM_CONFIG,  EventIgnore }
 };
-#define SEE_AR_INDEX 11u
+#define SEE_AR_INDEX      11u
+#define SEE_ALS_OEM_INDEX 12u
 
 static const CHAR *SeeSensorName(ULONG idx) {
     return (idx == 10u && gBus.Sensors[idx].Alternate) ? "amd" : kSensorSpecs[idx].Name;
 }
 
 static VOID SeeSetSlotState(ULONG idx, NTSTATUS status) {
+    if (idx == SEE_ALS_OEM_INDEX) return;
     PublishScalar(idx == SEE_AR_INDEX ? &gBus.ActivityAlt : &gBus.Samples[kSensorSpecs[idx].SampleKind], 0, status);
     if (idx == 1u) PublishScalar(&gBus.Samples[DadaAccel], 0, status);
     if (idx == 4u) PublishScalar(&gBus.Samples[DadaLinearAccel], 0, status);
@@ -397,6 +407,7 @@ static VOID SeeSetSlotState(ULONG idx, NTSTATUS status) {
 
 static VOID SeeResetAll(NTSTATUS status) {
     RtlZeroMemory(gBus.Sensors, sizeof(gBus.Sensors));
+    gBus.AlsOemReadyAt = 0;
     for (ULONG i = 0; i < DadaSensorCount; i++) PublishScalar(&gBus.Samples[i], 0, status);
     PublishScalar(&gBus.ActivityAlt, 0, status);
 }
@@ -502,31 +513,65 @@ static VOID SeePoll(VOID) {
             static const ULONGLONG kLookupUid[2] = { 0xababababababababULL, 0xababababababababULL };
             UCHAR body[32];
             UCHAR n = (UCHAR)strlen(SeeSensorName(i));
+            UCHAR req_len = (i == SEE_ALS_OEM_INDEX) ? (UCHAR)(n + 4) : (UCHAR)(n + 6);
             body[0] = 10; body[1] = n;
             RtlCopyMemory(body + 2, SeeSensorName(i), n);
             body[n + 2] = 16; body[n + 3] = 1;
             body[n + 4] = 24; body[n + 5] = 1;
-            if (SeeSendRequest(kLookupUid, 512, body, (UCHAR)(n + 6))) st->Stage = 1;
+            if (SeeSendRequest(kLookupUid, 512, body, req_len)) st->Stage = 1;
         } else {
             ULONGLONG now = KeQueryInterruptTime();
             BOOLEAN raw_accel = (i == 1u) && SeeSensorActive(DadaAccel, now);
             BOOLEAN active = raw_accel ||
-                (i == SEE_AR_INDEX ? SeeSensorActive(DadaActivity, now) : SeeSensorActive(kSensorSpecs[i].SampleKind, now)) ||
+                (i == SEE_AR_INDEX ? SeeSensorActive(DadaActivity, now)
+                 : i == SEE_ALS_OEM_INDEX ? (SeeSensorActive(DadaLight, now) || SeeSensorActive(DadaProximity, now))
+                 : SeeSensorActive(kSensorSpecs[i].SampleKind, now)) ||
                 (i == 4u && SeeSensorActive(DadaLinearAccel, now));
             UCHAR rate = (UCHAR)((i >= 5u || i == 3u) ? 2u : (i == 1u && !raw_accel) ? 0u : 1u);
-            if (active && (st->Stage == 2u || (st->Stage == 3u && st->Rate != rate))) {
+            if (active && (st->Stage == 2u || (st->Stage == 3u && kSensorSpecs[i].RequestId == 513u && st->Rate != rate))) {
+                if (i == 0u || i == 8u) {
+                    /* Xiaomi 15 sns_tcs3720_fb shares one instance across ALS and proximity, initializes
+                     * current_bk=255 (which disables TCS3720 internal VSync 0xb1[3] on first DRI IRQ), and
+                     * uses a 100 ms power-rail warmup timer. Send OEM_CONFIG BACKLIGHT=0 on ambient_light_raw
+                     * (sensor_type=3) first and wait 150 ms before enabling ambient_light or proximity. */
+                    UCHAR oem_stage = gBus.Sensors[SEE_ALS_OEM_INDEX].Stage;
+                    if (oem_stage < 3u) {
+                        continue;
+                    }
+                    if (oem_stage == 3u && now < gBus.AlsOemReadyAt) {
+                        if (gBus.SeeDue > gBus.AlsOemReadyAt) gBus.SeeDue = gBus.AlsOemReadyAt;
+                        continue;
+                    }
+                }
                 static const UCHAR kRates[3][5] = {
                     { 13, 0, 0, 16, 65 }, /* 9.0 Hz  */
                     { 13, 0, 0, 72, 66 }, /* 50.0 Hz */
                     { 13, 0, 0, 32, 65 }  /* 10.0 Hz */
                 };
-                BOOLEAN continuous = kSensorSpecs[i].RequestId == 513u;
-                if (SeeSendRequest(st->Suid, kSensorSpecs[i].RequestId, continuous ? kRates[rate] : NULL, continuous ? 5 : 0)) {
+                UCHAR oem_body[8];
+                ULONG req_id = kSensorSpecs[i].RequestId;
+                const UCHAR *body = NULL;
+                UCHAR body_len = 0;
+                if (req_id == 513u) {
+                    body = kRates[rate];
+                    body_len = 5u;
+                } else if (req_id == DADA_SEE_MSGID_OEM_CONFIG) {
+                    body_len = (UCHAR)DadaSeeEncodeOemBacklight(0u, oem_body, sizeof(oem_body));
+                    body = oem_body;
+                }
+                if (SeeSendRequest(st->Suid, req_id, body, body_len)) {
                     st->Stage = 3u;
                     st->Rate = rate;
+                    if (i == SEE_ALS_OEM_INDEX) {
+                        gBus.AlsOemReadyAt = now + 1500000ULL; /* 150 ms > 100 ms TCS3720 rail settle */
+                        if (gBus.SeeDue > gBus.AlsOemReadyAt) gBus.SeeDue = gBus.AlsOemReadyAt;
+                    }
                 }
-            } else if (st->Stage == 3u && !active && SeeSendRequest(st->Suid, 10u, NULL, 0)) {
+            } else if (st->Stage == 3u && !active &&
+                       (i != SEE_ALS_OEM_INDEX || (gBus.Sensors[0].Stage != 3u && gBus.Sensors[8].Stage != 3u)) &&
+                       SeeSendRequest(st->Suid, 10u, NULL, 0)) {
                 st->Stage = 2u;
+                if (i == SEE_ALS_OEM_INDEX) gBus.AlsOemReadyAt = 0;
                 SeeSetSlotState(i, STATUS_DEVICE_NOT_READY);
             }
         }
