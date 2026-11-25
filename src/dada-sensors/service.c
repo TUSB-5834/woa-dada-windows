@@ -582,6 +582,21 @@ static DWORD WINAPI ListenerThread(PVOID param) {
     return 0;
 }
 
+static void BootAdspIfNeeded(HANDLE dev) {
+    DADA_ADSP_BOOT_REPLY rep;
+    memset(&rep, 0, sizeof(rep));
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof(ov));
+    ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!ov.hEvent) return;
+    DWORD returned = 0;
+    BOOL ok = DeviceIoControl(dev, DADA_SENSORS_BOOT_ADSP_IOCTL, NULL, 0, &rep, sizeof(rep), &returned, &ov);
+    if (!ok && GetLastError() == ERROR_IO_PENDING) {
+        GetOverlappedResult(dev, &ov, &returned, TRUE);
+    }
+    CloseHandle(ov.hEvent);
+}
+
 static void RunDaemonLoop(void) {
     static WIN_VFS_STATE vfs;
     memset(&vfs, 0, sizeof(vfs));
@@ -615,6 +630,7 @@ static void RunDaemonLoop(void) {
             WaitForSingleObject(gStopEvent, 1000);
             continue;
         }
+        BootAdspIfNeeded(dev);
         ULONG pid = GetCurrentProcessId();
         RPC_SPAN attach_span = { (UCHAR *)&pid, sizeof(pid) };
         LONG err = RpcInvoke(dev, 1u, 0x00010000u, &attach_span, 1);
