@@ -1,0 +1,717 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#include <windows.h>
+#include <winioctl.h>
+#include <string.h>
+#include "abi.h"
+#include "vfs_core.h"
+
+/* Freestanding C17 Win32 service + console daemon for Xiaomi 15 ADSP FastRPC sensor VFS.
+ * Serves read-only sensor configs from %ProgramData%\Dada\Sensors\ro and confines all
+ * DSP registry writes (/mnt/vendor/persist/sensors, /persist/sensors) to %ProgramData%\Dada\Sensors\rw. */
+
+typedef struct {
+    int Used;
+    int IsSynthetic;
+    const char *SynthData;
+    ds_u32 SynthLen;
+    ds_u32 SynthPos;
+    ds_u32 SynthStatSize;
+    HANDLE Handle;
+} WIN_FILE_SLOT;
+
+typedef struct {
+    int Used;
+    HANDLE Find;
+    WIN32_FIND_DATAW Entry;
+    int Valid;
+} WIN_DIR_SLOT;
+
+typedef struct {
+    WCHAR RoRoot[MAX_PATH];
+    WCHAR RwRoot[MAX_PATH];
+    WIN_FILE_SLOT Files[DADA_VFS_MAX_FILES];
+    WIN_DIR_SLOT Dirs[DADA_VFS_MAX_DIRS];
+} WIN_VFS_STATE;
+
+static HANDLE gStopEvent = NULL;
+static HANDLE gDeviceHandle = INVALID_HANDLE_VALUE;
+static SERVICE_STATUS_HANDLE gSvcStatusHandle = NULL;
+static SERVICE_STATUS gSvcStatus = { SERVICE_WIN32_OWN_PROCESS, 0, 0, 0, 0, 0, 0 };
+
+static size_t c_strlen(const char *s) {
+    size_t n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+static size_t w_strlen(const WCHAR *s) {
+    size_t n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+static int w_equals(const WCHAR *a, const WCHAR *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+
+static int build_win_path(const WCHAR *root, const char *rel, WCHAR *out, size_t cap) {
+    size_t rlen = w_strlen(root);
+    if (rlen + 2 >= cap) return DADA_VFS_ERANGE;
+    for (size_t i = 0; i < rlen; i++) out[i] = root[i];
+    size_t pos = rlen;
+    if (rel[0] != '\0') {
+        if (pos > 0 && out[pos - 1] != L'\\') out[pos++] = L'\\';
+        for (size_t i = 0; rel[i] != '\0'; i++) {
+            if (pos + 1 >= cap) return DADA_VFS_ERANGE;
+            out[pos++] = rel[i] == '/' ? L'\\' : (WCHAR)(unsigned char)rel[i];
+        }
+    }
+    out[pos] = 0;
+    return DADA_VFS_OK;
+}
+
+static void ensure_parent_dirs(const WCHAR *full_path) {
+    WCHAR tmp[MAX_PATH];
+    size_t n = w_strlen(full_path);
+    if (n >= MAX_PATH) return;
+    for (size_t i = 0; i <= n; i++) tmp[i] = full_path[i];
+    for (size_t i = 3; i < n; i++) {
+        if (tmp[i] == L'\\') {
+            tmp[i] = 0;
+            CreateDirectoryW(tmp, NULL);
+            tmp[i] = L'\\';
+        }
+    }
+}
+
+static void ensure_dir_tree(const WCHAR *dir_path) {
+    WCHAR tmp[MAX_PATH];
+    size_t n = w_strlen(dir_path);
+    if (n + 2 >= MAX_PATH) return;
+    for (size_t i = 0; i < n; i++) tmp[i] = dir_path[i];
+    tmp[n] = L'\\';
+    tmp[n + 1] = L'x';
+    tmp[n + 2] = 0;
+    ensure_parent_dirs(tmp);
+}
+
+static int copy_seed_if_missing(const WCHAR *ro_seed, const WCHAR *rw_target) {
+    if (GetFileAttributesW(rw_target) != INVALID_FILE_ATTRIBUTES) return 1;
+    DWORD attr = GetFileAttributesW(ro_seed);
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) return 0;
+    ensure_parent_dirs(rw_target);
+    return CopyFileW(ro_seed, rw_target, TRUE) != FALSE;
+}
+
+static int win_open(void *cookie, const char *dsp_path, const char *mode, ds_u32 *fd_out) {
+    WIN_VFS_STATE *st = (WIN_VFS_STATE *)cookie;
+    if (!mode || !mode[0]) return DADA_VFS_EINVAL;
+    int plus = 0;
+    for (size_t i = 0; mode[i]; i++) if (mode[i] == '+') plus = 1;
+    int write_req = (mode[0] == 'w' || mode[0] == 'a' || plus);
+
+    DADA_VFS_RESOLVED res;
+    int rc = DadaVfsResolvePath(dsp_path, write_req, &res);
+    if (rc != DADA_VFS_OK) return rc;
+
+    ds_u32 slot = 0;
+    for (ds_u32 i = 1; i < DADA_VFS_MAX_FILES; i++) {
+        if (!st->Files[i].Used) { slot = i; break; }
+    }
+    if (!slot) return DADA_VFS_EMFILE;
+
+    WCHAR full[MAX_PATH];
+    if (res.Domain == DADA_VFS_DOMAIN_RW) {
+        if (build_win_path(st->RwRoot, res.RelPath, full, MAX_PATH) != DADA_VFS_OK) return DADA_VFS_ERANGE;
+        if (mode[0] == 'r') {
+            /* Seed from ro/mnt/vendor/<RelPath> if not yet written to rw/. */
+            WCHAR seed_rel[MAX_PATH + 16];
+            char ro_rel[DADA_VFS_MAX_PATH];
+            const char *pfx = "mnt/vendor/";
+            size_t pl = c_strlen(pfx), rl = c_strlen(res.RelPath);
+            if (pl + rl < sizeof(ro_rel)) {
+                memcpy(ro_rel, pfx, pl);
+                memcpy(ro_rel + pl, res.RelPath, rl + 1);
+                if (build_win_path(st->RoRoot, ro_rel, seed_rel, MAX_PATH) == DADA_VFS_OK) {
+                    if (plus) copy_seed_if_missing(seed_rel, full);
+                    else if (GetFileAttributesW(full) == INVALID_FILE_ATTRIBUTES &&
+                             GetFileAttributesW(seed_rel) != INVALID_FILE_ATTRIBUTES) {
+                        for (size_t i = 0; i <= w_strlen(seed_rel); i++) full[i] = seed_rel[i];
+                    }
+                }
+            }
+        } else {
+            ensure_parent_dirs(full);
+        }
+    } else {
+        if (build_win_path(st->RoRoot, res.RelPath, full, MAX_PATH) != DADA_VFS_OK) return DADA_VFS_ERANGE;
+        if (res.Domain == DADA_VFS_DOMAIN_SYS && GetFileAttributesW(full) == INVALID_FILE_ATTRIBUTES) {
+            const char *synth = NULL;
+            ds_u32 slen = 0, sstat = 0;
+            if (DadaVfsLookupSyntheticSysfs(res.RelPath, &synth, &slen, &sstat) == DADA_VFS_OK) {
+                st->Files[slot].Used = 1;
+                st->Files[slot].IsSynthetic = 1;
+                st->Files[slot].SynthData = synth;
+                st->Files[slot].SynthLen = slen;
+                st->Files[slot].SynthPos = 0;
+                st->Files[slot].SynthStatSize = sstat;
+                st->Files[slot].Handle = INVALID_HANDLE_VALUE;
+                *fd_out = slot;
+                return DADA_VFS_OK;
+            }
+        }
+    }
+
+    DWORD access = GENERIC_READ;
+    DWORD disp = OPEN_EXISTING;
+    if (mode[0] == 'r') {
+        access = plus ? (GENERIC_READ | GENERIC_WRITE) : GENERIC_READ;
+        disp = OPEN_EXISTING;
+    } else if (mode[0] == 'w') {
+        access = plus ? (GENERIC_READ | GENERIC_WRITE) : GENERIC_WRITE;
+        disp = CREATE_ALWAYS;
+    } else if (mode[0] == 'a') {
+        access = plus ? (GENERIC_READ | GENERIC_WRITE) : GENERIC_WRITE;
+        disp = OPEN_ALWAYS;
+    } else {
+        return DADA_VFS_EINVAL;
+    }
+
+    HANDLE h = CreateFileW(full, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, disp, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? DADA_VFS_ENOENT : DADA_VFS_EACCES;
+    }
+    if (mode[0] == 'a') {
+        LARGE_INTEGER zero = { .QuadPart = 0 };
+        SetFilePointerEx(h, zero, NULL, FILE_END);
+    }
+    st->Files[slot].Used = 1;
+    st->Files[slot].IsSynthetic = 0;
+    st->Files[slot].Handle = h;
+    *fd_out = slot;
+    return DADA_VFS_OK;
+}
+
+static int win_close(void *cookie, ds_u32 fd) {
+    WIN_VFS_STATE *st = (WIN_VFS_STATE *)cookie;
+    if (!fd || fd >= DADA_VFS_MAX_FILES || !st->Files[fd].Used) return DADA_VFS_EBADF;
+    if (!st->Files[fd].IsSynthetic && st->Files[fd].Handle != INVALID_HANDLE_VALUE) {
+        CloseHandle(st->Files[fd].Handle);
+    }
+    memset(&st->Files[fd], 0, sizeof(st->Files[fd]));
+    st->Files[fd].Handle = INVALID_HANDLE_VALUE;
+    return DADA_VFS_OK;
+}
+
+static int win_flush(void *cookie, ds_u32 fd) {
+    WIN_VFS_STATE *st = (WIN_VFS_STATE *)cookie;
+    if (!fd || fd >= DADA_VFS_MAX_FILES || !st->Files[fd].Used) return DADA_VFS_EBADF;
+    if (!st->Files[fd].IsSynthetic) FlushFileBuffers(st->Files[fd].Handle);
+    return DADA_VFS_OK;
+}
+
+static int win_read(void *cookie, ds_u32 fd, ds_u8 *buf, ds_u32 len, ds_u32 *read_out, ds_u32 *eof_out) {
+    WIN_VFS_STATE *st = (WIN_VFS_STATE *)cookie;
+    if (!fd || fd >= DADA_VFS_MAX_FILES || !st->Files[fd].Used) return DADA_VFS_EBADF;
+    WIN_FILE_SLOT *f = &st->Files[fd];
+    if (f->IsSynthetic) {
+        ds_u32 rem = f->SynthPos < f->SynthLen ? (f->SynthLen - f->SynthPos) : 0;
+        ds_u32 n = len < rem ? len : rem;
+        if (n) memcpy(buf, f->SynthData + f->SynthPos, n);
+        f->SynthPos += n;
+        *read_out = n;
+        *eof_out = f->SynthPos >= f->SynthLen ? 1u : 0u;
+        return DADA_VFS_OK;
+    }
+    DWORD got = 0;
+    if (!ReadFile(f->Handle, buf, len, &got, NULL)) return DADA_VFS_EIO;
+    *read_out = got;
+    *eof_out = (len > 0 && got < len) ? 1u : 0u;
+    return DADA_VFS_OK;
+}
+
+static int win_write(void *cookie, ds_u32 fd, const ds_u8 *buf, ds_u32 len, ds_u32 *written_out) {
+    WIN_VFS_STATE *st = (WIN_VFS_STATE *)cookie;
+    if (!fd || fd >= DADA_VFS_MAX_FILES || !st->Files[fd].Used) return DADA_VFS_EBADF;
+    WIN_FILE_SLOT *f = &st->Files[fd];
+    if (f->IsSynthetic) return DADA_VFS_EROFS;
+    DWORD done = 0;
+    if (!WriteFile(f->Handle, buf, len, &done, NULL)) return DADA_VFS_EIO;
+    *written_out = done;
+    return DADA_VFS_OK;
+}
+
+static int win_seek(void *cookie, ds_u32 fd, ds_i64 offset, int whence) {
+    WIN_VFS_STATE *st = (WIN_VFS_STATE *)cookie;
+    if (!fd || fd >= DADA_VFS_MAX_FILES || !st->Files[fd].Used) return DADA_VFS_EBADF;
+    WIN_FILE_SLOT *f = &st->Files[fd];
+    if (f->IsSynthetic) {
+        ds_i64 base = whence == 0 ? 0 : whence == 1 ? (ds_i64)f->SynthPos : (ds_i64)f->SynthLen;
+        ds_i64 next = base + offset;
+        if (next < 0 || next > 0x7fffffffLL) return DADA_VFS_EINVAL;
+        f->SynthPos = (ds_u32)next;
+        return DADA_VFS_OK;
+    }
+    DWORD move = whence == 0 ? FILE_BEGIN : whence == 1 ? FILE_CURRENT : whence == 2 ? FILE_END : 0xffffffffu;
+    if (move == 0xffffffffu) return DADA_VFS_EINVAL;
+    LARGE_INTEGER dist;
+    dist.QuadPart = offset;
+    return SetFilePointerEx(f->Handle, dist, NULL, move) ? DADA_VFS_OK : DADA_VFS_EINVAL;
+}
+
+static int win_tell(void *cookie, ds_u32 fd, ds_i64 *pos_out) {
+    WIN_VFS_STATE *st = (WIN_VFS_STATE *)cookie;
+    if (!fd || fd >= DADA_VFS_MAX_FILES || !st->Files[fd].Used) return DADA_VFS_EBADF;
+    WIN_FILE_SLOT *f = &st->Files[fd];
+    if (f->IsSynthetic) { *pos_out = f->SynthPos; return DADA_VFS_OK; }
+    LARGE_INTEGER zero = { .QuadPart = 0 }, cur = { .QuadPart = 0 };
+    if (!SetFilePointerEx(f->Handle, zero, &cur, FILE_CURRENT)) return DADA_VFS_EIO;
+    *pos_out = cur.QuadPart;
+    return DADA_VFS_OK;
+}
+
+static int win_size(void *cookie, ds_u32 fd, ds_u64 *size_out) {
+    WIN_VFS_STATE *st = (WIN_VFS_STATE *)cookie;
+    if (!fd || fd >= DADA_VFS_MAX_FILES || !st->Files[fd].Used) return DADA_VFS_EBADF;
+    WIN_FILE_SLOT *f = &st->Files[fd];
+    if (f->IsSynthetic) { *size_out = f->SynthLen; return DADA_VFS_OK; }
+    LARGE_INTEGER sz = { .QuadPart = 0 };
+    if (!GetFileSizeEx(f->Handle, &sz)) return DADA_VFS_EIO;
+    *size_out = (ds_u64)sz.QuadPart;
+    return DADA_VFS_OK;
+}
+
+static int resolve_existing_win_path(WIN_VFS_STATE *st, const DADA_VFS_RESOLVED *res, WCHAR *full) {
+    if (res->Domain == DADA_VFS_DOMAIN_RW) {
+        if (build_win_path(st->RwRoot, res->RelPath, full, MAX_PATH) != DADA_VFS_OK) return DADA_VFS_ERANGE;
+        if (GetFileAttributesW(full) != INVALID_FILE_ATTRIBUTES) return DADA_VFS_OK;
+        char ro_rel[DADA_VFS_MAX_PATH];
+        const char *pfx = "mnt/vendor/";
+        size_t pl = c_strlen(pfx), rl = c_strlen(res->RelPath);
+        if (pl + rl < sizeof(ro_rel)) {
+            memcpy(ro_rel, pfx, pl);
+            memcpy(ro_rel + pl, res->RelPath, rl + 1);
+            WCHAR seed[MAX_PATH];
+            if (build_win_path(st->RoRoot, ro_rel, seed, MAX_PATH) == DADA_VFS_OK &&
+                GetFileAttributesW(seed) != INVALID_FILE_ATTRIBUTES) {
+                for (size_t i = 0; i <= w_strlen(seed); i++) full[i] = seed[i];
+                return DADA_VFS_OK;
+            }
+        }
+        return DADA_VFS_ENOENT;
+    }
+    if (build_win_path(st->RoRoot, res->RelPath, full, MAX_PATH) != DADA_VFS_OK) return DADA_VFS_ERANGE;
+    return GetFileAttributesW(full) != INVALID_FILE_ATTRIBUTES ? DADA_VFS_OK : DADA_VFS_ENOENT;
+}
+
+static int win_stat(void *cookie, const char *dsp_path, ds_u32 *mode_out, ds_u64 *size_out, ds_i64 *mtime_out) {
+    WIN_VFS_STATE *st = (WIN_VFS_STATE *)cookie;
+    DADA_VFS_RESOLVED res;
+    int rc = DadaVfsResolvePath(dsp_path, 0, &res);
+    if (rc != DADA_VFS_OK) return rc;
+    WCHAR full[MAX_PATH];
+    if (resolve_existing_win_path(st, &res, full) == DADA_VFS_OK) {
+        WIN32_FILE_ATTRIBUTE_DATA info;
+        if (!GetFileAttributesExW(full, GetFileExInfoStandard, &info)) return DADA_VFS_ENOENT;
+        *mode_out = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 0040755u : 0100644u;
+        *size_out = ((ds_u64)info.nFileSizeHigh << 32) | info.nFileSizeLow;
+        ULARGE_INTEGER ft;
+        ft.LowPart = info.ftLastWriteTime.dwLowDateTime;
+        ft.HighPart = info.ftLastWriteTime.dwHighDateTime;
+        *mtime_out = ft.QuadPart > 116444736000000000ULL
+                     ? (ds_i64)((ft.QuadPart - 116444736000000000ULL) / 10000000ULL) : 0;
+        return DADA_VFS_OK;
+    }
+    if (res.Domain == DADA_VFS_DOMAIN_SYS) {
+        ds_u32 sstat = 0;
+        if (DadaVfsLookupSyntheticSysfs(res.RelPath, NULL, NULL, &sstat) == DADA_VFS_OK) {
+            *mode_out = 0100444u;
+            *size_out = sstat;
+            *mtime_out = 0;
+            return DADA_VFS_OK;
+        }
+    }
+    return DADA_VFS_ENOENT;
+}
+
+static int win_exists(void *cookie, const char *dsp_path, ds_u8 *exists_out) {
+    ds_u32 m = 0; ds_u64 s = 0; ds_i64 t = 0;
+    *exists_out = win_stat(cookie, dsp_path, &m, &s, &t) == DADA_VFS_OK ? 1u : 0u;
+    return DADA_VFS_OK;
+}
+
+static int win_remove(void *cookie, const char *dsp_path) {
+    WIN_VFS_STATE *st = (WIN_VFS_STATE *)cookie;
+    DADA_VFS_RESOLVED res;
+    int rc = DadaVfsResolvePath(dsp_path, 1, &res);
+    if (rc != DADA_VFS_OK) return rc;
+    WCHAR full[MAX_PATH];
+    if (build_win_path(st->RwRoot, res.RelPath, full, MAX_PATH) != DADA_VFS_OK) return DADA_VFS_ERANGE;
+    DWORD attr = GetFileAttributesW(full);
+    if (attr == INVALID_FILE_ATTRIBUTES) return DADA_VFS_OK;
+    if (attr & FILE_ATTRIBUTE_DIRECTORY) return RemoveDirectoryW(full) ? DADA_VFS_OK : DADA_VFS_EIO;
+    return DeleteFileW(full) ? DADA_VFS_OK : DADA_VFS_EIO;
+}
+
+static int win_rename(void *cookie, const char *old_path, const char *new_path) {
+    WIN_VFS_STATE *st = (WIN_VFS_STATE *)cookie;
+    DADA_VFS_RESOLVED r1, r2;
+    int rc = DadaVfsResolvePath(old_path, 1, &r1);
+    if (rc != DADA_VFS_OK) return rc;
+    rc = DadaVfsResolvePath(new_path, 1, &r2);
+    if (rc != DADA_VFS_OK) return rc;
+    WCHAR src[MAX_PATH], dst[MAX_PATH];
+    if (build_win_path(st->RwRoot, r1.RelPath, src, MAX_PATH) != DADA_VFS_OK ||
+        build_win_path(st->RwRoot, r2.RelPath, dst, MAX_PATH) != DADA_VFS_OK) return DADA_VFS_ERANGE;
+    ensure_parent_dirs(dst);
+    return MoveFileExW(src, dst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED) ? DADA_VFS_OK : DADA_VFS_EIO;
+}
+
+static int win_mkdir(void *cookie, const char *dsp_path) {
+    WIN_VFS_STATE *st = (WIN_VFS_STATE *)cookie;
+    DADA_VFS_RESOLVED res;
+    int rc = DadaVfsResolvePath(dsp_path, 1, &res);
+    if (rc != DADA_VFS_OK) return rc;
+    WCHAR full[MAX_PATH];
+    if (build_win_path(st->RwRoot, res.RelPath, full, MAX_PATH) != DADA_VFS_OK) return DADA_VFS_ERANGE;
+    ensure_dir_tree(full);
+    return DADA_VFS_OK;
+}
+
+static int win_opendir(void *cookie, const char *dsp_path, ds_u64 *dir_out) {
+    WIN_VFS_STATE *st = (WIN_VFS_STATE *)cookie;
+    DADA_VFS_RESOLVED res;
+    int rc = DadaVfsResolvePath(dsp_path, 0, &res);
+    if (rc != DADA_VFS_OK) return rc;
+    WCHAR full[MAX_PATH];
+    if (resolve_existing_win_path(st, &res, full) != DADA_VFS_OK) return DADA_VFS_ENOENT;
+    DWORD attr = GetFileAttributesW(full);
+    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) return DADA_VFS_ENOENT;
+
+    size_t n = w_strlen(full);
+    if (n + 3 >= MAX_PATH) return DADA_VFS_ERANGE;
+    if (full[n - 1] != L'\\') full[n++] = L'\\';
+    full[n++] = L'*';
+    full[n] = 0;
+
+    for (ds_u32 i = 0; i < DADA_VFS_MAX_DIRS; i++) {
+        if (!st->Dirs[i].Used) {
+            WIN_DIR_SLOT *d = &st->Dirs[i];
+            d->Find = FindFirstFileW(full, &d->Entry);
+            d->Valid = d->Find != INVALID_HANDLE_VALUE;
+            d->Used = 1;
+            *dir_out = (ds_u64)(i + 1u);
+            return DADA_VFS_OK;
+        }
+    }
+    return DADA_VFS_EMFILE;
+}
+
+static int win_closedir(void *cookie, ds_u64 dh) {
+    WIN_VFS_STATE *st = (WIN_VFS_STATE *)cookie;
+    if (!dh || dh > DADA_VFS_MAX_DIRS || !st->Dirs[dh - 1].Used) return DADA_VFS_EBADF;
+    WIN_DIR_SLOT *d = &st->Dirs[dh - 1];
+    if (d->Find != INVALID_HANDLE_VALUE) FindClose(d->Find);
+    memset(d, 0, sizeof(*d));
+    d->Find = INVALID_HANDLE_VALUE;
+    return DADA_VFS_OK;
+}
+
+static int win_readdir(void *cookie, ds_u64 dh, char *name_out, ds_u32 max_name, int *eof_out) {
+    WIN_VFS_STATE *st = (WIN_VFS_STATE *)cookie;
+    if (!dh || dh > DADA_VFS_MAX_DIRS || !st->Dirs[dh - 1].Used) return DADA_VFS_EBADF;
+    WIN_DIR_SLOT *d = &st->Dirs[dh - 1];
+    while (d->Valid && (w_equals(d->Entry.cFileName, L".") || w_equals(d->Entry.cFileName, L".."))) {
+        d->Valid = FindNextFileW(d->Find, &d->Entry) != FALSE;
+    }
+    if (!d->Valid) {
+        *eof_out = 1;
+        return DADA_VFS_OK;
+    }
+    *eof_out = 0;
+    size_t pos = 0;
+    for (size_t i = 0; d->Entry.cFileName[i] != 0; i++) {
+        if (pos + 1 >= max_name) return DADA_VFS_ERANGE;
+        name_out[pos++] = (char)(d->Entry.cFileName[i] & 0x7f);
+    }
+    name_out[pos] = '\0';
+    d->Valid = FindNextFileW(d->Find, &d->Entry) != FALSE;
+    return DADA_VFS_OK;
+}
+
+static void close_all_vfs(WIN_VFS_STATE *st) {
+    for (ds_u32 i = 1; i < DADA_VFS_MAX_FILES; i++) {
+        if (st->Files[i].Used) win_close(st, i);
+    }
+    for (ds_u32 i = 0; i < DADA_VFS_MAX_DIRS; i++) {
+        if (st->Dirs[i].Used) win_closedir(st, i + 1u);
+    }
+}
+
+/* Recursively seed rw/persist/sensors from ro/mnt/vendor/persist/sensors on first boot if absent. */
+static void seed_persist_tree_recursive(const WCHAR *src_dir, const WCHAR *dst_dir) {
+    DWORD attr = GetFileAttributesW(src_dir);
+    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) return;
+    ensure_dir_tree(dst_dir);
+
+    WCHAR pattern[MAX_PATH];
+    size_t slen = w_strlen(src_dir);
+    if (slen + 3 >= MAX_PATH) return;
+    for (size_t i = 0; i < slen; i++) pattern[i] = src_dir[i];
+    pattern[slen] = L'\\';
+    pattern[slen + 1] = L'*';
+    pattern[slen + 2] = 0;
+
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (w_equals(fd.cFileName, L".") || w_equals(fd.cFileName, L"..")) continue;
+        size_t nlen = w_strlen(fd.cFileName), dlen = w_strlen(dst_dir);
+        if (slen + 1 + nlen >= MAX_PATH || dlen + 1 + nlen >= MAX_PATH) continue;
+        WCHAR ssub[MAX_PATH], dsub[MAX_PATH];
+        for (size_t i = 0; i < slen; i++) ssub[i] = src_dir[i];
+        ssub[slen] = L'\\';
+        for (size_t i = 0; i <= nlen; i++) ssub[slen + 1 + i] = fd.cFileName[i];
+
+        for (size_t i = 0; i < dlen; i++) dsub[i] = dst_dir[i];
+        dsub[dlen] = L'\\';
+        for (size_t i = 0; i <= nlen; i++) dsub[dlen + 1 + i] = fd.cFileName[i];
+
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            seed_persist_tree_recursive(ssub, dsub);
+        } else if (GetFileAttributesW(dsub) == INVALID_FILE_ATTRIBUTES) {
+            CopyFileW(ssub, dsub, TRUE);
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+typedef struct {
+    UCHAR *Data;
+    ULONG Size;
+} RPC_SPAN;
+
+static LONG RpcInvoke(HANDLE dev, ULONG handle, ULONG scalar, const RPC_SPAN *args, ULONG count) {
+    static UCHAR ScratchPool[2][0x10000];
+    ULONG slot = (handle == 7u && scalar == 0x06020200u) ? 1u : 0u;
+    UCHAR *buf = ScratchPool[slot];
+    ULONG in_cnt = (scalar >> 16) & 255u;
+    ULONG base = FIELD_OFFSET(DADA_RPC_PACKET, Data);
+    ULONG total = base;
+    if (count > 16u) return DADA_VFS_EINVAL;
+    for (ULONG i = 0; i < count; i++) {
+        if (args[i].Size > 0x10000u - total) return DADA_VFS_ERANGE;
+        total += args[i].Size;
+    }
+    memset(buf, 0, base);
+    DADA_RPC_PACKET *pkt = (DADA_RPC_PACKET *)buf;
+    pkt->Handle = handle;
+    pkt->Scalar = scalar;
+    pkt->Count = count;
+    ULONG off = base;
+    for (ULONG i = 0; i < count; i++) {
+        pkt->Arg[i].Offset = off;
+        pkt->Arg[i].Length = args[i].Size;
+        if (i < in_cnt && args[i].Size) memcpy(buf + off, args[i].Data, args[i].Size);
+        else if (args[i].Size) memset(buf + off, 0, args[i].Size);
+        off += args[i].Size;
+    }
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof(ov));
+    ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!ov.hEvent) return (LONG)GetLastError();
+    DWORD returned = 0;
+    BOOL ok = DeviceIoControl(dev, DADA_RPC_INVOKE, buf, total, buf, total, &returned, &ov);
+    if (!ok && GetLastError() == ERROR_IO_PENDING) {
+        ok = GetOverlappedResult(dev, &ov, &returned, TRUE);
+    }
+    LONG res = ok ? (LONG)pkt->Result : (LONG)GetLastError();
+    CloseHandle(ov.hEvent);
+    if (res == 0) {
+        for (ULONG i = in_cnt; i < count; i++) {
+            if (args[i].Size) memcpy(args[i].Data, buf + pkt->Arg[i].Offset, args[i].Size);
+        }
+    }
+    return res;
+}
+
+typedef struct {
+    HANDLE Device;
+    HANDLE Ready;
+    DADA_VFS_OPS *Ops;
+    LONG Error;
+} LISTENER_CTX;
+
+static DWORD WINAPI ListenerThread(PVOID param) {
+    LISTENER_CTX *ctx = (LISTENER_CTX *)param;
+    ctx->Error = RpcInvoke(ctx->Device, 7u, 0x05000000u, NULL, 0);
+    SetEvent(ctx->Ready);
+    if (ctx->Error) return 1;
+
+    static UCHAR ReqBuf[0x4000];
+    static UCHAR RespBuf[0x8000];
+    ULONG prev_ctx = 0;
+    LONG last_res = -1;
+    ds_u32 resp_len = 0;
+
+    while (WaitForSingleObject(gStopEvent, 0) != WAIT_OBJECT_0) {
+        ULONG in_hdr[4] = { prev_ctx, (ULONG)last_res, resp_len, sizeof(ReqBuf) };
+        ULONG out_hdr[4] = { 0, 0, 0, 0 };
+        RPC_SPAN spans[4] = {
+            { (UCHAR *)in_hdr, sizeof(in_hdr) },
+            { RespBuf, resp_len },
+            { (UCHAR *)out_hdr, sizeof(out_hdr) },
+            { ReqBuf, sizeof(ReqBuf) }
+        };
+        LONG err = RpcInvoke(ctx->Device, 7u, 0x06020200u, spans, 4);
+        if (err) return 1;
+        prev_ctx = out_hdr[0];
+        resp_len = 0;
+        if (out_hdr[3] <= sizeof(ReqBuf)) {
+            last_res = DadaVfsHandleReverseRpc(ctx->Ops, out_hdr[1], out_hdr[2], ReqBuf, out_hdr[3],
+                                               RespBuf, sizeof(RespBuf), &resp_len);
+        } else {
+            last_res = DADA_VFS_ERANGE;
+        }
+        if (last_res != 0) resp_len = 0;
+    }
+    return 0;
+}
+
+static void RunDaemonLoop(void) {
+    static WIN_VFS_STATE vfs;
+    memset(&vfs, 0, sizeof(vfs));
+    for (ds_u32 i = 0; i < DADA_VFS_MAX_FILES; i++) vfs.Files[i].Handle = INVALID_HANDLE_VALUE;
+    for (ds_u32 i = 0; i < DADA_VFS_MAX_DIRS; i++) vfs.Dirs[i].Find = INVALID_HANDLE_VALUE;
+
+    WCHAR prog_data[MAX_PATH] = L"C:\\ProgramData";
+    GetEnvironmentVariableW(L"ProgramData", prog_data, MAX_PATH);
+    build_win_path(prog_data, "Dada/Sensors/ro", vfs.RoRoot, MAX_PATH);
+    build_win_path(prog_data, "Dada/Sensors/rw", vfs.RwRoot, MAX_PATH);
+
+    WCHAR rw_reg[MAX_PATH], ro_seed[MAX_PATH], rw_persist[MAX_PATH];
+    build_win_path(vfs.RwRoot, "persist/sensors/registry/registry", rw_reg, MAX_PATH);
+    ensure_dir_tree(rw_reg);
+    build_win_path(vfs.RoRoot, "mnt/vendor/persist/sensors", ro_seed, MAX_PATH);
+    build_win_path(vfs.RwRoot, "persist/sensors", rw_persist, MAX_PATH);
+    seed_persist_tree_recursive(ro_seed, rw_persist);
+
+    DADA_VFS_OPS ops = {
+        &vfs, win_open, win_close, win_flush, win_read, win_write,
+        win_seek, win_tell, win_size, win_stat, win_exists,
+        win_remove, win_rename, win_mkdir, win_opendir, win_closedir, win_readdir
+    };
+
+    while (WaitForSingleObject(gStopEvent, 0) != WAIT_OBJECT_0) {
+        HANDLE dev = CreateFileW(L"\\\\.\\DadaSensorsRpc", GENERIC_READ | GENERIC_WRITE,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                                 FILE_FLAG_OVERLAPPED, NULL);
+        gDeviceHandle = dev;
+        if (dev == INVALID_HANDLE_VALUE) {
+            WaitForSingleObject(gStopEvent, 1000);
+            continue;
+        }
+        ULONG pid = GetCurrentProcessId();
+        RPC_SPAN attach_span = { (UCHAR *)&pid, sizeof(pid) };
+        LONG err = RpcInvoke(dev, 1u, 0x00010000u, &attach_span, 1);
+
+        LISTENER_CTX lctx = { dev, CreateEventW(NULL, TRUE, FALSE, NULL), &ops, 0 };
+        HANDLE thread = NULL;
+        if (!err && lctx.Ready) {
+            thread = CreateThread(NULL, 0, ListenerThread, &lctx, 0, NULL);
+            if (thread) {
+                HANDLE ready_waits[2] = { gStopEvent, lctx.Ready };
+                DWORD w = WaitForMultipleObjects(2, ready_waits, FALSE, 30000);
+                if (w == WAIT_OBJECT_0 + 1 && !lctx.Error) {
+                    static const char kMod[] =
+                        "file:///libadsp_default_listener1_skel.so?adsp_default_listener1_skel_handle_invoke&_modver=1.0";
+                    ULONG in_mod[2] = { sizeof(kMod), 128 };
+                    ULONG out_mod[2] = { 0, 0 };
+                    UCHAR err_str[128] = { 0 };
+                    RPC_SPAN open_spans[4] = {
+                        { (UCHAR *)in_mod, sizeof(in_mod) },
+                        { (UCHAR *)kMod, sizeof(kMod) },
+                        { (UCHAR *)out_mod, sizeof(out_mod) },
+                        { err_str, sizeof(err_str) }
+                    };
+                    err = RpcInvoke(dev, 0u, 0x00020200u, open_spans, 4);
+                    if (!err && !out_mod[1]) {
+                        err = RpcInvoke(dev, out_mod[0], 0x02000000u, NULL, 0);
+                    }
+                    if (!err && !out_mod[1]) {
+                        HANDLE live_waits[2] = { gStopEvent, thread };
+                        WaitForMultipleObjects(2, live_waits, FALSE, INFINITE);
+                    }
+                }
+            }
+        }
+        CancelIoEx(dev, NULL);
+        if (thread) {
+            WaitForSingleObject(thread, INFINITE);
+            CloseHandle(thread);
+        }
+        if (lctx.Ready) CloseHandle(lctx.Ready);
+        CloseHandle(dev);
+        gDeviceHandle = INVALID_HANDLE_VALUE;
+        close_all_vfs(&vfs);
+        WaitForSingleObject(gStopEvent, 1000);
+    }
+}
+
+static void SetSvcState(DWORD state, DWORD win32_err) {
+    gSvcStatus.dwCurrentState = state;
+    gSvcStatus.dwControlsAccepted = (state == SERVICE_RUNNING) ? (SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN) : 0;
+    gSvcStatus.dwWin32ExitCode = win32_err;
+    if (gSvcStatusHandle) SetServiceStatus(gSvcStatusHandle, &gSvcStatus);
+}
+
+static void WINAPI SvcCtrlHandler(DWORD ctrl) {
+    if (ctrl == SERVICE_CONTROL_STOP || ctrl == SERVICE_CONTROL_SHUTDOWN) {
+        SetSvcState(SERVICE_STOP_PENDING, 0);
+        if (gStopEvent) SetEvent(gStopEvent);
+        if (gDeviceHandle != INVALID_HANDLE_VALUE) CancelIoEx(gDeviceHandle, NULL);
+    }
+}
+
+static void WINAPI SvcMain(DWORD argc, LPWSTR *argv) {
+    (void)argc;
+    (void)argv;
+    gSvcStatusHandle = RegisterServiceCtrlHandlerW(L"dada_sensors_service", SvcCtrlHandler);
+    if (!gSvcStatusHandle) return;
+    gStopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!gStopEvent) {
+        SetSvcState(SERVICE_STOPPED, GetLastError());
+        return;
+    }
+    SetSvcState(SERVICE_RUNNING, 0);
+    RunDaemonLoop();
+    CloseHandle(gStopEvent);
+    gStopEvent = NULL;
+    SetSvcState(SERVICE_STOPPED, 0);
+}
+
+void mainCRTStartup(void) {
+    const WCHAR *cmd = GetCommandLineW();
+    int console_mode = 0;
+    if (cmd) {
+        for (size_t i = 0; cmd[i]; i++) {
+            if (cmd[i] == L'-' && cmd[i + 1] == L'-' && cmd[i + 2] == L'c') {
+                console_mode = 1;
+                break;
+            }
+        }
+    }
+    if (console_mode) {
+        gStopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (gStopEvent) RunDaemonLoop();
+        ExitProcess(0);
+    }
+    static WCHAR kSvcName[] = L"dada_sensors_service";
+    SERVICE_TABLE_ENTRYW table[2] = { { kSvcName, SvcMain }, { NULL, NULL } };
+    StartServiceCtrlDispatcherW(table);
+    ExitProcess(GetLastError());
+}

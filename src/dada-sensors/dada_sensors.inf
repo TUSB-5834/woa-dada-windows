@@ -1,0 +1,78 @@
+[Version]
+Signature="$WINDOWS NT$"
+Class=HIDClass
+ClassGuid={745A17A0-74D3-11D0-B6FE-00A0C90F57DA}
+Provider=%Provider%
+DriverVer=11/25/2026,26.11.25.1
+CatalogFile=dada_sensors.cat
+PnpLockdown=1
+
+[DestinationDirs]
+DriverCopy=13
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+dada_sensors.sys=1
+dada_sensors_service.exe=1
+
+[Manufacturer]
+%Manufacturer%=Dada,NTarm64.10.0...26100
+
+[Dada.NTarm64.10.0...26100]
+%DeviceName%=DadaSensors,ROOT\DADASENSORS
+
+[DadaSensors.NT]
+CopyFiles=DriverCopy
+
+[DadaSensors.NT.Filters]
+AddFilter=dada_sensors,,SensorsFilter
+
+[SensorsFilter]
+FilterPosition=Lower
+
+[DadaSensors.NT.Services]
+AddService=dada_sensors,0,SensorsDriverService
+AddService=mshidkmdf,0x00000002,HidPassThroughService
+AddService=dada_sensors_service,0,SensorsDaemonService
+
+[HidPassThroughService]
+DisplayName=%HidServiceName%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\mshidkmdf.sys
+
+[SensorsDriverService]
+DisplayName=%DriverServiceName%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\dada_sensors.sys
+
+[SensorsDaemonService]
+DisplayName=%DaemonServiceName%
+ServiceType=16
+StartType=2
+ErrorControl=1
+ServiceBinary=%13%\dada_sensors_service.exe
+
+[DadaSensors.NT.Wdf]
+KmdfService=dada_sensors,SensorsWdf
+
+[SensorsWdf]
+KmdfLibraryVersion=1.33
+
+[DriverCopy]
+dada_sensors.sys
+dada_sensors_service.exe
+
+[Strings]
+Provider="Dada WoA"
+Manufacturer="Xiaomi"
+DeviceName="Xiaomi 15 Sensor Hub"
+DriverServiceName="Dada ADSP Sensor Hub Driver"
+DaemonServiceName="Dada FastRPC Sensor Registry Service"
+HidServiceName="Pass-through HID to KMDF Filter Driver"
+DiskName="Dada ARM64 Sensor Driver Package"

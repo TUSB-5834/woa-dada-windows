@@ -41,3 +41,68 @@ int DsbConfigureWlan(DSB_REPLY *reply, void *cookie,
     }
     reply->slot = free_slot; reply->smr = wanted; reply->s2cr = control; return DSB_OK;
 }
+
+int DsbConfigureFastrpc(DSB_FASTRPC_REPLY *reply, void *cookie,
+                        uint32_t (*read)(void *, uint32_t),
+                        void (*write)(void *, uint32_t, uint32_t), uint32_t bytes)
+{
+    /* Fixed Xiaomi 15 (dada) ADSP FastRPC compute-cb@1 (reg = <3>):
+     * iommus = <&apps_smmu 0x1003 0x80>, <&apps_smmu 0x1043 0x20>. */
+    static const uint32_t ids[2] = { 0x1003u, 0x1043u };
+    static const uint32_t masks[2] = { 0x80u, 0x20u };
+    static const uint32_t wanted[2] = { 0x80801003u, 0x80201043u };
+    uint32_t existing[2] = { UINT32_MAX, UINT32_MAX };
+    uint32_t free_slots[2] = { UINT32_MAX, UINT32_MAX };
+    uint32_t free_count = 0;
+    uint32_t written[2] = { UINT32_MAX, UINT32_MAX };
+    if (!reply) return DSB_BAD_CONFIG;
+    memset(reply, 0, sizeof(*reply));
+    reply->size = sizeof(*reply); reply->version = DADA_SMMU_BROKER_VERSION;
+    reply->slot[0] = reply->slot[1] = UINT32_MAX;
+    if (!read || !write || bytes != 0x100000) return reply->route_reason = DSB_BAD_CONFIG;
+    DssRead(&reply->snapshot, cookie, read, bytes);
+    if (reply->snapshot.dma_guard_reason) return reply->route_reason = DSB_BAD_CONFIG;
+    uint32_t count = reply->snapshot.scanned_groups;
+    if (count > 127) count = 127;
+    uint32_t control = reply->snapshot.stream[0].s2cr;
+    for (uint32_t slot = 0; slot < count; slot++) {
+        uint32_t smr = read(cookie, 0x800 + slot * 4);
+        if (smr == UINT32_MAX) return reply->route_reason = DSB_IO_ERROR;
+        if (!(smr & 0x80000000u)) {
+            if (free_count < 2) free_slots[free_count++] = slot;
+            else { free_slots[0] = free_slots[1]; free_slots[1] = slot; }
+            continue;
+        }
+        for (uint32_t k = 0; k < 2; k++) {
+            if (((smr ^ ids[k]) & ~((smr >> 16) | masks[k]) & 0x7fffu) == 0) {
+                if (existing[k] != UINT32_MAX || smr != wanted[k]) return reply->route_reason = DSB_CONFLICT;
+                if (read(cookie, 0xc00 + slot * 4) != control) return reply->route_reason = DSB_CONFLICT;
+                existing[k] = slot;
+            }
+        }
+    }
+    uint32_t needed = (existing[0] == UINT32_MAX) + (existing[1] == UINT32_MAX);
+    if (free_count < needed) return reply->route_reason = DSB_NO_SLOT;
+    uint32_t take = free_count - needed;
+    for (uint32_t k = 0; k < 2; k++) {
+        if (existing[k] != UINT32_MAX) {
+            reply->slot[k] = existing[k]; reply->smr[k] = wanted[k];
+            continue;
+        }
+        uint32_t slot = free_slots[take++];
+        if (read(cookie, 0x800 + slot * 4) & 0x80000000u) {
+            for (uint32_t r = 0; r < 2; r++) if (written[r] != UINT32_MAX) write(cookie, 0x800 + written[r] * 4, 0);
+            return reply->route_reason = DSB_CONFLICT;
+        }
+        write(cookie, 0xc00 + slot * 4, control);
+        write(cookie, 0x800 + slot * 4, wanted[k]);
+        written[k] = slot;
+        if (read(cookie, 0xc00 + slot * 4) != control || read(cookie, 0x800 + slot * 4) != wanted[k]) {
+            for (uint32_t r = 0; r < 2; r++) if (written[r] != UINT32_MAX) write(cookie, 0x800 + written[r] * 4, 0);
+            return reply->route_reason = DSB_IO_ERROR;
+        }
+        reply->slot[k] = slot; reply->smr[k] = wanted[k];
+    }
+    reply->s2cr = control;
+    return DSB_OK;
+}

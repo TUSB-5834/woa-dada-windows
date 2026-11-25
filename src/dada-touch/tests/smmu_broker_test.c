@@ -46,5 +46,24 @@ int main(void)
     reset(); drop = 0x81c;
     assert(DsbConfigureWlan(&reply, NULL, read_register, write_register, sizeof(memory)) == DSB_IO_ERROR);
     assert(!(memory[0x81c / 4] & 0x80000000u) && memory[0x800 / 4] == 0x80000060u);
-    puts("SMMU broker tests passed: physical bypass, overlap rejection, bounds, idempotence and rollback");
+
+    DSB_FASTRPC_REPLY rpc;
+    reset();
+    assert(DsbConfigureFastrpc(&rpc, NULL, read_register, write_register, sizeof(memory)) == DSB_OK);
+    assert(rpc.size == sizeof(rpc) && rpc.version == DADA_SMMU_BROKER_VERSION);
+    assert(rpc.slot[0] == 6 && rpc.slot[1] == 7);
+    assert(rpc.smr[0] == 0x80801003u && rpc.smr[1] == 0x80201043u && writes == 4);
+    writes = 0;
+    assert(DsbConfigureFastrpc(&rpc, NULL, read_register, write_register, sizeof(memory)) == DSB_OK && writes == 0);
+    /* Coexistence with PCIe0 WLAN SMR in the same SMMU global space. */
+    assert(DsbConfigureWlan(&reply, NULL, read_register, write_register, sizeof(memory)) == DSB_OK);
+    assert(reply.slot == 5 && reply.smr == 0x80011400u);
+    /* Overlap detection for 0x1083 (covered by 0x1003 mask 0x80). */
+    reset(); memory[0x804 / 4] = 0x80001083u;
+    assert(DsbConfigureFastrpc(&rpc, NULL, read_register, write_register, sizeof(memory)) == DSB_CONFLICT && writes == 0);
+    /* Partial write failure rolls back the first SMR slot too. */
+    reset(); drop = 0x81c;
+    assert(DsbConfigureFastrpc(&rpc, NULL, read_register, write_register, sizeof(memory)) == DSB_IO_ERROR);
+    assert(!(memory[0x818 / 4] & 0x80000000u) && !(memory[0x81c / 4] & 0x80000000u));
+    puts("SMMU broker tests passed: WLAN + FastRPC cb@3 physical bypass, overlap rejection, bounds, idempotence and rollback");
 }
