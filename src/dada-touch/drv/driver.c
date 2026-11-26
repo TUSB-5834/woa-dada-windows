@@ -467,7 +467,12 @@ static int broker_fastrpc_configure(DADA_CONTEXT *d, DSB_FASTRPC_REPLY *reply)
     __try { return DsbConfigureFastrpc(reply, d, broker_read, broker_write, 0x100000); }
     __except(EXCEPTION_EXECUTE_HANDLER) { reply->route_reason = DSB_IO_ERROR; return DSB_IO_ERROR; }
 }
-static void broker_fastrpc_request(WDFQUEUE queue, WDFREQUEST request, size_t input)
+static int broker_audio_configure(DADA_CONTEXT *d, DSB_AUDIO_REPLY *reply)
+{
+    __try { return DsbConfigureAudio(reply, d, broker_read, broker_write, 0x100000); }
+    __except(EXCEPTION_EXECUTE_HANDLER) { reply->route_reason = DSB_IO_ERROR; return DSB_IO_ERROR; }
+}
+static void broker_pair_request(WDFQUEUE queue, WDFREQUEST request, size_t input, BOOLEAN audio)
 {
     if (WdfRequestGetRequestorMode(request) != KernelMode) {
         WdfRequestComplete(request, STATUS_ACCESS_DENIED); return;
@@ -488,14 +493,14 @@ static void broker_fastrpc_request(WDFQUEUE queue, WDFREQUEST request, size_t in
     else {
         PLATFORM_LOCK_GUARD guard = {0}; status = PlatformLockAcquire(&guard, TRUE);
         if (NT_SUCCESS(status)) {
-            int result = broker_fastrpc_configure(d, reply);
+            int result = audio ? broker_audio_configure(d, reply) : broker_fastrpc_configure(d, reply);
             status = result == DSB_OK ? STATUS_SUCCESS : STATUS_DEVICE_CONFIGURATION_ERROR;
             NTSTATUS released = PlatformLockRelease(&guard);
             if (NT_SUCCESS(status)) status = released;
         }
     }
     WdfWaitLockRelease(d->lock);
-    DadaTrace(601, status);
+    DadaTrace(audio ? 602 : 601, status);
     WdfRequestSetInformation(request, sizeof(*reply)); WdfRequestComplete(request, status);
 }
 
@@ -503,7 +508,8 @@ VOID DadaSnapshot(WDFQUEUE queue, WDFREQUEST request, size_t output, size_t inpu
 {
     UNREFERENCED_PARAMETER(output);
     if (code == DADA_SMMU_WLAN_IOCTL) { broker_request(queue, request, input); return; }
-    if (code == DADA_SMMU_FASTRPC_IOCTL) { broker_fastrpc_request(queue, request, input); return; }
+    if (code == DADA_SMMU_FASTRPC_IOCTL) { broker_pair_request(queue, request, input, FALSE); return; }
+    if (code == DADA_SMMU_AUDIO_IOCTL) { broker_pair_request(queue, request, input, TRUE); return; }
     if (code != DADA_TOUCH_SNAPSHOT_IOCTL || input) { WdfRequestComplete(request, STATUS_INVALID_DEVICE_REQUEST); return; }
     DADA_TOUCH_SNAPSHOT *result;
     NTSTATUS status = WdfRequestRetrieveOutputBuffer(request, sizeof(*result), (PVOID *)&result, NULL);

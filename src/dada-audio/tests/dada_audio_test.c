@@ -1,0 +1,166 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "../dada_audio_hw.h"
+
+static da_u32 rd_u32(const da_u8 *p) {
+    return (da_u32)p[0] | ((da_u32)p[1] << 8) | ((da_u32)p[2] << 16) | ((da_u32)p[3] << 24);
+}
+
+static da_u16 rd_u16(const da_u8 *p) {
+    return (da_u16)p[0] | ((da_u16)p[1] << 8);
+}
+
+static void test_tlmm_egpio_and_cs35l43(void) {
+    /* 1. gpio107/gpio108 on SM8750 have egpio_present=BIT(11) and egpio_enable=BIT(12).
+     *    Verify DadaTlmmClaimOutputCtl clears BIT(12) so APPS TLMM owns reset, while preserving upper bits. */
+    da_u32 boot_egpio = (1u << 12) | (1u << 11) | 0x5u;
+    da_u32 claimed = DadaTlmmClaimOutputCtl(boot_egpio, 2u);
+    assert((claimed & DADA_TLMM_EGPIO_ENABLE) == 0u);
+    assert((claimed & (1u << 11)) != 0u);
+    assert((claimed & DADA_TLMM_OE) != 0u);
+
+    /* Secondary MI2S SD1 mux: func=1, 8 mA => drv=((8/2)-1)=3 at bits [8:6]. */
+    da_u32 mi2s_ctl = DadaTlmmMuxCtl(0x1800u, 1u, 8u, 0u);
+    assert((mi2s_ctl & DADA_TLMM_EGPIO_ENABLE) == 0u);
+    assert(((mi2s_ctl >> 2) & 0xFu) == 1u);
+    assert(((mi2s_ctl >> 6) & 0x7u) == 3u);
+
+    /* 2. CS35L43 32-bit big-endian wire packing for QUPv3 GENI FIFO. */
+    da_u32 words[2] = { 0, 0 };
+    DadaCs35l43PackBeWrite(0x00007404u, 0x11330000u, words);
+    const da_u8 *b = (const da_u8 *)words;
+    assert(b[0] == 0x00 && b[1] == 0x00 && b[2] == 0x74 && b[3] == 0x04);
+    assert(b[4] == 0x11 && b[5] == 0x33 && b[6] == 0x00 && b[7] == 0x00);
+
+    /* 3. Conservative safe CS35L43 gain guard (never exceed 14 dB analog or 0 dB digital without Halo DSP). */
+    assert(DADA_CS35L43_SAFE_AMP_GAIN_DB == 10u);
+    assert(((DadaCs35l43EncodeAmpGain(0u, 10u) >> 5) & 0x1Fu) == 10u);
+    assert(((DadaCs35l43EncodeAmpGain(0u, 20u) >> 5) & 0x1Fu) == DADA_CS35L43_MAX_SAFE_GAIN_DB);
+    assert(DadaCs35l43EncodeDigVolRaw(0) == 0x000u);
+    assert(DadaCs35l43EncodeDigVolRaw(24) == 0x000u);   /* +6 dB clamped to 0 dB */
+    assert(DadaCs35l43EncodeDigVolRaw(-4) == 0x7FCu);   /* -1.0 dB */
+    assert(DadaCs35l43EncodeDigVolRaw(-500) == 0x400u); /* mute floor */
+}
+
+static void test_audioreach_packets(void) {
+    da_u8 pkt[256];
+    da_u8 oob[2048];
+
+    /* 1. Shared memory map / unmap packets (cb@1 SID=1 -> 0x180000000ULL). */
+    da_u64 dsp_addr = 0x80000000ULL | (DADA_AUDIO_LPASS_SID << 32);
+    da_u32 map_len = DadaArBuildMapRegions(pkt, DADA_GPR_PORT_PRIV_APM, 0x11u, dsp_addr, DADA_AUDIO_SHM_SIZE);
+    assert(map_len == 44u);
+    assert((rd_u32(pkt) >> 8) == 44u && (pkt[0] & 0xFFu) == 0x60u);
+    assert(rd_u32(pkt + 20) == DADA_APM_CMD_SHARED_MEM_MAP_REGIONS);
+    assert(rd_u16(pkt + 24) == 3u && rd_u16(pkt + 26) == 1u);
+    assert(rd_u32(pkt + 32) == 0x80000000u && rd_u32(pkt + 36) == 1u);
+    assert(rd_u32(pkt + 40) == DADA_AUDIO_SHM_SIZE);
+
+    da_u32 unmap_len = DadaArBuildUnmapRegions(pkt, DADA_GPR_PORT_PRIV_APM, 0x12u, 0xABCD0001u);
+    assert(unmap_len == 28u && rd_u32(pkt + 24) == 0xABCD0001u);
+
+    /* 2. PRM Secondary MI2S SD1 1.536 MHz clock request/release. */
+    da_u32 clk_on = DadaArBuildPrmClk(pkt, DADA_GPR_PORT_PRIV_APM, 0x13u, 1, 0x102u, DADA_AUDIO_MI2S_BCLK_HZ, 1u);
+    assert(clk_on == 76u);
+    assert(rd_u32(pkt + 12) == DADA_GPR_PORT_PRM);
+    assert(rd_u32(pkt + 20) == DADA_PRM_CMD_REQUEST_HW_RSC);
+    assert(rd_u32(pkt + 60) == 0x102u && rd_u32(pkt + 64) == 1536000u);
+
+    da_u32 clk_off = DadaArBuildPrmClk(pkt, DADA_GPR_PORT_PRIV_APM, 0x14u, 0, 0x102u, 0u, 1u);
+    assert(clk_off == 64u && rd_u32(pkt + 20) == DADA_PRM_CMD_RELEASE_HW_RSC);
+
+    /* 3. Playback & Capture GRAPH_OPEN OOB payloads match Xiaomi-dada-tplg.bin subgraphs & modules. */
+    da_u32 play_oob = DadaArBuildGraphOpenPlaybackPayload(oob, sizeof(oob));
+    assert(play_oob == 712u); /* 112 + 136 + 112 + 216 + 136 = 712 bytes, 8-byte aligned */
+    assert(rd_u32(oob + 4) == 0x08001001u && rd_u32(oob + 16) == 2u);
+    assert(rd_u32(oob + 20) == DADA_SG_PLAY_STREAM && rd_u32(oob + 64) == DADA_SG_PLAY_DEVICE);
+
+    da_u32 cap_oob = DadaArBuildGraphOpenCapturePayload(oob, sizeof(oob));
+    assert(cap_oob == 664u); /* 112 + 136 + 104 + 192 + 120 = 664 bytes, 8-byte aligned */
+    assert(rd_u32(oob + 20) == DADA_SG_CAP_DEVICE && rd_u32(oob + 64) == DADA_SG_CAP_STREAM);
+
+    da_u32 oob_cmd = DadaArBuildOobCmdPacket(
+        pkt, DADA_GPR_PORT_PRIV_APM, DADA_GPR_PORT_APM, 0x20u,
+        DADA_APM_CMD_GRAPH_OPEN, dsp_addr + DADA_AUDIO_PLAY_OOB_OFF, 0x55u, play_oob
+    );
+    assert(oob_cmd == 40u && rd_u32(pkt + 32) == 0x55u && rd_u32(pkt + 36) == play_oob);
+
+    /* 4. Verify all 8 Playback SET_CFG packets & 6 Capture SET_CFG packets fit <= 152 bytes inline. */
+    for (da_u32 s = 0; s < DADA_PLAY_SET_CFG_COUNT; s++) {
+        da_u32 n = DadaArBuildPlaybackSetCfg(s, 0x30u + s, pkt, sizeof(pkt));
+        assert(n >= 60u && n <= 152u);
+        assert((rd_u32(pkt) >> 8) == n);
+        if (s == 1u) {
+            /* Secondary MI2S (intf=1) SD1 (sd_line=2) internal WS (ws_src=1) */
+            assert(rd_u32(pkt + 40 + 20) == 1u);
+            assert(rd_u16(pkt + 40 + 24) == 2u && rd_u16(pkt + 40 + 26) == 1u);
+        } else if (s == 5u) {
+            /* MFC uses 16-bit channel_mapping[] = {1, 2} */
+            assert(rd_u16(pkt + 40 + 24) == 1u && rd_u16(pkt + 40 + 26) == 2u);
+        } else if (s == 7u) {
+            /* WR_SHARED_MEM_EP addressed directly at 0x6001 */
+            assert(rd_u32(pkt + 12) == DADA_IID_PLAY_WR_EP);
+        }
+    }
+    for (da_u32 s = 0; s < DADA_CAP_SET_CFG_COUNT; s++) {
+        da_u32 n = DadaArBuildCaptureSetCfg(s, 0x40u + s, pkt, sizeof(pkt));
+        assert(n >= 60u && n <= 152u);
+        assert((rd_u32(pkt) >> 8) == n);
+        if (s == 0u) {
+            /* CODEC_DMA_SOURCE: RXTX (1), TX3 (4), active_channels_mask = 0x03 (DEC0 | DEC1) */
+            assert(rd_u32(pkt + 40 + 56 + 16) == 1u);
+            assert(rd_u32(pkt + 40 + 56 + 20) == 4u);
+            assert(rd_u32(pkt + 40 + 56 + 24) == 0x03u);
+        }
+    }
+
+    /* 5. Streaming V2 data packets. */
+    assert(DadaArBuildWriteBufferV2(pkt, DADA_GPR_PORT_PLAY_STREAM, DADA_IID_PLAY_WR_EP, 0u, dsp_addr, 7u, 3840u) == 68u);
+    assert(DadaArBuildReadBufferV2(pkt, DADA_GPR_PORT_CAP_STREAM, DADA_IID_CAP_RD_EP, 1u, dsp_addr + 0x13000u, 7u, 3840u) == 56u);
+}
+
+static void test_wcd9395_adc1_oscillation_guard_and_volume(void) {
+    /* Verify Xiaomi 15 WCD9395 sequence NEVER enables ADC1 (0x300E) or TXD0, and routes AMIC4 (0x20) to ADC2. */
+    da_u32 n = 0;
+    const DADA_MIC_REG_OP *seq = DadaMicGetStartSequence(&n);
+    assert(n > 20u);
+    int saw_ch1_zero = 0, saw_amic4 = 0, saw_adc2_en = 0;
+    for (da_u32 i = 0; i < n; i++) {
+        if (seq[i].Space == 2u && seq[i].Reg == 0x300Eu) {
+            assert(seq[i].Value == 0x00u);
+            saw_ch1_zero = 1;
+        }
+        if (seq[i].Space == 2u && seq[i].Reg == 0x3410u) {
+            assert((seq[i].Value & 0x0Fu) == 0x00u); /* TXD0_MODE strictly disabled */
+        }
+        if (seq[i].Space == 2u && seq[i].Reg == 0x3409u) {
+            assert((seq[i].Value & 0x10u) == 0x00u); /* TXD0_CLK_EN strictly disabled */
+        }
+        if (seq[i].Space == 2u && seq[i].Reg == 0x3127u && seq[i].Value == 0x20u) {
+            saw_amic4 = 1;
+        }
+        if (seq[i].Space == 2u && seq[i].Reg == 0x300Fu && (seq[i].Value & 0x80u) != 0u) {
+            saw_adc2_en = 1;
+        }
+    }
+    assert(saw_ch1_zero && saw_amic4 && saw_adc2_en);
+
+    /* Software 16-bit PCM volume scaling (-6 dB ~ 0.501x, mute = 0). */
+    da_u8 pcm[8] = { 0x00, 0x40, 0x00, 0xC0, 0xFF, 0x7F, 0x00, 0x80 }; /* +16384, -16384, +32767, -32768 */
+    const da_i32 gains[2] = { DadaAudioDbToGainQ30(-6 * 65536), 0 };
+    DadaAudioScalePcm16(pcm, sizeof(pcm), gains);
+    int16_t ch0 = (int16_t)rd_u16(pcm + 0);
+    int16_t ch1 = (int16_t)rd_u16(pcm + 2);
+    assert(ch0 > 8150 && ch0 < 8250);
+    assert(ch1 == 0);
+}
+
+int main(void) {
+    test_tlmm_egpio_and_cs35l43();
+    test_audioreach_packets();
+    test_wcd9395_adc1_oscillation_guard_and_volume();
+    puts("Dada audio host unit tests passed: eGPIO/CS35L43 safe gain, AudioReach packets, WCD9395 ADC1 guard, and PCM16 scaling");
+    return 0;
+}

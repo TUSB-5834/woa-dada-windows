@@ -65,5 +65,22 @@ int main(void)
     reset(); drop = 0x81c;
     assert(DsbConfigureFastrpc(&rpc, NULL, read_register, write_register, sizeof(memory)) == DSB_IO_ERROR);
     assert(!(memory[0x818 / 4] & 0x80000000u) && !(memory[0x81c / 4] & 0x80000000u));
-    puts("SMMU broker tests passed: WLAN + FastRPC cb@3 physical bypass, overlap rejection, bounds, idempotence and rollback");
+
+    DSB_AUDIO_REPLY aud;
+    reset();
+    assert(DsbConfigureAudio(&aud, NULL, read_register, write_register, sizeof(memory)) == DSB_OK);
+    assert(aud.size == sizeof(aud) && aud.version == DADA_SMMU_BROKER_VERSION);
+    assert(aud.slot[0] == 6 && aud.slot[1] == 7);
+    assert(aud.smr[0] == 0x80801001u && aud.smr[1] == 0x80201041u && writes == 4);
+    writes = 0;
+    assert(DsbConfigureAudio(&aud, NULL, read_register, write_register, sizeof(memory)) == DSB_OK && writes == 0);
+    /* Coexistence of Audio cb@1 + FastRPC cb@3 + PCIe0 WLAN in the same SMMU global space. */
+    assert(DsbConfigureFastrpc(&rpc, NULL, read_register, write_register, sizeof(memory)) == DSB_OK);
+    assert(rpc.slot[0] == 4 && rpc.slot[1] == 5);
+    assert(DsbConfigureWlan(&reply, NULL, read_register, write_register, sizeof(memory)) == DSB_OK);
+    assert(reply.slot == 3 && reply.smr == 0x80011400u);
+    /* Overlap detection for 0x1081 (covered by 0x1001 mask 0x80). */
+    reset(); memory[0x804 / 4] = 0x80001081u;
+    assert(DsbConfigureAudio(&aud, NULL, read_register, write_register, sizeof(memory)) == DSB_CONFLICT && writes == 0);
+    puts("SMMU broker tests passed: WLAN + FastRPC cb@3 + Audio cb@1 physical bypass, overlap rejection, bounds, idempotence and rollback");
 }

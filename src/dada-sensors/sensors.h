@@ -7,6 +7,7 @@
 #include <hidport.h>
 #include "abi.h"
 #include "proto.h"
+#include "audio_glink.h"
 #include "../dada-touch/drv/smmu_broker.h"
 
 #define DADA_SMEM_PHYS           0x81D00000ULL

@@ -30,6 +30,53 @@ typedef int64_t ds_i64;
 #define DADA_SENSORS_SNAPSHOT_IOCTL  0x8001200Cu
 #define DADA_SENSORS_BOOT_ADSP_IOCTL 0x80012010u
 
+/* Kernel-mode-only AudioReach GPR broker IOCTLs over GLINK "adsp_apps" (LCID 1). */
+#define DADA_AUDIO_GPR_STATUS_IOCTL  0x80012014u
+#define DADA_AUDIO_GPR_TX_IOCTL      0x80012018u
+#define DADA_AUDIO_GPR_RX_IOCTL      0x8001201Cu
+
+#define DADA_AUDIO_GPR_BROKER_VERSION 1u
+#define DADA_AUDIO_GPR_MAX_PKT        1024u
+
+typedef struct {
+    ds_u32 Version;
+    ds_u32 BootAdspIfNeeded;
+    ds_u32 FlushRx;
+    ds_u32 Reserved;
+} DADA_AUDIO_GPR_STATUS_REQ;
+
+typedef struct {
+    ds_u32 Size;
+    ds_u32 Version;
+    ds_u32 AdspAlive;
+    ds_u32 VersionReady;
+    ds_u32 ChannelOpening;
+    ds_u32 ChannelAcked;
+    ds_u32 Rcid;
+    ds_u32 LocalIntents;
+    ds_u32 RemoteIntents;
+    ds_u32 RemoteFreeIntents;
+    ds_u32 TxPackets;
+    ds_u32 RxPackets;
+    ds_u32 RxDropped;
+    ds_u32 RxQueued;
+    ds_u32 BootAttempted;
+    ds_i32 BootNtStatus;
+} DADA_AUDIO_GPR_STATUS_REP;
+
+typedef struct {
+    ds_u32 TimeoutMs;
+    ds_u32 Reserved;
+} DADA_AUDIO_GPR_RX_REQ;
+
+typedef struct {
+    ds_u32 Bytes;
+    ds_u32 Remaining;
+    ds_u32 RxPackets;
+    ds_u32 RxDropped;
+    ds_u8 Data[DADA_AUDIO_GPR_MAX_PKT];
+} DADA_AUDIO_GPR_RX_REP;
+
 #define DADA_SENSORS_SNAPSHOT_VERSION 1u
 
 typedef struct {

@@ -5,6 +5,7 @@
 #include "../abi.h"
 #include "../proto.h"
 #include "../vfs_core.h"
+#include "../audio_glink.h"
 
 /* In-memory mock VFS backend to exercise DadaVfsHandleReverseRpc end-to-end under ASan/UBSan. */
 typedef struct {
@@ -393,9 +394,118 @@ static void test_vfs_confinement_and_rpc(void) {
     assert(mem_find(&fs, "persist/sensors/registry/registry/cal") >= 0);
 }
 
+typedef struct {
+    ds_u8 TxLog[32][1280];
+    ds_u32 TxLen[32];
+    ds_u32 TxCount;
+    ds_u8 RxFifo[4096];
+} MOCK_GLINK;
+
+static int mock_glink_send(void *ctx, const ds_u8 *data, ds_u32 length) {
+    MOCK_GLINK *m = (MOCK_GLINK *)ctx;
+    if (m->TxCount >= 32u || length > 1280u) return 0;
+    memcpy(m->TxLog[m->TxCount], data, length);
+    m->TxLen[m->TxCount] = length;
+    m->TxCount++;
+    return 1;
+}
+
+static void mock_glink_read(void *ctx, ds_u32 offset, ds_u8 *data, ds_u32 length) {
+    MOCK_GLINK *m = (MOCK_GLINK *)ctx;
+    for (ds_u32 i = 0; i < length; i++) {
+        data[i] = m->RxFifo[(offset + i) % sizeof(m->RxFifo)];
+    }
+}
+
+static void test_audio_glink_broker(void) {
+    DADA_AUDIO_GLINK_CORE core;
+    MOCK_GLINK m;
+    memset(&m, 0, sizeof(m));
+    DadaAudioCoreReset(&core);
+
+    /* 1. Poll sends GLINK_CMD_OPEN("adsp_apps") on LCID 1. */
+    DadaAudioCorePoll(&core, mock_glink_send, &m);
+    assert(core.Opening == 1u);
+    assert(m.TxCount == 1u && m.TxLen[0] == 24u);
+    ds_u32 hdr0 = 0;
+    memcpy(&hdr0, m.TxLog[0], 4);
+    assert(hdr0 == (GLINK_CMD_OPEN | (DADA_AUDIO_CID << 16)));
+    assert(strcmp((const char *)(m.TxLog[0] + 8), "adsp_apps") == 0);
+
+    /* 2. Ignore non-audio channel OPEN ("IPCRTR"). */
+    int rxq = 0;
+    strcpy((char *)(m.RxFifo + 8), "IPCRTR");
+    assert(DadaAudioCoreHandleGlink(&core, GLINK_CMD_OPEN, 9u, 7u, 0u, NULL, mock_glink_read, mock_glink_send, &m, &rxq) == 0);
+
+    /* 3. Handle remote OPEN("adsp_apps", rcid=14) + OPEN_ACK(lcid=1) + 2 remote intents. */
+    m.TxCount = 0;
+    strcpy((char *)(m.RxFifo + 8), "adsp_apps");
+    assert(DadaAudioCoreHandleGlink(&core, GLINK_CMD_OPEN, 14u, 10u, 0u, NULL, mock_glink_read, mock_glink_send, &m, &rxq) == 1);
+    assert(core.Rcid == 14u);
+    assert(core.LocalIid == DADA_AUDIO_LOCAL_INTENTS);
+    assert(m.TxCount == 1u + DADA_AUDIO_LOCAL_INTENTS); /* OPEN_ACK + 16 local 4KB intents */
+
+    m.TxCount = 0;
+    assert(DadaAudioCoreHandleGlink(&core, GLINK_CMD_OPEN_ACK, DADA_AUDIO_CID, 0u, 0u, NULL, mock_glink_read, mock_glink_send, &m, &rxq) == 1);
+    assert(core.Acked == 1u);
+    assert(core.Requested == 1u); /* Auto-requested remote intent when 0 free */
+
+    const ds_u32 intents[4] = { 128u, 101u, 1024u, 102u };
+    memcpy(m.RxFifo + 8, intents, sizeof(intents));
+    assert(DadaAudioCoreHandleGlink(&core, GLINK_CMD_INTENT, 14u, 2u, 0u, NULL, mock_glink_read, mock_glink_send, &m, &rxq) == 1);
+    assert(DadaAudioCoreCountFreeIntents(&core) == 2u);
+
+    /* 4. Send 40-byte GPR packet: picks smallest fitting intent (128B iid=101), then 256B picks 1024B iid=102. */
+    m.TxCount = 0;
+    ds_u8 gpr40[40] = { 0 };
+    gpr40[0] = 0x06;
+    assert(DadaAudioCoreSendGpr(&core, gpr40, sizeof(gpr40), mock_glink_send, &m) == 1);
+    assert(m.TxCount == 1u && m.TxLen[0] == 16u + 40u);
+    ds_u32 used_iid = 0;
+    memcpy(&used_iid, m.TxLog[0] + 4, 4);
+    assert(used_iid == 101u);
+    assert(DadaAudioCoreCountFreeIntents(&core) == 1u);
+
+    ds_u8 gpr256[256] = { 0x5Au };
+    assert(DadaAudioCoreSendGpr(&core, gpr256, sizeof(gpr256), mock_glink_send, &m) == 1);
+    memcpy(&used_iid, m.TxLog[1] + 4, 4);
+    assert(used_iid == 102u);
+    assert(DadaAudioCoreCountFreeIntents(&core) == 0u);
+
+    /* Next send with 0 free intents returns 0 and triggers RX_INTENT_REQ once. */
+    assert(DadaAudioCoreSendGpr(&core, gpr40, sizeof(gpr40), mock_glink_send, &m) == 0);
+    assert(core.Requested == 1u);
+
+    /* RX_DONE_REUSE frees iid=101 immediately for reuse. */
+    assert(DadaAudioCoreHandleGlink(&core, GLINK_CMD_RX_DONE_REUSE, 14u, 101u, 0u, NULL, mock_glink_read, mock_glink_send, &m, &rxq) == 1);
+    assert(DadaAudioCoreCountFreeIntents(&core) == 1u);
+
+    /* 5. Reassemble fragmented TX_DATA + TX_DATA_CONT GPR response and pop from RX ring. */
+    ds_u8 rx_part1[20], rx_part2[12];
+    for (unsigned i = 0; i < sizeof(rx_part1); i++) rx_part1[i] = (ds_u8)(i + 1);
+    for (unsigned i = 0; i < sizeof(rx_part2); i++) rx_part2[i] = (ds_u8)(0x80u + i);
+    memcpy(m.RxFifo + 16, rx_part1, sizeof(rx_part1));
+    const ds_u32 f1[2] = { sizeof(rx_part1), sizeof(rx_part2) };
+    assert(DadaAudioCoreHandleGlink(&core, GLINK_CMD_TX_DATA, 14u, 1u, 0u, f1, mock_glink_read, mock_glink_send, &m, &rxq) == 1);
+    assert(rxq == 0 && core.RxCount == 0u);
+
+    memcpy(m.RxFifo + 116, rx_part2, sizeof(rx_part2));
+    const ds_u32 f2[2] = { sizeof(rx_part2), 0u };
+    assert(DadaAudioCoreHandleGlink(&core, GLINK_CMD_TX_DATA_CONT, 14u, 1u, 100u, f2, mock_glink_read, mock_glink_send, &m, &rxq) == 1);
+    assert(rxq == 1 && core.RxCount == 1u);
+
+    ds_u8 popped[64] = { 0 };
+    ds_u32 rem = 99u;
+    assert(DadaAudioCorePopRx(&core, popped, sizeof(popped), &rem) == 32u);
+    assert(rem == 0u);
+    assert(memcmp(popped, rx_part1, sizeof(rx_part1)) == 0);
+    assert(memcmp(popped + sizeof(rx_part1), rx_part2, sizeof(rx_part2)) == 0);
+}
+
 int main(void) {
     test_fastrpc_and_proto();
     test_vfs_confinement_and_rpc();
-    puts("Dada sensors host unit tests passed: FastRPC cb@3 IOVA, SEE protobuf/orientation/light, and VFS confinement");
+    test_audio_glink_broker();
+    puts("Dada sensors host unit tests passed: FastRPC cb@3 IOVA, SEE protobuf/orientation/light, VFS confinement, and adsp_apps GPR broker");
     return 0;
 }
