@@ -230,11 +230,12 @@ NTSTATUS DadaMicStart(
         }
     }
 
+    ULONG next_bank = (DadaMmioRead32(mic->Bus, 0x104Cu) & 1u) ^ 1u;
     ULONG divider = 1u;
-    status = MicSdwTransfer(dev, mic, FALSE, 0xF0u, &divider, TRUE);
+    status = MicSdwTransfer(dev, mic, FALSE, next_bank ? 0xF0u : 0xE0u, &divider, TRUE);
     if (!NT_SUCCESS(status)) goto fail;
     ULONG shape = 15u;
-    status = MicSdwTransfer(dev, mic, FALSE, 0x70u, &shape, TRUE);
+    status = MicSdwTransfer(dev, mic, FALSE, next_bank ? 0x70u : 0x60u, &shape, TRUE);
     if (!NT_SUCCESS(status)) goto fail;
 
     /* Reset DEC0/DEC1 TX Macro paths to clean 48 kHz defaults */

@@ -504,7 +504,6 @@ NTSTATUS DadaI2cAndAmpsInit(PDADA_AUDIO_DEV dev) {
         }
 
         (VOID)Cs35l43WriteLocked(dev, addr, CS35L43_REG_GLOBAL_ENABLES, 0u);
-        (VOID)Cs35l43WriteLocked(dev, addr, CS35L43_REG_BLOCK_ENABLES, 0u);
         status = Cs35l43WriteLocked(dev, addr, CS35L43_REG_ERRATA_7404, 0x11330000u);
         if (!NT_SUCCESS(status)) goto out;
         status = Cs35l43UpdateBitsLocked(dev, addr, CS35L43_REG_GPIO_PAD_CONTROL, 0x07000000u, 4u << 24);
@@ -512,7 +511,8 @@ NTSTATUS DadaI2cAndAmpsInit(PDADA_AUDIO_DEV dev) {
         status = Cs35l43UpdateBitsLocked(dev, addr, CS35L43_REG_ASP_CONTROL3, 0x00000003u, 0x00000003u);
         if (!NT_SUCCESS(status)) goto out;
         (VOID)Cs35l43WriteLocked(dev, addr, CS35L43_REG_IRQ1_MASK_1, 0xFFFFFFFFu);
-        (VOID)Cs35l43UpdateBitsLocked(dev, addr, CS35L43_REG_ALIVE_DCIN_WD, 0x0000007Fu, 0x00000003u);
+        /* Match Xiaomi 15 dada_ctl_defaults ("B/T DC Watchdog Enable" = 0) */
+        (VOID)Cs35l43UpdateBitsLocked(dev, addr, CS35L43_REG_ALIVE_DCIN_WD, 0x0000007Fu, 0x00000002u);
     }
 
     dev->AmpsProbed = TRUE;
@@ -582,17 +582,24 @@ NTSTATUS DadaCs35l43StartStream(PDADA_AUDIO_DEV dev) {
         if (!NT_SUCCESS(status)) goto fail;
     }
 
-    /* Allow PLL to lock on active 1.536 MHz BCLK before enabling boost & Class-D stage */
-    DadaSleepMs(5);
-
     for (ULONG i = 0; i < 2u; i++) {
         UCHAR addr = kAmpAddrs[i];
+        (VOID)Cs35l43WriteLocked(dev, addr, CS35L43_REG_IRQ1_EINT_1, 0xFFFFFFFFu);
         (VOID)Cs35l43WriteLocked(dev, addr, CS35L43_REG_ERROR_RELEASE, 0u);
-        (VOID)Cs35l43ReadLocked(dev, addr, CS35L43_REG_IRQ1_STS_2, &dev->AmpStatus2[i]);
-        status = Cs35l43UpdateBitsLocked(dev, addr, CS35L43_REG_BLOCK_ENABLES, 0x00000031u, (2u << 4) | 1u);
+        /* Enable VPMON/VBSTMON/TEMPMON/VMON/IMON ADCs + Class-H Boost (2<<4) + AMP_EN (1),
+         * then assert GLOBAL_ENABLES=1 and PWRMGT_CTL=MEM_RDY (2) per cs35l43_main_amp_event(). */
+        status = Cs35l43UpdateBitsLocked(dev, addr, CS35L43_REG_BLOCK_ENABLES, 0x00003731u, 0x00003721u);
         if (!NT_SUCCESS(status)) goto fail;
         status = Cs35l43WriteLocked(dev, addr, CS35L43_REG_GLOBAL_ENABLES, 1u);
         if (!NT_SUCCESS(status)) goto fail;
+        status = Cs35l43WriteLocked(dev, addr, CS35L43_REG_PWRMGT_CTL, 2u);
+        if (!NT_SUCCESS(status)) goto fail;
+    }
+
+    /* Wait 15 ms for PLL lock & MSM_PUP_DONE after GLOBAL_ENABLES=1, then latch live STS2 */
+    DadaSleepMs(15);
+    for (ULONG i = 0; i < 2u; i++) {
+        (VOID)Cs35l43ReadLocked(dev, kAmpAddrs[i], CS35L43_REG_IRQ1_STS_2, &dev->AmpStatus2[i]);
     }
 
     dev->AmpsActive = TRUE;
@@ -602,7 +609,7 @@ NTSTATUS DadaCs35l43StartStream(PDADA_AUDIO_DEV dev) {
 fail:
     for (ULONG i = 0; i < 2u; i++) {
         (VOID)Cs35l43WriteLocked(dev, kAmpAddrs[i], CS35L43_REG_GLOBAL_ENABLES, 0u);
-        (VOID)Cs35l43WriteLocked(dev, kAmpAddrs[i], CS35L43_REG_BLOCK_ENABLES, 0u);
+        (VOID)Cs35l43UpdateBitsLocked(dev, kAmpAddrs[i], CS35L43_REG_BLOCK_ENABLES, 0x00003701u, 0u);
     }
     dev->AmpsActive = FALSE;
     KeReleaseMutex(&dev->I2cLock, FALSE);
@@ -616,7 +623,7 @@ VOID DadaCs35l43MuteStream(PDADA_AUDIO_DEV dev) {
         for (ULONG i = 0; i < 2u; i++) {
             UCHAR addr = kAmpAddrs[i];
             (VOID)Cs35l43WriteLocked(dev, addr, CS35L43_REG_GLOBAL_ENABLES, 0u);
-            (VOID)Cs35l43WriteLocked(dev, addr, CS35L43_REG_BLOCK_ENABLES, 0u);
+            (VOID)Cs35l43UpdateBitsLocked(dev, addr, CS35L43_REG_BLOCK_ENABLES, 0x00003701u, 0u);
             (VOID)Cs35l43WriteLocked(dev, addr, CS35L43_REG_ASP_ENABLES1, 0u);
         }
         DadaSleepMs(5);
