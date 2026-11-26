@@ -17,7 +17,7 @@ struct _DADA_MIC_CTX {
     PUCHAR LpiPins;
     ULONG SavedLpiPin[4];
     ULONG SavedReset[2];
-    ULONG SavedTxClk[2];
+    ULONG SavedTxClk[3];
     ULONG SavedVaClk[4];
     ULONG SavedBusCfg;
     VOID (*Service)(PDADA_AUDIO_DEV, PVOID);
@@ -139,9 +139,11 @@ NTSTATUS DadaMicStart(
     for (ULONG i = 0; i < 4u; i++) {
         ULONG off = kLpiPinNums[i] * 0x1000u;
         mic->SavedLpiPin[i] = DadaMmioRead32(mic->LpiPins, off);
-        DadaMmioWrite32(mic->LpiPins, off, (mic->SavedLpiPin[i] & ~0x3FFu) | (i == 1u ? 6u : 4u));
+        /* Match sm8750.dtsi tx_swr_active: slew=1 (1<<11), ds=2mA (0<<6), func=1 (1<<2),
+         * bias-disable (0) on gpio0 clk, bias-bus-hold (2) on gpio1/gpio2/gpio14 data lanes. */
+        DadaMmioWrite32(mic->LpiPins, off, (mic->SavedLpiPin[i] & ~0x1BFFu) | 0x0800u | (i == 0u ? 4u : 6u));
     }
-    for (ULONG i = 0; i < 2u; i++) mic->SavedTxClk[i] = DadaMmioRead32(mic->Tx, i * 4u);
+    for (ULONG i = 0; i < 3u; i++) mic->SavedTxClk[i] = DadaMmioRead32(mic->Tx, i * 4u);
     for (ULONG i = 0; i < 4u; i++) mic->SavedVaClk[i] = DadaMmioRead32(mic->Va, kVaSaveRegs[i]);
     mic->ResetClaimed = TRUE;
 
@@ -160,8 +162,10 @@ NTSTATUS DadaMicStart(
     DadaMmioWrite32(mic->Va, 0xA4u, 0x0Cu);
     DadaMmioWrite32(mic->Va, 0xDCu, 0x06u);
     for (ULONG i = 0; i < 3u; i++) DadaMmioWrite32(mic->Va, 0xD0u + i * 4u, 0xCCu);
+    DadaMmioWrite32(mic->Tx, 0x08u, 3u);
     DadaMmioWrite32(mic->Va, 0x08u, 3u);
     MicWaitMs(dev, mic, 1u);
+    DadaMmioWrite32(mic->Tx, 0x08u, 1u);
     DadaMmioWrite32(mic->Va, 0x08u, 1u);
 
     WcdResetOutput(dev, mic->SavedReset[0], TRUE);
@@ -214,28 +218,49 @@ NTSTATUS DadaMicStart(
     status = MicRunSequence(dev, mic, bias_seq, bias_cnt);
     if (!NT_SUCCESS(status)) goto fail;
 
-    /* Configure SoundWire PDM data ports: Slave Port 1 (ADC1/2) -> Master Port 3 (0x1324) */
+    /* Configure SoundWire PDM data port matching sm8750-xiaomi-dada-mainline.dts:
+     * qcom,tx-port-mapping = <2 2 3 4> & sm8750.dtsi swr2 Port 2:
+     * WCD9395 Slave Port 1 (0x120, BIT(1)=ADC2) -> swr2 Master Port 2 (0x1224),
+     * si=1 (sample_interval=2), off1=0, off2=0, hctrl=0xF0, lane_control=2 (gpio14). */
+    status = MicSdwWrite(dev, mic, 0x102u, 0u); /* SDW_DPN_PORTCTRL(1): isochronous normal */
+    if (!NT_SUCCESS(status)) goto fail;
+    status = MicSdwWrite(dev, mic, 0x103u, 0u); /* SDW_DPN_BLOCKCTRL1(1): bps-1 = 0 (1-bit PDM) */
+    if (!NT_SUCCESS(status)) goto fail;
+    DadaMmioWrite32(mic->Bus, 0x122Cu, 0u);     /* SWRM_DP2_BLOCK_CTRL_1: bps-1 = 0 */
     for (ULONG bank = 0; bank < 2u; bank++) {
-        for (ULONG port = 0; port < 2u; port++) {
-            ULONG host = 0x1324u + port * 0x100u + bank * 0x40u;
-            ULONG slave = 0x120u + port * 0x100u + bank * 0x10u;
-            DadaMmioWrite32(mic->Bus, host, ((port ? 2u : 3u) << 24) | 3u);
-            DadaMmioWrite32(mic->Bus, host + 4u, port + 1u);
-            status = MicSdwWrite(dev, mic, slave + 2u, 3u);
-            if (!NT_SUCCESS(status)) goto fail;
-            status = MicSdwWrite(dev, mic, slave + 8u, port + 1u);
-            if (!NT_SUCCESS(status)) goto fail;
-            status = MicSdwWrite(dev, mic, slave, port ? 2u : 3u);
-            if (!NT_SUCCESS(status)) goto fail;
-        }
+        ULONG host = 0x1224u + bank * 0x40u;
+        ULONG slave = 0x120u + bank * 0x10u;
+        DadaMmioWrite32(mic->Bus, host + 0x00u, (0x02u << 24) | 0x01u); /* en_chan=BIT(1) ADC2, off1=0, off2=0, si=1 */
+        DadaMmioWrite32(mic->Bus, host + 0x04u, 2u);                    /* lane_control = 2 (swr_tx_data2 / gpio14) */
+        DadaMmioWrite32(mic->Bus, host + 0x10u, 0xF0u);                 /* HSTOP=15, HSTART=0 */
+        status = MicSdwWrite(dev, mic, slave + 2u, 1u);                 /* SDW_DPN_SAMPLECTRL1 = si = 1 */
+        if (!NT_SUCCESS(status)) goto fail;
+        status = MicSdwWrite(dev, mic, slave + 4u, 0u);                 /* SDW_DPN_OFFSETCTRL1 = 0 */
+        if (!NT_SUCCESS(status)) goto fail;
+        status = MicSdwWrite(dev, mic, slave + 8u, 2u);                 /* SDW_DPN_LANECTRL = 2 */
+        if (!NT_SUCCESS(status)) goto fail;
+        status = MicSdwWrite(dev, mic, slave + 0u, 0x02u);              /* SDW_DPN_CHANNELEN = BIT(1) (ADC2) */
+        if (!NT_SUCCESS(status)) goto fail;
     }
 
-    ULONG next_bank = (DadaMmioRead32(mic->Bus, 0x104Cu) & 1u) ^ 1u;
+    /*
+     * WCD9395 was just hard-reset via gpio101, so the SoundWire slave is always
+     * on Bank 0. Align swr2 Master to Bank 0 first if needed, then broadcast a
+     * synchronous Bank 0 -> Bank 1 switch so both Master and Slave commit DP1.
+     */
+    if ((DadaMmioRead32(mic->Bus, 0x104Cu) & 1u) != 0u) {
+        ULONG div0 = 1u;
+        status = MicSdwTransfer(dev, mic, FALSE, 0xE0u, &div0, TRUE);
+        if (!NT_SUCCESS(status)) goto fail;
+        ULONG shp0 = 15u;
+        status = MicSdwTransfer(dev, mic, FALSE, 0x60u, &shp0, TRUE);
+        if (!NT_SUCCESS(status)) goto fail;
+    }
     ULONG divider = 1u;
-    status = MicSdwTransfer(dev, mic, FALSE, next_bank ? 0xF0u : 0xE0u, &divider, TRUE);
+    status = MicSdwTransfer(dev, mic, FALSE, 0xF0u, &divider, TRUE);
     if (!NT_SUCCESS(status)) goto fail;
     ULONG shape = 15u;
-    status = MicSdwTransfer(dev, mic, FALSE, next_bank ? 0x70u : 0x60u, &shape, TRUE);
+    status = MicSdwTransfer(dev, mic, FALSE, 0x70u, &shape, TRUE);
     if (!NT_SUCCESS(status)) goto fail;
 
     /* Reset DEC0/DEC1 TX Macro paths to clean 48 kHz defaults */
@@ -272,7 +297,7 @@ VOID DadaMicStop(PDADA_AUDIO_DEV dev, PDADA_MIC_CTX mic) {
         DadaMmioWrite32(rst_pin, 4u, mic->SavedReset[1]);
         DadaMmioWrite32(rst_pin, 0u, mic->SavedReset[0]);
         for (ULONG d = 0; d < 2u; d++) DadaMmioWrite32(mic->Tx, 0x400u + d * 0x80u, 4u);
-        for (ULONG i = 0; i < 2u; i++) DadaMmioWrite32(mic->Tx, i * 4u, mic->SavedTxClk[i]);
+        for (ULONG i = 0; i < 3u; i++) DadaMmioWrite32(mic->Tx, i * 4u, mic->SavedTxClk[i]);
         for (ULONG i = 0; i < 4u; i++) {
             DadaMmioWrite32(mic->Va, kVaSaveRegs[i], mic->SavedVaClk[i]);
             DadaMmioWrite32(mic->LpiPins, kLpiPinNums[i] * 0x1000u, mic->SavedLpiPin[i]);

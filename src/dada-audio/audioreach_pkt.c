@@ -745,9 +745,9 @@ static const DADA_MIC_REG_OP kDadaMicBias[] = {
 
 static const DADA_MIC_REG_OP kDadaMicStart[] = {
     { 0x0104, 0, 0x01 }, /* TX DEC0 MUX = SWR_MIC */
-    { 0x0100, 0, 0x05 }, /* TX SMIC MUX0 = SWR_MIC5 (WCD9395 Slave Port 1 ch1 = ADC2 / AMIC4) */
+    { 0x0100, 0, 0x02 }, /* TX SMIC MUX0 = SWR_MIC1 (TX SWR_INPUT1 = SWR2 Port 2 ch1 = ADC2 / AMIC4) */
     { 0x010C, 0, 0x01 }, /* TX DEC1 MUX = SWR_MIC */
-    { 0x0108, 0, 0x05 }, /* TX SMIC MUX1 = SWR_MIC5 (ADC2 / AMIC4 stereo duplicate) */
+    { 0x0108, 0, 0x02 }, /* TX SMIC MUX1 = SWR_MIC1 (ADC2 / AMIC4 stereo duplicate) */
     { 0x0000, 1, 0x01 },
     { 0x0004, 1, 0x03 },
     { 0x0004, 1, 0x01 },
@@ -757,16 +757,18 @@ static const DADA_MIC_REG_OP kDadaMicStart[] = {
     { 0x345A, 2, 0x0F }, /* WCD939X_DIGITAL_CDC_AMIC_CTL: select analog mic mode on IN1..IN4 */
     { 0x3127, 2, 0x20 }, /* WCD939X_TX_NEW_CH12_MUX: ADC2 = CH2_AMIC4 (4 << 3), ADC1 = DISABLE (0) */
     { 0x3128, 2, 0x00 }, /* WCD939X_TX_NEW_CH34_MUX: ADC3/ADC4 disabled */
-    { 0x300F, 2, 0x12 }, /* WCD939X_ANA_TX_CH2 pre-enable gain = +18 dB */
+    { 0x300F, 2, 0x12 }, /* WCD939X_ANA_TX_CH2 gain = +18 dB */
     { 0x0000, 3, 0x10 }, /* 16 ms settle */
+    { 0x0090, 0, 0x01 }, /* CDC_TX_TOP_CSR_FREQ_MCLK = 9.6 MHz */
     { 0x0000, 0, 0x01 }, /* CDC_TX_CLK_RST_CTRL_MCLK_CONTROL = EN */
     { 0x0004, 0, 0x01 }, /* CDC_TX_CLK_RST_CTRL_FS_CNT_CONTROL = EN */
-    { 0x3409, 2, 0x20 }, /* WCD939X_DIGITAL_CDC_DIG_CLK_CTL: TXD1_CLK_EN only (TXD0 off) */
+    { 0x0008, 0, 0x01 }, /* CDC_TX_CLK_RST_CTRL_SWR_CONTROL = CLK_EN */
+    { 0x3409, 2, 0xE0 }, /* WCD939X_DIGITAL_CDC_DIG_CLK_CTL: TXD3|TXD2|TXD1_CLK_EN for MICB4+ADC2 (TXD0 off) */
     { 0x3408, 2, 0x18 }, /* WCD939X_DIGITAL_CDC_ANA_CLK_CTL: ANA_TX_DIV2_CLK_EN | ANA_TX_CLK_EN */
-    { 0x3023, 2, 0x62 }, /* Enable MICB2 (~2.75V) */
-    { 0x3026, 2, 0x62 }, /* Enable MICB4 (~2.75V) for Xiaomi 15 bottom primary mic AMIC4 */
-    { 0x3022, 2, 0x62 }, /* Enable MICB1 (~2.75V) */
-    { 0x3025, 2, 0x62 }, /* Enable MICB3 (~2.75V) */
+    { 0x3023, 2, 0x62 }, /* Enable MICB2 (~2.70V) */
+    { 0x3026, 2, 0x62 }, /* Enable MICB4 (~2.70V) for Xiaomi 15 bottom primary mic AMIC4 */
+    { 0x3022, 2, 0x62 }, /* Enable MICB1 (~2.70V) */
+    { 0x3025, 2, 0x62 }, /* Enable MICB3 (~2.70V) */
     { 0x0000, 3, 0x05 },
     { 0x0400, 0, 0x14 }, /* DEC0 48kHz + mute */
     { 0x0480, 0, 0x14 }, /* DEC1 48kHz + mute */
@@ -782,16 +784,11 @@ static const DADA_MIC_REG_OP kDadaMicStart[] = {
     { 0x0498, 0, 0x01 },
     { 0x0000, 3, 0x06 },
     { 0x048C, 0, 0x04 }, /* DEC1 digital volume = +4 dB */
-    { 0x300F, 2, 0x32 }, /* ADC2 HPF2_INIT = 1 (+18 dB) */
-    { 0x3410, 2, 0x50 }, /* TXD1_MODE = HIFI (5 << 4), TXD0_MODE = 0 (disabled) */
-    { 0x300F, 2, 0x92 }, /* TX_CH2_ENABLE (BIT 7) | +18 dB gain, HPF2_INIT = 0 */
-    { 0x0000, 3, 0x02 },
-    { 0x3405, 2, 0x10 },
-    { 0x0000, 3, 0x06 },
-    { 0x3405, 2, 0x11 },
-    { 0x3405, 2, 0x10 },
-    { 0x3405, 2, 0x00 },
-    { 0x0000, 3, 0x0B },
+    { 0x300F, 2, 0x32 }, /* ADC2 HPF2_INIT = 1 (BIT 5) | +18 dB */
+    { 0x3410, 2, 0x30 }, /* TXD1_MODE = ADC_MODE_VAL_NORMAL (3 << 4, 9.6 MHz), TXD0_MODE = 0 (disabled) */
+    { 0x300F, 2, 0x12 }, /* Clear HPF2_INIT, keep +18 dB gain (matches wcd939x_adc_enable_req) */
+    { 0x3405, 2, 0x00 }, /* WCD939X_DIGITAL_SWR_TX_CLK_RATE = 9.6 MHz (0) on both Bank 0 and Bank 1 */
+    { 0x0000, 3, 0x14 }, /* 20 ms analog + decimator settle before unmute */
     { 0x0400, 0, 0x24 }, /* Unmute DEC0 */
     { 0x0480, 0, 0x24 }  /* Unmute DEC1 */
 };

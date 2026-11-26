@@ -155,26 +155,37 @@ static void test_wcd9395_adc1_oscillation_guard_and_volume(void) {
     da_u32 n = 0;
     const DADA_MIC_REG_OP *seq = DadaMicGetStartSequence(&n);
     assert(n > 20u);
-    int saw_ch1_zero = 0, saw_amic4 = 0, saw_adc2_en = 0;
+    int saw_ch1_zero = 0, saw_amic4 = 0, saw_adc2_hpf_init = 0, saw_smic0 = 0, saw_smic1 = 0;
     for (da_u32 i = 0; i < n; i++) {
+        if (seq[i].Space == 0u && seq[i].Reg == 0x0100u) {
+            assert(seq[i].Value == 0x02u); /* SWR_MIC1 = SWR2 Port 2 ch1 = ADC2 (dada qcom,tx-port-mapping=<2 2 3 4>) */
+            saw_smic0 = 1;
+        }
+        if (seq[i].Space == 0u && seq[i].Reg == 0x0108u) {
+            assert(seq[i].Value == 0x02u); /* SWR_MIC1 = ADC2 */
+            saw_smic1 = 1;
+        }
         if (seq[i].Space == 2u && seq[i].Reg == 0x300Eu) {
             assert(seq[i].Value == 0x00u);
             saw_ch1_zero = 1;
         }
         if (seq[i].Space == 2u && seq[i].Reg == 0x3410u) {
             assert((seq[i].Value & 0x0Fu) == 0x00u); /* TXD0_MODE strictly disabled */
+            assert((seq[i].Value & 0xF0u) == 0x30u); /* TXD1_MODE = ADC_MODE_VAL_NORMAL (9.6 MHz) */
         }
         if (seq[i].Space == 2u && seq[i].Reg == 0x3409u) {
             assert((seq[i].Value & 0x10u) == 0x00u); /* TXD0_CLK_EN strictly disabled */
+            assert((seq[i].Value & 0xA0u) == 0xA0u); /* TXD3_CLK_EN (MICB4) + TXD1_CLK_EN (ADC2) enabled */
         }
         if (seq[i].Space == 2u && seq[i].Reg == 0x3127u && seq[i].Value == 0x20u) {
             saw_amic4 = 1;
         }
-        if (seq[i].Space == 2u && seq[i].Reg == 0x300Fu && (seq[i].Value & 0x80u) != 0u) {
-            saw_adc2_en = 1;
+        if (seq[i].Space == 2u && seq[i].Reg == 0x300Fu) {
+            assert((seq[i].Value & 0x80u) == 0x00u); /* WCD939x never sets BIT(7) override on ANA_TX_CH2 */
+            if ((seq[i].Value & 0x20u) != 0u) saw_adc2_hpf_init = 1;
         }
     }
-    assert(saw_ch1_zero && saw_amic4 && saw_adc2_en);
+    assert(saw_smic0 && saw_smic1 && saw_ch1_zero && saw_amic4 && saw_adc2_hpf_init);
 
     /* Software 16-bit PCM volume scaling (-6 dB ~ 0.501x, mute = 0). */
     da_u8 pcm[8] = { 0x00, 0x40, 0x00, 0xC0, 0xFF, 0x7F, 0x00, 0x80 }; /* +16384, -16384, +32767, -32768 */
