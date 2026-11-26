@@ -57,10 +57,184 @@
 #define GCC_CLK_OFF                     (1u << 31)
 #define GCC_HWCG                        (1u << 1)
 
+#define RPMH_TCS_OFF                    0xD00u
+#define RPMH_TCS_STRIDE                 0x2A0u
+#define RPMH_ACTIVE_TCS                 3u
+#define RPMH_DRV                        2u
+#define RPMH_WRITE_ACK                  (8u | (1u << 8) | (1u << 16))
+#define RPMH_CMD_DONE                   ((1u << 8) | (1u << 16))
+#define CMD_DB_MAGIC                    0x0C0330DBu
+#define CMD_DB_ENTRY_BYTES              24u
+
+typedef struct {
+    ULONG Wait, Control, Status, Enable, MsgId, Addr, Data, CmdStatus, CmdStride;
+} RPMH_LAYOUT;
+
+static const RPMH_LAYOUT kRpmhV2 = { 0x10u, 0x14u, 0x18u, 0x1Cu, 0x30u, 0x34u, 0x38u, 0x3Cu, 20u };
+static const RPMH_LAYOUT kRpmhV3 = { 0x20u, 0x24u, 0x28u, 0x2Cu, 0x34u, 0x38u, 0x3Cu, 0x40u, 24u };
+
 static const UCHAR kAmpAddrs[2] = { DADA_CS35L43_ADDR_BOT, DADA_CS35L43_ADDR_TOP };
 static const ULONG kAmpResetPins[2] = { DADA_GPIO_SPK_BOT_RST, DADA_GPIO_SPK_TOP_RST };
 static const ULONG kAmpIrqPins[2] = { DADA_GPIO_SPK_BOT_IRQ, DADA_GPIO_SPK_TOP_IRQ };
 static const ULONG kMi2sPins[3] = { DADA_GPIO_MI2S1_SCK, DADA_GPIO_MI2S1_WS, DADA_GPIO_MI2S1_DATA1 };
+
+static NTSTATUS RpmhSyncWrite(PUCHAR rsc, ULONG off, ULONG val) {
+    DadaMmioWrite32(rsc, off, val);
+    KeMemoryBarrier();
+    for (ULONG i = 0; i < 50u; i++) {
+        if (DadaMmioRead32(rsc, off) == val) return STATUS_SUCCESS;
+        KeStallExecutionProcessor(100);
+    }
+    return STATUS_IO_DEVICE_ERROR;
+}
+
+static USHORT CmdDbRead16(PUCHAR db, ULONG off) {
+    return (USHORT)(DadaMmioRead32(db, off & ~3u) >> (8u * (off & 3u)));
+}
+
+static BOOLEAN CmdDbFindVrm(PUCHAR db, const CHAR *name, ULONG *addr_out) {
+    ULONG key[2] = { 0u, 0u };
+    for (ULONG i = 0; i < 8u && name[i] != '\0'; i++) {
+        key[i / 4u] |= (ULONG)(UCHAR)name[i] << (8u * (i % 4u));
+    }
+    static const ULONG kSBases[2] = { 8u, 16u };
+    static const ULONG kHBases[2] = { 136u, 144u };
+    for (ULONG s = 0; s < 2u; s++) {
+        for (ULONG b = 0; b < 2u; b++) {
+            for (ULONG slv = 0; slv < 8u; slv++) {
+                ULONG sh = kSBases[s] + 16u * slv;
+                if (CmdDbRead16(db, sh) == 0u) break;
+                ULONG entries = kHBases[b] + CmdDbRead16(db, sh + 2u);
+                ULONG count = CmdDbRead16(db, sh + 6u);
+                if ((entries & 3u) != 0u || entries + count * CMD_DB_ENTRY_BYTES > DADA_CMD_DB_SIZE) continue;
+                for (ULONG j = 0; j < count; j++) {
+                    ULONG e = entries + CMD_DB_ENTRY_BYTES * j;
+                    if (DadaMmioRead32(db, e) == key[0] && DadaMmioRead32(db, e + 4u) == key[1]) {
+                        *addr_out = DadaMmioRead32(db, e + 16u);
+                        return TRUE;
+                    }
+                }
+            }
+        }
+    }
+    return FALSE;
+}
+
+static NTSTATUS RpmhVoteVrmLocked(PUCHAR rsc, PUCHAR db, const RPMH_LAYOUT *L, const CHAR *res, ULONG mv, BOOLEAN set_hpm) {
+    ULONG addr = 0u;
+    if (!CmdDbFindVrm(db, res, &addr) || addr == 0u) return STATUS_NOT_FOUND;
+
+    ULONG irq_en = DadaMmioRead32(rsc, RPMH_TCS_OFF + 0u);
+    ULONG irq_st = DadaMmioRead32(rsc, RPMH_TCS_OFF + 4u);
+    if (irq_en == MAXULONG || irq_st == MAXULONG) return STATUS_IO_DEVICE_ERROR;
+
+    ULONG chosen = MAXULONG;
+    for (ULONG pass = 0; pass < 2u && chosen == MAXULONG; pass++) {
+        for (ULONG t = 0; t < RPMH_ACTIVE_TCS; t++) {
+            ULONG b = RPMH_TCS_OFF + t * RPMH_TCS_STRIDE;
+            ULONG st = DadaMmioRead32(rsc, b + L->Status);
+            if (st == 0u || st == MAXULONG) continue;
+            if (pass == 0u && (DadaMmioRead32(rsc, b + L->Control) != 0u ||
+                               DadaMmioRead32(rsc, b + L->Enable) != 0u ||
+                               DadaMmioRead32(rsc, b + L->Wait) != 0u ||
+                               (irq_st & (1u << t)) != 0u)) {
+                continue;
+            }
+            chosen = t;
+            break;
+        }
+    }
+    if (chosen == MAXULONG) return STATUS_DEVICE_BUSY;
+
+    ULONG base = RPMH_TCS_OFF + chosen * RPMH_TCS_STRIDE;
+    ULONG bit = 1u << chosen;
+    ULONG ncmds = set_hpm ? 3u : 2u;
+    ULONG mask = (1u << ncmds) - 1u;
+    ULONG offs[3] = { 0u, set_hpm ? 8u : 4u, 4u };
+    ULONG vals[3] = { mv, set_hpm ? 7u : 1u, 1u };
+
+    NTSTATUS st = RpmhSyncWrite(rsc, RPMH_TCS_OFF + 0u, irq_en & ~bit);
+    DadaMmioWrite32(rsc, RPMH_TCS_OFF + 8u, bit);
+    if (NT_SUCCESS(st)) st = RpmhSyncWrite(rsc, base + L->Control, 0u);
+    if (NT_SUCCESS(st)) st = RpmhSyncWrite(rsc, base + L->Enable, 0u);
+    for (ULONG c = 0; c < ncmds && NT_SUCCESS(st); c++) {
+        ULONG cmd = base + c * L->CmdStride;
+        st = RpmhSyncWrite(rsc, cmd + L->MsgId, RPMH_WRITE_ACK);
+        if (NT_SUCCESS(st)) st = RpmhSyncWrite(rsc, cmd + L->Addr, addr + offs[c]);
+        if (NT_SUCCESS(st)) st = RpmhSyncWrite(rsc, cmd + L->Data, vals[c]);
+    }
+    if (NT_SUCCESS(st)) st = RpmhSyncWrite(rsc, base + L->Wait, mask);
+    if (NT_SUCCESS(st)) st = RpmhSyncWrite(rsc, base + L->Enable, mask);
+    if (NT_SUCCESS(st)) st = RpmhSyncWrite(rsc, base + L->Control, 1u << 16);
+    if (NT_SUCCESS(st)) {
+        DadaMmioWrite32(rsc, base + L->Control, (1u << 16) | (1u << 24));
+        KeMemoryBarrier();
+        BOOLEAN done = FALSE;
+        for (ULONG r = 0; r < 60u && !done; r++) {
+            KeStallExecutionProcessor(500);
+            done = (DadaMmioRead32(rsc, base + L->Status) != 0u);
+            for (ULONG c = 0; c < ncmds; c++) {
+                if ((DadaMmioRead32(rsc, base + L->CmdStatus + c * L->CmdStride) & RPMH_CMD_DONE) != RPMH_CMD_DONE) {
+                    done = FALSE;
+                }
+            }
+        }
+        st = done ? STATUS_SUCCESS : STATUS_IO_TIMEOUT;
+    }
+
+    (VOID)RpmhSyncWrite(rsc, base + L->Control, 1u << 16);
+    (VOID)RpmhSyncWrite(rsc, base + L->Control, 0u);
+    (VOID)RpmhSyncWrite(rsc, base + L->Enable, 0u);
+    (VOID)RpmhSyncWrite(rsc, base + L->Wait, 0u);
+    DadaMmioWrite32(rsc, RPMH_TCS_OFF + 8u, bit);
+    (VOID)RpmhSyncWrite(rsc, RPMH_TCS_OFF + 0u, irq_en);
+    return st;
+}
+
+static NTSTATUS VoteAudioRpmhRails(PDADA_AUDIO_DEV dev) {
+    PHYSICAL_ADDRESS pa;
+    pa.QuadPart = DADA_RPMH_RSC_PHYS;
+    PUCHAR rsc = (PUCHAR)MmMapIoSpaceEx(pa, DADA_RPMH_RSC_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+    pa.QuadPart = DADA_CMD_DB_PHYS;
+    PUCHAR db = (PUCHAR)MmMapIoSpaceEx(pa, DADA_CMD_DB_SIZE, PAGE_READONLY | PAGE_NOCACHE);
+    NTSTATUS status = STATUS_INSUFFICIENT_RESOURCES;
+    if (!rsc || !db) goto out;
+
+    ULONG major = (DadaMmioRead32(rsc, 0u) >> 16) & 0xFFu;
+    ULONG ntcs = (DadaMmioRead32(rsc, 0x0Cu) >> (6u * RPMH_DRV)) & 0x3Fu;
+    if ((major != 2u && major != 3u) || ntcs < RPMH_ACTIVE_TCS || DadaMmioRead32(db, 4u) != CMD_DB_MAGIC) {
+        status = STATUS_REVISION_MISMATCH;
+        goto out;
+    }
+
+    const RPMH_LAYOUT *L = major >= 3u ? &kRpmhV3 : &kRpmhV2;
+    static const struct { const CHAR *Name; ULONG Mv; BOOLEAN SetHpm; } kRails[] = {
+        { "smpg3",  1856u, FALSE }, /* parent 1.856V buck for ldob15 */
+        { "ldob15", 1800u, TRUE  }, /* 1.8V Audio I/O & Codec supply (pm_humu_l15) */
+        { "smpi7",  1224u, FALSE }, /* parent 1.224V buck for ldoi2 */
+        { "ldoi2",  1200u, TRUE  }, /* 1.2V WCD9395 vdd-px supply (pm_v8i_l2) */
+        { "bobb1",  3296u, TRUE  }  /* 3.3V WCD9395 vdd-mic-bias supply (pm_humu_bob1) */
+    };
+
+    PLATFORM_LOCK_GUARD guard = { 0 };
+    status = PlatformLockAcquire(&guard, FALSE);
+    if (!NT_SUCCESS(status)) goto out;
+    for (ULONG i = 0; i < RTL_NUMBER_OF(kRails); i++) {
+        status = RpmhVoteVrmLocked(rsc, db, L, kRails[i].Name, kRails[i].Mv, kRails[i].SetHpm);
+        if (!NT_SUCCESS(status)) break;
+    }
+    (VOID)PlatformLockRelease(&guard);
+
+    if (NT_SUCCESS(status)) {
+        DadaSleepMs(5);
+    }
+
+out:
+    if (db) MmUnmapIoSpace(db, DADA_CMD_DB_SIZE);
+    if (rsc) MmUnmapIoSpace(rsc, DADA_RPMH_RSC_SIZE);
+    dev->RpmhStatus = status;
+    return status;
+}
 
 static VOID SeWrite(PDADA_AUDIO_DEV dev, ULONG off, ULONG val) {
     DadaMmioWrite32(dev->Se, off, val);
@@ -144,6 +318,7 @@ static NTSTATUS I2cWaitDone(PDADA_AUDIO_DEV dev, UCHAR *rx_out, ULONG rx_len) {
         if ((irq & (M_ERRORS | M_CMD_DONE)) != 0) {
             SeWrite(dev, SE_GENI_M_IRQ_CLEAR, irq);
             if ((irq & M_ERRORS) != 0) {
+                dev->LastI2cIrq = irq;
                 return (irq & M_GP_IRQ_1) != 0 ? STATUS_NO_SUCH_DEVICE : STATUS_IO_DEVICE_ERROR;
             }
             if (rx_out != NULL && got < rx_len) {
@@ -200,8 +375,7 @@ static NTSTATUS Cs35l43UpdateBitsLocked(PDADA_AUDIO_DEV dev, UCHAR addr, ULONG r
 }
 
 static BOOLEAN IsValidCs35l43DevId(ULONG devid) {
-    return (devid & 0x00FFFFFFu) == 0x00035A43u ||
-           ((devid >> 4) & 0x00FFFFFFu) == 0x00035A43u;
+    return DadaCs35l43IsValidDevId(devid) != 0;
 }
 
 VOID DadaMi2sPinsConfigure(PDADA_AUDIO_DEV dev, BOOLEAN enable) {
@@ -226,7 +400,10 @@ VOID DadaMi2sPinsConfigure(PDADA_AUDIO_DEV dev, BOOLEAN enable) {
 
 NTSTATUS DadaI2cAndAmpsInit(PDADA_AUDIO_DEV dev) {
     KeWaitForSingleObject(&dev->I2cLock, Executive, KernelMode, FALSE, NULL);
-    NTSTATUS status = VoteI2cHubClocks(dev);
+    NTSTATUS status = VoteAudioRpmhRails(dev);
+    if (!NT_SUCCESS(status)) goto out;
+
+    status = VoteI2cHubClocks(dev);
     if (!NT_SUCCESS(status)) goto out;
 
     /* Mux gpio64 (SDA) and gpio65 (SCL) to i2chub0_se0 (func=1, 2mA, pull-up) */
@@ -247,20 +424,18 @@ NTSTATUS DadaI2cAndAmpsInit(PDADA_AUDIO_DEV dev) {
         goto out;
     }
 
-    /* Initialize QUPv3 GENI SE0 in polled I2C FIFO mode at 400 kHz */
+    /* Initialize QUPv3 GENI SE0 in polled I2C FIFO mode at 400 kHz (keep GIC SPI 464 masked via SE_IRQ_EN=0) */
     SeWrite(dev, SE_GSI_EVENT_EN, 0u);
+    SeWrite(dev, SE_IRQ_EN, 0u);
     SeWrite(dev, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFu);
     SeWrite(dev, SE_GENI_S_IRQ_CLEAR, 0xFFFFFFFFu);
     SeWrite(dev, SE_DMA_TX_IRQ_CLR, 0xFFFFFFFFu);
     SeWrite(dev, SE_DMA_RX_IRQ_CLR, 0xFFFFFFFFu);
-    SeWrite(dev, SE_IRQ_EN, 0xFFFFFFFFu);
     SeWrite(dev, SE_GENI_CGC_CTRL, DadaMmioRead32(dev->Se, SE_GENI_CGC_CTRL) | 0x7Fu);
     SeWrite(dev, SE_DMA_GENERAL_CFG, DadaMmioRead32(dev->Se, SE_DMA_GENERAL_CFG) | 0xFu);
     SeWrite(dev, GENI_OUTPUT_CTRL, 0x7Fu);
     SeWrite(dev, GENI_FORCE_DEFAULT_REG, 1u);
-    SeWrite(dev, SE_IRQ_EN, DadaMmioRead32(dev->Se, SE_IRQ_EN) | 0xFu);
     SeWrite(dev, SE_GENI_DMA_MODE_EN, DadaMmioRead32(dev->Se, SE_GENI_DMA_MODE_EN) & ~1u);
-    SeWrite(dev, SE_GSI_EVENT_EN, 0u);
     SeWrite(dev, SE_GENI_RX_WATERMARK_REG, 15u);
     SeWrite(dev, SE_GENI_RX_RFR_WATERMARK_REG, 16u);
     SeWrite(dev, SE_GENI_TX_PACKING_CFG0, 0x7F8FEu);
@@ -284,7 +459,7 @@ NTSTATUS DadaI2cAndAmpsInit(PDADA_AUDIO_DEV dev) {
         dev->IrqPinsSaved = TRUE;
     }
 
-    /* Claim eGPIO-capable reset pins gpio107 (0x40 Bottom) & gpio108 (0x42 Top) and pulse reset */
+    /* Claim eGPIO-capable reset pins gpio107 (0x40 Bottom) & gpio108 (0x42 Top) with BIT(12)=1 and pulse reset */
     if (!dev->RstPinsSaved) {
         for (ULONG i = 0; i < 2u; i++) {
             PUCHAR pin = DadaTlmmPin(dev, kAmpResetPins[i]);
@@ -297,6 +472,7 @@ NTSTATUS DadaI2cAndAmpsInit(PDADA_AUDIO_DEV dev) {
         PUCHAR pin = DadaTlmmPin(dev, kAmpResetPins[i]);
         DadaMmioWrite32(pin, 4, 0u);
         DadaMmioWrite32(pin, 0, DadaTlmmClaimOutputCtl(dev->SavedRstCtl[i], 2u));
+        dev->GpioRstCtl[i] = DadaMmioRead32(pin, 0);
     }
     KeMemoryBarrier();
     DadaSleepMs(5);
@@ -305,15 +481,23 @@ NTSTATUS DadaI2cAndAmpsInit(PDADA_AUDIO_DEV dev) {
         DadaMmioWrite32(pin, 4, DADA_TLMM_OUT_HIGH);
     }
     KeMemoryBarrier();
-    DadaSleepMs(5);
+    DadaSleepMs(10);
 
-    /* Probe both CS35L43 amplifiers and apply Cirrus errata + safe muted pad config */
+    /* Probe both CS35L42/CS35L43 amplifiers first so snapshot always records both DEVIDs */
     for (ULONG i = 0; i < 2u; i++) {
         UCHAR addr = kAmpAddrs[i];
-        status = Cs35l43ReadLocked(dev, addr, CS35L43_REG_DEVID, &dev->AmpDevId[i]);
-        if (!NT_SUCCESS(status)) goto out;
-        status = Cs35l43ReadLocked(dev, addr, CS35L43_REG_REVID, &dev->AmpRevId[i]);
-        if (!NT_SUCCESS(status)) goto out;
+        NTSTATUS st_id = Cs35l43ReadLocked(dev, addr, CS35L43_REG_DEVID, &dev->AmpDevId[i]);
+        if (NT_SUCCESS(st_id)) {
+            st_id = Cs35l43ReadLocked(dev, addr, CS35L43_REG_REVID, &dev->AmpRevId[i]);
+        }
+        if (!NT_SUCCESS(st_id) && NT_SUCCESS(status)) {
+            status = st_id;
+        }
+    }
+    if (!NT_SUCCESS(status)) goto out;
+
+    for (ULONG i = 0; i < 2u; i++) {
+        UCHAR addr = kAmpAddrs[i];
         if (!IsValidCs35l43DevId(dev->AmpDevId[i])) {
             status = STATUS_DEVICE_CONFIGURATION_ERROR;
             goto out;

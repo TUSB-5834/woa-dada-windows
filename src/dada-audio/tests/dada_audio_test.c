@@ -14,20 +14,25 @@ static da_u16 rd_u16(const da_u8 *p) {
 
 static void test_tlmm_egpio_and_cs35l43(void) {
     /* 1. gpio107/gpio108 on SM8750 have egpio_present=BIT(11) and egpio_enable=BIT(12).
-     *    Verify DadaTlmmClaimOutputCtl clears BIT(12) so APPS TLMM owns reset, while preserving upper bits. */
-    da_u32 boot_egpio = (1u << 12) | (1u << 11) | 0x5u;
-    da_u32 claimed = DadaTlmmClaimOutputCtl(boot_egpio, 2u);
-    assert((claimed & DADA_TLMM_EGPIO_ENABLE) == 0u);
-    assert((claimed & (1u << 11)) != 0u);
+     *    Per pinctrl-msm.c:232-241, setting BIT(12) when BIT(11) is present claims APPS TLMM ownership
+     *    from LPI eGPIO, whereas non-eGPIO pins (BIT(11)==0) keep BIT(12)==0. */
+    da_u32 boot_egpio_lpi_owned = (1u << 11) | 0x2Cu; /* BIT(11)=1 (egpio_present), BIT(12)=0 (owned by LPI) */
+    da_u32 claimed = DadaTlmmClaimOutputCtl(boot_egpio_lpi_owned, 2u);
+    assert((claimed & DADA_TLMM_EGPIO_ENABLE) != 0u);
+    assert((claimed & DADA_TLMM_EGPIO_PRESENT) != 0u);
     assert((claimed & DADA_TLMM_OE) != 0u);
 
-    /* Secondary MI2S SD1 mux: func=1, 8 mA => drv=((8/2)-1)=3 at bits [8:6]. */
-    da_u32 mi2s_ctl = DadaTlmmMuxCtl(0x1800u, 1u, 8u, 0u);
+    /* Secondary MI2S SD1 mux on non-eGPIO pin (gpio121/123/124, BIT(11)==0): func=1, 8 mA => drv=3 at [8:6]. */
+    da_u32 mi2s_ctl = DadaTlmmMuxCtl(0x1000u, 1u, 8u, 0u);
     assert((mi2s_ctl & DADA_TLMM_EGPIO_ENABLE) == 0u);
     assert(((mi2s_ctl >> 2) & 0xFu) == 1u);
     assert(((mi2s_ctl >> 6) & 0x7u) == 3u);
 
-    /* 2. CS35L43 32-bit big-endian wire packing for QUPv3 GENI FIFO. */
+    /* 2. CS35L42/CS35L43 DEVID check (Xiaomi 15 dada silicon reports 0x00035A42 Rev A1) & big-endian packing. */
+    assert(DadaCs35l43IsValidDevId(0x00035A42u) == 1);
+    assert(DadaCs35l43IsValidDevId(0x00035A43u) == 1);
+    assert(DadaCs35l43IsValidDevId(0x0035A430u) == 1);
+    assert(DadaCs35l43IsValidDevId(0x00000000u) == 0);
     da_u32 words[2] = { 0, 0 };
     DadaCs35l43PackBeWrite(0x00007404u, 0x11330000u, words);
     const da_u8 *b = (const da_u8 *)words;
@@ -71,15 +76,23 @@ static void test_audioreach_packets(void) {
     da_u32 clk_off = DadaArBuildPrmClk(pkt, DADA_GPR_PORT_PRIV_APM, 0x14u, 0, 0x102u, 0u, 1u);
     assert(clk_off == 64u && rd_u32(pkt + 20) == DADA_PRM_CMD_RELEASE_HW_RSC);
 
-    /* 3. Playback & Capture GRAPH_OPEN OOB payloads match Xiaomi-dada-tplg.bin subgraphs & modules. */
+    /* 3. Playback & Capture inline APM_CMD_GRAPH_OPEN packets match Xiaomi-dada-tplg.bin & dada_linux audioreach.c:536. */
     da_u32 play_oob = DadaArBuildGraphOpenPlaybackPayload(oob, sizeof(oob));
     assert(play_oob == 712u); /* 112 + 136 + 112 + 216 + 136 = 712 bytes, 8-byte aligned */
     assert(rd_u32(oob + 4) == 0x08001001u && rd_u32(oob + 16) == 2u);
     assert(rd_u32(oob + 20) == DADA_SG_PLAY_STREAM && rd_u32(oob + 64) == DADA_SG_PLAY_DEVICE);
 
+    da_u32 play_inline = DadaArBuildGraphOpenPlayback(oob, sizeof(oob), 0x21u);
+    assert(play_inline == 752u && (rd_u32(oob) >> 8) == 752u);
+    assert(rd_u32(oob + 20) == DADA_APM_CMD_GRAPH_OPEN);
+    assert(rd_u32(oob + 24) == 0u && rd_u32(oob + 28) == 0u && rd_u32(oob + 32) == 0u && rd_u32(oob + 36) == 712u);
+
     da_u32 cap_oob = DadaArBuildGraphOpenCapturePayload(oob, sizeof(oob));
     assert(cap_oob == 664u); /* 112 + 136 + 104 + 192 + 120 = 664 bytes, 8-byte aligned */
     assert(rd_u32(oob + 20) == DADA_SG_CAP_DEVICE && rd_u32(oob + 64) == DADA_SG_CAP_STREAM);
+
+    da_u32 cap_inline = DadaArBuildGraphOpenCapture(oob, sizeof(oob), 0x22u);
+    assert(cap_inline == 704u && (rd_u32(oob) >> 8) == 704u && rd_u32(oob + 32) == 0u && rd_u32(oob + 36) == 664u);
 
     da_u32 oob_cmd = DadaArBuildOobCmdPacket(
         pkt, DADA_GPR_PORT_PRIV_APM, DADA_GPR_PORT_APM, 0x20u,
@@ -87,19 +100,19 @@ static void test_audioreach_packets(void) {
     );
     assert(oob_cmd == 40u && rd_u32(pkt + 32) == 0x55u && rd_u32(pkt + 36) == play_oob);
 
-    /* 4. Verify all 8 Playback SET_CFG packets & 6 Capture SET_CFG packets fit <= 152 bytes inline. */
+    /* 4. Verify all 10 Playback SET_CFG packets & 8 Capture SET_CFG packets fit <= 152 bytes inline. */
     for (da_u32 s = 0; s < DADA_PLAY_SET_CFG_COUNT; s++) {
         da_u32 n = DadaArBuildPlaybackSetCfg(s, 0x30u + s, pkt, sizeof(pkt));
         assert(n >= 60u && n <= 152u);
         assert((rd_u32(pkt) >> 8) == n);
-        if (s == 1u) {
+        if (s == 2u) {
             /* Secondary MI2S (intf=1) SD1 (sd_line=2) internal WS (ws_src=1) */
             assert(rd_u32(pkt + 40 + 20) == 1u);
             assert(rd_u16(pkt + 40 + 24) == 2u && rd_u16(pkt + 40 + 26) == 1u);
-        } else if (s == 5u) {
+        } else if (s == 6u) {
             /* MFC uses 16-bit channel_mapping[] = {1, 2} */
             assert(rd_u16(pkt + 40 + 24) == 1u && rd_u16(pkt + 40 + 26) == 2u);
-        } else if (s == 7u) {
+        } else if (s == 9u) {
             /* WR_SHARED_MEM_EP addressed directly at 0x6001 */
             assert(rd_u32(pkt + 12) == DADA_IID_PLAY_WR_EP);
         }

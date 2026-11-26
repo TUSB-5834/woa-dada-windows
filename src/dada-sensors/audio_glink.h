@@ -7,7 +7,7 @@
 #define DADA_AUDIO_CID              1u
 #define DADA_AUDIO_LOCAL_INTENTS    16u
 #define DADA_AUDIO_INTENT_SIZE      4096u
-#define DADA_AUDIO_MAX_INTENTS      64u
+#define DADA_AUDIO_MAX_INTENTS      128u
 #define DADA_AUDIO_RX_RING_SLOTS    64u
 
 #ifndef GLINK_CMD_VERSION

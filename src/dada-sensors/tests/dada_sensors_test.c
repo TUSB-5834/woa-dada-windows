@@ -583,6 +583,21 @@ static void test_audio_glink_broker(void) {
     assert(DadaAudioCoreHandleGlink(&core, GLINK_CMD_RX_DONE_REUSE, 14u, 101u, 0u, NULL, mock_glink_read, mock_glink_send, &m, &rxq) == 1);
     assert(DadaAudioCoreCountFreeIntents(&core) == 1u);
 
+    /* Ensure >64 pre-queued small intents never block a newly granted 1024B intent for 752B inline GRAPH_OPEN. */
+    for (ds_u32 k = 0; k < 66u; k++) {
+        ds_u32 small_pair[2] = { 128u, 200u + k };
+        memcpy(m.RxFifo + 8, small_pair, sizeof(small_pair));
+        assert(DadaAudioCoreHandleGlink(&core, GLINK_CMD_INTENT, 14u, 1u, 0u, NULL, mock_glink_read, mock_glink_send, &m, &rxq) == 1);
+    }
+    const ds_u32 large_pair[2] = { 1024u, 900u };
+    memcpy(m.RxFifo + 8, large_pair, sizeof(large_pair));
+    assert(DadaAudioCoreHandleGlink(&core, GLINK_CMD_INTENT, 14u, 1u, 0u, NULL, mock_glink_read, mock_glink_send, &m, &rxq) == 1);
+    ds_u8 gpr752[752] = { 0x60u };
+    m.TxCount = 0;
+    assert(DadaAudioCoreSendGpr(&core, gpr752, sizeof(gpr752), mock_glink_send, &m) == 1);
+    memcpy(&used_iid, m.TxLog[0] + 4, 4);
+    assert(used_iid == 900u);
+
     /* 5. Reassemble fragmented TX_DATA + TX_DATA_CONT GPR response and pop from RX ring. */
     ds_u8 rx_part1[20], rx_part2[12];
     for (unsigned i = 0; i < sizeof(rx_part1); i++) rx_part1[i] = (ds_u8)(i + 1);

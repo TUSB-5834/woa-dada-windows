@@ -29,18 +29,36 @@ static da_u32 bswap32_val(da_u32 v) {
            ((v & 0xFF000000u) >> 24);
 }
 
-/* Clear BIT(12) (egpio_enable) when claiming an eGPIO-capable TLMM pin (e.g. gpio107/108) for APPS output. */
+/* On Qualcomm SM8750 TLMM (pinctrl-msm.c:232-241, pinctrl-sm8750.c:41-42):
+ *   BIT(11) = egpio_present, BIT(12) = egpio_enable.
+ *   Setting BIT(12) claims APPS TLMM ownership of an eGPIO-capable pin (e.g. gpio107/108);
+ *   clearing BIT(12) delegates the pin to LPI eGPIO. */
 da_u32 DadaTlmmClaimOutputCtl(da_u32 orig_ctl, da_u32 drive_ma) {
     da_u32 drv = drive_ma >= 2u ? ((drive_ma / 2u) - 1u) & 7u : 0u;
-    return (orig_ctl & ~(DADA_TLMM_EGPIO_ENABLE | 0x3FFu)) | DADA_TLMM_OE | (drv << 6);
+    da_u32 ctl = (orig_ctl & ~(DADA_TLMM_EGPIO_ENABLE | 0x3FFu)) | DADA_TLMM_OE | (drv << 6);
+    if ((orig_ctl & DADA_TLMM_EGPIO_PRESENT) != 0u) {
+        ctl |= DADA_TLMM_EGPIO_ENABLE;
+    }
+    return ctl;
 }
 
 da_u32 DadaTlmmMuxCtl(da_u32 orig_ctl, da_u32 func, da_u32 drive_ma, da_u32 pull) {
     da_u32 drv = drive_ma >= 2u ? ((drive_ma / 2u) - 1u) & 7u : 0u;
-    return (orig_ctl & ~(DADA_TLMM_EGPIO_ENABLE | 0x3FFu)) |
-           ((func & 0xFu) << 2) |
-           (drv << 6) |
-           (pull & 3u);
+    da_u32 ctl = (orig_ctl & ~(DADA_TLMM_EGPIO_ENABLE | 0x3FFu)) |
+                 ((func & 0xFu) << 2) |
+                 (drv << 6) |
+                 (pull & 3u);
+    if ((orig_ctl & DADA_TLMM_EGPIO_PRESENT) != 0u) {
+        ctl |= DADA_TLMM_EGPIO_ENABLE;
+    }
+    return ctl;
+}
+
+int DadaCs35l43IsValidDevId(da_u32 devid) {
+    da_u32 lo = devid & DADA_CS35L43_DEVID_MASK;
+    da_u32 hi = (devid >> 4) & DADA_CS35L43_DEVID_MASK;
+    return (lo == DADA_CS35L42_DEVID_EXPECTED || lo == DADA_CS35L43_DEVID_EXPECTED ||
+            hi == DADA_CS35L42_DEVID_EXPECTED || hi == DADA_CS35L43_DEVID_EXPECTED) ? 1 : 0;
 }
 
 /* CS35L43 AMP_CTRL PCM volume uses 11-bit two's-complement 0.25 dB steps:
@@ -435,16 +453,44 @@ da_u32 DadaArBuildGraphOpenCapturePayload(da_u8 *oob_buf, da_u32 cap) {
     return build_graph_open_payload(oob_buf, cap, kSgs, 2u, kMods, 7u, kConns, 6u);
 }
 
-static da_u32 build_logging_cfg(da_u8 *pkt, da_u32 token, da_u32 iid, da_u32 log_code) {
-    /* Combined PARAM_ID_MODULE_ENABLE (24B aligned) + PARAM_ID_DATA_LOGGING_CONFIG (28B -> 32B aligned) */
-    const da_u32 payload_size = 56u;
+/* Inline APM_CMD_GRAPH_OPEN matching dada_linux audioreach.c:536 (mem_map_handle=0, payload_address=0). */
+da_u32 DadaArBuildGraphOpenPlayback(da_u8 *pkt, da_u32 cap, da_u32 token) {
+    if (!pkt || cap < 800u) return 0u;
+    da_u32 payload_size = DadaArBuildGraphOpenPlaybackPayload(pkt + 40u, cap - 40u);
+    if (payload_size == 0u) return 0u;
+    da_zero(pkt, 40u);
+    DadaArBuildGprHeader(pkt, 40u + payload_size, DADA_GPR_PORT_PRIV_APM, DADA_GPR_PORT_APM, token, DADA_APM_CMD_GRAPH_OPEN);
+    wr_u32(pkt + 36u, payload_size);
+    return 40u + payload_size;
+}
+
+da_u32 DadaArBuildGraphOpenCapture(da_u8 *pkt, da_u32 cap, da_u32 token) {
+    if (!pkt || cap < 768u) return 0u;
+    da_u32 payload_size = DadaArBuildGraphOpenCapturePayload(pkt + 40u, cap - 40u);
+    if (payload_size == 0u) return 0u;
+    da_zero(pkt, 40u);
+    DadaArBuildGprHeader(pkt, 40u + payload_size, DADA_GPR_PORT_PRIV_APM, DADA_GPR_PORT_APM, token, DADA_APM_CMD_GRAPH_OPEN);
+    wr_u32(pkt + 36u, payload_size);
+    return 40u + payload_size;
+}
+
+static da_u32 build_module_enable_cfg(da_u8 *pkt, da_u32 token, da_u32 iid) {
+    /* Exact match to audioreach_send_u32_param(PARAM_ID_MODULE_ENABLE, 1) in audioreach.c:778-803 */
+    const da_u32 payload_size = 20u;
     build_inline_apm_cmd(pkt, payload_size, DADA_GPR_PORT_PRIV_APM, DADA_GPR_PORT_APM, token, DADA_APM_CMD_SET_CFG);
     da_u8 *p = pkt + 40;
     wr_u32(p + 0, iid);
     wr_u32(p + 4, 0x08001026u); /* PARAM_ID_MODULE_ENABLE */
     wr_u32(p + 8, 4u);
     wr_u32(p + 16, 1u);
-    p += 24;
+    return 40u + payload_size;
+}
+
+static da_u32 build_logging_fmt_cfg(da_u8 *pkt, da_u32 token, da_u32 iid, da_u32 log_code) {
+    /* Exact match to audioreach_logging_set_media_format() in audioreach.c:1144-1171 */
+    const da_u32 payload_size = 28u;
+    build_inline_apm_cmd(pkt, payload_size, DADA_GPR_PORT_PRIV_APM, DADA_GPR_PORT_APM, token, DADA_APM_CMD_SET_CFG);
+    da_u8 *p = pkt + 40;
     wr_u32(p + 0, iid);
     wr_u32(p + 4, 0x08001031u); /* PARAM_ID_DATA_LOGGING_CONFIG */
     wr_u32(p + 8, 12u);
@@ -498,8 +544,10 @@ da_u32 DadaArBuildPlaybackSetCfg(da_u32 step, da_u32 token, da_u8 *pkt, da_u32 c
     if (!pkt || cap < 160u) return 0u;
     switch (step) {
     case 0:
-        return build_logging_cfg(pkt, token, DADA_IID_PLAY_LOG_BE, 0x19ABu);
-    case 1: {
+        return build_module_enable_cfg(pkt, token, DADA_IID_PLAY_LOG_BE);
+    case 1:
+        return build_logging_fmt_cfg(pkt, token, DADA_IID_PLAY_LOG_BE, 0x19ABu);
+    case 2: {
         /* I2S_SINK (0x6011): PARAM_ID_I2S_INTF_CFG (32B) + HW_EP_MF_CFG (32B) + FRAME_SIZE_FACTOR (24B) = 88B */
         const da_u32 payload_size = 88u;
         build_inline_apm_cmd(pkt, payload_size, DADA_GPR_PORT_PRIV_APM, DADA_GPR_PORT_APM, token, DADA_APM_CMD_SET_CFG);
@@ -526,11 +574,11 @@ da_u32 DadaArBuildPlaybackSetCfg(da_u32 step, da_u32 token, da_u8 *pkt, da_u32 c
         wr_u32(p + 16, 1u);
         return 40u + payload_size;
     }
-    case 2:
-        return build_pcm_fmt_cfg(pkt, token, DADA_IID_PLAY_PCM_DEC, 1u); /* INTERLEAVED */
     case 3:
+        return build_pcm_fmt_cfg(pkt, token, DADA_IID_PLAY_PCM_DEC, 1u); /* INTERLEAVED */
+    case 4:
         return build_pcm_fmt_cfg(pkt, token, DADA_IID_PLAY_PCM_CNV, 3u); /* DEINTERLEAVED_UNPACKED */
-    case 4: {
+    case 5: {
         /* VOL_CTRL (0x6004): unity master gain 0x2000 */
         const da_u32 payload_size = 20u;
         build_inline_apm_cmd(pkt, payload_size, DADA_GPR_PORT_PRIV_APM, DADA_GPR_PORT_APM, token, DADA_APM_CMD_SET_CFG);
@@ -542,11 +590,13 @@ da_u32 DadaArBuildPlaybackSetCfg(da_u32 step, da_u32 token, da_u8 *pkt, da_u32 c
         wr_u16(p + 18, 0u);
         return 40u + payload_size;
     }
-    case 5:
-        return build_mfc_cfg(pkt, token, DADA_IID_PLAY_MFC);
     case 6:
-        return build_logging_cfg(pkt, token, DADA_IID_PLAY_LOG_FE, 0x19AFu);
-    case 7: {
+        return build_mfc_cfg(pkt, token, DADA_IID_PLAY_MFC);
+    case 7:
+        return build_module_enable_cfg(pkt, token, DADA_IID_PLAY_LOG_FE);
+    case 8:
+        return build_logging_fmt_cfg(pkt, token, DADA_IID_PLAY_LOG_FE, 0x19AFu);
+    case 9: {
         /* WR_SHARED_MEM_EP (0x6001): sent directly to dest_port = 0x6001 from DADA_GPR_PORT_PLAY_STREAM!
          * APM_SHMEM_FMT_CFG_PSIZE(2) + 16 = ALIGN(12 + 16 + 2, 8) + 16 = 32 + 16 = 48 */
         const da_u32 payload_size = 48u;
@@ -609,14 +659,18 @@ da_u32 DadaArBuildCaptureSetCfg(da_u32 step, da_u32 token, da_u8 *pkt, da_u32 ca
         return 40u + payload_size;
     }
     case 1:
-        return build_logging_cfg(pkt, token, DADA_IID_CAP_LOG_BE, 0x19ACu);
+        return build_module_enable_cfg(pkt, token, DADA_IID_CAP_LOG_BE);
     case 2:
-        return build_logging_cfg(pkt, token, DADA_IID_CAP_LOG_FE, 0x19AFu);
+        return build_logging_fmt_cfg(pkt, token, DADA_IID_CAP_LOG_BE, 0x19ACu);
     case 3:
-        return build_mfc_cfg(pkt, token, DADA_IID_CAP_MFC);
+        return build_module_enable_cfg(pkt, token, DADA_IID_CAP_LOG_FE);
     case 4:
-        return build_pcm_fmt_cfg(pkt, token, DADA_IID_CAP_PCM_CNV, 1u);
+        return build_logging_fmt_cfg(pkt, token, DADA_IID_CAP_LOG_FE, 0x19AFu);
     case 5:
+        return build_mfc_cfg(pkt, token, DADA_IID_CAP_MFC);
+    case 6:
+        return build_pcm_fmt_cfg(pkt, token, DADA_IID_CAP_PCM_CNV, 1u);
+    case 7:
         return build_pcm_fmt_cfg(pkt, token, DADA_IID_CAP_PCM_ENC, 1u);
     default:
         return 0u;

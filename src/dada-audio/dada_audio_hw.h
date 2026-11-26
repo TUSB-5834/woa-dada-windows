@@ -60,12 +60,18 @@ extern "C" {
 #define DADA_GCC_VOTE_I2CHUB_S0         (1u << 10)
 #define DADA_GCC_VOTE_I2CHUB0_MASK      (DADA_GCC_VOTE_I2CHUB_S_AHB | DADA_GCC_VOTE_I2CHUB_CORE | DADA_GCC_VOTE_I2CHUB_S0)
 
+#define DADA_RPMH_RSC_PHYS              0x16520000ULL
+#define DADA_RPMH_RSC_SIZE              0x00002000u
+#define DADA_CMD_DB_PHYS                0x81C60000ULL
+#define DADA_CMD_DB_SIZE                0x00020000u
+
 #define DADA_I2CHUB0_SE0_PHYS           0x00980000ULL
 #define DADA_I2CHUB0_SE0_SIZE           0x00004000u
 
 #define DADA_TLMM_PHYS                  0x0F100000ULL
 #define DADA_TLMM_SIZE                  0x00200000u
 #define DADA_TLMM_STRIDE                0x00001000u
+#define DADA_TLMM_EGPIO_PRESENT         (1u << 11)
 #define DADA_TLMM_EGPIO_ENABLE          (1u << 12)
 #define DADA_TLMM_OE                    (1u << 9)
 #define DADA_TLMM_OUT_HIGH              (1u << 1)
@@ -82,10 +88,11 @@ extern "C" {
 #define DADA_GPIO_MI2S1_WS              123u
 #define DADA_GPIO_MI2S1_DATA1           124u /* Secondary MI2S SD1 (do NOT touch gpio122) */
 
-/* Dual Cirrus Logic CS35L43 I2C addresses & registers */
+/* Dual Cirrus Logic CS35L42/CS35L43 I2C addresses & registers (dada silicon reports DEVID=0x00035A42 Rev A1) */
 #define DADA_CS35L43_ADDR_BOT           0x40u /* Bottom speaker -> Left (ASPRX1) */
 #define DADA_CS35L43_ADDR_TOP           0x42u /* Top speaker    -> Right (ASPRX2) */
-#define DADA_CS35L43_DEVID_EXPECTED     0x0035A430u
+#define DADA_CS35L42_DEVID_EXPECTED     0x00035A42u
+#define DADA_CS35L43_DEVID_EXPECTED     0x00035A43u
 #define DADA_CS35L43_DEVID_MASK         0x00FFFFFFu
 
 #define CS35L43_REG_DEVID               0x00000000u
@@ -185,17 +192,18 @@ extern "C" {
 #define DADA_IID_CAP_PCM_ENC            0x6023u
 #define DADA_IID_CAP_RD_EP              0x6024u
 
-#define DADA_PLAY_SET_CFG_COUNT         8u
-#define DADA_CAP_SET_CFG_COUNT          6u
+#define DADA_PLAY_SET_CFG_COUNT         10u
+#define DADA_CAP_SET_CFG_COUNT          8u
 
 /* Diagnostic IOCTL on \\.\DadaAudioDiag (\Device\DadaAudioDiag) */
 #define DADA_AUDIO_SNAPSHOT_IOCTL       0x00222400u
-#define DADA_AUDIO_SNAPSHOT_VERSION     1u
+#define DADA_AUDIO_SNAPSHOT_VERSION     3u
 
 typedef struct {
     da_u32 Size;
     da_u32 Version;
     da_i32 HardwareStatus;
+    da_i32 RpmhStatus;
     da_i32 SmmuStatus;
     da_u32 SmmuRouteReason;
     da_u32 SmmuSlot0;
@@ -204,6 +212,8 @@ typedef struct {
     da_u32 GlinkAcked;
     da_u32 GlinkRemoteIntents;
     da_u32 I2cProto;
+    da_u32 LastI2cIrq;
+    da_u32 GpioRstCtl[2];
     da_i32 AmpProbeStatus;
     da_u32 AmpDevId[2];
     da_u32 AmpRevId[2];
@@ -222,6 +232,9 @@ typedef struct {
     da_u64 CaptureBytesCompleted;
     da_u32 LastGprOpcode;
     da_u32 LastGprStatus;
+    da_u32 FailStep;
+    da_u32 FailGprOpcode;
+    da_u32 FailGprStatus;
     da_i32 MicStatus;
     da_u32 MicSdwId;
     da_i32 VolumeDbQ16[2];
@@ -231,6 +244,7 @@ typedef struct {
 /* Pure C helpers implemented in audioreach_pkt.c (host-testable) */
 da_u32 DadaTlmmClaimOutputCtl(da_u32 orig_ctl, da_u32 drive_ma);
 da_u32 DadaTlmmMuxCtl(da_u32 orig_ctl, da_u32 func, da_u32 drive_ma, da_u32 pull);
+int DadaCs35l43IsValidDevId(da_u32 devid);
 da_u32 DadaCs35l43EncodeDigVolRaw(da_i32 quarter_db);
 da_u32 DadaCs35l43EncodeAmpCtrl(da_u32 orig_val, da_i32 quarter_db);
 da_u32 DadaCs35l43EncodeAmpGain(da_u32 orig_val, da_u32 gain_db);
@@ -296,6 +310,8 @@ da_u32 DadaArBuildGraphMgmt(
 );
 da_u32 DadaArBuildGraphOpenPlaybackPayload(da_u8 *oob_buf, da_u32 cap);
 da_u32 DadaArBuildGraphOpenCapturePayload(da_u8 *oob_buf, da_u32 cap);
+da_u32 DadaArBuildGraphOpenPlayback(da_u8 *pkt, da_u32 cap, da_u32 token);
+da_u32 DadaArBuildGraphOpenCapture(da_u8 *pkt, da_u32 cap, da_u32 token);
 da_u32 DadaArBuildPlaybackSetCfg(da_u32 step, da_u32 token, da_u8 *pkt, da_u32 cap);
 da_u32 DadaArBuildCaptureSetCfg(da_u32 step, da_u32 token, da_u8 *pkt, da_u32 cap);
 da_u32 DadaArBuildWriteBufferV2(

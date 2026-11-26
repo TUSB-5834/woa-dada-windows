@@ -49,6 +49,9 @@ typedef struct _DADA_AUDIO_DEV {
     BOOLEAN Mi2sPinsOn;
 
     ULONG I2cProto;
+    ULONG LastI2cIrq;
+    ULONG GpioRstCtl[2];
+    NTSTATUS RpmhStatus;
     NTSTATUS AmpProbeStatus;
     ULONG AmpDevId[2];
     ULONG AmpRevId[2];
@@ -80,6 +83,9 @@ typedef struct _DADA_AUDIO_DEV {
     ULONGLONG DspBaseAddress;
     ULONG LastGprOpcode;
     ULONG LastGprStatus;
+    ULONG FailStep;
+    ULONG FailGprOpcode;
+    ULONG FailGprStatus;
     NTSTATUS MicStatus;
     ULONG MicSdwId;
     volatile LONG PlayGraphOpen;

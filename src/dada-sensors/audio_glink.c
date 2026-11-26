@@ -154,6 +154,14 @@ int DadaAudioCoreHandleGlink(
             read_fn(ctx, tail + 8u + i * 8u, (ds_u8 *)pair, 8u);
             ds_u32 j = 0;
             while (j < core->RemoteCount && core->RemoteIid[j] != pair[1]) j++;
+            if (j == DADA_AUDIO_MAX_INTENTS) {
+                for (ds_u32 k = 0; k < core->RemoteCount; k++) {
+                    if (core->RemoteFree[k] && core->RemoteSize[k] < pair[0]) {
+                        j = k;
+                        break;
+                    }
+                }
+            }
             if (j < DADA_AUDIO_MAX_INTENTS) {
                 core->RemoteSize[j] = pair[0];
                 core->RemoteIid[j] = pair[1];
