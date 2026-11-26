@@ -101,6 +101,53 @@ int DadaSeeMeasurement(DADA_SEE_PB payload, ds_u32 format, ds_u32 count, int req
     return 1;
 }
 
+int DadaSeeDecodeLightEvent(DADA_SEE_PB payload, int is_streaming_513, DADA_SEE_LIGHT_EVENT *out) {
+    if (!out) return 0;
+    ds_memset(out, sizeof(*out));
+    ds_u32 tag = 0, got_vec = 0;
+    ds_u64 value = 0;
+    DADA_SEE_PB data;
+    while (payload.At < payload.End) {
+        if (!DadaSeeField(&payload, &tag, &data, &value)) return 0;
+        if (tag == 1 && data.At) {
+            size_t bytes = (size_t)(data.End - data.At);
+            if (bytes < 4 || bytes > 64 || (bytes & 3u)) return 0;
+            if (is_streaming_513 && bytes == 64) {
+                /* Xiaomi 15 sns_tcs3720_fb ALS STREAMING (sensor_type=2, req_id=513) packs live
+                 * normalized [C_norm, R_norm, G_norm, B_norm] into float[4..7] (offsets 16..31). */
+                ds_memcpy(&out->LuxBits, data.At, 4);
+                ds_memcpy(out->ChBits, data.At + 16, 16);
+                out->HasChannels = 1u;
+            } else {
+                if (bytes == 64) {
+                    ds_u32 lux_bits = 0, bk_bits = 0, boled_bits = 0;
+                    ds_memcpy(&lux_bits, data.At, 4);
+                    ds_memcpy(&bk_bits, data.At + 8, 4);
+                    ds_memcpy(&boled_bits, data.At + 12, 4);
+                    if ((bk_bits & 0x7fffffffu) != 0 &&
+                        (lux_bits & 0x7fffffffu) == 0 &&
+                        (boled_bits & 0x7fffffffu) == 0) {
+                        return 0;
+                    }
+                }
+                ds_memcpy(&out->LuxBits, data.At, 4);
+            }
+            got_vec = 1u;
+        } else if (tag == 2 && !data.At) {
+            out->Status = (ds_u32)value;
+        }
+    }
+    if (!got_vec || out->Status == 0 || out->Status > 3u) return 0;
+    if (out->HasChannels) {
+        for (ds_u32 i = 0; i < 4u; i++) {
+            if ((out->ChBits[i] & 0x7f800000u) == 0x7f800000u || (out->ChBits[i] & 0x80000000u)) return 0;
+        }
+    } else {
+        if ((out->LuxBits & 0x7f800000u) == 0x7f800000u || (out->LuxBits & 0x80000000u)) return 0;
+    }
+    return 1;
+}
+
 ds_i32 DadaSeeScaled(ds_u32 bits, ds_u32 scale, ds_u32 limit) {
     ds_u32 exp = (bits >> 23) & 255u;
     if (exp == 0) return 0;

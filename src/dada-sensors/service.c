@@ -3,6 +3,7 @@
 #include <winioctl.h>
 #include <string.h>
 #include "abi.h"
+#include "als_cal.h"
 #include "vfs_core.h"
 
 /* Freestanding C17 Win32 service + console daemon for Xiaomi 15 ADSP FastRPC sensor VFS.
@@ -582,19 +583,107 @@ static DWORD WINAPI ListenerThread(PVOID param) {
     return 0;
 }
 
-static void BootAdspIfNeeded(HANDLE dev) {
-    DADA_ADSP_BOOT_REPLY rep;
-    memset(&rep, 0, sizeof(rep));
+#define DADA_IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS 0x00230498u
+
+static BOOL ControlIoctlSync(HANDLE dev, DWORD code, PVOID in_buf, DWORD in_len, PVOID out_buf, DWORD out_len) {
     OVERLAPPED ov;
     memset(&ov, 0, sizeof(ov));
     ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (!ov.hEvent) return;
+    if (!ov.hEvent) return FALSE;
     DWORD returned = 0;
-    BOOL ok = DeviceIoControl(dev, DADA_SENSORS_BOOT_ADSP_IOCTL, NULL, 0, &rep, sizeof(rep), &returned, &ov);
+    BOOL ok = DeviceIoControl(dev, code, in_buf, in_len, out_buf, out_len, &returned, &ov);
     if (!ok && GetLastError() == ERROR_IO_PENDING) {
-        GetOverlappedResult(dev, &ov, &returned, TRUE);
+        ok = GetOverlappedResult(dev, &ov, &returned, TRUE);
     }
     CloseHandle(ov.hEvent);
+    return ok;
+}
+
+static ds_u32 ReadVfsFileIntoBuffer(const WCHAR *root, const char *rel, char *buf, ds_u32 cap) {
+    WCHAR full[MAX_PATH];
+    if (build_win_path(root, rel, full, MAX_PATH) != DADA_VFS_OK) return 0;
+    HANDLE h = CreateFileW(full, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    LARGE_INTEGER sz = { .QuadPart = 0 };
+    DWORD got = 0;
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0 || sz.QuadPart >= (LONGLONG)cap ||
+        !ReadFile(h, buf, (DWORD)sz.QuadPart, &got, NULL) || got == 0) {
+        CloseHandle(h);
+        return 0;
+    }
+    CloseHandle(h);
+    buf[got] = '\0';
+    return got;
+}
+
+static void LoadAndPushAlsCalibration(const WIN_VFS_STATE *vfs, HANDLE dev) {
+    static char sAlsJsonBuf[65536];
+    static DADA_ALS_CAL_DATA sAlsCal;
+    DadaAlsInitDefaultCal(&sAlsCal);
+
+    ds_u32 coef_len = ReadVfsFileIntoBuffer(
+        vfs->RoRoot, "odm/etc/sensors/config/sm8750_tcs3720_fb.json", sAlsJsonBuf, sizeof(sAlsJsonBuf));
+    if (coef_len > 0) {
+        (void)DadaAlsParseCoefJson(sAlsJsonBuf, coef_len, &sAlsCal);
+    }
+
+    int parsed = 0;
+    ds_u32 cali_len = ReadVfsFileIntoBuffer(
+        vfs->RwRoot, "persist/sensors/lightSensorCali.json", sAlsJsonBuf, sizeof(sAlsJsonBuf));
+    if (cali_len > 0) {
+        parsed = DadaAlsParseCaliJson(sAlsJsonBuf, cali_len, &sAlsCal);
+    }
+    if (!parsed) {
+        cali_len = ReadVfsFileIntoBuffer(
+            vfs->RoRoot, "mnt/vendor/persist/sensors/lightSensorCali.json", sAlsJsonBuf, sizeof(sAlsJsonBuf));
+        if (cali_len > 0) {
+            parsed = DadaAlsParseCaliJson(sAlsJsonBuf, cali_len, &sAlsCal);
+        }
+    }
+    if (!parsed) {
+        cali_len = ReadVfsFileIntoBuffer(
+            vfs->RoRoot, "odm/etc/sensors/config/lightSensorConfig.json", sAlsJsonBuf, sizeof(sAlsJsonBuf));
+        if (cali_len > 0) {
+            parsed = DadaAlsParseCaliJson(sAlsJsonBuf, cali_len, &sAlsCal);
+        }
+    }
+    if (parsed) {
+        (void)ControlIoctlSync(dev, DADA_SENSORS_SET_ALS_CAL_IOCTL, &sAlsCal, sizeof(sAlsCal), NULL, 0);
+    }
+}
+
+static void SyncDisplayBrightness(HANDLE dev, HANDLE *lcd_io, ds_u32 *last_pct, ds_u32 force) {
+    if (*lcd_io == INVALID_HANDLE_VALUE) {
+        *lcd_io = CreateFileW(L"\\\\.\\LCD", GENERIC_READ | GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        if (*lcd_io == INVALID_HANDLE_VALUE) return;
+    }
+    UCHAR b[3] = { 0, 0, 0 };
+    DWORD ret = 0;
+    if (!DeviceIoControl(*lcd_io, DADA_IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS, NULL, 0, b, sizeof(b), &ret, NULL) ||
+        ret < 3u) {
+        CloseHandle(*lcd_io);
+        *lcd_io = INVALID_HANDLE_VALUE;
+        return;
+    }
+    ds_u32 pct = (b[0] == 1u) ? (ds_u32)b[1] : (ds_u32)b[2];
+    if (pct > 100u) pct = 100u;
+    if (!force && pct == *last_pct) return;
+    *last_pct = pct;
+
+    DADA_DISPLAY_STATE st;
+    st.Size = sizeof(st);
+    st.DisplayOn = 1u; /* Kernel PoRegisterPowerSettingCallback tracks console on/off state when available. */
+    st.BrightnessPercent = pct;
+    st.Dbv = DadaAlsBrightnessToDbv(pct, 1u);
+    (void)ControlIoctlSync(dev, DADA_SENSORS_SET_DISPLAY_STATE_IOCTL, &st, sizeof(st), NULL, 0);
+}
+
+static void BootAdspIfNeeded(HANDLE dev) {
+    static DADA_ADSP_BOOT_REPLY rep;
+    memset(&rep, 0, sizeof(rep));
+    (void)ControlIoctlSync(dev, DADA_SENSORS_BOOT_ADSP_IOCTL, NULL, 0, &rep, sizeof(rep));
 }
 
 static void RunDaemonLoop(void) {
@@ -630,6 +719,10 @@ static void RunDaemonLoop(void) {
             WaitForSingleObject(gStopEvent, 1000);
             continue;
         }
+        HANDLE lcd = INVALID_HANDLE_VALUE;
+        ds_u32 last_pct = 0xffffffffu;
+        LoadAndPushAlsCalibration(&vfs, dev);
+        SyncDisplayBrightness(dev, &lcd, &last_pct, 1u);
         BootAdspIfNeeded(dev);
         ULONG pid = GetCurrentProcessId();
         RPC_SPAN attach_span = { (UCHAR *)&pid, sizeof(pid) };
@@ -660,11 +753,16 @@ static void RunDaemonLoop(void) {
                     }
                     if (!err && !out_mod[1]) {
                         HANDLE live_waits[2] = { gStopEvent, thread };
-                        WaitForMultipleObjects(2, live_waits, FALSE, INFINITE);
+                        ds_u32 ticks = 0;
+                        while (WaitForMultipleObjects(2, live_waits, FALSE, 100) == WAIT_TIMEOUT) {
+                            ticks++;
+                            SyncDisplayBrightness(dev, &lcd, &last_pct, (ticks % 20u) == 0u ? 1u : 0u);
+                        }
                     }
                 }
             }
         }
+        if (lcd != INVALID_HANDLE_VALUE) CloseHandle(lcd);
         CancelIoEx(dev, NULL);
         if (thread) {
             WaitForSingleObject(thread, INFINITE);

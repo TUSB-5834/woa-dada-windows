@@ -130,11 +130,38 @@ static struct {
 
     ULONG AxisSignMask;
     ULONGLONG AlsOemReadyAt;
+    WDFWAITLOCK AlsLock;
+    PUCHAR FramebufferTop;
+    PVOID PowerHandle;
+    volatile LONG DisplayPowerOn;
+    volatile LONG BrightnessPct;
+    volatile LONG CurrentDbv;
+    BOOLEAN AlsCalLoaded;
+    BOOLEAN AlsStreaming;
+    DADA_ALS_CAL_DATA AlsCal;
+    DADA_ALS_FILTER_STATE AlsFilter;
+    DADA_ALS_DIAG AlsDiag;
+
     SEE_SENSOR_STATE Sensors[13];
     SEE_SAMPLE_SLOT Samples[DadaSensorCount];
     SEE_SAMPLE_SLOT ActivityAlt;
     volatile LONG64 Demands[DadaSensorCount];
 } gBus;
+
+/* GUID_CONSOLE_DISPLAY_STATE: 6fe69556-704a-47a0-8f24-c28d936fda47 */
+static const GUID kConsoleDisplayStateGuid = {
+    0x6fe69556u, 0x704au, 0x47a0u, { 0x8fu, 0x24u, 0xc2u, 0x8du, 0x93u, 0x6fu, 0xdau, 0x47u }
+};
+
+static NTSTATUS DisplayPowerCallback(LPCGUID setting_guid, PVOID value, ULONG value_len, PVOID context) {
+    UNREFERENCED_PARAMETER(context);
+    if (setting_guid && value && value_len >= sizeof(ULONG) &&
+        RtlCompareMemory(setting_guid, &kConsoleDisplayStateGuid, sizeof(GUID)) == sizeof(GUID)) {
+        ULONG state = *(const ULONG *)value;
+        InterlockedExchange(&gBus.DisplayPowerOn, state != 0u ? 1 : 0);
+    }
+    return STATUS_SUCCESS;
+}
 
 static __forceinline ULONG Rd32(PUCHAR base, ULONG offset) {
     return READ_REGISTER_ULONG((volatile ULONG *)(base + offset));
@@ -281,9 +308,89 @@ static VOID PublishVector(ULONG kind, const ULONG *bits, ULONG scale, ULONG limi
 
 static VOID EventLight(ULONG kind, ULONG id, DADA_SEE_PB payload) {
     UNREFERENCED_PARAMETER(id);
-    DADA_SEE_MEASUREMENT m;
-    if (!DadaSeeMeasurement(payload, DADA_SEE_FORMAT_LIGHT, 1, 1, &m) || (m.Bits[0] & 0x80000000u)) return;
-    PublishScalar(&gBus.Samples[kind], DadaSeeScaled(m.Bits[0], 65536000u, 1000000000u), STATUS_SUCCESS);
+    DADA_SEE_LIGHT_EVENT ev;
+    if (!DadaSeeDecodeLightEvent(payload, gBus.AlsStreaming ? 1 : 0, &ev)) return;
+
+    LONG micro[4] = { 0, 0, 0, 0 };
+    WdfWaitLockAcquire(gBus.AlsLock, NULL);
+    ds_u32 disp_on = (ds_u32)InterlockedCompareExchange(&gBus.DisplayPowerOn, 0, 0);
+    ds_u32 pct = (ds_u32)InterlockedCompareExchange(&gBus.BrightnessPct, 0, 0);
+    ds_u32 dbv = disp_on ? (ds_u32)InterlockedCompareExchange(&gBus.CurrentDbv, 0, 0) : 0u;
+    ds_u32 rgb_q16[3] = { 0, 0, 0 };
+    ds_u32 preview_rgb12 = 0;
+
+    if (gBus.FramebufferTop != NULL && disp_on && dbv > 0u) {
+        DadaAlsSampleFramebufferLinearRgb(
+            gBus.FramebufferTop,
+            DADA_FB_SAMPLE_ROWS,
+            DADA_ALS_PANEL_PITCH,
+            DADA_ALS_PANEL_WIDTH,
+            gBus.AlsCal.CenterX,
+            gBus.AlsCal.CenterY,
+            rgb_q16,
+            &preview_rgb12);
+    }
+
+    ds_u32 leak_ch[4] = { 0, 0, 0, 0 };
+    if (gBus.AlsCalLoaded && disp_on && dbv > 0u) {
+        DadaAlsInterpolateLeakage(&gBus.AlsCal, dbv, rgb_q16, leak_ch);
+    }
+
+    ds_u32 meas_ch[4] = { 0, 0, 0, 0 };
+    ds_u32 raw_mlux = 0, leak_mlux = 0, comp_mlux = 0, hold_rem = 0;
+    if (ev.HasChannels) {
+        for (ULONG c = 0; c < 4u; c++) {
+            ds_i32 sc = DadaSeeScaled(ev.ChBits[c], 65536000u, 2000000000u);
+            meas_ch[c] = sc > 0 ? (ds_u32)sc : 0u;
+        }
+        DadaAlsComputeRawAndCompLux(&gBus.AlsCal, meas_ch, leak_ch, &raw_mlux, &leak_mlux, &comp_mlux);
+    } else {
+        ds_i32 sc = DadaSeeScaled(ev.LuxBits, 65536000u, 1000000000u);
+        raw_mlux = sc > 0 ? (ds_u32)sc : 0u;
+        comp_mlux = DadaAlsCompensateScalarLux(&gBus.AlsCal, raw_mlux, leak_ch, &leak_mlux);
+    }
+
+    /* TCS3720 integrates for 1 ms (a_time_us=1000) asynchronously against the 120 Hz (8.33 ms)
+     * OLED PWM cycle. Reject isolated 1-3 frame PWM-off/partial-edge dropouts where measured raw lux
+     * falls below 60% of predicted screen self-emission while the display state is steady. */
+    ds_u32 filtered_mlux = gBus.AlsFilter.FilteredMilliLux;
+    if (ev.HasChannels && gBus.AlsFilter.Initialized && leak_mlux >= 10000u &&
+        raw_mlux * 5u < leak_mlux * 3u && gBus.AlsFilter.PwmSkipCount < 3u) {
+        gBus.AlsFilter.PwmSkipCount++;
+        hold_rem = gBus.AlsFilter.HoldSamples;
+    } else {
+        gBus.AlsFilter.PwmSkipCount = 0u;
+        filtered_mlux = DadaAlsFilterUpdate(&gBus.AlsFilter, leak_mlux, comp_mlux, &hold_rem);
+    }
+
+    gBus.AlsDiag.Size = sizeof(DADA_ALS_DIAG);
+    gBus.AlsDiag.CalLoaded = gBus.AlsCalLoaded ? 1u : 0u;
+    gBus.AlsDiag.KnotCount = gBus.AlsCal.KnotCount;
+    gBus.AlsDiag.StreamingMode = gBus.AlsStreaming ? 1u : 0u;
+    gBus.AlsDiag.DisplayOn = disp_on;
+    gBus.AlsDiag.BrightnessPercent = pct;
+    gBus.AlsDiag.Dbv = dbv;
+    gBus.AlsDiag.HoldRemaining = hold_rem;
+    gBus.AlsDiag.CenterX = gBus.AlsCal.CenterX;
+    gBus.AlsDiag.CenterY = gBus.AlsCal.CenterY;
+    for (ULONG c = 0; c < 3u; c++) gBus.AlsDiag.LinearRgbQ16[c] = rgb_q16[c];
+    gBus.AlsDiag.PreviewRgb12 = preview_rgb12;
+    for (ULONG c = 0; c < 4u; c++) {
+        gBus.AlsDiag.MeasChMilli[c] = meas_ch[c];
+        gBus.AlsDiag.LeakChMilli[c] = leak_ch[c];
+    }
+    gBus.AlsDiag.RawMilliLux = raw_mlux;
+    gBus.AlsDiag.LeakMilliLux = leak_mlux;
+    gBus.AlsDiag.CompMilliLux = comp_mlux;
+    gBus.AlsDiag.FilteredMilliLux = filtered_mlux;
+
+    micro[0] = (LONG)min(filtered_mlux, 1000000000u);
+    micro[1] = (LONG)min(raw_mlux, 1000000000u);
+    micro[2] = (LONG)min(leak_mlux, 1000000000u);
+    micro[3] = (LONG)(((dbv & 0xfffu) << 12) | (preview_rgb12 & 0xfffu));
+    WdfWaitLockRelease(gBus.AlsLock);
+
+    PublishSample(&gBus.Samples[kind], micro, 0, STATUS_SUCCESS);
 }
 
 static VOID EventSimpleOrientationAndAccel(ULONG kind, ULONG id, DADA_SEE_PB payload) {
@@ -377,7 +484,7 @@ static VOID EventIgnore(ULONG kind, ULONG id, DADA_SEE_PB payload) {
 }
 
 static const SEE_TYPE_SPEC kSensorSpecs[13] = {
-    { "ambient_light",          DadaLight,                  514,                        EventLight },
+    { "ambient_light_cal_strm", DadaLight,                  513,                        EventLight },
     { "accel",                  DadaSimpleOrientation,      513,                        EventSimpleOrientationAndAccel },
     { "gyro",                   DadaGyro,                   513,                        EventGyro },
     { "rotv",                   DadaRotation,               513,                        EventQuaternion },
@@ -395,6 +502,7 @@ static const SEE_TYPE_SPEC kSensorSpecs[13] = {
 #define SEE_ALS_OEM_INDEX 12u
 
 static const CHAR *SeeSensorName(ULONG idx) {
+    if (idx == 0u && gBus.Sensors[idx].Alternate) return "ambient_light";
     return (idx == 10u && gBus.Sensors[idx].Alternate) ? "amd" : kSensorSpecs[idx].Name;
 }
 
@@ -408,6 +516,14 @@ static VOID SeeSetSlotState(ULONG idx, NTSTATUS status) {
 static VOID SeeResetAll(NTSTATUS status) {
     RtlZeroMemory(gBus.Sensors, sizeof(gBus.Sensors));
     gBus.AlsOemReadyAt = 0;
+    gBus.AlsStreaming = FALSE;
+    if (gBus.AlsLock != NULL) {
+        WdfWaitLockAcquire(gBus.AlsLock, NULL);
+        gBus.AlsFilter.Initialized = 0;
+        WdfWaitLockRelease(gBus.AlsLock);
+    } else {
+        gBus.AlsFilter.Initialized = 0;
+    }
     for (ULONG i = 0; i < DadaSensorCount; i++) PublishScalar(&gBus.Samples[i], 0, status);
     PublishScalar(&gBus.ActivityAlt, 0, status);
 }
@@ -513,7 +629,9 @@ static VOID SeePoll(VOID) {
             static const ULONGLONG kLookupUid[2] = { 0xababababababababULL, 0xababababababababULL };
             UCHAR body[32];
             UCHAR n = (UCHAR)strlen(SeeSensorName(i));
-            UCHAR req_len = (i == SEE_ALS_OEM_INDEX) ? (UCHAR)(n + 4) : (UCHAR)(n + 6);
+            /* Omit default_only=1 for ambient_light (i==0) and ambient_light_raw so sns_suid returns
+             * the streaming ALS SUID (sensor_type=2) alongside the default on-change SUID. */
+            UCHAR req_len = (i == 0u || i == SEE_ALS_OEM_INDEX) ? (UCHAR)(n + 4) : (UCHAR)(n + 6);
             body[0] = 10; body[1] = n;
             RtlCopyMemory(body + 2, SeeSensorName(i), n);
             body[n + 2] = 16; body[n + 3] = 1;
@@ -527,8 +645,9 @@ static VOID SeePoll(VOID) {
                  : i == SEE_ALS_OEM_INDEX ? (SeeSensorActive(DadaLight, now) || SeeSensorActive(DadaProximity, now))
                  : SeeSensorActive(kSensorSpecs[i].SampleKind, now)) ||
                 (i == 4u && SeeSensorActive(DadaLinearAccel, now));
-            UCHAR rate = (UCHAR)((i >= 5u || i == 3u) ? 2u : (i == 1u && !raw_accel) ? 0u : 1u);
-            if (active && (st->Stage == 2u || (st->Stage == 3u && kSensorSpecs[i].RequestId == 513u && st->Rate != rate))) {
+            ULONG req_id = (i == 0u) ? (gBus.AlsStreaming ? 513u : 514u) : kSensorSpecs[i].RequestId;
+            UCHAR rate = (UCHAR)((i == 0u || i >= 5u || i == 3u) ? 2u : (i == 1u && !raw_accel) ? 0u : 1u);
+            if (active && (st->Stage == 2u || (st->Stage == 3u && req_id == 513u && st->Rate != rate))) {
                 if (i == 0u || i == 8u) {
                     /* Xiaomi 15 sns_tcs3720_fb shares one instance across ALS and proximity, initializes
                      * current_bk=255 (which disables TCS3720 internal VSync 0xb1[3] on first DRI IRQ), and
@@ -549,7 +668,6 @@ static VOID SeePoll(VOID) {
                     { 13, 0, 0, 32, 65 }  /* 10.0 Hz */
                 };
                 UCHAR oem_body[8];
-                ULONG req_id = kSensorSpecs[i].RequestId;
                 const UCHAR *body = NULL;
                 UCHAR body_len = 0;
                 if (req_id == 513u) {
@@ -571,6 +689,11 @@ static VOID SeePoll(VOID) {
                        (i != SEE_ALS_OEM_INDEX || (gBus.Sensors[0].Stage != 3u && gBus.Sensors[8].Stage != 3u)) &&
                        SeeSendRequest(st->Suid, 10u, NULL, 0)) {
                 st->Stage = 2u;
+                if (i == 0u && gBus.AlsLock != NULL) {
+                    WdfWaitLockAcquire(gBus.AlsLock, NULL);
+                    gBus.AlsFilter.Initialized = 0;
+                    WdfWaitLockRelease(gBus.AlsLock);
+                }
                 if (i == SEE_ALS_OEM_INDEX) gBus.AlsOemReadyAt = 0;
                 SeeSetSlotState(i, STATUS_DEVICE_NOT_READY);
             }
@@ -590,6 +713,7 @@ static VOID SeeHandleEvent(const ULONGLONG *source, DADA_SEE_PB event) {
     if (!payload.At) return;
     if (id == 768u && source[0] == 0xababababababababULL && source[1] == 0xababababababababULL) {
         ULONGLONG suid[2] = { 0, 0 };
+        BOOLEAN suid_stream = FALSE;
         LONG sensor_idx = -1;
         while (payload.At < payload.End) {
             if (!DadaSeeField(&payload, &tag, &data, &val)) return;
@@ -600,18 +724,30 @@ static VOID SeeHandleEvent(const ULONGLONG *source, DADA_SEE_PB event) {
                         sensor_idx = (LONG)i;
                     }
                 }
-            } else if (tag == 2 && data.At && !suid[0] && !suid[1]) {
+            } else if (tag == 2 && data.At) {
+                ULONGLONG cand[2] = { 0, 0 };
                 while (data.At < data.End) {
                     DADA_SEE_PB field;
                     if (!DadaSeeField(&data, &tag, &field, &val)) return;
-                    if (tag == 1 || tag == 2) suid[tag - 1] = val;
+                    if (tag == 1 || tag == 2) cand[tag - 1] = val;
+                }
+                if (cand[0] || cand[1]) {
+                    if (cand[0] == DADA_TCS3720_ALS_STREAM_SUID_LO &&
+                        cand[1] == DADA_TCS3720_ALS_STREAM_SUID_HI) {
+                        suid[0] = cand[0];
+                        suid[1] = cand[1];
+                        suid_stream = TRUE;
+                    } else if (!suid[0] && !suid[1]) {
+                        suid[0] = cand[0];
+                        suid[1] = cand[1];
+                    }
                 }
             }
         }
         if (sensor_idx < 0) return;
         SEE_SENSOR_STATE *st = &gBus.Sensors[sensor_idx];
         if (!suid[0] && !suid[1]) {
-            if (sensor_idx == 10 && !st->Alternate) {
+            if ((sensor_idx == 0 || sensor_idx == 10) && !st->Alternate) {
                 st->Alternate = 1;
                 st->Stage = 0;
                 SeeSetSlotState((ULONG)sensor_idx, STATUS_DEVICE_NOT_READY);
@@ -621,7 +757,11 @@ static VOID SeeHandleEvent(const ULONGLONG *source, DADA_SEE_PB event) {
             return;
         }
         if (st->Stage < 2 || RtlCompareMemory(st->Suid, suid, sizeof(suid)) != sizeof(suid)) {
+            if (st->Stage == 3u) {
+                (VOID)SeeSendRequest(st->Suid, 10u, NULL, 0);
+            }
             RtlCopyMemory(st->Suid, suid, sizeof(suid));
+            if (sensor_idx == 0) gBus.AlsStreaming = (BOOLEAN)(suid_stream || !st->Alternate);
             st->Stage = 2;
             SeeSetSlotState((ULONG)sensor_idx, STATUS_DEVICE_NOT_READY);
         }
@@ -1515,6 +1655,74 @@ VOID DadaTransportControlIo(WDFQUEUE queue, WDFREQUEST request, size_t out_len, 
         WdfRequestComplete(request, status);
         return;
     }
+    if (code == DADA_SENSORS_SET_ALS_CAL_IOCTL) {
+        if (out_len != 0) {
+            WdfRequestComplete(request, STATUS_INVALID_PARAMETER);
+            return;
+        }
+        const DADA_ALS_CAL_DATA *in_cal = NULL;
+        NTSTATUS status = WdfRequestRetrieveInputBuffer(request, sizeof(*in_cal), (PVOID *)&in_cal, NULL);
+        if (NT_SUCCESS(status)) {
+            if (!DadaAlsValidateCal(in_cal)) {
+                status = STATUS_INVALID_PARAMETER;
+            } else {
+                WdfWaitLockAcquire(gBus.AlsLock, NULL);
+                RtlCopyMemory(&gBus.AlsCal, in_cal, sizeof(gBus.AlsCal));
+                gBus.AlsCalLoaded = TRUE;
+                gBus.AlsFilter.Initialized = 0;
+                WdfWaitLockRelease(gBus.AlsLock);
+            }
+        }
+        WdfRequestCompleteWithInformation(request, status, 0);
+        return;
+    }
+    if (code == DADA_SENSORS_SET_DISPLAY_STATE_IOCTL) {
+        if (out_len != 0) {
+            WdfRequestComplete(request, STATUS_INVALID_PARAMETER);
+            return;
+        }
+        const DADA_DISPLAY_STATE *st_in = NULL;
+        NTSTATUS status = WdfRequestRetrieveInputBuffer(request, sizeof(*st_in), (PVOID *)&st_in, NULL);
+        if (NT_SUCCESS(status)) {
+            if (st_in->Size != sizeof(*st_in) || st_in->BrightnessPercent > 100u || st_in->Dbv > 4095u) {
+                status = STATUS_INVALID_PARAMETER;
+            } else {
+                InterlockedExchange(&gBus.BrightnessPct, (LONG)st_in->BrightnessPercent);
+                ds_u32 dbv = st_in->Dbv ? st_in->Dbv : DadaAlsBrightnessToDbv(st_in->BrightnessPercent, 1u);
+                InterlockedExchange(&gBus.CurrentDbv, (LONG)dbv);
+                if (st_in->DisplayOn <= 1u && gBus.PowerHandle == NULL) {
+                    InterlockedExchange(&gBus.DisplayPowerOn, (LONG)st_in->DisplayOn);
+                }
+            }
+        }
+        WdfRequestCompleteWithInformation(request, status, 0);
+        return;
+    }
+    if (code == DADA_SENSORS_ALS_DIAG_IOCTL) {
+        if (in_len != 0) {
+            WdfRequestComplete(request, STATUS_INVALID_PARAMETER);
+            return;
+        }
+        DADA_ALS_DIAG *out_diag = NULL;
+        NTSTATUS status = WdfRequestRetrieveOutputBuffer(request, sizeof(*out_diag), (PVOID *)&out_diag, NULL);
+        if (NT_SUCCESS(status)) {
+            WdfWaitLockAcquire(gBus.AlsLock, NULL);
+            ds_u32 disp_on = (ds_u32)InterlockedCompareExchange(&gBus.DisplayPowerOn, 0, 0);
+            gBus.AlsDiag.Size = sizeof(DADA_ALS_DIAG);
+            gBus.AlsDiag.CalLoaded = gBus.AlsCalLoaded ? 1u : 0u;
+            gBus.AlsDiag.KnotCount = gBus.AlsCal.KnotCount;
+            gBus.AlsDiag.StreamingMode = gBus.AlsStreaming ? 1u : 0u;
+            gBus.AlsDiag.DisplayOn = disp_on;
+            gBus.AlsDiag.BrightnessPercent = (ds_u32)InterlockedCompareExchange(&gBus.BrightnessPct, 0, 0);
+            gBus.AlsDiag.Dbv = disp_on ? (ds_u32)InterlockedCompareExchange(&gBus.CurrentDbv, 0, 0) : 0u;
+            gBus.AlsDiag.CenterX = gBus.AlsCal.CenterX;
+            gBus.AlsDiag.CenterY = gBus.AlsCal.CenterY;
+            RtlCopyMemory(out_diag, &gBus.AlsDiag, sizeof(*out_diag));
+            WdfWaitLockRelease(gBus.AlsLock);
+        }
+        WdfRequestCompleteWithInformation(request, status, NT_SUCCESS(status) ? sizeof(*out_diag) : 0);
+        return;
+    }
     WdfRequestComplete(request, STATUS_INVALID_DEVICE_REQUEST);
 }
 
@@ -1536,7 +1744,13 @@ NTSTATUS DadaTransportStart(WDFDEVICE filter_device, ULONG axis_sign_mask) {
     if (!gBus.Initialized) {
         NTSTATUS status = WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &gBus.Lock);
         if (!NT_SUCCESS(status)) return status;
+        status = WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &gBus.AlsLock);
+        if (!NT_SUCCESS(status)) return status;
         KeInitializeEvent(&gBus.WakeEvent, SynchronizationEvent, FALSE);
+        DadaAlsInitDefaultCal(&gBus.AlsCal);
+        gBus.DisplayPowerOn = 1;
+        gBus.BrightnessPct = 25;
+        gBus.CurrentDbv = (LONG)DadaAlsBrightnessToDbv(25u, 1u);
         gBus.SmmuSlot[0] = gBus.SmmuSlot[1] = MAXULONG;
         gBus.SmmuStatus = STATUS_DEVICE_NOT_READY;
         gBus.LinkStatus = STATUS_DEVICE_NOT_READY;
@@ -1558,6 +1772,12 @@ NTSTATUS DadaTransportStart(WDFDEVICE filter_device, ULONG axis_sign_mask) {
         DadaTransportStop();
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+    pa.QuadPart = DADA_FB_PHYS;
+    gBus.FramebufferTop = (PUCHAR)MmMapIoSpaceEx(pa, DADA_FB_MAP_SIZE, PAGE_READONLY | PAGE_WRITECOMBINE);
+    if (gBus.PowerHandle == NULL) {
+        (VOID)PoRegisterPowerSettingCallback(
+            NULL, &kConsoleDisplayStateGuid, DisplayPowerCallback, NULL, &gBus.PowerHandle);
+    }
 
     HANDLE thread_handle = NULL;
     NTSTATUS status = PsCreateSystemThread(&thread_handle, THREAD_ALL_ACCESS, NULL, NULL, NULL, WorkerThread, NULL);
@@ -1572,6 +1792,10 @@ NTSTATUS DadaTransportStart(WDFDEVICE filter_device, ULONG axis_sign_mask) {
 }
 
 VOID DadaTransportStop(VOID) {
+    if (gBus.PowerHandle != NULL) {
+        (VOID)PoUnregisterPowerSettingCallback(gBus.PowerHandle);
+        gBus.PowerHandle = NULL;
+    }
     if (gBus.Thread != NULL) {
         InterlockedExchange(&gBus.Stopping, 1);
         KeSetEvent(&gBus.WakeEvent, IO_NO_INCREMENT, FALSE);
@@ -1619,6 +1843,7 @@ VOID DadaTransportStop(VOID) {
     gBus.Smp2pIn = gBus.Smp2pOut = gBus.Desc = gBus.TxFifo = gBus.RxFifo = NULL;
     SeeResetAll(STATUS_DEVICE_NOT_CONNECTED);
 
+    if (gBus.FramebufferTop) { MmUnmapIoSpace(gBus.FramebufferTop, DADA_FB_MAP_SIZE); gBus.FramebufferTop = NULL; }
     if (gBus.Ipcc) { MmUnmapIoSpace(gBus.Ipcc, PAGE_SIZE); gBus.Ipcc = NULL; }
     if (gBus.Mutex) { MmUnmapIoSpace(gBus.Mutex, PAGE_SIZE); gBus.Mutex = NULL; }
     if (gBus.Smem) { MmUnmapIoSpace(gBus.Smem, DADA_SMEM_SIZE); gBus.Smem = NULL; }

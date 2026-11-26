@@ -6,6 +6,8 @@
 /* Read-only diagnostic & live sample CLI for Xiaomi 15 ADSP Sensor Hub (\\.\DadaSensorsRpc). */
 
 static HANDLE gOut = INVALID_HANDLE_VALUE;
+static DADA_SENSORS_SNAPSHOT gSnap;
+static DADA_ALS_DIAG gAlsDiag;
 
 static void puts_raw(const char *s) {
     DWORD len = 0, written = 0;
@@ -137,49 +139,74 @@ void mainCRTStartup(void) {
         }
     }
 
-    DADA_SENSORS_SNAPSHOT snap;
     DWORD returned = 0;
-    if (!DeviceIoControl(dev, DADA_SENSORS_SNAPSHOT_IOCTL, NULL, 0, &snap, sizeof(snap), &returned, NULL) ||
-        returned < sizeof(snap)) {
+    if (!DeviceIoControl(dev, DADA_SENSORS_SNAPSHOT_IOCTL, NULL, 0, &gSnap, sizeof(gSnap), &returned, NULL) ||
+        returned < sizeof(gSnap)) {
         puts_raw("{\"error\":\"snapshot_failed\",\"win32Error\":");
         put_u64(GetLastError());
         puts_raw("}\n");
         CloseHandle(dev);
         ExitProcess(2);
     }
+    DWORD als_ret = 0;
+    BOOL has_als_diag = DeviceIoControl(
+        dev, DADA_SENSORS_ALS_DIAG_IOCTL, NULL, 0, &gAlsDiag, sizeof(gAlsDiag), &als_ret, NULL) &&
+        als_ret >= sizeof(gAlsDiag);
     CloseHandle(dev);
 
-    puts_raw("{\n  \"version\": "); put_u64(snap.Version);
-    puts_raw(",\n  \"linkStatus\": \""); put_hex64((ds_u32)snap.LinkStatus, 8);
-    puts_raw("\",\n  \"smmuStatus\": \""); put_hex64((ds_u32)snap.SmmuStatus, 8);
-    puts_raw("\",\n  \"smmuRouteReason\": "); put_u64(snap.SmmuRouteReason);
-    puts_raw(",\n  \"smmuSlots\": ["); put_u64(snap.SmmuSlot0); puts_raw(", "); put_u64(snap.SmmuSlot1);
-    puts_raw("],\n  \"smmuSmrs\": [\""); put_hex64(snap.SmmuSmr0, 8); puts_raw("\", \""); put_hex64(snap.SmmuSmr1, 8);
-    puts_raw("\"],\n  \"smmuS2cr\": \""); put_hex64(snap.SmmuS2cr, 8);
-    puts_raw("\",\n  \"smemPartition\": \""); put_hex64(snap.SmemPartition, 8);
-    puts_raw("\",\n  \"smemPartitionSize\": "); put_u64(snap.SmemPartitionSize);
-    puts_raw(",\n  \"glinkVersionReady\": "); put_u64(snap.GlinkVersionReady);
-    puts_raw(",\n  \"glinkTxLength\": "); put_u64(snap.GlinkTxLength);
-    puts_raw(",\n  \"glinkRxLength\": "); put_u64(snap.GlinkRxLength);
-    puts_raw(",\n  \"rpc\": {\"opening\": "); put_u64(snap.RpcOpening);
-    puts_raw(", \"acked\": "); put_u64(snap.RpcAcked);
-    puts_raw(", \"rcid\": "); put_u64(snap.RpcRcid);
-    puts_raw(", \"intents\": "); put_u64(snap.RpcRemoteIntents);
-    puts_raw(", \"invokes\": "); put_u64(snap.RpcInvokes);
-    puts_raw(", \"responses\": "); put_u64(snap.RpcResponses);
-    puts_raw(", \"lastResult\": "); put_i32(snap.RpcLastResult);
-    puts_raw("},\n  \"see\": {\"opening\": "); put_u64(snap.SeeOpening);
-    puts_raw(", \"acked\": "); put_u64(snap.SeeAcked);
-    puts_raw(", \"rcid\": "); put_u64(snap.SeeRcid);
-    puts_raw(", \"intents\": "); put_u64(snap.SeeRemoteIntents);
-    puts_raw(", \"ownNode\": "); put_u64(snap.SeeOwnNode);
-    puts_raw(", \"serviceNode\": "); put_u64(snap.SeeServiceNode);
-    puts_raw(", \"servicePort\": "); put_u64(snap.SeeServicePort);
-    puts_raw(", \"packetsRx\": "); put_u64(snap.SeePacketsRx);
-    puts_raw("},\n  \"axisSignMask\": "); put_u64(snap.AxisSignMask);
+    puts_raw("{\n  \"version\": "); put_u64(gSnap.Version);
+    puts_raw(",\n  \"linkStatus\": \""); put_hex64((ds_u32)gSnap.LinkStatus, 8);
+    puts_raw("\",\n  \"smmuStatus\": \""); put_hex64((ds_u32)gSnap.SmmuStatus, 8);
+    puts_raw("\",\n  \"smmuRouteReason\": "); put_u64(gSnap.SmmuRouteReason);
+    puts_raw(",\n  \"smmuSlots\": ["); put_u64(gSnap.SmmuSlot0); puts_raw(", "); put_u64(gSnap.SmmuSlot1);
+    puts_raw("],\n  \"smmuSmrs\": [\""); put_hex64(gSnap.SmmuSmr0, 8); puts_raw("\", \""); put_hex64(gSnap.SmmuSmr1, 8);
+    puts_raw("\"],\n  \"smmuS2cr\": \""); put_hex64(gSnap.SmmuS2cr, 8);
+    puts_raw("\",\n  \"smemPartition\": \""); put_hex64(gSnap.SmemPartition, 8);
+    puts_raw("\",\n  \"smemPartitionSize\": "); put_u64(gSnap.SmemPartitionSize);
+    puts_raw(",\n  \"glinkVersionReady\": "); put_u64(gSnap.GlinkVersionReady);
+    puts_raw(",\n  \"glinkTxLength\": "); put_u64(gSnap.GlinkTxLength);
+    puts_raw(",\n  \"glinkRxLength\": "); put_u64(gSnap.GlinkRxLength);
+    puts_raw(",\n  \"rpc\": {\"opening\": "); put_u64(gSnap.RpcOpening);
+    puts_raw(", \"acked\": "); put_u64(gSnap.RpcAcked);
+    puts_raw(", \"rcid\": "); put_u64(gSnap.RpcRcid);
+    puts_raw(", \"intents\": "); put_u64(gSnap.RpcRemoteIntents);
+    puts_raw(", \"invokes\": "); put_u64(gSnap.RpcInvokes);
+    puts_raw(", \"responses\": "); put_u64(gSnap.RpcResponses);
+    puts_raw(", \"lastResult\": "); put_i32(gSnap.RpcLastResult);
+    puts_raw("},\n  \"see\": {\"opening\": "); put_u64(gSnap.SeeOpening);
+    puts_raw(", \"acked\": "); put_u64(gSnap.SeeAcked);
+    puts_raw(", \"rcid\": "); put_u64(gSnap.SeeRcid);
+    puts_raw(", \"intents\": "); put_u64(gSnap.SeeRemoteIntents);
+    puts_raw(", \"ownNode\": "); put_u64(gSnap.SeeOwnNode);
+    puts_raw(", \"serviceNode\": "); put_u64(gSnap.SeeServiceNode);
+    puts_raw(", \"servicePort\": "); put_u64(gSnap.SeeServicePort);
+    puts_raw(", \"packetsRx\": "); put_u64(gSnap.SeePacketsRx);
+    puts_raw("},\n  \"axisSignMask\": "); put_u64(gSnap.AxisSignMask);
+    if (has_als_diag) {
+        puts_raw(",\n  \"alsBoled\": {\"calLoaded\": "); put_u64(gAlsDiag.CalLoaded);
+        puts_raw(", \"knots\": "); put_u64(gAlsDiag.KnotCount);
+        puts_raw(", \"streaming\": "); put_u64(gAlsDiag.StreamingMode);
+        puts_raw(", \"displayOn\": "); put_u64(gAlsDiag.DisplayOn);
+        puts_raw(", \"brightnessPct\": "); put_u64(gAlsDiag.BrightnessPercent);
+        puts_raw(", \"dbv\": "); put_u64(gAlsDiag.Dbv);
+        puts_raw(", \"hold\": "); put_u64(gAlsDiag.HoldRemaining);
+        puts_raw(", \"center\": ["); put_u64(gAlsDiag.CenterX); puts_raw(", "); put_u64(gAlsDiag.CenterY);
+        puts_raw("], \"linearRgbQ16\": [");
+        for (int c = 0; c < 3; c++) { if (c) puts_raw(", "); put_u64(gAlsDiag.LinearRgbQ16[c]); }
+        puts_raw("], \"previewRgb12\": \""); put_hex64(gAlsDiag.PreviewRgb12, 3);
+        puts_raw("\", \"measChMilli\": [");
+        for (int c = 0; c < 4; c++) { if (c) puts_raw(", "); put_u64(gAlsDiag.MeasChMilli[c]); }
+        puts_raw("], \"leakChMilli\": [");
+        for (int c = 0; c < 4; c++) { if (c) puts_raw(", "); put_u64(gAlsDiag.LeakChMilli[c]); }
+        puts_raw("], \"rawMilliLux\": "); put_u64(gAlsDiag.RawMilliLux);
+        puts_raw(", \"leakMilliLux\": "); put_u64(gAlsDiag.LeakMilliLux);
+        puts_raw(", \"compMilliLux\": "); put_u64(gAlsDiag.CompMilliLux);
+        puts_raw(", \"filteredMilliLux\": "); put_u64(gAlsDiag.FilteredMilliLux);
+        puts_raw("}");
+    }
     puts_raw(",\n  \"sensors\": {\n");
     for (ds_u32 k = 0; k < DadaSensorCount; k++) {
-        const DADA_SENSOR_DIAG_ENTRY *e = &snap.Sensors[k];
+        const DADA_SENSOR_DIAG_ENTRY *e = &gSnap.Sensors[k];
         puts_raw("    \""); puts_raw(kSensorNames[k]); puts_raw("\": {");
         puts_raw("\"suid\": \""); put_hex64(e->SuidLow, 16); puts_raw(":"); put_hex64(e->SuidHigh, 16);
         puts_raw("\", \"stage\": "); put_u64(e->Stage);

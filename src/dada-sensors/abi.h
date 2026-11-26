@@ -25,12 +25,59 @@ typedef int64_t ds_i64;
 #define DADA_FASTRPC_SID_OFFSET  (DADA_FASTRPC_CB_SID << 32)
 
 /* IOCTLs served on \\.\DadaSensorsRpc (\Device\DadaSensorsRpc). */
-#define DADA_RPC_INVOKE              0x80012004u
-#define DADA_SENSOR_READ             0x80012008u
-#define DADA_SENSORS_SNAPSHOT_IOCTL  0x8001200Cu
-#define DADA_SENSORS_BOOT_ADSP_IOCTL 0x80012010u
+#define DADA_RPC_INVOKE                      0x80012004u
+#define DADA_SENSOR_READ                     0x80012008u
+#define DADA_SENSORS_SNAPSHOT_IOCTL          0x8001200Cu
+#define DADA_SENSORS_BOOT_ADSP_IOCTL         0x80012010u
+#define DADA_SENSORS_SET_ALS_CAL_IOCTL       0x80012014u
+#define DADA_SENSORS_SET_DISPLAY_STATE_IOCTL 0x80012018u
+#define DADA_SENSORS_ALS_DIAG_IOCTL          0x8001201Cu
 
 #define DADA_SENSORS_SNAPSHOT_VERSION 1u
+#define DADA_ALS_CAL_VERSION          1u
+#define DADA_ALS_MAX_DBV_KNOTS        32u
+
+typedef struct {
+    ds_u32 Version;
+    ds_u16 CenterX;
+    ds_u16 CenterY;
+    ds_u32 KnotCount;
+    ds_u32 ScaleChQ20[4];                         /* Q20 channel scale (1048576 = 1.0) */
+    ds_i32 LuxCoefQ24[4];                         /* Q24 C/R/G/B lux coefficients (16777216 = 1.0) */
+    ds_u16 Dbv[DADA_ALS_MAX_DBV_KNOTS];           /* Monotonic DBV knots (0..2731) */
+    ds_u32 LeakR[DADA_ALS_MAX_DBV_KNOTS][4];      /* Millicounts [C, R, G, B] at full Red */
+    ds_u32 LeakG[DADA_ALS_MAX_DBV_KNOTS][4];      /* Millicounts [C, R, G, B] at full Green */
+    ds_u32 LeakB[DADA_ALS_MAX_DBV_KNOTS][4];      /* Millicounts [C, R, G, B] at full Blue */
+    ds_u32 LeakW[DADA_ALS_MAX_DBV_KNOTS][4];      /* Millicounts [C, R, G, B] at full White */
+} DADA_ALS_CAL_DATA;
+
+typedef struct {
+    ds_u32 Size;
+    ds_u32 DisplayOn;                             /* 0 = panel off, 1 = panel on/dimmed */
+    ds_u32 BrightnessPercent;                     /* 0..100 Windows brightness level */
+    ds_u32 Dbv;                                   /* Physical panel DBV (0 or 25..2731) */
+} DADA_DISPLAY_STATE;
+
+typedef struct {
+    ds_u32 Size;
+    ds_u32 CalLoaded;
+    ds_u32 KnotCount;
+    ds_u32 StreamingMode;
+    ds_u32 DisplayOn;
+    ds_u32 BrightnessPercent;
+    ds_u32 Dbv;
+    ds_u32 HoldRemaining;
+    ds_u32 CenterX;
+    ds_u32 CenterY;
+    ds_u32 LinearRgbQ16[3];                       /* Gamma-2.2 linear [R, G, B] in 0..65536 */
+    ds_u32 PreviewRgb12;                          /* 0xRGB 4-bit per channel preview */
+    ds_u32 MeasChMilli[4];                        /* Measured unscaled [C, R, G, B] millicounts */
+    ds_u32 LeakChMilli[4];                        /* Predicted screen-leak [C, R, G, B] millicounts */
+    ds_u32 RawMilliLux;
+    ds_u32 LeakMilliLux;
+    ds_u32 CompMilliLux;
+    ds_u32 FilteredMilliLux;
+} DADA_ALS_DIAG;
 
 typedef struct {
     ds_u32 Size;

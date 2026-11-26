@@ -6,8 +6,13 @@
 #include <wdf.h>
 #include <hidport.h>
 #include "abi.h"
+#include "als_cal.h"
 #include "proto.h"
 #include "../dada-touch/drv/smmu_broker.h"
+
+#define DADA_FB_PHYS             0xFC800000ULL
+#define DADA_FB_SAMPLE_ROWS      600u
+#define DADA_FB_MAP_SIZE         0x002C0000u
 
 #define DADA_SMEM_PHYS           0x81D00000ULL
 #define DADA_SMEM_SIZE           0x00200000u

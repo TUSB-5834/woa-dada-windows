@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "../abi.h"
+#include "../als_cal.h"
 #include "../proto.h"
 #include "../vfs_core.h"
 
@@ -393,9 +394,112 @@ static void test_vfs_confinement_and_rpc(void) {
     assert(mem_find(&fs, "persist/sensors/registry/registry/cal") >= 0);
 }
 
+static void test_als_boled_compensation(void) {
+    /* Synthetic calibration fixture exercising Behind-OLED JSON parsing, per-pixel Gamma 2.2
+     * framebuffer sampling, tetrahedral color leakage interpolation, and dark-room stabilization. */
+    static const char kSynthCoefJson[] =
+        "{\"config\":{\"lo_ir_cch\":{\"data\":\"0.04\"},\"lo_ir_rch\":{\"data\":\"-0.03\"},"
+        "\"lo_ir_gch\":{\"data\":\"0.05\"},\"lo_ir_bch\":{\"data\":\"-0.06\"}}}";
+    static const char kSynthCaliJson[] =
+        "{\"cwbInfo\":{\"Center\":\"600 280\",\"PowPara\":2.2},"
+        "\"scale_data\":\"1.0 1.0 1.0 1.0\","
+        "\"panel_Info_cali\":{"
+        "\"data_r\":[\"0 0 0 0 0\",\"702 1000 900 50 20\",\"2731 4000 3600 200 80\"],"
+        "\"data_g\":[\"0 0 0 0 0\",\"702 3500 200 3200 100\",\"2731 14000 800 12800 400\"],"
+        "\"data_b\":[\"0 0 0 0 0\",\"702 1200 80 150 1100\",\"2731 4800 320 600 4400\"],"
+        "\"data_w\":[\"0 0 0 0 0\",\"702 5800 1200 3450 1250\",\"2731 23200 4800 13800 5000\"]}}";
+
+    DADA_ALS_CAL_DATA cal;
+    DadaAlsInitDefaultCal(&cal);
+    assert(DadaAlsParseCoefJson(kSynthCoefJson, (ds_u32)strlen(kSynthCoefJson), &cal) == 1);
+    assert(DadaAlsParseCaliJson(kSynthCaliJson, (ds_u32)strlen(kSynthCaliJson), &cal) == 1);
+    assert(cal.CenterX == 600u && cal.CenterY == 280u && cal.KnotCount == 3u);
+    assert(DadaAlsBrightnessToDbv(0u, 1u) == 25u);
+    assert(DadaAlsBrightnessToDbv(25u, 1u) == 702u);
+    assert(DadaAlsBrightnessToDbv(100u, 1u) == 2731u);
+    assert(DadaAlsBrightnessToDbv(50u, 0u) == 0u);
+
+    /* Reject malformed / non-monotonic calibration JSON without corrupting default state. */
+    DADA_ALS_CAL_DATA bad;
+    DadaAlsInitDefaultCal(&bad);
+    const char kBadJson[] = "{\"panel_Info_cali\":{\"data_r\":[\"500 1 1 1 1\",\"200 2 2 2 2\"]}}";
+    assert(DadaAlsParseCaliJson(kBadJson, (ds_u32)strlen(kBadJson), &bad) == 0);
+    assert(DadaAlsValidateCal(&bad) == 0);
+
+    /* Verify per-pixel Gamma 2.2 sampling on synthetic 1200x500 B8G8R8X8 top framebuffer. */
+    static ds_u8 fb[500 * DADA_ALS_PANEL_PITCH];
+    ds_u32 rgb_q16[3] = { 0 };
+    ds_u32 preview = 0;
+
+    /* Pure white (#FFFFFF): linear Q16 == 65536 across R/G/B. */
+    memset(fb, 0xff, sizeof(fb));
+    DadaAlsSampleFramebufferLinearRgb(fb, 500u, DADA_ALS_PANEL_PITCH, DADA_ALS_PANEL_WIDTH, 600u, 280u, rgb_q16, &preview);
+    assert(rgb_q16[0] == 65536u && rgb_q16[1] == 65536u && rgb_q16[2] == 65536u);
+    assert(preview == 0xfffu);
+
+    /* Fine black/white row stripe (50% white pixels, 50% black pixels):
+     * True optical power is ~50% (32768 Q16), whereas naive (127.5/255)^2.2 would under-predict 21.8% (14286). */
+    for (ds_u32 y = 0; y < 500u; y++) {
+        memset(fb + (size_t)y * DADA_ALS_PANEL_PITCH, (y & 1u) ? 0xff : 0x00, DADA_ALS_PANEL_PITCH);
+    }
+    DadaAlsSampleFramebufferLinearRgb(fb, 500u, DADA_ALS_PANEL_PITCH, DADA_ALS_PANEL_WIDTH, 600u, 280u, rgb_q16, &preview);
+    assert(rgb_q16[0] >= 30000u && rgb_q16[0] <= 35500u);
+
+    /* Dark room (2.0 lux true ambient: C=50, R=0, G=0, B=0 -> 50 * 0.04 = 2.0 lux) +
+     * 25% brightness (DBV=702) pure white window (120 Hz active-duty 870/1024 of 60 Hz cal table)
+     * with +5% OLED thermal drift on self-emission. Without compensation raw lux spikes to ~263 lux;
+     * with compensation output remains <= 4 lux! */
+    const ds_u32 white_q16[3] = { 65536u, 65536u, 65536u };
+    ds_u32 leak_ch[4] = { 0 };
+    DadaAlsInterpolateLeakage(&cal, 702u, white_q16, leak_ch);
+    assert(leak_ch[0] == 4927734u && leak_ch[1] == 1019531u && leak_ch[2] == 2931152u && leak_ch[3] == 1062012u);
+
+    const ds_u32 dark_white_meas[4] = {
+        (leak_ch[0] * 105u) / 100u + 50000u,
+        (leak_ch[1] * 105u) / 100u,
+        (leak_ch[2] * 105u) / 100u,
+        (leak_ch[3] * 105u) / 100u
+    };
+    ds_u32 raw_mlux = 0, leak_mlux = 0, comp_mlux = 0;
+    DadaAlsComputeRawAndCompLux(&cal, dark_white_meas, leak_ch, &raw_mlux, &leak_mlux, &comp_mlux);
+    assert(raw_mlux > 255000u);   /* > 255 lux uncompensated spike! */
+    assert(leak_mlux >= 249000u && leak_mlux <= 250000u);
+    assert(comp_mlux <= 4000u);   /* <= 4.0 lux after compensation! */
+
+    /* Lit room (160 lux true ambient: C=4000 -> 160 lux) + same 25% pure white screen:
+     * Compensated output preserves genuine ambient illumination (~138..162 lux). */
+    const ds_u32 lit_white_meas[4] = { leak_ch[0] + 4000000u, leak_ch[1], leak_ch[2], leak_ch[3] };
+    DadaAlsComputeRawAndCompLux(&cal, lit_white_meas, leak_ch, &raw_mlux, &leak_mlux, &comp_mlux);
+    assert(comp_mlux >= 135000u && comp_mlux <= 162000u);
+
+    /* Verify ALS STREAMING (req_id=513) 64-byte event decoder extracts live float[4..7] channels
+     * even when float[0] holds a stale cached ON-CHANGE value, and step-hold filter suppresses transition spikes. */
+    ds_u8 stream_ev[68] = { 0x0a, 0x40 };
+    const ds_u32 stale_lux = 0x43fa0000u; /* 500.0f stale float[0] */
+    const ds_u32 ch_f[4] = { 0x42480000u, 0x00000000u, 0x00000000u, 0x00000000u }; /* [50.0f, 0, 0, 0] */
+    memcpy(stream_ev + 2, &stale_lux, 4);
+    memcpy(stream_ev + 2 + 16, ch_f, 16);
+    stream_ev[66] = 0x10; stream_ev[67] = 0x03;
+    DADA_SEE_LIGHT_EVENT dec;
+    assert(DadaSeeDecodeLightEvent((DADA_SEE_PB){ stream_ev, stream_ev + sizeof(stream_ev) }, 1, &dec) == 1);
+    assert(dec.HasChannels == 1u && dec.ChBits[0] == 0x42480000u);
+
+    DADA_ALS_FILTER_STATE flt;
+    memset(&flt, 0, sizeof(flt));
+    ds_u32 hold_rem = 0;
+    assert(DadaAlsFilterUpdate(&flt, 0u, 2000u, &hold_rem) == 2000u);
+    /* Sudden screen transition from black (0 leak) to white (293.5 lux leak) with transient 1-frame 150 lux mismatch:
+     * Hold filter freezes output at 2.0 lux across the 2 transition frames! */
+    assert(DadaAlsFilterUpdate(&flt, 293500u, 150000u, &hold_rem) == 2000u && hold_rem == 1u);
+    assert(DadaAlsFilterUpdate(&flt, 293500u, 2500u, &hold_rem) == 2000u && hold_rem == 0u);
+    ds_u32 settled = DadaAlsFilterUpdate(&flt, 293500u, 2000u, &hold_rem);
+    assert(settled >= 1900u && settled <= 2300u);
+}
+
 int main(void) {
     test_fastrpc_and_proto();
     test_vfs_confinement_and_rpc();
-    puts("Dada sensors host unit tests passed: FastRPC cb@3 IOVA, SEE protobuf/orientation/light, and VFS confinement");
+    test_als_boled_compensation();
+    puts("Dada sensors host unit tests passed: FastRPC cb@3 IOVA, SEE protobuf/orientation/light, BOLED ALS compensation, and VFS confinement");
     return 0;
 }
