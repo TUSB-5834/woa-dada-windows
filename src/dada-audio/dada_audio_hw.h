@@ -157,12 +157,16 @@ extern "C" {
 #define DADA_APM_CMD_SET_CFG                    0x01001006u
 #define DADA_APM_CMD_SHARED_MEM_MAP_REGIONS     0x0100100Cu
 #define DADA_APM_CMD_SHARED_MEM_UNMAP_REGIONS   0x0100100Du
+#define DADA_APM_CMD_GET_SPF_STATE              0x01001021u
 #define DADA_APM_CMD_RSP_SHARED_MEM_MAP_REGIONS 0x02001001u
+#define DADA_APM_CMD_RSP_GET_SPF_STATE          0x02001007u
 
 #define DADA_PRM_CMD_REQUEST_HW_RSC             0x0100100Fu
 #define DADA_PRM_CMD_RELEASE_HW_RSC             0x01001010u
 #define DADA_PRM_CMD_RSP_REQUEST_HW_RSC         0x02001002u
 #define DADA_PRM_CMD_RSP_RELEASE_HW_RSC         0x02001003u
+#define DADA_Q6PRM_HW_CORE_LPASS                1u
+#define DADA_Q6PRM_HW_CORE_DCODEC               2u
 
 #define DADA_DATA_CMD_WR_SH_MEM_EP_DATA_BUF_V2      0x0400100Au
 #define DADA_DATA_CMD_RD_SH_MEM_EP_DATA_BUF_V2      0x0400100Bu
@@ -269,6 +273,11 @@ da_u32 DadaArBuildOobCmdPacket(
     da_u64 payload_dsp_addr,
     da_u32 mem_map_handle,
     da_u32 payload_size
+);
+da_u32 DadaArBuildGetSpfState(
+    da_u8 *pkt,
+    da_u32 src_port,
+    da_u32 token
 );
 da_u32 DadaArBuildMapRegions(
     da_u8 *pkt,

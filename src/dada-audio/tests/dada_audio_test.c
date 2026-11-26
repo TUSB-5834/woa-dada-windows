@@ -66,7 +66,13 @@ static void test_audioreach_packets(void) {
     da_u32 unmap_len = DadaArBuildUnmapRegions(pkt, DADA_GPR_PORT_PRIV_APM, 0x12u, 0xABCD0001u);
     assert(unmap_len == 28u && rd_u32(pkt + 24) == 0xABCD0001u);
 
-    /* 2. PRM Secondary MI2S SD1 1.536 MHz clock request/release. */
+    /* 2. SPF readiness probe, LPASS core vote, and PRM Secondary MI2S SD1 1.536 MHz clock request/release. */
+    da_u32 spf_len = DadaArBuildGetSpfState(pkt, DADA_GPR_PORT_PRIV_APM, 0x10u);
+    assert(spf_len == 24u && (rd_u32(pkt) >> 8) == 24u && rd_u32(pkt + 20) == DADA_APM_CMD_GET_SPF_STATE);
+
+    da_u32 lpass_on = DadaArBuildPrmHwCore(pkt, DADA_GPR_PORT_PRIV_APM, 0x15u, 1, 0x08001032u, DADA_Q6PRM_HW_CORE_LPASS);
+    assert(lpass_on == 60u && rd_u32(pkt + 44) == 0x08001032u && rd_u32(pkt + 56) == 1u);
+
     da_u32 clk_on = DadaArBuildPrmClk(pkt, DADA_GPR_PORT_PRIV_APM, 0x13u, 1, 0x102u, DADA_AUDIO_MI2S_BCLK_HZ, 1u);
     assert(clk_on == 76u);
     assert(rd_u32(pkt + 12) == DADA_GPR_PORT_PRM);
@@ -76,23 +82,32 @@ static void test_audioreach_packets(void) {
     da_u32 clk_off = DadaArBuildPrmClk(pkt, DADA_GPR_PORT_PRIV_APM, 0x14u, 0, 0x102u, 0u, 1u);
     assert(clk_off == 64u && rd_u32(pkt + 20) == DADA_PRM_CMD_RELEASE_HW_RSC);
 
-    /* 3. Playback & Capture inline APM_CMD_GRAPH_OPEN packets match Xiaomi-dada-tplg.bin & dada_linux audioreach.c:536. */
+    /* 3. Playback & Capture inline APM_CMD_GRAPH_OPEN packets match Xiaomi-dada-tplg.bin & dada_linux audioreach.c:38-56,536. */
     da_u32 play_oob = DadaArBuildGraphOpenPlaybackPayload(oob, sizeof(oob));
-    assert(play_oob == 712u); /* 112 + 136 + 112 + 216 + 136 = 712 bytes, 8-byte aligned */
+    assert(play_oob == 720u); /* 112 + 144 + 112 + 216 + 136 = 720 bytes, 8-byte aligned */
     assert(rd_u32(oob + 4) == 0x08001001u && rd_u32(oob + 16) == 2u);
     assert(rd_u32(oob + 20) == DADA_SG_PLAY_STREAM && rd_u32(oob + 64) == DADA_SG_PLAY_DEVICE);
+    /* Verify 60-byte struct apm_container_obj layout (no prop_size overwrite at +52, proc_domain at +56) */
+    const da_u8 *cont = oob + 112u;
+    assert(rd_u32(cont + 4) == 0x08001000u && rd_u32(cont + 8) == 128u && rd_u32(cont + 16) == 2u);
+    const da_u8 *c0 = cont + 20u;
+    const da_u8 *c1 = cont + 80u;
+    assert(rd_u32(c0 + 0) == DADA_SG_PLAY_STREAM && rd_u32(c0 + 48) == 0x08001014u && rd_u32(c0 + 52) == 4u && rd_u32(c0 + 56) == 2u);
+    assert(rd_u32(c1 + 0) == DADA_SG_PLAY_DEVICE && rd_u32(c1 + 48) == 0x08001014u && rd_u32(c1 + 52) == 4u && rd_u32(c1 + 56) == 2u);
 
     da_u32 play_inline = DadaArBuildGraphOpenPlayback(oob, sizeof(oob), 0x21u);
-    assert(play_inline == 752u && (rd_u32(oob) >> 8) == 752u);
+    assert(play_inline == 760u && (rd_u32(oob) >> 8) == 760u);
     assert(rd_u32(oob + 20) == DADA_APM_CMD_GRAPH_OPEN);
-    assert(rd_u32(oob + 24) == 0u && rd_u32(oob + 28) == 0u && rd_u32(oob + 32) == 0u && rd_u32(oob + 36) == 712u);
+    assert(rd_u32(oob + 24) == 0u && rd_u32(oob + 28) == 0u && rd_u32(oob + 32) == 0u && rd_u32(oob + 36) == 720u);
 
     da_u32 cap_oob = DadaArBuildGraphOpenCapturePayload(oob, sizeof(oob));
-    assert(cap_oob == 664u); /* 112 + 136 + 104 + 192 + 120 = 664 bytes, 8-byte aligned */
+    assert(cap_oob == 672u); /* 112 + 144 + 104 + 192 + 120 = 672 bytes, 8-byte aligned */
     assert(rd_u32(oob + 20) == DADA_SG_CAP_DEVICE && rd_u32(oob + 64) == DADA_SG_CAP_STREAM);
+    assert(rd_u32(oob + 112u + 20u + 52u) == 4u && rd_u32(oob + 112u + 20u + 56u) == 2u);
+    assert(rd_u32(oob + 112u + 80u + 0u) == DADA_SG_CAP_STREAM && rd_u32(oob + 112u + 80u + 52u) == 4u && rd_u32(oob + 112u + 80u + 56u) == 2u);
 
     da_u32 cap_inline = DadaArBuildGraphOpenCapture(oob, sizeof(oob), 0x22u);
-    assert(cap_inline == 704u && (rd_u32(oob) >> 8) == 704u && rd_u32(oob + 32) == 0u && rd_u32(oob + 36) == 664u);
+    assert(cap_inline == 712u && (rd_u32(oob) >> 8) == 712u && rd_u32(oob + 32) == 0u && rd_u32(oob + 36) == 672u);
 
     da_u32 oob_cmd = DadaArBuildOobCmdPacket(
         pkt, DADA_GPR_PORT_PRIV_APM, DADA_GPR_PORT_APM, 0x20u,
@@ -113,8 +128,9 @@ static void test_audioreach_packets(void) {
             /* MFC uses 16-bit channel_mapping[] = {1, 2} */
             assert(rd_u16(pkt + 40 + 24) == 1u && rd_u16(pkt + 40 + 26) == 2u);
         } else if (s == 9u) {
-            /* WR_SHARED_MEM_EP addressed directly at 0x6001 */
+            /* WR_SHARED_MEM_EP addressed directly at 0x6001 with 20B PCM media format sub-payload */
             assert(rd_u32(pkt + 12) == DADA_IID_PLAY_WR_EP);
+            assert(rd_u32(pkt + 40 + 8) == 32u && rd_u32(pkt + 40 + 24) == 20u);
         }
     }
     for (da_u32 s = 0; s < DADA_CAP_SET_CFG_COUNT; s++) {

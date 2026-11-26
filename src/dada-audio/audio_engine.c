@@ -29,6 +29,7 @@ typedef struct {
     ULONG MapHandle;
     BOOLEAN MapPending;
     BOOLEAN CleanupMode;
+    BOOLEAN LpassCoreOn;
     BOOLEAN PlayClkOn;
     ULONG MicClocksMask;
     PDADA_MIC_CTX Mic;
@@ -318,11 +319,13 @@ static VOID DispatchGprPacket(PDADA_AUDIO_DEV dev, AUDIO_RUNTIME *rt, GPR_WAIT *
             dev->LastGprStatus = w1;
             return;
         }
+        BOOLEAN four_byte_rsp = (opcode == DADA_APM_CMD_RSP_SHARED_MEM_MAP_REGIONS ||
+                                 opcode == DADA_APM_CMD_RSP_GET_SPF_STATE);
         if (wait->RspOpcode != 0u && opcode == wait->RspOpcode &&
-            plen >= (opcode == DADA_APM_CMD_RSP_SHARED_MEM_MAP_REGIONS ? 4u : 8u)) {
+            plen >= (four_byte_rsp ? 4u : 8u)) {
             wait->Matched = TRUE;
             wait->Value = w0;
-            wait->Status = (opcode == DADA_APM_CMD_RSP_SHARED_MEM_MAP_REGIONS) ? 0u : w1;
+            wait->Status = four_byte_rsp ? 0u : w1;
             dev->LastGprStatus = wait->Status;
             return;
         }
@@ -414,6 +417,48 @@ static NTSTATUS TransactGpr(
         dev->FailGprStatus = wait.Status;
     }
     return wait.Status == 0u ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+}
+
+static NTSTATUS RequestLpassCorePower(PDADA_AUDIO_DEV dev, AUDIO_RUNTIME *rt, BOOLEAN enable) {
+    UCHAR pkt[64];
+    ULONG dsp_st = 0u;
+    if (enable) rt->CurrentStep = 0x07u;
+    ULONG len = DadaArBuildPrmHwCore(
+        pkt, DADA_GPR_PORT_PRIV_APM, ++rt->NextToken,
+        enable ? 1 : 0, 0x08001032u /* PARAM_ID_RSC_HW_CORE */, DADA_Q6PRM_HW_CORE_LPASS
+    );
+    NTSTATUS st = TransactGpr(
+        dev, rt, pkt, len,
+        enable ? DADA_PRM_CMD_RSP_REQUEST_HW_RSC : DADA_PRM_CMD_RSP_RELEASE_HW_RSC,
+        2000u, &dsp_st, NULL
+    );
+    if (NT_SUCCESS(st)) rt->LpassCoreOn = enable;
+    return st;
+}
+
+static NTSTATUS EnsureSpfReadyAndLpassPowered(PDADA_AUDIO_DEV dev, AUDIO_RUNTIME *rt) {
+    UCHAR pkt[32];
+    for (ULONG attempt = 0; attempt < 20u; attempt++) {
+        if (dev->Stopping) return STATUS_CANCELLED;
+        ULONG dsp_st = 0u, state = 0u;
+        rt->CurrentStep = 0x06u;
+        ULONG len = DadaArBuildGetSpfState(pkt, DADA_GPR_PORT_PRIV_APM, ++rt->NextToken);
+        NTSTATUS st = TransactGpr(dev, rt, pkt, len, DADA_APM_CMD_RSP_GET_SPF_STATE, 250u, &dsp_st, &state);
+        if (st == STATUS_CANCELLED) return st;
+        if (NT_SUCCESS(st) && state == 1u) {
+            return RequestLpassCorePower(dev, rt, TRUE);
+        }
+        dev->FailStep = 0u;
+        dev->FailGprOpcode = 0u;
+        dev->FailGprStatus = 0u;
+        DadaSleepMs(100);
+    }
+    if (dev->FailStep == 0u) {
+        dev->FailStep = 0x06u;
+        dev->FailGprOpcode = DADA_APM_CMD_GET_SPF_STATE;
+        dev->FailGprStatus = (ULONG)STATUS_DEVICE_NOT_READY;
+    }
+    return STATUS_DEVICE_NOT_READY;
 }
 
 static NTSTATUS MapSharedDmaPool(PDADA_AUDIO_DEV dev, AUDIO_RUNTIME *rt) {
@@ -659,12 +704,17 @@ static VOID AudioWorkerMain(PVOID ctx) {
     PDADA_AUDIO_DEV dev = (PDADA_AUDIO_DEV)ctx;
     AUDIO_RUNTIME *rt = (AUDIO_RUNTIME *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*rt), DADA_AUDIO_TAG);
     NTSTATUS init_st = STATUS_INSUFFICIENT_RESOURCES;
+    ExSetTimerResolution(10000, TRUE);
     if (!rt) goto exit_fail;
 
     init_st = EnsureSmmuAudioConfigured(dev, rt);
     if (!NT_SUCCESS(init_st)) goto cleanup;
 
     init_st = EnsureGlinkAdspAppsReady(dev, rt);
+    if (!NT_SUCCESS(init_st)) goto cleanup;
+
+    rt->CurrentDir = (InterlockedCompareExchange(&dev->RunningMask, 0, 0) & 1) ? 0u : 1u;
+    init_st = EnsureSpfReadyAndLpassPowered(dev, rt);
     if (!NT_SUCCESS(init_st)) goto cleanup;
 
     PHYSICAL_ADDRESS low = { .QuadPart = 0 }, high = { .QuadPart = 0xFFFFFFFFLL }, boundary = { .QuadPart = 0 };
@@ -731,6 +781,10 @@ cleanup:
         if (rt->MapHandle) {
             UnmapSharedDmaPool(dev, rt);
         }
+        if (rt->LpassCoreOn) {
+            rt->CleanupMode = TRUE;
+            (VOID)RequestLpassCorePower(dev, rt, FALSE);
+        }
         if (rt->Shm) {
             if (!rt->MapHandle && !rt->MapPending) {
                 MmFreeContiguousMemorySpecifyCache(rt->Shm, DADA_AUDIO_SHM_SIZE, MmNonCached);
@@ -757,6 +811,7 @@ exit_fail:
             KeSetEvent(&dev->Stream[dir].IdleEvent, IO_NO_INCREMENT, FALSE);
         }
     }
+    ExSetTimerResolution(0, FALSE);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 

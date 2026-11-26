@@ -167,6 +167,16 @@ da_u32 DadaArBuildOobCmdPacket(
     return total;
 }
 
+da_u32 DadaArBuildGetSpfState(
+    da_u8 *pkt,
+    da_u32 src_port,
+    da_u32 token
+) {
+    da_zero(pkt, DADA_GPR_HDR_BYTES);
+    DadaArBuildGprHeader(pkt, DADA_GPR_HDR_BYTES, src_port, DADA_GPR_PORT_APM, token, DADA_APM_CMD_GET_SPF_STATE);
+    return DADA_GPR_HDR_BYTES;
+}
+
 da_u32 DadaArBuildMapRegions(
     da_u8 *pkt,
     da_u32 src_port,
@@ -301,7 +311,7 @@ static da_u32 build_graph_open_payload(
     da_u32 num_conns
 ) {
     da_u32 sg_sz = (20u + num_sgs * 44u + 7u) & ~7u;
-    da_u32 cont_sz = (20u + num_sgs * 56u + 7u) & ~7u;
+    da_u32 cont_sz = (20u + num_sgs * 60u + 7u) & ~7u;
     da_u32 ml_raw = 20u + num_sgs * 12u + num_mods * 8u;
     da_u32 ml_sz = (ml_raw + 7u) & ~7u;
     da_u32 mp_sz = (20u + num_mods * 24u + 7u) & ~7u;
@@ -327,19 +337,19 @@ static da_u32 build_graph_open_payload(
     }
     p += sg_sz;
 
-    /* 2. APM_PARAM_ID_CONTAINER_CONFIG (0x08001000) */
+    /* 2. APM_PARAM_ID_CONTAINER_CONFIG (0x08001000): struct apm_container_obj is 15 u32s = 60 bytes */
     wr_u32(p + 0, DADA_GPR_PORT_APM);
     wr_u32(p + 4, 0x08001000u);
     wr_u32(p + 8, cont_sz - 16u);
     wr_u32(p + 16, num_sgs);
     for (da_u32 i = 0; i < num_sgs; i++) {
-        da_u8 *c = p + 20u + i * 56u;
+        da_u8 *c = p + 20u + i * 60u;
         wr_u32(c + 0, sgs[i].cont_id);
         wr_u32(c + 4, 4u);
         wr_u32(c + 8, 0x08001011u);  wr_u32(c + 12, 8u); wr_u32(c + 16, 1u); wr_u32(c + 20, sgs[i].cap_id);
         wr_u32(c + 24, 0x08001012u); wr_u32(c + 28, 4u); wr_u32(c + 32, sgs[i].pos);
         wr_u32(c + 36, 0x08001013u); wr_u32(c + 40, 4u); wr_u32(c + 44, sgs[i].stack);
-        wr_u32(c + 48, 0x08001014u); wr_u32(c + 52, 4u); wr_u32(c + 56 - 4u, sgs[i].domain);
+        wr_u32(c + 48, 0x08001014u); wr_u32(c + 52, 4u); wr_u32(c + 56, sgs[i].domain);
     }
     p += cont_sz;
 
@@ -607,7 +617,7 @@ da_u32 DadaArBuildPlaybackSetCfg(da_u32 step, da_u32 token, da_u8 *pkt, da_u32 c
         wr_u32(p + 8, payload_size - 16u);
         wr_u32(p + 16, 1u);          /* DATA_FORMAT_FIXED_POINT */
         wr_u32(p + 20, 0x09001000u); /* MEDIA_FMT_ID_PCM */
-        wr_u32(p + 24, payload_size - 12u);
+        wr_u32(p + 24, 20u);         /* ALIGN(sizeof(payload_media_fmt_pcm) + 2, 4) = 20 */
         wr_u32(p + 28, DADA_AUDIO_SAMPLE_RATE);
         wr_u16(p + 32, DADA_AUDIO_BITS);
         wr_u16(p + 34, 1u);          /* LSB aligned */
@@ -744,6 +754,7 @@ static const DADA_MIC_REG_OP kDadaMicStart[] = {
     { 0x0080, 1, 0x02 },
     { 0x0008, 1, 0x01 },
     { 0x300E, 2, 0x00 }, /* Explicitly keep WCD939X_ANA_TX_CH1 (ADC1) DISABLED on Xiaomi 15 */
+    { 0x345A, 2, 0x0F }, /* WCD939X_DIGITAL_CDC_AMIC_CTL: select analog mic mode on IN1..IN4 */
     { 0x3127, 2, 0x20 }, /* WCD939X_TX_NEW_CH12_MUX: ADC2 = CH2_AMIC4 (4 << 3), ADC1 = DISABLE (0) */
     { 0x3128, 2, 0x00 }, /* WCD939X_TX_NEW_CH34_MUX: ADC3/ADC4 disabled */
     { 0x300F, 2, 0x12 }, /* WCD939X_ANA_TX_CH2 pre-enable gain = +18 dB */
@@ -752,9 +763,10 @@ static const DADA_MIC_REG_OP kDadaMicStart[] = {
     { 0x0004, 0, 0x01 }, /* CDC_TX_CLK_RST_CTRL_FS_CNT_CONTROL = EN */
     { 0x3409, 2, 0x20 }, /* WCD939X_DIGITAL_CDC_DIG_CLK_CTL: TXD1_CLK_EN only (TXD0 off) */
     { 0x3408, 2, 0x18 }, /* WCD939X_DIGITAL_CDC_ANA_CLK_CTL: ANA_TX_DIV2_CLK_EN | ANA_TX_CLK_EN */
-    { 0x3023, 2, 0x62 }, /* Enable MICB2 (~2.75V) for bottom primary mic AMIC4 */
-    { 0x3026, 2, 0x62 }, /* Enable MICB4 (~2.75V) */
+    { 0x3023, 2, 0x62 }, /* Enable MICB2 (~2.75V) */
+    { 0x3026, 2, 0x62 }, /* Enable MICB4 (~2.75V) for Xiaomi 15 bottom primary mic AMIC4 */
     { 0x3022, 2, 0x62 }, /* Enable MICB1 (~2.75V) */
+    { 0x3025, 2, 0x62 }, /* Enable MICB3 (~2.75V) */
     { 0x0000, 3, 0x05 },
     { 0x0400, 0, 0x14 }, /* DEC0 48kHz + mute */
     { 0x0480, 0, 0x14 }, /* DEC1 48kHz + mute */
