@@ -177,6 +177,12 @@ static NTSTATUS SubmitDataBuffer(PDADA_AUDIO_DEV dev, AUDIO_RUNTIME *rt, ULONG d
             }
             InterlockedExchange(&pcm->Offset, (LONG)((off + DADA_AUDIO_PERIOD_BYTES) % pcm->PcmSize));
 
+            ULONG raw_pk = 0u, scl_pk = 0u;
+            for (ULONG s = 0; s + 2u <= DADA_AUDIO_PERIOD_BYTES; s += 2u) {
+                LONG v = (SHORT)*(const USHORT UNALIGNED *)(rt->ScratchPcm + s);
+                ULONG av = (ULONG)(v < 0 ? -v : v);
+                if (av > raw_pk) raw_pk = av;
+            }
             da_i32 gains[2];
             for (ULONG c = 0; c < 2u; c++) {
                 gains[c] = InterlockedCompareExchange(&dev->Muted[c], 0, 0)
@@ -184,6 +190,17 @@ static NTSTATUS SubmitDataBuffer(PDADA_AUDIO_DEV dev, AUDIO_RUNTIME *rt, ULONG d
                            : InterlockedCompareExchange(&dev->GainQ30[c], 0, 0);
             }
             DadaAudioScalePcm16(rt->ScratchPcm, DADA_AUDIO_PERIOD_BYTES, gains);
+            for (ULONG s = 0; s + 2u <= DADA_AUDIO_PERIOD_BYTES; s += 2u) {
+                LONG v = (SHORT)*(const USHORT UNALIGNED *)(rt->ScratchPcm + s);
+                ULONG av = (ULONG)(v < 0 ? -v : v);
+                if (av > scl_pk) scl_pk = av;
+            }
+            if ((LONG)raw_pk > InterlockedCompareExchange(&dev->PlayRawPeak, 0, 0)) {
+                InterlockedExchange(&dev->PlayRawPeak, (LONG)raw_pk);
+            }
+            if ((LONG)scl_pk > InterlockedCompareExchange(&dev->PlayScaledPeak, 0, 0)) {
+                InterlockedExchange(&dev->PlayScaledPeak, (LONG)scl_pk);
+            }
         } else {
             RtlZeroMemory(rt->ScratchPcm, DADA_AUDIO_PERIOD_BYTES);
         }
@@ -849,6 +866,10 @@ NTSTATUS DadaAudioStreamStart(PDADA_AUDIO_DEV dev, BOOLEAN capture) {
     }
 
     pcm->Status = STATUS_PENDING;
+    if (!capture) {
+        InterlockedExchange(&dev->PlayRawPeak, 0);
+        InterlockedExchange(&dev->PlayScaledPeak, 0);
+    }
     dev->FailStep = 0u;
     dev->FailGprOpcode = 0u;
     dev->FailGprStatus = 0u;
@@ -978,12 +999,18 @@ VOID DadaAudioFillSnapshot(PDADA_AUDIO_DEV dev, DADA_AUDIO_SNAPSHOT *snap) {
     snap->GpioRstCtl[0] = dev->GpioRstCtl[0];
     snap->GpioRstCtl[1] = dev->GpioRstCtl[1];
     snap->AmpProbeStatus = (da_i32)dev->AmpProbeStatus;
-    snap->AmpDevId[0] = dev->AmpDevId[0];
-    snap->AmpDevId[1] = dev->AmpDevId[1];
-    snap->AmpRevId[0] = dev->AmpRevId[0];
-    snap->AmpRevId[1] = dev->AmpRevId[1];
-    snap->AmpStatus2[0] = dev->AmpStatus2[0];
-    snap->AmpStatus2[1] = dev->AmpStatus2[1];
+    for (ULONG i = 0; i < 2u; i++) {
+        snap->AmpDevId[i] = dev->AmpDevId[i];
+        snap->AmpRevId[i] = dev->AmpRevId[i];
+        snap->AmpStatus1[i] = dev->AmpStatus1[i];
+        snap->AmpStatus2[i] = dev->AmpStatus2[i];
+        snap->AmpEint1[i] = dev->AmpEint1[i];
+        snap->AmpGlobalSts[i] = dev->AmpGlobalSts[i];
+        snap->AmpDacIn[i] = dev->AmpDacIn[i];
+    }
+    for (ULONG i = 0; i < 4u; i++) {
+        snap->AmpBootRegs[i] = dev->AmpBootRegs[i];
+    }
     snap->AmpsActive = dev->AmpsActive ? 1u : 0u;
     snap->ShmMapHandle = dev->ShmMapHandle;
     snap->DspBaseAddress = dev->DspBaseAddress;
@@ -993,6 +1020,8 @@ VOID DadaAudioFillSnapshot(PDADA_AUDIO_DEV dev, DADA_AUDIO_SNAPSHOT *snap) {
     snap->CaptureRunning = (mask & 2) ? 1u : 0u;
     snap->PlayGraphOpen = (da_u32)InterlockedCompareExchange(&dev->PlayGraphOpen, 0, 0);
     snap->CaptureGraphOpen = (da_u32)InterlockedCompareExchange(&dev->CaptureGraphOpen, 0, 0);
+    snap->PlayRawPeak = (da_u32)InterlockedCompareExchange(&dev->PlayRawPeak, 0, 0);
+    snap->PlayScaledPeak = (da_u32)InterlockedCompareExchange(&dev->PlayScaledPeak, 0, 0);
     snap->PlayBytesSubmitted = (da_u64)InterlockedCompareExchange64(&dev->PlayBytesSubmitted, 0, 0);
     snap->PlayBytesCompleted = (da_u64)InterlockedCompareExchange64(&dev->PlayBytesCompleted, 0, 0);
     snap->CaptureBytesCompleted = (da_u64)InterlockedCompareExchange64(&dev->CaptureBytesCompleted, 0, 0);

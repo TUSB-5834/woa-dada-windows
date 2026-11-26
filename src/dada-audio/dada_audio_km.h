@@ -55,7 +55,12 @@ typedef struct _DADA_AUDIO_DEV {
     NTSTATUS AmpProbeStatus;
     ULONG AmpDevId[2];
     ULONG AmpRevId[2];
+    ULONG AmpStatus1[2];
     ULONG AmpStatus2[2];
+    ULONG AmpEint1[2];
+    ULONG AmpGlobalSts[2];
+    ULONG AmpDacIn[2];
+    ULONG AmpBootRegs[4];
     BOOLEAN AmpsProbed;
     BOOLEAN AmpsActive;
 
@@ -90,6 +95,8 @@ typedef struct _DADA_AUDIO_DEV {
     ULONG MicSdwId;
     volatile LONG PlayGraphOpen;
     volatile LONG CaptureGraphOpen;
+    volatile LONG PlayRawPeak;
+    volatile LONG PlayScaledPeak;
     volatile LONG64 PlayBytesSubmitted;
     volatile LONG64 PlayBytesCompleted;
     volatile LONG64 CaptureBytesCompleted;

@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=MEDIA
 ClassGuid={4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider=%ProviderName%
-DriverVer=11/26/2026,26.11.26.6
+DriverVer=11/26/2026,26.11.26.7
 CatalogFile=dada_audio.cat
 PnpLockdown=1
 

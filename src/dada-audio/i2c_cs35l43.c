@@ -502,6 +502,12 @@ NTSTATUS DadaI2cAndAmpsInit(PDADA_AUDIO_DEV dev) {
             status = STATUS_DEVICE_CONFIGURATION_ERROR;
             goto out;
         }
+        if (i == 0u) {
+            (VOID)Cs35l43ReadLocked(dev, addr, CS35L43_REG_BLOCK_ENABLES, &dev->AmpBootRegs[0]);
+            (VOID)Cs35l43ReadLocked(dev, addr, CS35L43_REG_ASP_CONTROL2, &dev->AmpBootRegs[1]);
+            (VOID)Cs35l43ReadLocked(dev, addr, CS35L43_REG_VBST_CTL_1, &dev->AmpBootRegs[2]);
+            (VOID)Cs35l43ReadLocked(dev, addr, CS35L43_REG_VBST_CTL_2, &dev->AmpBootRegs[3]);
+        }
 
         (VOID)Cs35l43WriteLocked(dev, addr, CS35L43_REG_GLOBAL_ENABLES, 0u);
         status = Cs35l43WriteLocked(dev, addr, CS35L43_REG_ERRATA_7404, 0x11330000u);
@@ -596,10 +602,24 @@ NTSTATUS DadaCs35l43StartStream(PDADA_AUDIO_DEV dev) {
         if (!NT_SUCCESS(status)) goto fail;
     }
 
-    /* Wait 15 ms for PLL lock & MSM_PUP_DONE after GLOBAL_ENABLES=1, then latch live STS2 */
+    /* Wait 5 ms after GLOBAL_ENABLES=1 + MEM_RDY, re-assert volatile DACPCM1_INPUT / ASP_ENABLES1 / gain,
+     * then wait 15 ms and read back live STS1, STS2, EINT1, GLOBAL_STATUS, and DACPCM1_INPUT. */
+    DadaSleepMs(5);
+    for (ULONG i = 0; i < 2u; i++) {
+        UCHAR addr = kAmpAddrs[i];
+        ULONG rx_src = (i == 0u) ? 0x08u : 0x09u;
+        ULONG rx_en  = (i == 0u) ? 0x00010000u : 0x00020000u;
+        (VOID)Cs35l43WriteLocked(dev, addr, CS35L43_REG_DACPCM1_INPUT, rx_src);
+        (VOID)Cs35l43WriteLocked(dev, addr, CS35L43_REG_ASP_ENABLES1, rx_en);
+    }
     DadaSleepMs(15);
     for (ULONG i = 0; i < 2u; i++) {
-        (VOID)Cs35l43ReadLocked(dev, kAmpAddrs[i], CS35L43_REG_IRQ1_STS_2, &dev->AmpStatus2[i]);
+        UCHAR addr = kAmpAddrs[i];
+        (VOID)Cs35l43ReadLocked(dev, addr, CS35L43_REG_IRQ1_STS_1, &dev->AmpStatus1[i]);
+        (VOID)Cs35l43ReadLocked(dev, addr, CS35L43_REG_IRQ1_STS_2, &dev->AmpStatus2[i]);
+        (VOID)Cs35l43ReadLocked(dev, addr, CS35L43_REG_IRQ1_EINT_1, &dev->AmpEint1[i]);
+        (VOID)Cs35l43ReadLocked(dev, addr, CS35L43_REG_GLOBAL_STATUS, &dev->AmpGlobalSts[i]);
+        (VOID)Cs35l43ReadLocked(dev, addr, CS35L43_REG_DACPCM1_INPUT, &dev->AmpDacIn[i]);
     }
 
     dev->AmpsActive = TRUE;

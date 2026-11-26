@@ -100,6 +100,7 @@ extern "C" {
 #define CS35L43_REG_SFT_RESET           0x00000020u
 #define CS35L43_REG_GLOBAL_ENABLES      0x00002014u
 #define CS35L43_REG_BLOCK_ENABLES       0x00002018u
+#define CS35L43_REG_GLOBAL_STATUS       0x00002028u
 #define CS35L43_REG_ERROR_RELEASE       0x00002034u
 #define CS35L43_REG_GPIO_PAD_CONTROL    0x0000242Cu
 #define CS35L43_REG_PWRMGT_CTL          0x00002900u
@@ -201,7 +202,7 @@ extern "C" {
 
 /* Diagnostic IOCTL on \\.\DadaAudioDiag (\Device\DadaAudioDiag) */
 #define DADA_AUDIO_SNAPSHOT_IOCTL       0x00222400u
-#define DADA_AUDIO_SNAPSHOT_VERSION     3u
+#define DADA_AUDIO_SNAPSHOT_VERSION     4u
 
 typedef struct {
     da_u32 Size;
@@ -221,7 +222,12 @@ typedef struct {
     da_i32 AmpProbeStatus;
     da_u32 AmpDevId[2];
     da_u32 AmpRevId[2];
+    da_u32 AmpStatus1[2];
     da_u32 AmpStatus2[2];
+    da_u32 AmpEint1[2];
+    da_u32 AmpGlobalSts[2];
+    da_u32 AmpDacIn[2];
+    da_u32 AmpBootRegs[4];
     da_u32 AmpsActive;
     da_u32 ShmMapHandle;
     da_u64 DspBaseAddress;
@@ -231,6 +237,8 @@ typedef struct {
     da_u32 CaptureRunning;
     da_u32 PlayGraphOpen;
     da_u32 CaptureGraphOpen;
+    da_u32 PlayRawPeak;
+    da_u32 PlayScaledPeak;
     da_u64 PlayBytesSubmitted;
     da_u64 PlayBytesCompleted;
     da_u64 CaptureBytesCompleted;
