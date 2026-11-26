@@ -8,6 +8,7 @@
 #include "abi.h"
 #include "als_cal.h"
 #include "proto.h"
+#include "audio_glink.h"
 #include "../dada-touch/drv/smmu_broker.h"
 
 #define DADA_FB_PHYS             0xFC800000ULL

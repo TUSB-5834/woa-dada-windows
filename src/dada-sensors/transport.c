@@ -62,6 +62,7 @@ typedef struct {
 static struct {
     WDFDEVICE FilterDevice;
     WDFWAITLOCK Lock;
+    KSPIN_LOCK TxLock;
     BOOLEAN Initialized;
     BOOLEAN Running;
     volatile LONG Stopping;
@@ -257,12 +258,20 @@ static VOID FifoRead(ULONG offset, UCHAR *data, ULONG length) {
 
 static BOOLEAN GlinkSend(const UCHAR *data, ULONG length) {
     if (!gBus.Desc || !gBus.TxFifo || gBus.TxLength < 32) return FALSE;
+    KIRQL irql;
+    KeAcquireSpinLock(&gBus.TxLock, &irql);
     ULONG head = Rd32(gBus.Desc, 4);
     ULONG tail = Rd32(gBus.Desc, 0);
-    if (head >= gBus.TxLength || tail >= gBus.TxLength) return FALSE;
+    if (head >= gBus.TxLength || tail >= gBus.TxLength) {
+        KeReleaseSpinLock(&gBus.TxLock, irql);
+        return FALSE;
+    }
     ULONG avail = (tail <= head) ? (gBus.TxLength - head + tail) : (tail - head);
     ULONG padded = (length + 7u) & ~7u;
-    if (avail < padded + 16u) return FALSE;
+    if (avail < padded + 16u) {
+        KeReleaseSpinLock(&gBus.TxLock, irql);
+        return FALSE;
+    }
     for (ULONG idx = 0; idx < padded; idx += 4) {
         ULONG word = 0;
         if (idx < length) RtlCopyMemory(&word, data + idx, min(4u, length - idx));
@@ -271,7 +280,18 @@ static BOOLEAN GlinkSend(const UCHAR *data, ULONG length) {
     KeMemoryBarrier();
     Wr32(gBus.Desc, 4, (head + padded) % gBus.TxLength);
     KickIpcc(DADA_IPCC_SIGNAL_GLINK);
+    KeReleaseSpinLock(&gBus.TxLock, irql);
     return TRUE;
+}
+
+static int AudioGlinkSendCb(void *ctx, const ds_u8 *data, ds_u32 length) {
+    UNREFERENCED_PARAMETER(ctx);
+    return GlinkSend((const UCHAR *)data, (ULONG)length) ? 1 : 0;
+}
+
+static void AudioGlinkFifoReadCb(void *ctx, ds_u32 offset, ds_u8 *data, ds_u32 length) {
+    UNREFERENCED_PARAMETER(ctx);
+    FifoRead((ULONG)offset, (UCHAR *)data, (ULONG)length);
 }
 
 static BOOLEAN GlinkCmd(USHORT cmd, USHORT param1, ULONG param2) {
@@ -1297,6 +1317,7 @@ static VOID PollGlinkOnce(VOID) {
     if (!gBus.Stopping && gBus.VersionReady) {
         RpcPoll();
         SeePoll();
+        DadaAudioGlinkPoll(gBus.VersionReady, gBus.Stopping != 0, AudioGlinkSendCb, NULL);
     }
     for (ULONG msgs = 0; msgs < 128u; msgs++) {
         ULONG head = Rd32(gBus.Desc, 12);
@@ -1326,7 +1347,9 @@ static VOID PollGlinkOnce(VOID) {
         if (avail < size) return;
 
         ULONG cid = RpcHandleGlink(cmd, p1, p2, tail, frame) ? DADA_RPC_CID
-                  : SeeHandleGlink(cmd, p1, p2, tail, frame) ? DADA_SEE_CID : 0u;
+                  : SeeHandleGlink(cmd, p1, p2, tail, frame) ? DADA_SEE_CID
+                  : DadaAudioGlinkHandle(cmd, p1, p2, tail, frame, AudioGlinkFifoReadCb, AudioGlinkSendCb, NULL) ? DADA_AUDIO_CID
+                  : 0u;
         if (cid) {
             Wr32(gBus.Desc, 8, (tail + size) % gBus.RxLength);
             if ((cmd == GLINK_CMD_TX_DATA || cmd == GLINK_CMD_TX_DATA_CONT) && !frame[1]) {
@@ -1381,7 +1404,7 @@ static VOID WorkerThread(PVOID context) {
             if (SeeSensorActive(i, now)) { any_active = TRUE; break; }
         }
         LARGE_INTEGER wait;
-        wait.QuadPart = any_active ? -50000LL : -500000LL; /* 5 ms active sensor streaming, 50 ms idle */
+        wait.QuadPart = DadaAudioGlinkIsActive(now) ? -10000LL : (any_active ? -50000LL : -500000LL); /* 1 ms audio, 5 ms sensor, 50 ms idle */
         KeWaitForSingleObject(&gBus.WakeEvent, Executive, KernelMode, FALSE, &wait);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
@@ -1723,6 +1746,9 @@ VOID DadaTransportControlIo(WDFQUEUE queue, WDFREQUEST request, size_t out_len, 
         WdfRequestCompleteWithInformation(request, status, NT_SUCCESS(status) ? sizeof(*out_diag) : 0);
         return;
     }
+    if (DadaAudioGlinkHandleIoctl(request, out_len, in_len, code, gBus.VersionReady, AudioGlinkSendCb, NULL)) {
+        return;
+    }
     WdfRequestComplete(request, STATUS_INVALID_DEVICE_REQUEST);
 }
 
@@ -1746,11 +1772,13 @@ NTSTATUS DadaTransportStart(WDFDEVICE filter_device, ULONG axis_sign_mask) {
         if (!NT_SUCCESS(status)) return status;
         status = WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &gBus.AlsLock);
         if (!NT_SUCCESS(status)) return status;
+        KeInitializeSpinLock(&gBus.TxLock);
         KeInitializeEvent(&gBus.WakeEvent, SynchronizationEvent, FALSE);
         DadaAlsInitDefaultCal(&gBus.AlsCal);
         gBus.DisplayPowerOn = 1;
         gBus.BrightnessPct = 25;
         gBus.CurrentDbv = (LONG)DadaAlsBrightnessToDbv(25u, 1u);
+        DadaAudioGlinkInit();
         gBus.SmmuSlot[0] = gBus.SmmuSlot[1] = MAXULONG;
         gBus.SmmuStatus = STATUS_DEVICE_NOT_READY;
         gBus.LinkStatus = STATUS_DEVICE_NOT_READY;
@@ -1831,6 +1859,9 @@ VOID DadaTransportStop(VOID) {
     if (gBus.VersionReady) {
         if (gBus.RpcAcked) GlinkCmd(GLINK_CMD_CLOSE, DADA_RPC_CID, 0);
         if (gBus.SeeAcked) GlinkCmd(GLINK_CMD_CLOSE, DADA_SEE_CID, 0);
+    }
+    DadaAudioGlinkOnStop(gBus.VersionReady, AudioGlinkSendCb, NULL);
+    if (gBus.VersionReady) {
         SleepMs(5);
     }
     gBus.VersionSent = FALSE;

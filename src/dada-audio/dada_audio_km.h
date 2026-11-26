@@ -1,0 +1,140 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#ifndef DADA_AUDIO_KM_H
+#define DADA_AUDIO_KM_H
+
+#include <ntddk.h>
+#include "dada_audio_hw.h"
+#include "../dada-touch/drv/smmu_broker.h"
+#include "../dada-sensors/abi.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define DADA_AUDIO_TAG 'uDaD'
+
+typedef struct _DADA_MIC_CTX DADA_MIC_CTX, *PDADA_MIC_CTX;
+
+typedef struct _DADA_PCM_STREAM {
+    PUCHAR Pcm;
+    ULONG PcmSize;
+    ULONG NotifyBytes;
+    volatile LONG Offset;
+    volatile LONG64 TransferredBytes;
+    KSPIN_LOCK NotifyLock;
+    PKEVENT NotifyEvent;
+    KEVENT ReadyEvent;
+    KEVENT IdleEvent;
+    volatile LONG StreamAllocated;
+    volatile NTSTATUS Status;
+} DADA_PCM_STREAM, *PDADA_PCM_STREAM;
+
+typedef struct _DADA_AUDIO_DEV {
+    PDEVICE_OBJECT Fdo;
+    PUCHAR Gcc;
+    PUCHAR Se;
+    PUCHAR Tlmm;
+
+    KMUTEX I2cLock;
+    ULONG SavedGccVoteBits;
+    BOOLEAN ClocksVoted;
+    ULONG SavedI2cCtl[2];
+    BOOLEAN I2cPinsSaved;
+    ULONG SavedRstCtl[2];
+    ULONG SavedRstOut[2];
+    BOOLEAN RstPinsSaved;
+    ULONG SavedIrqCtl[2];
+    BOOLEAN IrqPinsSaved;
+    ULONG SavedMi2sCtl[3];
+    BOOLEAN Mi2sPinsOn;
+
+    ULONG I2cProto;
+    NTSTATUS AmpProbeStatus;
+    ULONG AmpDevId[2];
+    ULONG AmpRevId[2];
+    ULONG AmpStatus2[2];
+    BOOLEAN AmpsProbed;
+    BOOLEAN AmpsActive;
+
+    volatile LONG VolumeDbQ16[2];
+    volatile LONG GainQ30[2];
+    volatile LONG Muted[2];
+
+    KMUTEX ControlLock;
+    PKTHREAD WorkerThread;
+    KEVENT WakeEvent;
+    volatile LONG RunningMask;
+    volatile LONG Stopping;
+    BOOLEAN RetainedDma;
+    BOOLEAN Started;
+
+    NTSTATUS HardwareStatus;
+    NTSTATUS SmmuStatus;
+    ULONG SmmuRouteReason;
+    ULONG SmmuSlot0;
+    ULONG SmmuSlot1;
+    NTSTATUS GlinkStatus;
+    ULONG GlinkAcked;
+    ULONG GlinkRemoteIntents;
+    ULONG ShmMapHandle;
+    ULONGLONG DspBaseAddress;
+    ULONG LastGprOpcode;
+    ULONG LastGprStatus;
+    NTSTATUS MicStatus;
+    ULONG MicSdwId;
+    volatile LONG PlayGraphOpen;
+    volatile LONG CaptureGraphOpen;
+    volatile LONG64 PlayBytesSubmitted;
+    volatile LONG64 PlayBytesCompleted;
+    volatile LONG64 CaptureBytesCompleted;
+
+    DADA_PCM_STREAM Stream[2];
+} DADA_AUDIO_DEV, *PDADA_AUDIO_DEV;
+
+static __forceinline ULONG DadaMmioRead32(PUCHAR base, ULONG offset) {
+    return READ_REGISTER_ULONG((volatile ULONG *)(base + offset));
+}
+
+static __forceinline VOID DadaMmioWrite32(PUCHAR base, ULONG offset, ULONG value) {
+    WRITE_REGISTER_ULONG((volatile ULONG *)(base + offset), value);
+}
+
+static __forceinline PUCHAR DadaTlmmPin(PDADA_AUDIO_DEV dev, ULONG pin) {
+    return dev->Tlmm + pin * DADA_TLMM_STRIDE;
+}
+
+static __forceinline VOID DadaSleepMs(ULONG ms) {
+    LARGE_INTEGER delay;
+    delay.QuadPart = -(LONGLONG)ms * 10000LL;
+    KeDelayExecutionThread(KernelMode, FALSE, &delay);
+}
+
+/* i2c_cs35l43.c */
+NTSTATUS DadaI2cAndAmpsInit(PDADA_AUDIO_DEV dev);
+VOID DadaI2cAndAmpsTeardown(PDADA_AUDIO_DEV dev);
+NTSTATUS DadaCs35l43StartStream(PDADA_AUDIO_DEV dev);
+VOID DadaCs35l43MuteStream(PDADA_AUDIO_DEV dev);
+VOID DadaMi2sPinsConfigure(PDADA_AUDIO_DEV dev, BOOLEAN enable);
+
+/* mic_wcd9395.c */
+NTSTATUS DadaMicStart(
+    PDADA_AUDIO_DEV dev,
+    PDADA_MIC_CTX *out_mic,
+    VOID (*service_cb)(PDADA_AUDIO_DEV, PVOID),
+    PVOID service_ctx
+);
+VOID DadaMicStop(PDADA_AUDIO_DEV dev, PDADA_MIC_CTX mic);
+VOID DadaMicPoll(PDADA_MIC_CTX mic);
+
+/* audio_engine.c */
+NTSTATUS DadaAudioAdapterStart(PDADA_AUDIO_DEV dev, PDEVICE_OBJECT fdo);
+VOID DadaAudioAdapterStop(PDADA_AUDIO_DEV dev);
+NTSTATUS DadaAudioStreamStart(PDADA_AUDIO_DEV dev, BOOLEAN capture);
+VOID DadaAudioStreamStop(PDADA_AUDIO_DEV dev, BOOLEAN capture);
+VOID DadaAudioFillSnapshot(PDADA_AUDIO_DEV dev, DADA_AUDIO_SNAPSHOT *snap);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

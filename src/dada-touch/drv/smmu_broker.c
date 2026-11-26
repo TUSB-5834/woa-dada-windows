@@ -42,15 +42,15 @@ int DsbConfigureWlan(DSB_REPLY *reply, void *cookie,
     reply->slot = free_slot; reply->smr = wanted; reply->s2cr = control; return DSB_OK;
 }
 
-int DsbConfigureFastrpc(DSB_FASTRPC_REPLY *reply, void *cookie,
-                        uint32_t (*read)(void *, uint32_t),
-                        void (*write)(void *, uint32_t, uint32_t), uint32_t bytes)
+static int DsbConfigureStreamPair(DSB_FASTRPC_REPLY *reply,
+                                  const uint32_t ids[2],
+                                  const uint32_t masks[2],
+                                  const uint32_t wanted[2],
+                                  void *cookie,
+                                  uint32_t (*read)(void *, uint32_t),
+                                  void (*write)(void *, uint32_t, uint32_t),
+                                  uint32_t bytes)
 {
-    /* Fixed Xiaomi 15 (dada) ADSP FastRPC compute-cb@1 (reg = <3>):
-     * iommus = <&apps_smmu 0x1003 0x80>, <&apps_smmu 0x1043 0x20>. */
-    static const uint32_t ids[2] = { 0x1003u, 0x1043u };
-    static const uint32_t masks[2] = { 0x80u, 0x20u };
-    static const uint32_t wanted[2] = { 0x80801003u, 0x80201043u };
     uint32_t existing[2] = { UINT32_MAX, UINT32_MAX };
     uint32_t free_slots[2] = { UINT32_MAX, UINT32_MAX };
     uint32_t free_count = 0;
@@ -105,4 +105,28 @@ int DsbConfigureFastrpc(DSB_FASTRPC_REPLY *reply, void *cookie,
     }
     reply->s2cr = control;
     return DSB_OK;
+}
+
+int DsbConfigureFastrpc(DSB_FASTRPC_REPLY *reply, void *cookie,
+                        uint32_t (*read)(void *, uint32_t),
+                        void (*write)(void *, uint32_t, uint32_t), uint32_t bytes)
+{
+    /* Fixed Xiaomi 15 (dada) ADSP FastRPC compute-cb@1 (reg = <3>):
+     * iommus = <&apps_smmu 0x1003 0x80>, <&apps_smmu 0x1043 0x20>. */
+    static const uint32_t ids[2] = { 0x1003u, 0x1043u };
+    static const uint32_t masks[2] = { 0x80u, 0x20u };
+    static const uint32_t wanted[2] = { 0x80801003u, 0x80201043u };
+    return DsbConfigureStreamPair(reply, ids, masks, wanted, cookie, read, write, bytes);
+}
+
+int DsbConfigureAudio(DSB_AUDIO_REPLY *reply, void *cookie,
+                      uint32_t (*read)(void *, uint32_t),
+                      void (*write)(void *, uint32_t, uint32_t), uint32_t bytes)
+{
+    /* Fixed Xiaomi 15 (dada) ADSP AudioReach q6apmdai (SID=1):
+     * iommus = <&apps_smmu 0x1001 0x80>, <&apps_smmu 0x1041 0x20>. */
+    static const uint32_t ids[2] = { 0x1001u, 0x1041u };
+    static const uint32_t masks[2] = { 0x80u, 0x20u };
+    static const uint32_t wanted[2] = { 0x80801001u, 0x80201041u };
+    return DsbConfigureStreamPair(reply, ids, masks, wanted, cookie, read, write, bytes);
 }
