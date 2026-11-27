@@ -511,6 +511,17 @@ int dn_send_nci(DN_CORE *c, const uint8_t *frame, size_t len) {
     uint8_t tx_buf[DN_ST54L_RAW_MAX];
     memcpy(tx_buf, frame, len);
 
+    /* RF_DISCOVER_MAP_CMD (21 00): map Windows MIFARE Classic (0x80) to ST54L 0x90/0x90 */
+    if (len >= 4u && tx_buf[0] == 0x21u && tx_buf[1] == 0x00u) {
+        size_t pos = 4u;
+        for (uint8_t i = 0u; i < tx_buf[3] && pos + 3u <= len; i++, pos += 3u) {
+            if (tx_buf[pos] == DN_NCI_RF_PROTO_MIFARE || tx_buf[pos + 2u] == DN_NCI_RF_PROTO_MIFARE) {
+                tx_buf[pos] = DN_ST54L_MIFARE_PROTO;
+                tx_buf[pos + 2u] = DN_ST54L_MIFARE_PROTO;
+            }
+        }
+    }
+
     /* RF_DISCOVER_CMD (21 03): reset tracked MIFARE Classic targets */
     if (tx_buf[0] == 0x21u && tx_buf[1] == 0x03u) {
         mifare_clear_all(c);
@@ -519,7 +530,8 @@ int dn_send_nci(DN_CORE *c, const uint8_t *frame, size_t len) {
 
     /* RF_SELECT_CMD (21 04): restore ST54L's 0x90 MIFARE Classic protocol & interface if matched */
     if (len == 6u && tx_buf[0] == 0x21u && tx_buf[1] == 0x04u &&
-        tx_buf[4] == DN_NCI_RF_PROTO_T2T && mifare_test(c, tx_buf[3])) {
+        (tx_buf[4] == DN_NCI_RF_PROTO_MIFARE ||
+         (tx_buf[4] == DN_NCI_RF_PROTO_T2T && mifare_test(c, tx_buf[3])))) {
         tx_buf[4] = DN_ST54L_MIFARE_PROTO;
         tx_buf[5] = DN_ST54L_MIFARE_PROTO;
     }
@@ -563,17 +575,17 @@ int dn_receive_nci(DN_CORE *c, uint8_t out_frame[DADA_NFC_MAX_FRAME_BYTES], size
     if (len == 4u && out_frame[0] == 0x60u && out_frame[1] == 0x07u && out_frame[3] == DN_ST54L_PLL_ERROR)
         c->pll_error_count++;
 
-    /* RF_DISCOVER_NTF (61 03): translate ST MIFARE Classic 0x90 -> T2T (0x02) */
+    /* RF_DISCOVER_NTF (61 03): translate ST MIFARE Classic 0x90 -> NfcCx MIFARE (0x80) */
     if (len >= 8u && out_frame[0] == 0x61u && out_frame[1] == 0x03u) {
         c->rf_discover_ntfs++;
         if (out_frame[4] == DN_ST54L_MIFARE_PROTO) {
             mifare_set(c, out_frame[3]);
-            out_frame[4] = DN_NCI_RF_PROTO_T2T;
+            out_frame[4] = DN_NCI_RF_PROTO_MIFARE;
             c->mifare_classic_tags++;
         }
     }
 
-    /* RF_INTF_ACTIVATED_NTF (61 05): translate ST MIFARE Classic 0x90/0x90 -> FRAME/T2T */
+    /* RF_INTF_ACTIVATED_NTF (61 05): translate ST MIFARE Classic 0x90/0x90 -> FRAME (0x01) / MIFARE (0x80) */
     if (len >= 10u && out_frame[0] == 0x61u && out_frame[1] == 0x05u) {
         c->rf_activated_ntfs++;
         c->classic_active = 0u;
@@ -581,7 +593,7 @@ int dn_receive_nci(DN_CORE *c, uint8_t out_frame[DADA_NFC_MAX_FRAME_BYTES], size
             c->classic_active = 1u;
             mifare_set(c, out_frame[3]);
             out_frame[4] = DN_NCI_RF_INTF_FRAME;
-            out_frame[5] = DN_NCI_RF_PROTO_T2T;
+            out_frame[5] = DN_NCI_RF_PROTO_MIFARE;
             c->mifare_classic_tags++;
         }
     }

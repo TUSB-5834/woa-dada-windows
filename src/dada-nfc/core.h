@@ -28,6 +28,7 @@ extern "C" {
 
 #define DN_NCI_RF_INTF_FRAME   0x01u
 #define DN_NCI_RF_PROTO_T2T    0x02u
+#define DN_NCI_RF_PROTO_MIFARE 0x80u
 
 /* Core / I2C callback return codes */
 #define DN_OK           0

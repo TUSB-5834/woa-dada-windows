@@ -208,25 +208,30 @@ static void test_mifare_classic_and_pll_error_handling(void) {
     assert(dn_open(&c) == DN_OK);
     c.rf_mode_armed = 1u;
 
-    /* 1. RF_DISCOVER_NTF (61 03) with ST MIFARE Classic 0x90 on discovery ID 3 */
+    /* 0. RF_DISCOVER_MAP_CMD (21 00) translates Windows MIFARE Classic 0x80 -> ST54L 0x90/0x90 */
+    const uint8_t map_cmd[] = { 0x21u, 0x00u, 0x07u, 0x02u, 0x04u, 0x03u, 0x02u, 0x80u, 0x01u, 0x01u };
+    m.auto_respond = 0;
+    assert(dn_send_nci(&c, map_cmd, sizeof(map_cmd)) == DN_OK);
+    assert(m.tx_log[m.tx_count - 1u][7] == 0x90u && m.tx_log[m.tx_count - 1u][9] == 0x90u);
+
+    /* 1. RF_DISCOVER_NTF (61 03) with ST MIFARE Classic 0x90 on discovery ID 3 -> NfcCx 0x80 */
     const uint8_t disc_ntf[] = { 0x61u, 0x03u, 0x06u, 0x03u, 0x90u, 0x00u, 0x01u, 0x00u, 0x00u };
     mock_push_rx(&m, disc_ntf, sizeof(disc_ntf));
     uint8_t rx[DADA_NFC_MAX_FRAME_BYTES];
     size_t rx_len = 0u;
     assert(dn_receive_nci(&c, rx, &rx_len) == DN_OK);
-    assert(rx[4] == DN_NCI_RF_PROTO_T2T);
+    assert(rx[4] == DN_NCI_RF_PROTO_MIFARE);
 
-    /* 2. Host sends RF_SELECT_CMD (21 04) for ID 3 with T2T -> translated back to 0x90 / 0x90 on wire */
-    const uint8_t sel_cmd[] = { 0x21u, 0x04u, 0x03u, 0x03u, DN_NCI_RF_PROTO_T2T, DN_NCI_RF_INTF_FRAME };
-    m.auto_respond = 0;
+    /* 2. Host sends RF_SELECT_CMD (21 04) for ID 3 with MIFARE (0x80) -> translated back to 0x90 / 0x90 */
+    const uint8_t sel_cmd[] = { 0x21u, 0x04u, 0x03u, 0x03u, DN_NCI_RF_PROTO_MIFARE, DN_NCI_RF_INTF_FRAME };
     assert(dn_send_nci(&c, sel_cmd, sizeof(sel_cmd)) == DN_OK);
     assert(m.tx_log[m.tx_count - 1u][4] == 0x90u && m.tx_log[m.tx_count - 1u][5] == 0x90u);
 
-    /* 3. RF_INTF_ACTIVATED_NTF (61 05) with 0x90/0x90 -> translated to FRAME/T2T + bare 16B READ gets 0x00 appended */
+    /* 3. RF_INTF_ACTIVATED_NTF (61 05) with 0x90/0x90 -> translated to FRAME (0x01) / MIFARE (0x80) */
     const uint8_t act_ntf[] = { 0x61u, 0x05u, 0x07u, 0x03u, 0x90u, 0x90u, 0x00u, 0xffu, 0x01u, 0x00u };
     mock_push_rx(&m, act_ntf, sizeof(act_ntf));
     assert(dn_receive_nci(&c, rx, &rx_len) == DN_OK);
-    assert(rx[4] == DN_NCI_RF_INTF_FRAME && rx[5] == DN_NCI_RF_PROTO_T2T);
+    assert(rx[4] == DN_NCI_RF_INTF_FRAME && rx[5] == DN_NCI_RF_PROTO_MIFARE);
 
     uint8_t bare_read[19] = { 0x00u, 0x00u, 16u };
     for (unsigned i = 0; i < 16u; i++)
