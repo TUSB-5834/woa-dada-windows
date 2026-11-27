@@ -1,0 +1,592 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/*
+ * Xiaomi 15 (dada) ST54L raw NCI I2C protocol & RF-mode state machine.
+ * Hardware behavior derived from dada_linux drivers/nfc/st54l_i2c.c and
+ * sm8750-xiaomi-dada-mainline.dts (QUP1 SE0 0x00A80000, addr 0x08,
+ * GPIO34 reset, GPIO35/PDC68 clkreq, GPIO75 irq).
+ */
+#include "core.h"
+#include <string.h>
+
+static uint32_t pack_hdr4(const uint8_t *buf, size_t len) {
+    uint32_t v = 0u;
+    for (size_t i = 0; i < 4u && i < len; i++)
+        v |= (uint32_t)buf[i] << (i * 8u);
+    return v;
+}
+
+static void mifare_clear_all(DN_CORE *c) {
+    memset(c->mifare_targets, 0, sizeof(c->mifare_targets));
+}
+
+static void mifare_set(DN_CORE *c, uint8_t id) {
+    c->mifare_targets[id >> 5] |= (1u << (id & 31u));
+}
+
+static int mifare_test(const DN_CORE *c, uint8_t id) {
+    return (c->mifare_targets[id >> 5] & (1u << (id & 31u))) != 0u;
+}
+
+static int io_valid(const DN_IO *io) {
+    return io && io->i2c_write && io->i2c_read &&
+           io->set_reset && io->get_irq && io->sleep_ms && io->now_ms;
+}
+
+void dn_core_init(DN_CORE *c, const DN_IO *io) {
+    if (!c)
+        return;
+    memset(c, 0, sizeof(*c));
+    if (io)
+        c->io = *io;
+    c->nci_version = 0x20u;
+}
+
+static int st54l_i2c_read_retry(DN_CORE *c, uint8_t *data, size_t len) {
+    for (unsigned attempt = 0; attempt < 5u; attempt++) {
+        int rc = c->io.i2c_read(c->io.cookie, data, len);
+        if (rc == DN_OK)
+            return DN_OK;
+        /* Only retry pure address NACK (no bytes consumed); never retry a short/corrupt read */
+        if (rc != DN_ERR_NACK) {
+            c->error_count++;
+            c->last_error = DN_ERR_IO;
+            return DN_ERR_IO;
+        }
+        c->i2c_nack_retries++;
+        if (attempt != 4u)
+            c->io.sleep_ms(c->io.cookie, 10u);
+    }
+    c->error_count++;
+    c->last_error = DN_ERR_NACK;
+    return DN_ERR_NACK;
+}
+
+static int st54l_i2c_write_retry(DN_CORE *c, const uint8_t *data, size_t len) {
+    for (unsigned attempt = 0; attempt < 5u; attempt++) {
+        int rc = c->io.i2c_write(c->io.cookie, data, len);
+        if (rc == DN_OK)
+            return DN_OK;
+        if (rc != DN_ERR_NACK) {
+            c->error_count++;
+            c->last_error = DN_ERR_IO;
+            return DN_ERR_IO;
+        }
+        c->i2c_nack_retries++;
+        if (attempt != 4u)
+            c->io.sleep_ms(c->io.cookie, 20u);
+    }
+    c->error_count++;
+    c->last_error = DN_ERR_NACK;
+    return DN_ERR_NACK;
+}
+
+/* Reads one raw NCI frame when IRQ is high, stripping ST54L leading 0x7e sync bytes. */
+static int st54l_read_raw_frame(DN_CORE *c, uint8_t frame[DADA_NFC_MAX_FRAME_BYTES], size_t *out_len) {
+    *out_len = 0u;
+    int rc = st54l_i2c_read_retry(c, frame, DN_NCI_HDR_BYTES);
+    if (rc != DN_OK)
+        return rc;
+
+    unsigned idle = 0u;
+    while (frame[0] == DN_ST54L_SYNC_BYTE) {
+        c->sync_7e_stripped++;
+        if (++idle > DN_ST54L_MAX_IDLE_SYNC) {
+            c->error_count++;
+            c->last_error = DN_ERR_PROTO;
+            return DN_ERR_PROTO;
+        }
+        frame[0] = frame[1];
+        frame[1] = frame[2];
+        rc = st54l_i2c_read_retry(c, frame + 2u, 1u);
+        if (rc != DN_OK)
+            return rc;
+    }
+
+    uint8_t mt = (uint8_t)(frame[0] >> 5);
+    if (mt > DN_NCI_MT_NTF || (frame[1] & 0xc0u) != 0u) {
+        c->error_count++;
+        c->last_error = DN_ERR_PROTO;
+        return DN_ERR_PROTO;
+    }
+
+    size_t payload_len = frame[2];
+    if (payload_len > 0u) {
+        rc = st54l_i2c_read_retry(c, frame + DN_NCI_HDR_BYTES, payload_len);
+        if (rc != DN_OK)
+            return rc;
+    }
+
+    *out_len = DN_NCI_HDR_BYTES + payload_len;
+    c->last_rx_hdr = pack_hdr4(frame, *out_len);
+    return DN_OK;
+}
+
+static void inspect_boot_reset_ntf(DN_CORE *c, const uint8_t *frame, size_t len) {
+    /*
+     * ST54L NCI 2.0 CORE_RESET_NTF:
+     *   60 00 <len> <trigger> <cfg_status> 20 <mfr_id=02> <mfr_spec_len>=6+ 06 <hw_rev> <fw0..fw3>
+     */
+    if (len >= 6u && frame[0] == 0x60u && frame[1] == 0x00u)
+        c->nci_version = frame[5];
+    if (len >= 14u && frame[0] == 0x60u && frame[1] == 0x00u &&
+        frame[5] == 0x20u && frame[6] == 0x02u && frame[7] >= 6u &&
+        (size_t)frame[7] + 8u <= len && frame[8] == 0x06u) {
+        c->identified = 1u;
+        c->hw_rev = frame[9];
+        c->fw_version = ((uint32_t)frame[10] << 24) |
+                        ((uint32_t)frame[11] << 16) |
+                        ((uint32_t)frame[12] << 8) |
+                        (uint32_t)frame[13];
+    }
+}
+
+static int wait_irq_frame(DN_CORE *c, uint64_t deadline_ms, uint8_t frame[DADA_NFC_MAX_FRAME_BYTES], size_t *out_len) {
+    for (;;) {
+        int level = c->io.get_irq(c->io.cookie);
+        if (level < 0) {
+            c->error_count++;
+            c->last_error = DN_ERR_IO;
+            return DN_ERR_IO;
+        }
+        if (level > 0)
+            return st54l_read_raw_frame(c, frame, out_len);
+        if (c->io.now_ms(c->io.cookie) >= deadline_ms)
+            return DN_ERR_TIMEOUT;
+        c->io.sleep_ms(c->io.cookie, 2u);
+    }
+}
+
+int dn_open(DN_CORE *c) {
+    if (!c || !io_valid(&c->io))
+        return DN_ERR_INVALID;
+
+    c->running = 0u;
+    c->identified = 0u;
+    c->rf_mode_armed = 0u;
+    c->classic_active = 0u;
+    c->last_error = DN_OK;
+    mifare_clear_all(c);
+
+    /* Prime lazy I2C controller; result intentionally ignored prior to hard reset */
+    uint8_t dummy = 0u;
+    (void)c->io.i2c_read(c->io.cookie, &dummy, 1u);
+
+    /* Exact Xiaomi 15 ST54L reset pulse sequence from dada_linux st54l_open() */
+    c->io.set_reset(c->io.cookie, 0);
+    c->io.sleep_ms(c->io.cookie, 20u);
+    c->io.set_reset(c->io.cookie, 1);
+    c->io.sleep_ms(c->io.cookie, 10u);
+    c->io.set_reset(c->io.cookie, 0);
+    c->io.sleep_ms(c->io.cookie, 20u);
+    c->io.set_reset(c->io.cookie, 1);
+    c->io.sleep_ms(c->io.cookie, 80u);
+
+    uint64_t start_ms = c->io.now_ms(c->io.cookie);
+    uint64_t deadline_ms = start_ms + 1500ULL;
+    uint64_t quiet_ms = start_ms + 300ULL;
+    uint8_t frame[DADA_NFC_MAX_FRAME_BYTES];
+    unsigned count = 0u;
+
+    while (c->io.now_ms(c->io.cookie) < quiet_ms && c->io.now_ms(c->io.cookie) < deadline_ms) {
+        int level = c->io.get_irq(c->io.cookie);
+        if (level < 0) {
+            c->error_count++;
+            c->last_error = DN_ERR_IO;
+            return DN_ERR_IO;
+        }
+        if (level == 0) {
+            c->io.sleep_ms(c->io.cookie, 2u);
+            continue;
+        }
+        size_t len = 0u;
+        int rc = st54l_read_raw_frame(c, frame, &len);
+        if (rc != DN_OK)
+            return rc;
+        c->boot_frames++;
+        inspect_boot_reset_ntf(c, frame, len);
+        if (++count >= 128u) {
+            c->error_count++;
+            c->last_error = DN_ERR_PROTO;
+            return DN_ERR_PROTO;
+        }
+        quiet_ms = c->io.now_ms(c->io.cookie) + 300ULL;
+    }
+
+    if (!c->identified) {
+        c->error_count++;
+        c->last_error = DN_ERR_NODEV;
+        return DN_ERR_NODEV;
+    }
+
+    c->running = 1u;
+    c->open_count++;
+    return DN_OK;
+}
+
+void dn_close(DN_CORE *c) {
+    if (!c)
+        return;
+    if (c->running)
+        c->close_count++;
+    c->running = 0u;
+    c->classic_active = 0u;
+    /* Keep GPIO34 RESET high: ST54L shares its package with the embedded Secure Element. */
+    if (c->io.set_reset)
+        c->io.set_reset(c->io.cookie, 1);
+}
+
+/*
+ * Performs ST54L's mandatory RF-mode enable handshake (st54l_setup in dada_linux):
+ *   1. Pre-CORE_INIT (20 01 02 00 00) -> 40 01 ...
+ *   2. Proprietary RF mode enable (2F 02 02 02 01) -> 4F 02 ... + 60 00 ... A0 ...
+ * If ST54L was already in RF mode and did not emit 60 00 ... A0, issues a Keep-Config
+ * CORE_RESET (20 00 01 00 -> 40 00 + 60 00) so the chip always ends in NCIST_CORE_RESET
+ * ready to execute the caller's CORE_INIT_CMD.
+ */
+static int arm_st54l_rf_mode(DN_CORE *c) {
+    static const uint8_t kCoreInitV2[] = { 0x20u, 0x01u, 0x02u, 0x00u, 0x00u };
+    static const uint8_t kPropRfMode[] = { 0x2fu, DN_ST54L_PROP_OID, 0x02u, 0x02u, 0x01u };
+    static const uint8_t kKeepReset[]  = { 0x20u, 0x00u, 0x01u, 0x00u };
+    uint8_t rx[DADA_NFC_MAX_FRAME_BYTES];
+    size_t rx_len = 0u;
+
+    int rc = st54l_i2c_write_retry(c, kCoreInitV2, sizeof(kCoreInitV2));
+    if (rc != DN_OK)
+        return rc;
+
+    uint64_t deadline = c->io.now_ms(c->io.cookie) + 1000ULL;
+    int got_init_rsp = 0;
+    while (!got_init_rsp) {
+        rc = wait_irq_frame(c, deadline, rx, &rx_len);
+        if (rc != DN_OK) {
+            c->error_count++;
+            c->last_error = rc;
+            return rc;
+        }
+        if (rx_len >= 4u && rx[0] == 0x40u && rx[1] == 0x01u) {
+            if (rx[3] != 0x00u) {
+                c->error_count++;
+                c->last_error = DN_ERR_PROTO;
+                return DN_ERR_PROTO;
+            }
+            got_init_rsp = 1;
+        }
+    }
+
+    rc = st54l_i2c_write_retry(c, kPropRfMode, sizeof(kPropRfMode));
+    if (rc != DN_OK)
+        return rc;
+
+    deadline = c->io.now_ms(c->io.cookie) + 2000ULL;
+    int got_prop_rsp = 0;
+    int got_mode_reset = 0;
+    uint64_t post_rsp_deadline = deadline;
+
+    while (!got_mode_reset) {
+        uint64_t wait_until = got_prop_rsp ? post_rsp_deadline : deadline;
+        rc = wait_irq_frame(c, wait_until, rx, &rx_len);
+        if (rc == DN_ERR_TIMEOUT) {
+            if (got_prop_rsp)
+                break; /* Already in RF mode (no internal reset triggered) */
+            c->error_count++;
+            c->last_error = DN_ERR_TIMEOUT;
+            return DN_ERR_TIMEOUT;
+        }
+        if (rc != DN_OK)
+            return rc;
+
+        if (rx_len >= 4u && rx[0] == 0x4fu && rx[1] == DN_ST54L_PROP_OID) {
+            if (rx[3] != 0x00u) {
+                c->error_count++;
+                c->last_error = DN_ERR_PROTO;
+                return DN_ERR_PROTO;
+            }
+            got_prop_rsp = 1;
+            /* Allow up to 600 ms after 4F 02 for ST54L's internal 0xA0 mode reset NTF */
+            uint64_t cand = c->io.now_ms(c->io.cookie) + 600ULL;
+            post_rsp_deadline = cand < deadline ? cand : deadline;
+            continue;
+        }
+        if (rx_len >= 8u && rx[0] == 0x60u && rx[1] == 0x00u && rx[3] == 0xa0u) {
+            inspect_boot_reset_ntf(c, rx, rx_len);
+            got_mode_reset = 1;
+            continue;
+        }
+        if (rx_len >= 3u && rx[0] == 0x6fu && rx[1] == DN_ST54L_PROP_OID) {
+            c->prop_ntf_dropped++;
+            continue;
+        }
+    }
+
+    /* If ST54L stayed in RFST_IDLE without resetting, issue Keep-Config CORE_RESET so next CORE_INIT succeeds */
+    if (!got_mode_reset) {
+        rc = st54l_i2c_write_retry(c, kKeepReset, sizeof(kKeepReset));
+        if (rc != DN_OK)
+            return rc;
+        deadline = c->io.now_ms(c->io.cookie) + 1000ULL;
+        int got_rst_rsp = 0, got_rst_ntf = 0;
+        while (!got_rst_rsp || !got_rst_ntf) {
+            rc = wait_irq_frame(c, deadline, rx, &rx_len);
+            if (rc != DN_OK) {
+                c->error_count++;
+                c->last_error = rc;
+                return rc;
+            }
+            if (rx_len >= 4u && rx[0] == 0x40u && rx[1] == 0x00u) {
+                got_rst_rsp = 1;
+                /* NCI 1.x returns version in RSP without NTF; NCI 2.0 emits 60 00 NTF */
+                if (rx_len > 4u)
+                    got_rst_ntf = 1;
+            } else if (rx_len >= 6u && rx[0] == 0x60u && rx[1] == 0x00u) {
+                inspect_boot_reset_ntf(c, rx, rx_len);
+                got_rst_ntf = 1;
+            }
+        }
+    }
+
+    c->rf_mode_armed = 1u;
+    return DN_OK;
+}
+
+int dn_send_nci(DN_CORE *c, const uint8_t *frame, size_t len) {
+    if (!c || !io_valid(&c->io) || !frame)
+        return DN_ERR_INVALID;
+    if (!c->running)
+        return DN_ERR_STATE;
+    if (len < DN_NCI_HDR_BYTES || len > DN_ST54L_RAW_MAX || len != DN_NCI_HDR_BYTES + (size_t)frame[2])
+        return DN_ERR_INVALID;
+
+    /* Reset Configuration (20 00 01 01) clears volatile RF-mode state, re-arm on next CORE_INIT */
+    if (len >= 4u && frame[0] == 0x20u && frame[1] == 0x00u && frame[3] == 0x01u)
+        c->rf_mode_armed = 0u;
+
+    /* Transparently arm ST54L RF mode right before the host's first CORE_INIT_CMD (20 01 ...) */
+    if (frame[0] == 0x20u && frame[1] == 0x01u && !c->rf_mode_armed) {
+        int rc = arm_st54l_rf_mode(c);
+        if (rc != DN_OK)
+            return rc;
+    }
+
+    uint8_t tx_buf[DN_ST54L_RAW_MAX];
+    memcpy(tx_buf, frame, len);
+
+    /* RF_DISCOVER_CMD (21 03): reset tracked MIFARE Classic targets */
+    if (tx_buf[0] == 0x21u && tx_buf[1] == 0x03u) {
+        mifare_clear_all(c);
+        c->classic_active = 0u;
+    }
+
+    /* RF_SELECT_CMD (21 04): restore ST54L's 0x90 MIFARE Classic protocol & interface if matched */
+    if (len == 6u && tx_buf[0] == 0x21u && tx_buf[1] == 0x04u &&
+        tx_buf[4] == DN_NCI_RF_PROTO_T2T && mifare_test(c, tx_buf[3])) {
+        tx_buf[4] = DN_ST54L_MIFARE_PROTO;
+        tx_buf[5] = DN_ST54L_MIFARE_PROTO;
+    }
+
+    c->last_tx_hdr = pack_hdr4(tx_buf, len);
+    int rc = st54l_i2c_write_retry(c, tx_buf, len);
+    if (rc == DN_OK)
+        c->tx_frames++;
+    return rc;
+}
+
+int dn_receive_nci(DN_CORE *c, uint8_t out_frame[DADA_NFC_MAX_FRAME_BYTES], size_t *out_len) {
+    if (!c || !io_valid(&c->io) || !out_frame || !out_len)
+        return DN_ERR_INVALID;
+    *out_len = 0u;
+    if (!c->running)
+        return DN_ERR_STATE;
+
+    size_t len = 0u;
+    int rc = st54l_read_raw_frame(c, out_frame, &len);
+    if (rc != DN_OK)
+        return rc;
+
+    /* Drop ST proprietary diagnostic notifications on GID=0x0F, OID=0x02 (st54l_i2c.c:231-235) */
+    if (len >= 3u && out_frame[0] == 0x6fu && out_frame[1] == DN_ST54L_PROP_OID) {
+        c->prop_ntf_dropped++;
+        return DN_ERR_SKIP;
+    }
+
+    /* Record CORE_RESET_NTF identity if emitted during normal NCI reset */
+    if (len >= 6u && out_frame[0] == 0x60u && out_frame[1] == 0x00u)
+        inspect_boot_reset_ntf(c, out_frame, len);
+
+    /* Detect ST54L RF PLL clock failure (60 07 01 E6 -> check CLKREQ PDC forwarding!) */
+    if (len == 4u && out_frame[0] == 0x60u && out_frame[1] == 0x07u && out_frame[3] == DN_ST54L_PLL_ERROR)
+        c->pll_error_count++;
+
+    /* RF_DISCOVER_NTF (61 03): translate ST MIFARE Classic 0x90 -> T2T (0x02) */
+    if (len >= 8u && out_frame[0] == 0x61u && out_frame[1] == 0x03u) {
+        c->rf_discover_ntfs++;
+        if (out_frame[4] == DN_ST54L_MIFARE_PROTO) {
+            mifare_set(c, out_frame[3]);
+            out_frame[4] = DN_NCI_RF_PROTO_T2T;
+            c->mifare_classic_tags++;
+        }
+    }
+
+    /* RF_INTF_ACTIVATED_NTF (61 05): translate ST MIFARE Classic 0x90/0x90 -> FRAME/T2T */
+    if (len >= 10u && out_frame[0] == 0x61u && out_frame[1] == 0x05u) {
+        c->rf_activated_ntfs++;
+        c->classic_active = 0u;
+        if (out_frame[4] == DN_ST54L_MIFARE_PROTO && out_frame[5] == DN_ST54L_MIFARE_PROTO) {
+            c->classic_active = 1u;
+            mifare_set(c, out_frame[3]);
+            out_frame[4] = DN_NCI_RF_INTF_FRAME;
+            out_frame[5] = DN_NCI_RF_PROTO_T2T;
+            c->mifare_classic_tags++;
+        }
+    }
+
+    /* RF_DEACTIVATE_NTF (61 06) */
+    if (len >= 4u && out_frame[0] == 0x61u && out_frame[1] == 0x06u)
+        c->classic_active = 0u;
+
+    /* Append NCI_STATUS_OK (0x00) to bare 16-byte MIFARE Classic READ data reply (st54l_i2c.c:347-351) */
+    if (c->classic_active && len == 19u && out_frame[0] == 0x00u &&
+        out_frame[1] == 0x00u && out_frame[2] == 16u) {
+        out_frame[len++] = 0x00u;
+        out_frame[2]++;
+    }
+
+    *out_len = len;
+    c->rx_frames++;
+    return DN_OK;
+}
+
+int dn_selftest(DN_CORE *c, DADA_NFC_SELFTEST_RESULT *out) {
+    if (!c || !io_valid(&c->io) || !out)
+        return DN_ERR_INVALID;
+    memset(out, 0, sizeof(*out));
+    out->size = sizeof(*out);
+    c->selftest_count++;
+
+    int rc = dn_open(c);
+    if (rc != DN_OK) {
+        out->status = (uint32_t)rc;
+        return rc;
+    }
+
+    static const uint8_t kResetCmd[] = { 0x20u, 0x00u, 0x01u, 0x01u };
+    static const uint8_t kInitCmd[]  = { 0x20u, 0x01u, 0x02u, 0x00u, 0x00u };
+    uint8_t rx[DADA_NFC_MAX_FRAME_BYTES];
+    size_t rx_len = 0u;
+
+    rc = dn_send_nci(c, kResetCmd, sizeof(kResetCmd));
+    if (rc != DN_OK)
+        goto fail;
+
+    uint64_t deadline = c->io.now_ms(c->io.cookie) + 1000ULL;
+    int got_rst_rsp = 0, got_rst_ntf = 0;
+    while (!got_rst_rsp || !got_rst_ntf) {
+        if (c->io.now_ms(c->io.cookie) >= deadline) {
+            rc = DN_ERR_TIMEOUT;
+            goto fail;
+        }
+        if (c->io.get_irq(c->io.cookie) <= 0) {
+            c->io.sleep_ms(c->io.cookie, 2u);
+            continue;
+        }
+        rc = dn_receive_nci(c, rx, &rx_len);
+        if (rc == DN_ERR_SKIP)
+            continue;
+        if (rc != DN_OK)
+            goto fail;
+        if (rx_len >= 4u && rx[0] == 0x40u && rx[1] == 0x00u) {
+            if (rx[3] != 0x00u) {
+                rc = DN_ERR_PROTO;
+                goto fail;
+            }
+            got_rst_rsp = 1;
+        } else if (rx_len >= 6u && rx[0] == 0x60u && rx[1] == 0x00u) {
+            got_rst_ntf = 1;
+        }
+    }
+
+    /* Sending CORE_INIT_CMD also exercises arm_st54l_rf_mode() (2F 02 02 02 01)! */
+    rc = dn_send_nci(c, kInitCmd, sizeof(kInitCmd));
+    if (rc != DN_OK)
+        goto fail;
+
+    deadline = c->io.now_ms(c->io.cookie) + 1000ULL;
+    for (;;) {
+        if (c->io.now_ms(c->io.cookie) >= deadline) {
+            rc = DN_ERR_TIMEOUT;
+            goto fail;
+        }
+        if (c->io.get_irq(c->io.cookie) <= 0) {
+            c->io.sleep_ms(c->io.cookie, 2u);
+            continue;
+        }
+        rc = dn_receive_nci(c, rx, &rx_len);
+        if (rc == DN_ERR_SKIP)
+            continue;
+        if (rc != DN_OK)
+            goto fail;
+        if (rx_len >= 4u && rx[0] == 0x40u && rx[1] == 0x01u) {
+            if (rx[3] != 0x00u) {
+                rc = DN_ERR_PROTO;
+                goto fail;
+            }
+            out->init_rsp_len = (uint32_t)rx_len;
+            size_t copy_len = rx_len < sizeof(out->init_rsp) ? rx_len : sizeof(out->init_rsp);
+            memcpy(out->init_rsp, rx, copy_len);
+            break;
+        }
+    }
+
+    dn_close(c);
+    out->status = 0u;
+    out->identified = c->identified;
+    out->rf_mode_armed = c->rf_mode_armed;
+    out->nci_version = c->nci_version;
+    out->hw_rev = c->hw_rev;
+    out->fw_version = c->fw_version;
+    out->boot_frames = c->boot_frames;
+    out->pll_error_count = c->pll_error_count;
+    return DN_OK;
+
+fail:
+    dn_close(c);
+    out->status = (uint32_t)rc;
+    out->identified = c->identified;
+    out->rf_mode_armed = c->rf_mode_armed;
+    out->nci_version = c->nci_version;
+    out->hw_rev = c->hw_rev;
+    out->fw_version = c->fw_version;
+    out->boot_frames = c->boot_frames;
+    out->pll_error_count = c->pll_error_count;
+    return rc;
+}
+
+void dn_fill_snapshot(const DN_CORE *c, DADA_NFC_SNAPSHOT *out) {
+    memset(out, 0, sizeof(*out));
+    out->size = sizeof(*out);
+    out->version = DADA_NFC_SNAPSHOT_VERSION;
+    if (!c)
+        return;
+    out->status = (uint32_t)c->last_error;
+    out->session_open = c->running;
+    out->identified = c->identified;
+    out->rf_mode_armed = c->rf_mode_armed;
+    out->nci_version = c->nci_version;
+    out->st54l_hw_rev = c->hw_rev;
+    out->st54l_fw_version = c->fw_version;
+    out->tx_frames = c->tx_frames;
+    out->rx_frames = c->rx_frames;
+    out->boot_frames = c->boot_frames;
+    out->prop_ntf_dropped = c->prop_ntf_dropped;
+    out->sync_7e_stripped = c->sync_7e_stripped;
+    out->rf_discover_ntfs = c->rf_discover_ntfs;
+    out->rf_activated_ntfs = c->rf_activated_ntfs;
+    out->mifare_classic_tags = c->mifare_classic_tags;
+    out->i2c_nack_retries = c->i2c_nack_retries;
+    out->pll_error_count = c->pll_error_count;
+    out->error_count = c->error_count;
+    out->last_tx_hdr = c->last_tx_hdr;
+    out->last_rx_hdr = c->last_rx_hdr;
+    out->open_count = c->open_count;
+    out->close_count = c->close_count;
+    out->selftest_count = c->selftest_count;
+}

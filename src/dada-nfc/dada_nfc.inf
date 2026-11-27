@@ -1,0 +1,55 @@
+[Version]
+Signature="$WINDOWS NT$"
+Class=Proximity
+ClassGuid={5630831C-06C9-4856-B327-F5D32586E060}
+Provider=%Provider%
+DriverVer=11/27/2026,26.11.27.1
+CatalogFile=dada_nfc.cat
+PnpLockdown=1
+
+[DestinationDirs]
+DriverCopy=13
+
+[SourceDisksNames]
+1=%Disk%,,,
+
+[SourceDisksFiles]
+dada_nfc.dll=1
+
+[Manufacturer]
+%Manufacturer%=Dada,NTarm64.10.0...26100
+
+[Dada.NTarm64.10.0...26100]
+%Device%=Nfc,ROOT\DADANFC
+
+[Nfc.NT]
+Include=WUDFRD.inf
+Needs=WUDFRD.NT
+CopyFiles=DriverCopy
+
+[Nfc.NT.HW]
+Include=WUDFRD.inf
+Needs=WUDFRD.NT.HW
+
+[Nfc.NT.Services]
+Include=WUDFRD.inf
+Needs=WUDFRD.NT.Services
+
+[Nfc.NT.Wdf]
+UmdfService=dada_nfc,NfcService
+UmdfServiceOrder=dada_nfc
+UmdfHostProcessSharing=ProcessSharingDisabled
+
+[NfcService]
+UmdfLibraryVersion=2.33.0
+ServiceBinary=%13%\dada_nfc.dll
+UmdfExtensions=NfcCx0102
+
+[DriverCopy]
+dada_nfc.dll
+
+[Strings]
+Provider="Dada WoA"
+Manufacturer="Xiaomi"
+Device="Xiaomi 15 ST54L NFC Proximity & SmartCard Controller"
+Disk="Dada ST54L UMDF NfcCx Driver"

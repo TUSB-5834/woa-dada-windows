@@ -1,0 +1,233 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#include "../core.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef struct {
+    uint8_t rx_stream[2048];
+    size_t rx_head;
+    size_t rx_tail;
+
+    uint8_t tx_log[32][DN_ST54L_RAW_MAX];
+    size_t tx_lens[32];
+    size_t tx_count;
+
+    int reset_log[16];
+    size_t reset_count;
+    int reset_state;
+
+    int nacks_before_read;
+    int nacks_before_write;
+    int auto_respond;
+    int emit_mode_reset_ntf;
+    uint64_t now_ms;
+} MOCK_ST54L;
+
+static void mock_push_rx(MOCK_ST54L *m, const uint8_t *bytes, size_t len) {
+    assert(m->rx_tail + len <= sizeof(m->rx_stream));
+    memcpy(m->rx_stream + m->rx_tail, bytes, len);
+    m->rx_tail += len;
+}
+
+static int mock_i2c_read(void *cookie, uint8_t *data, size_t len) {
+    MOCK_ST54L *m = (MOCK_ST54L *)cookie;
+    if (m->nacks_before_read > 0) {
+        m->nacks_before_read--;
+        return DN_ERR_NACK;
+    }
+    if (m->rx_tail - m->rx_head < len)
+        return DN_ERR_NACK;
+    memcpy(data, m->rx_stream + m->rx_head, len);
+    m->rx_head += len;
+    return DN_OK;
+}
+
+static int mock_i2c_write(void *cookie, const uint8_t *data, size_t len) {
+    MOCK_ST54L *m = (MOCK_ST54L *)cookie;
+    if (m->nacks_before_write > 0) {
+        m->nacks_before_write--;
+        return DN_ERR_NACK;
+    }
+    assert(m->tx_count < 32u);
+    memcpy(m->tx_log[m->tx_count], data, len);
+    m->tx_lens[m->tx_count] = len;
+    m->tx_count++;
+
+    if (m->auto_respond) {
+        if (len == 4u && data[0] == 0x20u && data[1] == 0x00u) {
+            static const uint8_t kRstRsp[] = { 0x40u, 0x00u, 0x01u, 0x00u };
+            const uint8_t kRstNtf[] = {
+                0x60u, 0x00u, 0x0bu, 0x02u, data[3], 0x20u, 0x02u, 0x06u, 0x06u, 0x51u, 0x02u, 0x14u, 0x09u, 0x03u
+            };
+            mock_push_rx(m, kRstRsp, sizeof(kRstRsp));
+            mock_push_rx(m, kRstNtf, sizeof(kRstNtf));
+        } else if (len == 5u && data[0] == 0x20u && data[1] == 0x01u) {
+            static const uint8_t kInitRsp[] = {
+                0x40u, 0x01u, 0x0au, 0x00u, 0x1au, 0x7eu, 0x06u, 0x00u, 0x02u, 0xffu, 0x00u, 0x04u, 0x01u
+            };
+            mock_push_rx(m, kInitRsp, sizeof(kInitRsp));
+        } else if (len == 5u && data[0] == 0x2fu && data[1] == 0x02u) {
+            static const uint8_t kPropRsp[] = { 0x4fu, 0x02u, 0x01u, 0x00u };
+            static const uint8_t kDiagNtf[] = { 0x6fu, 0x02u, 0x02u, 0xaa, 0x55 };
+            mock_push_rx(m, kPropRsp, sizeof(kPropRsp));
+            mock_push_rx(m, kDiagNtf, sizeof(kDiagNtf));
+            if (m->emit_mode_reset_ntf) {
+                static const uint8_t kModeRst[] = {
+                    0x60u, 0x00u, 0x0bu, 0xa0u, 0x00u, 0x20u, 0x02u, 0x06u, 0x06u, 0x51u, 0x02u, 0x14u, 0x09u, 0x03u
+                };
+                mock_push_rx(m, kModeRst, sizeof(kModeRst));
+            }
+        }
+    }
+    return DN_OK;
+}
+
+static void mock_set_reset(void *cookie, int high) {
+    MOCK_ST54L *m = (MOCK_ST54L *)cookie;
+    m->reset_state = high ? 1 : 0;
+    if (m->reset_count < 16u)
+        m->reset_log[m->reset_count++] = m->reset_state;
+
+    /* On second rising edge of GPIO34 reset, enqueue ST54L boot identity frame with 0x7e sync prefix */
+    if (m->reset_count == 4u && m->reset_state == 1) {
+        static const uint8_t kBootStream[] = {
+            0x7eu, 0x7eu,
+            0x60u, 0x00u, 0x0bu, 0x01u, 0x00u, 0x20u, 0x02u, 0x06u, 0x06u, 0x51u, 0x02u, 0x14u, 0x09u, 0x03u
+        };
+        mock_push_rx(m, kBootStream, sizeof(kBootStream));
+    }
+}
+
+static int mock_get_irq(void *cookie) {
+    MOCK_ST54L *m = (MOCK_ST54L *)cookie;
+    return (m->rx_tail > m->rx_head) ? 1 : 0;
+}
+
+static void mock_sleep_ms(void *cookie, unsigned ms) {
+    MOCK_ST54L *m = (MOCK_ST54L *)cookie;
+    m->now_ms += ms;
+}
+
+static uint64_t mock_now_ms(void *cookie) {
+    MOCK_ST54L *m = (MOCK_ST54L *)cookie;
+    return m->now_ms;
+}
+
+static void bind_mock(MOCK_ST54L *m, DN_CORE *c) {
+    memset(m, 0, sizeof(*m));
+    DN_IO io = {
+        m, mock_i2c_write, mock_i2c_read, mock_set_reset, mock_get_irq, mock_sleep_ms, mock_now_ms
+    };
+    dn_core_init(c, &io);
+}
+
+static void test_boot_and_selftest_with_mode_reset(void) {
+    MOCK_ST54L m;
+    DN_CORE c;
+    bind_mock(&m, &c);
+    m.auto_respond = 1;
+    m.emit_mode_reset_ntf = 1;
+    m.nacks_before_read = 2; /* verify 5x address-NACK retry */
+    m.nacks_before_write = 1;
+
+    DADA_NFC_SELFTEST_RESULT res;
+    int rc = dn_selftest(&c, &res);
+    assert(rc == DN_OK);
+    assert(res.identified == 1u);
+    assert(res.rf_mode_armed == 1u);
+    assert(res.nci_version == 0x20u);
+    assert(res.hw_rev == 0x51u);
+    assert(res.fw_version == 0x02140903u);
+    assert(res.pll_error_count == 0u);
+    assert(res.init_rsp_len == 13u);
+
+    /* Reset pulse sequence 0 -> 1 -> 0 -> 1 + kept high (1) on close */
+    assert(m.reset_count == 5u);
+    assert(m.reset_log[0] == 0 && m.reset_log[1] == 1 && m.reset_log[2] == 0 && m.reset_log[3] == 1 && m.reset_log[4] == 1);
+    assert(m.reset_state == 1);
+
+    /* Exact Linux wire sequence: CORE_RESET -> pre-CORE_INIT -> 2F 02 02 02 01 -> final CORE_INIT */
+    assert(m.tx_count == 4u);
+    assert(m.tx_log[0][0] == 0x20u && m.tx_log[0][1] == 0x00u);
+    assert(m.tx_log[1][0] == 0x20u && m.tx_log[1][1] == 0x01u);
+    assert(m.tx_log[2][0] == 0x2fu && m.tx_log[2][1] == 0x02u);
+    assert(m.tx_log[3][0] == 0x20u && m.tx_log[3][1] == 0x01u);
+
+    DADA_NFC_SNAPSHOT snap;
+    dn_fill_snapshot(&c, &snap);
+    assert(snap.sync_7e_stripped == 2u);
+    assert(snap.prop_ntf_dropped == 1u);
+    assert(snap.error_count == 0u);
+}
+
+static void test_selftest_already_in_rf_mode_without_reset_ntf(void) {
+    MOCK_ST54L m;
+    DN_CORE c;
+    bind_mock(&m, &c);
+    m.auto_respond = 1;
+    m.emit_mode_reset_ntf = 0; /* Simulate NVM already in RF mode: 4F 02 01 00 without 60 00 A0 */
+
+    DADA_NFC_SELFTEST_RESULT res;
+    int rc = dn_selftest(&c, &res);
+    assert(rc == DN_OK);
+    assert(res.rf_mode_armed == 1u);
+    /* Should issue Keep-Config CORE_RESET (20 00 01 00) before final CORE_INIT */
+    assert(m.tx_count == 5u);
+    assert(m.tx_log[3][0] == 0x20u && m.tx_log[3][1] == 0x00u && m.tx_log[3][3] == 0x00u);
+    assert(m.tx_log[4][0] == 0x20u && m.tx_log[4][1] == 0x01u);
+}
+
+static void test_mifare_classic_and_pll_error_handling(void) {
+    MOCK_ST54L m;
+    DN_CORE c;
+    bind_mock(&m, &c);
+    m.auto_respond = 1;
+    m.emit_mode_reset_ntf = 1;
+
+    assert(dn_open(&c) == DN_OK);
+    c.rf_mode_armed = 1u;
+
+    /* 1. RF_DISCOVER_NTF (61 03) with ST MIFARE Classic 0x90 on discovery ID 3 */
+    const uint8_t disc_ntf[] = { 0x61u, 0x03u, 0x06u, 0x03u, 0x90u, 0x00u, 0x01u, 0x00u, 0x00u };
+    mock_push_rx(&m, disc_ntf, sizeof(disc_ntf));
+    uint8_t rx[DADA_NFC_MAX_FRAME_BYTES];
+    size_t rx_len = 0u;
+    assert(dn_receive_nci(&c, rx, &rx_len) == DN_OK);
+    assert(rx[4] == DN_NCI_RF_PROTO_T2T);
+
+    /* 2. Host sends RF_SELECT_CMD (21 04) for ID 3 with T2T -> translated back to 0x90 / 0x90 on wire */
+    const uint8_t sel_cmd[] = { 0x21u, 0x04u, 0x03u, 0x03u, DN_NCI_RF_PROTO_T2T, DN_NCI_RF_INTF_FRAME };
+    m.auto_respond = 0;
+    assert(dn_send_nci(&c, sel_cmd, sizeof(sel_cmd)) == DN_OK);
+    assert(m.tx_log[m.tx_count - 1u][4] == 0x90u && m.tx_log[m.tx_count - 1u][5] == 0x90u);
+
+    /* 3. RF_INTF_ACTIVATED_NTF (61 05) with 0x90/0x90 -> translated to FRAME/T2T + bare 16B READ gets 0x00 appended */
+    const uint8_t act_ntf[] = { 0x61u, 0x05u, 0x07u, 0x03u, 0x90u, 0x90u, 0x00u, 0xffu, 0x01u, 0x00u };
+    mock_push_rx(&m, act_ntf, sizeof(act_ntf));
+    assert(dn_receive_nci(&c, rx, &rx_len) == DN_OK);
+    assert(rx[4] == DN_NCI_RF_INTF_FRAME && rx[5] == DN_NCI_RF_PROTO_T2T);
+
+    uint8_t bare_read[19] = { 0x00u, 0x00u, 16u };
+    for (unsigned i = 0; i < 16u; i++)
+        bare_read[3u + i] = (uint8_t)(0xa0u + i);
+    mock_push_rx(&m, bare_read, sizeof(bare_read));
+    assert(dn_receive_nci(&c, rx, &rx_len) == DN_OK);
+    assert(rx_len == 20u && rx[2] == 17u && rx[19] == 0x00u);
+
+    /* 4. PLL error notification (60 07 01 E6) increments pll_error_count */
+    const uint8_t pll_err[] = { 0x60u, 0x07u, 0x01u, 0xe6u };
+    mock_push_rx(&m, pll_err, sizeof(pll_err));
+    assert(dn_receive_nci(&c, rx, &rx_len) == DN_OK);
+    assert(c.pll_error_count == 1u);
+
+    dn_close(&c);
+}
+
+int main(void) {
+    test_boot_and_selftest_with_mode_reset();
+    test_selftest_already_in_rf_mode_without_reset_ntf();
+    test_mifare_classic_and_pll_error_handling();
+    puts("nfc passed");
+    return 0;
+}
