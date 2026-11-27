@@ -1,6 +1,6 @@
 # Xiaomi 15 (`dada`) PMIH0108 HAP530 Haptics Driver
 
-Standalone KMDF 1.33 + VHF Windows 11 ARM64 driver (`ROOT\DADAHAPTICS`) for Xiaomi 15's
+Standalone KMDF 1.33 + `mshidkmdf.sys` Windows 11 ARM64 driver (`ROOT\DADAHAPTICS`) for Xiaomi 15's
 Qualcomm `PMIH0108` `HAP530` high-voltage LRA haptics peripheral on SPMI bus 0 `SID 7`
 (`cfg = 0xf000` PPID `0x7f0`, `ptn = 0xf100` PPID `0x7f1`).
 
@@ -25,7 +25,7 @@ Qualcomm `PMIH0108` `HAP530` high-voltage LRA haptics peripheral on SPMI bus 0 `
 
 ## Interfaces
 
-1. **Windows 11 HID `SimpleHapticsController` (`Usage Page 0x0E, Usage 0x01`)** via `vhf.sys`
+1. **Windows 11 HID `SimpleHapticsController` (`Usage Page 0x0E, Usage 0x01`)** via `mshidkmdf.sys`
    (`VID 0x17CB`, `PID 0x8755`): exposes standard `Click` (`0x1003`), `Buzz` (`0x1004`),
    `Rumble` (`0x1005`), `Press` (`0x1006`), and `Release` (`0x1007`) waveforms with
    `0..100%` intensity, repeat count, and retrigger period for `Windows.Devices.Haptics`.

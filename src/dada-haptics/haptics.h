@@ -2,7 +2,7 @@
 #pragma once
 #include <ntddk.h>
 #include <wdf.h>
-#include <vhf.h>
+#include <hidport.h>
 #include "core.h"
 
 #define DH_TAG 'paHD'
@@ -10,10 +10,9 @@
 typedef struct {
     WDFDEVICE device;
     WDFDEVICE control_device;
+    WDFQUEUE reads;
     WDFTIMER timer;
     WDFWAITLOCK lock;
-    VHFHANDLE vhf;
-    BOOLEAN vhf_started;
     PVOID display_callback;
 
     /* SPMI PMIC Arbiter v7 mapped slices for PPIDs 0x7f0 (cfg) and 0x7f1 (ptn) */

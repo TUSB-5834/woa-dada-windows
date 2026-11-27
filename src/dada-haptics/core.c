@@ -215,6 +215,7 @@ int dh_stop_sync(DH_CORE *c) {
             c->error_count++;
             err = DH_ERR_TIMEOUT;
         }
+        stall_us(c, 500u);
     }
 
     /* Always execute final amplitude zeroing and HAP_EN clear even after error */
@@ -573,6 +574,7 @@ int dh_tick(DH_CORE *c, uint64_t now_ms, uint32_t *next_delay_ms) {
         int err = reg_write(c, DH_MOD_CFG, HAP_CFG_FAULT_CLR_REG, HAP_FAULT_CLR_MASK);
         if (err == DH_OK)
             err = reg_write(c, DH_MOD_PTN, HAP_PTN_DIRECT_PLAY_REG, c->active_amplitude);
+        stall_us(c, 100u);
         if (err == DH_OK)
             err = reg_update(c, DH_MOD_CFG, HAP_CFG_EN_CTL_REG, HAP_EN_BIT, HAP_EN_BIT);
         if (err == DH_OK)
@@ -633,6 +635,7 @@ int dh_tick(DH_CORE *c, uint64_t now_ms, uint32_t *next_delay_ms) {
                 err = DH_ERR_TIMEOUT;
             }
         }
+        stall_us(c, 500u);
         int e1 = reg_write(c, DH_MOD_PTN, HAP_PTN_DIRECT_PLAY_REG, 0u);
         if (err == DH_OK && e1 != DH_OK)
             err = e1;

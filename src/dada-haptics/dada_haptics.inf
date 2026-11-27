@@ -1,9 +1,9 @@
 [Version]
 Signature="$WINDOWS NT$"
-Class=System
-ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
+Class=HIDClass
+ClassGuid={745a17a0-74d3-11d0-b6fe-00a0c90f57da}
 Provider=%Provider%
-DriverVer=11/27/2026,26.11.27.1
+DriverVer=11/27/2026,26.11.27.2
 CatalogFile=dada_haptics.cat
 PnpLockdown=1
 
@@ -28,14 +28,28 @@ CopyFiles=Files
 [Files]
 dada_haptics.sys
 
-[Haptics.NT.Filters]
-AddFilter=vhf,,VhfFilter
+[Haptics.NT.HW]
+AddReg=HapticsHwAddReg
 
-[VhfFilter]
+[HapticsHwAddReg]
+HKR,,"EnhancedPowerManagementEnabled",0x00010001,0
+
+[Haptics.NT.Filters]
+AddFilter=dada_haptics,,HapticsFilter
+
+[HapticsFilter]
 FilterPosition=Lower
 
 [Haptics.NT.Services]
-AddService=dada_haptics,0x00000002,HapticsService
+AddService=dada_haptics,0,HapticsService
+AddService=mshidkmdf,0x00000002,HidPassThroughService
+
+[HidPassThroughService]
+DisplayName=%HidService%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\mshidkmdf.sys
 
 [HapticsService]
 DisplayName=%Device%
@@ -54,4 +68,5 @@ KmdfLibraryVersion=1.33
 Provider="Dada WoA"
 Manufacturer="Xiaomi"
 Device="Xiaomi 15 PMIH0108 Haptics Controller"
+HidService="Pass-through HID to KMDF Filter Driver"
 Disk="Dada PMIH0108 Haptics Driver"

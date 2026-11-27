@@ -25,20 +25,29 @@ static PUCHAR MapIo(ULONGLONG phys, SIZE_T bytes, BOOLEAN readonly) {
 static int SpmiTransfer(PUCHAR base, uint8_t reg, uint8_t *value, BOOLEAN write) {
     if (!base)
         return -1;
-    if (write)
-        Write32(base, 0x10u, *value);
-    Write32(base, 0x00u, (write ? 0u : 0x08000000u) | ((ULONG)reg << 4));
-    KeMemoryBarrier();
-    for (ULONG i = 0; i < 1000u; i++) {
-        ULONG status = Read32(base, 0x08u);
-        if (status & 1u) {
-            if (status & 0x0eu)
-                return -1;
-            if (!write)
-                *value = (uint8_t)Read32(base, 0x18u);
-            return 0;
+    for (ULONG attempt = 0; attempt < 3u; attempt++) {
+        if (attempt > 0u)
+            KeStallExecutionProcessor(30u);
+        if (write)
+            Write32(base, 0x10u, *value);
+        Write32(base, 0x00u, (write ? 0u : 0x08000000u) | ((ULONG)reg << 4));
+        KeMemoryBarrier();
+        BOOLEAN completed = FALSE;
+        for (ULONG i = 0; i < 1000u; i++) {
+            ULONG status = Read32(base, 0x08u);
+            if (status & 1u) {
+                if (status & 0x0eu) {
+                    completed = TRUE;
+                    break;
+                }
+                if (!write)
+                    *value = (uint8_t)Read32(base, 0x18u);
+                return 0;
+            }
+            KeStallExecutionProcessor(1u);
         }
-        KeStallExecutionProcessor(1u);
+        if (!completed)
+            return -1;
     }
     return -1;
 }

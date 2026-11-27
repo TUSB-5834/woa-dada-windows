@@ -15,13 +15,19 @@ static EVT_WDF_OBJECT_CONTEXT_CLEANUP DhCleanup;
 static EVT_WDF_OBJECT_CONTEXT_CLEANUP DhControlCleanup;
 static EVT_WDF_TIMER DhTimerTick;
 static EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL DhControlIoctl;
-static EVT_VHF_ASYNC_OPERATION DhVhfGetFeature;
-static EVT_VHF_ASYNC_OPERATION DhVhfSetFeature;
-static EVT_VHF_ASYNC_OPERATION DhVhfWriteReport;
+static EVT_WDF_IO_QUEUE_IO_INTERNAL_DEVICE_CONTROL DhHidInternalIoctl;
 
 /* GUID_CONSOLE_DISPLAY_STATE {6FE69556-704A-47A0-8F24-C28D936FDA47} */
 static const GUID kDisplayStateGuid = {
     0x6fe69556, 0x704a, 0x47a0, { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 }
+};
+
+static const HID_DEVICE_ATTRIBUTES kHidAttributes = {
+    sizeof(HID_DEVICE_ATTRIBUTES),
+    0x17cbu,
+    0x8755u,
+    0x0102u,
+    { 0 }
 };
 
 static ULONGLONG NowMs(void) {
@@ -39,6 +45,16 @@ static NTSTATUS MapCoreErr(int rc) {
     case DH_ERR_TIMEOUT: return STATUS_IO_TIMEOUT;
     default:             return STATUS_UNSUCCESSFUL;
     }
+}
+
+static NTSTATUS CopyOut(WDFREQUEST request, const VOID *data, size_t size) {
+    WDFMEMORY memory;
+    NTSTATUS status = WdfRequestRetrieveOutputMemory(request, &memory);
+    if (NT_SUCCESS(status))
+        status = WdfMemoryCopyFromBuffer(memory, 0u, (PVOID)data, size);
+    if (NT_SUCCESS(status))
+        WdfRequestSetInformation(request, size);
+    return status;
 }
 
 static VOID ArmTimerIfNeeded(DH_CONTEXT *c, uint32_t next_delay_ms) {
@@ -200,50 +216,100 @@ static VOID DhControlIoctl(WDFQUEUE queue, WDFREQUEST request, size_t out_len, s
     WdfRequestCompleteWithInformation(request, status, info);
 }
 
-static VOID DhVhfGetFeature(PVOID ctx, VHFOPERATIONHANDLE op, PVOID op_ctx, PHID_XFER_PACKET pkt) {
-    UNREFERENCED_PARAMETER(op_ctx);
-    DH_CONTEXT *c = (DH_CONTEXT *)ctx;
-    NTSTATUS status = STATUS_INVALID_PARAMETER;
-    if (pkt && pkt->reportBuffer && pkt->reportBufferLen > 0u) {
+static VOID DhHidInternalIoctl(WDFQUEUE queue, WDFREQUEST request, size_t out_len, size_t in_len, ULONG code) {
+    DH_CONTEXT *c = DhContext(WdfIoQueueGetDevice(queue));
+    NTSTATUS status = STATUS_NOT_SUPPORTED;
+
+    switch (code) {
+    case IOCTL_HID_GET_DEVICE_DESCRIPTOR: {
+        HID_DESCRIPTOR desc = {
+            sizeof(HID_DESCRIPTOR),
+            HID_HID_DESCRIPTOR_TYPE,
+            0x0111u,
+            0u,
+            1u,
+            { { HID_REPORT_DESCRIPTOR_TYPE, (USHORT)g_dh_hid_report_descriptor_size } }
+        };
+        status = CopyOut(request, &desc, sizeof(desc));
+        break;
+    }
+    case IOCTL_HID_GET_DEVICE_ATTRIBUTES:
+        status = CopyOut(request, &kHidAttributes, sizeof(kHidAttributes));
+        break;
+    case IOCTL_HID_GET_REPORT_DESCRIPTOR:
+        status = CopyOut(request, g_dh_hid_report_descriptor, g_dh_hid_report_descriptor_size);
+        break;
+    case IOCTL_HID_READ_REPORT:
+        status = WdfRequestForwardToIoQueue(request, c->reads);
+        if (NT_SUCCESS(status))
+            return;
+        break;
+    case IOCTL_HID_GET_FEATURE: {
+        PHID_XFER_PACKET p = (PHID_XFER_PACKET)WdfRequestWdmGetIrp(request)->UserBuffer;
+        if (out_len < sizeof(HID_XFER_PACKET) || !p || !p->reportBuffer || p->reportBufferLen == 0u) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
         size_t written = 0u;
         WdfWaitLockAcquire(c->lock, NULL);
-        int rc = dh_hid_get_feature(&c->core, pkt->reportId, pkt->reportBuffer, pkt->reportBufferLen, &written);
+        int rc = dh_hid_get_feature(&c->core, p->reportId, p->reportBuffer, p->reportBufferLen, &written);
         WdfWaitLockRelease(c->lock);
         if (rc == DH_OK)
-            pkt->reportBufferLen = (ULONG)written;
+            WdfRequestSetInformation(request, written);
         status = MapCoreErr(rc);
+        break;
     }
-    VhfAsyncOperationComplete(op, status);
-}
-
-static VOID DhVhfSetFeature(PVOID ctx, VHFOPERATIONHANDLE op, PVOID op_ctx, PHID_XFER_PACKET pkt) {
-    UNREFERENCED_PARAMETER(op_ctx);
-    DH_CONTEXT *c = (DH_CONTEXT *)ctx;
-    NTSTATUS status = STATUS_INVALID_PARAMETER;
-    if (pkt && pkt->reportBuffer && pkt->reportBufferLen > 0u) {
+    case IOCTL_HID_SET_FEATURE: {
+        PHID_XFER_PACKET p = (PHID_XFER_PACKET)WdfRequestWdmGetIrp(request)->UserBuffer;
+        if (in_len < sizeof(HID_XFER_PACKET) || !p || !p->reportBuffer || p->reportBufferLen == 0u) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
         uint32_t delay_ms = 0u;
         WdfWaitLockAcquire(c->lock, NULL);
-        int rc = dh_hid_set_feature(&c->core, pkt->reportId, pkt->reportBuffer, pkt->reportBufferLen, NowMs(), &delay_ms);
+        int rc = dh_hid_set_feature(&c->core, p->reportId, p->reportBuffer, p->reportBufferLen, NowMs(), &delay_ms);
         ArmTimerIfNeeded(c, delay_ms);
         WdfWaitLockRelease(c->lock);
         status = MapCoreErr(rc);
+        break;
     }
-    VhfAsyncOperationComplete(op, status);
-}
-
-static VOID DhVhfWriteReport(PVOID ctx, VHFOPERATIONHANDLE op, PVOID op_ctx, PHID_XFER_PACKET pkt) {
-    UNREFERENCED_PARAMETER(op_ctx);
-    DH_CONTEXT *c = (DH_CONTEXT *)ctx;
-    NTSTATUS status = STATUS_INVALID_PARAMETER;
-    if (pkt && pkt->reportBuffer && pkt->reportBufferLen > 0u) {
+    case IOCTL_HID_WRITE_REPORT:
+    case IOCTL_HID_SET_OUTPUT_REPORT: {
+        PHID_XFER_PACKET p = (PHID_XFER_PACKET)WdfRequestWdmGetIrp(request)->UserBuffer;
+        if (in_len < sizeof(HID_XFER_PACKET) || !p || !p->reportBuffer || p->reportBufferLen == 0u) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
         uint32_t delay_ms = 0u;
         WdfWaitLockAcquire(c->lock, NULL);
-        int rc = dh_hid_write_report(&c->core, pkt->reportId, pkt->reportBuffer, pkt->reportBufferLen, NowMs(), &delay_ms);
+        int rc = dh_hid_write_report(&c->core, p->reportId, p->reportBuffer, p->reportBufferLen, NowMs(), &delay_ms);
         ArmTimerIfNeeded(c, delay_ms);
         WdfWaitLockRelease(c->lock);
+        if (rc == DH_OK)
+            WdfRequestSetInformation(request, p->reportBufferLen);
         status = MapCoreErr(rc);
+        break;
     }
-    VhfAsyncOperationComplete(op, status);
+    case IOCTL_HID_GET_STRING: {
+        WDF_REQUEST_PARAMETERS params;
+        WDF_REQUEST_PARAMETERS_INIT(&params);
+        WdfRequestGetParameters(request, &params);
+        ULONG str_id = PtrToUlong(params.Parameters.DeviceIoControl.Type3InputBuffer) & 0xffffu;
+        static const WCHAR kVendor[] = L"Xiaomi";
+        static const WCHAR kProduct[] = L"Xiaomi 15 Simple Haptics Controller";
+        static const WCHAR kSerial[] = L"DADAHAPTICS";
+        status = (str_id == HID_STRING_ID_IMANUFACTURER) ? CopyOut(request, kVendor, sizeof(kVendor))
+               : (str_id == HID_STRING_ID_IPRODUCT)      ? CopyOut(request, kProduct, sizeof(kProduct))
+               : (str_id == HID_STRING_ID_ISERIALNUMBER) ? CopyOut(request, kSerial, sizeof(kSerial))
+                                                         : STATUS_NOT_SUPPORTED;
+        break;
+    }
+    default:
+        status = STATUS_NOT_SUPPORTED;
+        break;
+    }
+
+    WdfRequestComplete(request, status);
 }
 
 static VOID DhControlCleanup(WDFOBJECT object) {
@@ -345,6 +411,8 @@ static NTSTATUS DhPrepare(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST trans
 static NTSTATUS DhRelease(WDFDEVICE device, WDFCMRESLIST resources) {
     UNREFERENCED_PARAMETER(resources);
     DH_CONTEXT *c = DhContext(device);
+    if (c->reads)
+        WdfIoQueuePurgeSynchronously(c->reads);
     if (c->display_callback) {
         PoUnregisterPowerSettingCallback(c->display_callback);
         c->display_callback = NULL;
@@ -365,26 +433,10 @@ static NTSTATUS DhStart(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
     WdfWaitLockRelease(c->lock);
 
     NTSTATUS status = MapCoreErr(rc);
-    if (!NT_SUCCESS(status)) {
-        DhRecordProbe(c, status);
-        return status;
-    }
-
-    if (!c->vhf_started) {
-        status = VhfStart(c->vhf);
-        if (!NT_SUCCESS(status)) {
-            WdfWaitLockAcquire(c->lock, NULL);
-            c->core.online = 0u;
-            (void)dh_stop_sync(&c->core);
-            WdfWaitLockRelease(c->lock);
-            DhRecordProbe(c, status);
-            return status;
-        }
-        c->vhf_started = TRUE;
-    }
-
-    DhRecordProbe(c, STATUS_SUCCESS);
-    return STATUS_SUCCESS;
+    if (NT_SUCCESS(status) && c->reads)
+        WdfIoQueueStart(c->reads);
+    DhRecordProbe(c, status);
+    return status;
 }
 
 static NTSTATUS DhStop(WDFDEVICE device, WDF_POWER_DEVICE_STATE target) {
@@ -401,15 +453,10 @@ static NTSTATUS DhStop(WDFDEVICE device, WDF_POWER_DEVICE_STATE target) {
 static VOID DhCleanup(WDFOBJECT object) {
     DH_CONTEXT *c = DhContext(object);
     DestroyControlDevice(c);
-    if (c->vhf) {
-        VhfDelete(c->vhf, TRUE);
-        c->vhf = NULL;
-    }
 }
 
 static NTSTATUS DhAdd(WDFDRIVER driver, PWDFDEVICE_INIT init) {
-    WdfDeviceInitSetDeviceType(init, FILE_DEVICE_UNKNOWN);
-    WdfDeviceInitSetCharacteristics(init, FILE_AUTOGENERATED_DEVICE_NAME, TRUE);
+    WdfFdoInitSetFilter(init);
 
     WDF_PNPPOWER_EVENT_CALLBACKS pnp;
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
@@ -440,6 +487,20 @@ static NTSTATUS DhAdd(WDFDRIVER driver, PWDFDEVICE_INIT init) {
     if (!NT_SUCCESS(status))
         return status;
 
+    WDF_IO_QUEUE_CONFIG hqcfg;
+    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&hqcfg, WdfIoQueueDispatchParallel);
+    hqcfg.PowerManaged = WdfFalse;
+    hqcfg.EvtIoInternalDeviceControl = DhHidInternalIoctl;
+    status = WdfIoQueueCreate(device, &hqcfg, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    WDF_IO_QUEUE_CONFIG_INIT(&hqcfg, WdfIoQueueDispatchManual);
+    hqcfg.PowerManaged = WdfFalse;
+    status = WdfIoQueueCreate(device, &hqcfg, WDF_NO_OBJECT_ATTRIBUTES, &c->reads);
+    if (!NT_SUCCESS(status))
+        return status;
+
     WDF_TIMER_CONFIG tcfg;
     WDF_TIMER_CONFIG_INIT(&tcfg, DhTimerTick);
     tcfg.UseHighResolutionTimer = TRUE;
@@ -447,21 +508,6 @@ static NTSTATUS DhAdd(WDFDRIVER driver, PWDFDEVICE_INIT init) {
     attrs.ParentObject = device;
     attrs.ExecutionLevel = WdfExecutionLevelPassive;
     status = WdfTimerCreate(&tcfg, &attrs, &c->timer);
-    if (!NT_SUCCESS(status))
-        return status;
-
-    VHF_CONFIG vcfg;
-    VHF_CONFIG_INIT(&vcfg, WdfDeviceWdmGetDeviceObject(device),
-                    (USHORT)g_dh_hid_report_descriptor_size,
-                    (PUCHAR)g_dh_hid_report_descriptor);
-    vcfg.VhfClientContext = c;
-    vcfg.VendorID = 0x17cbu;
-    vcfg.ProductID = 0x8755u;
-    vcfg.VersionNumber = 0x0100u;
-    vcfg.EvtVhfAsyncOperationGetFeature = DhVhfGetFeature;
-    vcfg.EvtVhfAsyncOperationSetFeature = DhVhfSetFeature;
-    vcfg.EvtVhfAsyncOperationWriteReport = DhVhfWriteReport;
-    status = VhfCreate(&vcfg, &c->vhf);
     if (!NT_SUCCESS(status))
         return status;
 
