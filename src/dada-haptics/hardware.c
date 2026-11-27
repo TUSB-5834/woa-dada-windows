@@ -1,0 +1,170 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#include "haptics.h"
+
+#define SPMI_CORE_PHYS   0x0c400000ULL
+#define SPMI_CORE_BYTES  0x3000u
+#define SPMI_CNFG_PHYS   0x0c42d000ULL
+#define SPMI_CNFG_BYTES  0x4000u
+#define SPMI_OBSRVR_PHYS 0x0c440000ULL
+#define SPMI_CHNLS_PHYS  0x0c500000ULL
+
+static ULONG Read32(PUCHAR base, ULONG offset) {
+    return READ_REGISTER_ULONG((volatile ULONG *)(base + offset));
+}
+
+static VOID Write32(PUCHAR base, ULONG offset, ULONG value) {
+    WRITE_REGISTER_ULONG((volatile ULONG *)(base + offset), value);
+}
+
+static PUCHAR MapIo(ULONGLONG phys, SIZE_T bytes, BOOLEAN readonly) {
+    PHYSICAL_ADDRESS addr;
+    addr.QuadPart = (LONGLONG)phys;
+    return (PUCHAR)MmMapIoSpaceEx(addr, bytes, (readonly ? PAGE_READONLY : PAGE_READWRITE) | PAGE_NOCACHE);
+}
+
+static int SpmiTransfer(PUCHAR base, uint8_t reg, uint8_t *value, BOOLEAN write) {
+    if (!base)
+        return -1;
+    if (write)
+        Write32(base, 0x10u, *value);
+    Write32(base, 0x00u, (write ? 0u : 0x08000000u) | ((ULONG)reg << 4));
+    KeMemoryBarrier();
+    for (ULONG i = 0; i < 1000u; i++) {
+        ULONG status = Read32(base, 0x08u);
+        if (status & 1u) {
+            if (status & 0x0eu)
+                return -1;
+            if (!write)
+                *value = (uint8_t)Read32(base, 0x18u);
+            return 0;
+        }
+        KeStallExecutionProcessor(1u);
+    }
+    return -1;
+}
+
+static int IoReadReg(void *cookie, unsigned module, uint8_t reg, uint8_t *val) {
+    DH_CONTEXT *c = (DH_CONTEXT *)cookie;
+    if (module >= 2u)
+        return -1;
+    return SpmiTransfer(c->observer[module], reg, val, FALSE);
+}
+
+static int IoWriteReg(void *cookie, unsigned module, uint8_t reg, uint8_t val) {
+    DH_CONTEXT *c = (DH_CONTEXT *)cookie;
+    if (module >= 2u)
+        return -1;
+    return SpmiTransfer(c->channel[module], reg, &val, TRUE);
+}
+
+static void IoStallUs(void *cookie, unsigned us) {
+    UNREFERENCED_PARAMETER(cookie);
+    KeStallExecutionProcessor(us);
+}
+
+void DhBindIo(DH_CONTEXT *c, DH_IO *io) {
+    io->cookie = c;
+    io->read_reg = IoReadReg;
+    io->write_reg = IoWriteReg;
+    io->stall_us = IoStallUs;
+}
+
+VOID DhHardwareDisableIrqs(DH_CONTEXT *c) {
+    for (ULONG i = 0; i < 2u; i++) {
+        if (c->channel[i] && c->irq_owner[i])
+            Write32(c->channel[i], 0x100u, 0u);
+    }
+}
+
+VOID DhRecordProbe(DH_CONTEXT *c, NTSTATUS status) {
+    DADA_HAPTICS_SNAPSHOT snap;
+    dh_fill_snapshot(&c->core, &snap);
+    snap.status = (uint32_t)status;
+    snap.spmi_version = c->spmi_version;
+    snap.cfg_apid = c->apid[0];
+    snap.ptn_apid = c->apid[1];
+    snap.cfg_irq_owner = c->irq_owner[0];
+    snap.ptn_irq_owner = c->irq_owner[1];
+
+    WDFKEY key;
+    if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_SET_VALUE,
+                                                      WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        DECLARE_CONST_UNICODE_STRING(probe_name, L"HardwareProbe");
+        DECLARE_CONST_UNICODE_STRING(status_name, L"InitStatus");
+        WdfRegistryAssignULong(key, &status_name, (ULONG)status);
+        WdfRegistryAssignValue(key, &probe_name, REG_BINARY, sizeof(snap), &snap);
+        WdfRegistryClose(key);
+    }
+}
+
+NTSTATUS DhHardwareMap(DH_CONTEXT *c) {
+    c->apid[0] = MAXULONG;
+    c->apid[1] = MAXULONG;
+    c->irq_owner[0] = FALSE;
+    c->irq_owner[1] = FALSE;
+
+    PUCHAR core = MapIo(SPMI_CORE_PHYS, SPMI_CORE_BYTES, TRUE);
+    PUCHAR cnfg = MapIo(SPMI_CNFG_PHYS, SPMI_CNFG_BYTES, TRUE);
+    if (!core || !cnfg) {
+        if (cnfg)
+            MmUnmapIoSpace(cnfg, SPMI_CNFG_BYTES);
+        if (core)
+            MmUnmapIoSpace(core, SPMI_CORE_BYTES);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    ULONG version = Read32(core, 0u);
+    ULONG count = Read32(core, 4u) & 0x7ffu;
+    c->spmi_version = version;
+
+    NTSTATUS status = STATUS_SUCCESS;
+    if (version < 0x70000000u || version >= 0x80000000u || count == 0u || count > 1024u)
+        status = STATUS_NOT_SUPPORTED;
+
+    for (ULONG i = 0; i < count && NT_SUCCESS(status); i++) {
+        ULONG map = Read32(core, 0x2000u + 4u * i);
+        if (!map)
+            continue;
+        ULONG ppid = (map >> 8) & 0xfffu;
+        ULONG slot = (ppid == DH_PPID_CFG) ? 0u : (ppid == DH_PPID_PTN) ? 1u : 2u;
+        if (slot >= 2u)
+            continue;
+        ULONG owner = Read32(cnfg, 4u * i) & 0x7u;
+        if (owner == 0u) {
+            c->apid[slot] = i;
+            c->irq_owner[slot] = (map & 0x01000000u) != 0u;
+        }
+    }
+
+    MmUnmapIoSpace(cnfg, SPMI_CNFG_BYTES);
+    MmUnmapIoSpace(core, SPMI_CORE_BYTES);
+
+    if (!NT_SUCCESS(status))
+        return status;
+    if (c->apid[0] == MAXULONG || c->apid[1] == MAXULONG)
+        return STATUS_ACCESS_DENIED;
+
+    for (ULONG i = 0; i < 2u; i++) {
+        c->observer[i] = MapIo(SPMI_OBSRVR_PHYS + 0x20ULL * c->apid[i], 0x20u, FALSE);
+        c->channel[i] = MapIo(SPMI_CHNLS_PHYS + 0x1000ULL * c->apid[i], 0x1000u, FALSE);
+        if (!c->observer[i] || !c->channel[i]) {
+            DhHardwareUnmap(c);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+VOID DhHardwareUnmap(DH_CONTEXT *c) {
+    for (ULONG i = 0; i < 2u; i++) {
+        if (c->channel[i]) {
+            MmUnmapIoSpace(c->channel[i], 0x1000u);
+            c->channel[i] = NULL;
+        }
+        if (c->observer[i]) {
+            MmUnmapIoSpace(c->observer[i], 0x20u);
+            c->observer[i] = NULL;
+        }
+        c->irq_owner[i] = FALSE;
+    }
+}

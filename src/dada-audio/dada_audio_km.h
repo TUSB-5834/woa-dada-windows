@@ -6,6 +6,7 @@
 #include "dada_audio_hw.h"
 #include "../dada-touch/drv/smmu_broker.h"
 #include "../dada-sensors/abi.h"
+#include "../dada-haptics/abi.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -67,6 +68,7 @@ typedef struct _DADA_AUDIO_DEV {
     volatile LONG VolumeDbQ16[2];
     volatile LONG GainQ30[2];
     volatile LONG Muted[2];
+    volatile LONG VolumeLimits;
 
     KMUTEX ControlLock;
     PKTHREAD WorkerThread;

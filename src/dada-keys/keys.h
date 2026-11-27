@@ -3,6 +3,7 @@
 #include <wdf.h>
 #include <vhf.h>
 #include "core.h"
+#include "feedback.h"
 
 #define DK_TAG 'yeKD'
 #define DK_QUEUE 64u
@@ -32,6 +33,11 @@ typedef struct {
     NTSTATUS fault;
     DK_REPORT queue[DK_QUEUE], current;
     DK_CORE core;
+    DK_FEEDBACK feedback;
+    WDFIOTARGET haptics_target;
+    WDFIOTARGET audio_target;
+    ULONGLONG haptics_retry_after_ms;
+    ULONGLONG audio_retry_after_ms;
     DK_SNAPSHOT hardware;
     PUCHAR map, cfg, observer[2];
 } DK_CONTEXT;

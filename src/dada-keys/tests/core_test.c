@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <stdint.h>
 #include "../core.h"
+#include "../feedback.h"
 
 static DK_ACTION stable(DK_CORE *c, uint8_t value, uint64_t now) {
     dk_sample(c, value, now);
@@ -69,10 +70,28 @@ static void test_wrap_and_capture(void) {
     stable(&c, 0, 60);
     assert(stable(&c, DK_UP, 120).volume == 1);
 }
+static void test_feedback(void) {
+    DK_FEEDBACK f = {0};
+    /* Power short press -> pulse on release */
+    assert(dk_feedback_step(&f, DK_POWER, 0, 100, 0) == 0);
+    assert(dk_feedback_step(&f, 0, 0, 200, 0) == DK_FB_PULSE_800MV);
+    /* Power long hold >= 2400 ms -> pulse at 2400 ms, none on release */
+    assert(dk_feedback_step(&f, DK_POWER, 0, 1000, 0) == 0);
+    assert(dk_feedback_step(&f, DK_POWER, 0, 3399, 0) == 0);
+    assert(dk_feedback_step(&f, DK_POWER, 0, 3400, 0) == DK_FB_PULSE_800MV);
+    assert(dk_feedback_step(&f, 0, 0, 3500, 0) == 0);
+    /* Volume press -> 800 mV, reaching max limit after >= 270 ms -> 2x 1200 mV */
+    assert(dk_feedback_step(&f, DK_UP, 1, 4000, QH_VOLUME_READY) == DK_FB_PULSE_800MV);
+    assert(dk_feedback_step(&f, DK_UP, 1, 4400, QH_VOLUME_READY | QH_VOLUME_MAX) == DK_FB_LIMIT_2X1200MV);
+    f.limited = 2u;
+    assert(dk_feedback_step(&f, DK_UP, 1, 4480, QH_VOLUME_READY | QH_VOLUME_MAX) == 0);
+    assert(dk_feedback_step(&f, 0, 0, 4500, QH_VOLUME_READY | QH_VOLUME_MAX) == 0);
+}
 int main(void) {
     test_decode();
     test_debounce_repeat();
     test_held_and_failure();
     test_wrap_and_capture();
+    test_feedback();
     return 0;
 }

@@ -928,6 +928,7 @@ NTSTATUS DadaAudioAdapterStart(PDADA_AUDIO_DEV dev, PDEVICE_OBJECT fdo) {
         KeInitializeEvent(&dev->Stream[i].ReadyEvent, NotificationEvent, FALSE);
         KeInitializeEvent(&dev->Stream[i].IdleEvent, NotificationEvent, TRUE);
     }
+    InterlockedExchange(&dev->VolumeLimits, (LONG)QH_VOLUME_READY);
     dev->SmmuSlot0 = dev->SmmuSlot1 = MAXULONG;
     dev->RpmhStatus = STATUS_DEVICE_NOT_READY;
     dev->SmmuStatus = STATUS_DEVICE_NOT_READY;

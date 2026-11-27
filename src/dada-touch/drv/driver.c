@@ -6,9 +6,11 @@
 #include "hummer_spi.h"
 #include "hummer_rpmh.h"
 #include "tcm.h"
+#include "tap_haptics.h"
 #include "public.h"
 #include "entry_trace.h"
 #include "smmu_broker.h"
+#include "../../dada-haptics/abi.h"
 #include "../../platform/lock.h"
 
 DRIVER_INITIALIZE DriverEntry;
@@ -66,6 +68,9 @@ typedef struct {
     DADA_TOUCH_SNAPSHOT snapshot;
     DTC_HID_REPORT pending;
     BOOLEAN pending_valid;
+    DTH_STATE tap;
+    WDFIOTARGET haptics;
+    ULONGLONG haptics_retry_after_ms;
 } DADA_CONTEXT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DADA_CONTEXT, DadaContext);
 typedef struct { WDFDEVICE target; } DADA_DIAG_CONTEXT;
@@ -175,6 +180,8 @@ NTSTATUS DadaAdd(WDFDRIVER driver, PWDFDEVICE_INIT init)
     status = WdfIoQueueCreate(device, &queue, WDF_NO_OBJECT_ATTRIBUTES, &d->reports);
     DadaTrace(24, status);
     if (!NT_SUCCESS(status)) return status;
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes); attributes.ParentObject = device;
+    (VOID)WdfIoTargetCreate(device, &attributes, &d->haptics);
     status = create_diagnostic(driver, device);
     DadaTrace(25, status); return status;
 }
@@ -270,6 +277,7 @@ NTSTATUS DadaStart(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
     WDF_OBJECT_ATTRIBUTES attrs; WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
     attrs.ParentObject = device; attrs.ExecutionLevel = WdfExecutionLevelPassive;
     if (!d->poll) { status = WdfTimerCreate(&timer, &attrs, &d->poll); if (!NT_SUCCESS(status)) goto done; }
+    DthReset(&d->tap);
     InterlockedExchange(&d->stopping, 0); d->snapshot.stage = 8;
     WdfTimerStart(d->poll, WDF_REL_TIMEOUT_IN_MS(8));
 done:
@@ -330,10 +338,34 @@ static void deliver(DADA_CONTEXT *d)
     }
 }
 
+static void send_touch_haptics(DADA_CONTEXT *d, ULONGLONG now_ms, ULONG amplitude, ULONG src_flag)
+{
+    if (!d->haptics || now_ms < d->haptics_retry_after_ms || InterlockedCompareExchange(&d->stopping, 0, 0))
+        return;
+    DECLARE_CONST_UNICODE_STRING(name, L"\\Device\\QcomHaptics");
+    WDF_IO_TARGET_OPEN_PARAMS p;
+    WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(&p, &name, GENERIC_WRITE);
+    p.ShareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE;
+    if (!NT_SUCCESS(WdfIoTargetOpen(d->haptics, &p))) {
+        d->haptics_retry_after_ms = now_ms + 1000ULL;
+        return;
+    }
+    DADA_HAPTICS_PLAY_REQ req = { sizeof(req), amplitude, 18u, 0u, 27u, src_flag };
+    WDF_MEMORY_DESCRIPTOR in_desc;
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&in_desc, &req, sizeof(req));
+    WDF_REQUEST_SEND_OPTIONS opt;
+    WDF_REQUEST_SEND_OPTIONS_INIT(&opt, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+    WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&opt, WDF_REL_TIMEOUT_IN_MS(5));
+    (VOID)WdfIoTargetSendIoctlSynchronously(d->haptics, NULL, DADA_HAPTICS_PLAY_IOCTL, &in_desc, NULL, &opt, NULL);
+    WdfIoTargetClose(d->haptics);
+}
+
 VOID DadaPoll(WDFTIMER timer)
 {
     DADA_CONTEXT *d = DadaContext(WdfTimerGetParentObject(timer));
     if (InterlockedCompareExchange(&d->stopping, 0, 0)) return;
+    ULONGLONG now_ms = KeQueryInterruptTime() / 10000ULL;
+    uint16_t pressed = 0u, held = 0u;
     WdfWaitLockAcquire(d->lock, NULL);
     deliver(d);
     /* Keep undelivered lift events; do not advance controller state over them. */
@@ -341,17 +373,27 @@ VOID DadaPoll(WDFTIMER timer)
         int result = DtcRead(&d->tcm);
         if (result == DTC_OK && d->tcm.code == 0x11) {
             result = DtcDecode(&d->tcm, d->tcm.payload, d->tcm.length, &d->pending);
-            if (result == DTC_OK) d->pending_valid = TRUE;
+            if (result == DTC_OK) {
+                d->pending_valid = TRUE;
+                pressed = DthUpdate(&d->tap, now_ms, d->tcm.active, d->tcm.previous_x, d->tcm.previous_y);
+            }
         }
         if (result < 0) {
             d->tcm.invalid_frames++; d->snapshot.last_status = STATUS_DEVICE_PROTOCOL_ERROR;
             DtcRelease(&d->tcm, &d->pending); d->pending_valid = TRUE;
+            DthReset(&d->tap);
             if (result == DTC_IO_ERROR) d->tcm.ready = 0;
         }
         deliver(d);
     }
+    if (d->tcm.ready)
+        held = DthHold(&d->tap, now_ms);
     BOOLEAN again = d->tcm.ready;
     WdfWaitLockRelease(d->lock);
+    if (held)
+        send_touch_haptics(d, now_ms, 149u, DADA_HAPTICS_PLAY_SRC_TOUCH_HOLD);
+    else if (pressed)
+        send_touch_haptics(d, now_ms, 100u, DADA_HAPTICS_PLAY_SRC_TOUCH_TAP);
     if (again && !InterlockedCompareExchange(&d->stopping, 0, 0)) WdfTimerStart(timer, WDF_REL_TIMEOUT_IN_MS(8));
 }
 
@@ -362,6 +404,7 @@ NTSTATUS DadaStop(WDFDEVICE device, WDF_POWER_DEVICE_STATE next)
     if (d->poll) WdfTimerStop(d->poll, TRUE);
     WdfWaitLockAcquire(d->lock, NULL);
     d->tcm.ready = 0; d->pending_valid = FALSE;
+    DthReset(&d->tap);
     NTSTATUS status = HspDeinit(&d->spi);
     if (NT_SUCCESS(status)) HspRestoreBoard(&d->spi);
     WdfWaitLockRelease(d->lock);

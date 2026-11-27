@@ -1,0 +1,57 @@
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider=%Provider%
+DriverVer=11/27/2026,26.11.27.1
+CatalogFile=dada_haptics.cat
+PnpLockdown=1
+
+[DestinationDirs]
+DefaultDestDir=13
+
+[SourceDisksNames]
+1=%Disk%,,,
+
+[SourceDisksFiles]
+dada_haptics.sys=1
+
+[Manufacturer]
+%Manufacturer%=Dada,NTarm64.10.0...26100
+
+[Dada.NTarm64.10.0...26100]
+%Device%=Haptics,ROOT\DADAHAPTICS
+
+[Haptics.NT]
+CopyFiles=Files
+
+[Files]
+dada_haptics.sys
+
+[Haptics.NT.Filters]
+AddFilter=vhf,,VhfFilter
+
+[VhfFilter]
+FilterPosition=Lower
+
+[Haptics.NT.Services]
+AddService=dada_haptics,0x00000002,HapticsService
+
+[HapticsService]
+DisplayName=%Device%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\dada_haptics.sys
+
+[Haptics.NT.Wdf]
+KmdfService=dada_haptics,Wdf
+
+[Wdf]
+KmdfLibraryVersion=1.33
+
+[Strings]
+Provider="Dada WoA"
+Manufacturer="Xiaomi"
+Device="Xiaomi 15 PMIH0108 Haptics Controller"
+Disk="Dada PMIH0108 Haptics Driver"

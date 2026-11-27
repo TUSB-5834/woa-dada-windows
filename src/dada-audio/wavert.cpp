@@ -520,6 +520,14 @@ static NTSTATUS VolumePropertyHandler(PPCPROPERTY_REQUEST req) {
                 InterlockedExchange(&arr[i], level);
             }
         }
+        LONG v0 = InterlockedCompareExchange(&dev->VolumeDbQ16[0], 0, 0);
+        LONG v1 = InterlockedCompareExchange(&dev->VolumeDbQ16[1], 0, 0);
+        LONG m0 = InterlockedCompareExchange(&dev->Muted[0], 0, 0);
+        LONG m1 = InterlockedCompareExchange(&dev->Muted[1], 0, 0);
+        ULONG lim = QH_VOLUME_READY;
+        if ((m0 && m1) || (v0 <= DADA_VOLUME_MIN && v1 <= DADA_VOLUME_MIN)) lim |= QH_VOLUME_MIN;
+        if ((!m0 && v0 >= 0) || (!m1 && v1 >= 0)) lim |= QH_VOLUME_MAX;
+        InterlockedExchange(&dev->VolumeLimits, static_cast<LONG>(lim));
     } else {
         return STATUS_INVALID_DEVICE_REQUEST;
     }
@@ -641,6 +649,18 @@ static NTSTATUS DispatchDiagOrPortCls(PDEVICE_OBJECT dev_obj, PIRP irp) {
              ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
     } else if (sp->MajorFunction == IRP_MJ_CLOSE) {
         st = STATUS_SUCCESS;
+    } else if (sp->MajorFunction == IRP_MJ_DEVICE_CONTROL &&
+               sp->Parameters.DeviceIoControl.IoControlCode == QH_VOLUME) {
+        if (sp->Parameters.DeviceIoControl.OutputBufferLength < sizeof(ULONG)) {
+            st = STATUS_BUFFER_TOO_SMALL;
+        } else if (!irp->AssociatedIrp.SystemBuffer) {
+            st = STATUS_INVALID_PARAMETER;
+        } else {
+            ULONG lim = gActiveDev ? static_cast<ULONG>(InterlockedCompareExchange(&gActiveDev->VolumeLimits, 0, 0)) : 0u;
+            *static_cast<ULONG *>(irp->AssociatedIrp.SystemBuffer) = lim;
+            info = sizeof(ULONG);
+            st = STATUS_SUCCESS;
+        }
     } else if (sp->MajorFunction == IRP_MJ_DEVICE_CONTROL &&
                sp->Parameters.DeviceIoControl.IoControlCode == DADA_AUDIO_SNAPSHOT_IOCTL) {
         if (sp->Parameters.DeviceIoControl.OutputBufferLength < sizeof(DADA_AUDIO_SNAPSHOT)) {

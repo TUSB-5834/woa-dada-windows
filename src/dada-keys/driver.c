@@ -115,6 +115,48 @@ static VOID QueueAction(DK_CONTEXT *c, DK_ACTION action) {
     KeReleaseSpinLock(&c->queue_lock, irql);
     WdfWorkItemEnqueue(c->work);
 }
+static ULONG QueryAudioLimits(DK_CONTEXT *c, ULONGLONG now_ms) {
+    if (!c->audio_target || now_ms < c->audio_retry_after_ms)
+        return 0u;
+    DECLARE_CONST_UNICODE_STRING(name, L"\\Device\\DadaAudioDiag");
+    WDF_IO_TARGET_OPEN_PARAMS p;
+    WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(&p, &name, GENERIC_READ);
+    p.ShareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE;
+    if (!NT_SUCCESS(WdfIoTargetOpen(c->audio_target, &p))) {
+        c->audio_retry_after_ms = now_ms + 1000ULL;
+        return 0u;
+    }
+    ULONG limits = 0u;
+    WDF_MEMORY_DESCRIPTOR out;
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&out, &limits, sizeof(limits));
+    WDF_REQUEST_SEND_OPTIONS opt;
+    WDF_REQUEST_SEND_OPTIONS_INIT(&opt, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+    WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&opt, WDF_REL_TIMEOUT_IN_MS(5));
+    NTSTATUS st = WdfIoTargetSendIoctlSynchronously(c->audio_target, NULL, QH_VOLUME, NULL, &out, &opt, NULL);
+    WdfIoTargetClose(c->audio_target);
+    return NT_SUCCESS(st) ? limits : 0u;
+}
+static BOOLEAN SendKeyHaptics(DK_CONTEXT *c, ULONGLONG now_ms, ULONG amp, ULONG repeats, ULONG src_flag) {
+    if (!c->haptics_target || now_ms < c->haptics_retry_after_ms)
+        return FALSE;
+    DECLARE_CONST_UNICODE_STRING(name, L"\\Device\\QcomHaptics");
+    WDF_IO_TARGET_OPEN_PARAMS p;
+    WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(&p, &name, GENERIC_WRITE);
+    p.ShareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE;
+    if (!NT_SUCCESS(WdfIoTargetOpen(c->haptics_target, &p))) {
+        c->haptics_retry_after_ms = now_ms + 1000ULL;
+        return FALSE;
+    }
+    DADA_HAPTICS_PLAY_REQ req = { sizeof(req), amp, 18u, repeats, 27u, src_flag };
+    WDF_MEMORY_DESCRIPTOR in_desc;
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&in_desc, &req, sizeof(req));
+    WDF_REQUEST_SEND_OPTIONS opt;
+    WDF_REQUEST_SEND_OPTIONS_INIT(&opt, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+    WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&opt, WDF_REL_TIMEOUT_IN_MS(5));
+    NTSTATUS st = WdfIoTargetSendIoctlSynchronously(c->haptics_target, NULL, DADA_HAPTICS_PLAY_IOCTL, &in_desc, NULL, &opt, NULL);
+    WdfIoTargetClose(c->haptics_target);
+    return NT_SUCCESS(st);
+}
 static VOID Poll(WDFTIMER timer) {
     DK_CONTEXT *c = DkContext(WdfTimerGetParentObject(timer));
     if (!c->online)
@@ -123,9 +165,26 @@ static VOID Poll(WDFTIMER timer) {
     NTSTATUS status = DkHardwareRead(c, &sample);
     c->samples++;
     c->hardware.Status = (ULONG)status;
-    DK_ACTION action = NT_SUCCESS(status) ? dk_sample(&c->core, sample, KeQueryInterruptTime() / 10000)
+    ULONGLONG now_ms = KeQueryInterruptTime() / 10000ULL;
+    DK_ACTION action = NT_SUCCESS(status) ? dk_sample(&c->core, sample, now_ms)
                                           : dk_failure(&c->core);
     QueueAction(c, action);
+    if (!NT_SUCCESS(status)) {
+        RtlZeroMemory(&c->feedback, sizeof(c->feedback));
+    } else {
+        uint8_t effective = (uint8_t)(c->core.stable & c->core.armed & c->core.mask);
+        ULONG limits = 0u;
+        if (c->feedback.volume && now_ms >= c->feedback.volume_at_ms &&
+            (now_ms - c->feedback.volume_at_ms) >= 270ULL)
+            limits = QueryAudioLimits(c, now_ms);
+        uint32_t fb = dk_feedback_step(&c->feedback, effective, action.volume, now_ms, limits);
+        if (fb == DK_FB_LIMIT_2X1200MV) {
+            if (SendKeyHaptics(c, now_ms, 149u, 1u, DADA_HAPTICS_PLAY_SRC_VOLUME_LIMIT))
+                c->feedback.limited = 2u;
+        } else if (fb == DK_FB_PULSE_800MV) {
+            (VOID)SendKeyHaptics(c, now_ms, 100u, 0u, DADA_HAPTICS_PLAY_SRC_KEYS);
+        }
+    }
     if (c->online)
         WdfTimerStart(timer, WDF_REL_TIMEOUT_IN_MS(10));
 }
@@ -213,6 +272,7 @@ static NTSTATUS Start(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
     if (!NT_SUCCESS(status))
         return status;
     RtlZeroMemory(&c->core, sizeof(c->core));
+    RtlZeroMemory(&c->feedback, sizeof(c->feedback));
     c->core.mask = (UCHAR)c->requested_mask;
     dk_sample(&c->core, sample, KeQueryInterruptTime() / 10000);
     KIRQL irql;
@@ -320,6 +380,10 @@ static NTSTATUS Add(WDFDRIVER driver, PWDFDEVICE_INIT init) {
     InitTrace(driver, 6, status);
     if (!NT_SUCCESS(status))
         return status;
+    WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
+    attrs.ParentObject = device;
+    (VOID)WdfIoTargetCreate(device, &attrs, &c->haptics_target);
+    (VOID)WdfIoTargetCreate(device, &attrs, &c->audio_target);
     VHF_CONFIG config;
     VHF_CONFIG_INIT(&config, WdfDeviceWdmGetDeviceObject(device), sizeof(Descriptor), Descriptor);
     config.VhfClientContext = c;
