@@ -208,37 +208,92 @@ static void test_mifare_classic_and_pll_error_handling(void) {
     assert(dn_open(&c) == DN_OK);
     c.rf_mode_armed = 1u;
 
-    /* 0. RF_DISCOVER_MAP_CMD (21 00) translates Windows MIFARE Classic 0x80 -> ST54L 0x90/0x90 */
-    const uint8_t map_cmd[] = { 0x21u, 0x00u, 0x07u, 0x02u, 0x04u, 0x03u, 0x02u, 0x80u, 0x01u, 0x01u };
+    /* 0a. CORE_INIT_RSP (40 01) advertises ST54L RF Interface 0x90 as NXP TAG_CMD 0x80 */
     m.auto_respond = 0;
+    const uint8_t init_rsp_st54l[] = {
+        0x40u, 0x01u, 0x1au, 0x00u, 0x2au, 0x7eu, 0x06u, 0x00u, 0x01u, 0x00u, 0x04u, 0xffu, 0xffu,
+        0x00u, 0x0cu, 0x01u, 0x05u, 0x01u, 0x01u, 0x02u, 0x02u, 0x01u, 0x02u, 0x03u, 0x00u, 0x00u,
+        0x00u, 0x90u, 0x00u
+    };
+    mock_push_rx(&m, init_rsp_st54l, sizeof(init_rsp_st54l));
+    uint8_t rx[DADA_NFC_MAX_FRAME_BYTES];
+    size_t rx_len = 0u;
+    assert(dn_receive_nci(&c, rx, &rx_len) == DN_OK);
+    assert(rx_len == 29u && rx[27] == DN_NCI_RF_INTF_MIFARE && rx[28] == 0x00u);
+
+    /* 0b. RF_DISCOVER_MAP_CMD (21 00) translates Windows NXP TAG_CMD 0x80/0x80 -> ST54L 0x90/0x90 */
+    const uint8_t map_cmd[] = { 0x21u, 0x00u, 0x07u, 0x02u, 0x04u, 0x03u, 0x02u, 0x80u, 0x01u, 0x80u };
     assert(dn_send_nci(&c, map_cmd, sizeof(map_cmd)) == DN_OK);
     assert(m.tx_log[m.tx_count - 1u][7] == 0x90u && m.tx_log[m.tx_count - 1u][9] == 0x90u);
 
     /* 1. RF_DISCOVER_NTF (61 03) with ST MIFARE Classic 0x90 on discovery ID 3 -> NfcCx 0x80 */
     const uint8_t disc_ntf[] = { 0x61u, 0x03u, 0x06u, 0x03u, 0x90u, 0x00u, 0x01u, 0x00u, 0x00u };
     mock_push_rx(&m, disc_ntf, sizeof(disc_ntf));
-    uint8_t rx[DADA_NFC_MAX_FRAME_BYTES];
-    size_t rx_len = 0u;
     assert(dn_receive_nci(&c, rx, &rx_len) == DN_OK);
     assert(rx[4] == DN_NCI_RF_PROTO_MIFARE);
 
-    /* 2. Host sends RF_SELECT_CMD (21 04) for ID 3 with MIFARE (0x80) -> translated back to 0x90 / 0x90 */
-    const uint8_t sel_cmd[] = { 0x21u, 0x04u, 0x03u, 0x03u, DN_NCI_RF_PROTO_MIFARE, DN_NCI_RF_INTF_FRAME };
+    /* 2. Host sends RF_SELECT_CMD (21 04) for ID 3 with MIFARE (0x80/0x80) -> translated back to 0x90 / 0x90 */
+    const uint8_t sel_cmd[] = { 0x21u, 0x04u, 0x03u, 0x03u, DN_NCI_RF_PROTO_MIFARE, DN_NCI_RF_INTF_MIFARE };
     assert(dn_send_nci(&c, sel_cmd, sizeof(sel_cmd)) == DN_OK);
     assert(m.tx_log[m.tx_count - 1u][4] == 0x90u && m.tx_log[m.tx_count - 1u][5] == 0x90u);
 
-    /* 3. RF_INTF_ACTIVATED_NTF (61 05) with 0x90/0x90 -> translated to FRAME (0x01) / MIFARE (0x80) */
-    const uint8_t act_ntf[] = { 0x61u, 0x05u, 0x07u, 0x03u, 0x90u, 0x90u, 0x00u, 0xffu, 0x01u, 0x00u };
+    /* 3. RF_INTF_ACTIVATED_NTF (61 05) with live 1K card UID 44-D7-3A-F8 -> 0x80 / 0x80 + UID captured */
+    const uint8_t act_ntf[] = {
+        0x61u, 0x05u, 0x15u, 0x01u, 0x90u, 0x90u, 0x00u, 0xffu, 0x00u, 0x0au,
+        0x04u, 0x00u, 0x04u, 0x44u, 0xd7u, 0x3au, 0xf8u, 0x01u, 0x08u, 0x00u,
+        0x00u, 0x00u, 0x00u, 0x00u
+    };
     mock_push_rx(&m, act_ntf, sizeof(act_ntf));
     assert(dn_receive_nci(&c, rx, &rx_len) == DN_OK);
-    assert(rx[4] == DN_NCI_RF_INTF_FRAME && rx[5] == DN_NCI_RF_PROTO_MIFARE);
+    assert(rx[4] == DN_NCI_RF_INTF_MIFARE && rx[5] == DN_NCI_RF_PROTO_MIFARE);
+    assert(c.classic_uid[0] == 0x44u && c.classic_uid[1] == 0xd7u &&
+           c.classic_uid[2] == 0x3au && c.classic_uid[3] == 0xf8u);
+
+    /* 3a. Preset-key MFC_AUTHENTICATE_REQ (40 00 01 = Sector 0, Key A MAD) -> ST54L 12B Crypto1 auth */
+    const uint8_t auth_preset[] = { 0x00u, 0x00u, 0x03u, 0x40u, 0x00u, 0x01u };
+    assert(dn_send_nci(&c, auth_preset, sizeof(auth_preset)) == DN_OK);
+    const uint8_t *auth_wire = m.tx_log[m.tx_count - 1u];
+    assert(m.tx_lens[m.tx_count - 1u] == 15u && auth_wire[2] == 12u);
+    assert(auth_wire[3] == 0x60u && auth_wire[4] == 0x00u);
+    assert(auth_wire[5] == 0x44u && auth_wire[6] == 0xd7u && auth_wire[7] == 0x3au && auth_wire[8] == 0xf8u);
+    assert(auth_wire[9] == 0xa0u && auth_wire[14] == 0xa5u);
+    const uint8_t auth_fail_rx[] = { 0x00u, 0x00u, 0x01u, 0x03u };
+    mock_push_rx(&m, auth_fail_rx, sizeof(auth_fail_rx));
+    assert(dn_receive_nci(&c, rx, &rx_len) == DN_OK);
+    assert(rx_len == 5u && rx[2] == 2u && rx[3] == 0x40u && rx[4] == 0x03u);
+
+    /* 3b. Explicit-key MFC_AUTHENTICATE_REQ (Sector 1 -> Block 4, Key B = 0x80|0x10) -> 00 00 02 40 00 */
+    const uint8_t auth_explicit[] = {
+        0x00u, 0x00u, 0x09u, 0x40u, 0x01u, 0x90u, 0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u
+    };
+    assert(dn_send_nci(&c, auth_explicit, sizeof(auth_explicit)) == DN_OK);
+    auth_wire = m.tx_log[m.tx_count - 1u];
+    assert(m.tx_lens[m.tx_count - 1u] == 15u && auth_wire[3] == 0x61u && auth_wire[4] == 0x04u);
+    assert(auth_wire[9] == 0x11u && auth_wire[14] == 0x66u);
+    const uint8_t auth_ok_rx[] = { 0x00u, 0x00u, 0x01u, 0x00u };
+    mock_push_rx(&m, auth_ok_rx, sizeof(auth_ok_rx));
+    assert(dn_receive_nci(&c, rx, &rx_len) == DN_OK);
+    assert(rx_len == 5u && rx[2] == 2u && rx[3] == 0x40u && rx[4] == 0x00u);
+
+    /* 3c. XCHG_DATA_REQ (10 30 04 = READ block 4) -> stripped to 30 04, 16B reply wrapped as 10 <16B> 00 */
+    const uint8_t read_cmd[] = { 0x00u, 0x00u, 0x03u, 0x10u, 0x30u, 0x04u };
+    assert(dn_send_nci(&c, read_cmd, sizeof(read_cmd)) == DN_OK);
+    assert(m.tx_lens[m.tx_count - 1u] == 5u && m.tx_log[m.tx_count - 1u][3] == 0x30u && m.tx_log[m.tx_count - 1u][4] == 0x04u);
 
     uint8_t bare_read[19] = { 0x00u, 0x00u, 16u };
     for (unsigned i = 0; i < 16u; i++)
         bare_read[3u + i] = (uint8_t)(0xa0u + i);
     mock_push_rx(&m, bare_read, sizeof(bare_read));
     assert(dn_receive_nci(&c, rx, &rx_len) == DN_OK);
-    assert(rx_len == 20u && rx[2] == 17u && rx[19] == 0x00u);
+    assert(rx_len == 21u && rx[2] == 18u && rx[3] == 0x10u && rx[4] == 0xa0u && rx[19] == 0xafu && rx[20] == 0x00u);
+
+    /* 3d. HLTA (10 50 00) timeout 0xB3 from ST54L -> translated to NXP RF_TIMEOUT 10 B2 */
+    const uint8_t hlta_cmd[] = { 0x00u, 0x00u, 0x03u, 0x10u, 0x50u, 0x00u };
+    assert(dn_send_nci(&c, hlta_cmd, sizeof(hlta_cmd)) == DN_OK);
+    const uint8_t hlta_rx[] = { 0x00u, 0x00u, 0x01u, 0xb3u };
+    mock_push_rx(&m, hlta_rx, sizeof(hlta_rx));
+    assert(dn_receive_nci(&c, rx, &rx_len) == DN_OK);
+    assert(rx_len == 5u && rx[2] == 2u && rx[3] == 0x10u && rx[4] == 0xb2u);
 
     /* 4. PLL error notification (60 07 01 E6) increments pll_error_count */
     const uint8_t pll_err[] = { 0x60u, 0x07u, 0x01u, 0xe6u };

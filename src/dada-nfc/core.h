@@ -27,8 +27,15 @@ extern "C" {
 #define DN_NCI_MT_NTF          3u
 
 #define DN_NCI_RF_INTF_FRAME   0x01u
+#define DN_NCI_RF_INTF_MIFARE  0x80u
 #define DN_NCI_RF_PROTO_T2T    0x02u
 #define DN_NCI_RF_PROTO_MIFARE 0x80u
+
+#define DN_MFC_REQ_XCHG_DATA   0x10u
+#define DN_MFC_REQ_RAW_XCHG    0x31u
+#define DN_MFC_REQ_INC_DEC     0x32u
+#define DN_MFC_REQ_TRANSFER    0x33u
+#define DN_MFC_REQ_AUTH        0x40u
 
 /* Core / I2C callback return codes */
 #define DN_OK           0
@@ -57,6 +64,8 @@ typedef struct {
     uint8_t identified;
     uint8_t rf_mode_armed;
     uint8_t classic_active;
+    uint8_t classic_last_req;
+    uint8_t classic_uid[4];
     uint8_t nci_version;
     uint8_t hw_rev;
     uint32_t fw_version;

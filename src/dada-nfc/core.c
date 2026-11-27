@@ -302,6 +302,8 @@ int dn_open(DN_CORE *c) {
     c->identified = 0u;
     c->rf_mode_armed = 0u;
     c->classic_active = 0u;
+    c->classic_last_req = 0u;
+    memset(c->classic_uid, 0, sizeof(c->classic_uid));
     c->last_error = DN_OK;
     mifare_clear_all(c);
     trace_reset(c);
@@ -371,6 +373,7 @@ void dn_close(DN_CORE *c) {
         c->close_count++;
     c->running = 0u;
     c->classic_active = 0u;
+    c->classic_last_req = 0u;
     /* Keep GPIO34 RESET high: ST54L shares its package with the embedded Secure Element. */
     if (c->io.set_reset)
         c->io.set_reset(c->io.cookie, 1);
@@ -511,29 +514,77 @@ int dn_send_nci(DN_CORE *c, const uint8_t *frame, size_t len) {
     uint8_t tx_buf[DN_ST54L_RAW_MAX];
     memcpy(tx_buf, frame, len);
 
-    /* RF_DISCOVER_MAP_CMD (21 00): map Windows MIFARE Classic (0x80) to ST54L 0x90/0x90 */
+    /* RF_DISCOVER_MAP_CMD (21 00): map Windows NXP TAG_CMD (0x80/0x80) to ST54L 0x90/0x90 */
     if (len >= 4u && tx_buf[0] == 0x21u && tx_buf[1] == 0x00u) {
         size_t pos = 4u;
         for (uint8_t i = 0u; i < tx_buf[3] && pos + 3u <= len; i++, pos += 3u) {
-            if (tx_buf[pos] == DN_NCI_RF_PROTO_MIFARE || tx_buf[pos + 2u] == DN_NCI_RF_PROTO_MIFARE) {
+            if (tx_buf[pos] == DN_NCI_RF_PROTO_MIFARE || tx_buf[pos + 2u] == DN_NCI_RF_INTF_MIFARE) {
                 tx_buf[pos] = DN_ST54L_MIFARE_PROTO;
                 tx_buf[pos + 2u] = DN_ST54L_MIFARE_PROTO;
             }
         }
     }
 
-    /* RF_DISCOVER_CMD (21 03): reset tracked MIFARE Classic targets */
+    /* RF_DISCOVER_CMD (21 03) / RF_DEACTIVATE_CMD (21 06): clear MIFARE Classic session state */
     if (tx_buf[0] == 0x21u && tx_buf[1] == 0x03u) {
         mifare_clear_all(c);
         c->classic_active = 0u;
+        c->classic_last_req = 0u;
+    } else if (tx_buf[0] == 0x21u && tx_buf[1] == 0x06u) {
+        c->classic_last_req = 0u;
     }
 
     /* RF_SELECT_CMD (21 04): restore ST54L's 0x90 MIFARE Classic protocol & interface if matched */
     if (len == 6u && tx_buf[0] == 0x21u && tx_buf[1] == 0x04u &&
-        (tx_buf[4] == DN_NCI_RF_PROTO_MIFARE ||
-         (tx_buf[4] == DN_NCI_RF_PROTO_T2T && mifare_test(c, tx_buf[3])))) {
+        (tx_buf[4] == DN_NCI_RF_PROTO_MIFARE || tx_buf[5] == DN_NCI_RF_INTF_MIFARE ||
+         mifare_test(c, tx_buf[3]))) {
         tx_buf[4] = DN_ST54L_MIFARE_PROTO;
         tx_buf[5] = DN_ST54L_MIFARE_PROTO;
+    }
+
+    /*
+     * Active MIFARE Classic data-plane translation: Windows NfcCx uses NXP TAG_CMD
+     * (Interface 0x80 / Protocol 0x80) envelopes on Static RF Connection (00 00 <plen> <req> ...),
+     * whereas ST54L 0x90 expects raw MIFARE frames and a 12-byte Crypto1 auth command.
+     */
+    if (c->classic_active && len >= 4u && tx_buf[0] == 0x00u && tx_buf[1] == 0x00u) {
+        uint8_t req = tx_buf[3];
+        if (req == DN_MFC_REQ_AUTH && len >= 6u) {
+            static const uint8_t kKeyDefault[6] = { 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu };
+            static const uint8_t kKeyMad[6]     = { 0xa0u, 0xa1u, 0xa2u, 0xa3u, 0xa4u, 0xa5u };
+            static const uint8_t kKeyNdef[6]    = { 0xd3u, 0xf7u, 0xd3u, 0xf7u, 0xd3u, 0xf7u };
+            uint8_t sector = tx_buf[4];
+            uint8_t key_sel = tx_buf[5];
+            uint8_t block = (sector < 32u)
+                                ? (uint8_t)(sector * 4u)
+                                : (uint8_t)(128u + (uint8_t)((sector - 32u) * 16u));
+            uint8_t auth_cmd = (key_sel & 0x80u) ? 0x61u : 0x60u;
+            const uint8_t *key_src = kKeyDefault;
+            if ((key_sel & 0x10u) != 0u && len >= 12u) {
+                key_src = &tx_buf[6];
+            } else if ((key_sel & 0x0fu) == 1u) {
+                key_src = kKeyMad;
+            } else if ((key_sel & 0x0fu) == 2u) {
+                key_src = kKeyNdef;
+            }
+            uint8_t key_buf[6];
+            memcpy(key_buf, key_src, 6u);
+            tx_buf[0] = 0x00u;
+            tx_buf[1] = 0x00u;
+            tx_buf[2] = 12u;
+            tx_buf[3] = auth_cmd;
+            tx_buf[4] = block;
+            memcpy(&tx_buf[5], c->classic_uid, 4u);
+            memcpy(&tx_buf[9], key_buf, 6u);
+            len = 15u;
+            c->classic_last_req = DN_MFC_REQ_AUTH;
+        } else if ((req == DN_MFC_REQ_XCHG_DATA || req == DN_MFC_REQ_RAW_XCHG ||
+                    req == DN_MFC_REQ_INC_DEC || req == DN_MFC_REQ_TRANSFER) && len >= 5u) {
+            c->classic_last_req = req;
+            memmove(&tx_buf[3], &tx_buf[4], len - 4u);
+            tx_buf[2] = (uint8_t)(len - 4u);
+            len--;
+        }
     }
 
     /* Strip config parameters the ST54L has rejected before (NCI 1.x leftovers) */
@@ -571,6 +622,17 @@ int dn_receive_nci(DN_CORE *c, uint8_t out_frame[DADA_NFC_MAX_FRAME_BYTES], size
     /* Learn rejected config IDs / complete GET_CONFIG for locally answered IDs */
     fixup_config_rsp(c, out_frame, &len);
 
+    /* CORE_INIT_RSP (40 01): advertise ST54L RF Interface 0x90 as NXP TAG_CMD (0x80) for NfcCx */
+    if (len >= 17u && out_frame[0] == 0x40u && out_frame[1] == 0x01u && out_frame[3] == 0x00u &&
+        c->nci_version >= 0x20u) {
+        size_t pos = 17u;
+        for (uint8_t i = 0u; i < out_frame[16] && pos + 2u <= len; i++) {
+            if (out_frame[pos] == DN_ST54L_MIFARE_PROTO)
+                out_frame[pos] = DN_NCI_RF_INTF_MIFARE;
+            pos += 2u + (size_t)out_frame[pos + 1u];
+        }
+    }
+
     /* Detect ST54L RF PLL clock failure (60 07 01 E6 -> check CLKREQ PDC forwarding!) */
     if (len == 4u && out_frame[0] == 0x60u && out_frame[1] == 0x07u && out_frame[3] == DN_ST54L_PLL_ERROR)
         c->pll_error_count++;
@@ -585,28 +647,66 @@ int dn_receive_nci(DN_CORE *c, uint8_t out_frame[DADA_NFC_MAX_FRAME_BYTES], size
         }
     }
 
-    /* RF_INTF_ACTIVATED_NTF (61 05): translate ST MIFARE Classic 0x90/0x90 -> FRAME (0x01) / MIFARE (0x80) */
+    /* RF_INTF_ACTIVATED_NTF (61 05): translate ST MIFARE Classic 0x90/0x90 -> NXP TAG_CMD 0x80/0x80 */
     if (len >= 10u && out_frame[0] == 0x61u && out_frame[1] == 0x05u) {
         c->rf_activated_ntfs++;
         c->classic_active = 0u;
+        c->classic_last_req = 0u;
         if (out_frame[4] == DN_ST54L_MIFARE_PROTO && out_frame[5] == DN_ST54L_MIFARE_PROTO) {
             c->classic_active = 1u;
+            memset(c->classic_uid, 0, sizeof(c->classic_uid));
+            if (len >= 13u && (out_frame[6] == 0x00u || out_frame[6] == 0x80u)) {
+                uint8_t uid_len = out_frame[12];
+                if (uid_len >= 4u && 13u + (size_t)uid_len <= len)
+                    memcpy(c->classic_uid, &out_frame[13u + (size_t)uid_len - 4u], 4u);
+            }
             mifare_set(c, out_frame[3]);
-            out_frame[4] = DN_NCI_RF_INTF_FRAME;
+            out_frame[4] = DN_NCI_RF_INTF_MIFARE;
             out_frame[5] = DN_NCI_RF_PROTO_MIFARE;
             c->mifare_classic_tags++;
         }
     }
 
     /* RF_DEACTIVATE_NTF (61 06) */
-    if (len >= 4u && out_frame[0] == 0x61u && out_frame[1] == 0x06u)
+    if (len >= 4u && out_frame[0] == 0x61u && out_frame[1] == 0x06u) {
         c->classic_active = 0u;
+        c->classic_last_req = 0u;
+    }
 
-    /* Append NCI_STATUS_OK (0x00) to bare 16-byte MIFARE Classic READ data reply (st54l_i2c.c:347-351) */
-    if (c->classic_active && len == 19u && out_frame[0] == 0x00u &&
-        out_frame[1] == 0x00u && out_frame[2] == 16u) {
-        out_frame[len++] = 0x00u;
-        out_frame[2]++;
+    /* Wrap ST54L MIFARE Classic responses in NXP TAG_CMD (0x80) response envelopes for NfcCx */
+    if (c->classic_active && len >= 4u && out_frame[0] == 0x00u && out_frame[1] == 0x00u) {
+        uint8_t req = c->classic_last_req;
+        c->classic_last_req = 0u;
+        if (req == DN_MFC_REQ_AUTH) {
+            uint8_t status = out_frame[len - 1u];
+            out_frame[2] = 2u;
+            out_frame[3] = DN_MFC_REQ_AUTH;
+            out_frame[4] = status;
+            len = 5u;
+        } else if (req == DN_MFC_REQ_INC_DEC || req == DN_MFC_REQ_TRANSFER) {
+            uint8_t status = out_frame[len - 1u];
+            out_frame[2] = 2u;
+            out_frame[3] = req;
+            out_frame[4] = status;
+            len = 5u;
+        } else {
+            uint8_t tag = (req == DN_MFC_REQ_RAW_XCHG) ? DN_MFC_REQ_RAW_XCHG : DN_MFC_REQ_XCHG_DATA;
+            if (len == 19u && out_frame[2] == 16u) {
+                /* Bare 16-byte MIFARE READ payload (st54l_i2c.c:347-351) -> 10 <16B> 00 */
+                memmove(&out_frame[4], &out_frame[3], 16u);
+                out_frame[3] = tag;
+                out_frame[20] = 0x00u;
+                out_frame[2] = 18u;
+                len = 21u;
+            } else if (len + 1u <= DADA_NFC_MAX_FRAME_BYTES) {
+                if (len == 4u && out_frame[3] == 0xb3u)
+                    out_frame[3] = 0xb2u; /* ST54L RF timeout (0xB3) -> NXP RF timeout (0xB2) */
+                memmove(&out_frame[4], &out_frame[3], len - 3u);
+                out_frame[3] = tag;
+                out_frame[2]++;
+                len++;
+            }
+        }
     }
 
     *out_len = len;
