@@ -335,18 +335,11 @@ static NTSTATUS DnKmStart(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
     UNREFERENCED_PARAMETER(previous);
     DN_KM_CONTEXT *c = DnKmContext(device);
 
-    WdfWaitLockAcquire(c->io_lock, NULL);
-    NTSTATUS st = DnHardwarePowerOn(c);
-    WdfWaitLockRelease(c->io_lock);
-    if (!NT_SUCCESS(st)) {
-        DnRecordProbe(c, st);
-        return st;
-    }
-
+    /* Never touch hardware MMIO automatically inside D0Entry; power on only on IOCTL demand */
     InterlockedExchange(&c->stopping, 0);
     if (!c->poll_thread) {
         HANDLE h = NULL;
-        st = PsCreateSystemThread(&h, THREAD_ALL_ACCESS, NULL, NULL, NULL, PollWorkerThread, c);
+        NTSTATUS st = PsCreateSystemThread(&h, THREAD_ALL_ACCESS, NULL, NULL, NULL, PollWorkerThread, c);
         if (!NT_SUCCESS(st)) {
             DnRecordProbe(c, st);
             return st;

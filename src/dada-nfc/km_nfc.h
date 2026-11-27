@@ -17,28 +17,20 @@ typedef struct {
     volatile LONG stopping;
     volatile LONG pending_read_count;
 
-    /* Mapped MMIO regions */
-    PUCHAR se;    /* 0x00A80000 (0x4000)  QUP1 SE0 GENI I2C */
-    PUCHAR gcc;   /* 0x00100000 (0x60000) GCC clocks */
-    PUCHAR tlmm;  /* 0x0F100000 (0x60000) TLMM GPIO 32..35, 75 */
-    PUCHAR pdc;   /* 0x0B220000 (0x10000) PDC pin 68 CLKREQ */
+    /* Exact Apps-owned TLMM GPIO pages only (no GCC RCG, no PDC, no QUP SE writes) */
+    PUCHAR pins32_35; /* 0x0F120000 (0x4000): GPIO 32 SDA, 33 SCL, 34 RESET, 35 CLKREQ */
+    PUCHAR pin75;     /* 0x0F14B000 (0x1000): GPIO 75 IRQ */
     BOOLEAN hw_mapped;
     BOOLEAN pins_saved;
-    BOOLEAN clocks_voted;
+    BOOLEAN powered_on;
 
-    ULONG saved_gcc_vote;
     ULONG saved_ctl[5];      /* GPIO 32, 33, 34, 35, 75 */
     ULONG saved_io[5];
     ULONG saved_intr_cfg35;
-    ULONG saved_pdc_cfg68;
-    ULONG saved_pdc_en2;
 
-    ULONG transport_mode;    /* 1 = GENI I2C, 2 = GPIO bit-bang */
-    ULONG geni_proto;
-    ULONG geni_fifo_depth;
-    ULONG pdc_version;
+    ULONG transport_mode;    /* 2 = Open-drain GPIO32/33 100 kHz I2C */
     ULONG clkreq_wakeup_en;
-    ULONG last_i2c_irq;
+    ULONG last_bus_lines;    /* bit1 = SDA high, bit0 = SCL high */
 
     DN_CORE core;
 } DN_KM_CONTEXT;
