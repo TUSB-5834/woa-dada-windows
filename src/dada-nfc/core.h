@@ -79,9 +79,14 @@ typedef struct {
     uint32_t open_count;
     uint32_t close_count;
     uint32_t selftest_count;
+
+    DADA_NFC_TRACE trace;
 } DN_CORE;
 
 void dn_core_init(DN_CORE *c, const DN_IO *io);
+
+/* Copies the NCI frame trace (head + tail ring) for diagnostics. */
+void dn_get_trace(const DN_CORE *c, DADA_NFC_TRACE *out);
 
 /* Runs ST54L reset pulse on GPIO34 and drains boot notifications, capturing HW/FW rev. */
 int dn_open(DN_CORE *c);

@@ -24,6 +24,28 @@
 #define DADA_NFC_WRITE_FRAME_IOCTL   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x863, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 #define DADA_NFC_READ_FRAME_IOCTL    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x864, METHOD_BUFFERED, FILE_READ_ACCESS)
 #define DADA_NFC_SELFTEST_IOCTL      CTL_CODE(FILE_DEVICE_UNKNOWN, 0x865, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+#define DADA_NFC_TRACE_IOCTL         CTL_CODE(FILE_DEVICE_UNKNOWN, 0x866, METHOD_BUFFERED, FILE_READ_ACCESS)
+
+/* NCI frame trace: first DADA_NFC_TRACE_HEAD frames after open + ring of last DADA_NFC_TRACE_TAIL */
+#define DADA_NFC_TRACE_HEAD  160u
+#define DADA_NFC_TRACE_TAIL  96u
+#define DADA_NFC_TRACE_BYTES 26u
+
+typedef struct {
+    uint32_t seq;   /* global frame sequence number since open */
+    uint8_t  dir;   /* 1 = host->ST54L TX, 2 = ST54L->host RX */
+    uint8_t  len;   /* full frame length (clamped to 255) */
+    uint8_t  data[DADA_NFC_TRACE_BYTES];
+} DADA_NFC_TRACE_ENTRY;
+
+typedef struct {
+    uint32_t size;
+    uint32_t total;      /* total frames recorded since open */
+    uint32_t head_count; /* valid entries in head[] */
+    uint32_t tail_next;  /* next write index in tail[] */
+    DADA_NFC_TRACE_ENTRY head[DADA_NFC_TRACE_HEAD];
+    DADA_NFC_TRACE_ENTRY tail[DADA_NFC_TRACE_TAIL];
+} DADA_NFC_TRACE;
 
 typedef struct {
     uint32_t size;
@@ -88,6 +110,7 @@ static_assert(sizeof(DADA_NFC_SNAPSHOT) == 160, "DADA_NFC_SNAPSHOT size mismatch
 #else
 _Static_assert(sizeof(DADA_NFC_SELFTEST_RESULT) == 64, "DADA_NFC_SELFTEST_RESULT size mismatch");
 _Static_assert(sizeof(DADA_NFC_SNAPSHOT) == 160, "DADA_NFC_SNAPSHOT size mismatch");
+_Static_assert(sizeof(DADA_NFC_TRACE_ENTRY) == 32, "DADA_NFC_TRACE_ENTRY size mismatch");
 #endif
 
 #endif

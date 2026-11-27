@@ -134,6 +134,23 @@ static VOID DnControlIoctl(WDFQUEUE queue, WDFREQUEST request, size_t out_len, s
         return;
     }
 
+    if (code == DADA_NFC_TRACE_IOCTL) {
+        DADA_NFC_TRACE *trace = NULL;
+        if (in_len != 0u || out_len < sizeof(DADA_NFC_TRACE)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            status = WdfRequestRetrieveOutputBuffer(request, sizeof(*trace), (PVOID *)&trace, NULL);
+            if (NT_SUCCESS(status)) {
+                WdfWaitLockAcquire(c->io_lock, NULL);
+                dn_get_trace(&c->core, trace);
+                WdfWaitLockRelease(c->io_lock);
+                info = sizeof(*trace);
+            }
+        }
+        WdfRequestCompleteWithInformation(request, status, info);
+        return;
+    }
+
     if (code == DADA_NFC_READ_FRAME_IOCTL) {
         if (in_len != 0u || out_len < DADA_NFC_MAX_FRAME_BYTES) {
             WdfRequestComplete(request, STATUS_BUFFER_TOO_SMALL);

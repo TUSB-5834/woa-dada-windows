@@ -39,6 +39,35 @@ void dn_core_init(DN_CORE *c, const DN_IO *io) {
     if (io)
         c->io = *io;
     c->nci_version = 0x20u;
+    c->trace.size = sizeof(c->trace);
+}
+
+static void trace_reset(DN_CORE *c) {
+    memset(&c->trace, 0, sizeof(c->trace));
+    c->trace.size = sizeof(c->trace);
+}
+
+static void trace_frame(DN_CORE *c, uint8_t dir, const uint8_t *data, size_t len) {
+    DADA_NFC_TRACE *t = &c->trace;
+    DADA_NFC_TRACE_ENTRY *e;
+    if (t->head_count < DADA_NFC_TRACE_HEAD) {
+        e = &t->head[t->head_count++];
+    } else {
+        e = &t->tail[t->tail_next];
+        t->tail_next = (t->tail_next + 1u) % DADA_NFC_TRACE_TAIL;
+    }
+    memset(e, 0, sizeof(*e));
+    e->seq = t->total++;
+    e->dir = dir;
+    e->len = (uint8_t)(len > 255u ? 255u : len);
+    memcpy(e->data, data, len < DADA_NFC_TRACE_BYTES ? len : DADA_NFC_TRACE_BYTES);
+}
+
+void dn_get_trace(const DN_CORE *c, DADA_NFC_TRACE *out) {
+    if (!c || !out)
+        return;
+    memcpy(out, &c->trace, sizeof(*out));
+    out->size = sizeof(*out);
 }
 
 static int st54l_i2c_read_retry(DN_CORE *c, uint8_t *data, size_t len) {
@@ -64,8 +93,10 @@ static int st54l_i2c_read_retry(DN_CORE *c, uint8_t *data, size_t len) {
 static int st54l_i2c_write_retry(DN_CORE *c, const uint8_t *data, size_t len) {
     for (unsigned attempt = 0; attempt < 5u; attempt++) {
         int rc = c->io.i2c_write(c->io.cookie, data, len);
-        if (rc == DN_OK)
+        if (rc == DN_OK) {
+            trace_frame(c, 1u, data, len);
             return DN_OK;
+        }
         if (rc != DN_ERR_NACK) {
             c->error_count++;
             c->last_error = DN_ERR_IO;
@@ -118,6 +149,7 @@ static int st54l_read_raw_frame(DN_CORE *c, uint8_t frame[DADA_NFC_MAX_FRAME_BYT
 
     *out_len = DN_NCI_HDR_BYTES + payload_len;
     c->last_rx_hdr = pack_hdr4(frame, *out_len);
+    trace_frame(c, 2u, frame, *out_len);
     return DN_OK;
 }
 
@@ -166,6 +198,7 @@ int dn_open(DN_CORE *c) {
     c->classic_active = 0u;
     c->last_error = DN_OK;
     mifare_clear_all(c);
+    trace_reset(c);
 
     /* Prime lazy I2C controller; result intentionally ignored prior to hard reset */
     uint8_t dummy = 0u;
