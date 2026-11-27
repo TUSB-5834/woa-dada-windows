@@ -70,6 +70,112 @@ void dn_get_trace(const DN_CORE *c, DADA_NFC_TRACE *out) {
     out->size = sizeof(*out);
 }
 
+static int unsup_index(const DN_CORE *c, uint8_t id) {
+    for (unsigned i = 0; i < c->unsup_count; i++)
+        if (c->unsup_ids[i] == id)
+            return (int)i;
+    return -1;
+}
+
+static void unsup_learn(DN_CORE *c, uint8_t id) {
+    if (unsup_index(c, id) >= 0 || c->unsup_count >= DN_MAX_UNSUP_PARAMS)
+        return;
+    c->unsup_ids[c->unsup_count] = id;
+    c->unsup_vals[c->unsup_count] = 0u;
+    c->unsup_count++;
+}
+
+/*
+ * Strips learned-unsupported parameter IDs from CORE_SET_CONFIG (20 02) and
+ * CORE_GET_CONFIG (20 03). buf/len are updated in place; stripped IDs are kept
+ * in pending_ids so the matching response can be completed locally.
+ */
+static void filter_config_cmd(DN_CORE *c, uint8_t *buf, size_t *len) {
+    c->pending_kind = 0u;
+    c->pending_count = 0u;
+    if (*len < 4u || buf[0] != 0x20u || (buf[1] != 0x02u && buf[1] != 0x03u))
+        return;
+    int is_set = buf[1] == 0x02u;
+    c->pending_kind = is_set ? 2u : 3u;
+    if (c->unsup_count == 0u)
+        return;
+
+    uint8_t out[DN_ST54L_RAW_MAX];
+    size_t in = 4u, o = 4u;
+    uint8_t kept = 0u;
+    for (uint8_t n = 0; n < buf[3]; n++) {
+        if (in >= *len)
+            return; /* malformed: leave untouched */
+        uint8_t id = buf[in];
+        size_t entry = 1u;
+        if (is_set) {
+            if (in + 1u >= *len || in + 2u + buf[in + 1u] > *len)
+                return;
+            entry = 2u + buf[in + 1u];
+        }
+        int u = unsup_index(c, id);
+        if (u >= 0) {
+            if (is_set && buf[in + 1u] >= 1u)
+                c->unsup_vals[u] = buf[in + 2u];
+            if (c->pending_count < DN_MAX_UNSUP_PARAMS)
+                c->pending_ids[c->pending_count++] = id;
+            c->config_params_filtered++;
+        } else {
+            memcpy(out + o, buf + in, entry);
+            o += entry;
+            kept++;
+        }
+        in += entry;
+    }
+    if (c->pending_count == 0u)
+        return;
+    out[0] = buf[0];
+    out[1] = buf[1];
+    out[2] = (uint8_t)(o - 3u);
+    out[3] = kept;
+    memcpy(buf, out, o);
+    *len = o;
+}
+
+/* Learns rejected IDs and completes GET_CONFIG responses for stripped IDs. */
+static void fixup_config_rsp(DN_CORE *c, uint8_t *frame, size_t *len) {
+    if (*len < 4u || frame[0] != 0x40u || (frame[1] != 0x02u && frame[1] != 0x03u))
+        return;
+    uint8_t kind = frame[1];
+    if (frame[3] == DN_NCI_STATUS_INVALID_PARAM && *len >= 5u) {
+        /* Rejected IDs are listed as TLVs (SET) or ID/len pairs (GET): id, len, value[len] */
+        size_t p = 5u;
+        for (uint8_t n = 0; n < frame[4] && p < *len; n++) {
+            unsup_learn(c, frame[p]);
+            size_t vlen = (p + 1u < *len) ? frame[p + 1u] : 0u;
+            p += 2u + vlen;
+        }
+        c->pending_kind = 0u;
+        c->pending_count = 0u;
+        return;
+    }
+    if (frame[3] != 0x00u || c->pending_kind != kind || c->pending_count == 0u) {
+        c->pending_kind = 0u;
+        c->pending_count = 0u;
+        return;
+    }
+    if (kind == 0x03u && *len >= 5u) {
+        for (unsigned i = 0; i < c->pending_count; i++) {
+            if (*len + 3u > DADA_NFC_MAX_FRAME_BYTES || frame[2] > 252u)
+                break;
+            int u = unsup_index(c, c->pending_ids[i]);
+            frame[*len] = c->pending_ids[i];
+            frame[*len + 1u] = 1u;
+            frame[*len + 2u] = u >= 0 ? c->unsup_vals[u] : 0u;
+            *len += 3u;
+            frame[2] = (uint8_t)(frame[2] + 3u);
+            frame[4]++;
+        }
+    }
+    c->pending_kind = 0u;
+    c->pending_count = 0u;
+}
+
 static int st54l_i2c_read_retry(DN_CORE *c, uint8_t *data, size_t len) {
     for (unsigned attempt = 0; attempt < 5u; attempt++) {
         int rc = c->io.i2c_read(c->io.cookie, data, len);
@@ -199,6 +305,8 @@ int dn_open(DN_CORE *c) {
     c->last_error = DN_OK;
     mifare_clear_all(c);
     trace_reset(c);
+    c->pending_kind = 0u;
+    c->pending_count = 0u;
 
     /* Prime lazy I2C controller; result intentionally ignored prior to hard reset */
     uint8_t dummy = 0u;
@@ -416,6 +524,9 @@ int dn_send_nci(DN_CORE *c, const uint8_t *frame, size_t len) {
         tx_buf[5] = DN_ST54L_MIFARE_PROTO;
     }
 
+    /* Strip config parameters the ST54L has rejected before (NCI 1.x leftovers) */
+    filter_config_cmd(c, tx_buf, &len);
+
     c->last_tx_hdr = pack_hdr4(tx_buf, len);
     int rc = st54l_i2c_write_retry(c, tx_buf, len);
     if (rc == DN_OK)
@@ -444,6 +555,9 @@ int dn_receive_nci(DN_CORE *c, uint8_t out_frame[DADA_NFC_MAX_FRAME_BYTES], size
     /* Record CORE_RESET_NTF identity if emitted during normal NCI reset */
     if (len >= 6u && out_frame[0] == 0x60u && out_frame[1] == 0x00u)
         inspect_boot_reset_ntf(c, out_frame, len);
+
+    /* Learn rejected config IDs / complete GET_CONFIG for locally answered IDs */
+    fixup_config_rsp(c, out_frame, &len);
 
     /* Detect ST54L RF PLL clock failure (60 07 01 E6 -> check CLKREQ PDC forwarding!) */
     if (len == 4u && out_frame[0] == 0x60u && out_frame[1] == 0x07u && out_frame[3] == DN_ST54L_PLL_ERROR)

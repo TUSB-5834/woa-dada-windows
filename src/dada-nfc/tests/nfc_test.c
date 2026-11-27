@@ -78,6 +78,26 @@ static int mock_i2c_write(void *cookie, const uint8_t *data, size_t len) {
                 };
                 mock_push_rx(m, kModeRst, sizeof(kModeRst));
             }
+        } else if (len >= 4u && data[0] == 0x20u && data[1] == 0x03u) {
+            /* CORE_GET_CONFIG: ST54L rejects NCI 1.x CON_DISCOVERY_PARAM (0x54) */
+            int has54 = 0;
+            for (size_t i = 4u; i < len; i++)
+                if (data[i] == 0x54u)
+                    has54 = 1;
+            if (has54) {
+                static const uint8_t kReject[] = { 0x40u, 0x03u, 0x04u, 0x09u, 0x01u, 0x54u, 0x00u };
+                mock_push_rx(m, kReject, sizeof(kReject));
+            } else {
+                uint8_t rsp[64] = { 0x40u, 0x03u, 0x02u, 0x00u, data[3] };
+                size_t o = 5u;
+                for (size_t i = 4u; i < len; i++) {
+                    rsp[o++] = data[i];
+                    rsp[o++] = 1u;
+                    rsp[o++] = 0xaau;
+                }
+                rsp[2] = (uint8_t)(o - 3u);
+                mock_push_rx(m, rsp, o);
+            }
         }
     }
     return DN_OK;
@@ -224,10 +244,49 @@ static void test_mifare_classic_and_pll_error_handling(void) {
     dn_close(&c);
 }
 
+static void test_get_config_unsupported_param_is_learned(void) {
+    MOCK_ST54L m;
+    DN_CORE c;
+    bind_mock(&m, &c);
+    m.auto_respond = 1;
+    m.emit_mode_reset_ntf = 1;
+    assert(dn_open(&c) == DN_OK);
+    c.rf_mode_armed = 1u;
+
+    uint8_t rx[DADA_NFC_MAX_FRAME_BYTES];
+    size_t rx_len = 0u;
+    const uint8_t get_cmd[] = { 0x20u, 0x03u, 0x04u, 0x03u, 0x21u, 0x54u, 0x30u };
+
+    /* First attempt: ST54L rejects 0x54, response passed through unchanged */
+    assert(dn_send_nci(&c, get_cmd, sizeof(get_cmd)) == DN_OK);
+    assert(dn_receive_nci(&c, rx, &rx_len) == DN_OK);
+    assert(rx_len == 7u && rx[3] == 0x09u && rx[5] == 0x54u);
+    assert(c.unsup_count == 1u && c.unsup_ids[0] == 0x54u);
+
+    /* Retry: 0x54 stripped on the wire, answered locally in the response */
+    assert(dn_send_nci(&c, get_cmd, sizeof(get_cmd)) == DN_OK);
+    const uint8_t *wire = m.tx_log[m.tx_count - 1u];
+    assert(m.tx_lens[m.tx_count - 1u] == 6u && wire[2] == 3u && wire[3] == 2u);
+    assert(wire[4] == 0x21u && wire[5] == 0x30u);
+    assert(dn_receive_nci(&c, rx, &rx_len) == DN_OK);
+    assert(rx[3] == 0x00u && rx[4] == 3u && rx_len == 14u && rx[2] == 11u);
+    assert(rx[11] == 0x54u && rx[12] == 1u && rx[13] == 0u);
+
+    /* SET_CONFIG with 0x54 only: stripped to zero params, value cached for later GET */
+    const uint8_t set_cmd[] = { 0x20u, 0x02u, 0x04u, 0x01u, 0x54u, 0x01u, 0x01u };
+    m.auto_respond = 0;
+    assert(dn_send_nci(&c, set_cmd, sizeof(set_cmd)) == DN_OK);
+    assert(m.tx_lens[m.tx_count - 1u] == 4u && m.tx_log[m.tx_count - 1u][3] == 0u);
+    assert(c.unsup_vals[0] == 0x01u);
+    assert(c.config_params_filtered == 2u);
+    dn_close(&c);
+}
+
 int main(void) {
     test_boot_and_selftest_with_mode_reset();
     test_selftest_already_in_rf_mode_without_reset_ntf();
     test_mifare_classic_and_pll_error_handling();
+    test_get_config_unsupported_param_is_learned();
     puts("nfc passed");
     return 0;
 }

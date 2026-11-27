@@ -18,6 +18,8 @@ extern "C" {
 #define DN_ST54L_PROP_OID      0x02u
 #define DN_ST54L_MIFARE_PROTO  0x90u
 #define DN_ST54L_PLL_ERROR     0xe6u
+#define DN_MAX_UNSUP_PARAMS    16u
+#define DN_NCI_STATUS_INVALID_PARAM 0x09u
 
 #define DN_NCI_MT_DATA         0u
 #define DN_NCI_MT_CMD          1u
@@ -79,6 +81,19 @@ typedef struct {
     uint32_t open_count;
     uint32_t close_count;
     uint32_t selftest_count;
+
+    /*
+     * NCI config parameters the ST54L rejects (STATUS_INVALID_PARAM, e.g. NCI 1.x
+     * CON_DISCOVERY_PARAM 0x54). They are stripped from CORE_GET/SET_CONFIG and
+     * answered from a local cache so NfcCx does not retry forever.
+     */
+    uint8_t unsup_ids[DN_MAX_UNSUP_PARAMS];
+    uint8_t unsup_vals[DN_MAX_UNSUP_PARAMS];
+    uint8_t unsup_count;
+    uint8_t pending_kind;    /* 0 none, 2 = SET_CONFIG, 3 = GET_CONFIG in flight */
+    uint8_t pending_ids[DN_MAX_UNSUP_PARAMS];
+    uint8_t pending_count;
+    uint32_t config_params_filtered;
 
     DADA_NFC_TRACE trace;
 } DN_CORE;
