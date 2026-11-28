@@ -45,6 +45,9 @@
 #define IPA_REG_ENDP_STATUS(ep)             (0x00001040u + (ep) * 0x80u)
 #define IPA_REG_ENDP_FILTER_CACHE_CFG(ep)   (0x0000105Cu + (ep) * 0x80u)
 #define IPA_REG_ENDP_ROUTER_CACHE_CFG(id)   (0x00001060u + (id) * 0x80u)
+#define IPA_REG_IRQ_STTS                    0x0000C008u
+#define IPA_REG_IRQ_EN                      0x0000C00Cu
+#define IPA_REG_IRQ_CLR                     0x0000C010u
 
 /* ---------------- GSI v5.0/v5.5 register offsets (EE=0, base 0x03E04000) ---------------- */
 #define GSI_REG_INTER_EE_CH_IRQ_MSK         0x0000C01Cu
@@ -236,7 +239,9 @@ static struct {
     LONG LastScmRet;
     ULONG SmmuReady;
     ULONG SmmuReason;
+    ULONG SmmuS2cr;
     ULONG Ip0Vote;
+    ULONG LastIpaIrqStts;
     ULONG MemOffset;
     ULONG MemSize;
     ULONGLONG Smem497Phys;
@@ -373,6 +378,7 @@ static NTSTATUS EnsureIpaSmmuMapped(VOID) {
         st = WdfIoTargetSendIoctlSynchronously(target, NULL, DADA_SMMU_MAP_STREAMS_IOCTL,
                                                &in_desc, &out_desc, &opts, NULL);
         gIpa.SmmuReason = rep.route_reason;
+        gIpa.SmmuS2cr = rep.s2cr;
         if (NT_SUCCESS(st) && rep.route_reason == DSB_OK) {
             gIpa.SmmuReady = 1u;
         } else if (NT_SUCCESS(st)) {
@@ -860,6 +866,13 @@ static VOID IpaPollThreadFn(PVOID ctx) {
     UNREFERENCED_PARAMETER(ctx);
     while (!InterlockedCompareExchange(&gIpa.Stopping, 0, 0)) {
         if (gIpa.Started && gIpa.Gsi) {
+            if (gIpa.Reg) {
+                ULONG irq_stts = IpaRd32(gIpa.Reg, IPA_REG_IRQ_STTS);
+                if (irq_stts) {
+                    gIpa.LastIpaIrqStts |= irq_stts;
+                    IpaWr32(gIpa.Reg, IPA_REG_IRQ_CLR, irq_stts);
+                }
+            }
             IpaPollChannelRx(&gIpa.ChLanRx, gIpa.LanRxPoolVirt, gIpa.LanRxPoolPhys, gIpa.LanRxBufForTre, FALSE);
             if (gIpa.DataEnabled) {
                 IpaPollModemTxCompletions();
@@ -887,6 +900,7 @@ VOID DadaIpaGetStatus(DADA_MODEM_IPA_STATUS *out) {
     out->ScmRet = (dm_i32)gIpa.LastScmRet;
     out->SmmuReady = gIpa.SmmuReady;
     out->SmmuReason = gIpa.SmmuReason;
+    out->SmmuS2cr = gIpa.SmmuS2cr;
     out->Ip0Vote = gIpa.Ip0Vote;
     out->MemOffset = gIpa.MemOffset;
     out->MemSize = gIpa.MemSize;
@@ -900,6 +914,16 @@ VOID DadaIpaGetStatus(DADA_MODEM_IPA_STATUS *out) {
 
     if (gIpa.Reg) {
         out->HwFlavor0 = IpaRd32(gIpa.Reg, IPA_REG_FLAVOR_0);
+        out->IpaIrqStts = gIpa.LastIpaIrqStts | IpaRd32(gIpa.Reg, IPA_REG_IRQ_STTS);
+    }
+    if (gIpa.Sram) {
+        ULONG uc_base = gIpa.MemOffset + 0x1000u;
+        if (uc_base + 0x28u <= DADA_IPA_MEM_SIZE) {
+            out->UcRespWord  = IpaRd32(gIpa.Sram, uc_base + 0x0Cu);
+            out->UcEventWord = IpaRd32(gIpa.Sram, uc_base + 0x14u);
+            out->UcStateWord = IpaRd32(gIpa.Sram, uc_base + 0x20u);
+            out->UcVerWord   = IpaRd32(gIpa.Sram, uc_base + 0x24u);
+        }
     }
     if (gIpa.Gsi) {
         out->GsiStatus = IpaRd32(gIpa.Gsi, GSI_REG_STATUS);
@@ -952,15 +976,8 @@ NTSTATUS DadaIpaStart(DADA_MODEM_IPA_STATUS *status_out) {
     st = DadaPasVoteIpaPower(TRUE, &gIpa.Ip0Vote);
     if (!NT_SUCCESS(st)) goto fail;
 
-    /* Step 5: Load & authenticate GSI firmware ipa_fws.mdt (PAS 0x0F -> 0x9B090000) */
+    /* Step 5: Map IPA registers, IPA SRAM, and GSI registers */
     gIpa.LastStep = 5u;
-    DADA_MODEM_BOOT_REPLY pas_rep;
-    st = DadaPasBootIpaFws(&pas_rep);
-    gIpa.LastScmRet = pas_rep.ScmRet;
-    if (!NT_SUCCESS(st)) goto fail;
-
-    /* Step 6: Map IPA registers, IPA SRAM, and GSI registers */
-    gIpa.LastStep = 6u;
     PHYSICAL_ADDRESS pa;
     pa.QuadPart = (LONGLONG)DADA_IPA_REG_PHYS;
     gIpa.Reg = (PUCHAR)MmMapIoSpaceEx(pa, DADA_IPA_REG_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
@@ -973,8 +990,22 @@ NTSTATUS DadaIpaStart(DADA_MODEM_IPA_STATUS *status_out) {
         goto fail;
     }
 
-    /* Step 7: Allocate DMA scratch buffers (zero, table, cmd payload, RX/TX pools, RX queue) */
+    /* Step 6: Configure IPA v5.5 global hardware, SRAM canaries, resources, caches BEFORE GSI fw load
+     * (matches Linux ipa_probe order: ipa_config -> ipa_firmware_load -> ipa_setup). */
+    gIpa.LastStep = 6u;
+    IpaConfigureHardware();
+    IpaWr32(gIpa.Reg, IPA_REG_IRQ_EN, 0u);
+    IpaWr32(gIpa.Reg, IPA_REG_IRQ_CLR, 0xFFFFFFFFu);
+
+    /* Step 7: Load & authenticate GSI firmware ipa_fws.mdt (PAS 0x0F -> 0x9B090000) */
     gIpa.LastStep = 7u;
+    DADA_MODEM_BOOT_REPLY pas_rep;
+    st = DadaPasBootIpaFws(&pas_rep);
+    gIpa.LastScmRet = pas_rep.ScmRet;
+    if (!NT_SUCCESS(st)) goto fail;
+
+    /* Step 8: Allocate DMA scratch buffers (zero, table, cmd payload, RX/TX pools, RX queue) */
+    gIpa.LastStep = 8u;
     gIpa.ZeroVirt       = IpaAllocDma(PAGE_SIZE, &gIpa.ZeroPhys);
     gIpa.TableVirt      = IpaAllocDma(PAGE_SIZE, &gIpa.TablePhys);
     gIpa.CmdPayloadVirt = IpaAllocDma(PAGE_SIZE, &gIpa.CmdPayloadPhys);
@@ -987,10 +1018,6 @@ NTSTATUS DadaIpaStart(DADA_MODEM_IPA_STATUS *status_out) {
         st = STATUS_INSUFFICIENT_RESOURCES;
         goto fail;
     }
-
-    /* Step 8: Configure IPA v5.5 global hardware, SRAM canaries, resources, filter/route caches */
-    gIpa.LastStep = 8u;
-    IpaConfigureHardware();
 
     /* Step 9: Wait for GSI_STATUS.ENABLED == 1, mask IRQs (polled mode), clear error log */
     gIpa.LastStep = 9u;

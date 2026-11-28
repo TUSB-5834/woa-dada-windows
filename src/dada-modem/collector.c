@@ -438,6 +438,12 @@ static void print_ipa_status_fields(const DADA_MODEM_IPA_STATUS *s) {
     puts_raw("  \"scmRet\": "); put_i32(s->ScmRet); puts_raw(",\n");
     puts_raw("  \"smmuReady\": "); put_u64(s->SmmuReady); puts_raw(",\n");
     puts_raw("  \"smmuReason\": "); put_u64(s->SmmuReason); puts_raw(",\n");
+    puts_raw("  \"smmuS2cr\": "); put_hex64(s->SmmuS2cr); puts_raw(",\n");
+    puts_raw("  \"ipaIrqStts\": "); put_hex64(s->IpaIrqStts); puts_raw(",\n");
+    puts_raw("  \"ucResp\": "); put_hex64(s->UcRespWord);
+    puts_raw(", \"ucEvent\": "); put_hex64(s->UcEventWord);
+    puts_raw(", \"ucState\": "); put_hex64(s->UcStateWord);
+    puts_raw(", \"ucVer\": "); put_hex64(s->UcVerWord); puts_raw(",\n");
     puts_raw("  \"ip0Vote\": "); put_u64(s->Ip0Vote); puts_raw(",\n");
     puts_raw("  \"gsiStatus\": "); put_hex64(s->GsiStatus); puts_raw(",\n");
     puts_raw("  \"hwFlavor0\": "); put_hex64(s->HwFlavor0); puts_raw(",\n");

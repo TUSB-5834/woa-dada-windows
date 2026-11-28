@@ -199,7 +199,12 @@ typedef struct {
     dm_u32 RxDropped;
     dm_u32 RxQueued;
     dm_u32 LanRxPackets;
-    dm_u32 Reserved;
+    dm_u32 SmmuS2cr;
+    dm_u32 IpaIrqStts;
+    dm_u32 UcRespWord;  /* SRAM 0x100C: response(7:0) */
+    dm_u32 UcEventWord; /* SRAM 0x1014: event(7:0) */
+    dm_u32 UcStateWord; /* SRAM 0x1020: hw_state(7:0), warn(15:8) */
+    dm_u32 UcVerWord;   /* SRAM 0x1024: iface_ver(15:0) */
 } DADA_MODEM_IPA_STATUS;
 
 typedef struct {

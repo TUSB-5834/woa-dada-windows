@@ -315,6 +315,14 @@ static VOID UpdateSmp2pAndCrashReason(VOID) {
                 gModem.Smp2pSlaveBits = val;
             } else if (strcmp(name, "ipa") == 0) {
                 gModem.Smp2pIpaBits = val;
+                /* Respond to modem ipa-clock-query (bit 0) with valid(0)|enabled(1) = 0x3 on outbound "ipa" entry. */
+                if ((val & 1u) != 0u && gModem.Smp2pOut && Rd16(gModem.Smp2pOut, 14u) >= 2u) {
+                    if ((Rd32(gModem.Smp2pOut, 56u) & 3u) != 3u) {
+                        Wr32(gModem.Smp2pOut, 56u, 3u);
+                        gModem.Smp2pOutBits = 3u;
+                        KickIpcc(DADA_IPCC_SIGNAL_SMP2P);
+                    }
+                }
             }
         }
     }
@@ -799,12 +807,15 @@ static BOOLEAN EnsureSmemAndGlinkReady(VOID) {
             Wr16(gModem.Smp2pOut, 8u, (USHORT)DADA_MPSS_LOCAL_PID);
             Wr16(gModem.Smp2pOut, 10u, (USHORT)DADA_MPSS_REMOTE_PID);
             Wr16(gModem.Smp2pOut, 12u, 16u);
-            Wr16(gModem.Smp2pOut, 14u, 1u);
+            Wr16(gModem.Smp2pOut, 14u, 2u);
             static const CHAR kMasterName[16] = "master-kernel";
+            static const CHAR kIpaName[16] = "ipa";
             for (ULONG i = 0; i < 16u; i += 4u) {
                 ULONG w = 0;
                 RtlCopyMemory(&w, kMasterName + i, 4u);
                 Wr32(gModem.Smp2pOut, 20u + i, w);
+                RtlCopyMemory(&w, kIpaName + i, 4u);
+                Wr32(gModem.Smp2pOut, 40u + i, w);
             }
             KeMemoryBarrier();
             UCHAR ver = (gModem.Smp2pIn != NULL && gModem.Smp2pInSize >= 20u && (Rd32(gModem.Smp2pIn, 4u) & 0xFFu) != 0)

@@ -469,7 +469,7 @@ static void send_qrtr(HANDLE dev, const dm_u8 *pkt, dm_u32 len) {
     }
 }
 
-static void publish_local_services(HANDLE dev, dm_u32 mpss_node) {
+static void publish_local_services(HANDLE dev, dm_u32 mpss_node, int include_ipa) {
     dm_u8 pkt[64];
     dm_u32 n;
     n = DadaQrtrPackNewServer(pkt, sizeof(pkt), DADA_QMI_SVC_RMTFS, 1u, DADA_QRTR_LOCAL_NODE, DADA_MODEM_PORT_RMTFS, mpss_node);
@@ -478,9 +478,52 @@ static void publish_local_services(HANDLE dev, dm_u32 mpss_node) {
     send_qrtr(dev, pkt, n);
     n = DadaQrtrPackNewServer(pkt, sizeof(pkt), DADA_QRTR_SVC_TQFTP, 1u, DADA_QRTR_LOCAL_NODE, DADA_MODEM_PORT_TQFTP, mpss_node);
     send_qrtr(dev, pkt, n);
-    /* QMI_IPA host service: svc=0x31(49), instance=0x0101 (vers=1, inst=1) */
-    n = DadaQrtrPackNewServer(pkt, sizeof(pkt), DADA_QMI_SVC_IPA, 0x0101u, DADA_QRTR_LOCAL_NODE, DADA_MODEM_PORT_IPA, mpss_node);
-    send_qrtr(dev, pkt, n);
+    if (include_ipa) {
+        /* QMI_IPA host service: svc=0x31(49), instance=0x0101 (vers=1, inst=1) */
+        n = DadaQrtrPackNewServer(pkt, sizeof(pkt), DADA_QMI_SVC_IPA, 0x0101u, DADA_QRTR_LOCAL_NODE, DADA_MODEM_PORT_IPA, mpss_node);
+        send_qrtr(dev, pkt, n);
+    }
+}
+
+static void maybe_finish_ipa_handshake(HANDLE dev, DADA_IPA_QMI_SERVER *ipaqmi, int send_ind) {
+    if (!send_ind || ipaqmi->InitCompleteSent) return;
+    dm_u8 ind_qmi[32], ind_qrtr[96];
+    dm_u32 ilen = DadaIpaBuildInitCompleteInd(ind_qmi, sizeof(ind_qmi), ipaqmi->NextIndTxn++);
+    dm_u32 qlen = DadaQrtrPackV1(ind_qrtr, sizeof(ind_qrtr), DADA_QRTR_TYPE_DATA,
+                                 DADA_QRTR_LOCAL_NODE, DADA_MODEM_PORT_IPA,
+                                 ipaqmi->ModemClientNode, ipaqmi->ModemClientPort, ind_qmi, ilen);
+    send_qrtr(dev, ind_qrtr, qlen);
+    ipaqmi->InitCompleteSent = 1;
+    DADA_MODEM_IPA_STATUS ist;
+    DWORD iret = 0;
+    memset(&ist, 0, sizeof(ist));
+    DeviceIoControl(dev, DADA_MODEM_IPA_ENABLE_DATA_IOCTL, NULL, 0, &ist, sizeof(ist), &iret, NULL);
+    LOG_BUF lb = { { 0 }, 0 };
+    lb_str(&lb, "IPA_HANDSHAKE_COMPLETE dataEnabled="); lb_u32(&lb, ist.DataEnabled);
+    lb_str(&lb, " chTx="); lb_u32(&lb, ist.ChStateModemTx);
+    lb_str(&lb, " chRx="); lb_u32(&lb, ist.ChStateModemRx);
+    lb_str(&lb, " ucResp="); lb_u32(&lb, ist.UcRespWord & 0xFFu);
+    log_line(lb.Buf);
+}
+
+static void maybe_send_ipa_init_driver(HANDLE dev, DADA_IPA_QMI_SERVER *ipaqmi, dm_u32 mem_offset,
+                                       dm_u32 dst_node, dm_u32 dst_port) {
+    if (ipaqmi->InitDriverSent) return;
+    dm_u8 qmi_req[256], qrtr_pkt[320];
+    dm_u32 qmilen = DadaIpaBuildInitDriverReq(qmi_req, sizeof(qmi_req), ipaqmi->NextCliTxn++, mem_offset, 0u);
+    dm_u32 qlen = DadaQrtrPackV1(qrtr_pkt, sizeof(qrtr_pkt), DADA_QRTR_TYPE_DATA,
+                                 DADA_QRTR_LOCAL_NODE, DADA_MODEM_PORT_IPA_CLIENT,
+                                 dst_node, dst_port, qmi_req, qmilen);
+    if (qlen) {
+        send_qrtr(dev, qrtr_pkt, qlen);
+        ipaqmi->InitDriverSent = 1;
+        LOG_BUF lb = { { 0 }, 0 };
+        lb_str(&lb, "IPA_CLI sent INIT_DRIVER to "); lb_u32(&lb, dst_node);
+        lb_str(&lb, ":"); lb_u32(&lb, dst_port);
+        lb_str(&lb, " memOff="); lb_u32(&lb, mem_offset);
+        lb_str(&lb, " qmiLen="); lb_u32(&lb, qmilen);
+        log_line(lb.Buf);
+    }
 }
 
 static void run_modem_loop(int no_boot) {
@@ -509,7 +552,7 @@ static void run_modem_loop(int no_boot) {
     DadaTqftpServerInit(&tqftp);
     DadaIpaQmiServerInit(&ipaqmi);
 
-    log_line("dada_modem_service starting (v11 Phase 3A IPA QMI host service)");
+    log_line("dada_modem_service starting (v12 IPA-first probe + auto QMI_IPA handshake)");
 
     while (WaitForSingleObject(gStopEvent, 0) != WAIT_OBJECT_0) {
         gDev = CreateFileW(L"\\\\.\\DadaModem", GENERIC_READ | GENERIC_WRITE,
@@ -520,11 +563,37 @@ static void run_modem_loop(int no_boot) {
         }
         ctx.Dev = gDev;
 
+        int ipa_started = 0;
+        dm_u32 ipa_mem_off = 0;
         if (!no_boot) {
+            /* Match Linux ipa_probe -> remoteproc_mpss order: bring up IPA/SMMU/SMEM497/GSI BEFORE booting MPSS. */
+            DADA_MODEM_IPA_STATUS ipa_st;
+            DWORD iret = 0;
+            memset(&ipa_st, 0, sizeof(ipa_st));
+            if (DeviceIoControl(gDev, DADA_MODEM_IPA_START_IOCTL, NULL, 0, &ipa_st, sizeof(ipa_st), &iret, NULL)) {
+                ipa_started = ipa_st.Started ? 1 : 0;
+                ipa_mem_off = ipa_st.MemOffset;
+                LOG_BUF lb = { { 0 }, 0 };
+                lb_str(&lb, "IPA_START started="); lb_u32(&lb, ipa_st.Started);
+                lb_str(&lb, " step="); lb_u32(&lb, ipa_st.Step);
+                lb_str(&lb, " smmu="); lb_u32(&lb, ipa_st.SmmuReady);
+                lb_str(&lb, " s2cr="); lb_u32(&lb, ipa_st.SmmuS2cr);
+                lb_str(&lb, " gsi="); lb_u32(&lb, ipa_st.GsiStatus);
+                log_line(lb.Buf);
+            }
+
             DADA_MODEM_BOOT_REPLY boot_rep;
             DWORD ret = 0;
             if (DeviceIoControl(gDev, DADA_MODEM_BOOT_MPSS_IOCTL, NULL, 0, &boot_rep, sizeof(boot_rep), &ret, NULL)) {
                 log_line(boot_rep.NtStatus == 0 ? "MPSS boot IOCTL succeeded" : "MPSS boot IOCTL returned error (see mpss-boot-trace.txt)");
+            }
+        } else {
+            DADA_MODEM_IPA_STATUS ipa_st;
+            DWORD iret = 0;
+            memset(&ipa_st, 0, sizeof(ipa_st));
+            if (DeviceIoControl(gDev, DADA_MODEM_IPA_STATUS_IOCTL, NULL, 0, &ipa_st, sizeof(ipa_st), &iret, NULL)) {
+                ipa_started = ipa_st.Started ? 1 : 0;
+                ipa_mem_off = ipa_st.MemOffset;
             }
         }
 
@@ -542,34 +611,57 @@ static void run_modem_loop(int no_boot) {
         int published = 0;
         int broadcast_sent = 0;
         while (WaitForSingleObject(gStopEvent, 0) != WAIT_OBJECT_0) {
-            if (!broadcast_sent) {
+            if (!broadcast_sent || (ipa_started && !ipaqmi.InitDriverSent)) {
                 DADA_MODEM_SNAPSHOT snap;
                 DWORD sret = 0;
                 memset(&snap, 0, sizeof(snap));
-                if (DeviceIoControl(gDev, DADA_MODEM_SNAPSHOT_IOCTL, NULL, 0, &snap, sizeof(snap), &sret, NULL) &&
-                    snap.IpcrtrOpen) {
-                    publish_local_services(gDev, 0xFFFFFFFFu);
-                    broadcast_sent = 1;
-                    log_line("Broadcasted RMTFS(14) + PD-Mapper(64) + TQFTP(4096) on IPCRTR open");
+                if (DeviceIoControl(gDev, DADA_MODEM_SNAPSHOT_IOCTL, NULL, 0, &snap, sizeof(snap), &sret, NULL)) {
+                    if (!broadcast_sent && snap.IpcrtrOpen) {
+                        publish_local_services(gDev, 0xFFFFFFFFu, ipa_started);
+                        broadcast_sent = 1;
+                        log_line("Broadcasted local QRTR services on IPCRTR open");
+                    }
+                    if (ipa_started && !ipaqmi.InitDriverSent) {
+                        for (dm_u32 i = 0; i < snap.ServerCount; i++) {
+                            if (snap.Servers[i].Service == DADA_QMI_SVC_IPA &&
+                                snap.Servers[i].Node != DADA_QRTR_LOCAL_NODE) {
+                                maybe_send_ipa_init_driver(gDev, &ipaqmi, ipa_mem_off,
+                                                           snap.Servers[i].Node, snap.Servers[i].Port);
+                                break;
+                            }
+                        }
+                    }
                 }
             }
-            DADA_MODEM_RX_REQ rx_req = { 250u, 0u };
+            DADA_MODEM_RX_REQ rx_req = { 100u, 0u };
             DWORD got = 0;
             if (!DeviceIoControl(gDev, DADA_MODEM_QRTR_RX_IOCTL, &rx_req, sizeof(rx_req),
                                  &rx_rep, sizeof(rx_rep), &got, NULL)) {
                 DWORD err = GetLastError();
                 if (err == ERROR_SEM_TIMEOUT || err == WAIT_TIMEOUT) continue;
-                Sleep(100);
+                Sleep(50);
                 continue;
             }
             DADA_QRTR_PACKET pkt;
             if (!DadaQrtrUnpack(rx_rep.Data, rx_rep.Bytes, &pkt)) continue;
 
             if (pkt.Type == DADA_QRTR_TYPE_HELLO || (!published && pkt.SrcNode != DADA_QRTR_LOCAL_NODE)) {
-                publish_local_services(gDev, pkt.SrcNode);
+                publish_local_services(gDev, pkt.SrcNode, ipa_started);
                 published = 1;
-                log_line("Published RMTFS(14) + PD-Mapper(64) + TQFTP(4096) to MPSS");
+                log_line("Published local QRTR services to MPSS");
                 if (pkt.Type == DADA_QRTR_TYPE_HELLO) continue;
+            }
+            if (pkt.Type == DADA_QRTR_TYPE_NEW_SERVER && ipa_started && !ipaqmi.InitDriverSent && pkt.Size >= 20u) {
+                dm_u32 svc = (dm_u32)pkt.Payload[4] | ((dm_u32)pkt.Payload[5] << 8) |
+                             ((dm_u32)pkt.Payload[6] << 16) | ((dm_u32)pkt.Payload[7] << 24);
+                dm_u32 node = (dm_u32)pkt.Payload[12] | ((dm_u32)pkt.Payload[13] << 8) |
+                              ((dm_u32)pkt.Payload[14] << 16) | ((dm_u32)pkt.Payload[15] << 24);
+                dm_u32 port = (dm_u32)pkt.Payload[16] | ((dm_u32)pkt.Payload[17] << 8) |
+                              ((dm_u32)pkt.Payload[18] << 16) | ((dm_u32)pkt.Payload[19] << 24);
+                if (svc == DADA_QMI_SVC_IPA && node != DADA_QRTR_LOCAL_NODE) {
+                    maybe_send_ipa_init_driver(gDev, &ipaqmi, ipa_mem_off, node, port);
+                }
+                continue;
             }
             if (pkt.Type != DADA_QRTR_TYPE_DATA) continue;
 
@@ -594,25 +686,21 @@ static void run_modem_loop(int no_boot) {
                                                  DADA_QRTR_LOCAL_NODE, pkt.DstPort,
                                                  pkt.SrcNode, pkt.SrcPort, resp_qmi, rlen);
                     send_qrtr(gDev, resp_qrtr, qlen);
-                    rlen = 0u; /* already sent before indication */
+                    rlen = 0u;
                 }
-                if (send_ind && !ipaqmi.InitCompleteSent) {
-                    dm_u8 ind_qmi[32], ind_qrtr[96];
-                    dm_u32 ilen = DadaIpaBuildInitCompleteInd(ind_qmi, sizeof(ind_qmi), ipaqmi.NextIndTxn++);
-                    dm_u32 qlen = DadaQrtrPackV1(ind_qrtr, sizeof(ind_qrtr), DADA_QRTR_TYPE_DATA,
-                                                 DADA_QRTR_LOCAL_NODE, DADA_MODEM_PORT_IPA,
-                                                 ipaqmi.ModemClientNode, ipaqmi.ModemClientPort, ind_qmi, ilen);
-                    send_qrtr(gDev, ind_qrtr, qlen);
-                    ipaqmi.InitCompleteSent = 1;
-                    DADA_MODEM_IPA_STATUS ist;
-                    DWORD iret = 0;
-                    memset(&ist, 0, sizeof(ist));
-                    DeviceIoControl(gDev, DADA_MODEM_IPA_ENABLE_DATA_IOCTL, NULL, 0, &ist, sizeof(ist), &iret, NULL);
+                maybe_finish_ipa_handshake(gDev, &ipaqmi, send_ind);
+            } else if (pkt.DstPort == DADA_MODEM_PORT_IPA_CLIENT) {
+                dm_u16 qres = 0xFFFFu, qerr = 0xFFFFu;
+                int send_ind = 0;
+                if (DadaIpaHandleClientResp(&ipaqmi, pkt.Payload, pkt.Size, &qres, &qerr, &send_ind)) {
                     LOG_BUF lb = { { 0 }, 0 };
-                    lb_str(&lb, "IPA_HANDSHAKE_COMPLETE dataEnabled="); lb_u32(&lb, ist.DataEnabled);
-                    lb_str(&lb, " chTx="); lb_u32(&lb, ist.ChStateModemTx);
-                    lb_str(&lb, " chRx="); lb_u32(&lb, ist.ChStateModemRx);
+                    lb_str(&lb, "IPA_CLI INIT_DRIVER_RSP res="); lb_u32(&lb, qres);
+                    lb_str(&lb, " err="); lb_u32(&lb, qerr);
+                    lb_str(&lb, " modemReady="); lb_u32(&lb, (dm_u32)ipaqmi.ModemReady);
+                    lb_str(&lb, " ucReady="); lb_u32(&lb, (dm_u32)ipaqmi.UcReady);
+                    lb_str(&lb, " indReg="); lb_u32(&lb, (dm_u32)ipaqmi.IndRegistered);
                     log_line(lb.Buf);
+                    maybe_finish_ipa_handshake(gDev, &ipaqmi, send_ind);
                 }
             } else {
                 LOG_BUF lb = { { 0 }, 0 };

@@ -496,14 +496,19 @@ static void test_phase3_ipa_wds_qmap(void) {
 
     DADA_IPA_QMI_SERVER srv;
     DadaIpaQmiServerInit(&srv);
-    dm_u8 ireg[32], idrv[32];
+    dm_u8 ireg[32], idrv[32], irsp[32];
     dm_u32 rlen = DadaQmiBuildEmptyReq(ireg, sizeof(ireg), 1u, DADA_IPA_QMI_IND_REGISTER);
     int send_ind = 0;
     dm_u32 olen = DadaIpaHandleServerQmi(&srv, 0u, 30u, ireg, rlen, resp, sizeof(resp), &send_ind);
     assert(olen > 0u && !send_ind && srv.IndRegistered && !srv.UcReady);
     rlen = DadaQmiBuildEmptyReq(idrv, sizeof(idrv), 2u, DADA_IPA_QMI_DRIVER_INIT_DONE);
     olen = DadaIpaHandleServerQmi(&srv, 0u, 30u, idrv, rlen, resp, sizeof(resp), &send_ind);
-    assert(olen > 0u && send_ind && srv.UcReady);
+    assert(olen > 0u && !send_ind && srv.UcReady && !srv.ModemReady);
+    dm_u32 rpos = DadaQmiBegin(irsp, sizeof(irsp), DADA_QMI_RESPONSE, 1u, DADA_IPA_QMI_INIT_DRIVER);
+    rpos = DadaQmiAddResult(irsp, sizeof(irsp), rpos, 0u, 0u);
+    DadaQmiFinish(irsp, rpos);
+    dm_u16 ires = 0xFFFFu, ierr = 0xFFFFu;
+    assert(DadaIpaHandleClientResp(&srv, irsp, rpos, &ires, &ierr, &send_ind) && ires == 0u && ierr == 0u && send_ind);
     dm_u32 ilen = DadaIpaBuildInitCompleteInd(ind, sizeof(ind), 1u);
     assert(ilen > 0u && DadaQmiDecode(ind, ilen, &q) && q.Flags == DADA_QMI_INDICATION && q.MsgId == DADA_IPA_QMI_INIT_COMPLETE);
 

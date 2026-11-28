@@ -1283,6 +1283,7 @@ int DadaNasDecodeSignalInfo(const dm_u8 *buf, dm_u32 len, DADA_NAS_SIGNAL_INFO *
 void DadaIpaQmiServerInit(DADA_IPA_QMI_SERVER *srv) {
     memset(srv, 0, sizeof(*srv));
     srv->NextIndTxn = 1u;
+    srv->NextCliTxn = 1u;
 }
 
 static dm_u32 add_tlv_u32(dm_u8 *buf, dm_u32 cap, dm_u32 pos, dm_u8 type, dm_u32 v) {
@@ -1375,7 +1376,7 @@ dm_u32 DadaIpaHandleServerQmi(DADA_IPA_QMI_SERVER *srv, dm_u32 src_node, dm_u32 
         srv->ModemClientNode = src_node;
         srv->ModemClientPort = src_port;
         srv->IndRegistered = 1;
-        if (srv->UcReady && !srv->InitCompleteSent && should_send_ind_out) {
+        if (srv->ModemReady && srv->UcReady && !srv->InitCompleteSent && should_send_ind_out) {
             *should_send_ind_out = 1;
         }
         dm_u32 pos = DadaQmiBegin(resp, resp_cap, DADA_QMI_RESPONSE, q.TxnId, q.MsgId);
@@ -1386,7 +1387,7 @@ dm_u32 DadaIpaHandleServerQmi(DADA_IPA_QMI_SERVER *srv, dm_u32 src_node, dm_u32 
     }
     if (q.MsgId == DADA_IPA_QMI_DRIVER_INIT_DONE) {
         srv->UcReady = 1;
-        if (srv->IndRegistered && !srv->InitCompleteSent && should_send_ind_out) {
+        if (srv->ModemReady && srv->IndRegistered && !srv->InitCompleteSent && should_send_ind_out) {
             *should_send_ind_out = 1;
         }
         dm_u32 pos = DadaQmiBegin(resp, resp_cap, DADA_QMI_RESPONSE, q.TxnId, q.MsgId);
@@ -1396,6 +1397,35 @@ dm_u32 DadaIpaHandleServerQmi(DADA_IPA_QMI_SERVER *srv, dm_u32 src_node, dm_u32 
         return pos;
     }
     return 0u;
+}
+
+int DadaIpaHandleClientResp(DADA_IPA_QMI_SERVER *srv, const dm_u8 *resp, dm_u32 resp_len,
+                            dm_u16 *qmi_res_out, dm_u16 *qmi_err_out, int *should_send_ind_out) {
+    if (qmi_res_out) *qmi_res_out = 0xFFFFu;
+    if (qmi_err_out) *qmi_err_out = 0xFFFFu;
+    if (should_send_ind_out) *should_send_ind_out = 0;
+    DADA_QMI_MSG q;
+    if (!srv || !DadaQmiDecode(resp, resp_len, &q) || q.Flags != DADA_QMI_RESPONSE || q.MsgId != DADA_IPA_QMI_INIT_DRIVER) {
+        return 0;
+    }
+    dm_u16 res = 0xFFFFu, err = 0xFFFFu;
+    dm_u32 cur = 0;
+    DADA_QMI_TLV tlv;
+    while (DadaQmiTlvNext(q.Tlvs, q.TlvLen, &cur, &tlv)) {
+        if (tlv.Type == 0x02u && tlv.Len == 4u) {
+            res = rd16(tlv.Val);
+            err = rd16(tlv.Val + 2u);
+        }
+    }
+    if (qmi_res_out) *qmi_res_out = res;
+    if (qmi_err_out) *qmi_err_out = err;
+    if (res == 0u) {
+        srv->ModemReady = 1;
+        if (srv->UcReady && srv->IndRegistered && !srv->InitCompleteSent && should_send_ind_out) {
+            *should_send_ind_out = 1;
+        }
+    }
+    return 1;
 }
 
 dm_u32 DadaWdaBuildSetDataFormat(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id,

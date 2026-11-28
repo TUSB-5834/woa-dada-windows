@@ -38,6 +38,7 @@
 #define DADA_MODEM_PORT_PDMAP           0x4011u
 #define DADA_MODEM_PORT_TQFTP           0x4012u
 #define DADA_MODEM_PORT_IPA             0x4013u
+#define DADA_MODEM_PORT_IPA_CLIENT      0x4014u
 #define DADA_MODEM_PORT_QMI_CLIENT      0x4020u
 
 /* QMI message types */
@@ -311,12 +312,15 @@ int DadaNasDecodeSignalInfo(const dm_u8 *buf, dm_u32 len, DADA_NAS_SIGNAL_INFO *
 
 /* Phase 3: QMI_IPA (0x31), WDA (0x1A), WDS (0x01), QMAP v5, and IPv4/ICMP helpers */
 typedef struct {
+    int ModemReady;
     int IndRegistered;
     int UcReady;
+    int InitDriverSent;
     int InitCompleteSent;
     dm_u32 ModemClientNode;
     dm_u32 ModemClientPort;
     dm_u16 NextIndTxn;
+    dm_u16 NextCliTxn;
 } DADA_IPA_QMI_SERVER;
 
 typedef struct {
@@ -367,6 +371,8 @@ dm_u32 DadaIpaBuildInitCompleteInd(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id);
 dm_u32 DadaIpaHandleServerQmi(DADA_IPA_QMI_SERVER *srv, dm_u32 src_node, dm_u32 src_port,
                               const dm_u8 *req, dm_u32 req_len, dm_u8 *resp, dm_u32 resp_cap,
                               int *should_send_ind_out);
+int DadaIpaHandleClientResp(DADA_IPA_QMI_SERVER *srv, const dm_u8 *resp, dm_u32 resp_len,
+                            dm_u16 *qmi_res_out, dm_u16 *qmi_err_out, int *should_send_ind_out);
 
 dm_u32 DadaWdaBuildSetDataFormat(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id,
                                  dm_u32 aggr_proto, dm_u32 dl_max_size, dm_u32 iface_id);
