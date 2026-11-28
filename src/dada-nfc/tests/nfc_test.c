@@ -287,7 +287,33 @@ static void test_mifare_classic_and_pll_error_handling(void) {
     assert(dn_receive_nci(&c, rx, &rx_len) == DN_OK);
     assert(rx_len == 21u && rx[2] == 18u && rx[3] == 0x10u && rx[4] == 0xa0u && rx[19] == 0xafu && rx[20] == 0x00u);
 
-    /* 3d. HLTA (10 50 00) timeout 0xB3 from ST54L -> translated to NXP RF_TIMEOUT 10 B2 */
+    /* 3d. 2-step MIFARE Classic WRITE (10 A0 08 -> synth credit+ACK, then 10 <16B> -> A0 08 <16B>) */
+    const uint8_t wr_step1[] = { 0x00u, 0x00u, 0x03u, 0x10u, 0xa0u, 0x08u };
+    size_t tx_before = m.tx_count;
+    assert(dn_send_nci(&c, wr_step1, sizeof(wr_step1)) == DN_OK);
+    assert(m.tx_count == tx_before); /* buffered locally until 16-byte payload arrives */
+    assert(dn_has_pending_rx(&c));
+    assert(dn_receive_nci(&c, rx, &rx_len) == DN_OK);
+    assert(rx_len == 6u && rx[0] == 0x60u && rx[1] == 0x06u && rx[5] == 0x01u); /* Conn0 credit */
+    assert(dn_has_pending_rx(&c));
+    assert(dn_receive_nci(&c, rx, &rx_len) == DN_OK);
+    assert(rx_len == 6u && rx[3] == 0x10u && rx[4] == 0x0au && rx[5] == 0x00u); /* 4-bit ACK 0x0A */
+    assert(!dn_has_pending_rx(&c));
+
+    uint8_t wr_step2[20] = { 0x00u, 0x00u, 0x11u, 0x10u };
+    for (unsigned i = 0; i < 16u; i++)
+        wr_step2[4u + i] = (uint8_t)(0x50u + i);
+    assert(dn_send_nci(&c, wr_step2, sizeof(wr_step2)) == DN_OK);
+    assert(m.tx_count == tx_before + 1u);
+    const uint8_t *wr_wire = m.tx_log[m.tx_count - 1u];
+    assert(m.tx_lens[m.tx_count - 1u] == 21u && wr_wire[2] == 18u);
+    assert(wr_wire[3] == 0xa0u && wr_wire[4] == 0x08u && wr_wire[5] == 0x50u && wr_wire[20] == 0x5fu);
+    const uint8_t wr_ok_rx[] = { 0x00u, 0x00u, 0x01u, 0x00u };
+    mock_push_rx(&m, wr_ok_rx, sizeof(wr_ok_rx));
+    assert(dn_receive_nci(&c, rx, &rx_len) == DN_OK);
+    assert(rx_len == 6u && rx[3] == 0x10u && rx[4] == 0x0au && rx[5] == 0x00u);
+
+    /* 3e. HLTA (10 50 00) timeout 0xB3 from ST54L -> translated to NXP RF_TIMEOUT 10 B2 */
     const uint8_t hlta_cmd[] = { 0x00u, 0x00u, 0x03u, 0x10u, 0x50u, 0x00u };
     assert(dn_send_nci(&c, hlta_cmd, sizeof(hlta_cmd)) == DN_OK);
     const uint8_t hlta_rx[] = { 0x00u, 0x00u, 0x01u, 0xb3u };

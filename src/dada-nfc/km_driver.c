@@ -47,7 +47,8 @@ static VOID TryDeliverRxFrames(DN_KM_CONTEXT *c) {
         WDFREQUEST req = NULL;
 
         WdfWaitLockAcquire(c->io_lock, NULL);
-        if (!c->core.running || !c->core.io.get_irq || c->core.io.get_irq(c) <= 0) {
+        if (!c->core.running ||
+            (!dn_has_pending_rx(&c->core) && (!c->core.io.get_irq || c->core.io.get_irq(c) <= 0))) {
             WdfWaitLockRelease(c->io_lock);
             return;
         }

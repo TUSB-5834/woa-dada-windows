@@ -37,6 +37,9 @@ extern "C" {
 #define DN_MFC_REQ_TRANSFER    0x33u
 #define DN_MFC_REQ_AUTH        0x40u
 
+#define DN_SYNTH_RX_CAP        4u
+#define DN_SYNTH_RX_MAX_BYTES  16u
+
 /* Core / I2C callback return codes */
 #define DN_OK           0
 #define DN_ERR_INVALID -1
@@ -65,7 +68,14 @@ typedef struct {
     uint8_t rf_mode_armed;
     uint8_t classic_active;
     uint8_t classic_last_req;
+    uint8_t classic_write_pending;
+    uint8_t classic_write_step2;
+    uint8_t classic_write_block;
     uint8_t classic_uid[4];
+    uint8_t synth_rx_head;
+    uint8_t synth_rx_count;
+    uint8_t synth_rx_lens[DN_SYNTH_RX_CAP];
+    uint8_t synth_rx_bufs[DN_SYNTH_RX_CAP][DN_SYNTH_RX_MAX_BYTES];
     uint8_t nci_version;
     uint8_t hw_rev;
     uint32_t fw_version;
@@ -122,7 +132,10 @@ void dn_close(DN_CORE *c);
 /* Sends one NCI packet from host/NfcCx; transparently arms ST54L RF mode on first CORE_INIT. */
 int dn_send_nci(DN_CORE *c, const uint8_t *frame, size_t len);
 
-/* Reads one NCI frame when IRQ is asserted; returns DN_ERR_SKIP for filtered ST prop NTFs. */
+/* Non-zero when synthetic NCI frames (e.g. Step-1 MIFARE Classic WRITE ACK) are ready to read. */
+int dn_has_pending_rx(const DN_CORE *c);
+
+/* Reads one NCI frame when IRQ or synthetic RX is ready; returns DN_ERR_SKIP for filtered ST prop NTFs. */
 int dn_receive_nci(DN_CORE *c, uint8_t out_frame[DADA_NFC_MAX_FRAME_BYTES], size_t *out_len);
 
 /* Standalone hardware self-test: open -> CORE_RESET -> CORE_INIT + ST54L_PROP_CONFIG -> CORE_INIT. */
