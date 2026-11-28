@@ -132,11 +132,12 @@ int DadaIrEncodePatternToSpi8(
         return 0;
     }
 
-    for (uint32_t i = 0u; i < (uint32_t)needed_bytes; i++) {
-        out_buf[i] = 0u;
-    }
+    uint32_t total_bytes = (uint32_t)needed_bytes;
+    uint32_t out_pos = 0u;
+    uint8_t cur_byte = 0u;
 
-    /* Carrier period in SPI bits (exact integer Bresenham accumulator to avoid long-frame drift). */
+    /* Carrier period in SPI bits (exact integer Bresenham accumulator to avoid long-frame drift).
+     * Write each output byte strictly once so encoding directly into MmNonCached DMA memory stays <1 ms. */
     uint64_t bit_idx = 0ULL;
     uint64_t elapsed_us = 0ULL;
     for (uint32_t seg = 0u; seg < pattern_count; seg++) {
@@ -153,21 +154,49 @@ int DadaIrEncodePatternToSpi8(
             }
             while (bit_idx < seg_end_bit) {
                 if (phase < high_threshold) {
-                    out_buf[bit_idx >> 3] |= (uint8_t)(0x80u >> (bit_idx & 7u));
+                    cur_byte |= (uint8_t)(0x80u >> (bit_idx & 7u));
                 }
                 phase += (uint64_t)carrier_hz;
                 if (phase >= (uint64_t)spi_hz) {
                     phase -= (uint64_t)spi_hz;
                 }
                 bit_idx++;
+                if ((bit_idx & 7u) == 0u) {
+                    out_buf[out_pos++] = cur_byte;
+                    cur_byte = 0u;
+                }
             }
         } else {
-            /* Space segment: already zeroed. */
-            bit_idx = seg_end_bit;
+            /* Space segment: flush any partial byte, then emit whole zero bytes. */
+            if (bit_idx < seg_end_bit && (bit_idx & 7u) != 0u) {
+                uint64_t next_byte_bit = (bit_idx + 7ULL) & ~7ULL;
+                if (seg_end_bit >= next_byte_bit) {
+                    out_buf[out_pos++] = cur_byte;
+                    cur_byte = 0u;
+                    bit_idx = next_byte_bit;
+                } else {
+                    bit_idx = seg_end_bit;
+                }
+            }
+            uint64_t full_zero_bytes = (seg_end_bit - bit_idx) >> 3;
+            for (uint64_t z = 0ULL; z < full_zero_bytes; z++) {
+                out_buf[out_pos++] = 0u;
+            }
+            bit_idx += full_zero_bytes << 3;
+            if (bit_idx < seg_end_bit) {
+                bit_idx = seg_end_bit;
+            }
         }
     }
 
-    *out_bytes = (uint32_t)needed_bytes;
+    if ((bit_idx & 7u) != 0u) {
+        out_buf[out_pos++] = cur_byte;
+    }
+    while (out_pos < total_bytes) {
+        out_buf[out_pos++] = 0u;
+    }
+
+    *out_bytes = total_bytes;
     return 1;
 }
 
