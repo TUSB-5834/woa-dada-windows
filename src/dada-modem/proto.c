@@ -963,8 +963,8 @@ dm_u32 DadaTqftpHandlePacket(DADA_TQFTP_SESSION *sess, const DADA_TQFTP_OPS *ops
                 append_val = num;
                 want_append = 1;
                 has_opts = 1;
-            } else if (p_streq_ci(key, "do_unlink") && parse_u32_dec(val, &num)) {
-                unlink_val = num;
+            } else if ((p_streq_ci(key, "do_unlink") || p_streq_ci(key, "unlink")) && parse_u32_dec(val, &num)) {
+                unlink_val = p_streq_ci(key, "unlink") ? 1u : num;
                 want_unlink = 1;
                 has_opts = 1;
             }
@@ -978,7 +978,7 @@ dm_u32 DadaTqftpHandlePacket(DADA_TQFTP_SESSION *sess, const DADA_TQFTP_OPS *ops
             if (has_opts) {
                 wr16be(resp, DADA_TFTP_OP_OACK);
                 dm_u32 pos = 2u;
-                pos = tftp_append_opt(resp, resp_cap, pos, "do_unlink", 1u);
+                pos = tftp_append_opt(resp, resp_cap, pos, "unlink", 0u);
                 return pos;
             }
             wr16be(resp, DADA_TFTP_OP_ACK);

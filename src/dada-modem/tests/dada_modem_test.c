@@ -406,12 +406,12 @@ static void test_tqftp(void) {
     rlen = DadaTqftpServerHandlePacket(&srv, &ops, NULL, 0u, 103u, data_bang, sizeof(data_bang), resp, sizeof(resp));
     assert(rlen == 4u && resp[1] == DADA_TFTP_OP_ACK && gFakeTftpWriteLen == 6u && memcmp(gFakeTftpWriteBuf, "hello!", 6u) == 0);
 
-    /* 4. WRQ with do_unlink=1 deletes mcfg.tmp */
+    /* 4. WRQ with unlink=0 (Qualcomm style) deletes mcfg.tmp */
     dm_u8 wrq_del[] = {
         0, 2,
         '/', 'r', 'e', 'a', 'd', 'w', 'r', 'i', 't', 'e', '/', 'm', 'c', 'f', 'g', '.', 't', 'm', 'p', 0,
         'o', 'c', 't', 'e', 't', 0,
-        'd', 'o', '_', 'u', 'n', 'l', 'i', 'n', 'k', 0, '1', 0
+        'u', 'n', 'l', 'i', 'n', 'k', 0, '0', 0
     };
     rlen = DadaTqftpServerHandlePacket(&srv, &ops, NULL, 0u, 104u, wrq_del, sizeof(wrq_del), resp, sizeof(resp));
     assert(rlen > 4u && resp[1] == DADA_TFTP_OP_OACK && gFakeTftpDeleted == 1 && gFakeTftpWriteLen == 0u);

@@ -169,6 +169,37 @@ static int qmi_transact(HANDLE dev, dm_u32 dst_node, dm_u32 dst_port, dm_u16 txn
     return 0;
 }
 
+static void run_set_op_mode(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap, dm_u8 target_mode) {
+    dm_u8 req[32], resp[256];
+    dm_u32 rlen = 0, node = 0, port = 0;
+    puts_raw("{\n");
+    if (!find_server(snap, DADA_QMI_SVC_DMS, &node, &port)) {
+        puts_raw("  \"dmsFound\": false\n}\n");
+        return;
+    }
+    dm_u32 n = DadaDmsBuildSetOpMode(req, sizeof(req), 100u, target_mode);
+    dm_u16 qres = 0xFFFFu, qerr = 0xFFFFu;
+    int ok = qmi_transact(dev, node, port, 100u, DADA_DMS_SET_OP_MODE, req, n, resp, sizeof(resp), &rlen);
+    if (ok) {
+        DADA_QMI_MSG q;
+        if (DadaQmiDecode(resp, rlen, &q)) {
+            dm_u32 cur = 0;
+            DADA_QMI_TLV tlv;
+            while (DadaQmiTlvNext(q.Tlvs, q.TlvLen, &cur, &tlv)) {
+                if (tlv.Type == 0x02u && tlv.Len == 4u) {
+                    qres = (dm_u16)((dm_u16)tlv.Val[0] | ((dm_u16)tlv.Val[1] << 8));
+                    qerr = (dm_u16)((dm_u16)tlv.Val[2] | ((dm_u16)tlv.Val[3] << 8));
+                }
+            }
+        }
+    }
+    puts_raw("  \"dmsFound\": true, \"targetMode\": "); put_u64(target_mode);
+    puts_raw(", \"replied\": "); puts_raw(ok ? "true" : "false");
+    puts_raw(", \"qmiResult\": "); put_u64(qres);
+    puts_raw(", \"qmiError\": "); put_u64(qerr);
+    puts_raw("\n}\n");
+}
+
 static void run_qmi_probe(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap) {
     dm_u8 req[32], resp[2048];
     dm_u32 rlen = 0, node = 0, port = 0;
@@ -176,8 +207,12 @@ static void run_qmi_probe(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap) {
 
     puts_raw("{\n");
     if (find_server(snap, DADA_QMI_SVC_DMS, &node, &port)) {
-        DADA_DMS_INFO rev = { 0 }, opm = { 0 };
-        dm_u32 n = DadaQmiBuildEmptyReq(req, sizeof(req), txn, DADA_DMS_GET_REV);
+        DADA_DMS_INFO mdl = { 0 }, rev = { 0 }, opm = { 0 };
+        dm_u32 n = DadaQmiBuildEmptyReq(req, sizeof(req), txn, DADA_DMS_GET_MODEL);
+        if (qmi_transact(dev, node, port, txn++, DADA_DMS_GET_MODEL, req, n, resp, sizeof(resp), &rlen)) {
+            DadaDmsDecodeStringResp(resp, rlen, DADA_DMS_GET_MODEL, &mdl);
+        }
+        n = DadaQmiBuildEmptyReq(req, sizeof(req), txn, DADA_DMS_GET_REV);
         if (qmi_transact(dev, node, port, txn++, DADA_DMS_GET_REV, req, n, resp, sizeof(resp), &rlen)) {
             DadaDmsDecodeStringResp(resp, rlen, DADA_DMS_GET_REV, &rev);
         }
@@ -185,7 +220,8 @@ static void run_qmi_probe(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap) {
         if (qmi_transact(dev, node, port, txn++, DADA_DMS_GET_OP_MODE, req, n, resp, sizeof(resp), &rlen)) {
             DadaDmsDecodeOpModeResp(resp, rlen, &opm);
         }
-        puts_raw("  \"dmsFound\": true, \"dmsRev\": "); put_json_str(rev.Text);
+        puts_raw("  \"dmsFound\": true, \"dmsModel\": "); put_json_str(mdl.Text);
+        puts_raw(", \"dmsRev\": "); put_json_str(rev.Text);
         puts_raw(", \"operatingMode\": "); put_u64(opm.OperatingMode); puts_raw(",\n");
     } else {
         puts_raw("  \"dmsFound\": false,\n");
@@ -199,6 +235,8 @@ static void run_qmi_probe(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap) {
         }
         puts_raw("  \"uimFound\": true, \"simSlots\": "); put_u64(uim.SlotCount);
         puts_raw(", \"slot0State\": "); put_u64(uim.CardState[0]);
+        puts_raw(", \"slot0Apps\": "); put_u64(uim.AppCount[0]);
+        puts_raw(", \"slot0AppType\": "); put_u64(uim.PrimaryAppType[0]);
         puts_raw(", \"slot1State\": "); put_u64(uim.CardState[1]); puts_raw(",\n");
     } else {
         puts_raw("  \"uimFound\": false,\n");
@@ -216,11 +254,22 @@ static void run_qmi_probe(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap) {
             DadaNasDecodeSignalInfo(resp, rlen, &sig);
         }
         puts_raw("  \"nasFound\": true, \"regState\": "); put_u64(ss.RegState);
-        puts_raw(", \"mcc\": "); put_u64(ss.Mcc);
+        puts_raw(", \"csAttach\": "); put_u64(ss.CsAttach);
+        puts_raw(", \"psAttach\": "); put_u64(ss.PsAttach);
+        puts_raw(", \"radioIf\": [");
+        for (dm_u8 i = 0; i < ss.RadioIfCount; i++) {
+            if (i > 0) puts_raw(", ");
+            put_u64(ss.RadioIf[i]);
+        }
+        puts_raw("], \"mcc\": "); put_u64(ss.Mcc);
         puts_raw(", \"mnc\": "); put_u64(ss.Mnc);
         puts_raw(", \"operator\": "); put_json_str(ss.OperatorName);
+        puts_raw(", \"hasLte\": "); put_u64(sig.HasLte);
         puts_raw(", \"lteRsrp\": "); put_i32(sig.LteRsrp);
-        puts_raw(", \"nr5gRsrp\": "); put_i32(sig.Nr5gRsrp); puts_raw("\n");
+        puts_raw(", \"lteRsrq\": "); put_i32(sig.LteRsrq);
+        puts_raw(", \"hasNr5g\": "); put_u64(sig.HasNr5g);
+        puts_raw(", \"nr5gRsrp\": "); put_i32(sig.Nr5gRsrp);
+        puts_raw(", \"nr5gSnr\": "); put_i32(sig.Nr5gSnr); puts_raw("\n");
     } else {
         puts_raw("  \"nasFound\": false\n");
     }
@@ -235,6 +284,103 @@ static void put_hex_bytes(const dm_u8 *buf, dm_u32 len) {
         puts_raw(s);
     }
     puts_raw("\"");
+}
+
+static void dump_qmi_raw_query(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap, const char *label,
+                               dm_u32 svc, dm_u16 msg_id, dm_u16 txn) {
+    dm_u8 req[32], resp[2048];
+    dm_u32 rlen = 0, node = 0, port = 0;
+    puts_raw("  "); put_json_str(label); puts_raw(": ");
+    if (!find_server(snap, svc, &node, &port)) {
+        puts_raw("{\"found\": false}");
+        return;
+    }
+    dm_u32 n = DadaQmiBuildEmptyReq(req, sizeof(req), txn, msg_id);
+    if (!qmi_transact(dev, node, port, txn, msg_id, req, n, resp, sizeof(resp), &rlen)) {
+        puts_raw("{\"found\": true, \"replied\": false}");
+        return;
+    }
+    puts_raw("{\"found\": true, \"len\": "); put_u64(rlen);
+    puts_raw(", \"hex\": "); put_hex_bytes(resp, rlen < 512u ? rlen : 512u);
+    puts_raw("}");
+}
+
+static void run_diag_reg(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap) {
+    puts_raw("{\n");
+    dump_qmi_raw_query(dev, snap, "dmsSerial", DADA_QMI_SVC_DMS, 0x0025u, 201u); puts_raw(",\n");
+    dump_qmi_raw_query(dev, snap, "uimCardStatus", DADA_QMI_SVC_UIM, DADA_UIM_GET_CARD_STATUS, 202u); puts_raw(",\n");
+    dump_qmi_raw_query(dev, snap, "nasHomeNetwork", DADA_QMI_SVC_NAS, 0x0043u, 203u); puts_raw(",\n");
+    dump_qmi_raw_query(dev, snap, "nasServingSystem", DADA_QMI_SVC_NAS, DADA_NAS_GET_SERVING_SYSTEM, 204u); puts_raw(",\n");
+    dump_qmi_raw_query(dev, snap, "nasSystemInfo", DADA_QMI_SVC_NAS, 0x004Du, 205u); puts_raw(",\n");
+    dump_qmi_raw_query(dev, snap, "nasSysSelPref", DADA_QMI_SVC_NAS, 0x0034u, 206u); puts_raw("\n");
+    puts_raw("}\n");
+}
+
+static void run_provision_sim(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap) {
+    dm_u8 req[128], resp[2048];
+    dm_u32 rlen = 0, node = 0, port = 0;
+    puts_raw("{\n");
+    if (!find_server(snap, DADA_QMI_SVC_UIM, &node, &port)) {
+        puts_raw("  \"uimFound\": false\n}\n");
+        return;
+    }
+    dm_u32 n = DadaQmiBuildEmptyReq(req, sizeof(req), 220u, DADA_UIM_GET_CARD_STATUS);
+    if (!qmi_transact(dev, node, port, 220u, DADA_UIM_GET_CARD_STATUS, req, n, resp, sizeof(resp), &rlen)) {
+        puts_raw("  \"cardStatusReplied\": false\n}\n");
+        return;
+    }
+    /* Extract slot 0 first app AID from TLV 0x10 */
+    dm_u8 aid[32];
+    dm_u8 aid_len = 0;
+    dm_u8 app_type = 0, app_state = 0;
+    dm_u16 gw_pri = 0xFFFFu;
+    DADA_QMI_MSG q;
+    if (DadaQmiDecode(resp, rlen, &q)) {
+        dm_u32 cur = 0;
+        DADA_QMI_TLV tlv;
+        while (DadaQmiTlvNext(q.Tlvs, q.TlvLen, &cur, &tlv)) {
+            if (tlv.Type == 0x10u && tlv.Len >= 22u) {
+                gw_pri = (dm_u16)((dm_u16)tlv.Val[0] | ((dm_u16)tlv.Val[1] << 8));
+                const dm_u8 *p = tlv.Val + 9u; /* skip 4x u16 + num_slot */
+                const dm_u8 *end = tlv.Val + tlv.Len;
+                if (p + 6u <= end && p[5] >= 1u) {
+                    p += 6u; /* skip slot header to app 0 */
+                    if (p + 7u <= end) {
+                        app_type = p[0];
+                        app_state = p[1];
+                        dm_u8 al = p[6];
+                        if (al <= sizeof(aid) && p + 7u + al <= end) {
+                            aid_len = al;
+                            memcpy(aid, p + 7u, al);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    puts_raw("  \"gwPriBefore\": "); put_u64(gw_pri);
+    puts_raw(", \"appType\": "); put_u64(app_type);
+    puts_raw(", \"appState\": "); put_u64(app_state);
+    puts_raw(", \"aidLen\": "); put_u64(aid_len);
+    puts_raw(", \"aidHex\": "); put_hex_bytes(aid, aid_len);
+
+    if (aid_len > 0) {
+        dm_u8 sess_tlv[2] = { 0u /* PRIMARY_GW */, 1u /* ACTIVATE */ };
+        dm_u8 app_tlv[2 + 32];
+        app_tlv[0] = 1u; /* 1-based slot 1 */
+        app_tlv[1] = aid_len;
+        memcpy(app_tlv + 2u, aid, aid_len);
+        dm_u32 pos = DadaQmiBegin(req, sizeof(req), DADA_QMI_REQUEST, 221u, 0x0038u);
+        pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x01u, sess_tlv, 2u);
+        pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x10u, app_tlv, (dm_u16)(2u + aid_len));
+        DadaQmiFinish(req, pos);
+        int ok = qmi_transact(dev, node, port, 221u, 0x0038u, req, pos, resp, sizeof(resp), &rlen);
+        puts_raw(", \"provReplied\": "); puts_raw(ok ? "true" : "false");
+        if (ok) {
+            puts_raw(", \"provHex\": "); put_hex_bytes(resp, rlen < 128u ? rlen : 128u);
+        }
+    }
+    puts_raw("\n}\n");
 }
 
 static void print_smem_dump(const DADA_MODEM_SMEM_DUMP *d) {
@@ -264,8 +410,12 @@ void mainCRTStartup(void) {
             if (cmd[i] == L'-' && cmd[i + 1] == L'-') {
                 if (cmd[i + 2] == L'b') mode = 1;
                 else if (cmd[i + 2] == L's' && cmd[i + 3] == L'h') mode = 2;
+                else if (cmd[i + 2] == L'p' && cmd[i + 3] == L'r' && cmd[i + 4] == L'o' && cmd[i + 5] == L'v') mode = 9;
                 else if (cmd[i + 2] == L'p') mode = 3;
+                else if (cmd[i + 2] == L'd' && cmd[i + 3] == L'i') mode = 8;
                 else if (cmd[i + 2] == L'd') mode = 5;
+                else if (cmd[i + 2] == L'o') mode = 6;
+                else if (cmd[i + 2] == L'l') mode = 7;
                 else if (cmd[i + 2] == L'a' && cmd[i + 3] == L't') {
                     mode = 4;
                     size_t j = i + 4;
@@ -320,6 +470,17 @@ void mainCRTStartup(void) {
         memset(&dump, 0, sizeof(dump));
         DeviceIoControl(dev, DADA_MODEM_DUMP_SMEM_IOCTL, NULL, 0, &dump, sizeof(dump), &ret, NULL);
         print_smem_dump(&dump);
+    } else if (mode == 6 || mode == 7) {
+        static DADA_MODEM_SNAPSHOT snap;
+        memset(&snap, 0, sizeof(snap));
+        DeviceIoControl(dev, DADA_MODEM_SNAPSHOT_IOCTL, NULL, 0, &snap, sizeof(snap), &ret, NULL);
+        run_set_op_mode(dev, &snap, mode == 6 ? 0u : 1u);
+    } else if (mode == 8 || mode == 9) {
+        static DADA_MODEM_SNAPSHOT snap;
+        memset(&snap, 0, sizeof(snap));
+        DeviceIoControl(dev, DADA_MODEM_SNAPSHOT_IOCTL, NULL, 0, &snap, sizeof(snap), &ret, NULL);
+        if (mode == 8) run_diag_reg(dev, &snap);
+        else run_provision_sim(dev, &snap);
     } else {
         static DADA_MODEM_SNAPSHOT snap;
         memset(&snap, 0, sizeof(snap));

@@ -205,6 +205,19 @@ static void log_qmi_event(const char *tag, dm_u32 src_port, const dm_u8 *req, dm
                 memcpy(tmp, tlv.Val, tlv.Len);
                 tmp[tlv.Len] = '\0';
                 lb_str(&lb, " arg="); lb_str(&lb, tmp);
+            } else if (tag[0] == 'R' && q.MsgId == DADA_RMTFS_RW_IOVEC) {
+                if (tlv.Type == 0x01u && tlv.Len == 4u) {
+                    dm_u32 cid = (dm_u32)tlv.Val[0] | ((dm_u32)tlv.Val[1] << 8) | ((dm_u32)tlv.Val[2] << 16) | ((dm_u32)tlv.Val[3] << 24);
+                    lb_str(&lb, " cid="); lb_u32(&lb, cid);
+                } else if (tlv.Type == 0x02u && tlv.Len == 1u) {
+                    lb_str(&lb, " dir="); lb_u32(&lb, tlv.Val[0]);
+                } else if (tlv.Type == 0x03u && tlv.Len >= 13u) {
+                    dm_u32 sec = (dm_u32)tlv.Val[1] | ((dm_u32)tlv.Val[2] << 8) | ((dm_u32)tlv.Val[3] << 16) | ((dm_u32)tlv.Val[4] << 24);
+                    dm_u32 nsec = (dm_u32)tlv.Val[9] | ((dm_u32)tlv.Val[10] << 8) | ((dm_u32)tlv.Val[11] << 16) | ((dm_u32)tlv.Val[12] << 24);
+                    lb_str(&lb, " cnt="); lb_u32(&lb, tlv.Val[0]);
+                    lb_str(&lb, " sec="); lb_u32(&lb, sec);
+                    lb_str(&lb, " nsec="); lb_u32(&lb, nsec);
+                }
             }
         }
     }
@@ -491,7 +504,7 @@ static void run_modem_loop(int no_boot) {
     load_pd_jsons(&ctx, &pdmap);
     DadaTqftpServerInit(&tqftp);
 
-    log_line("dada_modem_service starting (v8 multi-session TQFTP)");
+    log_line("dada_modem_service starting (v10 RMTFS write fix + multi-session TQFTP)");
 
     while (WaitForSingleObject(gStopEvent, 0) != WAIT_OBJECT_0) {
         gDev = CreateFileW(L"\\\\.\\DadaModem", GENERIC_READ | GENERIC_WRITE,

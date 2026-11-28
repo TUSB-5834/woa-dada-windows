@@ -100,13 +100,16 @@ static VOID ModemIoControl(WDFQUEUE queue, WDFREQUEST request, size_t out_len, s
         UCHAR *out_buf = NULL;
         status = WdfRequestRetrieveInputBuffer(request, sizeof(*req), (PVOID *)&req, NULL);
         if (NT_SUCCESS(status)) {
-            if (req->Length == 0 || req->Length > DADA_MODEM_MAX_RMTFS_IO || out_len < req->Length) {
+            /* Capture input fields BEFORE writing out_buf (METHOD_BUFFERED aliases in & out). */
+            ULONG rmtfs_off = req->Offset;
+            ULONG rmtfs_len = req->Length;
+            if (rmtfs_len == 0 || rmtfs_len > DADA_MODEM_MAX_RMTFS_IO || out_len < rmtfs_len) {
                 status = STATUS_INVALID_PARAMETER;
             } else {
-                status = WdfRequestRetrieveOutputBuffer(request, req->Length, (PVOID *)&out_buf, NULL);
+                status = WdfRequestRetrieveOutputBuffer(request, rmtfs_len, (PVOID *)&out_buf, NULL);
                 if (NT_SUCCESS(status)) {
-                    status = DadaMpssRmtfsRead(req->Offset, out_buf, req->Length);
-                    if (NT_SUCCESS(status)) info = req->Length;
+                    status = DadaMpssRmtfsRead(rmtfs_off, out_buf, rmtfs_len);
+                    if (NT_SUCCESS(status)) info = rmtfs_len;
                 }
             }
         }
