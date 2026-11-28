@@ -1,0 +1,1014 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#include "proto.h"
+#include <string.h>
+
+static dm_u16 rd16(const dm_u8 *p) {
+    return (dm_u16)((dm_u16)p[0] | ((dm_u16)p[1] << 8));
+}
+static dm_u32 rd32(const dm_u8 *p) {
+    return (dm_u32)p[0] | ((dm_u32)p[1] << 8) | ((dm_u32)p[2] << 16) | ((dm_u32)p[3] << 24);
+}
+static void wr16(dm_u8 *p, dm_u16 v) {
+    p[0] = (dm_u8)(v & 0xFFu);
+    p[1] = (dm_u8)((v >> 8) & 0xFFu);
+}
+static void wr32(dm_u8 *p, dm_u32 v) {
+    p[0] = (dm_u8)(v & 0xFFu);
+    p[1] = (dm_u8)((v >> 8) & 0xFFu);
+    p[2] = (dm_u8)((v >> 16) & 0xFFu);
+    p[3] = (dm_u8)((v >> 24) & 0xFFu);
+}
+static void wr64(dm_u8 *p, dm_u64 v) {
+    wr32(p, (dm_u32)(v & 0xFFFFFFFFu));
+    wr32(p + 4, (dm_u32)(v >> 32));
+}
+static dm_u16 rd16be(const dm_u8 *p) {
+    return (dm_u16)(((dm_u16)p[0] << 8) | (dm_u16)p[1]);
+}
+static void wr16be(dm_u8 *p, dm_u16 v) {
+    p[0] = (dm_u8)((v >> 8) & 0xFFu);
+    p[1] = (dm_u8)(v & 0xFFu);
+}
+
+static size_t p_strnlen(const char *s, size_t cap) {
+    size_t n = 0;
+    while (n < cap && s[n] != '\0') n++;
+    return n;
+}
+
+static int p_streq_ci(const char *a, const char *b) {
+    while (*a && *b) {
+        char ca = (*a >= 'A' && *a <= 'Z') ? (char)(*a + 32) : *a;
+        char cb = (*b >= 'A' && *b <= 'Z') ? (char)(*b + 32) : *b;
+        if (ca != cb) return 0;
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+
+static int parse_u32_dec(const char *s, dm_u32 *out) {
+    if (!s || !s[0]) return 0;
+    dm_u64 acc = 0;
+    for (size_t i = 0; s[i]; i++) {
+        if (s[i] < '0' || s[i] > '9') return 0;
+        acc = acc * 10u + (dm_u64)(s[i] - '0');
+        if (acc > 0xFFFFFFFFULL) return 0;
+    }
+    *out = (dm_u32)acc;
+    return 1;
+}
+
+static dm_u32 fmt_u32_dec(char *buf, dm_u32 cap, dm_u32 v) {
+    char tmp[16];
+    dm_u32 n = 0;
+    if (v == 0) tmp[n++] = '0';
+    else {
+        while (v > 0 && n < sizeof(tmp)) {
+            tmp[n++] = (char)('0' + (v % 10u));
+            v /= 10u;
+        }
+    }
+    if (n + 1u > cap) return 0;
+    for (dm_u32 i = 0; i < n; i++) buf[i] = tmp[n - 1u - i];
+    buf[n] = '\0';
+    return n;
+}
+
+/* ---------------- QRTR framing ---------------- */
+
+dm_u32 DadaQrtrPackV1(dm_u8 *out, dm_u32 cap, dm_u32 type, dm_u32 src_node, dm_u32 src_port,
+                      dm_u32 dst_node, dm_u32 dst_port, const dm_u8 *payload, dm_u32 payload_len) {
+    if (!out || cap < 32u || payload_len > cap - 32u) return 0;
+    dm_u32 padded = (payload_len + 3u) & ~3u;
+    if (32u + padded > cap) padded = payload_len;
+    wr32(out + 0, DADA_QRTR_VER_1);
+    wr32(out + 4, type);
+    wr32(out + 8, src_node);
+    wr32(out + 12, src_port);
+    wr32(out + 16, 0u);
+    wr32(out + 20, payload_len);
+    wr32(out + 24, dst_node);
+    wr32(out + 28, dst_port);
+    if (payload && payload_len > 0) memcpy(out + 32, payload, payload_len);
+    if (padded > payload_len) memset(out + 32 + payload_len, 0, padded - payload_len);
+    return 32u + padded;
+}
+
+dm_u32 DadaQrtrPackNewServer(dm_u8 *out, dm_u32 cap, dm_u32 service, dm_u32 instance,
+                             dm_u32 node, dm_u32 port, dm_u32 dst_node) {
+    dm_u8 ctrl[20];
+    wr32(ctrl + 0, DADA_QRTR_TYPE_NEW_SERVER);
+    wr32(ctrl + 4, service);
+    wr32(ctrl + 8, instance);
+    wr32(ctrl + 12, node);
+    wr32(ctrl + 16, port);
+    return DadaQrtrPackV1(out, cap, DADA_QRTR_TYPE_NEW_SERVER, node, DADA_QRTR_PORT_CTRL,
+                          dst_node, DADA_QRTR_PORT_CTRL, ctrl, sizeof(ctrl));
+}
+
+int DadaQrtrUnpack(const dm_u8 *raw, dm_u32 len, DADA_QRTR_PACKET *pkt) {
+    if (!raw || !pkt || len < 16u) return 0;
+    memset(pkt, 0, sizeof(*pkt));
+    dm_u32 v1 = rd32(raw);
+    if (v1 == DADA_QRTR_VER_1) {
+        if (len < 32u) return 0;
+        dm_u32 sz = rd32(raw + 20);
+        if (sz > len - 32u) return 0;
+        pkt->Version = DADA_QRTR_VER_1;
+        pkt->Type = rd32(raw + 4);
+        pkt->SrcNode = rd32(raw + 8);
+        pkt->SrcPort = rd32(raw + 12);
+        pkt->ConfirmRx = rd32(raw + 16);
+        pkt->Size = sz;
+        pkt->DstNode = rd32(raw + 24);
+        pkt->DstPort = rd32(raw + 28);
+        pkt->Payload = raw + 32;
+        return 1;
+    }
+    if (raw[0] == DADA_QRTR_VER_2) {
+        dm_u32 opt_len = raw[3];
+        if (16u + opt_len > len) return 0;
+        dm_u32 sz = rd32(raw + 4);
+        if (sz > len - 16u - opt_len) return 0;
+        pkt->Version = DADA_QRTR_VER_2;
+        pkt->Type = raw[1];
+        pkt->ConfirmRx = (raw[2] & 1u) ? 1u : 0u;
+        pkt->Size = sz;
+        pkt->SrcNode = rd16(raw + 8);
+        pkt->SrcPort = rd16(raw + 10);
+        pkt->DstNode = rd16(raw + 12);
+        pkt->DstPort = rd16(raw + 14);
+        if (pkt->SrcPort == 0xFFFFu) pkt->SrcPort = DADA_QRTR_PORT_CTRL;
+        if (pkt->DstPort == 0xFFFFu) pkt->DstPort = DADA_QRTR_PORT_CTRL;
+        pkt->Payload = raw + 16 + opt_len;
+        return 1;
+    }
+    return 0;
+}
+
+/* ---------------- QMI TLV codec ---------------- */
+
+int DadaQmiDecode(const dm_u8 *buf, dm_u32 len, DADA_QMI_MSG *msg) {
+    if (!buf || !msg || len < 7u) return 0;
+    dm_u16 tlv_len = rd16(buf + 5);
+    if ((dm_u32)tlv_len > len - 7u) return 0;
+    msg->Flags = buf[0];
+    msg->TxnId = rd16(buf + 1);
+    msg->MsgId = rd16(buf + 3);
+    msg->TlvLen = tlv_len;
+    msg->Tlvs = buf + 7;
+    return 1;
+}
+
+dm_u32 DadaQmiBegin(dm_u8 *buf, dm_u32 cap, dm_u8 flags, dm_u16 txn_id, dm_u16 msg_id) {
+    if (!buf || cap < 7u) return 0;
+    buf[0] = flags;
+    wr16(buf + 1, txn_id);
+    wr16(buf + 3, msg_id);
+    wr16(buf + 5, 0u);
+    return 7u;
+}
+
+dm_u32 DadaQmiAddTlv(dm_u8 *buf, dm_u32 cap, dm_u32 pos, dm_u8 type, const void *val, dm_u16 len) {
+    if (!buf || pos < 7u || pos + 3u > cap || (dm_u32)len > cap - pos - 3u) return 0;
+    buf[pos] = type;
+    wr16(buf + pos + 1, len);
+    if (len > 0 && val) memcpy(buf + pos + 3, val, len);
+    return pos + 3u + len;
+}
+
+dm_u32 DadaQmiAddResult(dm_u8 *buf, dm_u32 cap, dm_u32 pos, dm_u16 result, dm_u16 error) {
+    dm_u8 v[4];
+    wr16(v, result);
+    wr16(v + 2, error);
+    return DadaQmiAddTlv(buf, cap, pos, 0x02u, v, 4u);
+}
+
+void DadaQmiFinish(dm_u8 *buf, dm_u32 total_len) {
+    if (buf && total_len >= 7u) {
+        wr16(buf + 5, (dm_u16)(total_len - 7u));
+    }
+}
+
+int DadaQmiTlvNext(const dm_u8 *tlvs, dm_u32 tlv_len, dm_u32 *cursor, DADA_QMI_TLV *out) {
+    if (!tlvs || !cursor || !out || *cursor + 3u > tlv_len) return 0;
+    dm_u8 type = tlvs[*cursor];
+    dm_u16 len = rd16(tlvs + *cursor + 1u);
+    if ((dm_u32)len > tlv_len - *cursor - 3u) return 0;
+    out->Type = type;
+    out->Len = len;
+    out->Val = tlvs + *cursor + 3u;
+    *cursor += 3u + len;
+    return 1;
+}
+
+/* ---------------- RMTFS QMI Server (Service 14) ---------------- */
+
+const char *DadaRmtfsMapPath(const char *modem_path) {
+    if (!modem_path) return NULL;
+    if (strcmp(modem_path, "/boot/modem_fs1") == 0) return "modemst1";
+    if (strcmp(modem_path, "/boot/modem_fs2") == 0) return "modemst2";
+    if (strcmp(modem_path, "/boot/modem_fsg") == 0) return "fsg";
+    if (strcmp(modem_path, "/boot/modem_fsc") == 0) return "fsc";
+    return NULL;
+}
+
+void DadaRmtfsInit(DADA_RMTFS_SERVER *srv, dm_u64 shmem_phys, dm_u32 shmem_size,
+                   const DADA_RMTFS_OPS *ops, void *ops_ctx) {
+    memset(srv, 0, sizeof(*srv));
+    srv->ShmemPhys = shmem_phys;
+    srv->ShmemSize = shmem_size;
+    srv->NextCallerId = 1u;
+    srv->Ops = ops;
+    srv->OpsCtx = ops_ctx;
+}
+
+static DADA_RMTFS_HANDLE *rmtfs_find(DADA_RMTFS_SERVER *srv, dm_u32 caller_id) {
+    for (dm_u32 i = 0; i < DADA_RMTFS_MAX_HANDLES; i++) {
+        if (srv->Handles[i].Used && srv->Handles[i].CallerId == caller_id) {
+            return &srv->Handles[i];
+        }
+    }
+    return NULL;
+}
+
+dm_u32 DadaRmtfsHandleQmi(DADA_RMTFS_SERVER *srv, const dm_u8 *req, dm_u32 req_len,
+                          dm_u8 *resp, dm_u32 resp_cap) {
+    DADA_QMI_MSG q;
+    if (!srv || !DadaQmiDecode(req, req_len, &q) || q.Flags != DADA_QMI_REQUEST) return 0;
+
+    dm_u32 pos = DadaQmiBegin(resp, resp_cap, DADA_QMI_RESPONSE, q.TxnId, q.MsgId);
+    if (!pos) return 0;
+
+    if (q.MsgId == DADA_RMTFS_OPEN) {
+        char path[64];
+        memset(path, 0, sizeof(path));
+        dm_u32 cur = 0;
+        DADA_QMI_TLV tlv;
+        while (DadaQmiTlvNext(q.Tlvs, q.TlvLen, &cur, &tlv)) {
+            if (tlv.Type == 0x01u && tlv.Len > 0) {
+                dm_u32 n = tlv.Len < sizeof(path) - 1u ? tlv.Len : (dm_u32)(sizeof(path) - 1u);
+                memcpy(path, tlv.Val, n);
+                path[n] = '\0';
+            }
+        }
+        const char *mapped = DadaRmtfsMapPath(path);
+        if (!mapped) {
+            pos = DadaQmiAddResult(resp, resp_cap, pos, 1u, 0x0030u /* QMI_ERR_INVALID_ARG */);
+            DadaQmiFinish(resp, pos);
+            return pos;
+        }
+        DADA_RMTFS_HANDLE *slot = NULL;
+        for (dm_u32 i = 0; i < DADA_RMTFS_MAX_HANDLES; i++) {
+            if (!srv->Handles[i].Used) { slot = &srv->Handles[i]; break; }
+        }
+        if (!slot) {
+            pos = DadaQmiAddResult(resp, resp_cap, pos, 1u, 0x001Cu /* QMI_ERR_NO_MEMORY */);
+            DadaQmiFinish(resp, pos);
+            return pos;
+        }
+        slot->Used = 1;
+        slot->CallerId = srv->NextCallerId++;
+        size_t ml = p_strnlen(mapped, sizeof(slot->PartName) - 1u);
+        memcpy(slot->PartName, mapped, ml);
+        slot->PartName[ml] = '\0';
+        srv->OpenCount++;
+
+        dm_u8 cid_le[4];
+        wr32(cid_le, slot->CallerId);
+        pos = DadaQmiAddResult(resp, resp_cap, pos, 0u, 0u);
+        pos = DadaQmiAddTlv(resp, resp_cap, pos, 0x10u, cid_le, 4u);
+        DadaQmiFinish(resp, pos);
+        return pos;
+    }
+
+    if (q.MsgId == DADA_RMTFS_CLOSE) {
+        dm_u32 caller_id = 0;
+        dm_u32 cur = 0;
+        DADA_QMI_TLV tlv;
+        while (DadaQmiTlvNext(q.Tlvs, q.TlvLen, &cur, &tlv)) {
+            if (tlv.Type == 0x01u && tlv.Len == 4u) caller_id = rd32(tlv.Val);
+        }
+        DADA_RMTFS_HANDLE *h = rmtfs_find(srv, caller_id);
+        if (!h) {
+            pos = DadaQmiAddResult(resp, resp_cap, pos, 1u, 0x0009u /* INVALID_HANDLE */);
+        } else {
+            h->Used = 0;
+            pos = DadaQmiAddResult(resp, resp_cap, pos, 0u, 0u);
+        }
+        DadaQmiFinish(resp, pos);
+        return pos;
+    }
+
+    if (q.MsgId == DADA_RMTFS_ALLOC_BUFF) {
+        dm_u32 ask_size = 0;
+        dm_u32 cur = 0;
+        DADA_QMI_TLV tlv;
+        while (DadaQmiTlvNext(q.Tlvs, q.TlvLen, &cur, &tlv)) {
+            if (tlv.Type == 0x02u && tlv.Len == 4u) ask_size = rd32(tlv.Val);
+        }
+        if (srv->ShmemPhys == 0 || ask_size == 0 || ask_size > srv->ShmemSize) {
+            pos = DadaQmiAddResult(resp, resp_cap, pos, 1u, 0x001Cu);
+        } else {
+            dm_u8 addr_le[8];
+            wr64(addr_le, srv->ShmemPhys);
+            pos = DadaQmiAddResult(resp, resp_cap, pos, 0u, 0u);
+            pos = DadaQmiAddTlv(resp, resp_cap, pos, 0x10u, addr_le, 8u);
+        }
+        DadaQmiFinish(resp, pos);
+        return pos;
+    }
+
+    if (q.MsgId == DADA_RMTFS_GET_DEV_ERROR) {
+        dm_u8 status_le[4] = { 0, 0, 0, 0 };
+        pos = DadaQmiAddResult(resp, resp_cap, pos, 0u, 0u);
+        pos = DadaQmiAddTlv(resp, resp_cap, pos, 0x10u, status_le, 4u);
+        DadaQmiFinish(resp, pos);
+        return pos;
+    }
+
+    if (q.MsgId == DADA_RMTFS_FORCE_SYNC) {
+        dm_u32 caller_id = 0;
+        dm_u32 cur = 0;
+        DADA_QMI_TLV tlv;
+        while (DadaQmiTlvNext(q.Tlvs, q.TlvLen, &cur, &tlv)) {
+            if (tlv.Type == 0x01u && tlv.Len >= 4u) caller_id = rd32(tlv.Val);
+        }
+        DADA_RMTFS_HANDLE *h = rmtfs_find(srv, caller_id);
+        if (h && srv->Ops && srv->Ops->SyncPartition) {
+            srv->Ops->SyncPartition(srv->OpsCtx, h->PartName);
+        }
+        pos = DadaQmiAddResult(resp, resp_cap, pos, 0u, 0u);
+        DadaQmiFinish(resp, pos);
+        return pos;
+    }
+
+    if (q.MsgId == DADA_RMTFS_RW_IOVEC) {
+        dm_u32 caller_id = 0;
+        dm_u8 direction = 0;
+        dm_u8 force_sync = 0;
+        const dm_u8 *iov_tlv = NULL;
+        dm_u16 iov_len = 0;
+
+        dm_u32 cur = 0;
+        DADA_QMI_TLV tlv;
+        while (DadaQmiTlvNext(q.Tlvs, q.TlvLen, &cur, &tlv)) {
+            if (tlv.Type == 0x01u && tlv.Len == 4u) caller_id = rd32(tlv.Val);
+            else if (tlv.Type == 0x02u && tlv.Len == 1u) direction = tlv.Val[0];
+            else if (tlv.Type == 0x03u && tlv.Len >= 1u) { iov_tlv = tlv.Val; iov_len = tlv.Len; }
+            else if (tlv.Type == 0x04u && tlv.Len == 1u) force_sync = tlv.Val[0];
+        }
+
+        DADA_RMTFS_HANDLE *h = rmtfs_find(srv, caller_id);
+        if (!h || !iov_tlv || !srv->Ops) {
+            pos = DadaQmiAddResult(resp, resp_cap, pos, 1u, 0x0030u);
+            DadaQmiFinish(resp, pos);
+            return pos;
+        }
+        dm_u32 count = iov_tlv[0];
+        if (1u + count * 12u > iov_len) {
+            pos = DadaQmiAddResult(resp, resp_cap, pos, 1u, 0x0030u);
+            DadaQmiFinish(resp, pos);
+            return pos;
+        }
+
+        int ok = 1;
+        dm_u8 chunk[4096];
+        for (dm_u32 i = 0; i < count && ok; i++) {
+            const dm_u8 *e = iov_tlv + 1u + i * 12u;
+            dm_u32 sector_addr = rd32(e + 0);
+            dm_u32 shmem_off = rd32(e + 4);
+            dm_u32 num_sector = rd32(e + 8);
+            if (num_sector == 0) continue;
+            if (num_sector > srv->ShmemSize / DADA_RMTFS_SECTOR_SIZE) { ok = 0; break; }
+            dm_u32 bytes = num_sector * DADA_RMTFS_SECTOR_SIZE;
+            if (shmem_off > srv->ShmemSize || bytes > srv->ShmemSize - shmem_off) { ok = 0; break; }
+
+            dm_u64 file_off = (dm_u64)sector_addr * (dm_u64)DADA_RMTFS_SECTOR_SIZE;
+            dm_u32 done = 0;
+            while (done < bytes) {
+                dm_u32 step = (bytes - done) < sizeof(chunk) ? (bytes - done) : (dm_u32)sizeof(chunk);
+                if (direction == 0u) {
+                    /* Read from CoW EFS file -> write to shared memory */
+                    if (!srv->Ops->ReadPartition || !srv->Ops->WriteShmem ||
+                        !srv->Ops->ReadPartition(srv->OpsCtx, h->PartName, file_off + done, chunk, step) ||
+                        !srv->Ops->WriteShmem(srv->OpsCtx, shmem_off + done, chunk, step)) {
+                        ok = 0;
+                        break;
+                    }
+                } else {
+                    /* Read from shared memory -> write to CoW EFS file */
+                    if (!srv->Ops->ReadShmem || !srv->Ops->WritePartition ||
+                        !srv->Ops->ReadShmem(srv->OpsCtx, shmem_off + done, chunk, step) ||
+                        !srv->Ops->WritePartition(srv->OpsCtx, h->PartName, file_off + done, chunk, step)) {
+                        ok = 0;
+                        break;
+                    }
+                }
+                done += step;
+            }
+            if (ok) {
+                if (direction == 0u) srv->ReadSectors += num_sector;
+                else srv->WriteSectors += num_sector;
+            }
+        }
+        if (ok && direction != 0u && force_sync && srv->Ops->SyncPartition) {
+            srv->Ops->SyncPartition(srv->OpsCtx, h->PartName);
+        }
+        pos = DadaQmiAddResult(resp, resp_cap, pos, ok ? 0u : 1u, ok ? 0u : 0x0003u);
+        DadaQmiFinish(resp, pos);
+        return pos;
+    }
+
+    pos = DadaQmiAddResult(resp, resp_cap, pos, 1u, 0x0001u /* NOT_SUPPORTED */);
+    DadaQmiFinish(resp, pos);
+    return pos;
+}
+
+/* ---------------- PD-Mapper / SERVREG_LOC (Service 66) ---------------- */
+
+void DadaPdMapInit(DADA_PDMAP_DB *db) {
+    memset(db, 0, sizeof(*db));
+    db->DbRevCount = 1u;
+}
+
+static const char *skip_ws(const char *p, const char *end) {
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+    return p;
+}
+
+static const char *parse_json_str(const char *p, const char *end, char *out, dm_u32 cap) {
+    p = skip_ws(p, end);
+    if (p >= end || *p != '"') return NULL;
+    p++;
+    dm_u32 n = 0;
+    while (p < end && *p != '"') {
+        if (*p == '\\' && p + 1 < end) p++;
+        if (n + 1u < cap) out[n++] = *p;
+        p++;
+    }
+    if (p >= end || *p != '"') return NULL;
+    if (cap > 0) out[n] = '\0';
+    return p + 1;
+}
+
+static const char *parse_json_u32(const char *p, const char *end, dm_u32 *out) {
+    p = skip_ws(p, end);
+    if (p >= end) return NULL;
+    if (*p == '"') {
+        char tmp[32];
+        p = parse_json_str(p, end, tmp, sizeof(tmp));
+        if (!p || !parse_u32_dec(tmp, out)) return NULL;
+        return p;
+    }
+    if (*p < '0' || *p > '9') return NULL;
+    dm_u64 acc = 0;
+    while (p < end && *p >= '0' && *p <= '9') {
+        acc = acc * 10u + (dm_u64)(*p - '0');
+        p++;
+    }
+    *out = (dm_u32)acc;
+    return p;
+}
+
+static const char *find_key_in_range(const char *p, const char *end, const char *key) {
+    size_t klen = p_strnlen(key, 64u);
+    while (p < end) {
+        if (*p == '"') {
+            const char *s = p + 1;
+            if ((size_t)(end - s) > klen && memcmp(s, key, klen) == 0 && s[klen] == '"') {
+                const char *after = skip_ws(s + klen + 1, end);
+                if (after < end && *after == ':') return after + 1;
+            }
+        }
+        p++;
+    }
+    return NULL;
+}
+
+static const char *find_matching_delim(const char *p, const char *end, char open_c, char close_c) {
+    p = skip_ws(p, end);
+    if (p >= end || *p != open_c) return NULL;
+    int depth = 0;
+    int in_str = 0;
+    while (p < end) {
+        if (in_str) {
+            if (*p == '\\' && p + 1 < end) p++;
+            else if (*p == '"') in_str = 0;
+        } else {
+            if (*p == '"') in_str = 1;
+            else if (*p == open_c) depth++;
+            else if (*p == close_c) {
+                depth--;
+                if (depth == 0) return p;
+            }
+        }
+        p++;
+    }
+    return NULL;
+}
+
+int DadaPdMapLoadJson(DADA_PDMAP_DB *db, const char *json, dm_u32 len) {
+    if (!db || !json || len < 2u || db->DomainCount >= DADA_PDMAP_MAX_DOMAINS) return 0;
+    const char *end = json + len;
+
+    const char *dom_val = find_key_in_range(json, end, "sr_domain");
+    if (!dom_val) return 0;
+    const char *dom_open = skip_ws(dom_val, end);
+    const char *dom_close = find_matching_delim(dom_open, end, '{', '}');
+    if (!dom_close) return 0;
+
+    DADA_PD_DOMAIN dom;
+    memset(&dom, 0, sizeof(dom));
+    char soc[24] = { 0 }, domain_name[24] = { 0 }, subdomain[24] = { 0 };
+    const char *v;
+    if ((v = find_key_in_range(dom_open, dom_close, "soc")) != NULL) parse_json_str(v, dom_close, soc, sizeof(soc));
+    if ((v = find_key_in_range(dom_open, dom_close, "domain")) != NULL) parse_json_str(v, dom_close, domain_name, sizeof(domain_name));
+    if ((v = find_key_in_range(dom_open, dom_close, "subdomain")) != NULL) parse_json_str(v, dom_close, subdomain, sizeof(subdomain));
+    if ((v = find_key_in_range(dom_open, dom_close, "qmi-instance-id")) != NULL) parse_json_u32(v, dom_close, &dom.Instance);
+    if ((v = find_key_in_range(dom_open, dom_close, "service_data_valid")) != NULL) {
+        dm_u32 tmp = 0;
+        if (parse_json_u32(v, dom_close, &tmp)) dom.ServiceDataValid = (dm_u8)(tmp != 0);
+    }
+    if ((v = find_key_in_range(dom_open, dom_close, "service_data")) != NULL) parse_json_u32(v, dom_close, &dom.ServiceData);
+
+    if (!soc[0] || !domain_name[0] || !subdomain[0]) return 0;
+    /* Format "<soc>/<domain>/<subdomain>" */
+    dm_u32 pos = 0;
+    const char *parts[3] = { soc, domain_name, subdomain };
+    for (int k = 0; k < 3; k++) {
+        if (k > 0 && pos + 1u < sizeof(dom.Name)) dom.Name[pos++] = '/';
+        for (size_t i = 0; parts[k][i] && pos + 1u < sizeof(dom.Name); i++) {
+            dom.Name[pos++] = parts[k][i];
+        }
+    }
+    dom.Name[pos] = '\0';
+
+    dm_u32 dom_idx = db->DomainCount++;
+    db->Domains[dom_idx] = dom;
+
+    const char *svc_val = find_key_in_range(json, end, "sr_service");
+    if (!svc_val) return 1;
+    const char *arr_open = skip_ws(svc_val, end);
+    const char *arr_close = find_matching_delim(arr_open, end, '[', ']');
+    if (!arr_close) return 1;
+
+    const char *p = arr_open + 1;
+    while (p < arr_close && db->ServiceCount < DADA_PDMAP_MAX_SERVICES) {
+        p = skip_ws(p, arr_close);
+        if (p >= arr_close) break;
+        if (*p != '{') { p++; continue; }
+        const char *obj_end = find_matching_delim(p, arr_close, '{', '}');
+        if (!obj_end) break;
+
+        char provider[32] = { 0 }, service[32] = { 0 };
+        if ((v = find_key_in_range(p, obj_end, "provider")) != NULL) parse_json_str(v, obj_end, provider, sizeof(provider));
+        if ((v = find_key_in_range(p, obj_end, "service")) != NULL) parse_json_str(v, obj_end, service, sizeof(service));
+        if (provider[0] && service[0]) {
+            DADA_PD_SERVICE *s = &db->Services[db->ServiceCount++];
+            dm_u32 sp = 0;
+            for (size_t i = 0; provider[i] && sp + 2u < sizeof(s->ServiceName); i++) s->ServiceName[sp++] = provider[i];
+            s->ServiceName[sp++] = '/';
+            for (size_t i = 0; service[i] && sp + 1u < sizeof(s->ServiceName); i++) s->ServiceName[sp++] = service[i];
+            s->ServiceName[sp] = '\0';
+            s->DomainIdx = dom_idx;
+        }
+        p = obj_end + 1;
+    }
+    return 1;
+}
+
+dm_u32 DadaPdMapHandleQmi(const DADA_PDMAP_DB *db, const dm_u8 *req, dm_u32 req_len,
+                          dm_u8 *resp, dm_u32 resp_cap) {
+    DADA_QMI_MSG q;
+    if (!db || !DadaQmiDecode(req, req_len, &q) || q.Flags != DADA_QMI_REQUEST) return 0;
+
+    dm_u32 pos = DadaQmiBegin(resp, resp_cap, DADA_QMI_RESPONSE, q.TxnId, q.MsgId);
+    if (!pos) return 0;
+
+    if (q.MsgId == DADA_SERVREG_IND_REGISTER || q.MsgId == DADA_SERVREG_PFR) {
+        pos = DadaQmiAddResult(resp, resp_cap, pos, 0u, 0u);
+        DadaQmiFinish(resp, pos);
+        return pos;
+    }
+
+    if (q.MsgId == DADA_SERVREG_GET_DOMAIN_LIST) {
+        char wanted[DADA_PDMAP_STR_MAX];
+        memset(wanted, 0, sizeof(wanted));
+        dm_u32 domain_offset = 0;
+        dm_u32 cur = 0;
+        DADA_QMI_TLV tlv;
+        while (DadaQmiTlvNext(q.Tlvs, q.TlvLen, &cur, &tlv)) {
+            if (tlv.Type == 0x01u && tlv.Len > 0) {
+                dm_u32 n = tlv.Len < sizeof(wanted) - 1u ? tlv.Len : (dm_u32)(sizeof(wanted) - 1u);
+                memcpy(wanted, tlv.Val, n);
+                wanted[n] = '\0';
+            } else if (tlv.Type == 0x10u && tlv.Len >= 1u) {
+                domain_offset = tlv.Val[0];
+            }
+        }
+
+        dm_u32 matches[DADA_PDMAP_MAX_DOMAINS];
+        dm_u32 match_count = 0;
+        for (dm_u32 i = 0; i < db->ServiceCount; i++) {
+            if (strcmp(db->Services[i].ServiceName, wanted) == 0) {
+                dm_u32 di = db->Services[i].DomainIdx;
+                int dup = 0;
+                for (dm_u32 j = 0; j < match_count; j++) if (matches[j] == di) dup = 1;
+                if (!dup && match_count < DADA_PDMAP_MAX_DOMAINS) matches[match_count++] = di;
+            }
+        }
+
+        pos = DadaQmiAddResult(resp, resp_cap, pos, 0u, 0u);
+        dm_u8 u16_le[2];
+        wr16(u16_le, (dm_u16)match_count);
+        pos = DadaQmiAddTlv(resp, resp_cap, pos, 0x10u, u16_le, 2u);
+        wr16(u16_le, db->DbRevCount);
+        pos = DadaQmiAddTlv(resp, resp_cap, pos, 0x11u, u16_le, 2u);
+
+        dm_u8 list_buf[1024];
+        dm_u32 lp = 1u;
+        dm_u8 emitted = 0;
+        for (dm_u32 i = domain_offset; i < match_count && emitted < 32u; i++) {
+            const DADA_PD_DOMAIN *d = &db->Domains[matches[i]];
+            dm_u32 nlen = (dm_u32)p_strnlen(d->Name, DADA_PDMAP_STR_MAX - 1u);
+            if (lp + 1u + nlen + 9u > sizeof(list_buf)) break;
+            list_buf[lp++] = (dm_u8)nlen;
+            memcpy(list_buf + lp, d->Name, nlen);
+            lp += nlen;
+            wr32(list_buf + lp, d->Instance); lp += 4u;
+            list_buf[lp++] = d->ServiceDataValid;
+            wr32(list_buf + lp, d->ServiceData); lp += 4u;
+            emitted++;
+        }
+        list_buf[0] = emitted;
+        pos = DadaQmiAddTlv(resp, resp_cap, pos, 0x12u, list_buf, (dm_u16)lp);
+        DadaQmiFinish(resp, pos);
+        return pos;
+    }
+
+    pos = DadaQmiAddResult(resp, resp_cap, pos, 1u, 0x0001u);
+    DadaQmiFinish(resp, pos);
+    return pos;
+}
+
+/* ---------------- TQFTP Server (QRTR Service 4096) ---------------- */
+
+int DadaTqftpResolvePath(const char *tftp_path, int is_write, DADA_TQFTP_PATH *out) {
+    if (!tftp_path || !out || !tftp_path[0]) return 0;
+    memset(out, 0, sizeof(*out));
+
+    /* Strip leading '/' */
+    const char *p = tftp_path;
+    while (*p == '/') p++;
+
+    if (strncmp(p, "readonly/", 9) == 0) {
+        if (is_write) return 0;
+        out->Domain = DADA_TQFTP_DOMAIN_RO;
+        p += 9;
+    } else if (strncmp(p, "readwrite/", 10) == 0) {
+        out->Domain = DADA_TQFTP_DOMAIN_RW;
+        p += 10;
+    } else if (strncmp(p, "shared/", 7) == 0) {
+        out->Domain = is_write ? DADA_TQFTP_DOMAIN_RW : DADA_TQFTP_DOMAIN_RO;
+        p += 7;
+    } else {
+        out->Domain = is_write ? DADA_TQFTP_DOMAIN_RW : DADA_TQFTP_DOMAIN_RO;
+    }
+
+    dm_u32 dst = 0;
+    const char *seg_start = p;
+    for (size_t i = 0; ; i++) {
+        char c = p[i];
+        if (c == '\\' || c == ':' || (c != '\0' && (unsigned char)c < 0x20u)) return 0;
+        if (c == '/' || c == '\0') {
+            size_t slen = (size_t)(&p[i] - seg_start);
+            if (slen == 0) {
+                if (c == '\0') break;
+                seg_start = &p[i + 1];
+                continue;
+            }
+            if ((slen == 1 && seg_start[0] == '.') ||
+                (slen == 2 && seg_start[0] == '.' && seg_start[1] == '.')) {
+                return 0;
+            }
+            if (dst > 0) {
+                if (dst + 1u >= sizeof(out->RelPath)) return 0;
+                out->RelPath[dst++] = '/';
+            }
+            if (dst + slen >= sizeof(out->RelPath)) return 0;
+            memcpy(out->RelPath + dst, seg_start, slen);
+            dst += (dm_u32)slen;
+            if (c == '\0') break;
+            seg_start = &p[i + 1];
+        }
+    }
+    if (dst == 0) return 0;
+    out->RelPath[dst] = '\0';
+    return 1;
+}
+
+static dm_u32 tftp_error(dm_u8 *resp, dm_u32 cap, dm_u16 code, const char *msg) {
+    size_t ml = p_strnlen(msg, 64u);
+    if (cap < 5u + ml) return 0;
+    wr16be(resp, DADA_TFTP_OP_ERROR);
+    wr16be(resp + 2, code);
+    memcpy(resp + 4, msg, ml);
+    resp[4 + ml] = '\0';
+    return (dm_u32)(5u + ml);
+}
+
+static dm_u32 tftp_append_opt(dm_u8 *resp, dm_u32 cap, dm_u32 pos, const char *k, dm_u32 v) {
+    char vbuf[16];
+    dm_u32 vl = fmt_u32_dec(vbuf, sizeof(vbuf), v);
+    size_t kl = p_strnlen(k, 32u);
+    if (!vl || pos + kl + 1u + vl + 1u > cap) return pos;
+    memcpy(resp + pos, k, kl + 1u);
+    pos += (dm_u32)(kl + 1u);
+    memcpy(resp + pos, vbuf, vl + 1u);
+    pos += vl + 1u;
+    return pos;
+}
+
+static dm_u32 tftp_send_block(DADA_TQFTP_SESSION *sess, const DADA_TQFTP_OPS *ops, void *ops_ctx,
+                              dm_u16 block, dm_u8 *resp, dm_u32 resp_cap) {
+    if (!ops || !ops->ReadFileAt || resp_cap < 4u + sess->BlkSize) {
+        return tftp_error(resp, resp_cap, 0u, "io error");
+    }
+    dm_u32 off = sess->SeekOffset + (dm_u32)(block - 1u) * sess->BlkSize;
+    dm_u32 got = 0;
+    if (off < sess->FileSize) {
+        dm_u32 want = sess->FileSize - off;
+        if (want > sess->BlkSize) want = sess->BlkSize;
+        if (!ops->ReadFileAt(ops_ctx, &sess->Path, off, resp + 4, want, &got)) {
+            return tftp_error(resp, resp_cap, 1u, "read failed");
+        }
+    }
+    wr16be(resp, DADA_TFTP_OP_DATA);
+    wr16be(resp + 2, block);
+    if (got < sess->BlkSize) sess->Active = 0;
+    return 4u + got;
+}
+
+dm_u32 DadaTqftpHandlePacket(DADA_TQFTP_SESSION *sess, const DADA_TQFTP_OPS *ops, void *ops_ctx,
+                             dm_u32 src_node, dm_u32 src_port,
+                             const dm_u8 *req, dm_u32 req_len, dm_u8 *resp, dm_u32 resp_cap) {
+    if (!sess || !req || req_len < 4u || !resp || resp_cap < 16u) return 0;
+    dm_u16 op = rd16be(req);
+
+    if (op == DADA_TFTP_OP_RRQ) {
+        /* Parse null-terminated filename, mode, and optional key/val option pairs. */
+        const char *p = (const char *)(req + 2);
+        const char *end = (const char *)(req + req_len);
+        const char *z = (const char *)memchr(p, '\0', (size_t)(end - p));
+        if (!z) return tftp_error(resp, resp_cap, 4u, "bad rrq");
+        const char *fname = p;
+        p = z + 1;
+        z = (const char *)memchr(p, '\0', (size_t)(end - p));
+        if (!z) return tftp_error(resp, resp_cap, 4u, "bad mode");
+        p = z + 1;
+
+        DADA_TQFTP_PATH resolved;
+        if (!DadaTqftpResolvePath(fname, 0, &resolved)) {
+            return tftp_error(resp, resp_cap, 2u, "access violation");
+        }
+        dm_u32 fsize = 0;
+        if (!ops || !ops->StatFile || !ops->StatFile(ops_ctx, &resolved, &fsize)) {
+            return tftp_error(resp, resp_cap, 1u, "file not found");
+        }
+
+        dm_u32 blksize = 512u;
+        dm_u32 seek = 0u;
+        int has_opts = 0, want_blksize = 0, want_tsize = 0, want_seek = 0;
+        while (p < end) {
+            const char *kz = (const char *)memchr(p, '\0', (size_t)(end - p));
+            if (!kz) break;
+            const char *key = p;
+            p = kz + 1;
+            if (p >= end) break;
+            const char *vz = (const char *)memchr(p, '\0', (size_t)(end - p));
+            if (!vz) break;
+            const char *val = p;
+            p = vz + 1;
+
+            dm_u32 num = 0;
+            if (p_streq_ci(key, "blksize") && parse_u32_dec(val, &num)) {
+                if (num < 8u) num = 8u;
+                if (num > 8192u) num = 8192u;
+                blksize = num;
+                want_blksize = 1;
+                has_opts = 1;
+            } else if (p_streq_ci(key, "tsize")) {
+                want_tsize = 1;
+                has_opts = 1;
+            } else if (p_streq_ci(key, "seek") && parse_u32_dec(val, &num)) {
+                seek = num;
+                want_seek = 1;
+                has_opts = 1;
+            }
+        }
+
+        memset(sess, 0, sizeof(*sess));
+        sess->Active = 1;
+        sess->Path = resolved;
+        sess->FileSize = fsize;
+        sess->BlkSize = blksize;
+        sess->SeekOffset = seek;
+        sess->NextBlock = 1u;
+        sess->RemoteNode = src_node;
+        sess->RemotePort = src_port;
+
+        if (has_opts) {
+            wr16be(resp, DADA_TFTP_OP_OACK);
+            dm_u32 pos = 2u;
+            if (want_blksize) pos = tftp_append_opt(resp, resp_cap, pos, "blksize", blksize);
+            if (want_tsize) pos = tftp_append_opt(resp, resp_cap, pos, "tsize", fsize);
+            if (want_seek) pos = tftp_append_opt(resp, resp_cap, pos, "seek", seek);
+            return pos;
+        }
+        return tftp_send_block(sess, ops, ops_ctx, 1u, resp, resp_cap);
+    }
+
+    if (op == DADA_TFTP_OP_ACK) {
+        if (!sess->Active || sess->RemoteNode != src_node || sess->RemotePort != src_port) return 0;
+        dm_u16 ack_blk = rd16be(req + 2);
+        dm_u16 next_blk = (dm_u16)(ack_blk + 1u);
+        sess->NextBlock = next_blk;
+        return tftp_send_block(sess, ops, ops_ctx, next_blk, resp, resp_cap);
+    }
+
+    if (op == DADA_TFTP_OP_WRQ) {
+        return tftp_error(resp, resp_cap, 2u, "read-only tqftp");
+    }
+    return 0;
+}
+
+/* ---------------- Phase 2 QMI DMS / UIM / NAS clients ---------------- */
+
+dm_u32 DadaQmiBuildEmptyReq(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id, dm_u16 msg_id) {
+    dm_u32 pos = DadaQmiBegin(buf, cap, DADA_QMI_REQUEST, txn_id, msg_id);
+    if (pos) DadaQmiFinish(buf, pos);
+    return pos;
+}
+
+dm_u32 DadaDmsBuildSetOpMode(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id, dm_u8 mode) {
+    dm_u32 pos = DadaQmiBegin(buf, cap, DADA_QMI_REQUEST, txn_id, DADA_DMS_SET_OP_MODE);
+    pos = DadaQmiAddTlv(buf, cap, pos, 0x01u, &mode, 1u);
+    if (pos) DadaQmiFinish(buf, pos);
+    return pos;
+}
+
+int DadaDmsDecodeStringResp(const dm_u8 *buf, dm_u32 len, dm_u16 expected_msg_id, DADA_DMS_INFO *out) {
+    DADA_QMI_MSG q;
+    if (!out || !DadaQmiDecode(buf, len, &q) || q.Flags != DADA_QMI_RESPONSE || q.MsgId != expected_msg_id) {
+        return 0;
+    }
+    memset(out, 0, sizeof(*out));
+    dm_u32 cur = 0;
+    DADA_QMI_TLV tlv;
+    while (DadaQmiTlvNext(q.Tlvs, q.TlvLen, &cur, &tlv)) {
+        if (tlv.Type == 0x02u && tlv.Len == 4u) {
+            out->QmiResult = rd16(tlv.Val);
+            out->QmiError = rd16(tlv.Val + 2);
+        } else if (tlv.Type == 0x01u && tlv.Len > 0) {
+            dm_u32 n = tlv.Len < sizeof(out->Text) - 1u ? tlv.Len : (dm_u32)(sizeof(out->Text) - 1u);
+            memcpy(out->Text, tlv.Val, n);
+            out->Text[n] = '\0';
+        }
+    }
+    return 1;
+}
+
+int DadaDmsDecodeOpModeResp(const dm_u8 *buf, dm_u32 len, DADA_DMS_INFO *out) {
+    DADA_QMI_MSG q;
+    if (!out || !DadaQmiDecode(buf, len, &q) || q.Flags != DADA_QMI_RESPONSE || q.MsgId != DADA_DMS_GET_OP_MODE) {
+        return 0;
+    }
+    memset(out, 0, sizeof(*out));
+    dm_u32 cur = 0;
+    DADA_QMI_TLV tlv;
+    while (DadaQmiTlvNext(q.Tlvs, q.TlvLen, &cur, &tlv)) {
+        if (tlv.Type == 0x02u && tlv.Len == 4u) {
+            out->QmiResult = rd16(tlv.Val);
+            out->QmiError = rd16(tlv.Val + 2);
+        } else if (tlv.Type == 0x01u && tlv.Len >= 1u) {
+            out->OperatingMode = tlv.Val[0];
+            out->HasOperatingMode = 1u;
+        }
+    }
+    return 1;
+}
+
+int DadaUimDecodeCardStatus(const dm_u8 *buf, dm_u32 len, DADA_UIM_CARD_STATUS *out) {
+    DADA_QMI_MSG q;
+    if (!out || !DadaQmiDecode(buf, len, &q) || q.Flags != DADA_QMI_RESPONSE || q.MsgId != DADA_UIM_GET_CARD_STATUS) {
+        return 0;
+    }
+    memset(out, 0, sizeof(*out));
+    dm_u32 cur = 0;
+    DADA_QMI_TLV tlv;
+    while (DadaQmiTlvNext(q.Tlvs, q.TlvLen, &cur, &tlv)) {
+        if (tlv.Type == 0x02u && tlv.Len == 4u) {
+            out->QmiResult = rd16(tlv.Val);
+            out->QmiError = rd16(tlv.Val + 2);
+        } else if (tlv.Type == 0x10u && tlv.Len >= 9u) {
+            /* TLV 0x10 Card Status: 4x uint16 primary/secondary indices (8 bytes) + num_slot (1 byte) */
+            const dm_u8 *p = tlv.Val + 8u;
+            const dm_u8 *end = tlv.Val + tlv.Len;
+            dm_u8 slots = *p++;
+            out->SlotCount = slots;
+            for (dm_u8 s = 0; s < slots && p + 6u <= end; s++) {
+                dm_u8 card_state = p[0];
+                dm_u8 upin_state = p[1];
+                /* p[2]=upin_retries, p[3]=upuk_retries, p[4]=error_code, p[5]=num_app */
+                dm_u8 num_app = p[5];
+                p += 6u;
+                if (s < 2u) {
+                    out->CardState[s] = card_state;
+                    out->UpinState[s] = upin_state;
+                    out->AppCount[s] = num_app;
+                }
+                for (dm_u8 a = 0; a < num_app && p + 3u <= end; a++) {
+                    dm_u8 app_type = p[0];
+                    /* app_state = p[1], perso_state = p[2], perso_feature = p[3], retries(2), aid_len = p[6] */
+                    if (p + 7u > end) { p = end; break; }
+                    dm_u8 aid_len = p[6];
+                    if (s < 2u && a == 0u) out->PrimaryAppType[s] = app_type;
+                    /* After AID: upin(1) + pin1_state/retries/puk(3) + pin2_state/retries/puk(3) = 7 bytes */
+                    dm_u32 entry_len = 7u + aid_len + 7u;
+                    if ((dm_u32)(end - p) < entry_len) { p = end; break; }
+                    p += entry_len;
+                }
+            }
+        }
+    }
+    return 1;
+}
+
+int DadaNasDecodeServingSystem(const dm_u8 *buf, dm_u32 len, DADA_NAS_SERVING_SYSTEM *out) {
+    DADA_QMI_MSG q;
+    if (!out || !DadaQmiDecode(buf, len, &q) || q.Flags != DADA_QMI_RESPONSE || q.MsgId != DADA_NAS_GET_SERVING_SYSTEM) {
+        return 0;
+    }
+    memset(out, 0, sizeof(*out));
+    dm_u32 cur = 0;
+    DADA_QMI_TLV tlv;
+    while (DadaQmiTlvNext(q.Tlvs, q.TlvLen, &cur, &tlv)) {
+        if (tlv.Type == 0x02u && tlv.Len == 4u) {
+            out->QmiResult = rd16(tlv.Val);
+            out->QmiError = rd16(tlv.Val + 2);
+        } else if (tlv.Type == 0x01u && tlv.Len >= 5u) {
+            out->RegState = tlv.Val[0];
+            out->CsAttach = tlv.Val[1];
+            out->PsAttach = tlv.Val[2];
+            out->SelectedNetwork = tlv.Val[3];
+            dm_u8 n = tlv.Val[4];
+            if (n > tlv.Len - 5u) n = (dm_u8)(tlv.Len - 5u);
+            if (n > 8u) n = 8u;
+            out->RadioIfCount = n;
+            memcpy(out->RadioIf, tlv.Val + 5u, n);
+        } else if (tlv.Type == 0x12u && tlv.Len >= 5u) {
+            /* Current PLMN: mcc(2B), mnc(2B), desc_len(1B), desc[] */
+            out->Mcc = rd16(tlv.Val + 0);
+            out->Mnc = rd16(tlv.Val + 2);
+            out->HasPlmn = 1u;
+            dm_u8 dlen = tlv.Val[4];
+            if (dlen > tlv.Len - 5u) dlen = (dm_u8)(tlv.Len - 5u);
+            if (dlen >= sizeof(out->OperatorName)) dlen = (dm_u8)(sizeof(out->OperatorName) - 1u);
+            memcpy(out->OperatorName, tlv.Val + 5u, dlen);
+            out->OperatorName[dlen] = '\0';
+        }
+    }
+    return 1;
+}
+
+int DadaNasDecodeSignalInfo(const dm_u8 *buf, dm_u32 len, DADA_NAS_SIGNAL_INFO *out) {
+    DADA_QMI_MSG q;
+    if (!out || !DadaQmiDecode(buf, len, &q) || q.Flags != DADA_QMI_RESPONSE || q.MsgId != DADA_NAS_GET_SIGNAL_INFO) {
+        return 0;
+    }
+    memset(out, 0, sizeof(*out));
+    dm_u32 cur = 0;
+    DADA_QMI_TLV tlv;
+    while (DadaQmiTlvNext(q.Tlvs, q.TlvLen, &cur, &tlv)) {
+        if (tlv.Type == 0x02u && tlv.Len == 4u) {
+            out->QmiResult = rd16(tlv.Val);
+            out->QmiError = rd16(tlv.Val + 2);
+        } else if (tlv.Type == 0x14u && tlv.Len >= 6u) {
+            /* LTE Signal Strength: rssi(i8), rsrq(i8), rsrp(i16), snr(i16) */
+            out->HasLte = 1u;
+            out->LteRssi = (dm_i32)(signed char)tlv.Val[0];
+            out->LteRsrq = (dm_i32)(signed char)tlv.Val[1];
+            out->LteRsrp = (dm_i32)(int16_t)rd16(tlv.Val + 2);
+            out->LteSnr  = (dm_i32)(int16_t)rd16(tlv.Val + 4);
+        } else if (tlv.Type == 0x17u && tlv.Len >= 4u) {
+            /* NR5G Signal Strength: rsrp(i16), snr(i16) [, rsrq(i16)] */
+            out->HasNr5g = 1u;
+            out->Nr5gRsrp = (dm_i32)(int16_t)rd16(tlv.Val + 0);
+            out->Nr5gSnr  = (dm_i32)(int16_t)rd16(tlv.Val + 2);
+            if (tlv.Len >= 6u) out->Nr5gRsrq = (dm_i32)(int16_t)rd16(tlv.Val + 4);
+        }
+    }
+    return 1;
+}

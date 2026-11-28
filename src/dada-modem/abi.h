@@ -1,0 +1,149 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#ifndef DADA_MODEM_ABI_H
+#define DADA_MODEM_ABI_H
+
+#ifdef _KERNEL_MODE
+#include <ntddk.h>
+typedef UCHAR dm_u8;
+typedef USHORT dm_u16;
+typedef ULONG dm_u32;
+typedef LONG dm_i32;
+typedef ULONGLONG dm_u64;
+typedef LONGLONG dm_i64;
+#else
+#include <stdint.h>
+typedef uint8_t dm_u8;
+typedef uint16_t dm_u16;
+typedef uint32_t dm_u32;
+typedef int32_t dm_i32;
+typedef uint64_t dm_u64;
+typedef int64_t dm_i64;
+#endif
+
+#define DADA_MODEM_ABI_VERSION          1u
+#define DADA_MODEM_MAX_QRTR_PKT         16384u
+#define DADA_MODEM_MAX_QRTR_SERVERS     64u
+#define DADA_MODEM_MAX_RMTFS_IO         65536u
+#define DADA_MODEM_MAX_AT_BYTES         1024u
+#define DADA_MODEM_CRASH_REASON_MAX     128u
+
+/* IOCTLs served on \\.\DadaModem (\Device\DadaModem). */
+#define DADA_MODEM_SNAPSHOT_IOCTL       0x80022004u
+#define DADA_MODEM_BOOT_MPSS_IOCTL      0x80022008u
+#define DADA_MODEM_SHUTDOWN_MPSS_IOCTL  0x8002200Cu
+#define DADA_MODEM_QRTR_TX_IOCTL        0x80022010u
+#define DADA_MODEM_QRTR_RX_IOCTL        0x80022014u
+#define DADA_MODEM_RMTFS_INFO_IOCTL     0x80022018u
+#define DADA_MODEM_RMTFS_READ_IOCTL     0x8002201Cu
+#define DADA_MODEM_RMTFS_WRITE_IOCTL    0x80022020u
+#define DADA_MODEM_AT_TX_IOCTL          0x80022024u
+#define DADA_MODEM_AT_RX_IOCTL          0x80022028u
+
+typedef struct {
+    dm_u32 Service;
+    dm_u32 Instance;
+    dm_u32 Node;
+    dm_u32 Port;
+} DADA_MODEM_QRTR_SERVER;
+
+typedef struct {
+    dm_u32 Size;
+    dm_u32 Version;
+    dm_u32 MpssBooted;
+    dm_u32 MpssAlive;
+    dm_u32 DsmAssigned;
+    dm_u32 RmtfsAssigned;
+    dm_u64 RmtfsPhys;
+    dm_u32 RmtfsSize;
+    dm_u32 RmtfsVmCount;
+
+    dm_u32 SmemPartitionOff;
+    dm_u32 SmemPartitionSize;
+    dm_u32 Smp2pInValid;
+    dm_u32 Smp2pInEntries;
+    dm_u32 Smp2pSlaveBits;
+    dm_u32 Smp2pIpaBits;
+    dm_u32 Smp2pOutBits;
+
+    dm_u32 GlinkVersionReady;
+    dm_i32 LinkStatus;
+    dm_u32 IpcrtrOpen;
+    dm_u32 IpcrtrRcid;
+    dm_u32 DsOpen;
+    dm_u32 DsRcid;
+
+    dm_u32 QrtrTxPackets;
+    dm_u32 QrtrRxPackets;
+    dm_u32 QrtrRxDropped;
+    dm_u32 QrtrRxQueued;
+    dm_u32 AtTxPackets;
+    dm_u32 AtRxPackets;
+    dm_u32 AtRxQueued;
+
+    dm_u32 ServerCount;
+    DADA_MODEM_QRTR_SERVER Servers[DADA_MODEM_MAX_QRTR_SERVERS];
+    char CrashReason[DADA_MODEM_CRASH_REASON_MAX];
+} DADA_MODEM_SNAPSHOT;
+
+typedef struct {
+    dm_u32 Size;
+    dm_u32 Step;
+    dm_i32 NtStatus;
+    dm_i32 ScmRet;
+    dm_u64 ScmRes0;
+    dm_u64 ScmRes1;
+    dm_u64 ScmRes2;
+    dm_u32 WaitqSleeps;
+    dm_u32 InterruptedRetries;
+    dm_u32 DtbCrc32;
+    dm_u32 ModemCrc32;
+    dm_u32 DsmAssigned;
+    dm_u32 RmtfsAssigned;
+    dm_u64 RmtfsPhys;
+    dm_u32 RmtfsSize;
+    dm_u32 Smp2pSlaveBits;
+    dm_u32 GlinkVersionReady;
+    dm_u32 Reserved;
+} DADA_MODEM_BOOT_REPLY;
+
+typedef struct {
+    dm_u32 TimeoutMs;
+    dm_u32 Reserved;
+} DADA_MODEM_RX_REQ;
+
+typedef struct {
+    dm_u32 Bytes;
+    dm_u32 Remaining;
+    dm_u32 RxPackets;
+    dm_u32 RxDropped;
+    dm_u8 Data[DADA_MODEM_MAX_QRTR_PKT];
+} DADA_MODEM_QRTR_RX_REP;
+
+typedef struct {
+    dm_u32 Bytes;
+    dm_u32 Remaining;
+    dm_u32 RxPackets;
+    dm_u32 Reserved;
+    dm_u8 Data[DADA_MODEM_MAX_AT_BYTES];
+} DADA_MODEM_AT_RX_REP;
+
+typedef struct {
+    dm_u32 Size;
+    dm_u32 Assigned;
+    dm_u64 PhysAddr;
+    dm_u32 BufferSize;
+    dm_u32 VmCount;
+} DADA_MODEM_RMTFS_INFO;
+
+typedef struct {
+    dm_u32 Offset;
+    dm_u32 Length;
+} DADA_MODEM_RMTFS_READ_REQ;
+
+typedef struct {
+    dm_u32 Offset;
+    dm_u32 Length;
+    dm_u8 Data[1]; /* Followed by Length bytes total in the input buffer. */
+} DADA_MODEM_RMTFS_WRITE_REQ;
+
+#endif

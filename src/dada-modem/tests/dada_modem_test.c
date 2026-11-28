@@ -1,0 +1,350 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "../proto.h"
+
+/* ---------------- Fake in-memory CoW EFS + 4 MiB RMTFS shmem ---------------- */
+typedef struct {
+    dm_u8 PartModemst1[8192];
+    dm_u8 PartFsg[8192];
+    dm_u8 Shmem[65536];
+    int SyncCalls;
+} FAKE_RMTFS;
+
+static dm_u8 *fake_part(FAKE_RMTFS *f, const char *name) {
+    if (strcmp(name, "modemst1") == 0) return f->PartModemst1;
+    if (strcmp(name, "fsg") == 0) return f->PartFsg;
+    return NULL;
+}
+
+static int fake_read_part(void *ctx, const char *part, dm_u64 off, dm_u8 *dst, dm_u32 len) {
+    FAKE_RMTFS *f = (FAKE_RMTFS *)ctx;
+    dm_u8 *p = fake_part(f, part);
+    if (!p || off + len > 8192u) return 0;
+    memcpy(dst, p + off, len);
+    return 1;
+}
+
+static int fake_write_part(void *ctx, const char *part, dm_u64 off, const dm_u8 *src, dm_u32 len) {
+    FAKE_RMTFS *f = (FAKE_RMTFS *)ctx;
+    dm_u8 *p = fake_part(f, part);
+    if (!p || off + len > 8192u) return 0;
+    memcpy(p + off, src, len);
+    return 1;
+}
+
+static int fake_sync_part(void *ctx, const char *part) {
+    (void)part;
+    ((FAKE_RMTFS *)ctx)->SyncCalls++;
+    return 1;
+}
+
+static int fake_read_shmem(void *ctx, dm_u32 off, dm_u8 *dst, dm_u32 len) {
+    FAKE_RMTFS *f = (FAKE_RMTFS *)ctx;
+    if (off + len > sizeof(f->Shmem)) return 0;
+    memcpy(dst, f->Shmem + off, len);
+    return 1;
+}
+
+static int fake_write_shmem(void *ctx, dm_u32 off, const dm_u8 *src, dm_u32 len) {
+    FAKE_RMTFS *f = (FAKE_RMTFS *)ctx;
+    if (off + len > sizeof(f->Shmem)) return 0;
+    memcpy(f->Shmem + off, src, len);
+    return 1;
+}
+
+static void test_qrtr(void) {
+    dm_u8 buf[128];
+    const dm_u8 payload[5] = { 1, 2, 3, 4, 5 };
+    dm_u32 n = DadaQrtrPackV1(buf, sizeof(buf), DADA_QRTR_TYPE_DATA, 1u, 0x4010u, 0u, 0x1234u, payload, 5u);
+    assert(n == 40u); /* 32 + padded(5->8) */
+
+    DADA_QRTR_PACKET pkt;
+    assert(DadaQrtrUnpack(buf, n, &pkt) == 1);
+    assert(pkt.Version == DADA_QRTR_VER_1);
+    assert(pkt.Type == DADA_QRTR_TYPE_DATA);
+    assert(pkt.SrcNode == 1u && pkt.SrcPort == 0x4010u);
+    assert(pkt.DstNode == 0u && pkt.DstPort == 0x1234u);
+    assert(pkt.Size == 5u && memcmp(pkt.Payload, payload, 5u) == 0);
+
+    /* Truncated packet must be rejected */
+    assert(DadaQrtrUnpack(buf, 31u, &pkt) == 0);
+    assert(DadaQrtrUnpack(buf, 35u, &pkt) == 0);
+
+    /* NEW_SERVER packet */
+    dm_u32 ns = DadaQrtrPackNewServer(buf, sizeof(buf), DADA_QMI_SVC_RMTFS, 1u, 1u, DADA_MODEM_PORT_RMTFS, 0u);
+    assert(ns == 52u);
+    assert(DadaQrtrUnpack(buf, ns, &pkt) == 1);
+    assert(pkt.Type == DADA_QRTR_TYPE_NEW_SERVER && pkt.Size == 20u);
+
+    /* QRTR v2 packet */
+    dm_u8 v2[20] = { 3, DADA_QRTR_TYPE_DATA, 1, 0, 4, 0, 0, 0, 0, 0, 0x10, 0x40, 1, 0, 0xFF, 0xFF, 0xAA, 0xBB, 0xCC, 0xDD };
+    assert(DadaQrtrUnpack(v2, sizeof(v2), &pkt) == 1);
+    assert(pkt.Version == DADA_QRTR_VER_2 && pkt.ConfirmRx == 1u);
+    assert(pkt.SrcPort == 0x4010u && pkt.DstPort == DADA_QRTR_PORT_CTRL);
+    assert(pkt.Size == 4u && pkt.Payload[0] == 0xAAu);
+}
+
+static void test_rmtfs(void) {
+    assert(strcmp(DadaRmtfsMapPath("/boot/modem_fs1"), "modemst1") == 0);
+    assert(strcmp(DadaRmtfsMapPath("/boot/modem_fs2"), "modemst2") == 0);
+    assert(strcmp(DadaRmtfsMapPath("/boot/modem_fsg"), "fsg") == 0);
+    assert(strcmp(DadaRmtfsMapPath("/boot/modem_fsc"), "fsc") == 0);
+    assert(DadaRmtfsMapPath("/boot/../etc/passwd") == NULL);
+    assert(DadaRmtfsMapPath("/dev/block/sde7") == NULL);
+
+    FAKE_RMTFS fake;
+    memset(&fake, 0, sizeof(fake));
+    memset(fake.PartModemst1 + 1024, 0x5Au, 1024);
+
+    DADA_RMTFS_OPS ops = { fake_read_part, fake_write_part, fake_sync_part, fake_read_shmem, fake_write_shmem };
+    DADA_RMTFS_SERVER srv;
+    DadaRmtfsInit(&srv, 0x90000000ULL, sizeof(fake.Shmem), &ops, &fake);
+
+    dm_u8 req[128], resp[128];
+    dm_u32 rlen;
+    DADA_QMI_MSG q;
+    DADA_QMI_TLV tlv;
+
+    /* 1. Reject traversal OPEN */
+    dm_u32 p = DadaQmiBegin(req, sizeof(req), DADA_QMI_REQUEST, 1u, DADA_RMTFS_OPEN);
+    p = DadaQmiAddTlv(req, sizeof(req), p, 0x01u, "/boot/../modem_fs1", 18u);
+    DadaQmiFinish(req, p);
+    rlen = DadaRmtfsHandleQmi(&srv, req, p, resp, sizeof(resp));
+    assert(rlen > 0 && DadaQmiDecode(resp, rlen, &q));
+    dm_u32 cur = 0;
+    assert(DadaQmiTlvNext(q.Tlvs, q.TlvLen, &cur, &tlv) && tlv.Type == 0x02u && tlv.Val[0] == 1u);
+
+    /* 2. Valid OPEN /boot/modem_fs1 */
+    p = DadaQmiBegin(req, sizeof(req), DADA_QMI_REQUEST, 2u, DADA_RMTFS_OPEN);
+    p = DadaQmiAddTlv(req, sizeof(req), p, 0x01u, "/boot/modem_fs1", 15u);
+    DadaQmiFinish(req, p);
+    rlen = DadaRmtfsHandleQmi(&srv, req, p, resp, sizeof(resp));
+    assert(rlen > 0 && DadaQmiDecode(resp, rlen, &q));
+    dm_u32 caller_id = 0;
+    cur = 0;
+    while (DadaQmiTlvNext(q.Tlvs, q.TlvLen, &cur, &tlv)) {
+        if (tlv.Type == 0x02u) assert(tlv.Val[0] == 0u);
+        if (tlv.Type == 0x10u) caller_id = (dm_u32)tlv.Val[0] | ((dm_u32)tlv.Val[1] << 8);
+    }
+    assert(caller_id == 1u);
+
+    /* 3. ALLOC_BUFF */
+    p = DadaQmiBegin(req, sizeof(req), DADA_QMI_REQUEST, 3u, DADA_RMTFS_ALLOC_BUFF);
+    dm_u8 cid_le[4] = { 1, 0, 0, 0 };
+    dm_u8 sz_le[4] = { 0, 0x10, 0, 0 }; /* 4096 */
+    p = DadaQmiAddTlv(req, sizeof(req), p, 0x01u, cid_le, 4u);
+    p = DadaQmiAddTlv(req, sizeof(req), p, 0x02u, sz_le, 4u);
+    DadaQmiFinish(req, p);
+    rlen = DadaRmtfsHandleQmi(&srv, req, p, resp, sizeof(resp));
+    assert(rlen > 0 && DadaQmiDecode(resp, rlen, &q));
+    int saw_addr = 0;
+    cur = 0;
+    while (DadaQmiTlvNext(q.Tlvs, q.TlvLen, &cur, &tlv)) {
+        if (tlv.Type == 0x10u && tlv.Len == 8u) {
+            dm_u64 a = (dm_u64)tlv.Val[0] | ((dm_u64)tlv.Val[1] << 8) | ((dm_u64)tlv.Val[2] << 16) | ((dm_u64)tlv.Val[3] << 24);
+            assert(a == 0x90000000ULL);
+            saw_addr = 1;
+        }
+    }
+    assert(saw_addr);
+
+    /* 4. RW_IOVEC read 2 sectors at sector 2 (offset 1024) into shmem offset 512 */
+    p = DadaQmiBegin(req, sizeof(req), DADA_QMI_REQUEST, 4u, DADA_RMTFS_RW_IOVEC);
+    dm_u8 dir = 0u;
+    dm_u8 iov[1 + 12] = { 1,  2, 0, 0, 0,  0, 2, 0, 0,  2, 0, 0, 0 };
+    p = DadaQmiAddTlv(req, sizeof(req), p, 0x01u, cid_le, 4u);
+    p = DadaQmiAddTlv(req, sizeof(req), p, 0x02u, &dir, 1u);
+    p = DadaQmiAddTlv(req, sizeof(req), p, 0x03u, iov, sizeof(iov));
+    DadaQmiFinish(req, p);
+    rlen = DadaRmtfsHandleQmi(&srv, req, p, resp, sizeof(resp));
+    assert(rlen > 0 && srv.ReadSectors == 2u);
+    assert(fake.Shmem[512] == 0x5Au && fake.Shmem[1535] == 0x5Au);
+
+    /* 5. RW_IOVEC write 1 sector from shmem offset 0 -> sector 0 with force_sync */
+    memset(fake.Shmem, 0xA5u, 512);
+    p = DadaQmiBegin(req, sizeof(req), DADA_QMI_REQUEST, 5u, DADA_RMTFS_RW_IOVEC);
+    dir = 1u;
+    dm_u8 fsync = 1u;
+    dm_u8 iov_w[1 + 12] = { 1,  0, 0, 0, 0,  0, 0, 0, 0,  1, 0, 0, 0 };
+    p = DadaQmiAddTlv(req, sizeof(req), p, 0x01u, cid_le, 4u);
+    p = DadaQmiAddTlv(req, sizeof(req), p, 0x02u, &dir, 1u);
+    p = DadaQmiAddTlv(req, sizeof(req), p, 0x03u, iov_w, sizeof(iov_w));
+    p = DadaQmiAddTlv(req, sizeof(req), p, 0x04u, &fsync, 1u);
+    DadaQmiFinish(req, p);
+    rlen = DadaRmtfsHandleQmi(&srv, req, p, resp, sizeof(resp));
+    assert(rlen > 0 && srv.WriteSectors == 1u && fake.SyncCalls == 1);
+    assert(fake.PartModemst1[0] == 0xA5u && fake.PartModemst1[511] == 0xA5u);
+
+    /* 6. Out-of-bounds shmem offset rejected cleanly */
+    p = DadaQmiBegin(req, sizeof(req), DADA_QMI_REQUEST, 6u, DADA_RMTFS_RW_IOVEC);
+    dm_u8 iov_oob[1 + 12] = { 1,  0, 0, 0, 0,  0xFF, 0xFF, 0x00, 0x00,  2, 0, 0, 0 };
+    p = DadaQmiAddTlv(req, sizeof(req), p, 0x01u, cid_le, 4u);
+    p = DadaQmiAddTlv(req, sizeof(req), p, 0x02u, &dir, 1u);
+    p = DadaQmiAddTlv(req, sizeof(req), p, 0x03u, iov_oob, sizeof(iov_oob));
+    DadaQmiFinish(req, p);
+    rlen = DadaRmtfsHandleQmi(&srv, req, p, resp, sizeof(resp));
+    assert(rlen > 0 && DadaQmiDecode(resp, rlen, &q));
+    cur = 0;
+    assert(DadaQmiTlvNext(q.Tlvs, q.TlvLen, &cur, &tlv) && tlv.Type == 0x02u && tlv.Val[0] == 1u);
+}
+
+static void test_pdmap(void) {
+    static const char kJson[] =
+        "{\n"
+        "  \"sr_version\": { \"major\": 1, \"minor\": 1, \"patch\": 1 },\n"
+        "  \"sr_domain\": {\n"
+        "    \"soc\": \"msm\", \"domain\": \"modem\", \"subdomain\": \"root_pd\",\n"
+        "    \"qmi-instance-id\": 0, \"service_data_valid\": 1, \"service_data\": 42\n"
+        "  },\n"
+        "  \"sr_service\": [\n"
+        "    { \"provider\": \"tms\", \"service\": \"servreg\" },\n"
+        "    { \"provider\": \"wlan\", \"service\": \"fw\" }\n"
+        "  ]\n"
+        "}\n";
+    DADA_PDMAP_DB db;
+    DadaPdMapInit(&db);
+    assert(DadaPdMapLoadJson(&db, kJson, (dm_u32)strlen(kJson)) == 1);
+    assert(db.DomainCount == 1u && db.ServiceCount == 2u);
+    assert(strcmp(db.Domains[0].Name, "msm/modem/root_pd") == 0);
+    assert(db.Domains[0].ServiceData == 42u);
+
+    dm_u8 req[128], resp[512];
+    dm_u32 p = DadaQmiBegin(req, sizeof(req), DADA_QMI_REQUEST, 10u, DADA_SERVREG_GET_DOMAIN_LIST);
+    p = DadaQmiAddTlv(req, sizeof(req), p, 0x01u, "tms/servreg", 11u);
+    DadaQmiFinish(req, p);
+    dm_u32 rlen = DadaPdMapHandleQmi(&db, req, p, resp, sizeof(resp));
+    assert(rlen > 0);
+    DADA_QMI_MSG q;
+    assert(DadaQmiDecode(resp, rlen, &q));
+    int saw_list = 0;
+    dm_u32 cur = 0;
+    DADA_QMI_TLV tlv;
+    while (DadaQmiTlvNext(q.Tlvs, q.TlvLen, &cur, &tlv)) {
+        if (tlv.Type == 0x12u) {
+            assert(tlv.Val[0] == 1u);
+            assert(tlv.Val[1] == 17u);
+            assert(memcmp(tlv.Val + 2, "msm/modem/root_pd", 17u) == 0);
+            saw_list = 1;
+        }
+    }
+    assert(saw_list);
+}
+
+static int fake_tftp_stat(void *ctx, const DADA_TQFTP_PATH *p, dm_u32 *sz) {
+    (void)ctx;
+    if (p->Domain == DADA_TQFTP_DOMAIN_RO && strcmp(p->RelPath, "vendor/mbn/mcfg.mbn") == 0) {
+        *sz = 10u;
+        return 1;
+    }
+    return 0;
+}
+
+static int fake_tftp_read(void *ctx, const DADA_TQFTP_PATH *p, dm_u32 off, dm_u8 *dst, dm_u32 len, dm_u32 *got) {
+    (void)ctx; (void)p;
+    static const char kData[10] = "0123456789";
+    if (off >= 10u) { *got = 0; return 1; }
+    dm_u32 n = (10u - off < len) ? (10u - off) : len;
+    memcpy(dst, kData + off, n);
+    *got = n;
+    return 1;
+}
+
+static void test_tqftp(void) {
+    DADA_TQFTP_PATH tp;
+    assert(DadaTqftpResolvePath("/readonly/vendor/mbn/mcfg.mbn", 0, &tp) == 1);
+    assert(tp.Domain == DADA_TQFTP_DOMAIN_RO && strcmp(tp.RelPath, "vendor/mbn/mcfg.mbn") == 0);
+    assert(DadaTqftpResolvePath("/readonly/vendor/mbn/mcfg.mbn", 1, &tp) == 0);
+    assert(DadaTqftpResolvePath("/readonly/../../windows/system32", 0, &tp) == 0);
+    assert(DadaTqftpResolvePath("C:\\Windows\\win.ini", 0, &tp) == 0);
+
+    DADA_TQFTP_SESSION sess;
+    memset(&sess, 0, sizeof(sess));
+    DADA_TQFTP_OPS ops = { fake_tftp_stat, fake_tftp_read };
+
+    /* RRQ with blksize=8, tsize=0 */
+    dm_u8 rrq[] = {
+        0, 1,
+        '/', 'r', 'e', 'a', 'd', 'o', 'n', 'l', 'y', '/', 'v', 'e', 'n', 'd', 'o', 'r', '/', 'm', 'b', 'n', '/', 'm', 'c', 'f', 'g', '.', 'm', 'b', 'n', 0,
+        'o', 'c', 't', 'e', 't', 0,
+        'b', 'l', 'k', 's', 'i', 'z', 'e', 0, '8', 0,
+        't', 's', 'i', 'z', 'e', 0, '0', 0
+    };
+    dm_u8 resp[128];
+    dm_u32 rlen = DadaTqftpHandlePacket(&sess, &ops, NULL, 0u, 99u, rrq, sizeof(rrq), resp, sizeof(resp));
+    assert(rlen > 4u && resp[0] == 0 && resp[1] == DADA_TFTP_OP_OACK);
+
+    /* ACK block 0 -> DATA block 1 (8 bytes "01234567") */
+    dm_u8 ack0[4] = { 0, 4, 0, 0 };
+    rlen = DadaTqftpHandlePacket(&sess, &ops, NULL, 0u, 99u, ack0, sizeof(ack0), resp, sizeof(resp));
+    assert(rlen == 12u && resp[1] == DADA_TFTP_OP_DATA && resp[3] == 1u && memcmp(resp + 4, "01234567", 8u) == 0);
+
+    /* ACK block 1 -> DATA block 2 (2 bytes "89"), ends session */
+    dm_u8 ack1[4] = { 0, 4, 0, 1 };
+    rlen = DadaTqftpHandlePacket(&sess, &ops, NULL, 0u, 99u, ack1, sizeof(ack1), resp, sizeof(resp));
+    assert(rlen == 6u && resp[1] == DADA_TFTP_OP_DATA && resp[3] == 2u && memcmp(resp + 4, "89", 2u) == 0);
+    assert(sess.Active == 0);
+}
+
+static void test_qmi_clients(void) {
+    dm_u8 buf[256];
+
+    /* DMS GetRev response */
+    dm_u32 p = DadaQmiBegin(buf, sizeof(buf), DADA_QMI_RESPONSE, 1u, DADA_DMS_GET_REV);
+    p = DadaQmiAddResult(buf, sizeof(buf), p, 0u, 0u);
+    p = DadaQmiAddTlv(buf, sizeof(buf), p, 0x01u, "MPSS.DE.7.0-CN", 14u);
+    DadaQmiFinish(buf, p);
+    DADA_DMS_INFO dms;
+    assert(DadaDmsDecodeStringResp(buf, p, DADA_DMS_GET_REV, &dms) == 1);
+    assert(dms.QmiResult == 0u && strcmp(dms.Text, "MPSS.DE.7.0-CN") == 0);
+
+    /* UIM GetCardStatus response (1 slot present, USIM app) */
+    p = DadaQmiBegin(buf, sizeof(buf), DADA_QMI_RESPONSE, 2u, DADA_UIM_GET_CARD_STATUS);
+    p = DadaQmiAddResult(buf, sizeof(buf), p, 0u, 0u);
+    dm_u8 uim_tlv[8 + 1 + 6 + 7 + 2 + 7] = {
+        0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, /* indices */
+        1,                                        /* num_slot = 1 */
+        1, 2, 3, 10, 0, 1,                        /* card_state=1 (Present), upin=2, num_app=1 */
+        2, 7, 0, 0, 0, 0, 2,                      /* app_type=2 (USIM), aid_len=2 */
+        0xA0, 0x00,                               /* AID */
+        0, 2, 3, 10, 0, 0, 0                      /* pin fields */
+    };
+    p = DadaQmiAddTlv(buf, sizeof(buf), p, 0x10u, uim_tlv, sizeof(uim_tlv));
+    DadaQmiFinish(buf, p);
+    DADA_UIM_CARD_STATUS uim;
+    assert(DadaUimDecodeCardStatus(buf, p, &uim) == 1);
+    assert(uim.SlotCount == 1u && uim.CardState[0] == 1u && uim.PrimaryAppType[0] == 2u);
+
+    /* NAS ServingSystem + SignalInfo */
+    p = DadaQmiBegin(buf, sizeof(buf), DADA_QMI_RESPONSE, 3u, DADA_NAS_GET_SERVING_SYSTEM);
+    p = DadaQmiAddResult(buf, sizeof(buf), p, 0u, 0u);
+    dm_u8 ss_tlv[6] = { 1, 1, 1, 2, 1, 12 }; /* Registered, CS+PS, NR5G(12) */
+    dm_u8 plmn_tlv[15] = { 0xCC, 0x01, 0x00, 0x00, 10, 'C','h','i','n','a','M','o','b','i','l' }; /* MCC 460, MNC 0 */
+    p = DadaQmiAddTlv(buf, sizeof(buf), p, 0x01u, ss_tlv, sizeof(ss_tlv));
+    p = DadaQmiAddTlv(buf, sizeof(buf), p, 0x12u, plmn_tlv, sizeof(plmn_tlv));
+    DadaQmiFinish(buf, p);
+    DADA_NAS_SERVING_SYSTEM ss;
+    assert(DadaNasDecodeServingSystem(buf, p, &ss) == 1);
+    assert(ss.RegState == 1u && ss.Mcc == 460u && ss.Mnc == 0u && ss.RadioIf[0] == 12u);
+    assert(strcmp(ss.OperatorName, "ChinaMobil") == 0);
+
+    p = DadaQmiBegin(buf, sizeof(buf), DADA_QMI_RESPONSE, 4u, DADA_NAS_GET_SIGNAL_INFO);
+    p = DadaQmiAddResult(buf, sizeof(buf), p, 0u, 0u);
+    dm_u8 nr_tlv[6] = { 0xA6, 0xFF, 0x96, 0x00, 0xF5, 0xFF }; /* RSRP=-90, SNR=150, RSRQ=-11 */
+    p = DadaQmiAddTlv(buf, sizeof(buf), p, 0x17u, nr_tlv, sizeof(nr_tlv));
+    DadaQmiFinish(buf, p);
+    DADA_NAS_SIGNAL_INFO sig;
+    assert(DadaNasDecodeSignalInfo(buf, p, &sig) == 1);
+    assert(sig.HasNr5g == 1u && sig.Nr5gRsrp == -90 && sig.Nr5gSnr == 150 && sig.Nr5gRsrq == -11);
+}
+
+int main(void) {
+    test_qrtr();
+    test_rmtfs();
+    test_pdmap();
+    test_tqftp();
+    test_qmi_clients();
+    printf("dada_modem host tests passed (QRTR, RMTFS, PD-Mapper, TQFTP, DMS/UIM/NAS)\n");
+    return 0;
+}

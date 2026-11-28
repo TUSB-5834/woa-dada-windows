@@ -1,0 +1,224 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/*
+ * KMDF 1.33 function driver for ROOT\DADAMODEM (Xiaomi 15 MPSS control transport).
+ */
+#include "modem.h"
+
+DRIVER_INITIALIZE DriverEntry;
+DRIVER_INITIALIZE DadaModemEntry;
+DRIVER_INITIALIZE FxDriverEntry;
+void __security_init_cookie(void);
+
+typedef struct {
+    ULONG Active;
+} MODEM_DEVICE_CONTEXT;
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(MODEM_DEVICE_CONTEXT, ModemContext);
+
+static VOID ModemIoControl(WDFQUEUE queue, WDFREQUEST request, size_t out_len, size_t in_len, ULONG code) {
+    UNREFERENCED_PARAMETER(queue);
+    NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
+    size_t info = 0;
+
+    switch (code) {
+    case DADA_MODEM_SNAPSHOT_IOCTL: {
+        DADA_MODEM_SNAPSHOT *out_buf = NULL;
+        status = WdfRequestRetrieveOutputBuffer(request, sizeof(*out_buf), (PVOID *)&out_buf, NULL);
+        if (NT_SUCCESS(status)) {
+            DadaModemFillSnapshot(out_buf);
+            info = sizeof(*out_buf);
+        }
+        break;
+    }
+    case DADA_MODEM_BOOT_MPSS_IOCTL: {
+        DADA_MODEM_BOOT_REPLY *out_buf = NULL;
+        status = WdfRequestRetrieveOutputBuffer(request, sizeof(*out_buf), (PVOID *)&out_buf, NULL);
+        if (NT_SUCCESS(status)) {
+            (VOID)DadaMpssBootFromWindows(out_buf);
+            info = sizeof(*out_buf);
+            status = STATUS_SUCCESS; /* Return structured Step/NtStatus/ScmRet to caller */
+        }
+        break;
+    }
+    case DADA_MODEM_SHUTDOWN_MPSS_IOCTL: {
+        DADA_MODEM_BOOT_REPLY *out_buf = NULL;
+        status = WdfRequestRetrieveOutputBuffer(request, sizeof(*out_buf), (PVOID *)&out_buf, NULL);
+        if (NT_SUCCESS(status)) {
+            (VOID)DadaMpssShutdownFromWindows(out_buf);
+            info = sizeof(*out_buf);
+            status = STATUS_SUCCESS;
+        }
+        break;
+    }
+    case DADA_MODEM_QRTR_TX_IOCTL: {
+        UCHAR *in_buf = NULL;
+        if (in_len == 0 || in_len > DADA_MODEM_MAX_QRTR_PKT) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        status = WdfRequestRetrieveInputBuffer(request, in_len, (PVOID *)&in_buf, NULL);
+        if (NT_SUCCESS(status)) {
+            status = DadaModemQrtrSend(in_buf, (ULONG)in_len);
+            if (NT_SUCCESS(status)) info = in_len;
+        }
+        break;
+    }
+    case DADA_MODEM_QRTR_RX_IOCTL: {
+        DADA_MODEM_RX_REQ *req = NULL;
+        DADA_MODEM_QRTR_RX_REP *rep = NULL;
+        ULONG timeout_ms = 250u;
+        if (in_len >= sizeof(*req) && NT_SUCCESS(WdfRequestRetrieveInputBuffer(request, sizeof(*req), (PVOID *)&req, NULL))) {
+            timeout_ms = req->TimeoutMs;
+        }
+        status = WdfRequestRetrieveOutputBuffer(request, sizeof(*rep), (PVOID *)&rep, NULL);
+        if (NT_SUCCESS(status)) {
+            status = DadaModemQrtrRecv(timeout_ms, rep);
+            if (NT_SUCCESS(status)) info = sizeof(*rep);
+        }
+        break;
+    }
+    case DADA_MODEM_RMTFS_INFO_IOCTL: {
+        DADA_MODEM_RMTFS_INFO *out_buf = NULL;
+        status = WdfRequestRetrieveOutputBuffer(request, sizeof(*out_buf), (PVOID *)&out_buf, NULL);
+        if (NT_SUCCESS(status)) {
+            DadaMpssGetRmtfsInfo(out_buf);
+            info = sizeof(*out_buf);
+        }
+        break;
+    }
+    case DADA_MODEM_RMTFS_READ_IOCTL: {
+        DADA_MODEM_RMTFS_READ_REQ *req = NULL;
+        UCHAR *out_buf = NULL;
+        status = WdfRequestRetrieveInputBuffer(request, sizeof(*req), (PVOID *)&req, NULL);
+        if (NT_SUCCESS(status)) {
+            if (req->Length == 0 || req->Length > DADA_MODEM_MAX_RMTFS_IO || out_len < req->Length) {
+                status = STATUS_INVALID_PARAMETER;
+            } else {
+                status = WdfRequestRetrieveOutputBuffer(request, req->Length, (PVOID *)&out_buf, NULL);
+                if (NT_SUCCESS(status)) {
+                    status = DadaMpssRmtfsRead(req->Offset, out_buf, req->Length);
+                    if (NT_SUCCESS(status)) info = req->Length;
+                }
+            }
+        }
+        break;
+    }
+    case DADA_MODEM_RMTFS_WRITE_IOCTL: {
+        DADA_MODEM_RMTFS_WRITE_REQ *req = NULL;
+        size_t hdr_off = FIELD_OFFSET(DADA_MODEM_RMTFS_WRITE_REQ, Data);
+        if (in_len <= hdr_off) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        status = WdfRequestRetrieveInputBuffer(request, in_len, (PVOID *)&req, NULL);
+        if (NT_SUCCESS(status)) {
+            if (req->Length == 0 || req->Length > DADA_MODEM_MAX_RMTFS_IO ||
+                in_len - hdr_off < req->Length) {
+                status = STATUS_INVALID_PARAMETER;
+            } else {
+                status = DadaMpssRmtfsWrite(req->Offset, req->Data, req->Length);
+                if (NT_SUCCESS(status)) info = req->Length;
+            }
+        }
+        break;
+    }
+    case DADA_MODEM_AT_TX_IOCTL: {
+        UCHAR *in_buf = NULL;
+        if (in_len == 0 || in_len > DADA_MODEM_MAX_AT_BYTES) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        status = WdfRequestRetrieveInputBuffer(request, in_len, (PVOID *)&in_buf, NULL);
+        if (NT_SUCCESS(status)) {
+            status = DadaModemAtSend(in_buf, (ULONG)in_len);
+            if (NT_SUCCESS(status)) info = in_len;
+        }
+        break;
+    }
+    case DADA_MODEM_AT_RX_IOCTL: {
+        DADA_MODEM_RX_REQ *req = NULL;
+        DADA_MODEM_AT_RX_REP *rep = NULL;
+        ULONG timeout_ms = 250u;
+        if (in_len >= sizeof(*req) && NT_SUCCESS(WdfRequestRetrieveInputBuffer(request, sizeof(*req), (PVOID *)&req, NULL))) {
+            timeout_ms = req->TimeoutMs;
+        }
+        status = WdfRequestRetrieveOutputBuffer(request, sizeof(*rep), (PVOID *)&rep, NULL);
+        if (NT_SUCCESS(status)) {
+            status = DadaModemAtRecv(timeout_ms, rep);
+            if (NT_SUCCESS(status)) info = sizeof(*rep);
+        }
+        break;
+    }
+    default:
+        status = STATUS_INVALID_DEVICE_REQUEST;
+        break;
+    }
+
+    WdfRequestCompleteWithInformation(request, status, info);
+}
+
+static NTSTATUS ModemD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
+    UNREFERENCED_PARAMETER(previous);
+    MODEM_DEVICE_CONTEXT *ctx = ModemContext(device);
+    NTSTATUS st = DadaModemTransportStart();
+    if (NT_SUCCESS(st)) ctx->Active = 1u;
+    return st;
+}
+
+static NTSTATUS ModemD0Exit(WDFDEVICE device, WDF_POWER_DEVICE_STATE target) {
+    UNREFERENCED_PARAMETER(target);
+    MODEM_DEVICE_CONTEXT *ctx = ModemContext(device);
+    ctx->Active = 0u;
+    DadaModemTransportStop();
+    return STATUS_SUCCESS;
+}
+
+static VOID ModemCleanup(WDFOBJECT object) {
+    UNREFERENCED_PARAMETER(object);
+    DadaModemTransportStop();
+    DadaMpssCleanup();
+}
+
+static NTSTATUS ModemDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init) {
+    UNREFERENCED_PARAMETER(driver);
+    DECLARE_CONST_UNICODE_STRING(dev_name, L"\\Device\\DadaModem");
+    DECLARE_CONST_UNICODE_STRING(sym_name, L"\\DosDevices\\DadaModem");
+
+    NTSTATUS st = WdfDeviceInitAssignName(init, &dev_name);
+    if (!NT_SUCCESS(st)) return st;
+
+    WDF_PNPPOWER_EVENT_CALLBACKS pnp;
+    WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
+    pnp.EvtDeviceD0Entry = ModemD0Entry;
+    pnp.EvtDeviceD0Exit = ModemD0Exit;
+    WdfDeviceInitSetPnpPowerEventCallbacks(init, &pnp);
+
+    WDF_OBJECT_ATTRIBUTES attrs;
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, MODEM_DEVICE_CONTEXT);
+    attrs.ExecutionLevel = WdfExecutionLevelPassive;
+    attrs.EvtCleanupCallback = ModemCleanup;
+
+    WDFDEVICE device = NULL;
+    st = WdfDeviceCreate(&init, &attrs, &device);
+    if (!NT_SUCCESS(st)) return st;
+
+    st = WdfDeviceCreateSymbolicLink(device, &sym_name);
+    if (!NT_SUCCESS(st)) return st;
+
+    WDF_IO_QUEUE_CONFIG qcfg;
+    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qcfg, WdfIoQueueDispatchParallel);
+    qcfg.PowerManaged = WdfFalse;
+    qcfg.EvtIoDeviceControl = ModemIoControl;
+    return WdfIoQueueCreate(device, &qcfg, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
+}
+
+NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path) {
+    WDF_DRIVER_CONFIG config;
+    WDF_DRIVER_CONFIG_INIT(&config, ModemDeviceAdd);
+    config.DriverPoolTag = 'MdaD';
+    return WdfDriverCreate(driver, path, WDF_NO_OBJECT_ATTRIBUTES, &config, WDF_NO_HANDLE);
+}
+
+NTSTATUS DadaModemEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path) {
+    __security_init_cookie();
+    return FxDriverEntry(driver, path);
+}
