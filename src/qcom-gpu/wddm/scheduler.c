@@ -599,7 +599,9 @@ VOID A830Worker(PVOID context) {
             A830FinishJob(job,TRUE);
             A830RecycleJob(a,CONTAINING_RECORD(entry,A830_JOB,Entry));
             if(a->Stopping || a->Failed)break;
+#ifndef DADA_RENDER_ONLY
             if(!dpu && a->VsyncEnabled && KeQueryInterruptTime()>=nextVsync)break;
+#endif
         }
         InterlockedExchange(&a->WorkerBusy,0);
     }
