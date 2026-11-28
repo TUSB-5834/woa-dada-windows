@@ -279,8 +279,9 @@ public:
     ) override {
         if (mMdl || !req || count > 2 || req > 1024 * 1024) return STATUS_INVALID_PARAMETER;
         ULONG unit = DADA_AUDIO_PERIOD_BYTES * 2u;
+        ULONG min_sz = (DADA_AUDIO_PCM_BUFFERS + 1u) * unit;
         ULONG sz = ((req + unit - 1u) / unit) * unit;
-        if (sz <= 2u * unit) sz = 3u * unit;
+        if (sz < min_sz) sz = min_sz;
         PHYSICAL_ADDRESS high;
         high.QuadPart = MAXLONGLONG;
         mMdl = mPort->AllocatePagesForMdl(high, sz);
@@ -315,7 +316,7 @@ public:
     }
     STDMETHODIMP_(VOID) GetHWLatency(PKSRTAUDIO_HWLATENCY lat) override {
         RtlZeroMemory(lat, sizeof(*lat));
-        lat->FifoSize = mCapture ? 0u : 2u * DADA_AUDIO_PERIOD_BYTES;
+        lat->FifoSize = mCapture ? 0u : DADA_AUDIO_PCM_BUFFERS * DADA_AUDIO_PERIOD_BYTES;
     }
     STDMETHODIMP GetPositionRegister(PKSRTAUDIO_HWREGISTER reg) override {
         UNREFERENCED_PARAMETER(reg);

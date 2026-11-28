@@ -531,7 +531,11 @@ out:
 }
 
 /* Must be called ONLY after Secondary MI2S SD1 BCLK (1.536 MHz) & WS (48 kHz) are actively toggling. */
-NTSTATUS DadaCs35l43StartStream(PDADA_AUDIO_DEV dev) {
+NTSTATUS DadaCs35l43StartStream(
+    PDADA_AUDIO_DEV dev,
+    VOID (*service_cb)(PDADA_AUDIO_DEV, PVOID),
+    PVOID service_ctx
+) {
     KeWaitForSingleObject(&dev->I2cLock, Executive, KernelMode, FALSE, NULL);
     if (!dev->AmpsProbed) {
         KeReleaseMutex(&dev->I2cLock, FALSE);
@@ -541,6 +545,7 @@ NTSTATUS DadaCs35l43StartStream(PDADA_AUDIO_DEV dev) {
     NTSTATUS status = STATUS_SUCCESS;
     for (ULONG i = 0; i < 2u; i++) {
         UCHAR addr = kAmpAddrs[i];
+        if (service_cb) service_cb(dev, service_ctx);
 
         /* 1. PLL config for 1.536 MHz BCLK (clk_id = 0 BCLK, extclk_cfg = 0x1B) */
         status = Cs35l43UpdateBitsLocked(dev, addr, CS35L43_REG_REFCLK_INPUT, 0x00000800u, 0x00000800u);
@@ -588,6 +593,7 @@ NTSTATUS DadaCs35l43StartStream(PDADA_AUDIO_DEV dev) {
         if (!NT_SUCCESS(status)) goto fail;
     }
 
+    if (service_cb) service_cb(dev, service_ctx);
     for (ULONG i = 0; i < 2u; i++) {
         UCHAR addr = kAmpAddrs[i];
         (VOID)Cs35l43WriteLocked(dev, addr, CS35L43_REG_IRQ1_EINT_1, 0xFFFFFFFFu);
@@ -603,8 +609,9 @@ NTSTATUS DadaCs35l43StartStream(PDADA_AUDIO_DEV dev) {
     }
 
     /* Wait 5 ms after GLOBAL_ENABLES=1 + MEM_RDY, re-assert volatile DACPCM1_INPUT / ASP_ENABLES1 / gain,
-     * then wait 15 ms and read back live STS1, STS2, EINT1, GLOBAL_STATUS, and DACPCM1_INPUT. */
+     * then wait 15 ms (pumping ADSP every 5 ms to prevent startup underrun) and read back live status. */
     DadaSleepMs(5);
+    if (service_cb) service_cb(dev, service_ctx);
     for (ULONG i = 0; i < 2u; i++) {
         UCHAR addr = kAmpAddrs[i];
         ULONG rx_src = (i == 0u) ? 0x08u : 0x09u;
@@ -612,7 +619,10 @@ NTSTATUS DadaCs35l43StartStream(PDADA_AUDIO_DEV dev) {
         (VOID)Cs35l43WriteLocked(dev, addr, CS35L43_REG_DACPCM1_INPUT, rx_src);
         (VOID)Cs35l43WriteLocked(dev, addr, CS35L43_REG_ASP_ENABLES1, rx_en);
     }
-    DadaSleepMs(15);
+    for (ULONG slice = 0; slice < 3u; slice++) {
+        DadaSleepMs(5);
+        if (service_cb) service_cb(dev, service_ctx);
+    }
     for (ULONG i = 0; i < 2u; i++) {
         UCHAR addr = kAmpAddrs[i];
         (VOID)Cs35l43ReadLocked(dev, addr, CS35L43_REG_IRQ1_STS_1, &dev->AmpStatus1[i]);
@@ -621,6 +631,7 @@ NTSTATUS DadaCs35l43StartStream(PDADA_AUDIO_DEV dev) {
         (VOID)Cs35l43ReadLocked(dev, addr, CS35L43_REG_GLOBAL_STATUS, &dev->AmpGlobalSts[i]);
         (VOID)Cs35l43ReadLocked(dev, addr, CS35L43_REG_DACPCM1_INPUT, &dev->AmpDacIn[i]);
     }
+    if (service_cb) service_cb(dev, service_ctx);
 
     dev->AmpsActive = TRUE;
     KeReleaseMutex(&dev->I2cLock, FALSE);

@@ -99,17 +99,39 @@ da_i32 DadaAudioDbToGainQ30(da_i32 db_q16) {
     return (da_i32)gain;
 }
 
-void DadaAudioScalePcm16(da_u8 *pcm_le, da_u32 bytes, const da_i32 gains_q30[2]) {
+void DadaAudioScalePcm16WithPeaks(
+    da_u8 *pcm_le,
+    da_u32 bytes,
+    const da_i32 gains_q30[2],
+    da_u32 *raw_peak_out,
+    da_u32 *scaled_peak_out
+) {
+    da_u32 raw_pk = 0u, scl_pk = 0u;
     for (da_u32 i = 0; i + 4u <= bytes; i += 4u) {
         for (da_u32 ch = 0; ch < 2u; ch++) {
             da_u32 off = i + ch * 2u;
             da_i32 sample = (da_i32)(da_i16)((da_u16)pcm_le[off] | ((da_u16)pcm_le[off + 1u] << 8));
-            da_i64 scaled = ((da_i64)sample * (da_i64)gains_q30[ch]) / (da_i64)DADA_GAIN_UNITY;
+            da_u32 raw_abs = (da_u32)(sample < 0 ? -sample : sample);
+            if (raw_abs > raw_pk) raw_pk = raw_abs;
+
+            da_i64 prod = (da_i64)sample * (da_i64)gains_q30[ch];
+            da_i64 scaled = (prod >= 0LL)
+                ? (da_i64)((da_u64)prod >> 30)
+                : -(da_i64)((da_u64)(-prod) >> 30);
             if (scaled > 32767LL) scaled = 32767LL;
             if (scaled < -32768LL) scaled = -32768LL;
-            wr_u16(pcm_le + off, (da_u16)(da_i16)scaled);
+            da_i32 out_s = (da_i32)scaled;
+            da_u32 scl_abs = (da_u32)(out_s < 0 ? -out_s : out_s);
+            if (scl_abs > scl_pk) scl_pk = scl_abs;
+            wr_u16(pcm_le + off, (da_u16)(da_i16)out_s);
         }
     }
+    if (raw_peak_out) *raw_peak_out = raw_pk;
+    if (scaled_peak_out) *scaled_peak_out = scl_pk;
+}
+
+void DadaAudioScalePcm16(da_u8 *pcm_le, da_u32 bytes, const da_i32 gains_q30[2]) {
+    DadaAudioScalePcm16WithPeaks(pcm_le, bytes, gains_q30, (da_u32 *)0, (da_u32 *)0);
 }
 
 void DadaArBuildGprHeader(

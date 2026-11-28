@@ -1346,9 +1346,9 @@ static VOID PollGlinkOnce(VOID) {
         }
         if (avail < size) return;
 
-        ULONG cid = RpcHandleGlink(cmd, p1, p2, tail, frame) ? DADA_RPC_CID
+        ULONG cid = DadaAudioGlinkHandle(cmd, p1, p2, tail, frame, AudioGlinkFifoReadCb, AudioGlinkSendCb, NULL) ? DADA_AUDIO_CID
+                  : RpcHandleGlink(cmd, p1, p2, tail, frame) ? DADA_RPC_CID
                   : SeeHandleGlink(cmd, p1, p2, tail, frame) ? DADA_SEE_CID
-                  : DadaAudioGlinkHandle(cmd, p1, p2, tail, frame, AudioGlinkFifoReadCb, AudioGlinkSendCb, NULL) ? DADA_AUDIO_CID
                   : 0u;
         if (cid) {
             Wr32(gBus.Desc, 8, (tail + size) % gBus.RxLength);
@@ -1386,7 +1386,16 @@ static BOOLEAN IsRpcFastActive(VOID) {
 
 static VOID WorkerThread(PVOID context) {
     UNREFERENCED_PARAMETER(context);
+    KPRIORITY base_prio = KeQueryPriorityThread(KeGetCurrentThread());
+    BOOLEAN audio_boosted = FALSE;
     while (!InterlockedCompareExchange(&gBus.Stopping, 0, 0)) {
+        ULONGLONG now = KeQueryInterruptTime();
+        BOOLEAN audio_active = DadaAudioGlinkIsActive(now);
+        if (audio_active != audio_boosted) {
+            /* Elevate above dwm.exe (priority 13-15) while audio GPR is active so GLINK RX never starves. */
+            KeSetPriorityThread(KeGetCurrentThread(), audio_active ? (LOW_REALTIME_PRIORITY + 6) : base_prio);
+            audio_boosted = audio_active;
+        }
         PollGlinkOnce();
         if (!gBus.VersionReady) {
             LARGE_INTEGER wait;
@@ -1394,18 +1403,26 @@ static VOID WorkerThread(PVOID context) {
             KeWaitForSingleObject(&gBus.WakeEvent, Executive, KernelMode, FALSE, &wait);
             continue;
         }
-        if (IsRpcFastActive()) {
+        if (IsRpcFastActive() && !audio_active) {
             KeStallExecutionProcessor(50);
             continue;
         }
-        ULONGLONG now = KeQueryInterruptTime();
+        now = KeQueryInterruptTime();
+        audio_active = DadaAudioGlinkIsActive(now);
+        if (audio_active != audio_boosted) {
+            KeSetPriorityThread(KeGetCurrentThread(), audio_active ? (LOW_REALTIME_PRIORITY + 6) : base_prio);
+            audio_boosted = audio_active;
+        }
         BOOLEAN any_active = FALSE;
         for (ULONG i = 0; i < DadaSensorCount; i++) {
             if (SeeSensorActive(i, now)) { any_active = TRUE; break; }
         }
         LARGE_INTEGER wait;
-        wait.QuadPart = DadaAudioGlinkIsActive(now) ? -10000LL : (any_active ? -50000LL : -500000LL); /* 1 ms audio, 5 ms sensor, 50 ms idle */
+        wait.QuadPart = audio_active ? -10000LL : (any_active ? -50000LL : -500000LL); /* 1 ms audio, 5 ms sensor, 50 ms idle */
         KeWaitForSingleObject(&gBus.WakeEvent, Executive, KernelMode, FALSE, &wait);
+    }
+    if (audio_boosted) {
+        KeSetPriorityThread(KeGetCurrentThread(), base_prio);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -1762,7 +1779,10 @@ BOOLEAN DadaTransportIsAdspAlive(VOID) {
 }
 
 VOID DadaTransportWake(VOID) {
-    if (gBus.Running) KeSetEvent(&gBus.WakeEvent, IO_NO_INCREMENT, FALSE);
+    if (gBus.Running) {
+        KPRIORITY boost = DadaAudioGlinkIsActive(KeQueryInterruptTime()) ? IO_SOUND_INCREMENT : IO_NO_INCREMENT;
+        KeSetEvent(&gBus.WakeEvent, boost, FALSE);
+    }
 }
 
 NTSTATUS DadaTransportStart(WDFDEVICE filter_device, ULONG axis_sign_mask) {

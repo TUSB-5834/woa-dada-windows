@@ -145,7 +145,18 @@ static void test_audioreach_packets(void) {
         }
     }
 
-    /* 5. Streaming V2 data packets. */
+    /* 5. Streaming V2 data packets and DMA pool / WaveRT ring buffer invariants. */
+    assert(DADA_AUDIO_PCM_BUFFERS == 4u);
+    assert(DADA_AUDIO_PERIOD_BYTES <= DADA_AUDIO_PCM_STRIDE);
+    assert(DADA_AUDIO_PCM_BUFFERS * DADA_AUDIO_PCM_STRIDE <= DADA_AUDIO_PLAY_OOB_OFF);
+    assert(DADA_AUDIO_CAP_BUF_OFF + DADA_AUDIO_PCM_BUFFERS * DADA_AUDIO_PCM_STRIDE <= DADA_AUDIO_CAP_OOB_OFF);
+    {
+        da_u32 unit = DADA_AUDIO_PERIOD_BYTES * 2u;
+        da_u32 min_sz = (DADA_AUDIO_PCM_BUFFERS + 1u) * unit;
+        da_u32 fifo = DADA_AUDIO_PCM_BUFFERS * DADA_AUDIO_PERIOD_BYTES;
+        assert((min_sz / 2u) % DADA_AUDIO_PERIOD_BYTES == 0u);
+        assert(min_sz - fifo >= (min_sz / 2u) + DADA_AUDIO_PERIOD_BYTES);
+    }
     assert(DadaArBuildWriteBufferV2(pkt, DADA_GPR_PORT_PLAY_STREAM, DADA_IID_PLAY_WR_EP, 0u, dsp_addr, 7u, 3840u) == 68u);
     assert(DadaArBuildReadBufferV2(pkt, DADA_GPR_PORT_CAP_STREAM, DADA_IID_CAP_RD_EP, 1u, dsp_addr + 0x13000u, 7u, 3840u) == 56u);
 }
@@ -187,14 +198,26 @@ static void test_wcd9395_adc1_oscillation_guard_and_volume(void) {
     }
     assert(saw_smic0 && saw_smic1 && saw_ch1_zero && saw_amic4 && saw_adc2_hpf_init);
 
-    /* Software 16-bit PCM volume scaling (-6 dB ~ 0.501x, mute = 0). */
+    /* Software 16-bit PCM volume scaling (-6 dB ~ 0.501x, mute = 0) + single-pass peak detection. */
     da_u8 pcm[8] = { 0x00, 0x40, 0x00, 0xC0, 0xFF, 0x7F, 0x00, 0x80 }; /* +16384, -16384, +32767, -32768 */
     const da_i32 gains[2] = { DadaAudioDbToGainQ30(-6 * 65536), 0 };
-    DadaAudioScalePcm16(pcm, sizeof(pcm), gains);
+    da_u32 raw_pk = 0u, scl_pk = 0u;
+    DadaAudioScalePcm16WithPeaks(pcm, sizeof(pcm), gains, &raw_pk, &scl_pk);
     int16_t ch0 = (int16_t)rd_u16(pcm + 0);
     int16_t ch1 = (int16_t)rd_u16(pcm + 2);
+    int16_t ch0_max = (int16_t)rd_u16(pcm + 4);
     assert(ch0 > 8150 && ch0 < 8250);
     assert(ch1 == 0);
+    assert(ch0_max > 16300 && ch0_max < 16500);
+    assert(raw_pk == 32768u);
+    assert(scl_pk == (da_u32)ch0_max);
+
+    /* Verify negative sample truncation symmetry under shift scaling. */
+    da_u8 neg_pcm[4] = { 0x00, 0xC0, 0x00, 0x80 }; /* -16384, -32768 */
+    const da_i32 half_gains[2] = { DADA_GAIN_UNITY / 2, DADA_GAIN_UNITY };
+    DadaAudioScalePcm16(neg_pcm, sizeof(neg_pcm), half_gains);
+    assert((int16_t)rd_u16(neg_pcm + 0) == -8192);
+    assert((int16_t)rd_u16(neg_pcm + 2) == -32768);
 }
 
 int main(void) {

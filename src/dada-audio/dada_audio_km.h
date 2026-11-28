@@ -127,7 +127,11 @@ static __forceinline VOID DadaSleepMs(ULONG ms) {
 /* i2c_cs35l43.c */
 NTSTATUS DadaI2cAndAmpsInit(PDADA_AUDIO_DEV dev);
 VOID DadaI2cAndAmpsTeardown(PDADA_AUDIO_DEV dev);
-NTSTATUS DadaCs35l43StartStream(PDADA_AUDIO_DEV dev);
+NTSTATUS DadaCs35l43StartStream(
+    PDADA_AUDIO_DEV dev,
+    VOID (*service_cb)(PDADA_AUDIO_DEV, PVOID),
+    PVOID service_ctx
+);
 VOID DadaCs35l43MuteStream(PDADA_AUDIO_DEV dev);
 VOID DadaMi2sPinsConfigure(PDADA_AUDIO_DEV dev, BOOLEAN enable);
 

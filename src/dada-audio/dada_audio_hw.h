@@ -39,8 +39,8 @@ extern "C" {
 /* Shared AudioION DMA pool (cb@1 SID=1 -> IOVA = Phys | (1ULL << 32)) */
 #define DADA_AUDIO_LPASS_SID            1ULL
 #define DADA_AUDIO_SHM_SIZE             0x20000u
-#define DADA_AUDIO_PCM_BUFFERS          2u
-#define DADA_AUDIO_PCM_STRIDE           0x3000u
+#define DADA_AUDIO_PCM_BUFFERS          4u
+#define DADA_AUDIO_PCM_STRIDE           0x2000u
 #define DADA_AUDIO_PLAY_BUF_OFF         0x00000u
 #define DADA_AUDIO_PLAY_OOB_OFF         0x08000u
 #define DADA_AUDIO_CAP_BUF_OFF          0x10000u
@@ -263,6 +263,13 @@ da_u32 DadaCs35l43EncodeAmpGain(da_u32 orig_val, da_u32 gain_db);
 void DadaCs35l43PackBeWrite(da_u32 reg, da_u32 val, da_u32 words_out[2]);
 da_i32 DadaAudioDbToGainQ30(da_i32 db_q16);
 void DadaAudioScalePcm16(da_u8 *pcm_le, da_u32 bytes, const da_i32 gains_q30[2]);
+void DadaAudioScalePcm16WithPeaks(
+    da_u8 *pcm_le,
+    da_u32 bytes,
+    const da_i32 gains_q30[2],
+    da_u32 *raw_peak_out,
+    da_u32 *scaled_peak_out
+);
 
 void DadaArBuildGprHeader(
     da_u8 *pkt,

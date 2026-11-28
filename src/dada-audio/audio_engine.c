@@ -80,12 +80,19 @@ static NTSTATUS BrokerIoctl(
 }
 
 static VOID ShmWriteWords(AUDIO_RUNTIME *rt, ULONG offset, const UCHAR *src, ULONG bytes) {
-    for (ULONG i = 0; i < bytes; i += 4u) {
-        ULONG word = 0u;
-        if (src != NULL) {
-            RtlCopyMemory(&word, src + i, min(4u, bytes - i));
+    if (src != NULL && (bytes & 3u) == 0u) {
+        for (ULONG i = 0; i < bytes; i += 4u) {
+            ULONG word = *(const ULONG UNALIGNED *)(src + i);
+            DadaMmioWrite32(rt->Shm, offset + i, word);
         }
-        DadaMmioWrite32(rt->Shm, offset + i, word);
+    } else {
+        for (ULONG i = 0; i < bytes; i += 4u) {
+            ULONG word = 0u;
+            if (src != NULL) {
+                RtlCopyMemory(&word, src + i, min(4u, bytes - i));
+            }
+            DadaMmioWrite32(rt->Shm, offset + i, word);
+        }
     }
     KeMemoryBarrier();
 }
@@ -177,24 +184,14 @@ static NTSTATUS SubmitDataBuffer(PDADA_AUDIO_DEV dev, AUDIO_RUNTIME *rt, ULONG d
             }
             InterlockedExchange(&pcm->Offset, (LONG)((off + DADA_AUDIO_PERIOD_BYTES) % pcm->PcmSize));
 
-            ULONG raw_pk = 0u, scl_pk = 0u;
-            for (ULONG s = 0; s + 2u <= DADA_AUDIO_PERIOD_BYTES; s += 2u) {
-                LONG v = (SHORT)*(const USHORT UNALIGNED *)(rt->ScratchPcm + s);
-                ULONG av = (ULONG)(v < 0 ? -v : v);
-                if (av > raw_pk) raw_pk = av;
-            }
             da_i32 gains[2];
             for (ULONG c = 0; c < 2u; c++) {
                 gains[c] = InterlockedCompareExchange(&dev->Muted[c], 0, 0)
                            ? 0
                            : InterlockedCompareExchange(&dev->GainQ30[c], 0, 0);
             }
-            DadaAudioScalePcm16(rt->ScratchPcm, DADA_AUDIO_PERIOD_BYTES, gains);
-            for (ULONG s = 0; s + 2u <= DADA_AUDIO_PERIOD_BYTES; s += 2u) {
-                LONG v = (SHORT)*(const USHORT UNALIGNED *)(rt->ScratchPcm + s);
-                ULONG av = (ULONG)(v < 0 ? -v : v);
-                if (av > scl_pk) scl_pk = av;
-            }
+            da_u32 raw_pk = 0u, scl_pk = 0u;
+            DadaAudioScalePcm16WithPeaks(rt->ScratchPcm, DADA_AUDIO_PERIOD_BYTES, gains, &raw_pk, &scl_pk);
             if ((LONG)raw_pk > InterlockedCompareExchange(&dev->PlayRawPeak, 0, 0)) {
                 InterlockedExchange(&dev->PlayRawPeak, (LONG)raw_pk);
             }
@@ -607,10 +604,11 @@ static NTSTATUS OpenAndStartPlaybackFlow(PDADA_AUDIO_DEV dev, AUDIO_RUNTIME *rt)
         if (!NT_SUCCESS(st)) return st;
     }
 
-    /* Let I2S_SINK start clocking BCLK/WS before locking CS35L43 PLL */
+    /* Let I2S_SINK start clocking BCLK/WS before locking CS35L43 PLL; pump ADSP during amp bring-up. */
     DadaSleepMs(5);
+    PumpEngine(dev, rt, NULL, 0u);
     rt->CurrentStep = 0x23u;
-    st = DadaCs35l43StartStream(dev);
+    st = DadaCs35l43StartStream(dev, MicPumpCallback, rt);
     if (!NT_SUCCESS(st) && dev->FailStep == 0u) {
         dev->FailStep = rt->CurrentStep;
         dev->FailGprStatus = (ULONG)st;
@@ -721,6 +719,8 @@ static VOID AudioWorkerMain(PVOID ctx) {
     PDADA_AUDIO_DEV dev = (PDADA_AUDIO_DEV)ctx;
     AUDIO_RUNTIME *rt = (AUDIO_RUNTIME *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*rt), DADA_AUDIO_TAG);
     NTSTATUS init_st = STATUS_INSUFFICIENT_RESOURCES;
+    /* Elevate above dwm.exe (priority 13-15) and normal user apps so ADSP PCM refills cannot starve. */
+    KPRIORITY orig_prio = KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY + 6);
     ExSetTimerResolution(10000, TRUE);
     if (!rt) goto exit_fail;
 
@@ -785,7 +785,7 @@ static VOID AudioWorkerMain(PVOID ctx) {
                 KeSetEvent(&pcm->IdleEvent, IO_NO_INCREMENT, FALSE);
             }
         }
-        PumpEngine(dev, rt, NULL, 2u);
+        PumpEngine(dev, rt, NULL, 5u);
     }
 
 cleanup:
@@ -829,6 +829,7 @@ exit_fail:
         }
     }
     ExSetTimerResolution(0, FALSE);
+    KeSetPriorityThread(KeGetCurrentThread(), orig_prio);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
@@ -866,6 +867,11 @@ NTSTATUS DadaAudioStreamStart(PDADA_AUDIO_DEV dev, BOOLEAN capture) {
     }
 
     pcm->Status = STATUS_PENDING;
+    /* Realign ring cursor to completed hardware position so PAUSE->RUN never drifts ahead of PlayOffset. */
+    {
+        ULONGLONG done = (ULONGLONG)InterlockedCompareExchange64(&pcm->TransferredBytes, 0, 0);
+        InterlockedExchange(&pcm->Offset, (LONG)(done % pcm->PcmSize));
+    }
     if (!capture) {
         InterlockedExchange(&dev->PlayRawPeak, 0);
         InterlockedExchange(&dev->PlayScaledPeak, 0);
@@ -907,6 +913,10 @@ VOID DadaAudioStreamStop(PDADA_AUDIO_DEV dev, BOOLEAN capture) {
         LARGE_INTEGER timeout;
         timeout.QuadPart = -50000000LL; /* 5s clean graph close */
         (VOID)KeWaitForSingleObject(&pcm->IdleEvent, Executive, KernelMode, FALSE, &timeout);
+    }
+    if (pcm->PcmSize) {
+        ULONGLONG done = (ULONGLONG)InterlockedCompareExchange64(&pcm->TransferredBytes, 0, 0);
+        InterlockedExchange(&pcm->Offset, (LONG)(done % pcm->PcmSize));
     }
     KeReleaseMutex(&dev->ControlLock, FALSE);
 }
