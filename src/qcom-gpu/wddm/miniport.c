@@ -217,17 +217,30 @@ static NTSTATUS Dispatch(PVOID context,ULONG source,PVIDEO_REQUEST_PACKET packet
 }
 static NTSTATUS Children(PVOID context,PDXGK_CHILD_DESCRIPTOR descriptors,ULONG bytes) {
     UNREFERENCED_PARAMETER(context);
+#ifdef DADA_RENDER_ONLY
+    // The graphics kernel requires the query entry point at registration.
+    // Start reports zero children. Keep even the trailing sentinel empty.
+    if (bytes && !descriptors) return STATUS_INVALID_PARAMETER;
+    if (bytes) RtlZeroMemory(descriptors, bytes);
+    return STATUS_SUCCESS;
+#else
     if(bytes<2*sizeof(*descriptors))return STATUS_BUFFER_TOO_SMALL;
     RtlZeroMemory(descriptors,bytes);descriptors[0].ChildDeviceType=TypeVideoOutput;
     descriptors[0].ChildCapabilities.HpdAwareness=HpdAwarenessAlwaysConnected;
     descriptors[0].ChildCapabilities.Type.VideoOutput.InterfaceTechnology=D3DKMDT_VOT_INTERNAL;
     return STATUS_SUCCESS;
+#endif
 }
 static NTSTATUS ChildStatus(PVOID context,PDXGK_CHILD_STATUS status,BOOLEAN nonDestructive) {
     UNREFERENCED_PARAMETER(context);UNREFERENCED_PARAMETER(nonDestructive);
+#ifdef DADA_RENDER_ONLY
+    UNREFERENCED_PARAMETER(status);
+    return STATUS_INVALID_PARAMETER;
+#else
     if(status->ChildUid)return STATUS_INVALID_PARAMETER;
     if(status->Type!=StatusConnection)return STATUS_NOT_SUPPORTED;
     status->HotPlug.Connected=TRUE;return STATUS_SUCCESS;
+#endif
 }
 static NTSTATUS APIENTRY MonitorLink(HANDLE adapter,DXGKARG_UPDATEMONITORLINKINFO *p) {
     UNREFERENCED_PARAMETER(adapter);if(p->VideoPresentTargetId)return STATUS_INVALID_PARAMETER;
@@ -480,8 +493,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT object,PUNICODE_STRING path) {
     DRIVER_INITIALIZATION_DATA d={0};d.Version=DXGKDDI_INTERFACE_VERSION;
     d.DxgkDdiAddDevice=Add;d.DxgkDdiStartDevice=Start;d.DxgkDdiStopDevice=A830AdapterStop;d.DxgkDdiRemoveDevice=Remove;
     d.DxgkDdiInterruptRoutine=Interrupt;d.DxgkDdiDpcRoutine=Dpc;d.DxgkDdiDispatchIoRequest=Dispatch;
-#ifndef DADA_RENDER_ONLY
     d.DxgkDdiQueryChildRelations=Children;d.DxgkDdiQueryChildStatus=ChildStatus;d.DxgkDdiQueryDeviceDescriptor=Descriptor;
+#ifndef DADA_RENDER_ONLY
     d.DxgkDdiUpdateMonitorLinkInfo=MonitorLink;
 #endif
     d.DxgkDdiSetPowerState=Power;d.DxgkDdiResetDevice=ResetDevice;d.DxgkDdiUnload=Unload;
