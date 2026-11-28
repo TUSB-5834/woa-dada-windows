@@ -260,17 +260,34 @@ static void test_pdmap(void) {
     assert(saw_list);
 }
 
+static dm_u8 gFakeTftpWriteBuf[64];
+static dm_u32 gFakeTftpWriteLen = 0;
+static int gFakeTftpDeleted = 0;
+
 static int fake_tftp_stat(void *ctx, const DADA_TQFTP_PATH *p, dm_u32 *sz) {
     (void)ctx;
     if (p->Domain == DADA_TQFTP_DOMAIN_RO && strcmp(p->RelPath, "vendor/mbn/mcfg.mbn") == 0) {
         *sz = 10u;
         return 1;
     }
+    if ((p->Domain == DADA_TQFTP_DOMAIN_RW || p->Domain == DADA_TQFTP_DOMAIN_SHARED) &&
+        strcmp(p->RelPath, "mcfg.tmp") == 0 && gFakeTftpWriteLen > 0) {
+        *sz = gFakeTftpWriteLen;
+        return 1;
+    }
     return 0;
 }
 
 static int fake_tftp_read(void *ctx, const DADA_TQFTP_PATH *p, dm_u32 off, dm_u8 *dst, dm_u32 len, dm_u32 *got) {
-    (void)ctx; (void)p;
+    (void)ctx;
+    if ((p->Domain == DADA_TQFTP_DOMAIN_RW || p->Domain == DADA_TQFTP_DOMAIN_SHARED) &&
+        strcmp(p->RelPath, "mcfg.tmp") == 0) {
+        if (off >= gFakeTftpWriteLen) { *got = 0; return 1; }
+        dm_u32 n = (gFakeTftpWriteLen - off < len) ? (gFakeTftpWriteLen - off) : len;
+        memcpy(dst, gFakeTftpWriteBuf + off, n);
+        *got = n;
+        return 1;
+    }
     static const char kData[10] = "0123456789";
     if (off >= 10u) { *got = 0; return 1; }
     dm_u32 n = (10u - off < len) ? (10u - off) : len;
@@ -278,9 +295,6 @@ static int fake_tftp_read(void *ctx, const DADA_TQFTP_PATH *p, dm_u32 off, dm_u8
     *got = n;
     return 1;
 }
-
-static dm_u8 gFakeTftpWriteBuf[64];
-static dm_u32 gFakeTftpWriteLen = 0;
 
 static int fake_tftp_write(void *ctx, const DADA_TQFTP_PATH *p, dm_u32 off, const dm_u8 *src, dm_u32 len, int trunc) {
     (void)ctx;
@@ -297,57 +311,114 @@ static int fake_tftp_write(void *ctx, const DADA_TQFTP_PATH *p, dm_u32 off, cons
     return 1;
 }
 
+static int fake_tftp_delete(void *ctx, const DADA_TQFTP_PATH *p) {
+    (void)ctx;
+    if (p->Domain != DADA_TQFTP_DOMAIN_RW) return 0;
+    gFakeTftpWriteLen = 0;
+    gFakeTftpDeleted++;
+    return 1;
+}
+
 static void test_tqftp(void) {
     DADA_TQFTP_PATH tp;
     assert(DadaTqftpResolvePath("/readonly/vendor/mbn/mcfg.mbn", 0, &tp) == 1);
     assert(tp.Domain == DADA_TQFTP_DOMAIN_RO && strcmp(tp.RelPath, "vendor/mbn/mcfg.mbn") == 0);
     assert(DadaTqftpResolvePath("/readonly/vendor/mbn/mcfg.mbn", 1, &tp) == 0);
+    assert(DadaTqftpResolvePath("/shared/server_info.txt", 0, &tp) == 1);
+    assert(tp.Domain == DADA_TQFTP_DOMAIN_SHARED && strcmp(tp.RelPath, "server_info.txt") == 0);
+    assert(DadaTqftpResolvePath("/shared/mcfg.tmp", 1, &tp) == 1);
+    assert(tp.Domain == DADA_TQFTP_DOMAIN_RW && strcmp(tp.RelPath, "mcfg.tmp") == 0);
     assert(DadaTqftpResolvePath("/readonly/../../windows/system32", 0, &tp) == 0);
     assert(DadaTqftpResolvePath("C:\\Windows\\win.ini", 0, &tp) == 0);
 
-    DADA_TQFTP_SESSION sess;
-    memset(&sess, 0, sizeof(sess));
-    DADA_TQFTP_OPS ops = { fake_tftp_stat, fake_tftp_read, fake_tftp_write };
+    DADA_TQFTP_SERVER srv;
+    DadaTqftpServerInit(&srv);
+    DADA_TQFTP_OPS ops = { fake_tftp_stat, fake_tftp_read, fake_tftp_write, fake_tftp_delete };
 
-    /* RRQ with blksize=8, tsize=0 */
+    /* 1. Interleaved multi-session test: RRQ on port 99 + WRQ with wsize/tsize/timeoutms on port 100 */
     dm_u8 rrq[] = {
         0, 1,
         '/', 'r', 'e', 'a', 'd', 'o', 'n', 'l', 'y', '/', 'v', 'e', 'n', 'd', 'o', 'r', '/', 'm', 'b', 'n', '/', 'm', 'c', 'f', 'g', '.', 'm', 'b', 'n', 0,
         'o', 'c', 't', 'e', 't', 0,
         'b', 'l', 'k', 's', 'i', 'z', 'e', 0, '8', 0,
-        't', 's', 'i', 'z', 'e', 0, '0', 0
+        't', 's', 'i', 'z', 'e', 0, '0', 0,
+        'w', 's', 'i', 'z', 'e', 0, '4', 0,
+        't', 'i', 'm', 'e', 'o', 'u', 't', 'm', 's', 0, '1', '0', '0', '0', 0
     };
-    dm_u8 resp[128];
-    dm_u32 rlen = DadaTqftpHandlePacket(&sess, &ops, NULL, 0u, 99u, rrq, sizeof(rrq), resp, sizeof(resp));
+    dm_u8 resp[1024];
+    dm_u32 rlen = DadaTqftpServerHandlePacket(&srv, &ops, NULL, 0u, 99u, rrq, sizeof(rrq), resp, sizeof(resp));
     assert(rlen > 4u && resp[0] == 0 && resp[1] == DADA_TFTP_OP_OACK);
 
-    /* ACK block 0 -> DATA block 1 (8 bytes "01234567") */
+    /* Concurrent WRQ to /readwrite/mcfg.tmp with tsize/wsize/timeoutms on port 100 must NOT clobber port 99 */
+    dm_u8 wrq_opts[] = {
+        0, 2,
+        '/', 'r', 'e', 'a', 'd', 'w', 'r', 'i', 't', 'e', '/', 'm', 'c', 'f', 'g', '.', 't', 'm', 'p', 0,
+        'o', 'c', 't', 'e', 't', 0,
+        't', 's', 'i', 'z', 'e', 0, '5', 0,
+        'w', 's', 'i', 'z', 'e', 0, '8', 0,
+        't', 'i', 'm', 'e', 'o', 'u', 't', 'm', 's', 0, '5', '0', '0', 0
+    };
+    rlen = DadaTqftpServerHandlePacket(&srv, &ops, NULL, 0u, 100u, wrq_opts, sizeof(wrq_opts), resp, sizeof(resp));
+    assert(rlen > 4u && resp[0] == 0 && resp[1] == DADA_TFTP_OP_OACK);
+
+    /* Port 99 ACK(0) still serves DATA block 1 ("01234567") */
     dm_u8 ack0[4] = { 0, 4, 0, 0 };
-    rlen = DadaTqftpHandlePacket(&sess, &ops, NULL, 0u, 99u, ack0, sizeof(ack0), resp, sizeof(resp));
+    rlen = DadaTqftpServerHandlePacket(&srv, &ops, NULL, 0u, 99u, ack0, sizeof(ack0), resp, sizeof(resp));
     assert(rlen == 12u && resp[1] == DADA_TFTP_OP_DATA && resp[3] == 1u && memcmp(resp + 4, "01234567", 8u) == 0);
 
-    /* ACK block 1 -> DATA block 2 (2 bytes "89"), ends session */
-    dm_u8 ack1[4] = { 0, 4, 0, 1 };
-    rlen = DadaTqftpHandlePacket(&sess, &ops, NULL, 0u, 99u, ack1, sizeof(ack1), resp, sizeof(resp));
-    assert(rlen == 6u && resp[1] == DADA_TFTP_OP_DATA && resp[3] == 2u && memcmp(resp + 4, "89", 2u) == 0);
-    assert(sess.Active == 0);
-
-    /* WRQ to /readwrite/server_check.txt + DATA("hello") -> ACK(1) */
-    dm_u8 wrq[] = {
-        0, 2,
-        '/', 'r', 'e', 'a', 'd', 'w', 'r', 'i', 't', 'e', '/', 's', 'e', 'r', 'v', 'e', 'r', '_', 'c', 'h', 'e', 'c', 'k', '.', 't', 'x', 't', 0,
-        'o', 'c', 't', 'e', 't', 0
-    };
-    rlen = DadaTqftpHandlePacket(&sess, &ops, NULL, 0u, 100u, wrq, sizeof(wrq), resp, sizeof(resp));
-    assert(rlen == 4u && resp[1] == DADA_TFTP_OP_ACK && resp[3] == 0u && sess.Active == 1 && sess.IsWrite == 1);
+    /* Port 100 DATA("hello") writes mcfg.tmp cleanly while port 99 is still open */
     dm_u8 data1[] = { 0, 3, 0, 1, 'h', 'e', 'l', 'l', 'o' };
-    rlen = DadaTqftpHandlePacket(&sess, &ops, NULL, 0u, 100u, data1, sizeof(data1), resp, sizeof(resp));
-    assert(rlen == 4u && resp[1] == DADA_TFTP_OP_ACK && resp[3] == 1u && sess.Active == 0);
+    rlen = DadaTqftpServerHandlePacket(&srv, &ops, NULL, 0u, 100u, data1, sizeof(data1), resp, sizeof(resp));
+    assert(rlen == 4u && resp[1] == DADA_TFTP_OP_ACK && resp[3] == 1u);
     assert(gFakeTftpWriteLen == 5u && memcmp(gFakeTftpWriteBuf, "hello", 5u) == 0);
+
+    /* Port 99 ACK(1) -> DATA(2) ("89"), then final ACK(2) completes cleanly */
+    dm_u8 ack1[4] = { 0, 4, 0, 1 };
+    rlen = DadaTqftpServerHandlePacket(&srv, &ops, NULL, 0u, 99u, ack1, sizeof(ack1), resp, sizeof(resp));
+    assert(rlen == 6u && resp[1] == DADA_TFTP_OP_DATA && resp[3] == 2u && memcmp(resp + 4, "89", 2u) == 0);
+    dm_u8 ack2[4] = { 0, 4, 0, 2 };
+    rlen = DadaTqftpServerHandlePacket(&srv, &ops, NULL, 0u, 99u, ack2, sizeof(ack2), resp, sizeof(resp));
+    assert(rlen == 0u);
+
+    /* 2. RRQ with seek=2 and rsize=4 on /readonly/vendor/mbn/mcfg.mbn -> returns only "2345" */
+    dm_u8 rrq_rsize[] = {
+        0, 1,
+        '/', 'r', 'e', 'a', 'd', 'o', 'n', 'l', 'y', '/', 'v', 'e', 'n', 'd', 'o', 'r', '/', 'm', 'b', 'n', '/', 'm', 'c', 'f', 'g', '.', 'm', 'b', 'n', 0,
+        'o', 'c', 't', 'e', 't', 0,
+        's', 'e', 'e', 'k', 0, '2', 0,
+        'r', 's', 'i', 'z', 'e', 0, '4', 0
+    };
+    rlen = DadaTqftpServerHandlePacket(&srv, &ops, NULL, 0u, 102u, rrq_rsize, sizeof(rrq_rsize), resp, sizeof(resp));
+    assert(rlen > 4u && resp[1] == DADA_TFTP_OP_OACK);
+    rlen = DadaTqftpServerHandlePacket(&srv, &ops, NULL, 0u, 102u, ack0, sizeof(ack0), resp, sizeof(resp));
+    assert(rlen == 8u && resp[1] == DADA_TFTP_OP_DATA && memcmp(resp + 4, "2345", 4u) == 0);
+
+    /* 3. WRQ with append=1 appends "!" to mcfg.tmp -> "hello!" */
+    dm_u8 wrq_app[] = {
+        0, 2,
+        '/', 'r', 'e', 'a', 'd', 'w', 'r', 'i', 't', 'e', '/', 'm', 'c', 'f', 'g', '.', 't', 'm', 'p', 0,
+        'o', 'c', 't', 'e', 't', 0,
+        'a', 'p', 'p', 'e', 'n', 'd', 0, '1', 0
+    };
+    rlen = DadaTqftpServerHandlePacket(&srv, &ops, NULL, 0u, 103u, wrq_app, sizeof(wrq_app), resp, sizeof(resp));
+    assert(rlen > 4u && resp[1] == DADA_TFTP_OP_OACK);
+    dm_u8 data_bang[] = { 0, 3, 0, 1, '!' };
+    rlen = DadaTqftpServerHandlePacket(&srv, &ops, NULL, 0u, 103u, data_bang, sizeof(data_bang), resp, sizeof(resp));
+    assert(rlen == 4u && resp[1] == DADA_TFTP_OP_ACK && gFakeTftpWriteLen == 6u && memcmp(gFakeTftpWriteBuf, "hello!", 6u) == 0);
+
+    /* 4. WRQ with do_unlink=1 deletes mcfg.tmp */
+    dm_u8 wrq_del[] = {
+        0, 2,
+        '/', 'r', 'e', 'a', 'd', 'w', 'r', 'i', 't', 'e', '/', 'm', 'c', 'f', 'g', '.', 't', 'm', 'p', 0,
+        'o', 'c', 't', 'e', 't', 0,
+        'd', 'o', '_', 'u', 'n', 'l', 'i', 'n', 'k', 0, '1', 0
+    };
+    rlen = DadaTqftpServerHandlePacket(&srv, &ops, NULL, 0u, 104u, wrq_del, sizeof(wrq_del), resp, sizeof(resp));
+    assert(rlen > 4u && resp[1] == DADA_TFTP_OP_OACK && gFakeTftpDeleted == 1 && gFakeTftpWriteLen == 0u);
 
     /* WRQ to /readonly/... must be rejected */
     dm_u8 wrq_ro[] = { 0, 2, '/', 'r', 'e', 'a', 'd', 'o', 'n', 'l', 'y', '/', 'x', 0, 'o', 'c', 't', 'e', 't', 0 };
-    rlen = DadaTqftpHandlePacket(&sess, &ops, NULL, 0u, 101u, wrq_ro, sizeof(wrq_ro), resp, sizeof(resp));
+    rlen = DadaTqftpServerHandlePacket(&srv, &ops, NULL, 0u, 101u, wrq_ro, sizeof(wrq_ro), resp, sizeof(resp));
     assert(rlen > 4u && resp[1] == DADA_TFTP_OP_ERROR);
 }
 

@@ -180,9 +180,11 @@ int DadaPdMapLoadJson(DADA_PDMAP_DB *db, const char *json, dm_u32 len);
 dm_u32 DadaPdMapHandleQmi(const DADA_PDMAP_DB *db, const dm_u8 *req, dm_u32 req_len,
                           dm_u8 *resp, dm_u32 resp_cap);
 
-/* TQFTP path sanitizer & RRQ/OACK/DATA handler */
+/* TQFTP path sanitizer & multi-session RRQ/WRQ/OACK/DATA handler */
 #define DADA_TQFTP_DOMAIN_RO            1
 #define DADA_TQFTP_DOMAIN_RW            2
+#define DADA_TQFTP_DOMAIN_SHARED        3
+#define DADA_TQFTP_MAX_SESSIONS         16u
 
 typedef struct {
     int Domain;
@@ -193,24 +195,37 @@ typedef struct {
     int (*StatFile)(void *ctx, const DADA_TQFTP_PATH *path, dm_u32 *size_out);
     int (*ReadFileAt)(void *ctx, const DADA_TQFTP_PATH *path, dm_u32 offset, dm_u8 *dst, dm_u32 len, dm_u32 *got_out);
     int (*WriteFileAt)(void *ctx, const DADA_TQFTP_PATH *path, dm_u32 offset, const dm_u8 *src, dm_u32 len, int truncate);
+    int (*DeleteFile)(void *ctx, const DADA_TQFTP_PATH *path);
 } DADA_TQFTP_OPS;
 
 typedef struct {
     int Active;
     int IsWrite;
+    int Finished;
     DADA_TQFTP_PATH Path;
     dm_u32 FileSize;
+    dm_u32 EndOffset;
     dm_u32 BlkSize;
     dm_u32 SeekOffset;
     dm_u16 NextBlock;
     dm_u32 RemoteNode;
     dm_u32 RemotePort;
+    dm_u32 LastSeq;
 } DADA_TQFTP_SESSION;
 
+typedef struct {
+    dm_u32 Seq;
+    DADA_TQFTP_SESSION Sessions[DADA_TQFTP_MAX_SESSIONS];
+} DADA_TQFTP_SERVER;
+
 int DadaTqftpResolvePath(const char *tftp_path, int is_write, DADA_TQFTP_PATH *out);
+void DadaTqftpServerInit(DADA_TQFTP_SERVER *srv);
 dm_u32 DadaTqftpHandlePacket(DADA_TQFTP_SESSION *sess, const DADA_TQFTP_OPS *ops, void *ops_ctx,
                              dm_u32 src_node, dm_u32 src_port,
                              const dm_u8 *req, dm_u32 req_len, dm_u8 *resp, dm_u32 resp_cap);
+dm_u32 DadaTqftpServerHandlePacket(DADA_TQFTP_SERVER *srv, const DADA_TQFTP_OPS *ops, void *ops_ctx,
+                                   dm_u32 src_node, dm_u32 src_port,
+                                   const dm_u8 *req, dm_u32 req_len, dm_u8 *resp, dm_u32 resp_cap);
 
 /* Phase 2 QMI control-plane encoders/decoders (DMS / UIM / NAS) */
 typedef struct {

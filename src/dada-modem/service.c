@@ -74,6 +74,158 @@ static void log_line(const char *msg) {
     }
 }
 
+typedef struct {
+    char Buf[512];
+    size_t Len;
+} LOG_BUF;
+
+static void lb_str(LOG_BUF *b, const char *s) {
+    if (!s) return;
+    while (*s && b->Len + 1 < sizeof(b->Buf)) {
+        char c = *s++;
+        b->Buf[b->Len++] = (c >= 0x20 && c < 0x7F) ? c : '.';
+    }
+    b->Buf[b->Len] = '\0';
+}
+
+static void lb_u32(LOG_BUF *b, dm_u32 v) {
+    char tmp[16];
+    int n = 0;
+    if (v == 0) tmp[n++] = '0';
+    else while (v > 0 && n < 16) { tmp[n++] = (char)('0' + (v % 10u)); v /= 10u; }
+    while (n > 0 && b->Len + 1 < sizeof(b->Buf)) b->Buf[b->Len++] = tmp[--n];
+    b->Buf[b->Len] = '\0';
+}
+
+static void lb_hex(LOG_BUF *b, const dm_u8 *data, dm_u32 len, dm_u32 max_bytes) {
+    static const char kHex[] = "0123456789abcdef";
+    dm_u32 n = len < max_bytes ? len : max_bytes;
+    for (dm_u32 i = 0; i < n && b->Len + 2 < sizeof(b->Buf); i++) {
+        b->Buf[b->Len++] = kHex[data[i] >> 4];
+        b->Buf[b->Len++] = kHex[data[i] & 0xFu];
+    }
+    b->Buf[b->Len] = '\0';
+}
+
+static void log_tqftp_event(dm_u32 src_port, const dm_u8 *req, dm_u32 req_len,
+                            const dm_u8 *resp, dm_u32 resp_len) {
+    if (req_len < 2u) return;
+    dm_u16 op = (dm_u16)(((dm_u16)req[0] << 8) | req[1]);
+    dm_u16 rop = (resp_len >= 2u) ? (dm_u16)(((dm_u16)resp[0] << 8) | resp[1]) : 0u;
+
+    /* Avoid spamming logs on middle DATA/ACK blocks of large MBN transfers. */
+    if (op == DADA_TFTP_OP_ACK && resp_len > 0 && rop == DADA_TFTP_OP_DATA) {
+        dm_u16 ack_blk = (req_len >= 4u) ? (dm_u16)(((dm_u16)req[2] << 8) | req[3]) : 0u;
+        if (ack_blk != 0u && resp_len >= 516u) return;
+    }
+    if (op == DADA_TFTP_OP_DATA && resp_len > 0 && rop == DADA_TFTP_OP_ACK) {
+        dm_u16 blk = (req_len >= 4u) ? (dm_u16)(((dm_u16)req[2] << 8) | req[3]) : 0u;
+        if (blk > 1u && req_len >= 516u) return;
+    }
+
+    LOG_BUF lb = { { 0 }, 0 };
+    lb_str(&lb, "TQFTP p="); lb_u32(&lb, src_port);
+    if (op == DADA_TFTP_OP_RRQ || op == DADA_TFTP_OP_WRQ) {
+        lb_str(&lb, op == DADA_TFTP_OP_RRQ ? " RRQ " : " WRQ ");
+        const char *p = (const char *)(req + 2);
+        const char *end = (const char *)(req + req_len);
+        const char *z = (const char *)memchr(p, '\0', (size_t)(end - p));
+        if (z) {
+            lb_str(&lb, p);
+            p = z + 1;
+            z = (const char *)memchr(p, '\0', (size_t)(end - p));
+            if (z) p = z + 1;
+            lb_str(&lb, " [");
+            int first = 1;
+            while (p < end) {
+                const char *kz = (const char *)memchr(p, '\0', (size_t)(end - p));
+                if (!kz) break;
+                const char *k = p;
+                p = kz + 1;
+                if (p >= end) break;
+                const char *vz = (const char *)memchr(p, '\0', (size_t)(end - p));
+                if (!vz) break;
+                if (!first) lb_str(&lb, ",");
+                first = 0;
+                lb_str(&lb, k); lb_str(&lb, "="); lb_str(&lb, p);
+                p = vz + 1;
+            }
+            lb_str(&lb, "]");
+        }
+    } else if (op == DADA_TFTP_OP_DATA) {
+        dm_u16 blk = (req_len >= 4u) ? (dm_u16)(((dm_u16)req[2] << 8) | req[3]) : 0u;
+        lb_str(&lb, " DATA blk="); lb_u32(&lb, blk);
+        lb_str(&lb, " dlen="); lb_u32(&lb, req_len >= 4u ? req_len - 4u : 0u);
+    } else if (op == DADA_TFTP_OP_ACK) {
+        dm_u16 blk = (req_len >= 4u) ? (dm_u16)(((dm_u16)req[2] << 8) | req[3]) : 0u;
+        lb_str(&lb, " ACK blk="); lb_u32(&lb, blk);
+    } else {
+        lb_str(&lb, " OP="); lb_u32(&lb, op);
+        lb_str(&lb, " len="); lb_u32(&lb, req_len);
+        lb_str(&lb, " hex="); lb_hex(&lb, req, req_len, 24u);
+    }
+
+    lb_str(&lb, " -> ");
+    if (resp_len == 0u) {
+        lb_str(&lb, "NONE");
+    } else if (rop == DADA_TFTP_OP_OACK) {
+        lb_str(&lb, "OACK("); lb_u32(&lb, resp_len); lb_str(&lb, ")");
+    } else if (rop == DADA_TFTP_OP_DATA) {
+        dm_u16 rblk = (resp_len >= 4u) ? (dm_u16)(((dm_u16)resp[2] << 8) | resp[3]) : 0u;
+        lb_str(&lb, "DATA blk="); lb_u32(&lb, rblk);
+        lb_str(&lb, " dlen="); lb_u32(&lb, resp_len >= 4u ? resp_len - 4u : 0u);
+    } else if (rop == DADA_TFTP_OP_ACK) {
+        dm_u16 rblk = (resp_len >= 4u) ? (dm_u16)(((dm_u16)resp[2] << 8) | resp[3]) : 0u;
+        lb_str(&lb, "ACK blk="); lb_u32(&lb, rblk);
+    } else if (rop == DADA_TFTP_OP_ERROR) {
+        dm_u16 ec = (resp_len >= 4u) ? (dm_u16)(((dm_u16)resp[2] << 8) | resp[3]) : 0u;
+        lb_str(&lb, "ERR("); lb_u32(&lb, ec); lb_str(&lb, "):");
+        if (resp_len > 4u) lb_str(&lb, (const char *)(resp + 4));
+    } else {
+        lb_str(&lb, "OP="); lb_u32(&lb, rop);
+    }
+    log_line(lb.Buf);
+}
+
+static void log_qmi_event(const char *tag, dm_u32 src_port, const dm_u8 *req, dm_u32 req_len,
+                          const dm_u8 *resp, dm_u32 resp_len) {
+    DADA_QMI_MSG q;
+    LOG_BUF lb = { { 0 }, 0 };
+    lb_str(&lb, tag); lb_str(&lb, " p="); lb_u32(&lb, src_port);
+    if (DadaQmiDecode(req, req_len, &q)) {
+        lb_str(&lb, " msg="); lb_u32(&lb, q.MsgId);
+        lb_str(&lb, " txn="); lb_u32(&lb, q.TxnId);
+        dm_u32 cur = 0;
+        DADA_QMI_TLV tlv;
+        while (DadaQmiTlvNext(q.Tlvs, q.TlvLen, &cur, &tlv)) {
+            if (tlv.Type == 0x01u && tlv.Len > 0 && tlv.Len < 64u &&
+                ((q.MsgId == DADA_RMTFS_OPEN && tag[0] == 'R') ||
+                 (q.MsgId == DADA_SERVREG_GET_DOMAIN_LIST && tag[0] == 'P'))) {
+                char tmp[65];
+                memcpy(tmp, tlv.Val, tlv.Len);
+                tmp[tlv.Len] = '\0';
+                lb_str(&lb, " arg="); lb_str(&lb, tmp);
+            }
+        }
+    }
+    lb_str(&lb, " -> rlen="); lb_u32(&lb, resp_len);
+    DADA_QMI_MSG rq;
+    if (resp_len > 0 && DadaQmiDecode(resp, resp_len, &rq)) {
+        dm_u32 cur = 0;
+        DADA_QMI_TLV tlv;
+        while (DadaQmiTlvNext(rq.Tlvs, rq.TlvLen, &cur, &tlv)) {
+            if (tlv.Type == 0x02u && tlv.Len == 4u) {
+                dm_u16 res = (dm_u16)((dm_u16)tlv.Val[0] | ((dm_u16)tlv.Val[1] << 8));
+                dm_u16 err = (dm_u16)((dm_u16)tlv.Val[2] | ((dm_u16)tlv.Val[3] << 8));
+                lb_str(&lb, " res="); lb_u32(&lb, res);
+                lb_str(&lb, " err="); lb_u32(&lb, err);
+                break;
+            }
+        }
+    }
+    log_line(lb.Buf);
+}
+
 static void seed_cow_efs(MODEM_SVC_CTX *ctx) {
     static const char *const kParts[] = { "modemst1", "modemst2", "fsg", "fsc" };
     for (size_t i = 0; i < 4; i++) {
@@ -182,7 +334,7 @@ static int tqftp_build_win_path_root(const WCHAR *root, const DADA_TQFTP_PATH *t
 }
 
 static int tqftp_build_win_path(MODEM_SVC_CTX *ctx, const DADA_TQFTP_PATH *tp, WCHAR *out, size_t cap) {
-    const WCHAR *root = (tp->Domain == DADA_TQFTP_DOMAIN_RW) ? ctx->RwRoot : ctx->RoRoot;
+    const WCHAR *root = (tp->Domain == DADA_TQFTP_DOMAIN_RO) ? ctx->RoRoot : ctx->RwRoot;
     return tqftp_build_win_path_root(root, tp, out, cap);
 }
 
@@ -196,7 +348,7 @@ static int tqftp_stat(void *cookie, const DADA_TQFTP_PATH *tp, dm_u32 *size_out)
         *size_out = fad.nFileSizeLow;
         return 1;
     }
-    if (tp->Domain == DADA_TQFTP_DOMAIN_RW &&
+    if ((tp->Domain == DADA_TQFTP_DOMAIN_RW || tp->Domain == DADA_TQFTP_DOMAIN_SHARED) &&
         tqftp_build_win_path_root(ctx->RoRoot, tp, path, MAX_PATH) &&
         GetFileAttributesExW(path, GetFileExInfoStandard, &fad) &&
         !(fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
@@ -215,7 +367,8 @@ static int tqftp_read_at(void *cookie, const DADA_TQFTP_PATH *tp, dm_u32 offset,
         h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                         NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     }
-    if (h == INVALID_HANDLE_VALUE && tp->Domain == DADA_TQFTP_DOMAIN_RW &&
+    if (h == INVALID_HANDLE_VALUE &&
+        (tp->Domain == DADA_TQFTP_DOMAIN_RW || tp->Domain == DADA_TQFTP_DOMAIN_SHARED) &&
         tqftp_build_win_path_root(ctx->RoRoot, tp, path, MAX_PATH)) {
         h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                         NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -252,6 +405,16 @@ static int tqftp_write_at(void *cookie, const DADA_TQFTP_PATH *tp, dm_u32 offset
     return ok;
 }
 
+static int tqftp_delete(void *cookie, const DADA_TQFTP_PATH *tp) {
+    MODEM_SVC_CTX *ctx = (MODEM_SVC_CTX *)cookie;
+    if (tp->Domain != DADA_TQFTP_DOMAIN_RW) return 0;
+    WCHAR path[MAX_PATH];
+    if (!tqftp_build_win_path(ctx, tp, path, MAX_PATH)) return 0;
+    if (DeleteFileW(path)) return 1;
+    DWORD err = GetLastError();
+    return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? 1 : 0;
+}
+
 static void load_pd_jsons(MODEM_SVC_CTX *ctx, DADA_PDMAP_DB *db) {
     WCHAR pattern[MAX_PATH];
     if (!join_path_ascii(ctx->RoRoot, "pd\\*.jsn", pattern, MAX_PATH)) return;
@@ -285,7 +448,12 @@ static void load_pd_jsons(MODEM_SVC_CTX *ctx, DADA_PDMAP_DB *db) {
 static void send_qrtr(HANDLE dev, const dm_u8 *pkt, dm_u32 len) {
     if (!len) return;
     DWORD ret = 0;
-    DeviceIoControl(dev, DADA_MODEM_QRTR_TX_IOCTL, (LPVOID)pkt, len, NULL, 0, &ret, NULL);
+    if (!DeviceIoControl(dev, DADA_MODEM_QRTR_TX_IOCTL, (LPVOID)pkt, len, NULL, 0, &ret, NULL)) {
+        LOG_BUF lb = { { 0 }, 0 };
+        lb_str(&lb, "QRTR_TX_FAIL len="); lb_u32(&lb, len);
+        lb_str(&lb, " err="); lb_u32(&lb, GetLastError());
+        log_line(lb.Buf);
+    }
 }
 
 static void publish_local_services(HANDLE dev, dm_u32 mpss_node) {
@@ -303,7 +471,7 @@ static void run_modem_loop(int no_boot) {
     static MODEM_SVC_CTX ctx;
     static DADA_RMTFS_SERVER rmtfs;
     static DADA_PDMAP_DB pdmap;
-    static DADA_TQFTP_SESSION tqftp;
+    static DADA_TQFTP_SERVER tqftp;
     static DADA_MODEM_QRTR_RX_REP rx_rep;
     static dm_u8 resp_qmi[12288];
     static dm_u8 resp_qrtr[12384];
@@ -321,9 +489,9 @@ static void run_modem_loop(int no_boot) {
     seed_cow_efs(&ctx);
     DadaPdMapInit(&pdmap);
     load_pd_jsons(&ctx, &pdmap);
-    memset(&tqftp, 0, sizeof(tqftp));
+    DadaTqftpServerInit(&tqftp);
 
-    log_line("dada_modem_service starting");
+    log_line("dada_modem_service starting (v8 multi-session TQFTP)");
 
     while (WaitForSingleObject(gStopEvent, 0) != WAIT_OBJECT_0) {
         gDev = CreateFileW(L"\\\\.\\DadaModem", GENERIC_READ | GENERIC_WRITE,
@@ -350,7 +518,7 @@ static void run_modem_loop(int no_boot) {
         static const DADA_RMTFS_OPS kRmtfsOps = {
             rmtfs_read_part, rmtfs_write_part, rmtfs_sync_part, rmtfs_read_shmem, rmtfs_write_shmem
         };
-        static const DADA_TQFTP_OPS kTqftpOps = { tqftp_stat, tqftp_read_at, tqftp_write_at };
+        static const DADA_TQFTP_OPS kTqftpOps = { tqftp_stat, tqftp_read_at, tqftp_write_at, tqftp_delete };
         DadaRmtfsInit(&rmtfs, rinfo.PhysAddr, rinfo.BufferSize, &kRmtfsOps, &ctx);
 
         int published = 0;
@@ -390,14 +558,21 @@ static void run_modem_loop(int no_boot) {
             dm_u32 rlen = 0;
             if (pkt.DstPort == DADA_MODEM_PORT_RMTFS) {
                 rlen = DadaRmtfsHandleQmi(&rmtfs, pkt.Payload, pkt.Size, resp_qmi, sizeof(resp_qmi));
-                log_line(rlen ? "Served RMTFS QMI request" : "Ignored RMTFS packet");
+                log_qmi_event("RMTFS", pkt.SrcPort, pkt.Payload, pkt.Size, resp_qmi, rlen);
             } else if (pkt.DstPort == DADA_MODEM_PORT_PDMAP) {
                 rlen = DadaPdMapHandleQmi(&pdmap, pkt.Payload, pkt.Size, resp_qmi, sizeof(resp_qmi));
-                log_line(rlen ? "Served PD-Mapper QMI request" : "Ignored PD-Mapper packet");
+                log_qmi_event("PDMAP", pkt.SrcPort, pkt.Payload, pkt.Size, resp_qmi, rlen);
             } else if (pkt.DstPort == DADA_MODEM_PORT_TQFTP) {
-                rlen = DadaTqftpHandlePacket(&tqftp, &kTqftpOps, &ctx, pkt.SrcNode, pkt.SrcPort,
-                                             pkt.Payload, pkt.Size, resp_qmi, sizeof(resp_qmi));
-                log_line(rlen ? "Served TQFTP packet" : "Ignored TQFTP packet");
+                rlen = DadaTqftpServerHandlePacket(&tqftp, &kTqftpOps, &ctx, pkt.SrcNode, pkt.SrcPort,
+                                                   pkt.Payload, pkt.Size, resp_qmi, sizeof(resp_qmi));
+                log_tqftp_event(pkt.SrcPort, pkt.Payload, pkt.Size, resp_qmi, rlen);
+            } else {
+                LOG_BUF lb = { { 0 }, 0 };
+                lb_str(&lb, "QRTR_OTHER src="); lb_u32(&lb, pkt.SrcNode);
+                lb_str(&lb, ":"); lb_u32(&lb, pkt.SrcPort);
+                lb_str(&lb, " dst="); lb_u32(&lb, pkt.DstPort);
+                lb_str(&lb, " len="); lb_u32(&lb, pkt.Size);
+                log_line(lb.Buf);
             }
             if (rlen > 0) {
                 dm_u32 qlen = DadaQrtrPackV1(resp_qrtr, sizeof(resp_qrtr), DADA_QRTR_TYPE_DATA,

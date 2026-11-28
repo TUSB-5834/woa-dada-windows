@@ -80,7 +80,7 @@ BOOLEAN DadaModemTransportIsAlive(VOID);
 VOID DadaModemFillSnapshot(DADA_MODEM_SNAPSHOT *snap);
 VOID DadaModemDumpSmem(DADA_MODEM_SMEM_DUMP *dump);
 NTSTATUS DadaModemQrtrSend(const UCHAR *data, ULONG len);
-NTSTATUS DadaModemQrtrRecv(ULONG timeout_ms, DADA_MODEM_QRTR_RX_REP *rep);
+NTSTATUS DadaModemQrtrRecv(ULONG timeout_ms, ULONG filter_port, DADA_MODEM_QRTR_RX_REP *rep);
 NTSTATUS DadaModemAtSend(const UCHAR *data, ULONG len);
 NTSTATUS DadaModemAtRecv(ULONG timeout_ms, DADA_MODEM_AT_RX_REP *rep);
 

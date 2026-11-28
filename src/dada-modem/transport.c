@@ -5,7 +5,8 @@
  */
 #include "modem.h"
 
-#define MODEM_QRTR_RX_SLOTS         32u
+#define MODEM_QRTR_RX_SLOTS         64u
+#define MODEM_CLIENT_QRTR_RX_SLOTS  16u
 #define MODEM_AT_RX_SLOTS           16u
 #define MODEM_GLINK_INTENT_SLOTS    64u
 #define MODEM_IPCRTR_INTENT_SIZE    DADA_MODEM_MAX_QRTR_PKT
@@ -21,6 +22,7 @@
 #define QRTR_TYPE_RESUME_TX         7u
 #define QRTR_PORT_CTRL              0xFFFFFFFEu
 #define QRTR_LOCAL_NODE             1u
+#define QRTR_PORT_QMI_CLIENT        0x4020u
 
 typedef struct {
     ULONG Length;
@@ -61,6 +63,7 @@ static struct {
     volatile LONG Stopping;
     KEVENT WakeEvent;
     KEVENT QrtrRxEvent;
+    KEVENT ClientQrtrRxEvent;
     KEVENT AtRxEvent;
     PKTHREAD Thread;
 
@@ -104,6 +107,11 @@ static struct {
     ULONG QrtrRxTail;
     ULONG QrtrRxCount;
     QRTR_RX_SLOT *QrtrRxRing;
+
+    ULONG ClientQrtrRxHead;
+    ULONG ClientQrtrRxTail;
+    ULONG ClientQrtrRxCount;
+    QRTR_RX_SLOT *ClientQrtrRxRing;
 
     ULONG AtTxPackets;
     ULONG AtRxPackets;
@@ -502,7 +510,7 @@ static VOID InspectAndEnqueueQrtr(const UCHAR *pkt, ULONG len) {
             h[0] = QRTR_PROTO_VER_1;
             h[1] = QRTR_TYPE_RESUME_TX;
             h[2] = QRTR_LOCAL_NODE;
-            h[3] = QRTR_PORT_CTRL;
+            h[3] = dst_port;
             h[4] = 0u;
             h[5] = 20u;
             h[6] = src_node;
@@ -517,7 +525,18 @@ static VOID InspectAndEnqueueQrtr(const UCHAR *pkt, ULONG len) {
     KIRQL irql;
     KeAcquireSpinLock(&gModem.RxLock, &irql);
     gModem.QrtrRxPackets++;
-    if (gModem.QrtrRxRing && gModem.QrtrRxCount < MODEM_QRTR_RX_SLOTS) {
+    if (type == QRTR_TYPE_DATA && dst_port == QRTR_PORT_QMI_CLIENT) {
+        if (gModem.ClientQrtrRxRing && gModem.ClientQrtrRxCount < MODEM_CLIENT_QRTR_RX_SLOTS) {
+            QRTR_RX_SLOT *slot = &gModem.ClientQrtrRxRing[gModem.ClientQrtrRxTail];
+            slot->Length = len;
+            RtlCopyMemory(slot->Data, pkt, len);
+            gModem.ClientQrtrRxTail = (gModem.ClientQrtrRxTail + 1u) % MODEM_CLIENT_QRTR_RX_SLOTS;
+            gModem.ClientQrtrRxCount++;
+            KeSetEvent(&gModem.ClientQrtrRxEvent, IO_NO_INCREMENT, FALSE);
+        } else {
+            gModem.QrtrRxDropped++;
+        }
+    } else if (gModem.QrtrRxRing && gModem.QrtrRxCount < MODEM_QRTR_RX_SLOTS) {
         QRTR_RX_SLOT *slot = &gModem.QrtrRxRing[gModem.QrtrRxTail];
         slot->Length = len;
         RtlCopyMemory(slot->Data, pkt, len);
@@ -916,6 +935,7 @@ NTSTATUS DadaModemTransportStart(VOID) {
     KeInitializeSpinLock(&gModem.StateLock);
     KeInitializeEvent(&gModem.WakeEvent, SynchronizationEvent, FALSE);
     KeInitializeEvent(&gModem.QrtrRxEvent, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&gModem.ClientQrtrRxEvent, SynchronizationEvent, FALSE);
     KeInitializeEvent(&gModem.AtRxEvent, SynchronizationEvent, FALSE);
 
     gModem.Ipcrtr.Cid = DADA_MODEM_IPCRTR_CID;
@@ -928,8 +948,9 @@ NTSTATUS DadaModemTransportStart(VOID) {
     gModem.Ipcrtr.ReasmBuf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, MODEM_IPCRTR_INTENT_SIZE, 'MdaD');
     gModem.Ds.ReasmBuf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, MODEM_DS_INTENT_SIZE, 'MdaD');
     gModem.QrtrRxRing = (QRTR_RX_SLOT *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(QRTR_RX_SLOT) * MODEM_QRTR_RX_SLOTS, 'MdaD');
+    gModem.ClientQrtrRxRing = (QRTR_RX_SLOT *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(QRTR_RX_SLOT) * MODEM_CLIENT_QRTR_RX_SLOTS, 'MdaD');
     gModem.AtRxRing = (AT_RX_SLOT *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(AT_RX_SLOT) * MODEM_AT_RX_SLOTS, 'MdaD');
-    if (!gModem.Ipcrtr.ReasmBuf || !gModem.Ds.ReasmBuf || !gModem.QrtrRxRing || !gModem.AtRxRing) {
+    if (!gModem.Ipcrtr.ReasmBuf || !gModem.Ds.ReasmBuf || !gModem.QrtrRxRing || !gModem.ClientQrtrRxRing || !gModem.AtRxRing) {
         DadaModemTransportStop();
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -965,6 +986,7 @@ VOID DadaModemTransportStop(VOID) {
     if (gModem.Initialized) {
         KeSetEvent(&gModem.WakeEvent, IO_NO_INCREMENT, FALSE);
         KeSetEvent(&gModem.QrtrRxEvent, IO_NO_INCREMENT, FALSE);
+        KeSetEvent(&gModem.ClientQrtrRxEvent, IO_NO_INCREMENT, FALSE);
         KeSetEvent(&gModem.AtRxEvent, IO_NO_INCREMENT, FALSE);
     }
     if (gModem.Thread) {
@@ -978,6 +1000,7 @@ VOID DadaModemTransportStop(VOID) {
     if (gModem.Ipcrtr.ReasmBuf) { ExFreePoolWithTag(gModem.Ipcrtr.ReasmBuf, 'MdaD'); gModem.Ipcrtr.ReasmBuf = NULL; }
     if (gModem.Ds.ReasmBuf) { ExFreePoolWithTag(gModem.Ds.ReasmBuf, 'MdaD'); gModem.Ds.ReasmBuf = NULL; }
     if (gModem.QrtrRxRing) { ExFreePoolWithTag(gModem.QrtrRxRing, 'MdaD'); gModem.QrtrRxRing = NULL; }
+    if (gModem.ClientQrtrRxRing) { ExFreePoolWithTag(gModem.ClientQrtrRxRing, 'MdaD'); gModem.ClientQrtrRxRing = NULL; }
     if (gModem.AtRxRing) { ExFreePoolWithTag(gModem.AtRxRing, 'MdaD'); gModem.AtRxRing = NULL; }
     gModem.Initialized = FALSE;
 }
@@ -1099,18 +1122,24 @@ NTSTATUS DadaModemQrtrSend(const UCHAR *data, ULONG len) {
     return st;
 }
 
-NTSTATUS DadaModemQrtrRecv(ULONG timeout_ms, DADA_MODEM_QRTR_RX_REP *rep) {
+NTSTATUS DadaModemQrtrRecv(ULONG timeout_ms, ULONG filter_port, DADA_MODEM_QRTR_RX_REP *rep) {
     RtlZeroMemory(rep, sizeof(*rep));
+    BOOLEAN client_q = (filter_port == QRTR_PORT_QMI_CLIENT);
+    PKEVENT evt = client_q ? &gModem.ClientQrtrRxEvent : &gModem.QrtrRxEvent;
     for (ULONG pass = 0; pass < 2u; pass++) {
         KIRQL irql;
         KeAcquireSpinLock(&gModem.RxLock, &irql);
-        if (gModem.QrtrRxRing && gModem.QrtrRxCount > 0) {
-            QRTR_RX_SLOT *slot = &gModem.QrtrRxRing[gModem.QrtrRxHead];
+        QRTR_RX_SLOT *ring = client_q ? gModem.ClientQrtrRxRing : gModem.QrtrRxRing;
+        ULONG *head = client_q ? &gModem.ClientQrtrRxHead : &gModem.QrtrRxHead;
+        ULONG *count = client_q ? &gModem.ClientQrtrRxCount : &gModem.QrtrRxCount;
+        ULONG cap = client_q ? MODEM_CLIENT_QRTR_RX_SLOTS : MODEM_QRTR_RX_SLOTS;
+        if (ring && *count > 0) {
+            QRTR_RX_SLOT *slot = &ring[*head];
             rep->Bytes = slot->Length;
             RtlCopyMemory(rep->Data, slot->Data, slot->Length);
-            gModem.QrtrRxHead = (gModem.QrtrRxHead + 1u) % MODEM_QRTR_RX_SLOTS;
-            gModem.QrtrRxCount--;
-            rep->Remaining = gModem.QrtrRxCount;
+            *head = (*head + 1u) % cap;
+            (*count)--;
+            rep->Remaining = *count;
             rep->RxPackets = gModem.QrtrRxPackets;
             rep->RxDropped = gModem.QrtrRxDropped;
             KeReleaseSpinLock(&gModem.RxLock, irql);
@@ -1123,7 +1152,7 @@ NTSTATUS DadaModemQrtrRecv(ULONG timeout_ms, DADA_MODEM_QRTR_RX_REP *rep) {
         if (pass == 0 && timeout_ms > 0 && !gModem.Stopping) {
             LARGE_INTEGER wait;
             wait.QuadPart = -(LONGLONG)min(timeout_ms, 5000u) * 10000LL;
-            NTSTATUS wst = KeWaitForSingleObject(&gModem.QrtrRxEvent, Executive, KernelMode, FALSE, &wait);
+            NTSTATUS wst = KeWaitForSingleObject(evt, Executive, KernelMode, FALSE, &wait);
             if (wst == STATUS_TIMEOUT) return STATUS_TIMEOUT;
         } else {
             break;

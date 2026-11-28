@@ -66,12 +66,14 @@ static VOID ModemIoControl(WDFQUEUE queue, WDFREQUEST request, size_t out_len, s
         DADA_MODEM_RX_REQ *req = NULL;
         DADA_MODEM_QRTR_RX_REP *rep = NULL;
         ULONG timeout_ms = 250u;
+        ULONG filter_port = 0u;
         if (in_len >= sizeof(*req) && NT_SUCCESS(WdfRequestRetrieveInputBuffer(request, sizeof(*req), (PVOID *)&req, NULL))) {
             timeout_ms = req->TimeoutMs;
+            filter_port = req->Reserved;
         }
         status = WdfRequestRetrieveOutputBuffer(request, sizeof(*rep), (PVOID *)&rep, NULL);
         if (NT_SUCCESS(status)) {
-            status = DadaModemQrtrRecv(timeout_ms, rep);
+            status = DadaModemQrtrRecv(timeout_ms, filter_port, rep);
             if (NT_SUCCESS(status)) info = sizeof(*rep);
         }
         break;

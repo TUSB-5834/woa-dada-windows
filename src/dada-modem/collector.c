@@ -150,7 +150,7 @@ static int qmi_transact(HANDLE dev, dm_u32 dst_node, dm_u32 dst_port, dm_u16 txn
         return 0;
     }
     for (int tries = 0; tries < 10; tries++) {
-        DADA_MODEM_RX_REQ req = { 250u, 0u };
+        DADA_MODEM_RX_REQ req = { 250u, DADA_MODEM_PORT_QMI_CLIENT };
         if (!DeviceIoControl(dev, DADA_MODEM_QRTR_RX_IOCTL, &req, sizeof(req), &rx_rep, sizeof(rx_rep), &ret, NULL)) {
             continue;
         }

@@ -683,10 +683,10 @@ int DadaTqftpResolvePath(const char *tftp_path, int is_write, DADA_TQFTP_PATH *o
         out->Domain = DADA_TQFTP_DOMAIN_RW;
         p += 10;
     } else if (strncmp(p, "shared/", 7) == 0) {
-        out->Domain = is_write ? DADA_TQFTP_DOMAIN_RW : DADA_TQFTP_DOMAIN_RO;
+        out->Domain = is_write ? DADA_TQFTP_DOMAIN_RW : DADA_TQFTP_DOMAIN_SHARED;
         p += 7;
     } else {
-        out->Domain = is_write ? DADA_TQFTP_DOMAIN_RW : DADA_TQFTP_DOMAIN_RO;
+        out->Domain = is_write ? DADA_TQFTP_DOMAIN_RW : DADA_TQFTP_DOMAIN_SHARED;
     }
 
     dm_u32 dst = 0;
@@ -745,22 +745,31 @@ static dm_u32 tftp_append_opt(dm_u8 *resp, dm_u32 cap, dm_u32 pos, const char *k
 
 static dm_u32 tftp_send_block(DADA_TQFTP_SESSION *sess, const DADA_TQFTP_OPS *ops, void *ops_ctx,
                               dm_u16 block, dm_u8 *resp, dm_u32 resp_cap) {
-    if (!ops || !ops->ReadFileAt || resp_cap < 4u + sess->BlkSize) {
+    if (!ops || !ops->ReadFileAt || resp_cap < 4u) {
         return tftp_error(resp, resp_cap, 0u, "io error");
     }
     dm_u32 off = sess->SeekOffset + (dm_u32)(block - 1u) * sess->BlkSize;
+    dm_u32 limit = sess->EndOffset;
     dm_u32 got = 0;
-    if (off < sess->FileSize) {
-        dm_u32 want = sess->FileSize - off;
+    if (off < limit) {
+        dm_u32 want = limit - off;
         if (want > sess->BlkSize) want = sess->BlkSize;
+        if (resp_cap < 4u + want) {
+            return tftp_error(resp, resp_cap, 0u, "io error");
+        }
         if (!ops->ReadFileAt(ops_ctx, &sess->Path, off, resp + 4, want, &got)) {
             return tftp_error(resp, resp_cap, 1u, "read failed");
         }
+        if (got > want) got = want;
     }
     wr16be(resp, DADA_TFTP_OP_DATA);
     wr16be(resp + 2, block);
-    if (got < sess->BlkSize) sess->Active = 0;
+    if (got < sess->BlkSize) sess->Finished = 1;
     return 4u + got;
+}
+
+void DadaTqftpServerInit(DADA_TQFTP_SERVER *srv) {
+    if (srv) memset(srv, 0, sizeof(*srv));
 }
 
 dm_u32 DadaTqftpHandlePacket(DADA_TQFTP_SESSION *sess, const DADA_TQFTP_OPS *ops, void *ops_ctx,
@@ -792,7 +801,11 @@ dm_u32 DadaTqftpHandlePacket(DADA_TQFTP_SESSION *sess, const DADA_TQFTP_OPS *ops
 
         dm_u32 blksize = 512u;
         dm_u32 seek = 0u;
+        dm_u32 rsize = 0u;
+        dm_u32 timeout_s = 0u;
+        dm_u32 timeout_ms = 0u;
         int has_opts = 0, want_blksize = 0, want_tsize = 0, want_seek = 0;
+        int want_rsize = 0, want_wsize = 0, want_timeout = 0, want_timeoutms = 0;
         while (p < end) {
             const char *kz = (const char *)memchr(p, '\0', (size_t)(end - p));
             if (!kz) break;
@@ -818,18 +831,40 @@ dm_u32 DadaTqftpHandlePacket(DADA_TQFTP_SESSION *sess, const DADA_TQFTP_OPS *ops
                 seek = num;
                 want_seek = 1;
                 has_opts = 1;
+            } else if (p_streq_ci(key, "rsize") && parse_u32_dec(val, &num)) {
+                rsize = num;
+                want_rsize = 1;
+                has_opts = 1;
+            } else if (p_streq_ci(key, "wsize") && parse_u32_dec(val, &num)) {
+                /* Negotiate window size down to 1 (lock-step) per RFC 7440. */
+                want_wsize = 1;
+                has_opts = 1;
+            } else if (p_streq_ci(key, "timeoutms") && parse_u32_dec(val, &num)) {
+                timeout_ms = num ? num : 1000u;
+                want_timeoutms = 1;
+                has_opts = 1;
+            } else if (p_streq_ci(key, "timeout") && parse_u32_dec(val, &num)) {
+                timeout_s = num ? num : 1u;
+                want_timeout = 1;
+                has_opts = 1;
             }
         }
 
+        dm_u32 avail = (seek < fsize) ? (fsize - seek) : 0u;
+        dm_u32 rsize_eff = want_rsize ? (rsize < avail ? rsize : avail) : avail;
+
+        dm_u32 saved_seq = sess->LastSeq;
         memset(sess, 0, sizeof(*sess));
         sess->Active = 1;
         sess->Path = resolved;
         sess->FileSize = fsize;
-        sess->BlkSize = blksize;
         sess->SeekOffset = seek;
+        sess->EndOffset = seek + rsize_eff;
+        sess->BlkSize = blksize;
         sess->NextBlock = 1u;
         sess->RemoteNode = src_node;
         sess->RemotePort = src_port;
+        sess->LastSeq = saved_seq;
 
         if (has_opts) {
             wr16be(resp, DADA_TFTP_OP_OACK);
@@ -837,6 +872,10 @@ dm_u32 DadaTqftpHandlePacket(DADA_TQFTP_SESSION *sess, const DADA_TQFTP_OPS *ops
             if (want_blksize) pos = tftp_append_opt(resp, resp_cap, pos, "blksize", blksize);
             if (want_tsize) pos = tftp_append_opt(resp, resp_cap, pos, "tsize", fsize);
             if (want_seek) pos = tftp_append_opt(resp, resp_cap, pos, "seek", seek);
+            if (want_rsize) pos = tftp_append_opt(resp, resp_cap, pos, "rsize", rsize_eff);
+            if (want_wsize) pos = tftp_append_opt(resp, resp_cap, pos, "wsize", 1u);
+            if (want_timeoutms) pos = tftp_append_opt(resp, resp_cap, pos, "timeoutms", timeout_ms);
+            if (want_timeout) pos = tftp_append_opt(resp, resp_cap, pos, "timeout", timeout_s);
             return pos;
         }
         return tftp_send_block(sess, ops, ops_ctx, 1u, resp, resp_cap);
@@ -844,6 +883,11 @@ dm_u32 DadaTqftpHandlePacket(DADA_TQFTP_SESSION *sess, const DADA_TQFTP_OPS *ops
 
     if (op == DADA_TFTP_OP_ACK) {
         if (!sess->Active || sess->IsWrite || sess->RemoteNode != src_node || sess->RemotePort != src_port) return 0;
+        if (sess->Finished) {
+            sess->Active = 0;
+            sess->Finished = 0;
+            return 0;
+        }
         dm_u16 ack_blk = rd16be(req + 2);
         dm_u16 next_blk = (dm_u16)(ack_blk + 1u);
         sess->NextBlock = next_blk;
@@ -871,7 +915,13 @@ dm_u32 DadaTqftpHandlePacket(DADA_TQFTP_SESSION *sess, const DADA_TQFTP_OPS *ops
 
         dm_u32 blksize = 512u;
         dm_u32 seek = 0u;
-        int has_opts = 0, want_blksize = 0, want_seek = 0;
+        dm_u32 tsize = 0u;
+        dm_u32 timeout_s = 0u;
+        dm_u32 timeout_ms = 0u;
+        dm_u32 append_val = 0u;
+        dm_u32 unlink_val = 0u;
+        int has_opts = 0, want_blksize = 0, want_seek = 0, want_tsize = 0;
+        int want_wsize = 0, want_timeout = 0, want_timeoutms = 0, want_append = 0, want_unlink = 0;
         while (p < end) {
             const char *kz = (const char *)memchr(p, '\0', (size_t)(end - p));
             if (!kz) break;
@@ -894,13 +944,66 @@ dm_u32 DadaTqftpHandlePacket(DADA_TQFTP_SESSION *sess, const DADA_TQFTP_OPS *ops
                 seek = num;
                 want_seek = 1;
                 has_opts = 1;
+            } else if (p_streq_ci(key, "tsize") && parse_u32_dec(val, &num)) {
+                tsize = num;
+                want_tsize = 1;
+                has_opts = 1;
+            } else if (p_streq_ci(key, "wsize") && parse_u32_dec(val, &num)) {
+                want_wsize = 1;
+                has_opts = 1;
+            } else if (p_streq_ci(key, "timeoutms") && parse_u32_dec(val, &num)) {
+                timeout_ms = num ? num : 1000u;
+                want_timeoutms = 1;
+                has_opts = 1;
+            } else if (p_streq_ci(key, "timeout") && parse_u32_dec(val, &num)) {
+                timeout_s = num ? num : 1u;
+                want_timeout = 1;
+                has_opts = 1;
+            } else if (p_streq_ci(key, "append") && parse_u32_dec(val, &num)) {
+                append_val = num;
+                want_append = 1;
+                has_opts = 1;
+            } else if (p_streq_ci(key, "do_unlink") && parse_u32_dec(val, &num)) {
+                unlink_val = num;
+                want_unlink = 1;
+                has_opts = 1;
             }
         }
 
-        if (!ops->WriteFileAt(ops_ctx, &resolved, seek, NULL, 0u, seek == 0u ? 1 : 0)) {
+        if (want_unlink && unlink_val != 0u) {
+            if (ops->DeleteFile && !ops->DeleteFile(ops_ctx, &resolved)) {
+                return tftp_error(resp, resp_cap, 2u, "unlink failed");
+            }
+            sess->Active = 0;
+            if (has_opts) {
+                wr16be(resp, DADA_TFTP_OP_OACK);
+                dm_u32 pos = 2u;
+                pos = tftp_append_opt(resp, resp_cap, pos, "do_unlink", 1u);
+                return pos;
+            }
+            wr16be(resp, DADA_TFTP_OP_ACK);
+            wr16be(resp + 2, 0u);
+            return 4u;
+        }
+
+        int truncate = 1;
+        if (want_append && append_val != 0u) {
+            dm_u32 cur_sz = 0u;
+            if (ops->StatFile && ops->StatFile(ops_ctx, &resolved, &cur_sz)) {
+                seek = cur_sz;
+            } else {
+                seek = 0u;
+            }
+            truncate = 0;
+        } else if (want_seek) {
+            truncate = 0;
+        }
+
+        if (!ops->WriteFileAt(ops_ctx, &resolved, seek, NULL, 0u, truncate)) {
             return tftp_error(resp, resp_cap, 2u, "open write failed");
         }
 
+        dm_u32 saved_seq = sess->LastSeq;
         memset(sess, 0, sizeof(*sess));
         sess->Active = 1;
         sess->IsWrite = 1;
@@ -910,12 +1013,18 @@ dm_u32 DadaTqftpHandlePacket(DADA_TQFTP_SESSION *sess, const DADA_TQFTP_OPS *ops
         sess->NextBlock = 1u;
         sess->RemoteNode = src_node;
         sess->RemotePort = src_port;
+        sess->LastSeq = saved_seq;
 
         if (has_opts) {
             wr16be(resp, DADA_TFTP_OP_OACK);
             dm_u32 pos = 2u;
             if (want_blksize) pos = tftp_append_opt(resp, resp_cap, pos, "blksize", blksize);
+            if (want_tsize) pos = tftp_append_opt(resp, resp_cap, pos, "tsize", tsize);
             if (want_seek) pos = tftp_append_opt(resp, resp_cap, pos, "seek", seek);
+            if (want_wsize) pos = tftp_append_opt(resp, resp_cap, pos, "wsize", 1u);
+            if (want_timeoutms) pos = tftp_append_opt(resp, resp_cap, pos, "timeoutms", timeout_ms);
+            if (want_timeout) pos = tftp_append_opt(resp, resp_cap, pos, "timeout", timeout_s);
+            if (want_append) pos = tftp_append_opt(resp, resp_cap, pos, "append", append_val ? 1u : 0u);
             return pos;
         }
         wr16be(resp, DADA_TFTP_OP_ACK);
@@ -944,7 +1053,60 @@ dm_u32 DadaTqftpHandlePacket(DADA_TQFTP_SESSION *sess, const DADA_TQFTP_OPS *ops
         wr16be(resp + 2, blk);
         return 4u;
     }
+
+    if (op == DADA_TFTP_OP_ERROR) {
+        if (sess->Active && sess->RemoteNode == src_node && sess->RemotePort == src_port) {
+            sess->Active = 0;
+            sess->Finished = 0;
+        }
+        return 0;
+    }
     return 0;
+}
+
+dm_u32 DadaTqftpServerHandlePacket(DADA_TQFTP_SERVER *srv, const DADA_TQFTP_OPS *ops, void *ops_ctx,
+                                   dm_u32 src_node, dm_u32 src_port,
+                                   const dm_u8 *req, dm_u32 req_len, dm_u8 *resp, dm_u32 resp_cap) {
+    if (!srv || !req || req_len < 4u || !resp || resp_cap < 16u) return 0;
+    dm_u16 op = rd16be(req);
+    DADA_TQFTP_SESSION *slot = NULL;
+
+    for (dm_u32 i = 0; i < DADA_TQFTP_MAX_SESSIONS; i++) {
+        if (srv->Sessions[i].Active &&
+            srv->Sessions[i].RemoteNode == src_node &&
+            srv->Sessions[i].RemotePort == src_port) {
+            slot = &srv->Sessions[i];
+            break;
+        }
+    }
+
+    if (op == DADA_TFTP_OP_RRQ || op == DADA_TFTP_OP_WRQ) {
+        if (!slot) {
+            for (dm_u32 i = 0; i < DADA_TQFTP_MAX_SESSIONS; i++) {
+                if (!srv->Sessions[i].Active) {
+                    slot = &srv->Sessions[i];
+                    break;
+                }
+            }
+        }
+        if (!slot) {
+            slot = &srv->Sessions[0];
+            for (dm_u32 i = 1; i < DADA_TQFTP_MAX_SESSIONS; i++) {
+                if (srv->Sessions[i].LastSeq < slot->LastSeq) slot = &srv->Sessions[i];
+            }
+        }
+        slot->LastSeq = ++srv->Seq;
+        return DadaTqftpHandlePacket(slot, ops, ops_ctx, src_node, src_port, req, req_len, resp, resp_cap);
+    }
+
+    if (!slot) {
+        if (op == DADA_TFTP_OP_DATA) {
+            return tftp_error(resp, resp_cap, 5u, "unknown transfer");
+        }
+        return 0;
+    }
+    slot->LastSeq = ++srv->Seq;
+    return DadaTqftpHandlePacket(slot, ops, ops_ctx, src_node, src_port, req, req_len, resp, resp_cap);
 }
 
 /* ---------------- Phase 2 QMI DMS / UIM / NAS clients ---------------- */
