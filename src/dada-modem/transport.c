@@ -636,7 +636,7 @@ static BOOLEAN ChanHandleGlink(GLINK_CHAN *ch, USHORT cmd, USHORT p1, ULONG p2, 
             granted = GlinkSend((const UCHAR *)intent, sizeof(intent));
             if (granted) ch->LocalIid++;
         }
-        GlinkCmd(GLINK_CMD_INTENT_REQ_ACK, (USHORT)ch->Cid, granted ? 1u : 0u);
+        GlinkCmd(GLINK_CMD_INTENT_REQ_ACK, (USHORT)ch->Rcid, granted ? 1u : 0u);
         return TRUE;
     }
     if (cmd == GLINK_CMD_TX_DATA || cmd == GLINK_CMD_TX_DATA_CONT) {
@@ -821,16 +821,16 @@ static VOID PollGlinkOnce(VOID) {
         }
         if (avail < size) return;
 
-        ULONG handled_cid = 0;
+        ULONG handled_rcid = 0;
         if (cmd == GLINK_CMD_VERSION) {
             GlinkCmd(GLINK_CMD_VERSION_ACK, p1, p2 & GLINK_FEATURES);
             gModem.VersionReady = TRUE;
         } else if (cmd == GLINK_CMD_VERSION_ACK) {
             gModem.VersionReady = TRUE;
         } else if (ChanHandleGlink(&gModem.Ipcrtr, cmd, p1, p2, tail, frame)) {
-            handled_cid = DADA_MODEM_IPCRTR_CID;
+            handled_rcid = gModem.Ipcrtr.Rcid;
         } else if (ChanHandleGlink(&gModem.Ds, cmd, p1, p2, tail, frame)) {
-            handled_cid = DADA_MODEM_DS_CID;
+            handled_rcid = gModem.Ds.Rcid;
         } else if (cmd == GLINK_CMD_OPEN) {
             /* Politely ACK & track nothing for other MPSS channels so GLINK never stalls. */
             GlinkCmd(GLINK_CMD_OPEN_ACK, p1, 0u);
@@ -840,8 +840,8 @@ static VOID PollGlinkOnce(VOID) {
 
         KeMemoryBarrier();
         Wr32(gModem.Desc, 8u, (tail + size) % gModem.RxLength);
-        if (handled_cid && (cmd == GLINK_CMD_TX_DATA || cmd == GLINK_CMD_TX_DATA_CONT) && !frame[1]) {
-            GlinkCmd(GLINK_CMD_RX_DONE_REUSE, (USHORT)handled_cid, p2);
+        if (handled_rcid && (cmd == GLINK_CMD_TX_DATA || cmd == GLINK_CMD_TX_DATA_CONT) && !frame[1]) {
+            GlinkCmd(GLINK_CMD_RX_DONE_REUSE, (USHORT)handled_rcid, p2);
         }
         KickIpcc(DADA_IPCC_SIGNAL_GLINK);
     }
