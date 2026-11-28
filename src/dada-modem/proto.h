@@ -30,12 +30,14 @@
 #define DADA_QMI_SVC_UIM                0x0Bu
 #define DADA_QMI_SVC_RMTFS              0x0Eu   /* 14 */
 #define DADA_QMI_SVC_WDA                0x1Au
+#define DADA_QMI_SVC_IPA                0x31u   /* 49 */
 #define DADA_QMI_SVC_SERVREG_LOC        0x40u   /* 64 (pd-mapper SERVREG_LOC) */
 #define DADA_QRTR_SVC_TQFTP             0x1000u /* 4096 */
 
 #define DADA_MODEM_PORT_RMTFS           0x4010u
 #define DADA_MODEM_PORT_PDMAP           0x4011u
 #define DADA_MODEM_PORT_TQFTP           0x4012u
+#define DADA_MODEM_PORT_IPA             0x4013u
 #define DADA_MODEM_PORT_QMI_CLIENT      0x4020u
 
 /* QMI message types */
@@ -67,6 +69,30 @@
 #define DADA_UIM_GET_CARD_STATUS        0x002Fu
 #define DADA_NAS_GET_SERVING_SYSTEM     0x0024u
 #define DADA_NAS_GET_SIGNAL_INFO        0x004Fu
+
+/* Phase 3 QMI_IPA (0x31), WDA (0x1A), and WDS (0x01) message IDs */
+#define DADA_IPA_QMI_IND_REGISTER       0x0020u
+#define DADA_IPA_QMI_INIT_DRIVER        0x0021u
+#define DADA_IPA_QMI_INIT_COMPLETE      0x0022u
+#define DADA_IPA_QMI_DRIVER_INIT_DONE   0x0035u
+
+#define DADA_WDA_SET_DATA_FORMAT        0x0020u
+#define DADA_WDA_EP_TYPE_EMBEDDED       5u
+#define DADA_WDA_LINK_RAW_IP            2u
+#define DADA_WDA_AGGR_QMAP              5u
+#define DADA_WDA_AGGR_QMAPV5            9u
+
+#define DADA_WDS_START_NET              0x0020u
+#define DADA_WDS_STOP_NET               0x0021u
+#define DADA_WDS_GET_SETTINGS           0x002Du
+#define DADA_WDS_SET_IP_FAMILY          0x004Du
+#define DADA_WDS_BIND_MUX_DATA_PORT     0x00A2u
+
+/* QMAP v5 framing constants */
+#define DADA_QMAP_FLAG_PAD_MASK         0x3Fu
+#define DADA_QMAP_FLAG_NEXT_HDR         0x40u
+#define DADA_QMAP_FLAG_CMD              0x80u
+#define DADA_QMAPV5_HDR_TYPE_CSUM       0x04u /* (2 << 1), no next hdr */
 
 /* TQFTP opcodes (RFC 1350 + RFC 2347) */
 #define DADA_TFTP_OP_RRQ                1u
@@ -282,5 +308,85 @@ int DadaDmsDecodeOpModeResp(const dm_u8 *buf, dm_u32 len, DADA_DMS_INFO *out);
 int DadaUimDecodeCardStatus(const dm_u8 *buf, dm_u32 len, DADA_UIM_CARD_STATUS *out);
 int DadaNasDecodeServingSystem(const dm_u8 *buf, dm_u32 len, DADA_NAS_SERVING_SYSTEM *out);
 int DadaNasDecodeSignalInfo(const dm_u8 *buf, dm_u32 len, DADA_NAS_SIGNAL_INFO *out);
+
+/* Phase 3: QMI_IPA (0x31), WDA (0x1A), WDS (0x01), QMAP v5, and IPv4/ICMP helpers */
+typedef struct {
+    int IndRegistered;
+    int UcReady;
+    int InitCompleteSent;
+    dm_u32 ModemClientNode;
+    dm_u32 ModemClientPort;
+    dm_u16 NextIndTxn;
+} DADA_IPA_QMI_SERVER;
+
+typedef struct {
+    dm_u16 QmiResult;
+    dm_u16 QmiError;
+    dm_u32 LinkProtocol;
+    dm_u32 UlAggrProto;
+    dm_u32 DlAggrProto;
+    dm_u32 DlMaxDatagrams;
+    dm_u32 DlMaxSize;
+} DADA_WDA_FORMAT_RESP;
+
+typedef struct {
+    dm_u16 QmiResult;
+    dm_u16 QmiError;
+    dm_u32 PacketDataHandle;
+    dm_u16 CallEndReason;
+    dm_u16 VerboseType;
+    dm_u16 VerboseReason;
+} DADA_WDS_START_RESP;
+
+typedef struct {
+    dm_u16 QmiResult;
+    dm_u16 QmiError;
+    dm_u8 HasIpv4;
+    dm_u32 Ipv4Addr;    /* host-order u32: (a<<24)|(b<<16)|(c<<8)|d */
+    dm_u32 SubnetMask;
+    dm_u32 Gateway;
+    dm_u32 Dns1;
+    dm_u32 Dns2;
+    dm_u32 Mtu;
+    dm_u8 IpFamily;
+} DADA_WDS_SETTINGS;
+
+typedef struct {
+    dm_u8 MuxId;
+    dm_u8 IsCmd;
+    dm_u8 HasNextHdr;
+    dm_u8 PadLen;
+    dm_u32 PayloadOff;
+    dm_u32 PayloadLen;
+    dm_u32 FrameBytes;
+} DADA_QMAP_FRAME;
+
+void DadaIpaQmiServerInit(DADA_IPA_QMI_SERVER *srv);
+dm_u32 DadaIpaBuildInitDriverReq(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id, dm_u32 mem_offset, dm_u8 skip_uc_load);
+dm_u32 DadaIpaBuildInitCompleteInd(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id);
+dm_u32 DadaIpaHandleServerQmi(DADA_IPA_QMI_SERVER *srv, dm_u32 src_node, dm_u32 src_port,
+                              const dm_u8 *req, dm_u32 req_len, dm_u8 *resp, dm_u32 resp_cap,
+                              int *should_send_ind_out);
+
+dm_u32 DadaWdaBuildSetDataFormat(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id,
+                                 dm_u32 aggr_proto, dm_u32 dl_max_size, dm_u32 iface_id);
+int DadaWdaDecodeSetDataFormat(const dm_u8 *buf, dm_u32 len, DADA_WDA_FORMAT_RESP *out);
+
+dm_u32 DadaWdsBuildBindMux(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id, dm_u32 iface_id, dm_u8 mux_id);
+dm_u32 DadaWdsBuildSetIpFamily(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id, dm_u8 family);
+dm_u32 DadaWdsBuildStartNet(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id, const char *apn, dm_u8 ip_family);
+int DadaWdsDecodeStartNet(const dm_u8 *buf, dm_u32 len, DADA_WDS_START_RESP *out);
+dm_u32 DadaWdsBuildGetSettings(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id);
+int DadaWdsDecodeSettings(const dm_u8 *buf, dm_u32 len, DADA_WDS_SETTINGS *out);
+dm_u32 DadaWdsBuildStopNet(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id, dm_u32 pdh);
+
+dm_u32 DadaQmapV5Pack(dm_u8 *out, dm_u32 cap, dm_u8 mux_id, const dm_u8 *ip_pkt, dm_u32 ip_len);
+int DadaQmapNextFrame(const dm_u8 *buf, dm_u32 len, dm_u32 *cursor, DADA_QMAP_FRAME *out);
+
+dm_u16 DadaInetChecksum(const dm_u8 *data, dm_u32 len);
+dm_u32 DadaBuildIpv4IcmpEcho(dm_u8 *out, dm_u32 cap, dm_u32 src_ip, dm_u32 dst_ip,
+                             dm_u16 icmp_id, dm_u16 icmp_seq, dm_u32 payload_len);
+int DadaParseIpv4IcmpReply(const dm_u8 *pkt, dm_u32 len, dm_u32 *src_ip_out, dm_u32 *dst_ip_out,
+                           dm_u8 *ttl_out, dm_u16 *id_out, dm_u16 *seq_out);
 
 #endif

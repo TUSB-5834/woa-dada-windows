@@ -72,6 +72,21 @@
 
 #define MPSS_RMTFS_SIZE             0x00400000u
 
+/* IPA v5.5 + GSI v5.5 hardware map from sm8750.dtsi + ipa_data-sm8750.c */
+#define DADA_IPA_REG_PHYS           0x03F40000ULL
+#define DADA_IPA_REG_SIZE           0x00010000u
+#define DADA_IPA_MEM_PHYS           0x03F50000ULL
+#define DADA_IPA_MEM_SIZE           0x00005000u
+#define DADA_IPA_GSI_PHYS           0x03E04000ULL
+#define DADA_IPA_GSI_SIZE           0x000FC000u
+#define DADA_IPA_PAS_ID             15u /* 0x0F */
+#define DADA_IPA_GSI_MEM_PHYS       0x9B090000ULL
+#define DADA_IPA_GSI_MEM_SIZE       0x0000A000u
+#define DADA_IPA_SMEM_ITEM          497u
+#define DADA_IPA_SMEM_SIZE          0x0000D800u
+#define DADA_IPA_SMMU_SID_0         0x4A0u
+#define DADA_IPA_SMMU_SID_1         0x4A2u
+
 /* Transport (SMEM / SMP2P / GLINK / QRTR / AT) */
 NTSTATUS DadaModemTransportStart(VOID);
 VOID DadaModemTransportStop(VOID);
@@ -79,19 +94,31 @@ VOID DadaModemTransportWake(VOID);
 BOOLEAN DadaModemTransportIsAlive(VOID);
 VOID DadaModemFillSnapshot(DADA_MODEM_SNAPSHOT *snap);
 VOID DadaModemDumpSmem(DADA_MODEM_SMEM_DUMP *dump);
+NTSTATUS DadaModemSmemAllocItem(ULONG item, ULONG size, ULONGLONG *phys_out);
 NTSTATUS DadaModemQrtrSend(const UCHAR *data, ULONG len);
 NTSTATUS DadaModemQrtrRecv(ULONG timeout_ms, ULONG filter_port, DADA_MODEM_QRTR_RX_REP *rep);
 NTSTATUS DadaModemAtSend(const UCHAR *data, ULONG len);
 NTSTATUS DadaModemAtRecv(ULONG timeout_ms, DADA_MODEM_AT_RX_REP *rep);
 
-/* PASSIVE_LEVEL MPSS PAS & RMTFS shared memory */
+/* PASSIVE_LEVEL MPSS & IPA PAS / RPMh / QMP / RMTFS shared memory */
 NTSTATUS DadaMpssBootFromWindows(DADA_MODEM_BOOT_REPLY *reply);
 NTSTATUS DadaMpssShutdownFromWindows(DADA_MODEM_BOOT_REPLY *reply);
+NTSTATUS DadaPasVoteIpaPower(BOOLEAN enable, ULONG *ip0_vote_out);
+NTSTATUS DadaPasBootIpaFws(DADA_MODEM_BOOT_REPLY *reply);
 VOID DadaMpssGetRmtfsInfo(DADA_MODEM_RMTFS_INFO *info);
 BOOLEAN DadaMpssIsBooted(VOID);
 BOOLEAN DadaMpssIsDsmAssigned(VOID);
 NTSTATUS DadaMpssRmtfsRead(ULONG offset, UCHAR *dst, ULONG len);
 NTSTATUS DadaMpssRmtfsWrite(ULONG offset, const UCHAR *src, ULONG len);
 VOID DadaMpssCleanup(VOID);
+
+/* Phase 3: SM8750 IPA v5.5 + GSI v5.5 data plane (lazy-started via IOCTL) */
+VOID DadaIpaSetDevice(WDFDEVICE device);
+NTSTATUS DadaIpaStart(DADA_MODEM_IPA_STATUS *status_out);
+NTSTATUS DadaIpaEnableData(DADA_MODEM_IPA_STATUS *status_out);
+VOID DadaIpaGetStatus(DADA_MODEM_IPA_STATUS *status_out);
+NTSTATUS DadaIpaTx(const UCHAR *data, ULONG len);
+NTSTATUS DadaIpaRx(ULONG timeout_ms, DADA_MODEM_IPA_RX_REP *rep);
+VOID DadaIpaStop(VOID);
 
 #endif

@@ -5,8 +5,8 @@
  */
 #include "modem.h"
 
-#define MODEM_QRTR_RX_SLOTS         32u
-#define MODEM_CLIENT_QRTR_RX_SLOTS  8u
+#define MODEM_QRTR_RX_SLOTS         64u
+#define MODEM_CLIENT_QRTR_RX_SLOTS  16u
 #define MODEM_AT_RX_SLOTS           16u
 #define MODEM_GLINK_INTENT_SLOTS    64u
 #define MODEM_IPCRTR_INTENT_SIZE    DADA_MODEM_MAX_QRTR_PKT
@@ -1016,6 +1016,18 @@ VOID DadaModemTransportWake(VOID) {
 
 BOOLEAN DadaModemTransportIsAlive(VOID) {
     return gModem.VersionReady || ((gModem.Smp2pSlaveBits & 0x2u) != 0);
+}
+
+NTSTATUS DadaModemSmemAllocItem(ULONG item, ULONG size, ULONGLONG *phys_out) {
+    if (phys_out) *phys_out = 0ULL;
+    if (!gModem.Initialized || !gModem.Smem) return STATUS_DEVICE_NOT_READY;
+    if (!gModem.Partition && !EnsureSmemAndGlinkReady()) return STATUS_DEVICE_NOT_READY;
+    ULONG actual = 0;
+    PUCHAR ptr = SmemAlloc(item, size, &actual);
+    if (!ptr) return STATUS_INSUFFICIENT_RESOURCES;
+    if (actual != size) return STATUS_DATA_ERROR;
+    if (phys_out) *phys_out = DADA_SMEM_PHYS + (ULONGLONG)(ptr - gModem.Smem);
+    return STATUS_SUCCESS;
 }
 
 VOID DadaModemFillSnapshot(DADA_MODEM_SNAPSHOT *snap) {

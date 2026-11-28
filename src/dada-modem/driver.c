@@ -170,6 +170,62 @@ static VOID ModemIoControl(WDFQUEUE queue, WDFREQUEST request, size_t out_len, s
         }
         break;
     }
+    case DADA_MODEM_IPA_START_IOCTL: {
+        DADA_MODEM_IPA_STATUS *out_buf = NULL;
+        status = WdfRequestRetrieveOutputBuffer(request, sizeof(*out_buf), (PVOID *)&out_buf, NULL);
+        if (NT_SUCCESS(status)) {
+            (VOID)DadaIpaStart(out_buf);
+            info = sizeof(*out_buf);
+            status = STATUS_SUCCESS; /* Return structured Step/NtStatus to caller */
+        }
+        break;
+    }
+    case DADA_MODEM_IPA_ENABLE_DATA_IOCTL: {
+        DADA_MODEM_IPA_STATUS *out_buf = NULL;
+        status = WdfRequestRetrieveOutputBuffer(request, sizeof(*out_buf), (PVOID *)&out_buf, NULL);
+        if (NT_SUCCESS(status)) {
+            (VOID)DadaIpaEnableData(out_buf);
+            info = sizeof(*out_buf);
+            status = STATUS_SUCCESS;
+        }
+        break;
+    }
+    case DADA_MODEM_IPA_STATUS_IOCTL: {
+        DADA_MODEM_IPA_STATUS *out_buf = NULL;
+        status = WdfRequestRetrieveOutputBuffer(request, sizeof(*out_buf), (PVOID *)&out_buf, NULL);
+        if (NT_SUCCESS(status)) {
+            DadaIpaGetStatus(out_buf);
+            info = sizeof(*out_buf);
+        }
+        break;
+    }
+    case DADA_MODEM_IPA_TX_IOCTL: {
+        UCHAR *in_buf = NULL;
+        if (in_len == 0 || in_len > DADA_MODEM_MAX_IPA_TX) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        status = WdfRequestRetrieveInputBuffer(request, in_len, (PVOID *)&in_buf, NULL);
+        if (NT_SUCCESS(status)) {
+            status = DadaIpaTx(in_buf, (ULONG)in_len);
+            if (NT_SUCCESS(status)) info = in_len;
+        }
+        break;
+    }
+    case DADA_MODEM_IPA_RX_IOCTL: {
+        DADA_MODEM_RX_REQ *req = NULL;
+        DADA_MODEM_IPA_RX_REP *rep = NULL;
+        ULONG timeout_ms = 250u;
+        if (in_len >= sizeof(*req) && NT_SUCCESS(WdfRequestRetrieveInputBuffer(request, sizeof(*req), (PVOID *)&req, NULL))) {
+            timeout_ms = req->TimeoutMs;
+        }
+        status = WdfRequestRetrieveOutputBuffer(request, sizeof(*rep), (PVOID *)&rep, NULL);
+        if (NT_SUCCESS(status)) {
+            status = DadaIpaRx(timeout_ms, rep);
+            if (NT_SUCCESS(status)) info = sizeof(*rep);
+        }
+        break;
+    }
     default:
         status = STATUS_INVALID_DEVICE_REQUEST;
         break;
@@ -182,6 +238,7 @@ static NTSTATUS ModemD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) 
     UNREFERENCED_PARAMETER(previous);
     MODEM_DEVICE_CONTEXT *ctx = ModemContext(device);
     /* Lazy init: touch zero hardware / allocate zero pool / start zero threads at OS boot. */
+    DadaIpaSetDevice(device);
     ctx->Active = 1u;
     return STATUS_SUCCESS;
 }
@@ -190,12 +247,14 @@ static NTSTATUS ModemD0Exit(WDFDEVICE device, WDF_POWER_DEVICE_STATE target) {
     UNREFERENCED_PARAMETER(target);
     MODEM_DEVICE_CONTEXT *ctx = ModemContext(device);
     ctx->Active = 0u;
+    DadaIpaStop();
     DadaModemTransportStop();
     return STATUS_SUCCESS;
 }
 
 static VOID ModemCleanup(WDFOBJECT object) {
     UNREFERENCED_PARAMETER(object);
+    DadaIpaStop();
     DadaModemTransportStop();
     DadaMpssCleanup();
 }

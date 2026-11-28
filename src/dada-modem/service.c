@@ -478,6 +478,9 @@ static void publish_local_services(HANDLE dev, dm_u32 mpss_node) {
     send_qrtr(dev, pkt, n);
     n = DadaQrtrPackNewServer(pkt, sizeof(pkt), DADA_QRTR_SVC_TQFTP, 1u, DADA_QRTR_LOCAL_NODE, DADA_MODEM_PORT_TQFTP, mpss_node);
     send_qrtr(dev, pkt, n);
+    /* QMI_IPA host service: svc=0x31(49), instance=0x0101 (vers=1, inst=1) */
+    n = DadaQrtrPackNewServer(pkt, sizeof(pkt), DADA_QMI_SVC_IPA, 0x0101u, DADA_QRTR_LOCAL_NODE, DADA_MODEM_PORT_IPA, mpss_node);
+    send_qrtr(dev, pkt, n);
 }
 
 static void run_modem_loop(int no_boot) {
@@ -485,6 +488,7 @@ static void run_modem_loop(int no_boot) {
     static DADA_RMTFS_SERVER rmtfs;
     static DADA_PDMAP_DB pdmap;
     static DADA_TQFTP_SERVER tqftp;
+    static DADA_IPA_QMI_SERVER ipaqmi;
     static DADA_MODEM_QRTR_RX_REP rx_rep;
     static dm_u8 resp_qmi[12288];
     static dm_u8 resp_qrtr[12384];
@@ -503,8 +507,9 @@ static void run_modem_loop(int no_boot) {
     DadaPdMapInit(&pdmap);
     load_pd_jsons(&ctx, &pdmap);
     DadaTqftpServerInit(&tqftp);
+    DadaIpaQmiServerInit(&ipaqmi);
 
-    log_line("dada_modem_service starting (v10 RMTFS write fix + multi-session TQFTP)");
+    log_line("dada_modem_service starting (v11 Phase 3A IPA QMI host service)");
 
     while (WaitForSingleObject(gStopEvent, 0) != WAIT_OBJECT_0) {
         gDev = CreateFileW(L"\\\\.\\DadaModem", GENERIC_READ | GENERIC_WRITE,
@@ -579,6 +584,36 @@ static void run_modem_loop(int no_boot) {
                 rlen = DadaTqftpServerHandlePacket(&tqftp, &kTqftpOps, &ctx, pkt.SrcNode, pkt.SrcPort,
                                                    pkt.Payload, pkt.Size, resp_qmi, sizeof(resp_qmi));
                 log_tqftp_event(pkt.SrcPort, pkt.Payload, pkt.Size, resp_qmi, rlen);
+            } else if (pkt.DstPort == DADA_MODEM_PORT_IPA) {
+                int send_ind = 0;
+                rlen = DadaIpaHandleServerQmi(&ipaqmi, pkt.SrcNode, pkt.SrcPort,
+                                              pkt.Payload, pkt.Size, resp_qmi, sizeof(resp_qmi), &send_ind);
+                log_qmi_event("IPA_SRV", pkt.SrcPort, pkt.Payload, pkt.Size, resp_qmi, rlen);
+                if (rlen > 0) {
+                    dm_u32 qlen = DadaQrtrPackV1(resp_qrtr, sizeof(resp_qrtr), DADA_QRTR_TYPE_DATA,
+                                                 DADA_QRTR_LOCAL_NODE, pkt.DstPort,
+                                                 pkt.SrcNode, pkt.SrcPort, resp_qmi, rlen);
+                    send_qrtr(gDev, resp_qrtr, qlen);
+                    rlen = 0u; /* already sent before indication */
+                }
+                if (send_ind && !ipaqmi.InitCompleteSent) {
+                    dm_u8 ind_qmi[32], ind_qrtr[96];
+                    dm_u32 ilen = DadaIpaBuildInitCompleteInd(ind_qmi, sizeof(ind_qmi), ipaqmi.NextIndTxn++);
+                    dm_u32 qlen = DadaQrtrPackV1(ind_qrtr, sizeof(ind_qrtr), DADA_QRTR_TYPE_DATA,
+                                                 DADA_QRTR_LOCAL_NODE, DADA_MODEM_PORT_IPA,
+                                                 ipaqmi.ModemClientNode, ipaqmi.ModemClientPort, ind_qmi, ilen);
+                    send_qrtr(gDev, ind_qrtr, qlen);
+                    ipaqmi.InitCompleteSent = 1;
+                    DADA_MODEM_IPA_STATUS ist;
+                    DWORD iret = 0;
+                    memset(&ist, 0, sizeof(ist));
+                    DeviceIoControl(gDev, DADA_MODEM_IPA_ENABLE_DATA_IOCTL, NULL, 0, &ist, sizeof(ist), &iret, NULL);
+                    LOG_BUF lb = { { 0 }, 0 };
+                    lb_str(&lb, "IPA_HANDSHAKE_COMPLETE dataEnabled="); lb_u32(&lb, ist.DataEnabled);
+                    lb_str(&lb, " chTx="); lb_u32(&lb, ist.ChStateModemTx);
+                    lb_str(&lb, " chRx="); lb_u32(&lb, ist.ChStateModemRx);
+                    log_line(lb.Buf);
+                }
             } else {
                 LOG_BUF lb = { { 0 }, 0 };
                 lb_str(&lb, "QRTR_OTHER src="); lb_u32(&lb, pkt.SrcNode);

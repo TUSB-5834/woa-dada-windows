@@ -1277,3 +1277,385 @@ int DadaNasDecodeSignalInfo(const dm_u8 *buf, dm_u32 len, DADA_NAS_SIGNAL_INFO *
     }
     return 1;
 }
+
+/* ---------------- Phase 3: QMI_IPA (0x31), WDA (0x1A), WDS (0x01), QMAP v5 ---------------- */
+
+void DadaIpaQmiServerInit(DADA_IPA_QMI_SERVER *srv) {
+    memset(srv, 0, sizeof(*srv));
+    srv->NextIndTxn = 1u;
+}
+
+static dm_u32 add_tlv_u32(dm_u8 *buf, dm_u32 cap, dm_u32 pos, dm_u8 type, dm_u32 v) {
+    dm_u8 tmp[4];
+    wr32(tmp, v);
+    return DadaQmiAddTlv(buf, cap, pos, type, tmp, 4u);
+}
+
+static dm_u32 add_tlv_pair32(dm_u8 *buf, dm_u32 cap, dm_u32 pos, dm_u8 type, dm_u32 a, dm_u32 b) {
+    dm_u8 tmp[8];
+    wr32(tmp, a);
+    wr32(tmp + 4u, b);
+    return DadaQmiAddTlv(buf, cap, pos, type, tmp, 8u);
+}
+
+dm_u32 DadaIpaBuildInitDriverReq(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id, dm_u32 mem_offset, dm_u8 skip_uc_load) {
+    /* Exact SM8750 SRAM offsets from ipa_data-sm8750.c + ipa_qmi.c */
+    const dm_u32 modem_route_last = 10u; /* modem_route_count = 11 -> max index 10 */
+    dm_u32 pos = DadaQmiBegin(buf, cap, DADA_QMI_REQUEST, txn_id, DADA_IPA_QMI_INIT_DRIVER);
+    if (!pos) return 0u;
+
+    /* 0x10: platform_type = MSM_ANDROID (3) */
+    pos = add_tlv_u32(buf, cap, pos, 0x10u, 3u);
+    /* 0x11: hdr_tbl_info (MODEM_HEADER 0x1708, size 0x240) */
+    pos = add_tlv_pair32(buf, cap, pos, 0x11u, mem_offset + 0x1708u, mem_offset + 0x1708u + 0x0240u - 1u);
+    /* 0x12: v4_route_tbl_info (0x1528, last_index=10) */
+    pos = add_tlv_pair32(buf, cap, pos, 0x12u, mem_offset + 0x1528u, modem_route_last);
+    /* 0x13: v6_route_tbl_info (0x1668, last_index=10) */
+    pos = add_tlv_pair32(buf, cap, pos, 0x13u, mem_offset + 0x1668u, modem_route_last);
+    /* 0x14: v4_filter_tbl_start (0x1308) */
+    pos = add_tlv_u32(buf, cap, pos, 0x14u, mem_offset + 0x1308u);
+    /* 0x15: v6_filter_tbl_start (0x1408) */
+    pos = add_tlv_u32(buf, cap, pos, 0x15u, mem_offset + 0x1408u);
+    /* 0x16: modem_mem_info (0x3938, size 0x0D48) */
+    pos = add_tlv_pair32(buf, cap, pos, 0x16u, mem_offset + 0x3938u, 0x0D48u);
+    /* 0x17: ctrl_comm_dest_end_pt = AP_MODEM_RX (24) */
+    pos = add_tlv_u32(buf, cap, pos, 0x17u, 24u);
+    /* 0x18: skip_uc_load */
+    pos = DadaQmiAddTlv(buf, cap, pos, 0x18u, &skip_uc_load, 1u);
+    /* 0x19: hdr_proc_ctx_tbl_info (MODEM_PROC_CTX 0x1B40, size 0x0B20) */
+    pos = add_tlv_pair32(buf, cap, pos, 0x19u, mem_offset + 0x1B40u, mem_offset + 0x1B40u + 0x0B20u - 1u);
+    /* 0x1B: v4_hash_route_tbl_info (0x1488, last_index=10) */
+    pos = add_tlv_pair32(buf, cap, pos, 0x1Bu, mem_offset + 0x1488u, modem_route_last);
+    /* 0x1C: v6_hash_route_tbl_info (0x15C8, last_index=10) */
+    pos = add_tlv_pair32(buf, cap, pos, 0x1Cu, mem_offset + 0x15C8u, modem_route_last);
+    /* 0x1D: v4_hash_filter_tbl_start (0x1288) */
+    pos = add_tlv_u32(buf, cap, pos, 0x1Du, mem_offset + 0x1288u);
+    /* 0x1E: v6_hash_filter_tbl_start (0x1388) */
+    pos = add_tlv_u32(buf, cap, pos, 0x1Eu, mem_offset + 0x1388u);
+    /* 0x1F / 0x20: hw_stats_quota (0x2868, size 0x60) */
+    pos = add_tlv_u32(buf, cap, pos, 0x1Fu, mem_offset + 0x2868u);
+    pos = add_tlv_u32(buf, cap, pos, 0x20u, 0x0060u);
+    /* 0x21 / 0x22: hw_stats_drop (0x3910, size 0x20) */
+    pos = add_tlv_u32(buf, cap, pos, 0x21u, mem_offset + 0x3910u);
+    pos = add_tlv_u32(buf, cap, pos, 0x22u, 0x0020u);
+    /* 0x23: hw_filter_stats_info (start=0x2CD0 WITHOUT mem_offset!, size=68*16, first=128, last=195) */
+    {
+        dm_u8 fstats[10];
+        wr32(fstats, 0x2CD0u);
+        wr32(fstats + 4u, 68u * 16u);
+        fstats[8] = 128u;
+        fstats[9] = 195u;
+        pos = DadaQmiAddTlv(buf, cap, pos, 0x23u, fstats, sizeof(fstats));
+    }
+    /* 0x24: smem_info (start=0, size=0xD800) */
+    pos = add_tlv_pair32(buf, cap, pos, 0x24u, 0u, 0xD800u);
+
+    if (!pos) return 0u;
+    DadaQmiFinish(buf, pos);
+    return pos;
+}
+
+dm_u32 DadaIpaBuildInitCompleteInd(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id) {
+    dm_u32 pos = DadaQmiBegin(buf, cap, DADA_QMI_INDICATION, txn_id, DADA_IPA_QMI_INIT_COMPLETE);
+    if (!pos) return 0u;
+    pos = DadaQmiAddResult(buf, cap, pos, 0u, 0u);
+    if (!pos) return 0u;
+    DadaQmiFinish(buf, pos);
+    return pos;
+}
+
+dm_u32 DadaIpaHandleServerQmi(DADA_IPA_QMI_SERVER *srv, dm_u32 src_node, dm_u32 src_port,
+                              const dm_u8 *req, dm_u32 req_len, dm_u8 *resp, dm_u32 resp_cap,
+                              int *should_send_ind_out) {
+    if (should_send_ind_out) *should_send_ind_out = 0;
+    DADA_QMI_MSG q;
+    if (!srv || !DadaQmiDecode(req, req_len, &q) || q.Flags != DADA_QMI_REQUEST) return 0u;
+
+    if (q.MsgId == DADA_IPA_QMI_IND_REGISTER) {
+        srv->ModemClientNode = src_node;
+        srv->ModemClientPort = src_port;
+        srv->IndRegistered = 1;
+        if (srv->UcReady && !srv->InitCompleteSent && should_send_ind_out) {
+            *should_send_ind_out = 1;
+        }
+        dm_u32 pos = DadaQmiBegin(resp, resp_cap, DADA_QMI_RESPONSE, q.TxnId, q.MsgId);
+        pos = DadaQmiAddResult(resp, resp_cap, pos, 0u, 0u);
+        if (!pos) return 0u;
+        DadaQmiFinish(resp, pos);
+        return pos;
+    }
+    if (q.MsgId == DADA_IPA_QMI_DRIVER_INIT_DONE) {
+        srv->UcReady = 1;
+        if (srv->IndRegistered && !srv->InitCompleteSent && should_send_ind_out) {
+            *should_send_ind_out = 1;
+        }
+        dm_u32 pos = DadaQmiBegin(resp, resp_cap, DADA_QMI_RESPONSE, q.TxnId, q.MsgId);
+        pos = DadaQmiAddResult(resp, resp_cap, pos, 0u, 0u);
+        if (!pos) return 0u;
+        DadaQmiFinish(resp, pos);
+        return pos;
+    }
+    return 0u;
+}
+
+dm_u32 DadaWdaBuildSetDataFormat(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id,
+                                 dm_u32 aggr_proto, dm_u32 dl_max_size, dm_u32 iface_id) {
+    dm_u32 pos = DadaQmiBegin(buf, cap, DADA_QMI_REQUEST, txn_id, DADA_WDA_SET_DATA_FORMAT);
+    if (!pos) return 0u;
+    dm_u8 qos = 0u;
+    pos = DadaQmiAddTlv(buf, cap, pos, 0x10u, &qos, 1u);
+    pos = add_tlv_u32(buf, cap, pos, 0x11u, DADA_WDA_LINK_RAW_IP);
+    pos = add_tlv_u32(buf, cap, pos, 0x12u, aggr_proto);
+    pos = add_tlv_u32(buf, cap, pos, 0x13u, aggr_proto);
+    pos = add_tlv_u32(buf, cap, pos, 0x15u, 16u);
+    pos = add_tlv_u32(buf, cap, pos, 0x16u, dl_max_size);
+    pos = add_tlv_pair32(buf, cap, pos, 0x17u, DADA_WDA_EP_TYPE_EMBEDDED, iface_id);
+    pos = add_tlv_u32(buf, cap, pos, 0x1Bu, 1u);
+    pos = add_tlv_u32(buf, cap, pos, 0x1Cu, 2048u);
+    if (!pos) return 0u;
+    DadaQmiFinish(buf, pos);
+    return pos;
+}
+
+int DadaWdaDecodeSetDataFormat(const dm_u8 *buf, dm_u32 len, DADA_WDA_FORMAT_RESP *out) {
+    DADA_QMI_MSG q;
+    if (!out || !DadaQmiDecode(buf, len, &q) || q.Flags != DADA_QMI_RESPONSE || q.MsgId != DADA_WDA_SET_DATA_FORMAT) {
+        return 0;
+    }
+    memset(out, 0, sizeof(*out));
+    dm_u32 cur = 0;
+    DADA_QMI_TLV tlv;
+    while (DadaQmiTlvNext(q.Tlvs, q.TlvLen, &cur, &tlv)) {
+        if (tlv.Type == 0x02u && tlv.Len == 4u) {
+            out->QmiResult = rd16(tlv.Val);
+            out->QmiError = rd16(tlv.Val + 2u);
+        } else if (tlv.Type == 0x11u && tlv.Len == 4u) out->LinkProtocol = rd32(tlv.Val);
+        else if (tlv.Type == 0x12u && tlv.Len == 4u) out->UlAggrProto = rd32(tlv.Val);
+        else if (tlv.Type == 0x13u && tlv.Len == 4u) out->DlAggrProto = rd32(tlv.Val);
+        else if (tlv.Type == 0x15u && tlv.Len == 4u) out->DlMaxDatagrams = rd32(tlv.Val);
+        else if (tlv.Type == 0x16u && tlv.Len == 4u) out->DlMaxSize = rd32(tlv.Val);
+    }
+    return 1;
+}
+
+dm_u32 DadaWdsBuildBindMux(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id, dm_u32 iface_id, dm_u8 mux_id) {
+    dm_u32 pos = DadaQmiBegin(buf, cap, DADA_QMI_REQUEST, txn_id, DADA_WDS_BIND_MUX_DATA_PORT);
+    if (!pos) return 0u;
+    pos = add_tlv_pair32(buf, cap, pos, 0x10u, DADA_WDA_EP_TYPE_EMBEDDED, iface_id);
+    pos = DadaQmiAddTlv(buf, cap, pos, 0x11u, &mux_id, 1u);
+    if (!pos) return 0u;
+    DadaQmiFinish(buf, pos);
+    return pos;
+}
+
+dm_u32 DadaWdsBuildSetIpFamily(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id, dm_u8 family) {
+    dm_u32 pos = DadaQmiBegin(buf, cap, DADA_QMI_REQUEST, txn_id, DADA_WDS_SET_IP_FAMILY);
+    if (!pos) return 0u;
+    pos = DadaQmiAddTlv(buf, cap, pos, 0x01u, &family, 1u);
+    if (!pos) return 0u;
+    DadaQmiFinish(buf, pos);
+    return pos;
+}
+
+dm_u32 DadaWdsBuildStartNet(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id, const char *apn, dm_u8 ip_family) {
+    dm_u32 pos = DadaQmiBegin(buf, cap, DADA_QMI_REQUEST, txn_id, DADA_WDS_START_NET);
+    if (!pos) return 0u;
+    if (apn && apn[0]) {
+        dm_u16 alen = (dm_u16)strlen(apn);
+        pos = DadaQmiAddTlv(buf, cap, pos, 0x14u, apn, alen);
+    }
+    if (ip_family) {
+        pos = DadaQmiAddTlv(buf, cap, pos, 0x19u, &ip_family, 1u);
+    }
+    if (!pos) return 0u;
+    DadaQmiFinish(buf, pos);
+    return pos;
+}
+
+int DadaWdsDecodeStartNet(const dm_u8 *buf, dm_u32 len, DADA_WDS_START_RESP *out) {
+    DADA_QMI_MSG q;
+    if (!out || !DadaQmiDecode(buf, len, &q) || q.Flags != DADA_QMI_RESPONSE || q.MsgId != DADA_WDS_START_NET) {
+        return 0;
+    }
+    memset(out, 0, sizeof(*out));
+    dm_u32 cur = 0;
+    DADA_QMI_TLV tlv;
+    while (DadaQmiTlvNext(q.Tlvs, q.TlvLen, &cur, &tlv)) {
+        if (tlv.Type == 0x02u && tlv.Len == 4u) {
+            out->QmiResult = rd16(tlv.Val);
+            out->QmiError = rd16(tlv.Val + 2u);
+        } else if (tlv.Type == 0x01u && tlv.Len == 4u) {
+            out->PacketDataHandle = rd32(tlv.Val);
+        } else if (tlv.Type == 0x10u && tlv.Len == 2u) {
+            out->CallEndReason = rd16(tlv.Val);
+        } else if (tlv.Type == 0x11u && tlv.Len == 4u) {
+            out->VerboseType = rd16(tlv.Val);
+            out->VerboseReason = rd16(tlv.Val + 2u);
+        }
+    }
+    return 1;
+}
+
+dm_u32 DadaWdsBuildGetSettings(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id) {
+    dm_u32 pos = DadaQmiBegin(buf, cap, DADA_QMI_REQUEST, txn_id, DADA_WDS_GET_SETTINGS);
+    if (!pos) return 0u;
+    /* Request DNS(0x10), IPv4(0x100), GW(0x200), Mask(0x400), IPFamily(0x1000), MTU(0x2000) */
+    pos = add_tlv_u32(buf, cap, pos, 0x10u, 0x00003718u);
+    if (!pos) return 0u;
+    DadaQmiFinish(buf, pos);
+    return pos;
+}
+
+int DadaWdsDecodeSettings(const dm_u8 *buf, dm_u32 len, DADA_WDS_SETTINGS *out) {
+    DADA_QMI_MSG q;
+    if (!out || !DadaQmiDecode(buf, len, &q) || q.Flags != DADA_QMI_RESPONSE || q.MsgId != DADA_WDS_GET_SETTINGS) {
+        return 0;
+    }
+    memset(out, 0, sizeof(*out));
+    dm_u32 cur = 0;
+    DADA_QMI_TLV tlv;
+    while (DadaQmiTlvNext(q.Tlvs, q.TlvLen, &cur, &tlv)) {
+        if (tlv.Type == 0x02u && tlv.Len == 4u) {
+            out->QmiResult = rd16(tlv.Val);
+            out->QmiError = rd16(tlv.Val + 2u);
+        } else if (tlv.Type == 0x15u && tlv.Len == 4u) out->Dns1 = rd32(tlv.Val);
+        else if (tlv.Type == 0x16u && tlv.Len == 4u) out->Dns2 = rd32(tlv.Val);
+        else if (tlv.Type == 0x1Eu && tlv.Len == 4u) { out->Ipv4Addr = rd32(tlv.Val); out->HasIpv4 = 1u; }
+        else if (tlv.Type == 0x20u && tlv.Len == 4u) out->Gateway = rd32(tlv.Val);
+        else if (tlv.Type == 0x21u && tlv.Len == 4u) out->SubnetMask = rd32(tlv.Val);
+        else if (tlv.Type == 0x29u && tlv.Len == 4u) out->Mtu = rd32(tlv.Val);
+        else if (tlv.Type == 0x2Bu && tlv.Len == 1u) out->IpFamily = tlv.Val[0];
+    }
+    return 1;
+}
+
+dm_u32 DadaWdsBuildStopNet(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id, dm_u32 pdh) {
+    dm_u32 pos = DadaQmiBegin(buf, cap, DADA_QMI_REQUEST, txn_id, DADA_WDS_STOP_NET);
+    if (!pos) return 0u;
+    pos = add_tlv_u32(buf, cap, pos, 0x01u, pdh);
+    if (!pos) return 0u;
+    DadaQmiFinish(buf, pos);
+    return pos;
+}
+
+dm_u32 DadaQmapV5Pack(dm_u8 *out, dm_u32 cap, dm_u8 mux_id, const dm_u8 *ip_pkt, dm_u32 ip_len) {
+    if (!out || !ip_pkt || ip_len == 0u || ip_len > 0xFFFFu) return 0u;
+    if (8u + ip_len > cap) return 0u;
+    /* 4B rmnet_map_header: flags=NEXT_HEADER (pad=0), mux_id, big-endian pkt_len (IP payload only) */
+    out[0] = DADA_QMAP_FLAG_NEXT_HDR;
+    out[1] = mux_id;
+    out[2] = (dm_u8)(ip_len >> 8);
+    out[3] = (dm_u8)(ip_len & 0xFFu);
+    /* 4B rmnet_map_v5_csum_header: header_type=CSUM_OFFLOAD(2<<1), csum_req=0 (SW checksummed) */
+    out[4] = DADA_QMAPV5_HDR_TYPE_CSUM;
+    out[5] = 0u;
+    out[6] = 0u;
+    out[7] = 0u;
+    memcpy(out + 8u, ip_pkt, ip_len);
+    return 8u + ip_len;
+}
+
+int DadaQmapNextFrame(const dm_u8 *buf, dm_u32 len, dm_u32 *cursor, DADA_QMAP_FRAME *out) {
+    if (!buf || !cursor || !out || *cursor + 4u > len) return 0;
+    dm_u32 start = *cursor;
+    dm_u8 flags = buf[start + 0u];
+    dm_u8 mux_id = buf[start + 1u];
+    dm_u16 pkt_len = (dm_u16)(((dm_u16)buf[start + 2u] << 8) | buf[start + 3u]);
+    dm_u8 pad = flags & DADA_QMAP_FLAG_PAD_MASK;
+    dm_u8 is_cmd = (flags & DADA_QMAP_FLAG_CMD) ? 1u : 0u;
+    dm_u8 has_next = (flags & DADA_QMAP_FLAG_NEXT_HDR) ? 1u : 0u;
+
+    dm_u32 off = start + 4u;
+    if (has_next) {
+        /* Walk 4-byte chained v5 extension headers while bit 0 (NEXT_HEADER) is set. */
+        for (dm_u32 hop = 0; hop < 8u; hop++) {
+            if (off + 4u > len) return 0;
+            dm_u8 hinfo = buf[off];
+            off += 4u;
+            if ((hinfo & 1u) == 0u) break;
+        }
+    }
+    if (pkt_len < pad || off + pkt_len > len) return 0;
+
+    out->MuxId = mux_id;
+    out->IsCmd = is_cmd;
+    out->HasNextHdr = has_next;
+    out->PadLen = pad;
+    out->PayloadOff = off;
+    out->PayloadLen = (dm_u32)(pkt_len - pad);
+    out->FrameBytes = (off - start) + pkt_len;
+    *cursor = off + pkt_len;
+    return 1;
+}
+
+dm_u16 DadaInetChecksum(const dm_u8 *data, dm_u32 len) {
+    dm_u32 sum = 0u;
+    for (dm_u32 i = 0; i + 1u < len; i += 2u) {
+        sum += ((dm_u32)data[i] << 8) | data[i + 1u];
+    }
+    if (len & 1u) sum += (dm_u32)data[len - 1u] << 8;
+    while (sum >> 16) sum = (sum & 0xFFFFu) + (sum >> 16);
+    return (dm_u16)(~sum & 0xFFFFu);
+}
+
+dm_u32 DadaBuildIpv4IcmpEcho(dm_u8 *out, dm_u32 cap, dm_u32 src_ip, dm_u32 dst_ip,
+                             dm_u16 icmp_id, dm_u16 icmp_seq, dm_u32 payload_len) {
+    if (payload_len > 1400u) payload_len = 1400u;
+    dm_u32 total = 20u + 8u + payload_len;
+    if (!out || total > cap) return 0u;
+    memset(out, 0, total);
+
+    /* IPv4 header (20 bytes) */
+    out[0] = 0x45u;
+    out[1] = 0x00u;
+    out[2] = (dm_u8)(total >> 8);
+    out[3] = (dm_u8)(total & 0xFFu);
+    out[4] = (dm_u8)(icmp_seq >> 8);
+    out[5] = (dm_u8)(icmp_seq & 0xFFu);
+    out[6] = 0x40u; /* DF */
+    out[7] = 0x00u;
+    out[8] = 64u;   /* TTL */
+    out[9] = 1u;    /* ICMP */
+    out[12] = (dm_u8)(src_ip >> 24);
+    out[13] = (dm_u8)(src_ip >> 16);
+    out[14] = (dm_u8)(src_ip >> 8);
+    out[15] = (dm_u8)(src_ip & 0xFFu);
+    out[16] = (dm_u8)(dst_ip >> 24);
+    out[17] = (dm_u8)(dst_ip >> 16);
+    out[18] = (dm_u8)(dst_ip >> 8);
+    out[19] = (dm_u8)(dst_ip & 0xFFu);
+    dm_u16 ip_csum = DadaInetChecksum(out, 20u);
+    out[10] = (dm_u8)(ip_csum >> 8);
+    out[11] = (dm_u8)(ip_csum & 0xFFu);
+
+    /* ICMP Echo Request (type=8, code=0) */
+    dm_u8 *icmp = out + 20u;
+    icmp[0] = 8u;
+    icmp[1] = 0u;
+    icmp[4] = (dm_u8)(icmp_id >> 8);
+    icmp[5] = (dm_u8)(icmp_id & 0xFFu);
+    icmp[6] = (dm_u8)(icmp_seq >> 8);
+    icmp[7] = (dm_u8)(icmp_seq & 0xFFu);
+    for (dm_u32 i = 0; i < payload_len; i++) icmp[8u + i] = (dm_u8)('a' + (i % 26u));
+    dm_u16 icmp_csum = DadaInetChecksum(icmp, 8u + payload_len);
+    icmp[2] = (dm_u8)(icmp_csum >> 8);
+    icmp[3] = (dm_u8)(icmp_csum & 0xFFu);
+    return total;
+}
+
+int DadaParseIpv4IcmpReply(const dm_u8 *pkt, dm_u32 len, dm_u32 *src_ip_out, dm_u32 *dst_ip_out,
+                           dm_u8 *ttl_out, dm_u16 *id_out, dm_u16 *seq_out) {
+    if (!pkt || len < 28u) return 0;
+    if ((pkt[0] >> 4) != 4u) return 0;
+    dm_u32 ihl = (dm_u32)(pkt[0] & 0x0Fu) * 4u;
+    if (ihl < 20u || ihl + 8u > len) return 0;
+    if (pkt[9] != 1u) return 0; /* not ICMP */
+    const dm_u8 *icmp = pkt + ihl;
+    if (icmp[0] != 0u || icmp[1] != 0u) return 0; /* not Echo Reply */
+    if (src_ip_out) *src_ip_out = ((dm_u32)pkt[12] << 24) | ((dm_u32)pkt[13] << 16) | ((dm_u32)pkt[14] << 8) | pkt[15];
+    if (dst_ip_out) *dst_ip_out = ((dm_u32)pkt[16] << 24) | ((dm_u32)pkt[17] << 16) | ((dm_u32)pkt[18] << 8) | pkt[19];
+    if (ttl_out) *ttl_out = pkt[8];
+    if (id_out) *id_out = (dm_u16)(((dm_u16)icmp[4] << 8) | icmp[5]);
+    if (seq_out) *seq_out = (dm_u16)(((dm_u16)icmp[6] << 8) | icmp[7]);
+    return 1;
+}

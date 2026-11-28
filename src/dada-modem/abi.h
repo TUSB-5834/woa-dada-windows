@@ -39,6 +39,14 @@ typedef int64_t dm_i64;
 #define DADA_MODEM_AT_TX_IOCTL          0x80022024u
 #define DADA_MODEM_AT_RX_IOCTL          0x80022028u
 #define DADA_MODEM_DUMP_SMEM_IOCTL      0x8002202Cu
+#define DADA_MODEM_IPA_START_IOCTL      0x80022030u
+#define DADA_MODEM_IPA_ENABLE_DATA_IOCTL 0x80022034u
+#define DADA_MODEM_IPA_STATUS_IOCTL     0x80022038u
+#define DADA_MODEM_IPA_TX_IOCTL         0x8002203Cu
+#define DADA_MODEM_IPA_RX_IOCTL         0x80022040u
+
+#define DADA_MODEM_MAX_IPA_TX           4096u
+#define DADA_MODEM_MAX_IPA_RX           8192u
 
 typedef struct {
     dm_u32 Service;
@@ -162,5 +170,44 @@ typedef struct {
     dm_u8 Smp2pIn[128];
     dm_u8 Smp2pOut[128];
 } DADA_MODEM_SMEM_DUMP;
+
+typedef struct {
+    dm_u32 Size;
+    dm_u32 Started;
+    dm_u32 DataEnabled;
+    dm_u32 Step;
+    dm_i32 NtStatus;
+    dm_i32 ScmRet;
+    dm_u32 SmmuReady;
+    dm_u32 SmmuReason;
+    dm_u32 Ip0Vote;
+    dm_u32 GsiStatus;
+    dm_u32 HwFlavor0;
+    dm_u32 HwParam2;
+    dm_u32 HwParam4;
+    dm_u32 MemOffset;
+    dm_u32 MemSize;
+    dm_u64 Smem497Phys;
+    dm_u32 ChStateCmdTx;
+    dm_u32 ChStateLanRx;
+    dm_u32 ChStateModemTx;
+    dm_u32 ChStateModemRx;
+    dm_u32 GsiErrorLog;
+    dm_u32 TxPackets;
+    dm_u32 TxCompleted;
+    dm_u32 RxPackets;
+    dm_u32 RxDropped;
+    dm_u32 RxQueued;
+    dm_u32 LanRxPackets;
+    dm_u32 Reserved;
+} DADA_MODEM_IPA_STATUS;
+
+typedef struct {
+    dm_u32 Bytes;
+    dm_u32 Remaining;
+    dm_u32 RxPackets;
+    dm_u32 RxDropped;
+    dm_u8 Data[DADA_MODEM_MAX_IPA_RX];
+} DADA_MODEM_IPA_RX_REP;
 
 #endif

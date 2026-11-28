@@ -644,7 +644,7 @@ static BOOLEAN QmpWait32(PUCHAR qmp, ULONG off, ULONG val) {
     return FALSE;
 }
 
-static NTSTATUS QmpSendModemLoadState(MPSS_HW_MAP *hw, BOOLEAN on) {
+static NTSTATUS QmpSendMessage(MPSS_HW_MAP *hw, const CHAR *msg) {
     if (MmioRd32(hw->Qmp, 0) != QMP_MAGIC || MmioRd32(hw->Qmp, 4u) != 1u) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
@@ -670,9 +670,6 @@ static NTSTATUS QmpSendModemLoadState(MPSS_HW_MAP *hw, BOOLEAN on) {
         if (!QmpWait32(hw->Qmp, 0x30u, QMP_STATE_UP)) return STATUS_IO_TIMEOUT;
     }
 
-    const CHAR *msg = on
-        ? "{class: image, res: load_state, name: modem, val: on}"
-        : "{class: image, res: load_state, name: modem, val: off}";
     ULONG msg_len = 0;
     while (msg[msg_len] && msg_len < QMP_MSG_LEN) msg_len++;
 
@@ -691,6 +688,12 @@ static NTSTATUS QmpSendModemLoadState(MPSS_HW_MAP *hw, BOOLEAN on) {
         return STATUS_IO_TIMEOUT;
     }
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS QmpSendModemLoadState(MPSS_HW_MAP *hw, BOOLEAN on) {
+    return QmpSendMessage(hw, on
+        ? "{class: image, res: load_state, name: modem, val: on}"
+        : "{class: image, res: load_state, name: modem, val: off}");
 }
 
 static NTSTATUS OpenFirmwareFile(const WCHAR *dir_prefix, const WCHAR *leaf, HANDLE *out_handle, ULONGLONG *out_size) {
@@ -1196,4 +1199,113 @@ VOID DadaMpssCleanup(VOID) {
         gRmtfsBuf = NULL;
         gRmtfsPhys = 0;
     }
+}
+
+NTSTATUS DadaPasVoteIpaPower(BOOLEAN enable, ULONG *ip0_vote_out) {
+    if (ip0_vote_out) *ip0_vote_out = 0u;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_LEVEL;
+
+    MPSS_HW_MAP hw;
+    RtlZeroMemory(&hw, sizeof(hw));
+    PHYSICAL_ADDRESS pa;
+    pa.QuadPart = CMD_DB_PHYS;
+    hw.CmdDb = (PUCHAR)MmMapIoSpaceEx(pa, CMD_DB_SIZE, PAGE_READONLY | PAGE_NOCACHE);
+    pa.QuadPart = RSC_PHYS;
+    hw.Rsc = (PUCHAR)MmMapIoSpaceEx(pa, RSC_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+    pa.QuadPart = QMP_PHYS;
+    hw.Qmp = (PUCHAR)MmMapIoSpaceEx(pa, QMP_MAP_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+    pa.QuadPart = DADA_IPCC_PHYS;
+    hw.Ipcc = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+
+    NTSTATUS st = STATUS_SUCCESS;
+    if (!hw.CmdDb || !hw.Rsc || !hw.Qmp || !hw.Ipcc) {
+        st = STATUS_INSUFFICIENT_RESOURCES;
+        goto cleanup;
+    }
+
+    /* 1. Vote RPMh IPA core clock BCM "IP0" to 120 MHz (or 0 when disabling).
+     * Mirrors clk-rpmh.c: unit = le32(aux->unit) * 1000 Hz; vote = rate / unit. */
+    ULONG ip0_addr = CmdDbAddr(hw.CmdDb, "IP0");
+    if (!ip0_addr) {
+        st = STATUS_NOT_FOUND;
+        goto cleanup;
+    }
+    ULONG vote = 0u;
+    if (enable) {
+        ULONG unit_khz = (ULONG)CmdDbAuxWord(hw.CmdDb, "IP0", 0u) |
+                         ((ULONG)CmdDbAuxWord(hw.CmdDb, "IP0", 1u) << 16);
+        if (unit_khz == 0u) unit_khz = 1000u;
+        ULONGLONG hz = (ULONGLONG)unit_khz * 1000ULL;
+        vote = (ULONG)(120000000ULL / hz);
+        if (vote == 0u) vote = 1u;
+        if (vote > 0x3FFFu) vote = 0x3FFFu;
+    }
+    if (ip0_vote_out) *ip0_vote_out = vote;
+    ULONG tcs_data = enable ? BCM_TCS_CMD(0u, vote) : (1u << 30); /* commit=1, valid=0 */
+    st = RpmhWriteSingle(&hw, ip0_addr, tcs_data);
+    TraceStep("IPA_BCM_IP0", 50u, ip0_addr, tcs_data, (LONG)st);
+    if (!NT_SUCCESS(st)) goto cleanup;
+
+    /* 2. Vote SM8750 memory/config interconnect BCMs for IPA DMA & register path. */
+    if (enable) {
+        static const struct { const CHAR *Name; ULONG Val; } kIpaBcms[] = {
+            { "CN0", 1u }, { "SN0", 0x80u }, { "SH0", 0x80u }, { "MC0", 0x80u }
+        };
+        for (ULONG i = 0; i < RTL_NUMBER_OF(kIpaBcms); i++) {
+            ULONG addr = CmdDbAddr(hw.CmdDb, kIpaBcms[i].Name);
+            if (!addr) continue;
+            (VOID)RpmhWriteSingle(&hw, addr, BCM_TCS_CMD(kIpaBcms[i].Val, kIpaBcms[i].Val));
+        }
+    }
+
+    /* 3. AOSS QMP retention control: val=0 disables IPA power collapse while active. */
+    st = QmpSendMessage(&hw, enable
+        ? "{class: bcm, res: ipa_pc, val: 0}"
+        : "{class: bcm, res: ipa_pc, val: 1}");
+    TraceStep("IPA_QMP_PC", 51u, enable ? 0u : 1u, 0u, (LONG)st);
+
+cleanup:
+    if (hw.Ipcc) MmUnmapIoSpace(hw.Ipcc, PAGE_SIZE);
+    if (hw.Qmp) MmUnmapIoSpace(hw.Qmp, QMP_MAP_SIZE);
+    if (hw.Rsc) MmUnmapIoSpace(hw.Rsc, RSC_SIZE);
+    if (hw.CmdDb) MmUnmapIoSpace(hw.CmdDb, CMD_DB_SIZE);
+    return st;
+}
+
+NTSTATUS DadaPasBootIpaFws(DADA_MODEM_BOOT_REPLY *reply) {
+    RtlZeroMemory(reply, sizeof(*reply));
+    reply->Size = sizeof(*reply);
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        reply->NtStatus = (dm_i32)STATUS_INVALID_LEVEL;
+        return STATUS_INVALID_LEVEL;
+    }
+
+    static const WCHAR *const kDirs[] = {
+        L"\\??\\C:\\ProgramData\\Dada\\Modem\\ro\\firmware",
+        L"\\??\\C:\\ProgramData\\Dada\\Modem\\firmware"
+    };
+    const WCHAR *chosen_dir = NULL;
+    for (ULONG i = 0; i < RTL_NUMBER_OF(kDirs); i++) {
+        HANDLE h = NULL;
+        ULONGLONG sz = 0;
+        if (NT_SUCCESS(OpenFirmwareFile(kDirs[i], L"ipa_fws.mdt", &h, &sz))) {
+            ZwClose(h);
+            chosen_dir = kDirs[i];
+            break;
+        }
+    }
+    if (!chosen_dir) {
+        reply->Step = 60u;
+        reply->NtStatus = (dm_i32)STATUS_OBJECT_NAME_NOT_FOUND;
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+
+    PUCHAR meta = NULL;
+    ULONG meta_sz = 0;
+    NTSTATUS st = PilLoadAndAuth(chosen_dir, L"ipa_fws", DADA_IPA_PAS_ID,
+                                 DADA_IPA_GSI_MEM_PHYS, DADA_IPA_GSI_MEM_SIZE,
+                                 60u, &meta, &meta_sz, reply);
+    if (meta) MmFreeContiguousMemorySpecifyCache(meta, meta_sz, MmNonCached);
+    reply->NtStatus = (dm_i32)st;
+    return st;
 }

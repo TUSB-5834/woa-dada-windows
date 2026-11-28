@@ -474,12 +474,93 @@ static void test_qmi_clients(void) {
     assert(sig.HasNr5g == 1u && sig.Nr5gRsrp == -90 && sig.Nr5gSnr == 150 && sig.Nr5gRsrq == -11);
 }
 
+static void test_phase3_ipa_wds_qmap(void) {
+    /* 1. QMI_IPA INIT_DRIVER request encoding & server handshake state machine */
+    dm_u8 req[256], resp[128], ind[64];
+    dm_u32 n = DadaIpaBuildInitDriverReq(req, sizeof(req), 7u, 0x0100u, 0u);
+    assert(n > 60u && n <= 220u);
+    DADA_QMI_MSG q;
+    assert(DadaQmiDecode(req, n, &q) && q.MsgId == DADA_IPA_QMI_INIT_DRIVER && q.TxnId == 7u);
+    dm_u32 cur = 0, seen_mask = 0;
+    DADA_QMI_TLV tlv;
+    while (DadaQmiTlvNext(q.Tlvs, q.TlvLen, &cur, &tlv)) {
+        if (tlv.Type >= 0x10u && tlv.Type <= 0x24u) seen_mask |= (1u << (tlv.Type - 0x10u));
+        if (tlv.Type == 0x17u) {
+            assert(tlv.Len == 4u && tlv.Val[0] == 24u); /* AP_MODEM_RX ep 24 */
+        }
+        if (tlv.Type == 0x23u) {
+            assert(tlv.Len == 10u && tlv.Val[8] == 128u && tlv.Val[9] == 195u);
+        }
+    }
+    assert((seen_mask & 0x001FBBFFu) == 0x001FBBFFu);
+
+    DADA_IPA_QMI_SERVER srv;
+    DadaIpaQmiServerInit(&srv);
+    dm_u8 ireg[32], idrv[32];
+    dm_u32 rlen = DadaQmiBuildEmptyReq(ireg, sizeof(ireg), 1u, DADA_IPA_QMI_IND_REGISTER);
+    int send_ind = 0;
+    dm_u32 olen = DadaIpaHandleServerQmi(&srv, 0u, 30u, ireg, rlen, resp, sizeof(resp), &send_ind);
+    assert(olen > 0u && !send_ind && srv.IndRegistered && !srv.UcReady);
+    rlen = DadaQmiBuildEmptyReq(idrv, sizeof(idrv), 2u, DADA_IPA_QMI_DRIVER_INIT_DONE);
+    olen = DadaIpaHandleServerQmi(&srv, 0u, 30u, idrv, rlen, resp, sizeof(resp), &send_ind);
+    assert(olen > 0u && send_ind && srv.UcReady);
+    dm_u32 ilen = DadaIpaBuildInitCompleteInd(ind, sizeof(ind), 1u);
+    assert(ilen > 0u && DadaQmiDecode(ind, ilen, &q) && q.Flags == DADA_QMI_INDICATION && q.MsgId == DADA_IPA_QMI_INIT_COMPLETE);
+
+    /* 2. WDA & WDS builders and decoders */
+    n = DadaWdaBuildSetDataFormat(req, sizeof(req), 10u, DADA_WDA_AGGR_QMAPV5, 7168u, 1u);
+    assert(n > 0u && DadaQmiDecode(req, n, &q) && q.MsgId == DADA_WDA_SET_DATA_FORMAT);
+    n = DadaWdsBuildBindMux(req, sizeof(req), 11u, 1u, 1u);
+    assert(n > 0u && DadaQmiDecode(req, n, &q) && q.MsgId == DADA_WDS_BIND_MUX_DATA_PORT);
+    n = DadaWdsBuildStartNet(req, sizeof(req), 12u, "ctnet", 4u);
+    assert(n > 0u && DadaQmiDecode(req, n, &q) && q.MsgId == DADA_WDS_START_NET);
+
+    /* Synthetic WDS GET_CURRENT_SETTINGS response */
+    dm_u32 p = DadaQmiBegin(resp, sizeof(resp), DADA_QMI_RESPONSE, 13u, DADA_WDS_GET_SETTINGS);
+    p = DadaQmiAddResult(resp, sizeof(resp), p, 0u, 0u);
+    dm_u8 ip[4] = { 4u, 3u, 2u, 10u }; /* 10.2.3.4 LE u32 */
+    dm_u8 dns[4] = { 5u, 5u, 5u, 223u }; /* 223.5.5.5 */
+    dm_u8 mtu[4] = { 0xD4u, 0x05u, 0u, 0u }; /* 1492 */
+    p = DadaQmiAddTlv(resp, sizeof(resp), p, 0x1Eu, ip, 4u);
+    p = DadaQmiAddTlv(resp, sizeof(resp), p, 0x15u, dns, 4u);
+    p = DadaQmiAddTlv(resp, sizeof(resp), p, 0x29u, mtu, 4u);
+    DadaQmiFinish(resp, p);
+    DADA_WDS_SETTINGS ws;
+    assert(DadaWdsDecodeSettings(resp, p, &ws) && ws.HasIpv4);
+    assert(ws.Ipv4Addr == 0x0A020304u && ws.Dns1 == 0xDF050505u && ws.Mtu == 1492u);
+
+    /* 3. QMAP v5 pack + multi-frame aggregated unpack + IPv4/ICMP checksum */
+    dm_u8 ip1[128], ip2[128], aggr[512];
+    dm_u32 l1 = DadaBuildIpv4IcmpEcho(ip1, sizeof(ip1), 0x0A020304u, 0xDF050505u, 0xDA15u, 1u, 32u);
+    assert(l1 == 60u);
+    assert(DadaInetChecksum(ip1, 20u) == 0u);
+    assert(DadaInetChecksum(ip1 + 20u, 40u) == 0u);
+    memcpy(ip2, ip1, l1);
+    ip2[20] = 0u; ip2[22] = 0u; ip2[23] = 0u;
+    dm_u16 cs = DadaInetChecksum(ip2 + 20u, 40u);
+    ip2[22] = (dm_u8)(cs >> 8); ip2[23] = (dm_u8)(cs & 0xFFu);
+
+    dm_u32 f1 = DadaQmapV5Pack(aggr, sizeof(aggr), 1u, ip1, l1);
+    dm_u32 f2 = DadaQmapV5Pack(aggr + f1, sizeof(aggr) - f1, 1u, ip2, l1);
+    assert(f1 == 68u && f2 == 68u);
+
+    dm_u32 qcur = 0;
+    DADA_QMAP_FRAME qf;
+    assert(DadaQmapNextFrame(aggr, f1 + f2, &qcur, &qf) && qf.MuxId == 1u && qf.PayloadLen == 60u && !qf.IsCmd);
+    assert(DadaQmapNextFrame(aggr, f1 + f2, &qcur, &qf) && qf.MuxId == 1u && qf.PayloadLen == 60u);
+    dm_u32 rsrc = 0, rdst = 0; dm_u8 ttl = 0; dm_u16 rid = 0, rseq = 0;
+    assert(DadaParseIpv4IcmpReply(aggr + qf.PayloadOff, qf.PayloadLen, &rsrc, &rdst, &ttl, &rid, &rseq));
+    assert(rsrc == 0x0A020304u && rdst == 0xDF050505u && ttl == 64u && rid == 0xDA15u && rseq == 1u);
+    assert(!DadaQmapNextFrame(aggr, f1 + f2, &qcur, &qf));
+}
+
 int main(void) {
     test_qrtr();
     test_rmtfs();
     test_pdmap();
     test_tqftp();
     test_qmi_clients();
-    printf("dada_modem host tests passed (QRTR, RMTFS, PD-Mapper, TQFTP, DMS/UIM/NAS)\n");
+    test_phase3_ipa_wds_qmap();
+    printf("dada_modem host tests passed (QRTR, RMTFS, PD-Mapper, TQFTP, DMS/UIM/NAS, IPA/WDA/WDS/QMAP)\n");
     return 0;
 }
