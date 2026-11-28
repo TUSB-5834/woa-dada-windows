@@ -130,6 +130,18 @@ static VOID ReadFifo(NPU *n, ULONG offset, VOID *data, ULONG length) {
         RtlCopyMemory((PUCHAR)data + i, &word, min(4u, length - i));
     }
 }
+static ULONG PeerState(NPU *n) {
+    ULONG entries = min((ULONG)Read16(n->In, 14), 16u);
+    for (ULONG i = 0; i < entries && SMP2P_HEADER + i * 20 + 20 <= n->InSize; i++) {
+        CHAR name[16];
+        for (ULONG j = 0; j < 16; j += 4) {
+            ULONG word = NpuRead(n->In, SMP2P_HEADER + i * 20 + j);
+            RtlCopyMemory(name + j, &word, 4);
+        }
+        if (!memcmp(name, "slave-kernel\0", 13)) return NpuRead(n->In, SMP2P_HEADER + i * 20 + 16);
+    }
+    return 0;
+}
 static ULONG DspState(NPU *n) {
     if (!n->In) n->In = Find(n, SMP2P_IN, &n->InSize);
     if (!n->In || n->InSize < SMP2P_HEADER || NpuRead(n->In, 0) != 0x504d5324 ||
@@ -148,16 +160,7 @@ static ULONG DspState(NPU *n) {
         NpuWrite(n->Out, 16, (flags & ~2u) | ack);
         Kick(n, 2);
     }
-    ULONG entries = min((ULONG)Read16(n->In, 14), 16u);
-    for (ULONG i = 0; i < entries && SMP2P_HEADER + i * 20 + 20 <= n->InSize; i++) {
-        CHAR name[16];
-        for (ULONG j = 0; j < 16; j += 4) {
-            ULONG word = NpuRead(n->In, SMP2P_HEADER + i * 20 + j);
-            RtlCopyMemory(name + j, &word, 4);
-        }
-        if (!memcmp(name, "slave-kernel\0", 13)) return NpuRead(n->In, SMP2P_HEADER + i * 20 + 16);
-    }
-    return 0;
+    return PeerState(n);
 }
 ULONG NpuSocId(NPU *n) {
     ULONG toc = NPU_SMEM_SIZE - PAGE_SIZE;
@@ -177,7 +180,7 @@ ULONG NpuSocId(NPU *n) {
     }
     return 0;
 }
-NTSTATUS NpuLinkStart(NPU *n) {
+static NTSTATUS FindCdspPartition(NPU *n) {
     ULONG toc = NPU_SMEM_SIZE - PAGE_SIZE;
     if (NpuRead(n->Smem, toc) != 0x434f5424) return STATUS_DEVICE_NOT_READY;
     ULONG count = NpuRead(n->Smem, toc + 8);
@@ -196,6 +199,27 @@ NTSTATUS NpuLinkStart(NPU *n) {
         n->PartitionSize < 32 || NpuRead(n->Smem, n->Partition) != 0x54525024 ||
         n->Cacheline < 8 || n->Cacheline > PAGE_SIZE || (n->Cacheline & (n->Cacheline - 1u)))
         return STATUS_DEVICE_NOT_READY;
+    return STATUS_SUCCESS;
+}
+#ifdef DADA_CDSP
+// An inbound SMP2P flag may survive a warm reset. It justifies attempting
+// the normal protocol. Only a live GLINK exchange can establish readiness.
+NTSTATUS DadaObserveCdsp(NPU *n) {
+    NTSTATUS status = FindCdspPartition(n);
+    if (!NT_SUCCESS(status)) return status;
+    n->In = Find(n, SMP2P_IN, &n->InSize);
+    if (!n->In || n->InSize < SMP2P_HEADER) return STATUS_NOT_FOUND;
+    ULONG version = NpuRead(n->In, 4) & 255u;
+    if (NpuRead(n->In, 0) != 0x504d5324 || (version != 1 && version != 2) ||
+        Read16(n->In, 8) != 5 || Read16(n->In, 10) != 0)
+        return STATUS_DEVICE_PROTOCOL_ERROR;
+    n->State = PeerState(n);
+    return (n->State & 3) == 2 ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
+}
+#endif
+NTSTATUS NpuLinkStart(NPU *n) {
+    NTSTATUS status = FindCdspPartition(n);
+    if (!NT_SUCCESS(status)) return status;
     ULONG size = 0;
     n->Out = Allocate(n, SMP2P_OUT, SMP2P_SIZE, &size);
     if (!n->Out || size < SMP2P_SIZE) return STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -231,7 +255,7 @@ NTSTATUS NpuLinkStart(NPU *n) {
     Command(n, VERSION, 1, 1);
     return STATUS_SUCCESS;
 }
-VOID NpuLinkPoll(NPU *n) {
+static VOID PollFifo(NPU *n) {
     if (!n->Online) return;
     n->State = DspState(n);
     if (n->State & 1u) {
@@ -365,6 +389,13 @@ corrupt:
     n->Closed = TRUE;
     n->LastStatus = STATUS_DEVICE_PROTOCOL_ERROR;
 }
+VOID NpuLinkPoll(NPU *n) {
+    PollFifo(n);
+#ifdef DADA_CDSP
+    n->Firmware = n->Online && !n->Closed && (n->State & 3u) == 2 &&
+                  n->VersionReady && n->Acked && n->Rcid != 0;
+#endif
+}
 BOOLEAN NpuLinkSend(NPU *n, const NPU_MESSAGE *message) {
     if (!n->Online || !n->Acked || !n->Rcid || n->Closed) return FALSE;
     ULONG i;
@@ -387,4 +418,7 @@ VOID NpuLinkClose(NPU *n) {
         for (ULONG i = 0; i < 100 && !n->Closed; i++) { NpuLinkPoll(n); NpuSleep(); }
     }
     n->Online = FALSE;
+#ifdef DADA_CDSP
+    n->Firmware = FALSE;
+#endif
 }

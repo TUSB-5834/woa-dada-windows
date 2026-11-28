@@ -27,6 +27,9 @@ __declspec(dllexport) BOOLEAN NpuSchedulerReady(VOID) {
     WdfObjectAcquireLock(device); NPU *n = NpuContext(device);
     if (n->Firmware && n->Smem && !n->Closed) NpuLinkPoll(n);
     BOOLEAN ready = n->Firmware && n->Online && !n->Closed && !n->Poisoned && n->Smem;
+#ifdef DADA_CDSP
+    ready = ready && n->MappingReady && n->Acked && n->Rcid && (n->State & 3) == 2;
+#endif
     WdfObjectReleaseLock(device); WdfObjectDereference(device); return ready;
 }
 __declspec(dllexport) BOOLEAN NpuSchedulerMemoryReference(const NPU_SCHEDULER_MEMORY *memory, BOOLEAN acquire) {

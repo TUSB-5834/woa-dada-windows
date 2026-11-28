@@ -13,6 +13,7 @@ EVT_WDF_TIMER NpuTimer;
 
 static const GUID NpuInterface = { 0x3287d383, 0x3425, 0x4b2e, { 0x8b, 0x25, 0x9e, 0x41, 0x70, 0xd8, 0x75, 0x00 } };
 
+#ifndef DADA_CDSP
 static NTSTATUS AcpiValue(WDFDEVICE device, const CHAR method[4], PULONG value) {
     ACPI_EVAL_INPUT_BUFFER input = { 0 };
     UCHAR buffer[sizeof(ACPI_EVAL_OUTPUT_BUFFER) + 16] = { 0 };
@@ -43,30 +44,41 @@ static BOOLEAN FirmwareReady(WDFDEVICE device) {
     n->LastResult = NT_SUCCESS(AcpiValue(device, "QERR", &value)) ? value : MAXULONG;
     return FALSE;
 }
+#endif
 NTSTATUS NpuPrepare(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST translated) {
     UNREFERENCED_PARAMETER(raw);
     NPU *n = NpuContext(device);
     NpuMemoryInitialize(n);
+#ifdef DADA_CDSP
+    // The touch platform driver owns the entire Apps SMMU on this board.
+    const ULONGLONG addresses[] = { 0x81d00000, 0x01f43000, 0x00406000 };
+#else
     const ULONGLONG addresses[] = { 0x81d00000, 0x01f43000, 0x00406000, 0x15000000 };
-    const ULONG sizes[] = { NPU_SMEM_SIZE, PAGE_SIZE, PAGE_SIZE, PAGE_SIZE };
+#endif
+    ULONG sizes[] = { NPU_SMEM_SIZE, PAGE_SIZE, PAGE_SIZE, PAGE_SIZE };
     PUCHAR *maps[] = { &n->Smem, &n->Mutex, &n->Ipcc, &n->Smmu };
     ULONG found = 0;
+    NTSTATUS status = STATUS_DEVICE_CONFIGURATION_ERROR;
     for (ULONG i = 0; i < WdfCmResourceListGetCount(translated); i++) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR r = WdfCmResourceListGetDescriptor(translated, i);
         if (!r || r->Type != CmResourceTypeMemory) continue;
         for (ULONG j = 0; j < RTL_NUMBER_OF(addresses); j++) {
             if ((ULONGLONG)r->u.Memory.Start.QuadPart != addresses[j]) continue;
-            if (j == 3 && r->u.Memory.Length == 0x100000) n->SmmuBytes = 0x100000;
-            else if (r->u.Memory.Length == sizes[j]) { if (j == 3) n->SmmuBytes = sizes[j]; }
-            else return STATUS_DEVICE_CONFIGURATION_ERROR;
-            if (*maps[j]) return STATUS_DEVICE_CONFIGURATION_ERROR;
-            *maps[j] = MmMapIoSpaceEx(r->u.Memory.Start, j == 3 ? n->SmmuBytes : sizes[j], PAGE_READWRITE | PAGE_NOCACHE);
-            if (!*maps[j]) return STATUS_INSUFFICIENT_RESOURCES;
+            if (j == 3 && r->u.Memory.Length == 0x100000) sizes[j] = 0x100000;
+            if (*maps[j] || r->u.Memory.Length != sizes[j]) goto failed;
+            *maps[j] = MmMapIoSpaceEx(r->u.Memory.Start, sizes[j], PAGE_READWRITE | PAGE_NOCACHE);
+            if (!*maps[j]) { status = STATUS_INSUFFICIENT_RESOURCES; goto failed; }
+            if (j == 3) n->SmmuBytes = sizes[j];
             found++;
         }
     }
     if (found == RTL_NUMBER_OF(addresses)) { NpuSchedulerBind(device); return STATUS_SUCCESS; }
-    return STATUS_DEVICE_CONFIGURATION_ERROR;
+failed:
+    for (ULONG j = 0; j < RTL_NUMBER_OF(addresses); j++) {
+        if (*maps[j]) { MmUnmapIoSpace(*maps[j], sizes[j]); *maps[j] = NULL; }
+    }
+    n->SmmuBytes = 0;
+    return status;
 }
 NTSTATUS NpuRelease(WDFDEVICE device, WDFCMRESLIST translated) {
     UNREFERENCED_PARAMETER(translated);
@@ -90,14 +102,31 @@ NTSTATUS NpuEnter(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
     UNREFERENCED_PARAMETER(previous);
     NPU *n = NpuContext(device);
     if (NpuBusy(n)) return STATUS_DEVICE_BUSY;
+#ifndef DADA_CDSP
     n->Firmware = FirmwareReady(device);
+#endif
     n->VersionReady = n->Opening = n->Acked = n->Advertised = n->IntentRequested = FALSE;
     n->Rcid = n->IntentCount = n->PendingCommand = n->State = 0;
     n->In = n->Out = n->Desc = n->Tx = n->Rx = NULL;
     n->Partition = n->PartitionSize = 0;
     n->Closed = FALSE;
     n->Poisoned = FALSE;
+#ifdef DADA_CDSP
+    n->Firmware = n->Online = FALSE;
+    n->LastStatus = DadaObserveCdsp(n);
+    WDFKEY key;
+    if (NT_SUCCESS(WdfDeviceOpenRegistryKey(device,PLUGPLAY_REGKEY_DEVICE,KEY_SET_VALUE,
+                                           WDF_NO_OBJECT_ATTRIBUTES,&key))) {
+        DECLARE_CONST_UNICODE_STRING(statusName,L"CdspPeerStatus");
+        DECLARE_CONST_UNICODE_STRING(stateName,L"CdspPeerState");
+        WdfRegistryAssignULong(key,&statusName,(ULONG)n->LastStatus);
+        WdfRegistryAssignULong(key,&stateName,n->State);
+        WdfRegistryClose(key);
+    }
+    if (NT_SUCCESS(n->LastStatus)) n->LastStatus = NpuLinkStart(n);
+#else
     n->LastStatus = n->Firmware ? NpuLinkStart(n) : STATUS_DEVICE_NOT_READY;
+#endif
     if (NT_SUCCESS((NTSTATUS)n->LastStatus) && n->SmmuBytes >= 0x100000) n->LastStatus = NpuMappingAcquire(n);
     if (NT_SUCCESS((NTSTATUS)n->LastStatus)) WdfTimerStart(n->Timer, WDF_REL_TIMEOUT_IN_MS(1));
     // The ACPI node remains installable before its first firmware-enabled boot.

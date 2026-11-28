@@ -9,6 +9,11 @@ static BOOLEAN Overlap(ULONG a, ULONG b) {
 }
 NTSTATUS NpuMappingAcquire(NPU *n) {
     if (n->MappingReady) return STATUS_SUCCESS;
+#ifdef DADA_CDSP
+    // DMA requires a board-owned translated domain. A matching stream ID
+    // alone does not authorize reusing the storage controller's DMA context.
+    if (!n->Smmu || n->SmmuBytes < 0x100000) return STATUS_NOT_SUPPORTED;
+#endif
     PLATFORM_LOCK_GUARD guard = { 0 };
     NTSTATUS status = PlatformLockAcquire(&guard, TRUE);
     if (!NT_SUCCESS(status)) return status;

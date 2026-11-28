@@ -116,6 +116,9 @@ static __inline VOID NpuSleep(VOID) {
 VOID NpuWakeTimer(PEX_TIMER timer, PVOID context);
 VOID NpuRpcReply(NPU *n, ULONGLONG context, ULONG result);
 
+#ifdef DADA_CDSP
+NTSTATUS DadaObserveCdsp(NPU *n);
+#endif
 NTSTATUS NpuLinkStart(NPU *n);
 VOID NpuLinkPoll(NPU *n);
 BOOLEAN NpuLinkSend(NPU *n, const NPU_MESSAGE *message);
