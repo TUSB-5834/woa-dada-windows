@@ -183,10 +183,15 @@ static VOID HandleGenericMap(PDADA_SMMU_DEV dev, WDFREQUEST request, size_t in_l
     status = WdfRequestRetrieveOutputBuffer(request, sizeof(*out_rep), (PVOID *)&out_rep, NULL);
     if (!NT_SUCCESS(status)) { WdfRequestComplete(request, status); return; }
 
+    DADA_SMMU_MAP_REQ req = *in_req;
+    DADA_SMMU_MAP_REPLY rep;
+    RtlZeroMemory(&rep, sizeof(rep));
+
     WdfWaitLockAcquire(dev->Lock, NULL);
-    status = ExecuteMapLocked(dev, in_req->client_tag, in_req->count, in_req->ids, in_req->masks, out_rep);
+    status = ExecuteMapLocked(dev, req.client_tag, req.count, req.ids, req.masks, &rep);
     WdfWaitLockRelease(dev->Lock);
 
+    *out_rep = rep;
     WdfRequestCompleteWithInformation(request, status, sizeof(*out_rep));
 }
 
