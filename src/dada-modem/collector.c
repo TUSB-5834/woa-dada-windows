@@ -90,9 +90,12 @@ static void print_snapshot(const DADA_MODEM_SNAPSHOT *s) {
     puts_raw("  \"glinkVersionReady\": "); put_u64(s->GlinkVersionReady); puts_raw(",\n");
     puts_raw("  \"linkStatus\": "); put_hex64((dm_u32)s->LinkStatus); puts_raw(",\n");
     puts_raw("  \"ipcrtrOpen\": "); put_u64(s->IpcrtrOpen); puts_raw(",\n");
+    puts_raw("  \"ipcrtrRcid\": "); put_u64(s->IpcrtrRcid); puts_raw(",\n");
     puts_raw("  \"dsOpen\": "); put_u64(s->DsOpen); puts_raw(",\n");
+    puts_raw("  \"dsRcid\": "); put_u64(s->DsRcid); puts_raw(",\n");
     puts_raw("  \"qrtrTxPackets\": "); put_u64(s->QrtrTxPackets); puts_raw(",\n");
     puts_raw("  \"qrtrRxPackets\": "); put_u64(s->QrtrRxPackets); puts_raw(",\n");
+    puts_raw("  \"qrtrRxQueued\": "); put_u64(s->QrtrRxQueued); puts_raw(",\n");
     puts_raw("  \"qrtrRxDropped\": "); put_u64(s->QrtrRxDropped); puts_raw(",\n");
     puts_raw("  \"crashReason\": "); put_json_str(s->CrashReason); puts_raw(",\n");
     puts_raw("  \"serverCount\": "); put_u64(s->ServerCount); puts_raw(",\n");

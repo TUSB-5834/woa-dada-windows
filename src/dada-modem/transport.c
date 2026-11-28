@@ -38,6 +38,7 @@ typedef struct {
     ULONG MaxIntentSize;
     BOOLEAN Opening;
     BOOLEAN Acked;
+    BOOLEAN IntentsAdvertised;
     BOOLEAN Requested;
     ULONG Rcid;
     ULONG RemoteCount;
@@ -69,6 +70,9 @@ static struct {
     ULONG Partition;
     ULONG PartitionSize;
     ULONG Cacheline;
+    ULONG GlobalPartition;
+    ULONG GlobalPartitionSize;
+    ULONG GlobalCacheline;
     PUCHAR Smp2pIn;
     ULONG Smp2pInSize;
     PUCHAR Smp2pOut;
@@ -148,31 +152,31 @@ static VOID SmemUnlock(VOID) {
     if (gModem.Mutex) Wr32(gModem.Mutex, 0, 0u);
 }
 
-static PUCHAR SmemFind(ULONG wanted, ULONG *size_out) {
-    if (!gModem.Smem || !gModem.Partition) return NULL;
-    ULONG free_off = Rd32(gModem.Smem, gModem.Partition + 12u);
-    if (free_off < 32u || free_off > gModem.PartitionSize) return NULL;
+static PUCHAR SmemFindIn(ULONG part_off, ULONG part_size, ULONG cacheline, ULONG wanted, ULONG *size_out) {
+    if (!gModem.Smem || !part_off || part_size < 32u) return NULL;
+    ULONG free_off = Rd32(gModem.Smem, part_off + 12u);
+    if (free_off < 32u || free_off > part_size) return NULL;
     ULONG cursor = 32u;
-    while (cursor + 16u <= free_off && cursor + 16u <= gModem.PartitionSize) {
-        ULONG base = gModem.Partition + cursor;
+    while (cursor + 16u <= free_off && cursor + 16u <= part_size) {
+        ULONG base = part_off + cursor;
         ULONG item_size = Rd32(gModem.Smem, base + 4u);
         USHORT pad_data = Rd16(gModem.Smem, base + 8u);
         USHORT pad_hdr = Rd16(gModem.Smem, base + 10u);
         if (Rd16(gModem.Smem, base) != DADA_SMEM_CANARY) break;
-        if (item_size < pad_data || cursor + 16u + pad_hdr + item_size > gModem.PartitionSize) break;
+        if (item_size < pad_data || cursor + 16u + pad_hdr + item_size > part_size) break;
         if (Rd16(gModem.Smem, base + 2u) == wanted) {
             if (size_out) *size_out = item_size - pad_data;
             return gModem.Smem + base + 16u + pad_hdr;
         }
         cursor += 16u + pad_hdr + item_size;
     }
-    /* Cached SMEM entries grow backwards from PartitionSize down to cached_off. */
-    ULONG cached = Rd32(gModem.Smem, gModem.Partition + 16u);
-    if (cached < free_off || cached > gModem.PartitionSize || !gModem.Cacheline) return NULL;
-    ULONG hdr_sz = (16u + gModem.Cacheline - 1u) & ~(gModem.Cacheline - 1u);
-    if (hdr_sz > gModem.PartitionSize) return NULL;
-    for (ULONG at = gModem.PartitionSize - hdr_sz; at > cached; ) {
-        ULONG base = gModem.Partition + at;
+    /* Cached SMEM entries grow backwards from part_size down to cached_off. */
+    ULONG cached = Rd32(gModem.Smem, part_off + 16u);
+    if (cached < free_off || cached > part_size || !cacheline) return NULL;
+    ULONG hdr_sz = (16u + cacheline - 1u) & ~(cacheline - 1u);
+    if (hdr_sz > part_size) return NULL;
+    for (ULONG at = part_size - hdr_sz; at > cached; ) {
+        ULONG base = part_off + at;
         ULONG item_size = Rd32(gModem.Smem, base + 4u);
         USHORT pad_data = Rd16(gModem.Smem, base + 8u);
         if (Rd16(gModem.Smem, base) != DADA_SMEM_CANARY || pad_data > item_size || item_size > at - cached) break;
@@ -184,6 +188,10 @@ static PUCHAR SmemFind(ULONG wanted, ULONG *size_out) {
         at -= item_size + hdr_sz;
     }
     return NULL;
+}
+
+static PUCHAR SmemFind(ULONG wanted, ULONG *size_out) {
+    return SmemFindIn(gModem.Partition, gModem.PartitionSize, gModem.Cacheline, wanted, size_out);
 }
 
 static PUCHAR SmemAlloc(ULONG item, ULONG size, ULONG *size_out) {
@@ -305,6 +313,10 @@ static VOID UpdateSmp2pAndCrashReason(VOID) {
 
     ULONG crash_sz = 0;
     PUCHAR crash = SmemFind(DADA_MPSS_CRASH_SMEM_ITEM, &crash_sz);
+    if (!crash && gModem.GlobalPartition) {
+        crash = SmemFindIn(gModem.GlobalPartition, gModem.GlobalPartitionSize, gModem.GlobalCacheline,
+                           DADA_MPSS_CRASH_SMEM_ITEM, &crash_sz);
+    }
     if (crash && crash_sz > 0) {
         ULONG copy_n = min(crash_sz, DADA_MODEM_CRASH_REASON_MAX - 1u);
         KIRQL irql;
@@ -545,6 +557,26 @@ static VOID ChanPollOpen(GLINK_CHAN *ch) {
     }
 }
 
+static VOID ChanMaybeAdvertiseIntents(GLINK_CHAN *ch) {
+    if (!ch->Acked || !ch->Rcid || ch->IntentsAdvertised) return;
+    /* Advertise local RX intents only AFTER both OPEN and OPEN_ACK have completed. */
+    if (ch->Cid == DADA_MODEM_IPCRTR_CID) {
+        static const ULONG kSizes[] = { 2048u, 2048u, 2048u, 2048u, 8192u, 8192u, 16384u, 16384u };
+        for (ULONG k = 0; k < RTL_NUMBER_OF(kSizes); k++) {
+            ch->LocalIid++;
+            ULONG intent[4] = { GLINK_CMD_INTENT | (ch->Cid << 16), 1u, kSizes[k], ch->LocalIid };
+            GlinkSend((const UCHAR *)intent, sizeof(intent));
+        }
+    } else {
+        for (ULONG k = 0; k < 2u; k++) {
+            ch->LocalIid++;
+            ULONG intent[4] = { GLINK_CMD_INTENT | (ch->Cid << 16), 1u, ch->MaxIntentSize, ch->LocalIid };
+            GlinkSend((const UCHAR *)intent, sizeof(intent));
+        }
+    }
+    ch->IntentsAdvertised = TRUE;
+}
+
 static BOOLEAN ChanHandleGlink(GLINK_CHAN *ch, USHORT cmd, USHORT p1, ULONG p2, ULONG tail, const ULONG *frame) {
     if (cmd == GLINK_CMD_OPEN) {
         CHAR name[32];
@@ -557,24 +589,19 @@ static BOOLEAN ChanHandleGlink(GLINK_CHAN *ch, USHORT cmd, USHORT p1, ULONG p2, 
         ch->Rcid = p1;
         ch->RemoteCount = 0;
         ch->LocalIid = 0;
+        ch->IntentsAdvertised = FALSE;
         ch->ReasmLen = 0;
         ch->ReasmLiid = 0;
         KeReleaseSpinLock(&gModem.StateLock, irql);
 
         GlinkCmd(GLINK_CMD_OPEN_ACK, p1, 0u);
-
-        /* Pre-post multiple RX intents (4 for IPCRTR, 2 for DS) so MPSS never stalls. */
-        ULONG prepost = (ch->Cid == DADA_MODEM_IPCRTR_CID) ? 4u : 2u;
-        for (ULONG k = 0; k < prepost; k++) {
-            ch->LocalIid++;
-            ULONG intent[4] = { GLINK_CMD_INTENT | (ch->Cid << 16), 1u, ch->MaxIntentSize, ch->LocalIid };
-            GlinkSend((const UCHAR *)intent, sizeof(intent));
-        }
         ChanPollOpen(ch);
+        ChanMaybeAdvertiseIntents(ch);
         return TRUE;
     }
     if (cmd == GLINK_CMD_OPEN_ACK && p1 == ch->Cid) {
         ch->Acked = TRUE;
+        ChanMaybeAdvertiseIntents(ch);
         GlinkCmd(GLINK_CMD_RX_INTENT_REQ, (USHORT)ch->Cid,
                  (ch->Cid == DADA_MODEM_IPCRTR_CID) ? 4096u : 512u);
         return TRUE;
@@ -582,6 +609,7 @@ static BOOLEAN ChanHandleGlink(GLINK_CHAN *ch, USHORT cmd, USHORT p1, ULONG p2, 
     if (cmd == GLINK_CMD_CLOSE_ACK && p1 == ch->Cid) {
         ch->Acked = FALSE;
         ch->Opening = FALSE;
+        ch->IntentsAdvertised = FALSE;
         return TRUE;
     }
     if (!ch->Rcid || p1 != ch->Rcid) return FALSE;
@@ -636,7 +664,7 @@ static BOOLEAN ChanHandleGlink(GLINK_CHAN *ch, USHORT cmd, USHORT p1, ULONG p2, 
             granted = GlinkSend((const UCHAR *)intent, sizeof(intent));
             if (granted) ch->LocalIid++;
         }
-        GlinkCmd(GLINK_CMD_INTENT_REQ_ACK, (USHORT)ch->Rcid, granted ? 1u : 0u);
+        GlinkCmd(GLINK_CMD_INTENT_REQ_ACK, (USHORT)ch->Cid, granted ? 1u : 0u);
         return TRUE;
     }
     if (cmd == GLINK_CMD_TX_DATA || cmd == GLINK_CMD_TX_DATA_CONT) {
@@ -702,6 +730,15 @@ static BOOLEAN EnsureSmemAndGlinkReady(VOID) {
                 gModem.Partition = Rd32(gModem.Smem, entry);
                 gModem.PartitionSize = Rd32(gModem.Smem, entry + 4u);
                 gModem.Cacheline = Rd32(gModem.Smem, entry + 16u);
+            } else if (h0 == 0xFFFEu && h1 == 0xFFFEu) {
+                ULONG goff = Rd32(gModem.Smem, entry);
+                ULONG gsz = Rd32(gModem.Smem, entry + 4u);
+                if (goff && gsz >= 32u && goff + gsz <= DADA_SMEM_SIZE &&
+                    Rd32(gModem.Smem, goff) == DADA_SMEM_PART_MAGIC) {
+                    gModem.GlobalPartition = goff;
+                    gModem.GlobalPartitionSize = gsz;
+                    gModem.GlobalCacheline = Rd32(gModem.Smem, entry + 16u);
+                }
             }
         }
         if (!gModem.Partition || gModem.Partition + gModem.PartitionSize > DADA_SMEM_SIZE ||
@@ -821,16 +858,16 @@ static VOID PollGlinkOnce(VOID) {
         }
         if (avail < size) return;
 
-        ULONG handled_rcid = 0;
+        ULONG handled_cid = 0;
         if (cmd == GLINK_CMD_VERSION) {
             GlinkCmd(GLINK_CMD_VERSION_ACK, p1, p2 & GLINK_FEATURES);
             gModem.VersionReady = TRUE;
         } else if (cmd == GLINK_CMD_VERSION_ACK) {
             gModem.VersionReady = TRUE;
         } else if (ChanHandleGlink(&gModem.Ipcrtr, cmd, p1, p2, tail, frame)) {
-            handled_rcid = gModem.Ipcrtr.Rcid;
+            handled_cid = DADA_MODEM_IPCRTR_CID;
         } else if (ChanHandleGlink(&gModem.Ds, cmd, p1, p2, tail, frame)) {
-            handled_rcid = gModem.Ds.Rcid;
+            handled_cid = DADA_MODEM_DS_CID;
         } else if (cmd == GLINK_CMD_OPEN) {
             /* Politely ACK & track nothing for other MPSS channels so GLINK never stalls. */
             GlinkCmd(GLINK_CMD_OPEN_ACK, p1, 0u);
@@ -840,8 +877,8 @@ static VOID PollGlinkOnce(VOID) {
 
         KeMemoryBarrier();
         Wr32(gModem.Desc, 8u, (tail + size) % gModem.RxLength);
-        if (handled_rcid && (cmd == GLINK_CMD_TX_DATA || cmd == GLINK_CMD_TX_DATA_CONT) && !frame[1]) {
-            GlinkCmd(GLINK_CMD_RX_DONE_REUSE, (USHORT)handled_rcid, p2);
+        if (handled_cid && (cmd == GLINK_CMD_TX_DATA || cmd == GLINK_CMD_TX_DATA_CONT) && !frame[1]) {
+            GlinkCmd(GLINK_CMD_RX_DONE_REUSE, (USHORT)handled_cid, p2);
         }
         KickIpcc(DADA_IPCC_SIGNAL_GLINK);
     }
