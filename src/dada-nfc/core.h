@@ -27,8 +27,12 @@ extern "C" {
 #define DN_NCI_MT_NTF          3u
 
 #define DN_NCI_RF_INTF_FRAME   0x01u
+#define DN_NCI_RF_INTF_ISODEP  0x02u
+#define DN_NCI_RF_INTF_NFCDEP  0x03u
 #define DN_NCI_RF_INTF_MIFARE  0x80u
 #define DN_NCI_RF_PROTO_T2T    0x02u
+#define DN_NCI_RF_PROTO_ISODEP 0x04u
+#define DN_NCI_RF_PROTO_NFCDEP 0x05u
 #define DN_NCI_RF_PROTO_MIFARE 0x80u
 
 #define DN_MFC_REQ_XCHG_DATA   0x10u
@@ -115,6 +119,23 @@ typedef struct {
     uint8_t pending_count;
     uint32_t config_params_filtered;
 
+    /* Host Card Emulation (NFC Forum Type-4A Tag NDEF responder) */
+    DADA_NFC_CE_CONFIG ce_cfg;
+    uint8_t disc_active;
+    uint8_t last_disc_cmd[64];
+    uint8_t last_disc_cmd_len;
+    uint8_t ce_uid_applied;
+    uint8_t ce_active;
+    uint8_t ce_listen_sleep;
+    uint8_t ce_app_selected;
+    uint8_t ce_file_selected;
+    uint32_t ce_rf_field_ntfs;
+    uint32_t ce_listen_activations;
+    uint32_t ce_apdu_count;
+    uint32_t ce_select_aid_count;
+    uint32_t ce_ndef_reads;
+    uint32_t ce_last_apdu_hdr;
+
     DADA_NFC_TRACE trace;
 } DN_CORE;
 
@@ -142,6 +163,12 @@ int dn_receive_nci(DN_CORE *c, uint8_t out_frame[DADA_NFC_MAX_FRAME_BYTES], size
 int dn_selftest(DN_CORE *c, DADA_NFC_SELFTEST_RESULT *out);
 
 void dn_fill_snapshot(const DN_CORE *c, DADA_NFC_SNAPSHOT *out);
+
+/* Configures or disables built-in NFC Forum Type-4A NDEF Host Card Emulation. */
+int dn_set_ce_config(DN_CORE *c, const DADA_NFC_CE_CONFIG *cfg);
+
+/* Returns current Type-4A NDEF Host Card Emulation status and counters. */
+void dn_get_ce_status(const DN_CORE *c, DADA_NFC_CE_STATUS *out);
 
 #ifdef __cplusplus
 }

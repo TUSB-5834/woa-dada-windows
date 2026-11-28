@@ -37,7 +37,7 @@ static VOID DnReadCanceledOnQueue(WDFQUEUE queue, WDFREQUEST request) {
 }
 
 static VOID TryDeliverRxFrames(DN_KM_CONTEXT *c) {
-    for (ULONG iter = 0; iter < 16u; iter++) {
+    for (ULONG iter = 0; iter < 64u; iter++) {
         if (InterlockedCompareExchange(&c->stopping, 0, 0) != 0)
             return;
 
@@ -254,6 +254,44 @@ static VOID DnControlIoctl(WDFQUEUE queue, WDFREQUEST request, size_t out_len, s
             DnRecordProbe(c, status);
             info = sizeof(*res);
             status = STATUS_SUCCESS; /* Return structured status inside DADA_NFC_SELFTEST_RESULT */
+        }
+        WdfRequestCompleteWithInformation(request, status, info);
+        return;
+    }
+
+    if (code == DADA_NFC_CE_CONFIG_IOCTL) {
+        const DADA_NFC_CE_CONFIG *cfg = NULL;
+        if (in_len != sizeof(DADA_NFC_CE_CONFIG) || out_len != 0u) {
+            WdfRequestComplete(request, STATUS_INVALID_PARAMETER);
+            return;
+        }
+        status = WdfRequestRetrieveInputBuffer(request, sizeof(*cfg), (PVOID *)&cfg, NULL);
+        if (NT_SUCCESS(status)) {
+            WdfWaitLockAcquire(c->io_lock, NULL);
+            int rc = dn_set_ce_config(&c->core, cfg);
+            WdfWaitLockRelease(c->io_lock);
+            status = MapCoreErr(rc);
+            if (NT_SUCCESS(status)) {
+                info = sizeof(*cfg);
+                KeSetEvent(&c->poll_wake, IO_NO_INCREMENT, FALSE);
+            }
+        }
+        WdfRequestCompleteWithInformation(request, status, info);
+        return;
+    }
+
+    if (code == DADA_NFC_CE_STATUS_IOCTL) {
+        DADA_NFC_CE_STATUS *st_out = NULL;
+        if (in_len != 0u || out_len < sizeof(DADA_NFC_CE_STATUS)) {
+            WdfRequestComplete(request, STATUS_BUFFER_TOO_SMALL);
+            return;
+        }
+        status = WdfRequestRetrieveOutputBuffer(request, sizeof(*st_out), (PVOID *)&st_out, NULL);
+        if (NT_SUCCESS(status)) {
+            WdfWaitLockAcquire(c->io_lock, NULL);
+            dn_get_ce_status(&c->core, st_out);
+            WdfWaitLockRelease(c->io_lock);
+            info = sizeof(*st_out);
         }
         WdfRequestCompleteWithInformation(request, status, info);
         return;

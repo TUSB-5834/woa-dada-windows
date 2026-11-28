@@ -25,6 +25,10 @@
 #define DADA_NFC_READ_FRAME_IOCTL    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x864, METHOD_BUFFERED, FILE_READ_ACCESS)
 #define DADA_NFC_SELFTEST_IOCTL      CTL_CODE(FILE_DEVICE_UNKNOWN, 0x865, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 #define DADA_NFC_TRACE_IOCTL         CTL_CODE(FILE_DEVICE_UNKNOWN, 0x866, METHOD_BUFFERED, FILE_READ_ACCESS)
+#define DADA_NFC_CE_CONFIG_IOCTL     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x867, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+#define DADA_NFC_CE_STATUS_IOCTL     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x868, METHOD_BUFFERED, FILE_READ_ACCESS)
+
+#define DADA_NFC_CE_MAX_NDEF_BYTES   240u
 
 /* NCI frame trace: first DADA_NFC_TRACE_HEAD frames after open + ring of last DADA_NFC_TRACE_TAIL */
 #define DADA_NFC_TRACE_HEAD  160u
@@ -104,13 +108,43 @@ typedef struct {
     uint32_t reserved;
 } DADA_NFC_SNAPSHOT;
 
+typedef struct {
+    uint32_t size;           /* sizeof(DADA_NFC_CE_CONFIG) == 272 */
+    uint32_t enabled;        /* 1 = enable Type-4A NDEF HCE card emulation, 0 = disable */
+    uint32_t prefer_isodep;  /* 1 = advertise LA_SEL_INFO=0x20 so phones read T4T NDEF instead of empty P2P */
+    uint32_t uid_len;        /* 0 = controller NFCID1, 4 or 7 = request LA_NFCID1 (0x33) */
+    uint8_t  uid[10];        /* e.g. 44 D7 3A F8 */
+    uint16_t ndef_len;       /* 1..240 bytes of raw NDEF message */
+    uint8_t  ndef[DADA_NFC_CE_MAX_NDEF_BYTES];
+    uint32_t reserved;
+} DADA_NFC_CE_CONFIG;
+
+typedef struct {
+    uint32_t size;               /* sizeof(DADA_NFC_CE_STATUS) == 48 */
+    uint32_t enabled;
+    uint32_t prefer_isodep;
+    uint32_t uid_applied;        /* 1 if ST54L accepted custom LA_NFCID1 (0x33) */
+    uint32_t listen_active;      /* 1 while external reader is in active ISO-DEP session */
+    uint32_t rf_field_ntfs;      /* 61 07 external RF field notifications seen */
+    uint32_t listen_activations; /* 61 05 Listen ISO-DEP activations */
+    uint32_t apdu_count;         /* C-APDUs processed */
+    uint32_t select_aid_count;   /* NDEF Tag Application (D2760000850101) selections */
+    uint32_t ndef_reads;         /* E104 NDEF payload READ BINARY completions */
+    uint32_t last_apdu_hdr;      /* big-endian CLA|INS|P1|P2 of most recent C-APDU */
+    uint32_t ndef_len;
+} DADA_NFC_CE_STATUS;
+
 #ifdef __cplusplus
 static_assert(sizeof(DADA_NFC_SELFTEST_RESULT) == 64, "DADA_NFC_SELFTEST_RESULT size mismatch");
 static_assert(sizeof(DADA_NFC_SNAPSHOT) == 160, "DADA_NFC_SNAPSHOT size mismatch");
+static_assert(sizeof(DADA_NFC_CE_CONFIG) == 272, "DADA_NFC_CE_CONFIG size mismatch");
+static_assert(sizeof(DADA_NFC_CE_STATUS) == 48, "DADA_NFC_CE_STATUS size mismatch");
 #else
 _Static_assert(sizeof(DADA_NFC_SELFTEST_RESULT) == 64, "DADA_NFC_SELFTEST_RESULT size mismatch");
 _Static_assert(sizeof(DADA_NFC_SNAPSHOT) == 160, "DADA_NFC_SNAPSHOT size mismatch");
 _Static_assert(sizeof(DADA_NFC_TRACE_ENTRY) == 32, "DADA_NFC_TRACE_ENTRY size mismatch");
+_Static_assert(sizeof(DADA_NFC_CE_CONFIG) == 272, "DADA_NFC_CE_CONFIG size mismatch");
+_Static_assert(sizeof(DADA_NFC_CE_STATUS) == 48, "DADA_NFC_CE_STATUS size mismatch");
 #endif
 
 #endif

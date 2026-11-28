@@ -231,8 +231,8 @@ static NTSTATUS DnUmAdd(WDFDRIVER driver, PWDFDEVICE_INIT init) {
     cfg.IsPowerPolicyOwner = WdfTrue;
     cfg.EvtNfcCxWriteNciPacket = DnUmWriteNciPacket;
     cfg.DriverFlags = NFC_CX_DRIVER_ENABLE_EEPROM_WRITE_PROTECTION |
-                      NFC_CX_DRIVER_DISABLE_HOST_CARD_EMULATION |
                       NFC_CX_DRIVER_DISABLE_NFCEE_DISCOVERY |
+                      NFC_CX_DRIVER_RF_ROUTING_POWER_SUB_STATES_SUPPORTED |
                       NFC_CX_DRIVER_SKIP_DEVICE_STOP_IDLE;
 
     NTSTATUS st = NfcCxDeviceInitConfig(init, &cfg);
@@ -282,14 +282,20 @@ static NTSTATUS DnUmAdd(WDFDRIVER driver, PWDFDEVICE_INIT init) {
     if (!NT_SUCCESS(st))
         return st;
 
+    NFC_CX_LLCP_CONFIG llcp;
+    NFC_CX_LLCP_CONFIG_INIT(&llcp);
+    st = NfcCxSetLlcpConfig(device, &llcp);
+    if (!NT_SUCCESS(st))
+        return st;
+
     NFC_CX_RF_DISCOVERY_CONFIG rf;
     NFC_CX_RF_DISCOVERY_CONFIG_INIT(&rf);
     rf.PollConfig = NFC_CX_POLL_NFC_A | NFC_CX_POLL_NFC_B |
                     NFC_CX_POLL_NFC_F_212 | NFC_CX_POLL_NFC_F_424 |
                     NFC_CX_POLL_NFC_15693;
-    rf.NfcIPMode = 0u;
-    rf.NfcIPTgtMode = 0u;
-    rf.NfcCEMode = 0u;
+    rf.NfcIPMode = NFC_CX_NFCIP_DEFAULT;
+    rf.NfcIPTgtMode = NFC_CX_NFCIP_TGT_DEFAULT;
+    rf.NfcCEMode = NFC_CX_CE_DEFAULT;
     return NfcCxSetRfDiscoveryConfig(device, &rf);
 }
 

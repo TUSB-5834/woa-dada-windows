@@ -15,6 +15,20 @@ static uint32_t pack_hdr4(const uint8_t *buf, size_t len) {
     return v;
 }
 
+static uint32_t pack_hdr4_be(const uint8_t *buf, size_t len) {
+    uint32_t v = 0u;
+    for (size_t i = 0; i < 4u; i++)
+        v = (v << 8u) | (i < len ? (uint32_t)buf[i] : 0u);
+    return v;
+}
+
+static void ce_reset_session(DN_CORE *c) {
+    c->ce_active = 0u;
+    c->ce_listen_sleep = 0u;
+    c->ce_app_selected = 0u;
+    c->ce_file_selected = 0u;
+}
+
 static void mifare_clear_all(DN_CORE *c) {
     memset(c->mifare_targets, 0, sizeof(c->mifare_targets));
 }
@@ -165,12 +179,16 @@ static void fixup_config_rsp(DN_CORE *c, uint8_t *frame, size_t *len) {
         return;
     uint8_t kind = frame[1];
     if (frame[3] == DN_NCI_STATUS_INVALID_PARAM && *len >= 5u) {
-        /* Rejected IDs are listed as TLVs (SET) or ID/len pairs (GET): id, len, value[len] */
+        /* NCI 2.0: SET_CONFIG_RSP (40 02) lists 1-byte IDs; GET_CONFIG_RSP (40 03) lists (ID, len=0) pairs */
         size_t p = 5u;
         for (uint8_t n = 0; n < frame[4] && p < *len; n++) {
             unsup_learn(c, frame[p]);
-            size_t vlen = (p + 1u < *len) ? frame[p + 1u] : 0u;
-            p += 2u + vlen;
+            if (kind == 0x02u) {
+                p += 1u;
+            } else {
+                size_t vlen = (p + 1u < *len) ? frame[p + 1u] : 0u;
+                p += 2u + vlen;
+            }
         }
         c->pending_kind = 0u;
         c->pending_count = 0u;
@@ -324,6 +342,9 @@ int dn_open(DN_CORE *c) {
     c->identified = 0u;
     c->rf_mode_armed = 0u;
     c->classic_active = 0u;
+    c->disc_active = 0u;
+    c->last_disc_cmd_len = 0u;
+    ce_reset_session(c);
     classic_reset_write_state(c);
     memset(c->classic_uid, 0, sizeof(c->classic_uid));
     c->last_error = DN_OK;
@@ -395,6 +416,8 @@ void dn_close(DN_CORE *c) {
         c->close_count++;
     c->running = 0u;
     c->classic_active = 0u;
+    c->disc_active = 0u;
+    ce_reset_session(c);
     classic_reset_write_state(c);
     /* Keep GPIO34 RESET high: ST54L shares its package with the embedded Secure Element. */
     if (c->io.set_reset)
@@ -514,6 +537,222 @@ static int arm_st54l_rf_mode(DN_CORE *c) {
     return DN_OK;
 }
 
+static void apply_ce_set_config(const DN_CORE *c, uint8_t *buf, size_t len) {
+    if (!c->ce_cfg.enabled || len < 4u || buf[0] != 0x20u || buf[1] != 0x02u)
+        return;
+    size_t p = 4u;
+    for (uint8_t i = 0u; i < buf[3] && p + 2u <= len; i++) {
+        uint8_t id = buf[p];
+        uint8_t vlen = buf[p + 1u];
+        if (p + 2u + vlen > len)
+            return;
+        if (id == 0x32u && vlen == 1u) {
+            /* LA_SEL_INFO: 0x20 = ISO-DEP Type-4A Tag, 0x60 = ISO-DEP + NFC-DEP */
+            buf[p + 2u] = c->ce_cfg.prefer_isodep ? 0x20u : (uint8_t)(buf[p + 2u] | 0x20u);
+        }
+        p += 2u + vlen;
+    }
+}
+
+static void apply_ce_routing_cmd(const DN_CORE *c, uint8_t *buf, size_t *len) {
+    if (!c->ce_cfg.enabled || *len < 5u || buf[0] != 0x21u || buf[1] != 0x01u)
+        return;
+    size_t p = 5u;
+    for (uint8_t i = 0u; i < buf[4] && p + 2u <= *len; i++) {
+        uint8_t t = buf[p];
+        uint8_t elen = buf[p + 1u];
+        if (p + 2u + elen > *len)
+            return;
+        if (t == 0x01u && elen >= 3u && buf[p + 4u] == DN_NCI_RF_PROTO_ISODEP)
+            return; /* ISO-DEP protocol route already present */
+        p += 2u + elen;
+    }
+    if (*len + 5u <= DN_ST54L_RAW_MAX && buf[2] <= 250u) {
+        buf[*len + 0u] = 0x01u; /* Protocol-based routing */
+        buf[*len + 1u] = 0x03u;
+        buf[*len + 2u] = 0x00u; /* DH-NFCEE */
+        buf[*len + 3u] = 0x01u; /* Switched On */
+        buf[*len + 4u] = DN_NCI_RF_PROTO_ISODEP;
+        *len += 5u;
+        buf[2] = (uint8_t)(buf[2] + 5u);
+        buf[4]++;
+    }
+}
+
+static void apply_ce_discover_cmd(const DN_CORE *c, uint8_t *buf, size_t *len) {
+    if (!c->ce_cfg.enabled || *len < 4u || buf[0] != 0x21u || buf[1] != 0x03u)
+        return;
+    uint8_t out[DN_ST54L_RAW_MAX];
+    out[0] = 0x21u;
+    out[1] = 0x03u;
+    size_t o = 4u;
+    uint8_t count = 0u;
+    int has_listen_a = 0;
+    size_t p = 4u;
+    for (uint8_t i = 0u; i < buf[3] && p + 2u <= *len; i++, p += 2u) {
+        uint8_t mode = buf[p];
+        uint8_t freq = buf[p + 1u];
+        if (c->ce_cfg.prefer_isodep && (mode == 0x82u || mode == 0x83u || mode == 0x85u))
+            continue; /* Omit NFC-F / Active P2P listen so phones activate NFC-A ISO-DEP T4T */
+        if (mode == 0x80u)
+            has_listen_a = 1;
+        if (o + 2u <= DN_ST54L_RAW_MAX) {
+            out[o++] = mode;
+            out[o++] = freq;
+            count++;
+        }
+    }
+    if (!has_listen_a && o + 2u <= DN_ST54L_RAW_MAX) {
+        out[o++] = 0x80u; /* NFC_A_PASSIVE_LISTEN_MODE */
+        out[o++] = 0x01u;
+        count++;
+    }
+    out[2] = (uint8_t)(o - 3u);
+    out[3] = count;
+    memcpy(buf, out, o);
+    *len = o;
+}
+
+static int handle_ce_t4t_apdu(DN_CORE *c, const uint8_t *apdu, size_t apdu_len) {
+    static const uint8_t kNdefAidPrefix[6] = { 0xd2u, 0x76u, 0x00u, 0x00u, 0x85u, 0x01u };
+    static const uint8_t kCcFile[15] = {
+        0x00u, 0x0fu, /* CCLEN = 15 bytes */
+        0x20u,        /* Mapping Version 2.0 */
+        0x00u, 0xf0u, /* MLe = 240 bytes */
+        0x00u, 0xf0u, /* MLc = 240 bytes */
+        0x04u, 0x06u, /* NDEF File Control TLV */
+        0xe1u, 0x04u, /* NDEF File ID = E104 */
+        0x01u, 0x00u, /* Max NDEF file size = 256 bytes */
+        0x00u,        /* Read access: unrestricted */
+        0xffu         /* Write access: read-only */
+    };
+
+    uint8_t tx[DN_ST54L_RAW_MAX];
+    size_t rlen = 0u;
+    uint16_t sw = 0x6f00u;
+
+    c->ce_apdu_count++;
+    c->ce_last_apdu_hdr = pack_hdr4_be(apdu, apdu_len);
+
+    if (apdu_len < 4u) {
+        sw = 0x6700u;
+        goto send_rapdu;
+    }
+
+    uint8_t cla = apdu[0];
+    uint8_t ins = apdu[1];
+    uint8_t p1  = apdu[2];
+    uint8_t p2  = apdu[3];
+
+    if (cla != 0x00u) {
+        sw = 0x6e00u;
+        goto send_rapdu;
+    }
+
+    if (ins == 0xa4u) {
+        uint8_t lc = (apdu_len >= 5u) ? apdu[4] : 0u;
+        if (5u + (size_t)lc > apdu_len) {
+            sw = 0x6700u;
+            goto send_rapdu;
+        }
+        if (p1 == 0x04u) {
+            if (lc == 7u && memcmp(&apdu[5], kNdefAidPrefix, 6u) == 0 &&
+                (apdu[11] == 0x01u || apdu[11] == 0x00u)) {
+                c->ce_app_selected = 1u;
+                c->ce_file_selected = 0u;
+                c->ce_select_aid_count++;
+                sw = 0x9000u;
+            } else {
+                /* Unknown AID (e.g. Android probing 2PAY.SYS.DDF01 first) -> File Not Found */
+                sw = 0x6a82u;
+            }
+        } else if (p1 == 0x00u || p1 == 0x02u) {
+            if (!c->ce_app_selected || lc != 2u) {
+                sw = 0x6a82u;
+            } else {
+                uint16_t fid = ((uint16_t)apdu[5] << 8u) | apdu[6];
+                if (fid == 0xe103u) {
+                    c->ce_file_selected = 1u;
+                    sw = 0x9000u;
+                } else if (fid == 0xe104u) {
+                    c->ce_file_selected = 2u;
+                    sw = 0x9000u;
+                } else {
+                    sw = 0x6a82u;
+                }
+            }
+        } else {
+            sw = 0x6a86u;
+        }
+        goto send_rapdu;
+    }
+
+    if (ins == 0xb0u) {
+        if ((p1 & 0x80u) != 0u) {
+            sw = 0x6a86u;
+            goto send_rapdu;
+        }
+        size_t offset = ((size_t)p1 << 8u) | p2;
+        size_t le = (apdu_len >= 5u) ? (apdu[4] == 0u ? 240u : (size_t)apdu[4]) : 240u;
+        if (le > 240u)
+            le = 240u;
+
+        if (c->ce_file_selected == 1u) {
+            if (offset >= sizeof(kCcFile)) {
+                sw = 0x6b00u;
+            } else {
+                size_t avail = sizeof(kCcFile) - offset;
+                rlen = le < avail ? le : avail;
+                memcpy(&tx[3], &kCcFile[offset], rlen);
+                sw = 0x9000u;
+            }
+        } else if (c->ce_file_selected == 2u) {
+            size_t nlen = c->ce_cfg.ndef_len;
+            size_t total_len = 2u + nlen;
+            if (nlen == 0u || nlen > DADA_NFC_CE_MAX_NDEF_BYTES || offset >= total_len) {
+                sw = 0x6b00u;
+            } else {
+                size_t avail = total_len - offset;
+                rlen = le < avail ? le : avail;
+                for (size_t i = 0u; i < rlen; i++) {
+                    size_t pos = offset + i;
+                    if (pos == 0u)
+                        tx[3u + i] = (uint8_t)(nlen >> 8u);
+                    else if (pos == 1u)
+                        tx[3u + i] = (uint8_t)(nlen & 0xffu);
+                    else
+                        tx[3u + i] = c->ce_cfg.ndef[pos - 2u];
+                }
+                if (offset + rlen > 2u)
+                    c->ce_ndef_reads++;
+                sw = 0x9000u;
+            }
+        } else {
+            sw = 0x6986u;
+        }
+        goto send_rapdu;
+    }
+
+    if (ins == 0xd6u) {
+        sw = 0x6982u; /* Read-only tag */
+        goto send_rapdu;
+    }
+
+    sw = 0x6d00u;
+
+send_rapdu:
+    tx[0] = 0x00u;
+    tx[1] = 0x00u;
+    tx[2] = (uint8_t)(rlen + 2u);
+    tx[3u + rlen] = (uint8_t)(sw >> 8u);
+    tx[4u + rlen] = (uint8_t)(sw & 0xffu);
+    c->last_tx_hdr = pack_hdr4(tx, 5u + rlen);
+    int rc = st54l_i2c_write_retry(c, tx, 5u + rlen);
+    if (rc == DN_OK)
+        c->tx_frames++;
+    return rc;
+}
+
 int dn_send_nci(DN_CORE *c, const uint8_t *frame, size_t len) {
     if (!c || !io_valid(&c->io) || !frame)
         return DN_ERR_INVALID;
@@ -551,10 +790,23 @@ int dn_send_nci(DN_CORE *c, const uint8_t *frame, size_t len) {
     if (tx_buf[0] == 0x21u && tx_buf[1] == 0x03u) {
         mifare_clear_all(c);
         c->classic_active = 0u;
+        c->disc_active = 1u;
+        ce_reset_session(c);
         classic_reset_write_state(c);
+        if (len <= sizeof(c->last_disc_cmd)) {
+            memcpy(c->last_disc_cmd, tx_buf, len);
+            c->last_disc_cmd_len = (uint8_t)len;
+        }
+        apply_ce_discover_cmd(c, tx_buf, &len);
     } else if (tx_buf[0] == 0x21u && tx_buf[1] == 0x06u) {
+        if (len >= 4u && tx_buf[3] == 0x00u)
+            c->disc_active = 0u;
+        ce_reset_session(c);
         classic_reset_write_state(c);
     }
+
+    apply_ce_set_config(c, tx_buf, len);
+    apply_ce_routing_cmd(c, tx_buf, &len);
 
     /* RF_SELECT_CMD (21 04): restore ST54L's 0x90 MIFARE Classic protocol & interface if matched */
     if (len == 6u && tx_buf[0] == 0x21u && tx_buf[1] == 0x04u &&
@@ -726,6 +978,18 @@ int dn_receive_nci(DN_CORE *c, uint8_t out_frame[DADA_NFC_MAX_FRAME_BYTES], size
     if (len == 4u && out_frame[0] == 0x60u && out_frame[1] == 0x07u && out_frame[3] == DN_ST54L_PLL_ERROR)
         c->pll_error_count++;
 
+    /* Track external RF field sense notifications (61 07) */
+    if (len >= 4u && out_frame[0] == 0x61u && out_frame[1] == 0x07u) {
+        if (out_frame[3] != 0u)
+            c->ce_rf_field_ntfs++;
+        if (c->ce_active || c->ce_listen_sleep)
+            return DN_ERR_SKIP;
+    }
+
+    /* Consume Conn0 credit notifications generated by internal Type-4A HCE R-APDUs */
+    if (c->ce_active && len >= 6u && out_frame[0] == 0x60u && out_frame[1] == 0x06u && out_frame[4] == 0x00u)
+        return DN_ERR_SKIP;
+
     /* RF_DISCOVER_NTF (61 03): translate ST MIFARE Classic 0x90 -> NfcCx MIFARE (0x80) */
     if (len >= 8u && out_frame[0] == 0x61u && out_frame[1] == 0x03u) {
         c->rf_discover_ntfs++;
@@ -736,11 +1000,18 @@ int dn_receive_nci(DN_CORE *c, uint8_t out_frame[DADA_NFC_MAX_FRAME_BYTES], size
         }
     }
 
-    /* RF_INTF_ACTIVATED_NTF (61 05): translate ST MIFARE Classic 0x90/0x90 -> NXP TAG_CMD 0x80/0x80 */
+    /* RF_INTF_ACTIVATED_NTF (61 05): handle Type-4A Listen HCE or ST MIFARE Classic 0x90/0x90 */
     if (len >= 10u && out_frame[0] == 0x61u && out_frame[1] == 0x05u) {
         c->rf_activated_ntfs++;
         c->classic_active = 0u;
+        ce_reset_session(c);
         classic_reset_write_state(c);
+        if (c->ce_cfg.enabled && out_frame[4] == DN_NCI_RF_INTF_ISODEP &&
+            out_frame[5] == DN_NCI_RF_PROTO_ISODEP && (out_frame[6] & 0x80u) != 0u) {
+            c->ce_active = 1u;
+            c->ce_listen_activations++;
+            return DN_ERR_SKIP;
+        }
         if (out_frame[4] == DN_ST54L_MIFARE_PROTO && out_frame[5] == DN_ST54L_MIFARE_PROTO) {
             c->classic_active = 1u;
             memset(c->classic_uid, 0, sizeof(c->classic_uid));
@@ -760,6 +1031,25 @@ int dn_receive_nci(DN_CORE *c, uint8_t out_frame[DADA_NFC_MAX_FRAME_BYTES], size
     if (len >= 4u && out_frame[0] == 0x61u && out_frame[1] == 0x06u) {
         c->classic_active = 0u;
         classic_reset_write_state(c);
+        if (c->ce_active || c->ce_listen_sleep) {
+            if (out_frame[3] == 0x01u) { /* RFST_LISTEN_SLEEP */
+                c->ce_active = 0u;
+                c->ce_listen_sleep = 1u;
+                return DN_ERR_SKIP;
+            }
+            if (out_frame[3] == 0x02u) { /* Returned to RFST_DISCOVERY */
+                ce_reset_session(c);
+                return DN_ERR_SKIP;
+            }
+            ce_reset_session(c);
+            c->disc_active = 0u;
+        }
+    }
+
+    /* Answer incoming ISO-DEP C-APDUs directly when Type-4A HCE Listen session is active */
+    if (c->ce_active && len >= 3u && out_frame[0] == 0x00u && out_frame[1] == 0x00u) {
+        int apdu_rc = handle_ce_t4t_apdu(c, &out_frame[3], len - 3u);
+        return (apdu_rc == DN_OK) ? DN_ERR_SKIP : apdu_rc;
     }
 
     /* Wrap ST54L MIFARE Classic responses in NXP TAG_CMD (0x80) response envelopes for NfcCx */
@@ -959,4 +1249,162 @@ void dn_fill_snapshot(const DN_CORE *c, DADA_NFC_SNAPSHOT *out) {
     out->open_count = c->open_count;
     out->close_count = c->close_count;
     out->selftest_count = c->selftest_count;
+}
+
+static int send_sync_ctrl(DN_CORE *c, const uint8_t *cmd, size_t cmd_len,
+                          uint8_t exp0, uint8_t exp1,
+                          uint8_t rsp[DADA_NFC_MAX_FRAME_BYTES], size_t *rsp_len) {
+    c->last_tx_hdr = pack_hdr4(cmd, cmd_len);
+    int rc = st54l_i2c_write_retry(c, cmd, cmd_len);
+    if (rc != DN_OK)
+        return rc;
+    c->tx_frames++;
+
+    uint64_t deadline = c->io.now_ms(c->io.cookie) + 600ULL;
+    for (;;) {
+        rc = wait_irq_frame(c, deadline, rsp, rsp_len);
+        if (rc != DN_OK)
+            return rc;
+        if (*rsp_len >= 3u && rsp[0] == 0x6fu && rsp[1] == DN_ST54L_PROP_OID) {
+            c->prop_ntf_dropped++;
+            continue;
+        }
+        if (*rsp_len >= 4u && rsp[0] == 0x61u && rsp[1] == 0x07u) {
+            if (rsp[3] != 0u)
+                c->ce_rf_field_ntfs++;
+            continue;
+        }
+        if (*rsp_len >= 4u && rsp[0] == exp0 && rsp[1] == exp1)
+            return DN_OK;
+    }
+}
+
+static int sync_ce_rf_state(DN_CORE *c) {
+    uint8_t rsp[DADA_NFC_MAX_FRAME_BYTES];
+    size_t rsp_len = 0u;
+
+    /* 1. Transition ST54L to RFST_IDLE so routing and Listen-A parameters can be updated */
+    static const uint8_t kDeactIdle[] = { 0x21u, 0x06u, 0x01u, 0x00u };
+    int rc = send_sync_ctrl(c, kDeactIdle, sizeof(kDeactIdle), 0x41u, 0x06u, rsp, &rsp_len);
+    if (rc != DN_OK)
+        return rc;
+    /* Drain optional trailing 61 06 if a target was active right as Idle was requested */
+    uint64_t drain_until = c->io.now_ms(c->io.cookie) + 10ULL;
+    while (c->io.now_ms(c->io.cookie) < drain_until) {
+        if (c->io.get_irq(c->io.cookie) <= 0)
+            break;
+        if (st54l_read_raw_frame(c, rsp, &rsp_len) != DN_OK)
+            break;
+    }
+    ce_reset_session(c);
+    c->disc_active = 0u;
+
+    /* 2. Configure Listen-mode routing to DH (ISO-DEP + NFC-DEP when enabled, NFC-DEP when disabled) */
+    static const uint8_t kRouteCe[] = {
+        0x21u, 0x01u, 0x0cu, 0x00u, 0x02u,
+        0x01u, 0x03u, 0x00u, 0x01u, DN_NCI_RF_PROTO_ISODEP,
+        0x01u, 0x03u, 0x00u, 0x01u, DN_NCI_RF_PROTO_NFCDEP
+    };
+    static const uint8_t kRouteDefault[] = {
+        0x21u, 0x01u, 0x07u, 0x00u, 0x01u,
+        0x01u, 0x03u, 0x00u, 0x01u, DN_NCI_RF_PROTO_NFCDEP
+    };
+    const uint8_t *route = c->ce_cfg.enabled ? kRouteCe : kRouteDefault;
+    size_t route_len = c->ce_cfg.enabled ? sizeof(kRouteCe) : sizeof(kRouteDefault);
+    rc = send_sync_ctrl(c, route, route_len, 0x41u, 0x01u, rsp, &rsp_len);
+    if (rc != DN_OK)
+        return rc;
+
+    /* 3. Configure LA_SEL_INFO (0x32): 0x20 for pure ISO-DEP T4T emulation, 0x60 for ISO-DEP + P2P */
+    uint8_t sel_info = (c->ce_cfg.enabled && c->ce_cfg.prefer_isodep) ? 0x20u : 0x60u;
+    uint8_t set_sel[] = { 0x20u, 0x02u, 0x04u, 0x01u, 0x32u, 0x01u, sel_info };
+    rc = send_sync_ctrl(c, set_sel, sizeof(set_sel), 0x40u, 0x02u, rsp, &rsp_len);
+    if (rc != DN_OK)
+        return rc;
+
+    /* 4. Best-effort LA_NFCID1 (0x33) if caller requested a 4-byte or 7-byte UID */
+    if (c->ce_cfg.enabled && (c->ce_cfg.uid_len == 4u || c->ce_cfg.uid_len == 7u)) {
+        uint8_t ulen = (uint8_t)c->ce_cfg.uid_len;
+        uint8_t set_uid[16] = { 0x20u, 0x02u, (uint8_t)(3u + ulen), 0x01u, 0x33u, ulen };
+        memcpy(&set_uid[6], c->ce_cfg.uid, ulen);
+        if (send_sync_ctrl(c, set_uid, 6u + ulen, 0x40u, 0x02u, rsp, &rsp_len) == DN_OK &&
+            rsp_len >= 4u && rsp[3] == 0x00u) {
+            c->ce_uid_applied = 1u;
+        }
+    } else if (!c->ce_cfg.enabled) {
+        /* Restore controller-generated random 4B NFCID1 if previously customized */
+        static const uint8_t kClearUid[] = { 0x20u, 0x02u, 0x03u, 0x01u, 0x33u, 0x00u };
+        (void)send_sync_ctrl(c, kClearUid, sizeof(kClearUid), 0x40u, 0x02u, rsp, &rsp_len);
+    }
+
+    /* 5. Restart RF discovery with Poll + Listen-A active */
+    static const uint8_t kDefaultDisc[] = {
+        0x21u, 0x03u, 0x0bu, 0x05u,
+        0x00u, 0x01u, 0x01u, 0x01u, 0x02u, 0x01u, 0x06u, 0x01u, 0x80u, 0x01u
+    };
+    uint8_t disc[DN_ST54L_RAW_MAX];
+    size_t disc_len = 0u;
+    if (c->last_disc_cmd_len >= 4u) {
+        disc_len = c->last_disc_cmd_len;
+        memcpy(disc, c->last_disc_cmd, disc_len);
+    } else {
+        disc_len = sizeof(kDefaultDisc);
+        memcpy(disc, kDefaultDisc, disc_len);
+    }
+    if (c->ce_cfg.enabled)
+        apply_ce_discover_cmd(c, disc, &disc_len);
+    rc = send_sync_ctrl(c, disc, disc_len, 0x41u, 0x03u, rsp, &rsp_len);
+    if (rc != DN_OK)
+        return rc;
+    if (rsp_len >= 4u && rsp[3] != 0x00u)
+        return DN_ERR_PROTO;
+    c->disc_active = 1u;
+    return DN_OK;
+}
+
+int dn_set_ce_config(DN_CORE *c, const DADA_NFC_CE_CONFIG *cfg) {
+    if (!c || !cfg || cfg->size != sizeof(*cfg))
+        return DN_ERR_INVALID;
+    if (cfg->enabled) {
+        if (cfg->ndef_len == 0u || cfg->ndef_len > DADA_NFC_CE_MAX_NDEF_BYTES)
+            return DN_ERR_INVALID;
+        if (cfg->uid_len != 0u && cfg->uid_len != 4u && cfg->uid_len != 7u)
+            return DN_ERR_INVALID;
+    }
+
+    c->ce_cfg = *cfg;
+    c->ce_uid_applied = 0u;
+    ce_reset_session(c);
+    if (cfg->enabled) {
+        c->ce_rf_field_ntfs = 0u;
+        c->ce_listen_activations = 0u;
+        c->ce_apdu_count = 0u;
+        c->ce_select_aid_count = 0u;
+        c->ce_ndef_reads = 0u;
+        c->ce_last_apdu_hdr = 0u;
+    }
+
+    if (c->running && c->rf_mode_armed && !c->classic_active)
+        return sync_ce_rf_state(c);
+    return DN_OK;
+}
+
+void dn_get_ce_status(const DN_CORE *c, DADA_NFC_CE_STATUS *out) {
+    if (!out)
+        return;
+    memset(out, 0, sizeof(*out));
+    out->size = sizeof(*out);
+    if (!c)
+        return;
+    out->enabled = c->ce_cfg.enabled ? 1u : 0u;
+    out->prefer_isodep = c->ce_cfg.prefer_isodep ? 1u : 0u;
+    out->uid_applied = c->ce_uid_applied;
+    out->listen_active = c->ce_active;
+    out->rf_field_ntfs = c->ce_rf_field_ntfs;
+    out->listen_activations = c->ce_listen_activations;
+    out->apdu_count = c->ce_apdu_count;
+    out->select_aid_count = c->ce_select_aid_count;
+    out->ndef_reads = c->ce_ndef_reads;
+    out->last_apdu_hdr = c->ce_last_apdu_hdr;
+    out->ndef_len = c->ce_cfg.ndef_len;
 }

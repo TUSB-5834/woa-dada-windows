@@ -98,6 +98,18 @@ static int mock_i2c_write(void *cookie, const uint8_t *data, size_t len) {
                 rsp[2] = (uint8_t)(o - 3u);
                 mock_push_rx(m, rsp, o);
             }
+        } else if (len >= 4u && data[0] == 0x20u && data[1] == 0x02u) {
+            static const uint8_t kSetRsp[] = { 0x40u, 0x02u, 0x02u, 0x00u, 0x00u };
+            mock_push_rx(m, kSetRsp, sizeof(kSetRsp));
+        } else if (len >= 4u && data[0] == 0x21u && data[1] == 0x01u) {
+            static const uint8_t kRouteRsp[] = { 0x41u, 0x01u, 0x01u, 0x00u };
+            mock_push_rx(m, kRouteRsp, sizeof(kRouteRsp));
+        } else if (len >= 4u && data[0] == 0x21u && data[1] == 0x03u) {
+            static const uint8_t kDiscRsp[] = { 0x41u, 0x03u, 0x01u, 0x00u };
+            mock_push_rx(m, kDiscRsp, sizeof(kDiscRsp));
+        } else if (len >= 4u && data[0] == 0x21u && data[1] == 0x06u) {
+            static const uint8_t kDeactRsp[] = { 0x41u, 0x06u, 0x01u, 0x00u };
+            mock_push_rx(m, kDeactRsp, sizeof(kDeactRsp));
         }
     }
     return DN_OK;
@@ -368,11 +380,129 @@ static void test_get_config_unsupported_param_is_learned(void) {
     dn_close(&c);
 }
 
+static void test_hce_type4_card_emulation_and_set_config_reject(void) {
+    MOCK_ST54L m;
+    DN_CORE c;
+    bind_mock(&m, &c);
+    m.auto_respond = 1;
+    m.emit_mode_reset_ntf = 1;
+    assert(dn_open(&c) == DN_OK);
+    c.rf_mode_armed = 1u;
+
+    /* Verify NCI 2.0 SET_CONFIG_RSP (40 02) 1-byte rejected ID learning */
+    m.auto_respond = 0;
+    const uint8_t set_bad[] = { 0x20u, 0x02u, 0x07u, 0x02u, 0xa1u, 0x01u, 0x01u, 0xa2u, 0x01u, 0x02u };
+    assert(dn_send_nci(&c, set_bad, sizeof(set_bad)) == DN_OK);
+    const uint8_t set_rej[] = { 0x40u, 0x02u, 0x04u, 0x09u, 0x02u, 0xa1u, 0xa2u };
+    mock_push_rx(&m, set_rej, sizeof(set_rej));
+    uint8_t rx[DADA_NFC_MAX_FRAME_BYTES];
+    size_t rx_len = 0u;
+    assert(dn_receive_nci(&c, rx, &rx_len) == DN_OK);
+    assert(c.unsup_count == 2u && c.unsup_ids[0] == 0xa1u && c.unsup_ids[1] == 0xa2u);
+
+    /* Arm Type-4A HCE with the exact 37-byte Genshin Impact NDEF record & UID 44-D7-3A-F8 */
+    static const uint8_t kGenshinNdef[37] = {
+        0xd4u, 0x0fu, 0x13u,
+        'a','n','d','r','o','i','d','.','c','o','m',':','p','k','g',
+        'c','o','m','.','m','i','H','o','Y','o','.','Y','u','a','n','s','h','e','n'
+    };
+    DADA_NFC_CE_CONFIG cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.size = sizeof(cfg);
+    cfg.enabled = 1u;
+    cfg.prefer_isodep = 1u;
+    cfg.uid_len = 4u;
+    cfg.uid[0] = 0x44u; cfg.uid[1] = 0xd7u; cfg.uid[2] = 0x3au; cfg.uid[3] = 0xf8u;
+    cfg.ndef_len = sizeof(kGenshinNdef);
+    memcpy(cfg.ndef, kGenshinNdef, sizeof(kGenshinNdef));
+
+    m.auto_respond = 1;
+    m.tx_count = 0u;
+    assert(dn_set_ce_config(&c, &cfg) == DN_OK);
+
+    DADA_NFC_CE_STATUS st;
+    dn_get_ce_status(&c, &st);
+    assert(st.enabled == 1u && st.prefer_isodep == 1u && st.uid_applied == 1u && st.ndef_len == 37u);
+
+    /* Simulate external phone tap: Field ON -> Listen ISO-DEP Activated -> PPSE -> T4T AID -> CC -> NDEF */
+    m.auto_respond = 0;
+    m.tx_count = 0u;
+    const uint8_t act_ce[] = {
+        0x61u, 0x05u, 0x0bu, 0x01u, 0x02u, 0x04u, 0x80u, 0xffu, 0x01u, 0x00u, 0x00u, 0x01u, 0x80u, 0x00u
+    };
+    mock_push_rx(&m, act_ce, sizeof(act_ce));
+    assert(dn_receive_nci(&c, rx, &rx_len) == DN_ERR_SKIP);
+    assert(c.ce_active == 1u);
+
+    const uint8_t field_on[] = { 0x61u, 0x07u, 0x01u, 0x01u };
+    mock_push_rx(&m, field_on, sizeof(field_on));
+    assert(dn_receive_nci(&c, rx, &rx_len) == DN_ERR_SKIP);
+
+    /* 1) Android probes PPSE 2PAY.SYS.DDF01 -> 6A 82 */
+    const uint8_t sel_ppse[] = {
+        0x00u, 0x00u, 0x14u, 0x00u, 0xa4u, 0x04u, 0x00u, 0x0eu,
+        '2','P','A','Y','.','S','Y','S','.','D','D','F','0','1', 0x00u
+    };
+    mock_push_rx(&m, sel_ppse, sizeof(sel_ppse));
+    assert(dn_receive_nci(&c, rx, &rx_len) == DN_ERR_SKIP);
+    assert(m.tx_count == 1u && m.tx_lens[0] == 5u && m.tx_log[0][3] == 0x6au && m.tx_log[0][4] == 0x82u);
+
+    const uint8_t conn_credit[] = { 0x60u, 0x06u, 0x03u, 0x01u, 0x00u, 0x01u };
+    mock_push_rx(&m, conn_credit, sizeof(conn_credit));
+    assert(dn_receive_nci(&c, rx, &rx_len) == DN_ERR_SKIP);
+
+    /* 2) SELECT NDEF Tag Application D2760000850101 -> 90 00 */
+    const uint8_t sel_ndef_app[] = {
+        0x00u, 0x00u, 0x0du, 0x00u, 0xa4u, 0x04u, 0x00u, 0x07u,
+        0xd2u, 0x76u, 0x00u, 0x00u, 0x85u, 0x01u, 0x01u, 0x00u
+    };
+    mock_push_rx(&m, sel_ndef_app, sizeof(sel_ndef_app));
+    assert(dn_receive_nci(&c, rx, &rx_len) == DN_ERR_SKIP);
+    assert(m.tx_log[m.tx_count - 1u][3] == 0x90u && m.tx_log[m.tx_count - 1u][4] == 0x00u);
+
+    /* 3) SELECT CC E103 + READ BINARY 15B */
+    const uint8_t sel_cc[] = { 0x00u, 0x00u, 0x07u, 0x00u, 0xa4u, 0x00u, 0x0cu, 0x02u, 0xe1u, 0x03u };
+    const uint8_t rd_cc[]  = { 0x00u, 0x00u, 0x05u, 0x00u, 0xb0u, 0x00u, 0x00u, 0x0fu };
+    mock_push_rx(&m, sel_cc, sizeof(sel_cc));
+    mock_push_rx(&m, rd_cc, sizeof(rd_cc));
+    assert(dn_receive_nci(&c, rx, &rx_len) == DN_ERR_SKIP);
+    assert(dn_receive_nci(&c, rx, &rx_len) == DN_ERR_SKIP);
+    const uint8_t *cc_rsp = m.tx_log[m.tx_count - 1u];
+    assert(m.tx_lens[m.tx_count - 1u] == 20u && cc_rsp[3] == 0x00u && cc_rsp[4] == 0x0fu && cc_rsp[18] == 0x90u);
+
+    /* 4) SELECT NDEF E104 + READ NLEN (00 25) + READ 37B payload */
+    const uint8_t sel_ndef[] = { 0x00u, 0x00u, 0x07u, 0x00u, 0xa4u, 0x00u, 0x0cu, 0x02u, 0xe1u, 0x04u };
+    const uint8_t rd_nlen[]  = { 0x00u, 0x00u, 0x05u, 0x00u, 0xb0u, 0x00u, 0x00u, 0x02u };
+    const uint8_t rd_body[]  = { 0x00u, 0x00u, 0x05u, 0x00u, 0xb0u, 0x00u, 0x02u, 0x25u };
+    mock_push_rx(&m, sel_ndef, sizeof(sel_ndef));
+    mock_push_rx(&m, rd_nlen, sizeof(rd_nlen));
+    mock_push_rx(&m, rd_body, sizeof(rd_body));
+    assert(dn_receive_nci(&c, rx, &rx_len) == DN_ERR_SKIP);
+    assert(dn_receive_nci(&c, rx, &rx_len) == DN_ERR_SKIP);
+    const uint8_t *nlen_rsp = m.tx_log[m.tx_count - 1u];
+    assert(m.tx_lens[m.tx_count - 1u] == 7u && nlen_rsp[3] == 0x00u && nlen_rsp[4] == 0x25u && nlen_rsp[5] == 0x90u);
+    assert(dn_receive_nci(&c, rx, &rx_len) == DN_ERR_SKIP);
+    const uint8_t *body_rsp = m.tx_log[m.tx_count - 1u];
+    assert(m.tx_lens[m.tx_count - 1u] == 42u && memcmp(&body_rsp[3], kGenshinNdef, 37u) == 0 && body_rsp[40] == 0x90u);
+
+    /* 5) Reader leaves RF field -> 61 06 02 02 04 returns cleanly to RFST_DISCOVERY */
+    const uint8_t deact_disc[] = { 0x61u, 0x06u, 0x02u, 0x02u, 0x04u };
+    mock_push_rx(&m, deact_disc, sizeof(deact_disc));
+    assert(dn_receive_nci(&c, rx, &rx_len) == DN_ERR_SKIP);
+    assert(c.ce_active == 0u);
+
+    dn_get_ce_status(&c, &st);
+    assert(st.rf_field_ntfs == 1u && st.listen_activations == 1u &&
+           st.select_aid_count == 1u && st.ndef_reads == 1u && st.apdu_count == 7u);
+    dn_close(&c);
+}
+
 int main(void) {
     test_boot_and_selftest_with_mode_reset();
     test_selftest_already_in_rf_mode_without_reset_ntf();
     test_mifare_classic_and_pll_error_handling();
     test_get_config_unsupported_param_is_learned();
+    test_hce_type4_card_emulation_and_set_config_reject();
     puts("nfc passed");
     return 0;
 }
