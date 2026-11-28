@@ -82,5 +82,27 @@ int main(void)
     /* Overlap detection for 0x1081 (covered by 0x1001 mask 0x80). */
     reset(); memory[0x804 / 4] = 0x80001081u;
     assert(DsbConfigureAudio(&aud, NULL, read_register, write_register, sizeof(memory)) == DSB_CONFLICT && writes == 0);
-    puts("SMMU broker tests passed: WLAN + FastRPC cb@3 + Audio cb@1 physical bypass, overlap rejection, bounds, idempotence and rollback");
+
+    /* QUPv3_2 IR GPI DMA (0x436) + QUPv3_2 SE (0x423) stream pair. */
+    DSB_IR_REPLY ir;
+    reset();
+    assert(DsbConfigureIr(&ir, NULL, read_register, write_register, sizeof(memory)) == DSB_OK);
+    assert(ir.size == sizeof(ir) && ir.version == DADA_SMMU_BROKER_VERSION);
+    assert(ir.slot[0] == 6 && ir.slot[1] == 7);
+    assert(ir.smr[0] == 0x80000436u && ir.smr[1] == 0x80000423u && writes == 4);
+    writes = 0;
+    assert(DsbConfigureIr(&ir, NULL, read_register, write_register, sizeof(memory)) == DSB_OK && writes == 0);
+    /* In an 8-group table, IR(2)+Audio(2)+FastRPC(2)+UFS(1) leaves only 1 slot, so Touch's 2-slot guard blocks WLAN. */
+    assert(DsbConfigureAudio(&aud, NULL, read_register, write_register, sizeof(memory)) == DSB_OK);
+    assert(DsbConfigureFastrpc(&rpc, NULL, read_register, write_register, sizeof(memory)) == DSB_OK);
+    assert(DsbConfigureWlan(&reply, NULL, read_register, write_register, sizeof(memory)) == DSB_BAD_CONFIG);
+    reset(); memory[0x20 / 4] = 12;
+    assert(DsbConfigureIr(&ir, NULL, read_register, write_register, sizeof(memory)) == DSB_OK);
+    assert(DsbConfigureAudio(&aud, NULL, read_register, write_register, sizeof(memory)) == DSB_OK);
+    assert(DsbConfigureFastrpc(&rpc, NULL, read_register, write_register, sizeof(memory)) == DSB_OK);
+    assert(DsbConfigureWlan(&reply, NULL, read_register, write_register, sizeof(memory)) == DSB_OK);
+    /* Conflict when 0x436 is already mapped to a different S2CR. */
+    reset(); memory[0x804 / 4] = 0x80000436u; memory[0xc04 / 4] = 1;
+    assert(DsbConfigureIr(&ir, NULL, read_register, write_register, sizeof(memory)) == DSB_CONFLICT && writes == 0);
+    puts("SMMU broker tests passed: WLAN + FastRPC cb@3 + Audio cb@1 + QUPv3_2 IR physical bypass, overlap rejection, bounds, idempotence and rollback");
 }

@@ -1,0 +1,51 @@
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider=%Provider%
+DriverVer=11/28/2026,26.11.28.1
+CatalogFile=dada_ir.cat
+PnpLockdown=1
+
+[DestinationDirs]
+DefaultDestDir=13
+
+[SourceDisksNames]
+1=%Disk%,,,
+
+[SourceDisksFiles]
+dada_ir.sys=1
+
+[Manufacturer]
+%Manufacturer%=Dada,NTarm64.10.0...26100
+
+[Dada.NTarm64.10.0...26100]
+%Device%=DadaIrInstall,ROOT\DADAIR
+
+[DadaIrInstall.NT]
+CopyFiles=Files
+
+[Files]
+dada_ir.sys
+
+[DadaIrInstall.NT.Services]
+AddService=dada_ir,0x00000002,DadaIrService
+
+[DadaIrService]
+DisplayName=%Device%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\dada_ir.sys
+
+[DadaIrInstall.NT.Wdf]
+KmdfService=dada_ir,Wdf
+
+[Wdf]
+KmdfLibraryVersion=1.33
+
+[Strings]
+Provider="Dada WoA"
+Manufacturer="Xiaomi"
+Device="Xiaomi 15 QUPv3 IR Blaster (ir-spi)"
+Disk="Xiaomi 15 IR Blaster Driver"

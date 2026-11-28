@@ -130,3 +130,15 @@ int DsbConfigureAudio(DSB_AUDIO_REPLY *reply, void *cookie,
     static const uint32_t wanted[2] = { 0x80801001u, 0x80201041u };
     return DsbConfigureStreamPair(reply, ids, masks, wanted, cookie, read, write, bytes);
 }
+
+int DsbConfigureIr(DSB_IR_REPLY *reply, void *cookie,
+                   uint32_t (*read)(void *, uint32_t),
+                   void (*write)(void *, uint32_t, uint32_t), uint32_t bytes)
+{
+    /* Fixed Xiaomi 15 (dada) QUPv3 Wrapper 2 GPI DMA (0x800000) & QUPv3_2 SE (0x8c0000):
+     * iommus = <&apps_smmu 0x436 0x0>, <&apps_smmu 0x423 0x0>. */
+    static const uint32_t ids[2] = { 0x0436u, 0x0423u };
+    static const uint32_t masks[2] = { 0x00u, 0x00u };
+    static const uint32_t wanted[2] = { 0x80000436u, 0x80000423u };
+    return DsbConfigureStreamPair(reply, ids, masks, wanted, cookie, read, write, bytes);
+}
