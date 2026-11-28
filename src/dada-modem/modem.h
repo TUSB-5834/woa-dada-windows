@@ -1,0 +1,96 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#ifndef DADA_MODEM_H
+#define DADA_MODEM_H
+
+#include <ntddk.h>
+#include <wdf.h>
+#include "abi.h"
+
+/* Xiaomi 15 (dada, SM8750-AB) verified stock live.dtb + sun_q6v5_pas.c hardware map */
+#define DADA_SMEM_PHYS              0x81D00000ULL
+#define DADA_SMEM_SIZE              0x00200000u
+#define DADA_TCSR_MUTEX_PHYS        0x01F43000ULL
+#define DADA_IPCC_PHYS              0x00406000ULL
+
+#define DADA_SMEM_TOC_MAGIC         0x434F5424u
+#define DADA_SMEM_PART_MAGIC        0x54525024u
+#define DADA_SMEM_CANARY            0xA5A5u
+
+/* APSS (0) <-> MPSS (1) SMEM, SMP2P, IPCC, GLINK identifiers from live.dtb */
+#define DADA_MPSS_LOCAL_PID         0u
+#define DADA_MPSS_REMOTE_PID        1u
+#define DADA_MPSS_CRASH_SMEM_ITEM   421u
+
+#define DADA_IPCC_SEND_ID           0x0Cu
+#define DADA_IPCC_CLIENT_MPSS       2u
+#define DADA_IPCC_SIGNAL_GLINK      0u
+#define DADA_IPCC_SIGNAL_SMP2P      2u
+
+/* qcom,smem = <0x1b3 0x1ac> -> inbound=435 (0x1B3, MPSS->APSS), outbound=428 (0x1AC, APSS->MPSS) */
+#define DADA_SMP2P_MAGIC            0x504D5324u
+#define DADA_MPSS_SMP2P_IN_ITEM     435u /* 0x1B3 */
+#define DADA_MPSS_SMP2P_OUT_ITEM    428u /* 0x1AC */
+#define DADA_SMP2P_ITEM_SIZE        0x158u
+
+#define DADA_GLINK_DESC_ITEM        478u
+#define DADA_GLINK_TX_ITEM          479u
+#define DADA_GLINK_RX_ITEM          480u
+
+#define GLINK_CMD_VERSION           0u
+#define GLINK_CMD_VERSION_ACK       1u
+#define GLINK_CMD_OPEN              2u
+#define GLINK_CMD_CLOSE             3u
+#define GLINK_CMD_OPEN_ACK          4u
+#define GLINK_CMD_INTENT            5u
+#define GLINK_CMD_RX_DONE           6u
+#define GLINK_CMD_RX_INTENT_REQ     7u
+#define GLINK_CMD_INTENT_REQ_ACK    8u
+#define GLINK_CMD_TX_DATA           9u
+#define GLINK_CMD_CLOSE_ACK         11u
+#define GLINK_CMD_TX_DATA_CONT      12u
+#define GLINK_CMD_READ_NOTIF        13u
+#define GLINK_CMD_RX_DONE_REUSE     14u
+#define GLINK_CMD_SIGNALS           15u
+#define GLINK_FEATURES              1u
+
+#define DADA_MODEM_IPCRTR_CID       1u
+#define DADA_MODEM_DS_CID           2u
+
+/* MPSS PAS & reserved memory map (covered by UEFI Dada_Reserved_4 and Dada_Reserved_5) */
+#define MPSS_DTB_PAS_ID             0x26u
+#define MPSS_DTB_MEM_PHYS           0x9B000000ULL
+#define MPSS_DTB_MEM_SIZE           0x00080000u
+
+#define MPSS_PAS_ID                 4u
+#define MPSS_MEM_PHYS               0x8BA00000ULL
+#define MPSS_MEM_SIZE               0x0F600000u
+
+#define MPSS_DSM1_PHYS              0x84A00000ULL
+#define MPSS_DSM1_SIZE              0x04900000u
+#define MPSS_DSM2_PHYS              0x89300000ULL
+#define MPSS_DSM2_SIZE              0x00A80000u
+
+#define MPSS_RMTFS_SIZE             0x00400000u
+
+/* Transport (SMEM / SMP2P / GLINK / QRTR / AT) */
+NTSTATUS DadaModemTransportStart(VOID);
+VOID DadaModemTransportStop(VOID);
+VOID DadaModemTransportWake(VOID);
+BOOLEAN DadaModemTransportIsAlive(VOID);
+VOID DadaModemFillSnapshot(DADA_MODEM_SNAPSHOT *snap);
+NTSTATUS DadaModemQrtrSend(const UCHAR *data, ULONG len);
+NTSTATUS DadaModemQrtrRecv(ULONG timeout_ms, DADA_MODEM_QRTR_RX_REP *rep);
+NTSTATUS DadaModemAtSend(const UCHAR *data, ULONG len);
+NTSTATUS DadaModemAtRecv(ULONG timeout_ms, DADA_MODEM_AT_RX_REP *rep);
+
+/* PASSIVE_LEVEL MPSS PAS & RMTFS shared memory */
+NTSTATUS DadaMpssBootFromWindows(DADA_MODEM_BOOT_REPLY *reply);
+NTSTATUS DadaMpssShutdownFromWindows(DADA_MODEM_BOOT_REPLY *reply);
+VOID DadaMpssGetRmtfsInfo(DADA_MODEM_RMTFS_INFO *info);
+BOOLEAN DadaMpssIsBooted(VOID);
+BOOLEAN DadaMpssIsDsmAssigned(VOID);
+NTSTATUS DadaMpssRmtfsRead(ULONG offset, UCHAR *dst, ULONG len);
+NTSTATUS DadaMpssRmtfsWrite(ULONG offset, const UCHAR *src, ULONG len);
+VOID DadaMpssCleanup(VOID);
+
+#endif

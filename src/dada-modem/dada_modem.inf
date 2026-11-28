@@ -1,0 +1,63 @@
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider=%Provider%
+DriverVer=11/28/2026,26.11.28.5
+CatalogFile=dada_modem.cat
+PnpLockdown=1
+
+[DestinationDirs]
+DriverCopy=13
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+dada_modem.sys=1
+dada_modem_service.exe=1
+
+[Manufacturer]
+%Manufacturer%=Dada,NTarm64.10.0...26100
+
+[Dada.NTarm64.10.0...26100]
+%DeviceName%=DadaModem,ROOT\DADAMODEM
+
+[DadaModem.NT]
+CopyFiles=DriverCopy
+
+[DadaModem.NT.Services]
+AddService=dada_modem,0x00000002,ModemDriverService
+AddService=dada_modem_service,0,ModemDaemonService
+
+[ModemDriverService]
+DisplayName=%DriverServiceName%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\dada_modem.sys
+
+[ModemDaemonService]
+DisplayName=%DaemonServiceName%
+ServiceType=16
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\dada_modem_service.exe
+
+[DadaModem.NT.Wdf]
+KmdfService=dada_modem,ModemWdf
+
+[ModemWdf]
+KmdfLibraryVersion=1.33
+
+[DriverCopy]
+dada_modem.sys
+dada_modem_service.exe
+
+[Strings]
+Provider="Dada WoA"
+Manufacturer="Xiaomi"
+DeviceName="Xiaomi 15 MPSS Modem Control Transport"
+DriverServiceName="Dada MPSS Modem Transport Driver"
+DaemonServiceName="Dada Modem RMTFS / PD-Mapper / TQFTP Service"
+DiskName="Dada ARM64 Modem Control Package"
