@@ -7,9 +7,9 @@ static HANDLE TraceFile;
 
 VOID DadaRenderOpenTrace(VOID)
 {
-    // Only the RAM-boot WinPE launcher creates this key and the trace file.
+    // The WinPE launcher sets the volume on the existing volatile MiniNT key.
     DECLARE_CONST_UNICODE_STRING(name,
-        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\MiniNT\\DadaRender");
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\MiniNT");
     OBJECT_ATTRIBUTES attributes;
     InitializeObjectAttributes(&attributes, (PUNICODE_STRING)&name,
         OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
