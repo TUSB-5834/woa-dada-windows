@@ -15,7 +15,9 @@ typedef enum {
     DadaRenderCore,
     DadaRenderMemory,
     DadaRenderWorker,
-    DadaRenderReady
+    DadaRenderReady,
+    DadaRenderDxgkRegistration,
+    DadaRenderBridgeRegistration
 } DADA_RENDER_STAGE;
 
 VOID DadaRenderOpenTrace(VOID);

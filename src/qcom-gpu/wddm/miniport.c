@@ -518,7 +518,15 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT object,PUNICODE_STRING path) {
     DadaRenderRecord(DadaRenderEntry, STATUS_PENDING);
 #endif
     NTSTATUS status=DxgkInitialize(object,path,&d);
-    if(NT_SUCCESS(status))status=A830BridgeInitialize(object);
+#ifdef DADA_RENDER_ONLY
+    DadaRenderRecord(DadaRenderDxgkRegistration, status);
+#endif
+    if (NT_SUCCESS(status)) {
+        status = A830BridgeInitialize(object);
+#ifdef DADA_RENDER_ONLY
+        DadaRenderRecord(DadaRenderBridgeRegistration, status);
+#endif
+    }
 #ifdef DADA_RENDER_ONLY
     DadaRenderRecord(DadaRenderInitialize, status);
     if (!NT_SUCCESS(status)) DadaRenderCloseTrace();
