@@ -266,12 +266,19 @@ extern "C" VOID WcnStage8Observe(PWCN_DEVICE D,const UCHAR *F,ULONG N,ULONG Freq
         }
         S8 *Links[]={(S8*)D->Stage8,(S8*)D->SecondaryStage8};if(Direct)for(auto Link:Links)if(Link&&Link->Connect&&Link->J->Ap.Frequency==Primary&&Jeq(Link->J->Ap.Bssid,F+16,6)){Link->J->Ap.Rssi=B->Rssi;Link->SignalAt=Now;}
     }
-    B->ScanId=D->Scan.ScanSent?D->Scan.ScanId:0;
+    ULONG ScanId=D->Scan.ScanSent?D->Scan.ScanId:0;
+    bool Probe=(F[0]&0xfc)==0x50;
+    if(!Existing||B->ScanId!=ScanId||Now-B->At>30000||
+       (Probe&&(!B->ProbeLength||B->ProbeScanId!=ScanId))){
+        B->ScanReported=FALSE;
+        B->ScanDiscoveredAt=Now;
+    }
+    B->ScanId=ScanId;
     // Keep a real, recently named probe response when a hidden beacon follows;
     // never synthesize an SSID or refresh the age of the old named frame.
     if(Existing&&Name&&WcnSsidHidden(Name,NameLength)&&Now-B->At<=30000){ULONG OldLength;auto Old=WcnBssSsid(B->Bytes,B->Length,&OldLength);if(Old&&!WcnSsidHidden(Old,OldLength))return;}
     if(B->ProbeLength&&!WcnSsidHidden(Name,NameLength)&&!WcnBssSsidMatches(B->Probe,B->ProbeLength,Name,NameLength))B->ProbeLength=0;
-    if((F[0]&0xfc)==0x50){B->ProbeLength=N;B->ProbeScanId=B->ScanId;B->ProbeAt=Now;RtlCopyMemory(B->Probe,F,N);}
+    if(Probe){B->ProbeLength=N;B->ProbeScanId=B->ScanId;B->ProbeAt=Now;RtlCopyMemory(B->Probe,F,N);}
     B->Length=N;B->Frequency=Primary;B->At=Now;RtlCopyMemory(B->Bytes,F,N);
 }
 extern "C" VOID WcnStage8Mgmt(PWCN_DEVICE D,PWCN_JOIN J,const UCHAR *F,ULONG N,BOOLEAN Sent)
@@ -282,32 +289,70 @@ extern "C" VOID WcnStage8Mgmt(PWCN_DEVICE D,PWCN_JOIN J,const UCHAR *F,ULONG N,B
     else if(!Sent&&(F[0]&0xfc)==0xb0&&N<=sizeof(S->AuthResponse)){RtlCopyMemory(S->AuthResponse,F,N);S->AuthResponseSize=N;}
 }
 static S8 *S8Cache(S8 *S){return (S8*)S->D->Stage8;}
-static NTSTATUS S8BssList(S8 *S,const WDI_MESSAGE_HEADER *H,bool EmptyAllowed=false)
+static void S8FillBssEntry(S8 *S,S8_BSS *B,WDI_BSS_ENTRY_CONTAINER &E)
 {
-    ULONG Count=0;for(ULONG I=0;I<S8Cache(S)->BssCount;I++){
-        auto B=&S8Cache(S)->Bss[I];if((S->Secondary&&WcnIs2g(B->Frequency)==WcnIs2g(S->D->Join.Ap.Frequency))||WcnNowMs()-B->At>30000||(S->DisabledBands&(WcnIs2g(B->Frequency)?1u:2u)))continue;
-        if(S->ScanPending&&(B->ScanId!=S->ExpectedScanId||
-           ((S->ScanTarget.Bssid[0]!=255)&&!Jeq(S->ScanTarget.Bssid,B->Bytes+16,6))||
-           (S->ScanTarget.SsidLength&&!WcnBssSsidMatches(B->Bytes,B->Length,S->ScanTarget.Ssid,S->ScanTarget.SsidLength))))continue;
-        if(S->ScanPending){ULONG K;for(K=0;K<S->ScanFrequencyCount;K++)if(S->ScanFrequency[K]==B->Frequency)break;if(K==S->ScanFrequencyCount)continue;}
-        WDI_BSS_ENTRY_CONTAINER E;RtlCopyMemory(E.BSSID.Address,B->Bytes+16,6);
-        // WDI requires the management frame body (timestamp through IEs).
-        if((B->Bytes[0]&0xfc)==0x80){E.Optional.BeaconFrame_IsPresent=TRUE;E.BeaconFrame.SimpleAssign(B->Bytes+24,B->Length-24);}
-        else{E.Optional.ProbeResponseFrame_IsPresent=TRUE;E.ProbeResponseFrame.SimpleAssign(B->Bytes+24,B->Length-24);}
-        // A following beacon must not erase WPS/device information from a real probe response.
-        if(!E.Optional.ProbeResponseFrame_IsPresent&&B->ProbeLength>=36&&WcnNowMs()-B->ProbeAt<=30000&&
-           (!S->ScanPending||B->ProbeScanId==S->ExpectedScanId)){
-            E.Optional.ProbeResponseFrame_IsPresent=TRUE;E.ProbeResponseFrame.SimpleAssign(B->Probe+24,B->ProbeLength-24);
-        }
-        E.SignalInfo.RSSI=B->Rssi;E.SignalInfo.LinkQuality=S8Quality(B->Rssi);
-        E.ChannelInfo.BandId=WcnIs2g(B->Frequency)?WDI_BAND_ID_2400:WDI_BAND_ID_5000;E.ChannelInfo.ChannelNumber=WcnFrequencyChannel(B->Frequency);
-        WDI_INDICATION_BSS_ENTRY_LIST_PARAMETERS P;P.Optional.DeviceDescriptor_IsPresent=TRUE;P.DeviceDescriptor.SimpleAssign(&E,1);
-        UCHAR *Out=nullptr;ULONG N=0;NDIS_STATUS Ns=GenerateWdiIndicationBssEntryListFromIhv(&P,0,&S->Tlv,&N,&Out);
-        if(Ns!=NDIS_STATUS_SUCCESS)return STATUS_INSUFFICIENT_RESOURCES;
-        NTSTATUS St=S8Indicate(S,H,WDI_INDICATION_BSS_ENTRY_LIST,STATUS_SUCCESS,Out,N,true);FreeGenerated(Out);if(!NT_SUCCESS(St))return St;Count++;
+    RtlCopyMemory(E.BSSID.Address,B->Bytes+16,6);
+    // WDI requires the management frame body (timestamp through IEs).
+    if((B->Bytes[0]&0xfc)==0x80){E.Optional.BeaconFrame_IsPresent=TRUE;E.BeaconFrame.SimpleAssign(B->Bytes+24,B->Length-24);}
+    else{E.Optional.ProbeResponseFrame_IsPresent=TRUE;E.ProbeResponseFrame.SimpleAssign(B->Bytes+24,B->Length-24);}
+    // A following beacon must not erase WPS/device information from a real probe response.
+    if(!E.Optional.ProbeResponseFrame_IsPresent&&B->ProbeLength>=36&&WcnNowMs()-B->ProbeAt<=30000&&
+       (!S->ScanPending||B->ProbeScanId==S->ExpectedScanId)){
+        E.Optional.ProbeResponseFrame_IsPresent=TRUE;E.ProbeResponseFrame.SimpleAssign(B->Probe+24,B->ProbeLength-24);
     }
+    E.SignalInfo.RSSI=B->Rssi;E.SignalInfo.LinkQuality=S8Quality(B->Rssi);
+    E.ChannelInfo.BandId=WcnIs2g(B->Frequency)?WDI_BAND_ID_2400:WDI_BAND_ID_5000;E.ChannelInfo.ChannelNumber=WcnFrequencyChannel(B->Frequency);
+}
 
-    return Count||EmptyAllowed?STATUS_SUCCESS:STATUS_DEVICE_NOT_READY;
+static NTSTATUS S8BssList(S8 *S,bool DuringScan)
+{
+    constexpr ULONG BatchSize=3;
+    S8_BSS *Pending[128];
+    ULONG Count=0;
+    LONGLONG Now=WcnNowMs(),Oldest=Now;
+    auto Cache=S8Cache(S);
+    for(ULONG I=0;I<Cache->BssCount;I++){
+        auto B=&Cache->Bss[I];
+        if(B->ScanId!=S->ExpectedScanId||Now-B->At>30000||
+           (S->ScanLiveUpdates&&B->ScanReported)||
+           (S->Secondary&&WcnIs2g(B->Frequency)==WcnIs2g(S->D->Join.Ap.Frequency))||
+           (S->DisabledBands&(WcnIs2g(B->Frequency)?1u:2u))||
+           (S->ScanTarget.Bssid[0]!=255&&!Jeq(S->ScanTarget.Bssid,B->Bytes+16,6))||
+           (S->ScanTarget.SsidLength&&!WcnBssSsidMatches(B->Bytes,B->Length,S->ScanTarget.Ssid,S->ScanTarget.SsidLength)))continue;
+        ULONG Channel=0;
+        while(Channel<S->ScanFrequencyCount&&S->ScanFrequency[Channel]!=B->Frequency)Channel++;
+        if(Channel==S->ScanFrequencyCount)continue;
+        Pending[Count++]=B;
+        if(B->ScanDiscoveredAt<Oldest)Oldest=B->ScanDiscoveredAt;
+    }
+    if(DuringScan&&Count<BatchSize&&Now-Oldest<500)return STATUS_SUCCESS;
+
+    for(ULONG Index=0;Index<Count;){
+        WDI_BSS_ENTRY_CONTAINER Entries[BatchSize];
+        ULONG Batch=min(Count-Index,S->ScanLiveUpdates?BatchSize:1u);
+        for(ULONG K=0;K<Batch;K++)S8FillBssEntry(S,Pending[Index+K],Entries[K]);
+        WDI_INDICATION_BSS_ENTRY_LIST_PARAMETERS Parameters;
+        Parameters.Optional.DeviceDescriptor_IsPresent=TRUE;
+        Parameters.DeviceDescriptor.SimpleAssign(Entries,Batch);
+        UCHAR *Out=nullptr;
+        ULONG Length=0;
+        auto Status=GenerateWdiIndicationBssEntryListFromIhv(&Parameters,0,&S->Tlv,&Length,&Out);
+        if(Status!=NDIS_STATUS_SUCCESS)return STATUS_INSUFFICIENT_RESOURCES;
+        auto Indicated=S8Indicate(S,&S->ScanHeader,WDI_INDICATION_BSS_ENTRY_LIST,STATUS_SUCCESS,Out,Length,true);
+        FreeGenerated(Out);
+        if(!NT_SUCCESS(Indicated))return Indicated;
+        for(ULONG K=0;K<Batch;K++)Pending[Index+K]->ScanReported=TRUE;
+        Index+=Batch;
+#ifdef DADA_WLAN
+        if(DuringScan&&S->D->Stage8==S){
+            auto &Trace=S->D->DadaWlanScan;
+            if(!S->ScanLiveSent)Trace.scan_first_live_ms=(ULONG)(WcnNowMs()-S->ScanAt);
+            Trace.scan_live_batches++;
+            S->ScanLiveSent=TRUE;
+        }
+#endif
+    }
+    return STATUS_SUCCESS;
 }
 static NTSTATUS S8Authorize(S8 *S)
 {if(S->Provisioning)return STATUS_DEVICE_BUSY;NTSTATUS St=WcnPeerParam(S->D,S->J->Vdev,S->J->Ap.Bssid,S7_WMI_PEER_AUTHORIZE,1);if(NT_SUCCESS(St))S->J->Authorized=TRUE;return St;}
@@ -525,6 +570,12 @@ static NTSTATUS S8Connect(S8 *S,const WDI_MESSAGE_HEADER &H,const UCHAR *P,ULONG
 static void S8RunConnect(S8 *S,const WDI_MESSAGE_HEADER &H,UCHAR *Tlv,ULONG Length,bool Roam)
 {
     NTSTATUS Status=S8Connect(S,H,Tlv,Length,Roam);
+#ifdef DADA_WLAN
+    if(!Roam&&S->D->Stage8==S){
+        S->D->DadaWlanScan.connect_status=(ULONG)Status;
+        S->D->DadaWlanScan.connect_evaluated++;
+    }
+#endif
     S8Free(Tlv);
     if(!NT_SUCCESS(Status))
         S8Indicate(S,&H,Roam?WDI_INDICATION_ROAM_COMPLETE:WDI_INDICATION_CONNECT_COMPLETE,Status);
@@ -548,6 +599,9 @@ static void S8ConnectCommand(S8 *S,WIFIREQUEST R,const WDI_MESSAGE_HEADER &H,con
         S->DeferredConnectTlv=Tlv;
         S->DeferredConnectLength=N;
         S->DeferredConnectAt=WcnNowMs();
+#ifdef DADA_WLAN
+        S->D->DadaWlanScan.connect_deferred++;
+#endif
         S8Complete(R,STATUS_SUCCESS);
         return;
     }
@@ -589,6 +643,7 @@ static NTSTATUS S8Scan(S8 *S,const WDI_MESSAGE_HEADER &H,const UCHAR *P,ULONG N)
     if(!S->Radio||S->ScanPending||S->DeferredConnectTlv||(S->Secondary&&S->Limited))return STATUS_DEVICE_BUSY;
     WDI_SCAN_PARAMETERS Params;auto Ns=ParseWdiTaskScanToIhv(N,P,&S->Tlv,&Params);NTSTATUS St=Ns==NDIS_STATUS_SUCCESS?STATUS_SUCCESS:STATUS_INVALID_PARAMETER;
     WCN_SCAN_TARGET Target={};ULONG Count=0,Frequency[WCN_SCAN_MAX_CHANNELS];
+    bool LiveUpdates=NT_SUCCESS(St)&&Params.ScanModeParameters.LiveUpdatesNeeded;
     if(NT_SUCCESS(St)){
         auto Type=Params.ScanModeParameters.AllowedScanType;
         if(Type!=WDI_SCAN_TYPE_ACTIVE_ONLY&&Type!=WDI_SCAN_TYPE_PASSIVE_ONLY&&Type!=WDI_SCAN_TYPE_AUTO)St=STATUS_INVALID_PARAMETER;
@@ -614,7 +669,17 @@ static NTSTATUS S8Scan(S8 *S,const WDI_MESSAGE_HEADER &H,const UCHAR *P,ULONG N)
     }
     CleanupParsedWdiTaskScan(&Params);
     if(NT_SUCCESS(St)){S->ScanTarget=Target;S->ScanFrequencyCount=Count;RtlCopyMemory(S->ScanFrequency,Frequency,Count*sizeof(ULONG));
-        S->ScanHeader=H;S->ScanPending=TRUE;S->ScanIssued=FALSE;S->ScanAbortStatus=(NTSTATUS)NDIS_STATUS_REQUEST_ABORTED;S->ExpectedScanId=0;S->ScanAt=WcnNowMs();}
+        S->ScanHeader=H;S->ScanPending=TRUE;S->ScanIssued=FALSE;S->ScanAbortStatus=(NTSTATUS)NDIS_STATUS_REQUEST_ABORTED;S->ExpectedScanId=0;S->ScanAt=WcnNowMs();
+        S->ScanLiveUpdates=LiveUpdates;S->ScanLiveSent=FALSE;
+#ifdef DADA_WLAN
+        if(S->D->Stage8==S){
+            auto &Trace=S->D->DadaWlanScan;
+            Trace.scan_first_live_ms=0;
+            if(LiveUpdates)Trace.scan_live_requests++;
+            Trace.scan_requests++;
+        }
+#endif
+    }
     return St;
 }
 
@@ -625,6 +690,9 @@ static void S8Handle(S8 *S,WIFIREQUEST R)
     WDI_MESSAGE_HEADER H=*(WDI_MESSAGE_HEADER*)Raw;auto P=Raw+sizeof(H);ULONG N=In-sizeof(H);NTSTATUS St=STATUS_NOT_SUPPORTED;
     auto Secondary=(S8*)S->D->SecondaryStage8;if(Secondary&&Secondary->Adapter&&!Secondary->AdapterGone&&H.PortId==Secondary->Port)S=Secondary;
     auto Role=(S8*)S->D->RoleStage8;if(Role&&Role->Adapter&&!Role->AdapterGone&&H.PortId==Role->Port)S=Role;
+#ifdef DADA_WLAN
+    if(Id==WDI_TASK_CONNECT&&S->D->Stage8==S)S->D->DadaWlanScan.connect_requests++;
+#endif
     if(P2pCommand(S,R,H,Id,P,N)||HotspotCommand(S,R,H,Id,P,N))return;
     if(S->Fatal){S8Complete(R,STATUS_DEVICE_HARDWARE_ERROR);return;}
     if(S->Resetting&&Id!=WDI_GET_STATISTICS&&Id!=WDI_ABORT_TASK&&Id!=WDI_TASK_DISCONNECT&&Id!=WDI_TASK_DOT11_RESET&&Id!=WDI_TASK_CONNECT){S8Complete(R,STATUS_DEVICE_BUSY);return;}
@@ -764,13 +832,17 @@ static void S8ScanService(S8 *S)
             }
         }
         if(!Finish&&S->ScanIssued&&D->Scan.ScanId==S->ExpectedScanId&&D->Scan.ScanCompleted&&!D->Scan.RuntimeScan&&D->Scan.State==7){
-            St=D->Scan.ScanReason?STATUS_DEVICE_NOT_READY:S8BssList(S,&S->ScanHeader,true);Finish=true;
+            St=D->Scan.ScanReason?STATUS_DEVICE_NOT_READY:S8BssList(S,false);Finish=true;
         }
         if(!Finish&&WcnNowMs()-S->ScanAt>28000){
             if(S8OwnScan(S)&&D->Scan.RuntimeScan){S->ScanAborting=TRUE;S->ScanAbortStatus=STATUS_IO_TIMEOUT;S->ScanAbortAt=WcnNowMs();}
             else{St=STATUS_IO_TIMEOUT;Finish=true;}
         }
         if(Finish)S8ScanFinish(S,St);
+        else if(S->ScanLiveUpdates&&!S->ScanAborting&&D->Scan.ScanSent&&S8OwnScan(S)){
+            // Failed live indications remain pending for the next tick or the final flush.
+            S8BssList(S,true);
+        }
     }
 }
 static void S8Service(S8 *S)

@@ -493,6 +493,7 @@ typedef struct _WCN_JOIN {
 typedef struct _WCN_DEVICE {
 #ifdef DADA_WLAN
     WDFDEVICE DadaDiag;
+    DADA_WLAN_SCAN_TELEMETRY DadaWlanScan;
     DSS_SNAPSHOT DadaSmmu;
     UCHAR DadaFactoryMac[6];
     BOOLEAN DadaFactoryMacValid;

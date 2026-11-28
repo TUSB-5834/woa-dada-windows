@@ -13,9 +13,21 @@ typedef struct {
     uint32_t qmi_message, qmi_result, qmi_error;
     DSS_SNAPSHOT smmu;
 } DADA_WLAN_SNAPSHOT;
+
+typedef struct {
+    uint32_t scan_requests, scan_live_requests, scan_live_batches, scan_first_live_ms;
+    uint32_t connect_requests, connect_deferred, connect_evaluated, connect_status;
+} DADA_WLAN_SCAN_TELEMETRY;
+
+typedef struct {
+    DADA_WLAN_SNAPSHOT base;
+    DADA_WLAN_SCAN_TELEMETRY scan;
+} DADA_WLAN_EXTENDED_SNAPSHOT;
 #ifdef __cplusplus
 static_assert(sizeof(DADA_WLAN_SNAPSHOT) == 232, "WLAN diagnostic ABI changed");
+static_assert(sizeof(DADA_WLAN_EXTENDED_SNAPSHOT) == 264, "Extended WLAN diagnostic ABI changed");
 #else
 _Static_assert(sizeof(DADA_WLAN_SNAPSHOT) == 232, "WLAN diagnostic ABI changed");
+_Static_assert(sizeof(DADA_WLAN_EXTENDED_SNAPSHOT) == 264, "Extended WLAN diagnostic ABI changed");
 #endif
 #endif

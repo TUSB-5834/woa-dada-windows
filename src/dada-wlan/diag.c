@@ -123,12 +123,13 @@ NTSTATUS DadaWlanDiagCreate(WDFDRIVER driver, WDFDEVICE target)
 
 VOID DadaWlanSnapshot(WDFQUEUE queue, WDFREQUEST request, size_t output, size_t input, ULONG code)
 {
-    UNREFERENCED_PARAMETER(output);
     if (code != DADA_WLAN_SNAPSHOT_IOCTL || input) {
         WdfRequestComplete(request, STATUS_INVALID_DEVICE_REQUEST); return;
     }
     DADA_WLAN_SNAPSHOT *s;
-    NTSTATUS status = WdfRequestRetrieveOutputBuffer(request, sizeof(*s), (PVOID *)&s, NULL);
+    // Existing collectors request the original 232-byte snapshot.
+    size_t size = output >= sizeof(DADA_WLAN_EXTENDED_SNAPSHOT) ? sizeof(DADA_WLAN_EXTENDED_SNAPSHOT) : sizeof(*s);
+    NTSTATUS status = WdfRequestRetrieveOutputBuffer(request, size, (PVOID *)&s, NULL);
     if (NT_SUCCESS(status)) {
         PWCN_DEVICE d = WcnGetDevice(DadaWlanDiagContext(WdfIoQueueGetDevice(queue))->target);
         RtlZeroMemory(s, sizeof(*s)); s->size = sizeof(*s); s->version = DADA_WLAN_SNAPSHOT_VERSION;
@@ -142,7 +143,9 @@ VOID DadaWlanSnapshot(WDFQUEUE queue, WDFREQUEST request, size_t output, size_t 
         s->join_state = d->Join.State; s->join_failed = d->Join.Failed;
         s->dma_guard_reason = d->DadaDmaGuardReason; s->smmu = d->DadaSmmu;
         s->qmi_message = d->DadaQmiMsg; s->qmi_result = d->DadaQmiResult; s->qmi_error = d->DadaQmiError;
-        WdfRequestSetInformation(request, sizeof(*s));
+        if (size == sizeof(DADA_WLAN_EXTENDED_SNAPSHOT))
+            ((DADA_WLAN_EXTENDED_SNAPSHOT *)s)->scan = d->DadaWlanScan;
+        WdfRequestSetInformation(request, size);
     }
     WdfRequestComplete(request, status);
 }
