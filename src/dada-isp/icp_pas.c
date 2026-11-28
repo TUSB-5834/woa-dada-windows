@@ -1,0 +1,1576 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/*
+ * Windows 11 ARM64 PASSIVE_LEVEL Dual-ICP PAS loader, ICP v2.1 HFI transport,
+ * and Xiaomi 15 (dada) OVX9100/S5KJN5 CCI probe.
+ *
+ * Uses the proven Xiaomi 15 SCM PAS pattern (dada-sensors/adsp_pas.c +
+ * dada-accelerators/gpu-pas.c):
+ *  - Runs at PASSIVE_LEVEL with interrupts enabled (QCOM_SCM_QUIRK_A6 + WAITQ).
+ *  - Verifies carveouts 0x9B300000 (ICP0, 8 MiB) & 0x9BB00000 (ICP1, 8 MiB)
+ *    are excluded from Windows RAM ranges (reserved in UEFI Dada_Reserved_5).
+ *  - Loads CAMERA_ICP.mdt/.b* (PAS 0x21) and CAMERA_ICP_1.mdt/.b* (PAS 0x32)
+ *    from \??\C:\ProgramData\Dada\Isp\firmware\ into WC carveouts, unmaps
+ *    before PAS_AUTH_AND_RESET, and performs ICP v2.1 CSR + HFI handshake.
+ *  - Never writes to Apps SMMU 0x15000000 directly (read-only route audit).
+ */
+#include "isp.h"
+#include "../platform/lock.h"
+#include "../dada-touch/drv/smmu_broker.h"
+
+#define CMD_DB_MAGIC                  0x0C0330DBu
+#define RSC_TCS_OFF                   0x0D00u
+#define RSC_TCS_STRIDE                0x02A0u
+#define RSC_ACTIVE_TCS                3u
+#define RSC_AMC_ENABLE                (1u << 16)
+#define RSC_AMC_TRIGGER               (1u << 24)
+#define RSC_MSGID_WRITE_ACK           (8u | (1u << 8) | (1u << 16))
+#define RSC_MSGID_READ_ACK            (8u | (1u << 8))
+#define RSC_CMD_DONE                  ((1u << 8) | (1u << 16))
+
+#define QCOM_SCM_FN_PAS_INIT_IMAGE     0x42000201ULL
+#define QCOM_SCM_FN_PAS_MEM_SETUP      0x42000202ULL
+#define QCOM_SCM_FN_PAS_AUTH_AND_RESET 0x42000205ULL
+#define QCOM_SCM_FN_PAS_SHUTDOWN       0x42000206ULL
+#define QCOM_SCM_FN_WAITQ_ACK          0x42002401ULL
+#define QCOM_SCM_FN_WAITQ_RESUME       0x42002402ULL
+#define QCOM_SCM_FN_WAITQ_GET_WQ_CTX   0xC2002403ULL
+
+#define QCOM_SCM_INTERRUPTED           1
+#define QCOM_SCM_WAITQ_SLEEP           2
+#define QCOM_SCM_WAITQ_WAKE            3
+#define QCOM_SCM_V2_EBUSY              (-12)
+
+typedef struct {
+    ULONGLONG a0, a1, a2, a3, a6;
+} ISP_SMC_RES;
+
+typedef struct {
+    ULONG Addr;
+    ULONG Orig[3];
+    ULONG Count;
+} ISP_RPMH_VOTE;
+
+typedef struct {
+    PUCHAR  Base;
+    ULONG   Offset;
+    ULONG   Original;
+    ULONG   OriginalCfg;
+    BOOLEAN IsRcg;
+} ISP_REG_SAVE;
+
+typedef struct {
+    ULONG CoreIndex;
+    ULONG PasId;
+    ULONGLONG CarveoutPhys;
+    ULONG CarveoutSize;
+    ULONGLONG CsrPhys;
+    ULONGLONG IrqPhys;
+    const WCHAR *FwPrefix;
+    PUCHAR SharedVa;
+    PHYSICAL_ADDRESS SharedPa;
+    DADA_HFI_REGION_LAYOUT HfiLayout;
+    DADA_ISP_CORE_STATE State;
+    BOOLEAN Booted;
+} ISP_CORE_RUNTIME;
+
+static ISP_CORE_RUNTIME gCores[2] = {
+    {
+        .CoreIndex = 0u,
+        .PasId = DADA_ICP0_PAS_ID,
+        .CarveoutPhys = DADA_ICP0_MEM_PHYS,
+        .CarveoutSize = DADA_ICP0_MEM_SIZE,
+        .CsrPhys = DADA_ICP0_CSR_PHYS,
+        .IrqPhys = DADA_ICP0_IRQ_PHYS,
+        .FwPrefix = L"\\??\\C:\\ProgramData\\Dada\\Isp\\firmware\\CAMERA_ICP",
+    },
+    {
+        .CoreIndex = 1u,
+        .PasId = DADA_ICP1_PAS_ID,
+        .CarveoutPhys = DADA_ICP1_MEM_PHYS,
+        .CarveoutSize = DADA_ICP1_MEM_SIZE,
+        .CsrPhys = DADA_ICP1_CSR_PHYS,
+        .IrqPhys = DADA_ICP1_IRQ_PHYS,
+        .FwPrefix = L"\\??\\C:\\ProgramData\\Dada\\Isp\\firmware\\CAMERA_ICP_1",
+    }
+};
+
+typedef struct {
+    ULONG RefCount;
+    PUCHAR Db;
+    PUCHAR Rsc;
+    PUCHAR Gcc;
+    PUCHAR Camcc;
+    ISP_RPMH_VOTE Votes[8];
+    ULONG VoteCount;
+    ISP_REG_SAVE Saves[64];
+    ULONG SaveCount;
+} ISP_TOP_POWER;
+
+static ISP_TOP_POWER gTopPower = {0};
+
+typedef struct {
+    ULONG RefCount;
+    BOOLEAN TopAcquired;
+    BOOLEAN CrmOwned;
+    BOOLEAN CpasBusOn;
+    BOOLEAN SmmuReady;
+    PUCHAR Crm;
+    PUCHAR Cpas;
+    ISP_RPMH_VOTE BcmVotes[8];
+    ULONG BcmVoteCount;
+    ISP_REG_SAVE BusSaves[16];
+    ULONG BusSaveCount;
+    ULONG CrmOriginal;
+    ULONG CrmBwStates[2];
+    ULONG CrmPerfMask;
+    ULONG CrmPerfOriginal[3];
+    ULONG CrmPerfStates[3][2];
+} ISP_ICP_BUS;
+
+static ISP_ICP_BUS gIcpBus = {0};
+static WDFDEVICE gIspDevice = NULL;
+
+VOID DadaIspSetDevice(_In_opt_ WDFDEVICE device) {
+    gIspDevice = device;
+}
+
+static volatile LONG gIspBusy = 0;
+
+static __forceinline ULONG Rd32(PUCHAR base, ULONG off) {
+    return READ_REGISTER_ULONG((volatile ULONG *)(base + off));
+}
+static __forceinline USHORT Rd16(PUCHAR base, ULONG off) {
+    return READ_REGISTER_USHORT((volatile USHORT *)(base + off));
+}
+static __forceinline VOID Wr32(PUCHAR base, ULONG off, ULONG val) {
+    WRITE_REGISTER_ULONG((volatile ULONG *)(base + off), val);
+    KeMemoryBarrier();
+}
+
+static VOID SleepUs(ULONG us) {
+    if (us <= 50u) {
+        KeStallExecutionProcessor(us);
+        return;
+    }
+    LARGE_INTEGER d;
+    d.QuadPart = -(LONGLONG)us * 10LL;
+    KeDelayExecutionThread(KernelMode, FALSE, &d);
+}
+
+static VOID SleepMs(ULONG ms) {
+    SleepUs(ms * 1000u);
+}
+
+static NTSTATUS PollReg(PUCHAR base, ULONG off, ULONG mask, ULONG expected, ULONG timeout_us) {
+    const ULONGLONG deadline = KeQueryInterruptTime() + (ULONGLONG)timeout_us * 10ULL;
+    for (;;) {
+        if ((Rd32(base, off) & mask) == expected) return STATUS_SUCCESS;
+        if (KeQueryInterruptTime() >= deadline) return STATUS_IO_TIMEOUT;
+        SleepUs(20u);
+    }
+}
+
+static PUCHAR MapMmio(ULONGLONG phys, ULONG size, BOOLEAN readonly) {
+    PHYSICAL_ADDRESS pa;
+    pa.QuadPart = (LONGLONG)phys;
+    return (PUCHAR)MmMapIoSpaceEx(pa, size, (readonly ? PAGE_READONLY : PAGE_READWRITE) | PAGE_NOCACHE);
+}
+
+static BOOLEAN IsCarveoutReserved(ULONGLONG base_phys, ULONG length) {
+    PPHYSICAL_MEMORY_RANGE ranges = MmGetPhysicalMemoryRanges();
+    if (!ranges) return FALSE;
+    BOOLEAN reserved = TRUE;
+    for (ULONG i = 0; ranges[i].NumberOfBytes.QuadPart != 0; i++) {
+        ULONGLONG rbase = (ULONGLONG)ranges[i].BaseAddress.QuadPart;
+        ULONGLONG rend  = rbase + (ULONGLONG)ranges[i].NumberOfBytes.QuadPart;
+        if (rbase < base_phys + length && rend > base_phys) {
+            reserved = FALSE;
+            break;
+        }
+    }
+    ExFreePool(ranges);
+    return reserved;
+}
+
+/* ---- SMCCC / Qualcomm SCM with QUIRK_A6 + WAITQ ---- */
+static __declspec(noinline) VOID SmcRaw(
+    ULONGLONG fn_id, ULONGLONG arginfo,
+    ULONGLONG a0, ULONGLONG a1, ULONGLONG a2, ULONGLONG a3,
+    ULONGLONG quirk_a6, ISP_SMC_RES *out)
+{
+    register ULONGLONG x0 __asm__("x0") = fn_id;
+    register ULONGLONG x1 __asm__("x1") = arginfo;
+    register ULONGLONG x2 __asm__("x2") = a0;
+    register ULONGLONG x3 __asm__("x3") = a1;
+    register ULONGLONG x4 __asm__("x4") = a2;
+    register ULONGLONG x5 __asm__("x5") = a3;
+    register ULONGLONG x6 __asm__("x6") = quirk_a6;
+    register ULONGLONG x7 __asm__("x7") = 0;
+
+    __asm__ volatile(
+        "dsb sy\n\t"
+        "smc #0\n\t"
+        : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3),
+          "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
+        :
+        : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory"
+    );
+
+    out->a0 = x0;
+    out->a1 = x1;
+    out->a2 = x2;
+    out->a3 = x3;
+    out->a6 = x6;
+}
+
+static NTSTATUS ScmCall(ULONGLONG fn_id, ULONGLONG arginfo,
+                        ULONGLONG a0, ULONGLONG a1, ULONGLONG a2,
+                        DADA_ISP_CORE_STATE *st)
+{
+    ULONGLONG req_fn = fn_id;
+    ULONGLONG req_ai = arginfo;
+    ULONGLONG req_a0 = a0, req_a1 = a1, req_a2 = a2;
+
+    for (ULONG step = 0; step < 32u; step++) {
+        ISP_SMC_RES res;
+        ULONGLONG cur_fn = req_fn;
+        ULONGLONG cookie = 0;
+        const ULONGLONG end = KeQueryInterruptTime() + 30000000ULL; /* 3s */
+        for (;;) {
+            RtlZeroMemory(&res, sizeof(res));
+            SmcRaw(cur_fn, req_ai, req_a0, req_a1, req_a2, 0, cookie, &res);
+            if (st) {
+                st->ScmCalls++;
+                st->ScmStatus = (LONG)res.a0;
+                st->ScmServiceResult = (ULONG)res.a1;
+            }
+            if ((LONG)res.a0 != QCOM_SCM_INTERRUPTED) break;
+            if (st) st->ScmInterrupted++;
+            if (KeQueryInterruptTime() >= end) return STATUS_IO_TIMEOUT;
+            if ((st && (st->ScmInterrupted & 31u) == 0u)) SleepMs(1u);
+            cur_fn = res.a0;
+            cookie = res.a6;
+        }
+
+        if ((LONG)res.a0 == QCOM_SCM_V2_EBUSY && req_fn == fn_id) {
+            SleepMs(30u);
+            continue;
+        }
+        if ((LONG)res.a0 != QCOM_SCM_WAITQ_SLEEP && (LONG)res.a0 != QCOM_SCM_WAITQ_WAKE) {
+            return (res.a0 == 0 && res.a1 == 0) ? STATUS_SUCCESS : STATUS_DEVICE_HARDWARE_ERROR;
+        }
+
+        const ULONGLONG wq = res.a1;
+        const ULONGLONG ctx = res.a2;
+        if ((LONG)res.a0 == QCOM_SCM_WAITQ_SLEEP) {
+            BOOLEAN ready = FALSE;
+            const ULONGLONG wend = KeQueryInterruptTime() + 30000000ULL;
+            while (KeQueryInterruptTime() < wend) {
+                ISP_SMC_RES wres;
+                RtlZeroMemory(&wres, sizeof(wres));
+                SmcRaw(QCOM_SCM_FN_WAITQ_GET_WQ_CTX, 0, 0, 0, 0, 0, 0, &wres);
+                if (wres.a0 == 0 && wres.a1 == wq && (wres.a2 == 1 || wres.a2 == 2)) {
+                    ready = TRUE;
+                    break;
+                }
+                SleepMs(1u);
+            }
+            if (!ready) return STATUS_IO_TIMEOUT;
+            req_fn = QCOM_SCM_FN_WAITQ_RESUME;
+        } else {
+            req_fn = QCOM_SCM_FN_WAITQ_ACK;
+        }
+        req_ai = 1;
+        req_a0 = ctx;
+        req_a1 = 0;
+        req_a2 = 0;
+    }
+    return STATUS_DEVICE_BUSY;
+}
+
+/* ---- Read-only cmd-db & RPMh AMC helper ---- */
+static NTSTATUS CmdDbLookup(PUCHAR db, const CHAR *name, ULONG *addr, ULONG *aux, ULONG *len) {
+    ULONG key[2] = {0, 0};
+    for (ULONG i = 0; i < 8u && name[i]; i++) key[i / 4u] |= (ULONG)(UCHAR)name[i] << (8u * (i & 3u));
+    if (Rd32(db, 4u) != CMD_DB_MAGIC) return STATUS_DEVICE_CONFIGURATION_ERROR;
+    for (ULONG h = 0; h < 8u; h++) {
+        ULONG sh = 8u + h * 16u;
+        USHORT slv = Rd16(db, sh);
+        USHORT cnt = Rd16(db, sh + 6u);
+        ULONG start = 144u + Rd16(db, sh + 2u);
+        ULONG data  = 144u + Rd16(db, sh + 4u);
+        if (!slv || cnt > 2048u || start + (ULONG)cnt * 24u > DADA_CMD_DB_SIZE) continue;
+        for (ULONG i = 0; i < cnt; i++) {
+            ULONG e = start + i * 24u;
+            if (Rd32(db, e) != key[0] || Rd32(db, e + 4u) != key[1]) continue;
+            *addr = Rd32(db, e + 16u);
+            *len  = Rd16(db, e + 20u);
+            *aux  = data + Rd16(db, e + 22u);
+            if (!*addr || *aux + *len > DADA_CMD_DB_SIZE) return STATUS_DATA_ERROR;
+            return STATUS_SUCCESS;
+        }
+    }
+    return STATUS_NOT_FOUND;
+}
+
+static NTSTATUS RpmhXfer(PUCHAR rsc, ULONG addr, ULONG *vals, ULONG count, BOOLEAN write) {
+    if (!rsc || !count || count > 3u) return STATUS_INVALID_PARAMETER;
+    ULONG major = (Rd32(rsc, 0u) >> 16) & 0xFFu;
+    ULONG wait = (major == 3u) ? 0x20u : 0x10u;
+    ULONG ctrl = wait + 4u, state = wait + 8u, enable = wait + 12u;
+    ULONG msg  = (major == 3u) ? 0x34u : 0x30u;
+    ULONG stride = (major == 3u) ? 24u : 20u;
+
+    PLATFORM_LOCK_GUARD guard = {0};
+    NTSTATUS st = PlatformLockAcquire(&guard, FALSE);
+    if (!NT_SUCCESS(st)) return st;
+
+    ULONG slot = MAXULONG;
+    for (ULONG i = 0; i < RSC_ACTIVE_TCS; i++) {
+        ULONG b = RSC_TCS_OFF + i * RSC_TCS_STRIDE;
+        if (!Rd32(rsc, b + ctrl) && !Rd32(rsc, b + enable) && !Rd32(rsc, b + wait) &&
+            (Rd32(rsc, b + state) & 1u) && !(Rd32(rsc, RSC_TCS_OFF + 4u) & (1u << i))) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == MAXULONG) {
+        (VOID)PlatformLockRelease(&guard);
+        return STATUS_DEVICE_BUSY;
+    }
+
+    ULONG base = RSC_TCS_OFF + slot * RSC_TCS_STRIDE;
+    ULONG mask = (1u << count) - 1u;
+    ULONG saved_irq = Rd32(rsc, RSC_TCS_OFF);
+    Wr32(rsc, RSC_TCS_OFF, saved_irq & ~(1u << slot));
+
+    for (ULONG i = 0; i < count; i++) {
+        ULONG off = base + msg + i * stride;
+        Wr32(rsc, off, write ? RSC_MSGID_WRITE_ACK : RSC_MSGID_READ_ACK);
+        Wr32(rsc, off + 4u, addr + (count == 3u ? (i == 0u ? 0u : i == 1u ? 8u : 4u) : 0u));
+        Wr32(rsc, off + 8u, write ? vals[i] : 0u);
+    }
+    Wr32(rsc, base + wait, mask);
+    Wr32(rsc, base + enable, mask);
+    Wr32(rsc, base + ctrl, RSC_AMC_ENABLE);
+    Wr32(rsc, base + ctrl, RSC_AMC_ENABLE | RSC_AMC_TRIGGER);
+
+    BOOLEAN done = FALSE;
+    const ULONGLONG deadline = KeQueryInterruptTime() + 1000000ULL;
+    while (KeQueryInterruptTime() < deadline) {
+        done = TRUE;
+        for (ULONG i = 0; i < count; i++) {
+            if ((Rd32(rsc, base + msg + 12u + i * stride) & RSC_CMD_DONE) != RSC_CMD_DONE) {
+                done = FALSE;
+                break;
+            }
+        }
+        if (done && Rd32(rsc, base + state) != 0u) break;
+        done = FALSE;
+        SleepUs(100u);
+    }
+    if (done && !write) {
+        for (ULONG i = 0; i < count; i++) vals[i] = Rd32(rsc, base + msg + 16u + i * stride);
+    }
+    Wr32(rsc, base + ctrl, RSC_AMC_ENABLE);
+    Wr32(rsc, base + ctrl, 0u);
+    Wr32(rsc, base + enable, 0u);
+    Wr32(rsc, base + wait, 0u);
+    Wr32(rsc, RSC_TCS_OFF + 8u, 1u << slot);
+    (VOID)PollReg(rsc, RSC_TCS_OFF + 4u, 1u << slot, 0u, 10000u);
+    Wr32(rsc, RSC_TCS_OFF, saved_irq);
+
+    NTSTATUS rel = PlatformLockRelease(&guard);
+    return done ? rel : STATUS_IO_TIMEOUT;
+}
+
+static NTSTATUS RpmhVoteRail(PUCHAR db, PUCHAR rsc, const CHAR *name, ULONG mv_or_lvl, BOOLEAN is_arc,
+                             ISP_RPMH_VOTE *votes, ULONG *vote_cnt, ULONG vote_cap)
+{
+    if (*vote_cnt >= vote_cap) return STATUS_INSUFFICIENT_RESOURCES;
+    ULONG addr = 0, aux = 0, len = 0;
+    NTSTATUS st = CmdDbLookup(db, name, &addr, &aux, &len);
+    if (!NT_SUCCESS(st)) return st;
+
+    ULONG req_val = mv_or_lvl;
+    if (is_arc) {
+        if (!len || (len & 1u) || len > 64u) return STATUS_DATA_ERROR;
+        ULONG idx = 0;
+        for (; idx < len / 2u; idx++) {
+            if (Rd16(db, aux + idx * 2u) >= mv_or_lvl) break;
+        }
+        if (idx == len / 2u) return STATUS_NOT_SUPPORTED;
+        req_val = idx;
+    }
+
+    ISP_RPMH_VOTE *v = &votes[*vote_cnt];
+    v->Addr = addr;
+    v->Count = is_arc ? 1u : 3u;
+    st = RpmhXfer(rsc, addr, v->Orig, v->Count, FALSE);
+    if (!NT_SUCCESS(st)) return st;
+    ULONG vals[3] = { (req_val > v->Orig[0]) ? req_val : v->Orig[0], 7u, 1u };
+    (*vote_cnt)++;
+    st = RpmhXfer(rsc, addr, vals, v->Count, TRUE);
+    SleepUs(1000u);
+    return st;
+}
+
+static VOID RpmhRestoreAll(PUCHAR rsc, ISP_RPMH_VOTE *votes, ULONG count) {
+    while (count > 0u) {
+        count--;
+        (VOID)RpmhXfer(rsc, votes[count].Addr, votes[count].Orig, votes[count].Count, TRUE);
+    }
+}
+
+static VOID TopSaveWr32(ISP_REG_SAVE *saves, ULONG *cnt, ULONG cap, PUCHAR base, ULONG off, ULONG val) {
+    for (ULONG i = 0; i < *cnt; i++) {
+        if (saves[i].Base == base && saves[i].Offset == off) {
+            Wr32(base, off, val);
+            return;
+        }
+    }
+    if (*cnt < cap) {
+        saves[*cnt].Base = base;
+        saves[*cnt].Offset = off;
+        saves[*cnt].Original = Rd32(base, off);
+        saves[*cnt].OriginalCfg = 0u;
+        saves[*cnt].IsRcg = FALSE;
+        (*cnt)++;
+    }
+    Wr32(base, off, val);
+}
+
+static VOID TopRestoreAllRegs(ISP_REG_SAVE *saves, ULONG cnt) {
+    while (cnt > 0u) {
+        cnt--;
+        ISP_REG_SAVE *s = &saves[cnt];
+        if (s->IsRcg) {
+            /* Park RCG back onto its original clock source (e.g. XO) BEFORE PLL0 is powered down */
+            Wr32(s->Base, s->Offset, Rd32(s->Base, s->Offset) | 2u);
+            Wr32(s->Base, s->Offset + 4u, s->OriginalCfg);
+            Wr32(s->Base, s->Offset, Rd32(s->Base, s->Offset) | 1u);
+            (VOID)PollReg(s->Base, s->Offset, 1u, 0u, 10000u);
+            Wr32(s->Base, s->Offset, s->Original);
+        } else {
+            Wr32(s->Base, s->Offset, s->Original);
+            if (s->Offset == DADA_CAMCC_TITAN_TOP_GDSC && (s->Original & 3u) == 1u) {
+                (VOID)PollReg(s->Base, s->Offset + 4u, 0x8000u, 0x8000u, 20000u);
+            }
+        }
+    }
+}
+
+static NTSTATUS EnableBranch(ISP_REG_SAVE *saves, ULONG *cnt, ULONG cap, PUCHAR base, ULONG off, BOOLEAN forced) {
+    ULONG v = Rd32(base, off) | 1u;
+    if (forced) v &= ~2u;
+    TopSaveWr32(saves, cnt, cap, base, off, v);
+    if (forced) return PollReg(base, off, 0x80000000u, 0u, 10000u);
+    SleepUs(10u);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS EnableRcg(ISP_REG_SAVE *saves, ULONG *cnt, ULONG cap, PUCHAR base, ULONG cmd_off, ULONG cfg_val, BOOLEAN clear_force) {
+    ULONG orig_cfg = Rd32(base, cmd_off + 4u);
+    ULONG orig_cmd = Rd32(base, cmd_off);
+    BOOLEAN found = FALSE;
+    for (ULONG i = 0; i < *cnt; i++) {
+        if (saves[i].Base == base && saves[i].Offset == cmd_off && saves[i].IsRcg) {
+            found = TRUE;
+            break;
+        }
+    }
+    if (!found && *cnt < cap) {
+        saves[*cnt].Base = base;
+        saves[*cnt].Offset = cmd_off;
+        saves[*cnt].Original = orig_cmd;
+        saves[*cnt].OriginalCfg = orig_cfg;
+        saves[*cnt].IsRcg = TRUE;
+        (*cnt)++;
+    }
+    Wr32(base, cmd_off + 4u, cfg_val);
+    Wr32(base, cmd_off, orig_cmd | 2u);
+    Wr32(base, cmd_off, Rd32(base, cmd_off) | 1u);
+    NTSTATUS st = PollReg(base, cmd_off, 1u, 0u, 10000u);
+    if (NT_SUCCESS(st) && clear_force) Wr32(base, cmd_off, Rd32(base, cmd_off) & ~2u);
+    return st;
+}
+
+static NTSTATUS EnablePll0(ISP_REG_SAVE *saves, ULONG *cnt, ULONG cap, PUCHAR camcc) {
+    ULONG mode = Rd32(camcc, 0u);
+    if (mode & 0x80000000u) return STATUS_SUCCESS;
+    static const struct { ULONG off; ULONG val; } kRegs[] = {
+        { 0x10u, 0x0044003Eu }, /* L = 0x3e (1200 MHz VCO, PLL0_OUT_EVEN = 600 MHz) */
+        { 0x14u, 0x00008000u }, /* ALPHA = 0x8000 */
+        { 0x18u, 0x00008400u }, /* USER_CTL */
+        { 0x1Cu, 0x00000002u }, /* USER_CTL_U */
+        { 0x20u, 0x19660387u }, /* CONFIG_CTL */
+        { 0x24u, 0x098060A0u }, /* CONFIG_CTL_U */
+        { 0x28u, 0xB416CB20u }, /* CONFIG_CTL_U1 */
+        { 0x04u, 0x00000000u }, /* OPMODE standby */
+    };
+    for (ULONG i = 0; i < RTL_NUMBER_OF(kRegs); i++) {
+        TopSaveWr32(saves, cnt, cap, camcc, kRegs[i].off, kRegs[i].val);
+    }
+    TopSaveWr32(saves, cnt, cap, camcc, 0x00u, mode | 4u);
+    TopSaveWr32(saves, cnt, cap, camcc, 0x04u, 1u);
+    NTSTATUS st = PollReg(camcc, 0x00u, 0x80000000u, 0x80000000u, 10000u);
+    if (NT_SUCCESS(st)) {
+        TopSaveWr32(saves, cnt, cap, camcc, 0x18u, Rd32(camcc, 0x18u) | 7u);
+        TopSaveWr32(saves, cnt, cap, camcc, 0x00u, Rd32(camcc, 0x00u) | 1u);
+    }
+    return st;
+}
+
+/* Ref-counted SM8750 camera top power/clock domain (RPMh ARC + GCC gates + CAMCC titan_top_gdsc + PLL0 + CCI/ICP) */
+static NTSTATUS TopPowerAcquire(VOID) {
+    if (gTopPower.RefCount > 0u) {
+        gTopPower.RefCount++;
+        return STATUS_SUCCESS;
+    }
+
+    gTopPower.Db    = MapMmio(DADA_CMD_DB_PHYS, DADA_CMD_DB_SIZE, TRUE);
+    gTopPower.Rsc   = MapMmio(DADA_RSC_DRV2_PHYS, DADA_RSC_DRV2_SIZE, FALSE);
+    gTopPower.Gcc   = MapMmio(DADA_GCC_PHYS, DADA_GCC_SIZE, FALSE);
+    gTopPower.Camcc = MapMmio(DADA_CAMCC_PHYS, DADA_CAMCC_SIZE, FALSE);
+    gTopPower.VoteCount = 0u;
+    gTopPower.SaveCount = 0u;
+
+    if (!gTopPower.Db || !gTopPower.Rsc || !gTopPower.Gcc || !gTopPower.Camcc) {
+        if (gTopPower.Camcc) { MmUnmapIoSpace(gTopPower.Camcc, DADA_CAMCC_SIZE); gTopPower.Camcc = NULL; }
+        if (gTopPower.Gcc)   { MmUnmapIoSpace(gTopPower.Gcc, DADA_GCC_SIZE);     gTopPower.Gcc = NULL; }
+        if (gTopPower.Rsc)   { MmUnmapIoSpace(gTopPower.Rsc, DADA_RSC_DRV2_SIZE); gTopPower.Rsc = NULL; }
+        if (gTopPower.Db)    { MmUnmapIoSpace(gTopPower.Db, DADA_CMD_DB_SIZE);   gTopPower.Db = NULL; }
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    static const CHAR *const kArcRails[] = { "cx.lvl", "mx.lvl", "mxc.lvl", "mmcx.lvl" };
+    NTSTATUS st = STATUS_SUCCESS;
+    for (ULONG i = 0; i < RTL_NUMBER_OF(kArcRails) && NT_SUCCESS(st); i++) {
+        st = RpmhVoteRail(gTopPower.Db, gTopPower.Rsc, kArcRails[i], 384u, TRUE,
+                          gTopPower.Votes, &gTopPower.VoteCount, RTL_NUMBER_OF(gTopPower.Votes));
+    }
+
+    static const ULONG kGccGates[] = {
+        0xA0004u, 0x26004u, 0x26034u, 0x26014u, 0x26024u, 0x2600Cu, 0x26010u, 0x26008u
+    };
+    for (ULONG i = 0; i < RTL_NUMBER_OF(kGccGates) && NT_SUCCESS(st); i++) {
+        BOOLEAN forced = (kGccGates[i] == 0x26004u || kGccGates[i] == 0x26008u ||
+                          kGccGates[i] == 0x2600Cu || kGccGates[i] == 0x26010u);
+        st = EnableBranch(gTopPower.Saves, &gTopPower.SaveCount, RTL_NUMBER_OF(gTopPower.Saves),
+                          gTopPower.Gcc, kGccGates[i], forced);
+    }
+
+    static const ULONG kCamCritical[] = { 0x113C4u, 0x113C0u, 0x1137Cu, 0x11398u };
+    for (ULONG i = 0; i < RTL_NUMBER_OF(kCamCritical) && NT_SUCCESS(st); i++) {
+        st = EnableBranch(gTopPower.Saves, &gTopPower.SaveCount, RTL_NUMBER_OF(gTopPower.Saves),
+                          gTopPower.Camcc, kCamCritical[i], FALSE);
+    }
+
+    if (NT_SUCCESS(st) && !(Rd32(gTopPower.Camcc, DADA_CAMCC_TITAN_TOP_GDSC + 4u) & 0x10000u)) {
+        TopSaveWr32(gTopPower.Saves, &gTopPower.SaveCount, RTL_NUMBER_OF(gTopPower.Saves),
+                    gTopPower.Camcc, DADA_CAMCC_TITAN_TOP_GDSC,
+                    (Rd32(gTopPower.Camcc, DADA_CAMCC_TITAN_TOP_GDSC) & ~7u) | 0x800u);
+        SleepUs(1u);
+        st = PollReg(gTopPower.Camcc, DADA_CAMCC_TITAN_TOP_GDSC + 4u, 0x10000u, 0x10000u, 20000u);
+    }
+
+    /* Lock CAM_CC_PLL0 (1200 MHz main, 600 MHz even) and configure AHB/CCI/ICP RCGs (verified camcc-sm8750.c) */
+    if (NT_SUCCESS(st)) {
+        st = EnablePll0(gTopPower.Saves, &gTopPower.SaveCount, RTL_NUMBER_OF(gTopPower.Saves), gTopPower.Camcc);
+    }
+
+    static const struct { ULONG rcg; ULONG cfg; } kCamRcgs[] = {
+        { 0x10100u, 0x10020Eu }, /* cam_cc_slow_ahb_clk_src  = 80 MHz */
+        { 0x100DCu, 0x100203u }, /* cam_cc_fast_ahb_clk_src  = 300 MHz */
+        { 0x1126Cu, 0x10021Fu }, /* cam_cc_cci_0_clk_src     = 37.5 MHz */
+        { 0x11288u, 0x10021Fu }, /* cam_cc_cci_1_clk_src     = 37.5 MHz */
+        { 0x11214u, 0x100203u }, /* cam_cc_icp_0_clk_src     = 300 MHz */
+        { 0x1123Cu, 0x100203u }, /* cam_cc_icp_1_clk_src     = 300 MHz */
+        { 0x11364u, 0x100001u }, /* cam_cc_sleep/xo ref */
+    };
+    for (ULONG i = 0; i < RTL_NUMBER_OF(kCamRcgs) && NT_SUCCESS(st); i++) {
+        st = EnableRcg(gTopPower.Saves, &gTopPower.SaveCount, RTL_NUMBER_OF(gTopPower.Saves),
+                       gTopPower.Camcc, kCamRcgs[i].rcg, kCamRcgs[i].cfg, TRUE);
+    }
+
+    /* Enable CAMCC core AHB, CCI0/1, ICP0/1 core + AHB branches (omit CAMNOC AXI 0x11310 which needs CRM/BCM) */
+    static const ULONG kCamBranches[] = {
+        0x11348u, /* cam_cc_debug_xo */
+        0x113ACu, 0x1139Cu, 0x11360u, 0x11320u, 0x11324u,
+        0x11284u, /* cam_cc_cci_0_clk */
+        0x112A0u, /* cam_cc_cci_1_clk */
+        0x11264u, /* cam_cc_icp_0_ahb_clk */
+        0x1122Cu, /* cam_cc_icp_0_clk */
+        0x11268u, /* cam_cc_icp_1_ahb_clk */
+        0x11254u, /* cam_cc_icp_1_clk */
+    };
+    for (ULONG i = 0; i < RTL_NUMBER_OF(kCamBranches) && NT_SUCCESS(st); i++) {
+        st = EnableBranch(gTopPower.Saves, &gTopPower.SaveCount, RTL_NUMBER_OF(gTopPower.Saves),
+                          gTopPower.Camcc, kCamBranches[i], FALSE);
+    }
+
+    if (!NT_SUCCESS(st)) {
+        TopRestoreAllRegs(gTopPower.Saves, gTopPower.SaveCount);
+        RpmhRestoreAll(gTopPower.Rsc, gTopPower.Votes, gTopPower.VoteCount);
+        MmUnmapIoSpace(gTopPower.Camcc, DADA_CAMCC_SIZE); gTopPower.Camcc = NULL;
+        MmUnmapIoSpace(gTopPower.Gcc, DADA_GCC_SIZE);     gTopPower.Gcc = NULL;
+        MmUnmapIoSpace(gTopPower.Rsc, DADA_RSC_DRV2_SIZE); gTopPower.Rsc = NULL;
+        MmUnmapIoSpace(gTopPower.Db, DADA_CMD_DB_SIZE);   gTopPower.Db = NULL;
+        gTopPower.VoteCount = 0u;
+        gTopPower.SaveCount = 0u;
+        return st;
+    }
+
+    gTopPower.RefCount = 1u;
+    return STATUS_SUCCESS;
+}
+
+static VOID TopPowerRelease(VOID) {
+    if (gTopPower.RefCount == 0u) return;
+    gTopPower.RefCount--;
+    if (gTopPower.RefCount > 0u) return;
+
+    TopRestoreAllRegs(gTopPower.Saves, gTopPower.SaveCount);
+    if (gTopPower.Rsc) RpmhRestoreAll(gTopPower.Rsc, gTopPower.Votes, gTopPower.VoteCount);
+    if (gTopPower.Camcc) { MmUnmapIoSpace(gTopPower.Camcc, DADA_CAMCC_SIZE); gTopPower.Camcc = NULL; }
+    if (gTopPower.Gcc)   { MmUnmapIoSpace(gTopPower.Gcc, DADA_GCC_SIZE);     gTopPower.Gcc = NULL; }
+    if (gTopPower.Rsc)   { MmUnmapIoSpace(gTopPower.Rsc, DADA_RSC_DRV2_SIZE); gTopPower.Rsc = NULL; }
+    if (gTopPower.Db)    { MmUnmapIoSpace(gTopPower.Db, DADA_CMD_DB_SIZE);   gTopPower.Db = NULL; }
+    gTopPower.VoteCount = 0u;
+    gTopPower.SaveCount = 0u;
+}
+
+/* ---- SM8750 Camera Bus (BCM + CAM_CRM + CPAS + CAMNOC AXI + dada-touch SMMU broker) ---- */
+static NTSTATUS RpmhVoteBcm(PUCHAR db, PUCHAR rsc, const CHAR *name, BOOLEAN enable_only,
+                            ISP_RPMH_VOTE *votes, ULONG *vote_cnt, ULONG vote_cap)
+{
+    if (*vote_cnt >= vote_cap) return STATUS_INSUFFICIENT_RESOURCES;
+    ULONG addr = 0, aux = 0, len = 0;
+    NTSTATUS st = CmdDbLookup(db, name, &addr, &aux, &len);
+    if (!NT_SUCCESS(st)) return st;
+    if (((addr >> 16) & 7u) != 5u || len < 8u || (aux & 3u)) return STATUS_DEVICE_CONFIGURATION_ERROR;
+
+    ULONG unit = Rd32(db, aux);
+    ULONG width = Rd16(db, aux + 4u);
+    if (!unit || !width) return STATUS_DATA_ERROR;
+
+    ISP_RPMH_VOTE *v = &votes[*vote_cnt];
+    v->Addr = addr;
+    v->Count = 1u;
+    st = RpmhXfer(rsc, addr, v->Orig, 1u, FALSE);
+    if (!NT_SUCCESS(st)) return st;
+
+    ULONG x = (v->Orig[0] >> 14) & 0x3FFFu;
+    ULONG y = v->Orig[0] & 0x3FFFu;
+    ULONGLONG raw_vote = (2000000000ULL * width / 32ULL + unit - 1ULL) / unit;
+    ULONG vote = enable_only ? 1u : (ULONG)(raw_vote > 0x3FFFULL ? 0x3FFFULL : raw_vote);
+    ULONG new_y = enable_only ? (y | 1u) : ((vote > y) ? vote : y);
+    ULONG val = 0x60000000u | (x << 14) | new_y;
+    v->Orig[0] |= 0x40000000u; /* Valid commit flag for clean restore */
+    (*vote_cnt)++;
+    return RpmhXfer(rsc, addr, &val, 1u, TRUE);
+}
+
+static NTSTATUS CrmWriteStates(PUCHAR crm, ULONG off, const ULONG vals[2]) {
+    for (ULONG i = 0; i < 2u; i++) {
+        Wr32(crm, off + 4u + i * 4u, vals[i]);
+        NTSTATUS st = PollReg(crm, off + 4u + i * 4u, 0x3FFFFFFFu, vals[i] & 0x3FFFFFFFu, 1000u);
+        if (!NT_SUCCESS(st)) return st;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS CrmTransfer(PUCHAR crm, ULONG off, ULONG val) {
+    ULONG irq = (off == 0x21Cu) ? 0x24Cu : (off + 0x10u);
+    Wr32(crm, irq + 4u, 1u);
+    NTSTATUS st = PollReg(crm, irq, 1u, 0u, 1000u);
+    if (!NT_SUCCESS(st)) return st;
+    Wr32(crm, off, val);
+    st = PollReg(crm, irq, 1u, 1u, 100000u);
+    if (NT_SUCCESS(st)) Wr32(crm, irq + 4u, 1u);
+    return st;
+}
+
+static NTSTATUS EnsureSmmuCameraConfigured(VOID) {
+    if (gIcpBus.SmmuReady) return STATUS_SUCCESS;
+    if (!gIspDevice) return STATUS_DEVICE_NOT_READY;
+
+    WDFIOTARGET target = NULL;
+    NTSTATUS status = WdfIoTargetCreate(gIspDevice, WDF_NO_OBJECT_ATTRIBUTES, &target);
+    if (!NT_SUCCESS(status)) return status;
+
+    DECLARE_CONST_UNICODE_STRING(name, L"\\Device\\DadaTouchDiag");
+    WDF_IO_TARGET_OPEN_PARAMS open_params;
+    WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(&open_params, (PUNICODE_STRING)&name, GENERIC_READ | GENERIC_WRITE);
+    open_params.ShareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE;
+    status = WdfIoTargetOpen(target, &open_params);
+    if (NT_SUCCESS(status)) {
+        DSB_REQUEST req = { sizeof(req), DADA_SMMU_BROKER_VERSION };
+        DSB_CAMERA_REPLY rep;
+        RtlZeroMemory(&rep, sizeof(rep));
+        WDF_MEMORY_DESCRIPTOR in_desc, out_desc;
+        WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&in_desc, &req, sizeof(req));
+        WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&out_desc, &rep, sizeof(rep));
+        WDF_REQUEST_SEND_OPTIONS opts;
+        WDF_REQUEST_SEND_OPTIONS_INIT(&opts, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+        WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&opts, WDF_REL_TIMEOUT_IN_MS(500));
+        status = WdfIoTargetSendIoctlSynchronously(target, NULL, DADA_SMMU_CAMERA_IOCTL, &in_desc, &out_desc, &opts, NULL);
+        if (NT_SUCCESS(status) && rep.route_reason == DSB_OK) {
+            gIcpBus.SmmuReady = TRUE;
+        } else if (NT_SUCCESS(status)) {
+            status = STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+        WdfIoTargetClose(target);
+    }
+    WdfObjectDelete(target);
+    return status;
+}
+
+static VOID IcpBusRelease(VOID);
+
+static NTSTATUS IcpBusAcquire(VOID) {
+    if (gIcpBus.RefCount > 0u) {
+        gIcpBus.RefCount++;
+        return STATUS_SUCCESS;
+    }
+
+    NTSTATUS st = TopPowerAcquire();
+    if (!NT_SUCCESS(st)) return st;
+    gIcpBus.TopAcquired = TRUE;
+    gIcpBus.BcmVoteCount = 0u;
+    gIcpBus.BusSaveCount = 0u;
+    gIcpBus.CrmOwned = FALSE;
+    gIcpBus.CpasBusOn = FALSE;
+    gIcpBus.CrmPerfMask = 0u;
+
+    /* 1. Request Apps SMMU camera/ICP identity bypass routes from single owner dada-touch */
+    st = EnsureSmmuCameraConfigured();
+    if (!NT_SUCCESS(st)) goto fail;
+
+    /* 2. Vote RPMh BCM camera interconnects (exact set from qcom-cam/rpmh.c) */
+    static const struct { const CHAR *name; BOOLEAN en_only; } kBcms[] = {
+        { "MM0", FALSE }, { "MM1", TRUE }, { "SH1", TRUE },
+        { "CN0", TRUE  }, { "SH0", FALSE }, { "MC0", FALSE },
+    };
+    for (ULONG i = 0; i < RTL_NUMBER_OF(kBcms) && NT_SUCCESS(st); i++) {
+        st = RpmhVoteBcm(gTopPower.Db, gTopPower.Rsc, kBcms[i].name, kBcms[i].en_only,
+                         gIcpBus.BcmVotes, &gIcpBus.BcmVoteCount, RTL_NUMBER_OF(gIcpBus.BcmVotes));
+    }
+    if (!NT_SUCCESS(st)) goto fail;
+
+    /* 3. Map CAM_CRM (0x0ADCB000) & CPAS (0x0AC04000) */
+    gIcpBus.Crm  = MapMmio(DADA_CAM_CRM_PHYS, DADA_CAM_CRM_SIZE, FALSE);
+    gIcpBus.Cpas = MapMmio(DADA_CPAS_PHYS, DADA_CPAS_SIZE, FALSE);
+    if (!gIcpBus.Crm || !gIcpBus.Cpas) {
+        st = STATUS_INSUFFICIENT_RESOURCES;
+        goto fail;
+    }
+
+    /* 4. CAM_CRM bring-up (matches qcom-cam/cpas.c CamCrmOn) */
+    PUCHAR crm = gIcpBus.Crm;
+    if ((Rd32(crm, 0x4D00u) >> 16) != 2u || !(Rd32(crm, 0x4D0Cu) & 1u)) {
+        st = STATUS_REVISION_MISMATCH;
+        goto fail;
+    }
+    ULONG hw_cnt = (Rd32(crm, 0x4D04u) >> 16) & 15u;
+    if (hw_cnt != 3u) { st = STATUS_REVISION_MISMATCH; goto fail; }
+    for (ULONG i = 0; i < hw_cnt; i++) {
+        ULONG off = 0xE4u + i * 0x29Cu;
+        TopSaveWr32(gIcpBus.BusSaves, &gIcpBus.BusSaveCount, RTL_NUMBER_OF(gIcpBus.BusSaves),
+                    crm, off, Rd32(crm, off) | 1u);
+    }
+    gIcpBus.CrmOriginal   = Rd32(crm, 0x21Cu);
+    gIcpBus.CrmBwStates[0] = Rd32(crm, 0x220u);
+    gIcpBus.CrmBwStates[1] = Rd32(crm, 0x224u);
+    gIcpBus.CrmOwned = TRUE;
+
+    st = CrmTransfer(crm, 0x21Cu, 400u | 0xE0000000u);
+    if (NT_SUCCESS(st)) {
+        const ULONG bw[2] = { 0xE0000190u, 0xE0000190u };
+        st = CrmWriteStates(crm, 0x21Cu, bw);
+    }
+    static const ULONG kPerfDomains[3] = { 0u, 6u, 7u };
+    for (ULONG i = 0; i < 3u && NT_SUCCESS(st); i++) {
+        ULONG dom = kPerfDomains[i];
+        ULONG off = 0x11Cu + dom * 0x20u;
+        gIcpBus.CrmPerfOriginal[i]  = Rd32(crm, off) & 7u;
+        gIcpBus.CrmPerfStates[i][0] = Rd32(crm, off + 4u) & 7u;
+        gIcpBus.CrmPerfStates[i][1] = Rd32(crm, off + 8u) & 7u;
+        gIcpBus.CrmPerfMask |= (1u << i);
+        ULONG perf = gIcpBus.CrmPerfOriginal[i] ? gIcpBus.CrmPerfOriginal[i] : 1u;
+        st = CrmTransfer(crm, off, perf);
+        if (NT_SUCCESS(st)) {
+            ULONG states[2] = { perf, perf };
+            st = CrmWriteStates(crm, off, states);
+        }
+    }
+    if (!NT_SUCCESS(st)) goto fail;
+
+    /* 5. Enable CAMNOC RT + NRT AXI branches and release CPAS Q-channel */
+    st = EnableBranch(gIcpBus.BusSaves, &gIcpBus.BusSaveCount, RTL_NUMBER_OF(gIcpBus.BusSaves),
+                      gTopPower.Camcc, 0x11300u, FALSE);
+    if (NT_SUCCESS(st)) {
+        st = EnableBranch(gIcpBus.BusSaves, &gIcpBus.BusSaveCount, RTL_NUMBER_OF(gIcpBus.BusSaves),
+                          gTopPower.Camcc, 0x11310u, FALSE);
+    }
+    if (!NT_SUCCESS(st)) goto fail;
+
+    PUCHAR cpas = gIcpBus.Cpas;
+    TopSaveWr32(gIcpBus.BusSaves, &gIcpBus.BusSaveCount, RTL_NUMBER_OF(gIcpBus.BusSaves), cpas, 0xECu, 0u);
+    TopSaveWr32(gIcpBus.BusSaves, &gIcpBus.BusSaveCount, RTL_NUMBER_OF(gIcpBus.BusSaves), cpas, 0xF4u, 0u);
+    gIcpBus.CpasBusOn = TRUE;
+    (VOID)PollReg(cpas, 0xF0u, 1u, 0u, 20000u);
+    (VOID)PollReg(cpas, 0xF8u, 1u, 0u, 20000u);
+    SleepUs(10u);
+    Wr32(cpas, 0xECu, 1u);
+    Wr32(cpas, 0xF4u, 1u);
+    (VOID)PollReg(cpas, 0xF0u, 1u, 1u, 20000u);
+    (VOID)PollReg(cpas, 0xF8u, 1u, 1u, 20000u);
+
+    gIcpBus.RefCount = 1u;
+    return STATUS_SUCCESS;
+
+fail:
+    gIcpBus.RefCount = 1u;
+    IcpBusRelease();
+    return st;
+}
+
+static VOID IcpBusRelease(VOID) {
+    if (gIcpBus.RefCount == 0u) return;
+    gIcpBus.RefCount--;
+    if (gIcpBus.RefCount > 0u) return;
+
+    if (gIcpBus.CpasBusOn && gIcpBus.Cpas) {
+        Wr32(gIcpBus.Cpas, 0xECu, 0u);
+        Wr32(gIcpBus.Cpas, 0xF4u, 0u);
+        (VOID)PollReg(gIcpBus.Cpas, 0xF0u, 1u, 0u, 50000u);
+        (VOID)PollReg(gIcpBus.Cpas, 0xF8u, 1u, 0u, 50000u);
+        gIcpBus.CpasBusOn = FALSE;
+    }
+    if (gIcpBus.CrmOwned && gIcpBus.Crm) {
+        static const ULONG kPerfDomains[3] = { 0u, 6u, 7u };
+        for (ULONG i = 3u; i > 0u; i--) {
+            ULONG slot = i - 1u;
+            if (!(gIcpBus.CrmPerfMask & (1u << slot))) continue;
+            ULONG off = 0x11Cu + kPerfDomains[slot] * 0x20u;
+            (VOID)CrmWriteStates(gIcpBus.Crm, off, gIcpBus.CrmPerfStates[slot]);
+            (VOID)CrmTransfer(gIcpBus.Crm, off, gIcpBus.CrmPerfOriginal[slot]);
+            gIcpBus.CrmPerfMask &= ~(1u << slot);
+        }
+        ULONG bw_orig[2] = { gIcpBus.CrmBwStates[0] | 0xE0000000u, gIcpBus.CrmBwStates[1] | 0xE0000000u };
+        (VOID)CrmWriteStates(gIcpBus.Crm, 0x21Cu, bw_orig);
+        (VOID)CrmTransfer(gIcpBus.Crm, 0x21Cu, (gIcpBus.CrmOriginal & 0x1FFFFFFFu) | 0xE0000000u);
+        gIcpBus.CrmOwned = FALSE;
+    }
+    TopRestoreAllRegs(gIcpBus.BusSaves, gIcpBus.BusSaveCount);
+    gIcpBus.BusSaveCount = 0u;
+    if (gIcpBus.Cpas) { MmUnmapIoSpace(gIcpBus.Cpas, DADA_CPAS_SIZE); gIcpBus.Cpas = NULL; }
+    if (gIcpBus.Crm)  { MmUnmapIoSpace(gIcpBus.Crm, DADA_CAM_CRM_SIZE); gIcpBus.Crm = NULL; }
+    if (gTopPower.Rsc && gIcpBus.BcmVoteCount > 0u) {
+        RpmhRestoreAll(gTopPower.Rsc, gIcpBus.BcmVotes, gIcpBus.BcmVoteCount);
+        gIcpBus.BcmVoteCount = 0u;
+    }
+    if (gIcpBus.TopAcquired) {
+        TopPowerRelease();
+        gIcpBus.TopAcquired = FALSE;
+    }
+}
+
+/* ---- File read helper (Windows kernel PASSIVE_LEVEL) ---- */
+static NTSTATUS ReadKernelFile(const WCHAR *nt_path, PUCHAR *out_buf, ULONG *out_size, ULONG max_bytes) {
+    *out_buf = NULL;
+    *out_size = 0;
+    UNICODE_STRING u;
+    RtlInitUnicodeString(&u, nt_path);
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &u, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    HANDLE h = NULL;
+    IO_STATUS_BLOCK iosb = {0};
+    NTSTATUS st = ZwCreateFile(&h, FILE_READ_DATA | SYNCHRONIZE, &oa, &iosb, NULL,
+                               FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_OPEN,
+                               FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+    if (!NT_SUCCESS(st)) return st;
+
+    FILE_STANDARD_INFORMATION fsi = {0};
+    st = ZwQueryInformationFile(h, &iosb, &fsi, sizeof(fsi), FileStandardInformation);
+    if (!NT_SUCCESS(st) || fsi.EndOfFile.QuadPart <= 0 || (ULONGLONG)fsi.EndOfFile.QuadPart > max_bytes) {
+        ZwClose(h);
+        return NT_SUCCESS(st) ? STATUS_FILE_TOO_LARGE : st;
+    }
+
+    ULONG sz = (ULONG)fsi.EndOfFile.QuadPart;
+    PUCHAR buf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, sz, 'fIsD');
+    if (!buf) {
+        ZwClose(h);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    LARGE_INTEGER off = {0};
+    st = ZwReadFile(h, NULL, NULL, NULL, &iosb, buf, sz, &off, NULL);
+    ZwClose(h);
+    if (!NT_SUCCESS(st) || iosb.Information != sz) {
+        ExFreePoolWithTag(buf, 'fIsD');
+        return NT_SUCCESS(st) ? STATUS_END_OF_FILE : st;
+    }
+    *out_buf = buf;
+    *out_size = sz;
+    return STATUS_SUCCESS;
+}
+
+static VOID FormatSegPath(WCHAR *dst, ULONG cap_chars, const WCHAR *prefix, ULONG seg_idx, BOOLEAN is_mdt) {
+    ULONG pos = 0;
+    while (prefix[pos] && pos + 8u < cap_chars) {
+        dst[pos] = prefix[pos];
+        pos++;
+    }
+    dst[pos++] = L'.';
+    if (is_mdt) {
+        dst[pos++] = L'm';
+        dst[pos++] = L'd';
+        dst[pos++] = L't';
+    } else {
+        dst[pos++] = L'b';
+        dst[pos++] = (WCHAR)(L'0' + ((seg_idx / 10u) % 10u));
+        dst[pos++] = (WCHAR)(L'0' + (seg_idx % 10u));
+    }
+    dst[pos] = L'\0';
+}
+
+/* ---- Snapshot (pure read-only) ---- */
+VOID DadaIspFillSnapshot(_Out_ DADA_ISP_SNAPSHOT *out) {
+    RtlZeroMemory(out, sizeof(*out));
+    out->Size = sizeof(*out);
+    out->Abi = DADA_ISP_ABI_VERSION;
+
+    PUCHAR camcc = MapMmio(DADA_CAMCC_PHYS, DADA_CAMCC_SIZE, TRUE);
+    if (camcc) {
+        out->TitanTopGdsc = Rd32(camcc, DADA_CAMCC_TITAN_TOP_GDSC + 4u);
+        out->Ipe0Gdsc     = Rd32(camcc, DADA_CAMCC_IPE0_GDSC + 4u);
+        out->OfeGdsc      = Rd32(camcc, DADA_CAMCC_OFE_GDSC + 4u);
+        MmUnmapIoSpace(camcc, DADA_CAMCC_SIZE);
+    }
+
+    /* Only read camera core registers if titan_top_gdsc power-on status (bit 16) is active */
+    if (out->TitanTopGdsc & 0x10000u) {
+        PUCHAR cpas = MapMmio(DADA_CPAS_PHYS, DADA_CPAS_SIZE, TRUE);
+        if (cpas) {
+            out->CpasHwVersion   = Rd32(cpas, 0u);
+            out->CpasFeatureInfo = Rd32(cpas, 4u);
+            MmUnmapIoSpace(cpas, DADA_CPAS_SIZE);
+        }
+        PUCHAR crm = MapMmio(DADA_CAM_CRM_PHYS, DADA_CAM_CRM_SIZE, TRUE);
+        if (crm) {
+            out->CrmVersion = Rd32(crm, 0x4D00u);
+            MmUnmapIoSpace(crm, DADA_CAM_CRM_SIZE);
+        }
+        PUCHAR cci0 = MapMmio(DADA_CCI0_PHYS, DADA_CCI0_SIZE, TRUE);
+        if (cci0) { out->Cci0Version = Rd32(cci0, 0u); MmUnmapIoSpace(cci0, DADA_CCI0_SIZE); }
+        PUCHAR cci1 = MapMmio(DADA_CCI1_PHYS, DADA_CCI1_SIZE, TRUE);
+        if (cci1) { out->Cci1Version = Rd32(cci1, 0u); MmUnmapIoSpace(cci1, DADA_CCI1_SIZE); }
+        PUCHAR csid0 = MapMmio(DADA_CSID0_PHYS, DADA_CSID0_SIZE, TRUE);
+        if (csid0) { out->Csid0Version = Rd32(csid0, 0u); MmUnmapIoSpace(csid0, DADA_CSID0_SIZE); }
+        PUCHAR tfe0 = MapMmio(DADA_TFE0_PHYS, DADA_TFE0_SIZE, TRUE);
+        if (tfe0) { out->Tfe0Version = Rd32(tfe0, 0u); MmUnmapIoSpace(tfe0, DADA_TFE0_SIZE); }
+    }
+
+    /* Read-only Apps SMMU audit (never writes 0x15000000) */
+    PUCHAR smmu = MapMmio(DADA_APPS_SMMU_PHYS, DADA_APPS_SMMU_SIZE, TRUE);
+    if (smmu) {
+        out->SmmuId0 = Rd32(smmu, 0x20u);
+        out->SmmuId1 = Rd32(smmu, 0x24u);
+        ULONG slots = out->SmmuId0 & 0xFFu;
+        if (slots > 128u) slots = 128u;
+        for (ULONG i = 0; i < slots; i++) {
+            ULONG smr = Rd32(smmu, 0x800u + i * 4u);
+            if (!(smr & 0x80000000u)) continue;
+            ULONG sid = smr & 0x7FFFu, mask = (smr >> 16) & 0x7FFFu;
+            if (((sid ^ 0x1C00u) & ~mask) == 0u) out->SmmuIfeRouteFound = 1u;
+            if (((sid ^ 0x1820u) & ~mask) == 0u || ((sid ^ 0x1800u) & ~mask) == 0u) out->SmmuIcpRouteFound = 1u;
+        }
+        MmUnmapIoSpace(smmu, DADA_APPS_SMMU_SIZE);
+    }
+
+    for (ULONG i = 0; i < 2u; i++) {
+        out->Core[i] = gCores[i].State;
+        out->Core[i].PasId = gCores[i].PasId;
+        out->Core[i].CarveoutPhys = gCores[i].CarveoutPhys;
+        out->Core[i].CarveoutSize = gCores[i].CarveoutSize;
+        out->Core[i].CarveoutReservedOk = IsCarveoutReserved(gCores[i].CarveoutPhys, gCores[i].CarveoutSize) ? 1u : 0u;
+    }
+}
+
+/* ---- Single ICP Core PAS Boot + CSR Handshake ---- */
+static NTSTATUS BootOneIcpCore(ISP_CORE_RUNTIME *core) {
+    DADA_ISP_CORE_STATE *st = &core->State;
+    RtlZeroMemory(st, sizeof(*st));
+    st->PasId = core->PasId;
+    st->CarveoutPhys = core->CarveoutPhys;
+    st->CarveoutSize = core->CarveoutSize;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+
+    st->Step = 1u;
+    st->CarveoutReservedOk = IsCarveoutReserved(core->CarveoutPhys, core->CarveoutSize) ? 1u : 0u;
+    if (!st->CarveoutReservedOk) {
+        st->NtStatus = STATUS_DEVICE_CONFIGURATION_ERROR;
+        return st->NtStatus;
+    }
+
+    /* Read .mdt header & validate ELF32 Xtensa segments against 8 MiB carveout */
+    st->Step = 2u;
+    WCHAR path[260];
+    FormatSegPath(path, RTL_NUMBER_OF(path), core->FwPrefix, 0u, TRUE);
+    PUCHAR mdt = NULL;
+    ULONG mdt_sz = 0;
+    NTSTATUS status = ReadKernelFile(path, &mdt, &mdt_sz, 0x40000u);
+    if (!NT_SUCCESS(status)) {
+        st->NtStatus = status;
+        return status;
+    }
+
+    DADA_ICP_ELF_SUMMARY elf = {0};
+    if (DadaIspValidateElfHeader(mdt, mdt_sz, core->CarveoutSize, &elf) != 0) {
+        ExFreePoolWithTag(mdt, 'fIsD');
+        st->NtStatus = STATUS_INVALID_IMAGE_FORMAT;
+        return st->NtStatus;
+    }
+
+    /* Allocate 4KB-aligned NonCached metadata buffer (<4 GiB) for PAS_INIT_IMAGE */
+    st->Step = 3u;
+    PHYSICAL_ADDRESS low = {0}, high = {0}, bound = {0};
+    high.QuadPart = MAXULONG;
+    ULONG meta_alloc = (mdt_sz + PAGE_SIZE - 1u) & ~(PAGE_SIZE - 1u);
+    PUCHAR meta_va = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(meta_alloc, low, high, bound, MmNonCached);
+    if (!meta_va) {
+        ExFreePoolWithTag(mdt, 'fIsD');
+        st->NtStatus = STATUS_INSUFFICIENT_RESOURCES;
+        return st->NtStatus;
+    }
+    RtlZeroMemory(meta_va, meta_alloc);
+    RtlCopyMemory(meta_va, mdt, mdt_sz);
+    KeMemoryBarrier();
+
+    /* Step 4: PAS_INIT_IMAGE (0x42000201) */
+    st->Step = 4u;
+    status = ScmCall(QCOM_SCM_FN_PAS_INIT_IMAGE, 0x82u,
+                     core->PasId, (ULONGLONG)MmGetPhysicalAddress(meta_va).QuadPart, 0, st);
+    if (!NT_SUCCESS(status)) {
+        MmFreeContiguousMemorySpecifyCache(meta_va, meta_alloc, MmNonCached);
+        ExFreePoolWithTag(mdt, 'fIsD');
+        st->NtStatus = status;
+        return status;
+    }
+
+    /* Step 5: PAS_MEM_SETUP (0x42000202) */
+    st->Step = 5u;
+    status = ScmCall(QCOM_SCM_FN_PAS_MEM_SETUP, 3u,
+                     core->PasId, core->CarveoutPhys, core->CarveoutSize, st);
+    if (!NT_SUCCESS(status)) {
+        MmFreeContiguousMemorySpecifyCache(meta_va, meta_alloc, MmNonCached);
+        ExFreePoolWithTag(mdt, 'fIsD');
+        st->NtStatus = status;
+        return status;
+    }
+
+    /* Step 6: Map WC firmware carveout, zero, load every PT_LOAD segment .bXX, unmap before AUTH */
+    st->Step = 6u;
+    PHYSICAL_ADDRESS cpa;
+    cpa.QuadPart = (LONGLONG)core->CarveoutPhys;
+    PUCHAR ram = (PUCHAR)MmMapIoSpaceEx(cpa, core->CarveoutSize, PAGE_READWRITE | PAGE_WRITECOMBINE);
+    if (!ram) {
+        MmFreeContiguousMemorySpecifyCache(meta_va, meta_alloc, MmNonCached);
+        ExFreePoolWithTag(mdt, 'fIsD');
+        st->NtStatus = STATUS_INSUFFICIENT_RESOURCES;
+        return st->NtStatus;
+    }
+    RtlZeroMemory(ram, core->CarveoutSize);
+
+    const DADA_ICP_ELF32_EHDR *eh = (const DADA_ICP_ELF32_EHDR *)mdt;
+    for (ULONG i = 0; i < eh->phnum && NT_SUCCESS(status); i++) {
+        const DADA_ICP_ELF32_PHDR *ph = (const DADA_ICP_ELF32_PHDR *)(mdt + eh->phoff + i * eh->phentsize);
+        if (ph->type != 1u || ph->memsz == 0u || ((ph->flags >> 24) & 7u) == 2u) continue;
+        if (ph->filesz == 0u) continue;
+        ULONG rel_off = ph->paddr - elf.min_paddr;
+        if ((ULONGLONG)rel_off + ph->filesz > core->CarveoutSize) {
+            status = STATUS_INVALID_IMAGE_FORMAT;
+            break;
+        }
+        FormatSegPath(path, RTL_NUMBER_OF(path), core->FwPrefix, i, FALSE);
+        PUCHAR seg = NULL;
+        ULONG seg_sz = 0;
+        status = ReadKernelFile(path, &seg, &seg_sz, ph->filesz);
+        if (NT_SUCCESS(status)) {
+            if (seg_sz != ph->filesz) status = STATUS_INVALID_IMAGE_FORMAT;
+            else {
+                RtlCopyMemory(ram + rel_off, seg, seg_sz);
+                st->LoadedSegments++;
+                st->LoadedBytes += seg_sz;
+            }
+            ExFreePoolWithTag(seg, 'fIsD');
+        }
+    }
+    KeMemoryBarrier();
+    MmUnmapIoSpace(ram, core->CarveoutSize);
+    MmFreeContiguousMemorySpecifyCache(meta_va, meta_alloc, MmNonCached);
+    ExFreePoolWithTag(mdt, 'fIsD');
+    if (!NT_SUCCESS(status)) {
+        st->NtStatus = status;
+        return status;
+    }
+
+    /* Step 7: Allocate 64 KiB NonCached HFI shared region (<4 GiB) & program ICP v2.1 CSR */
+    st->Step = 7u;
+    if (!core->SharedVa) {
+        core->SharedVa = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(
+            DADA_HFI_SHARED_TOTAL_BYTES, low, high, bound, MmNonCached);
+        if (!core->SharedVa) {
+            st->NtStatus = STATUS_INSUFFICIENT_RESOURCES;
+            return st->NtStatus;
+        }
+        core->SharedPa = MmGetPhysicalAddress(core->SharedVa);
+    }
+    if (DadaHfiInitSharedRegion(core->SharedVa, DADA_HFI_SHARED_TOTAL_BYTES,
+                                (ULONG)core->SharedPa.QuadPart, &core->HfiLayout) != 0) {
+        st->NtStatus = STATUS_DEVICE_CONFIGURATION_ERROR;
+        return st->NtStatus;
+    }
+
+    /* Step 8: Acquire full SM8750 Camera Bus (TopPower + SMMU camera SIDs + BCM + CRM + CPAS + CAMNOC AXI),
+     * then run PAS_AUTH_AND_RESET (0x42000205) */
+    st->Step = 8u;
+    status = IcpBusAcquire();
+    if (!NT_SUCCESS(status)) {
+        st->NtStatus = status;
+        return status;
+    }
+    status = ScmCall(QCOM_SCM_FN_PAS_AUTH_AND_RESET, 1u, core->PasId, 0, 0, st);
+    if (!NT_SUCCESS(status)) {
+        IcpBusRelease();
+        st->NtStatus = status;
+        return status;
+    }
+
+    /* Step 9: ICP v2.1 CSR handshake (verified against SM8750 cam_icp_v2_dev.c & hfi.c) */
+    st->Step = 9u;
+    PUCHAR csr = MapMmio(core->CsrPhys, DADA_ICP0_CSR_SIZE, FALSE);
+    if (!csr) {
+        (VOID)ScmCall(QCOM_SCM_FN_PAS_SHUTDOWN, 1u, core->PasId, 0, 0, st);
+        IcpBusRelease();
+        st->NtStatus = STATUS_INSUFFICIENT_RESOURCES;
+        return st->NtStatus;
+    }
+    /* Program full SM8750 HFI CSR set (non-overlapping FWUNCACHED + SHARED + SEC_HEAP + DEVICE) */
+    Wr32(csr, ICP_CSR_QTBL_OFFSET,        core->HfiLayout.base_iova + core->HfiLayout.qtbl_offset);
+    Wr32(csr, ICP_CSR_SFR_BUF_ADDR,       core->HfiLayout.sfr_iova);
+    Wr32(csr, ICP_CSR_SHARED_MEM_ADDR,    core->HfiLayout.shared_mem_iova);
+    Wr32(csr, ICP_CSR_SHARED_MEM_SIZE,    core->HfiLayout.shared_mem_bytes);
+    Wr32(csr, ICP_CSR_UNCACHED_MEM_ADDR,  core->HfiLayout.sec_heap_iova);
+    Wr32(csr, ICP_CSR_UNCACHED_MEM_SIZE,  core->HfiLayout.sec_heap_bytes);
+    Wr32(csr, ICP_CSR_QDSS_ADDR,          0u);
+    Wr32(csr, ICP_CSR_QDSS_SIZE,          0u);
+    Wr32(csr, 0x054u,                     0u); /* IO_REGION_IOVA */
+    Wr32(csr, 0x058u,                     0u); /* IO_REGION_SIZE */
+    Wr32(csr, 0x05Cu,                     0u); /* IO2_REGION_IOVA */
+    Wr32(csr, 0x060u,                     0u); /* IO2_REGION_SIZE */
+    Wr32(csr, ICP_CSR_UNCACHED_COMB_ADDR, core->HfiLayout.fw_uncached_iova);
+    Wr32(csr, ICP_CSR_UNCACHED_COMB_SIZE, core->HfiLayout.fw_uncached_bytes);
+    Wr32(csr, ICP_CSR_DEVICE_COMB_ADDR,   0x01F4A000u); /* SM8750 synx/ipc hwmutex */
+    Wr32(csr, ICP_CSR_DEVICE_COMB_SIZE,   0x00002000u);
+    Wr32(csr, ICP_CSR_HOST_INIT_REQ,      1u);
+
+    /* Wait for firmware init response (1 = success, 2 = failed) */
+    const ULONGLONG init_deadline = KeQueryInterruptTime() + 5000000ULL; /* 500ms */
+    ULONG init_resp = 0u;
+    while (KeQueryInterruptTime() < init_deadline) {
+        init_resp = Rd32(csr, ICP_CSR_ICP_INIT_RESP);
+        if (init_resp != 0u) break;
+        SleepUs(200u);
+    }
+    if (init_resp == 1u) {
+        Wr32(csr, ICP_CSR_OB_IRQ_MASK, ICP_V2_1_OB_IRQ_ENABLE_BITS);
+        status = STATUS_SUCCESS;
+    } else {
+        status = (init_resp == 2u) ? STATUS_DEVICE_HARDWARE_ERROR : STATUS_IO_TIMEOUT;
+    }
+
+    st->HfiVersion    = Rd32(csr, ICP_CSR_HFI_VERSION);
+    st->ApiVersion    = Rd32(csr, ICP_CSR_API_VERSION);
+    st->HostInitReq   = Rd32(csr, ICP_CSR_HOST_INIT_REQ);
+    st->IcpInitResp   = init_resp;
+    st->SharedMemIova = Rd32(csr, ICP_CSR_SHARED_MEM_ADDR);
+    st->SharedMemSize = Rd32(csr, ICP_CSR_SHARED_MEM_SIZE);
+    st->QtblOffset    = Rd32(csr, ICP_CSR_QTBL_OFFSET);
+    st->Reserved      = Rd32(csr, ICP_CSR_PFAULT_INFO);
+    MmUnmapIoSpace(csr, DADA_ICP0_CSR_SIZE);
+
+    if (!NT_SUCCESS(status)) {
+        /* Immediately shut down failed ICP core so its internal WDT0 can never fire later */
+        (VOID)ScmCall(QCOM_SCM_FN_PAS_SHUTDOWN, 1u, core->PasId, 0, 0, st);
+        IcpBusRelease();
+        core->Booted = FALSE;
+        st->Booted = 0u;
+        st->Step = 10u;
+        st->NtStatus = status;
+        return status;
+    }
+
+    core->Booted = TRUE;
+    st->Booted = 1u;
+    st->Step = 10u;
+    st->NtStatus = status;
+    return status;
+}
+
+NTSTATUS DadaIspBootIcp(_In_ ULONG core_mask, _Out_ DADA_ISP_BOOT_REPLY *reply) {
+    RtlZeroMemory(reply, sizeof(*reply));
+    reply->Size = sizeof(*reply);
+    reply->Abi = DADA_ISP_ABI_VERSION;
+
+    if (InterlockedCompareExchange(&gIspBusy, 1, 0) != 0) {
+        reply->OverallStatus = STATUS_DEVICE_BUSY;
+        return STATUS_DEVICE_BUSY;
+    }
+
+    NTSTATUS overall = STATUS_SUCCESS;
+    if (core_mask == DADA_ISP_CORE_ICP0 || core_mask == DADA_ISP_CORE_BOTH) {
+        NTSTATUS s0 = BootOneIcpCore(&gCores[0]);
+        if (!NT_SUCCESS(s0)) overall = s0;
+    }
+    if (core_mask == DADA_ISP_CORE_ICP1 || core_mask == DADA_ISP_CORE_BOTH) {
+        NTSTATUS s1 = BootOneIcpCore(&gCores[1]);
+        if (!NT_SUCCESS(s1) && NT_SUCCESS(overall)) overall = s1;
+    }
+    reply->Core[0] = gCores[0].State;
+    reply->Core[1] = gCores[1].State;
+    reply->OverallStatus = overall;
+
+    InterlockedExchange(&gIspBusy, 0);
+    return overall;
+}
+
+NTSTATUS DadaIspHfiPing(_In_ const DADA_ISP_PING_REQ *req, _Out_ DADA_ISP_PING_REPLY *reply) {
+    /* Copy req before zeroing reply because METHOD_BUFFERED aliases input & output buffers */
+    const DADA_ISP_PING_REQ in_req = *req;
+    RtlZeroMemory(reply, sizeof(*reply));
+    reply->Size = sizeof(*reply);
+    reply->Abi = DADA_ISP_ABI_VERSION;
+    if (in_req.CoreIndex > 1u) {
+        reply->NtStatus = STATUS_INVALID_PARAMETER;
+        return STATUS_INVALID_PARAMETER;
+    }
+    reply->CoreIndex = in_req.CoreIndex;
+
+    ISP_CORE_RUNTIME *core = &gCores[in_req.CoreIndex];
+    if (!core->Booted || !core->SharedVa) {
+        reply->NtStatus = STATUS_DEVICE_NOT_READY;
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    /* On SM8750 ICP v2.1, HOST2ICPINT (+0x300) and OB_IRQ (+0x200..+0x210) live inside icp_csr */
+    PUCHAR csr = MapMmio(core->CsrPhys, DADA_ICP0_CSR_SIZE, FALSE);
+    if (!csr) {
+        reply->NtStatus = STATUS_INSUFFICIENT_RESOURCES;
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    /* 1. Enqueue HFI_CMD_SYS_INIT + HFI_CMD_SYS_PING and ring CSR +0x300 doorbell */
+    reply->Step = 1u;
+    DADA_HFI_PKT_SYS_INIT init_cmd;
+    DadaHfiBuildSysInit(&init_cmd);
+    if (DadaHfiQueueWrite(core->SharedVa, DADA_HFI_Q_CMD_INDEX, &init_cmd, sizeof(init_cmd)) != 0) {
+        MmUnmapIoSpace(csr, DADA_ICP0_CSR_SIZE);
+        reply->NtStatus = STATUS_IO_DEVICE_ERROR;
+        return STATUS_IO_DEVICE_ERROR;
+    }
+    Wr32(csr, ICP_CSR_HOST2ICPINT, 1u);
+
+    DADA_HFI_PKT_SYS_PING ping_cmd;
+    DadaHfiBuildSysPing(&ping_cmd, in_req.ClientData);
+    if (DadaHfiQueueWrite(core->SharedVa, DADA_HFI_Q_CMD_INDEX, &ping_cmd, sizeof(ping_cmd)) != 0) {
+        MmUnmapIoSpace(csr, DADA_ICP0_CSR_SIZE);
+        reply->NtStatus = STATUS_IO_DEVICE_ERROR;
+        return STATUS_IO_DEVICE_ERROR;
+    }
+    Wr32(csr, ICP_CSR_HOST2ICPINT, 1u);
+
+    /* 2. Poll HFI message queue for INIT_DONE and PING_ACK */
+    reply->Step = 2u;
+    ULONG timeout_ms = (in_req.TimeoutMs >= 50u && in_req.TimeoutMs <= 5000u) ? in_req.TimeoutMs : 500u;
+    const ULONGLONG deadline = KeQueryInterruptTime() + (ULONGLONG)timeout_ms * 10000ULL;
+    NTSTATUS status = STATUS_IO_TIMEOUT;
+    UCHAR msg_buf[256];
+
+    while (KeQueryInterruptTime() < deadline) {
+        ULONG ob_irq = Rd32(csr, ICP_CSR_OB_IRQ_STATUS);
+        if (ob_irq) {
+            Wr32(csr, ICP_CSR_OB_IRQ_CLEAR, ob_irq);
+            Wr32(csr, ICP_CSR_OB_IRQ_CMD, ICP_V2_1_IRQ_CLEAR_CMD);
+        }
+        uint32_t got = 0;
+        int rc = DadaHfiQueueRead(core->SharedVa, DADA_HFI_Q_MSG_INDEX, msg_buf, sizeof(msg_buf), &got);
+        if (rc == 0 && got >= 8u) {
+            ULONG ptype = *(const ULONG *)(msg_buf + 4u);
+            if (ptype == DADA_HFI_MSG_SYS_INIT_DONE && got >= 12u) {
+                reply->InitDoneError = *(const ULONG *)(msg_buf + 8u);
+            } else if (ptype == DADA_HFI_MSG_SYS_PING_ACK && got >= sizeof(DADA_HFI_PKT_SYS_PING_ACK)) {
+                const DADA_HFI_PKT_SYS_PING_ACK *ack = (const DADA_HFI_PKT_SYS_PING_ACK *)msg_buf;
+                reply->PingReplyType = ack->packet_type;
+                reply->EchoClientData = ack->client_data;
+                status = (ack->client_data == in_req.ClientData) ? STATUS_SUCCESS : STATUS_DATA_ERROR;
+                break;
+            }
+        } else {
+            SleepUs(200u);
+        }
+    }
+
+    DADA_HFI_Q_HDR *cmd_q = DadaHfiGetQueueHeader(core->SharedVa, DADA_HFI_Q_CMD_INDEX);
+    DADA_HFI_Q_HDR *msg_q = DadaHfiGetQueueHeader(core->SharedVa, DADA_HFI_Q_MSG_INDEX);
+    if (cmd_q) { reply->CmdWriteIdx = cmd_q->qhdr_write_idx; reply->CmdReadIdx = cmd_q->qhdr_read_idx; }
+    if (msg_q) { reply->MsgWriteIdx = msg_q->qhdr_write_idx; reply->MsgReadIdx = msg_q->qhdr_read_idx; }
+
+    MmUnmapIoSpace(csr, DADA_ICP0_CSR_SIZE);
+    reply->Step = 3u;
+    reply->NtStatus = status;
+    return status;
+}
+
+NTSTATUS DadaIspShutdownIcp(_In_ ULONG core_mask, _Out_ DADA_ISP_BOOT_REPLY *reply) {
+    RtlZeroMemory(reply, sizeof(*reply));
+    reply->Size = sizeof(*reply);
+    reply->Abi = DADA_ISP_ABI_VERSION;
+
+    NTSTATUS overall = STATUS_SUCCESS;
+    for (ULONG i = 0; i < 2u; i++) {
+        if (core_mask != DADA_ISP_CORE_BOTH && core_mask != i) continue;
+        ISP_CORE_RUNTIME *core = &gCores[i];
+        if (core->Booted) {
+            NTSTATUS st = ScmCall(QCOM_SCM_FN_PAS_SHUTDOWN, 1u, core->PasId, 0, 0, &core->State);
+            if (!NT_SUCCESS(st) && NT_SUCCESS(overall)) overall = st;
+            core->Booted = FALSE;
+            core->State.Booted = 0u;
+            IcpBusRelease();
+        }
+    }
+    reply->Core[0] = gCores[0].State;
+    reply->Core[1] = gCores[1].State;
+    reply->OverallStatus = overall;
+    return overall;
+}
+
+/* ---- Xiaomi 15 OVX9100 (Wide) / S5KJN5 (Tele3x) Safe CCI Probe ---- */
+static VOID SaveWr32(ISP_REG_SAVE *saves, ULONG *cnt, ULONG cap, PUCHAR base, ULONG off, ULONG val) {
+    TopSaveWr32(saves, cnt, cap, base, off, val);
+}
+
+static VOID RestoreAllRegs(ISP_REG_SAVE *saves, ULONG cnt) {
+    TopRestoreAllRegs(saves, cnt);
+}
+
+NTSTATUS DadaIspProbeSensor(_In_ const DADA_ISP_SENSOR_REQ *req, _Out_ DADA_ISP_SENSOR_REPLY *reply) {
+    /* Copy req before zeroing reply because METHOD_BUFFERED aliases input & output buffers */
+    const DADA_ISP_SENSOR_REQ in_req = *req;
+    RtlZeroMemory(reply, sizeof(*reply));
+    reply->Size = sizeof(*reply);
+    reply->Abi = DADA_ISP_ABI_VERSION;
+    reply->SensorIndex = in_req.SensorIndex;
+
+    const BOOLEAN is_tele = (in_req.SensorIndex == DADA_ISP_SENSOR_TELE_S5KJN5);
+    if (in_req.SensorIndex > DADA_ISP_SENSOR_TELE_S5KJN5) {
+        reply->NtStatus = STATUS_INVALID_PARAMETER;
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    /* Decoded from Xiaomi 15 com.qti.sensormodule.*.bin + live.dtb */
+    const UCHAR  slave7     = is_tele ? 0x2Du : 0x10u; /* S5KJN5 0x5a>>1, OVX9100 0x20>>1 */
+    const USHORT id_reg     = is_tele ? 0x0000u : 0x300Au;
+    const USHORT expect_id  = is_tele ? 0x38E5u : 0x5650u;
+    const ULONG  avdd_gpio  = is_tele ? 129u : 127u;
+    const ULONG  reset_gpio = is_tele ? 113u : 6u;
+    const ULONG  mclk_gpio  = is_tele ? 92u : 90u;
+    const ULONG  sda_gpio   = is_tele ? 117u : 115u;
+    const ULONG  scl_gpio   = is_tele ? 118u : 116u;
+    const ULONGLONG cci_pa  = is_tele ? DADA_CCI1_PHYS : DADA_CCI0_PHYS;
+
+    reply->SlaveAddress7Bit = slave7;
+    reply->IdRegister = id_reg;
+    reply->ExpectedChipId = expect_id;
+
+    PUCHAR db     = MapMmio(DADA_CMD_DB_PHYS, DADA_CMD_DB_SIZE, TRUE);
+    PUCHAR rsc    = MapMmio(DADA_RSC_DRV2_PHYS, DADA_RSC_DRV2_SIZE, FALSE);
+    PUCHAR tlmm   = MapMmio(DADA_TLMM_PHYS, DADA_TLMM_SIZE, FALSE);
+    PUCHAR camcc  = MapMmio(DADA_CAMCC_PHYS, DADA_CAMCC_SIZE, FALSE);
+    PUCHAR mclkcc = MapMmio(DADA_CAM_MCLKCC_PHYS, DADA_CAM_MCLKCC_SIZE, FALSE);
+    PUCHAR cci    = MapMmio(cci_pa, DADA_CCI0_SIZE, FALSE);
+
+    if (!db || !rsc || !tlmm || !camcc || !mclkcc || !cci) {
+        if (cci)    MmUnmapIoSpace(cci, DADA_CCI0_SIZE);
+        if (mclkcc) MmUnmapIoSpace(mclkcc, DADA_CAM_MCLKCC_SIZE);
+        if (camcc)  MmUnmapIoSpace(camcc, DADA_CAMCC_SIZE);
+        if (tlmm)   MmUnmapIoSpace(tlmm, DADA_TLMM_SIZE);
+        if (rsc)    MmUnmapIoSpace(rsc, DADA_RSC_DRV2_SIZE);
+        if (db)     MmUnmapIoSpace(db, DADA_CMD_DB_SIZE);
+        reply->NtStatus = STATUS_INSUFFICIENT_RESOURCES;
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    ISP_RPMH_VOTE votes[12];
+    ULONG vote_cnt = 0;
+    ISP_REG_SAVE saves[24];
+    ULONG save_cnt = 0;
+    BOOLEAN top_acquired = FALSE;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    /* Step 1: Acquire SM8750 camera top power (cx/mx/mxc/mmcx + GCC + titan_top_gdsc) + sensor rails */
+    reply->Step = 1u;
+    status = TopPowerAcquire();
+    if (NT_SUCCESS(status)) top_acquired = TRUE;
+    if (NT_SUCCESS(status)) status = RpmhVoteRail(db, rsc, "bobb2", 3296u, FALSE, votes, &vote_cnt, RTL_NUMBER_OF(votes));
+    if (NT_SUCCESS(status)) status = RpmhVoteRail(db, rsc, is_tele ? "ldom7" : "ldob2", is_tele ? 3104u : 3304u, FALSE, votes, &vote_cnt, RTL_NUMBER_OF(votes));
+    if (NT_SUCCESS(status)) status = RpmhVoteRail(db, rsc, "ldob10", 1800u, FALSE, votes, &vote_cnt, RTL_NUMBER_OF(votes));
+    if (NT_SUCCESS(status)) status = RpmhVoteRail(db, rsc, is_tele ? "ldob11" : "ldoi1", is_tele ? 1000u : 1200u, FALSE, votes, &vote_cnt, RTL_NUMBER_OF(votes));
+
+    /* Step 2: Configure MCLK1/MCLK3 (19.2 MHz XO) + AVDD/Reset GPIO + CCI pinmux */
+    if (NT_SUCCESS(status)) {
+        reply->Step = 2u;
+        const ULONG mclk_rcg  = is_tele ? 0x4054u : 0x401Cu;
+        const ULONG mclk_cbcr = is_tele ? 0x406Cu : 0x4034u;
+        status = EnableRcg(saves, &save_cnt, RTL_NUMBER_OF(saves), mclkcc, mclk_rcg, 1u, FALSE);
+        if (NT_SUCCESS(status)) status = EnableBranch(saves, &save_cnt, RTL_NUMBER_OF(saves), mclkcc, mclk_cbcr, FALSE);
+    }
+
+    if (NT_SUCCESS(status)) {
+        reply->Step = 3u;
+        /* Hold Reset LOW first so OmniVision/Samsung see a clean rising edge after rails + MCLK stabilize */
+        SaveWr32(saves, &save_cnt, RTL_NUMBER_OF(saves), tlmm, reset_gpio * 0x1000u, 0x201u);
+        SaveWr32(saves, &save_cnt, RTL_NUMBER_OF(saves), tlmm, reset_gpio * 0x1000u + 4u, 0u);
+        /* AVDD output high */
+        SaveWr32(saves, &save_cnt, RTL_NUMBER_OF(saves), tlmm, avdd_gpio * 0x1000u, 0x203u);
+        SaveWr32(saves, &save_cnt, RTL_NUMBER_OF(saves), tlmm, avdd_gpio * 0x1000u + 4u, 2u);
+        /* MCLK + CCI SDA/SCL mux */
+        SaveWr32(saves, &save_cnt, RTL_NUMBER_OF(saves), tlmm, mclk_gpio * 0x1000u,
+                 (Rd32(tlmm, mclk_gpio * 0x1000u) & ~0x3FFu) | 0x204u);
+        SaveWr32(saves, &save_cnt, RTL_NUMBER_OF(saves), tlmm, sda_gpio * 0x1000u,
+                 (Rd32(tlmm, sda_gpio * 0x1000u) & ~0x3FFu) | 4u);
+        SaveWr32(saves, &save_cnt, RTL_NUMBER_OF(saves), tlmm, scl_gpio * 0x1000u,
+                 (Rd32(tlmm, scl_gpio * 0x1000u) & ~0x3FFu) | 4u);
+        SleepMs(3u);
+        /* Release Reset HIGH */
+        SaveWr32(saves, &save_cnt, RTL_NUMBER_OF(saves), tlmm, reset_gpio * 0x1000u, 0x203u);
+        SaveWr32(saves, &save_cnt, RTL_NUMBER_OF(saves), tlmm, reset_gpio * 0x1000u + 4u, 2u);
+        SleepMs(10u);
+    }
+
+    if (NT_SUCCESS(status)) {
+        reply->Step = 4u;
+        reply->CciVersion = Rd32(cci, 0u);
+        if (reply->CciVersion < 0x10000000u || reply->CciVersion == MAXULONG) {
+            status = STATUS_REVISION_MISMATCH;
+        } else {
+            /* Reset CCI & configure Fast timing (matches qcom-cam/cci.c) */
+            Wr32(cci, 0xC08u, 0x01000000u);
+            Wr32(cci, 0xC00u, 1u);
+            Wr32(cci, 4u, 0x3F001u);
+            status = PollReg(cci, 0xC0Cu, 0x01000000u, 0x01000000u, 20000u);
+            if (NT_SUCCESS(status)) {
+                Wr32(cci, 0xC08u, 0x61FFF000u);
+                Wr32(cci, 0xC00u, 1u);
+                /* CCI1 master0 (mbase=0x100, Q0=0x300, M0_RD_DONE=0x1) for Tele3x,
+                 * CCI0 master1 (mbase=0x200, Q0=0x500, M1_RD_DONE=0x1000) for Wide */
+                ULONG mbase = is_tele ? 0x100u : 0x200u;
+                ULONG qbase = is_tele ? 0x300u : 0x500u;
+                ULONG qtrig = is_tele ? 1u : 4u;
+                ULONG done_bit = is_tele ? 0x00000001u : 0x00001000u;
+                Wr32(cci, mbase + 0x00u, (0x26u << 16) | 0x38u);
+                Wr32(cci, mbase + 0x04u, (0x28u << 16) | 0x28u);
+                Wr32(cci, mbase + 0x08u, (0x16u << 16) | 0x23u);
+                Wr32(cci, mbase + 0x0Cu, 0x3Eu);
+                Wr32(cci, mbase + 0x10u, 0x63u);
+
+                /* Drain any stale RX FIFO words before read */
+                ULONG lvl = Rd32(cci, mbase + 0x1Cu);
+                if (lvl <= 16u) {
+                    while (lvl--) (VOID)Rd32(cci, mbase + 0x18u);
+                }
+
+                uint32_t words[5] = {0};
+                ULONG wcnt = DadaCciEncodeRead16(slave7, id_reg, 2u, words);
+                for (ULONG i = 0; i < wcnt; i++) Wr32(cci, qbase + 0x10u, words[i]);
+                Wr32(cci, qbase + 0x00u, wcnt);
+                Wr32(cci, 8u, qtrig);
+
+                status = PollReg(cci, 0xC0Cu, done_bit, done_bit, 50000u);
+                reply->CciIrq = Rd32(cci, 0xC0Cu);
+                if (NT_SUCCESS(status)) {
+                    ULONG raw = Rd32(cci, mbase + 0x18u);
+                    ULONG id = (((raw >> 8) & 0xFFu) << 8) | ((raw >> 16) & 0xFFu);
+                    reply->ObservedChipId = id;
+                    reply->ChipIdMatched = (id == expect_id) ? 1u : 0u;
+                }
+                /* If Wide OVX9100 NACKed at 0x10, recover CCI and also probe OmniVision alternate strap 0x36 */
+                if (!NT_SUCCESS(status) && !is_tele && (reply->CciIrq & 0x20000000u)) {
+                    Wr32(cci, 0x34u, 2u);
+                    (VOID)PollReg(cci, 0xC0Cu, 0x04000000u, 0x04000000u, 20000u);
+                    Wr32(cci, 0xC08u, 0x04000000u);
+                    Wr32(cci, 0xC00u, 1u);
+                    Wr32(cci, 4u, 0x3F001u);
+                    (VOID)PollReg(cci, 0xC0Cu, 0x01000000u, 0x01000000u, 20000u);
+                    Wr32(cci, 0xC08u, 0x61FFF000u);
+                    Wr32(cci, 0xC00u, 1u);
+                    Wr32(cci, 0x34u, 0u);
+                    Wr32(cci, mbase + 0x00u, (0x26u << 16) | 0x38u);
+                    Wr32(cci, mbase + 0x04u, (0x28u << 16) | 0x28u);
+                    Wr32(cci, mbase + 0x08u, (0x16u << 16) | 0x23u);
+                    Wr32(cci, mbase + 0x0Cu, 0x3Eu);
+                    Wr32(cci, mbase + 0x10u, 0x63u);
+
+                    uint32_t alt_words[5] = {0};
+                    ULONG alt_cnt = DadaCciEncodeRead16(0x36u, id_reg, 2u, alt_words);
+                    for (ULONG i = 0; i < alt_cnt; i++) Wr32(cci, qbase + 0x10u, alt_words[i]);
+                    Wr32(cci, qbase + 0x00u, alt_cnt);
+                    Wr32(cci, 8u, qtrig);
+                    NTSTATUS alt_st = PollReg(cci, 0xC0Cu, done_bit, done_bit, 50000u);
+                    if (NT_SUCCESS(alt_st)) {
+                        status = alt_st;
+                        reply->SlaveAddress7Bit = 0x36u;
+                        reply->CciIrq = Rd32(cci, 0xC0Cu);
+                        ULONG raw = Rd32(cci, mbase + 0x18u);
+                        ULONG id = (((raw >> 8) & 0xFFu) << 8) | ((raw >> 16) & 0xFFu);
+                        reply->ObservedChipId = id;
+                        reply->ChipIdMatched = (id == expect_id) ? 1u : 0u;
+                    }
+                }
+            } else {
+                reply->CciIrq = Rd32(cci, 0xC0Cu);
+            }
+        }
+    }
+
+    /* Strictly restore all modified TLMM/MCLKCC/CAMCC registers and RPMh votes */
+    RestoreAllRegs(saves, save_cnt);
+    RpmhRestoreAll(rsc, votes, vote_cnt);
+    if (top_acquired) TopPowerRelease();
+
+    MmUnmapIoSpace(cci, DADA_CCI0_SIZE);
+    MmUnmapIoSpace(mclkcc, DADA_CAM_MCLKCC_SIZE);
+    MmUnmapIoSpace(camcc, DADA_CAMCC_SIZE);
+    MmUnmapIoSpace(tlmm, DADA_TLMM_SIZE);
+    MmUnmapIoSpace(rsc, DADA_RSC_DRV2_SIZE);
+    MmUnmapIoSpace(db, DADA_CMD_DB_SIZE);
+
+    reply->NtStatus = status;
+    return status;
+}
+
+VOID DadaIspCleanupAll(VOID) {
+    DADA_ISP_BOOT_REPLY dummy;
+    (VOID)DadaIspShutdownIcp(DADA_ISP_CORE_BOTH, &dummy);
+    for (ULONG i = 0; i < 2u; i++) {
+        if (gCores[i].SharedVa) {
+            MmFreeContiguousMemorySpecifyCache(gCores[i].SharedVa, DADA_HFI_SHARED_TOTAL_BYTES, MmNonCached);
+            gCores[i].SharedVa = NULL;
+            gCores[i].SharedPa.QuadPart = 0;
+        }
+    }
+}

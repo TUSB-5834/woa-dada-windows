@@ -1,0 +1,67 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+#pragma once
+
+#include <ntddk.h>
+#include <wdf.h>
+#include "abi.h"
+#include "hfi_proto.h"
+
+/* Xiaomi 15 (dada, SM8750) hardware ISP physical addresses (verified against live.dtb & v4l2-media.txt) */
+#define DADA_GCC_PHYS                 0x00100000ULL
+#define DADA_GCC_SIZE                 0x00100000u
+#define DADA_CAMCC_PHYS               0x0ADE0000ULL
+#define DADA_CAMCC_SIZE               0x00020000u
+#define DADA_CAM_MCLKCC_PHYS          0x01760000ULL
+#define DADA_CAM_MCLKCC_SIZE          0x00006000u
+#define DADA_CPAS_PHYS                0x0AC04000ULL
+#define DADA_CPAS_SIZE                0x00001000u
+#define DADA_ICP0_CSR_PHYS            0x0AC06000ULL
+#define DADA_ICP0_CSR_SIZE            0x00001000u
+#define DADA_ICP0_IRQ_PHYS            0x0AC08000ULL
+#define DADA_ICP0_IRQ_SIZE            0x00001000u
+#define DADA_ICP1_CSR_PHYS            0x0AC16000ULL
+#define DADA_ICP1_CSR_SIZE            0x00001000u
+#define DADA_ICP1_IRQ_PHYS            0x0AC18000ULL
+#define DADA_ICP1_IRQ_SIZE            0x00001000u
+#define DADA_CCI0_PHYS                0x0AC7B000ULL
+#define DADA_CCI0_SIZE                0x00001000u
+#define DADA_CCI1_PHYS                0x0AC7C000ULL
+#define DADA_CCI1_SIZE                0x00001000u
+#define DADA_CSID0_PHYS               0x0AD27000ULL
+#define DADA_CSID0_SIZE               0x00003000u
+#define DADA_TFE0_PHYS                0x0AC86000ULL
+#define DADA_TFE0_SIZE                0x00010000u
+#define DADA_CAM_CRM_PHYS             0x0ADCB000ULL
+#define DADA_CAM_CRM_SIZE             0x00005000u
+#define DADA_TLMM_PHYS                0x0F100000ULL
+#define DADA_TLMM_SIZE                0x00100000u
+#define DADA_APPS_SMMU_PHYS           0x15000000ULL
+#define DADA_APPS_SMMU_SIZE           0x00002000u
+#define DADA_RSC_DRV2_PHYS            0x16520000ULL
+#define DADA_RSC_DRV2_SIZE            0x00003000u
+#define DADA_CMD_DB_PHYS              0x81C60000ULL
+#define DADA_CMD_DB_SIZE              0x00020000u
+
+/* Dual ICP PAS & reserved firmware carveouts (inside UEFI Dada_Reserved_5) */
+#define DADA_ICP0_PAS_ID              0x21u
+#define DADA_ICP0_MEM_PHYS            0x9B300000ULL
+#define DADA_ICP0_MEM_SIZE            0x00800000u
+
+#define DADA_ICP1_PAS_ID              0x32u
+#define DADA_ICP1_MEM_PHYS            0x9BB00000ULL
+#define DADA_ICP1_MEM_SIZE            0x00800000u
+
+/* CAMCC GDSC offsets relative to 0x0ADE0000 */
+#define DADA_CAMCC_TITAN_TOP_GDSC     0x1134Cu
+#define DADA_CAMCC_TFE0_GDSC          0x11004u
+#define DADA_CAMCC_IPE0_GDSC          0x1017Cu
+#define DADA_CAMCC_OFE_GDSC           0x100C8u
+
+/* Kernel-side ISP operations */
+VOID     DadaIspSetDevice(_In_opt_ WDFDEVICE device);
+VOID     DadaIspFillSnapshot(_Out_ DADA_ISP_SNAPSHOT *out);
+NTSTATUS DadaIspBootIcp(_In_ ULONG core_mask, _Out_ DADA_ISP_BOOT_REPLY *reply);
+NTSTATUS DadaIspHfiPing(_In_ const DADA_ISP_PING_REQ *req, _Out_ DADA_ISP_PING_REPLY *reply);
+NTSTATUS DadaIspShutdownIcp(_In_ ULONG core_mask, _Out_ DADA_ISP_BOOT_REPLY *reply);
+NTSTATUS DadaIspProbeSensor(_In_ const DADA_ISP_SENSOR_REQ *req, _Out_ DADA_ISP_SENSOR_REPLY *reply);
+VOID     DadaIspCleanupAll(VOID);

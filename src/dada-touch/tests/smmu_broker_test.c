@@ -82,5 +82,25 @@ int main(void)
     /* Overlap detection for 0x1081 (covered by 0x1001 mask 0x80). */
     reset(); memory[0x804 / 4] = 0x80001081u;
     assert(DsbConfigureAudio(&aud, NULL, read_register, write_register, sizeof(memory)) == DSB_CONFLICT && writes == 0);
-    puts("SMMU broker tests passed: WLAN + FastRPC cb@3 + Audio cb@1 physical bypass, overlap rejection, bounds, idempotence and rollback");
+
+    /* Camera ISP/ICP 6-stream physical bypass route + idempotence + overlap + rollback. */
+    DSB_CAMERA_REPLY cam;
+    reset(); memory[0x20 / 4] = 16;
+    assert(DsbConfigureCamera(&cam, NULL, read_register, write_register, sizeof(memory)) == DSB_OK);
+    assert(cam.size == sizeof(cam) && cam.version == DADA_SMMU_BROKER_VERSION && writes == 12);
+    assert(cam.smr[0] == 0x80001820u && cam.smr[1] == 0x80C01800u && cam.smr[2] == 0x80001980u);
+    assert(cam.smr[3] == 0x80001C00u && cam.smr[4] == 0x80001860u && cam.smr[5] == 0x800018A0u);
+    writes = 0;
+    assert(DsbConfigureCamera(&cam, NULL, read_register, write_register, sizeof(memory)) == DSB_OK && writes == 0);
+    assert(DsbConfigureFastrpc(&rpc, NULL, read_register, write_register, sizeof(memory)) == DSB_OK);
+    assert(DsbConfigureAudio(&aud, NULL, read_register, write_register, sizeof(memory)) == DSB_OK);
+    assert(DsbConfigureWlan(&reply, NULL, read_register, write_register, sizeof(memory)) == DSB_OK);
+    /* Overlap detection for 0x1840 (covered by 0x1800 mask 0xC0). */
+    reset(); memory[0x20 / 4] = 16; memory[0x804 / 4] = 0x80001840u;
+    assert(DsbConfigureCamera(&cam, NULL, read_register, write_register, sizeof(memory)) == DSB_CONFLICT && writes == 0);
+    /* Partial write failure rolls back all newly written camera SMR slots. */
+    reset(); memory[0x20 / 4] = 16; drop = 0x83c;
+    assert(DsbConfigureCamera(&cam, NULL, read_register, write_register, sizeof(memory)) == DSB_IO_ERROR);
+    for (uint32_t s = 10; s < 16; s++) assert(!(memory[(0x800 + s * 4) / 4] & 0x80000000u));
+    puts("SMMU broker tests passed: WLAN + FastRPC cb@3 + Audio cb@1 + Camera ISP/ICP physical bypass, overlap rejection, bounds, idempotence and rollback");
 }
