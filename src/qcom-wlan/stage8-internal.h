@@ -25,6 +25,10 @@ struct S8 {
     WIFIREQUEST Requests[32]; ULONG ReqHead,ReqTail;
     WCN_SCAN_TARGET ScanTarget;
     BOOLEAN ScanPending,ScanIssued,ConnectPending; ULONG ExpectedScanId,ScanFrequencyCount,ScanFrequency[WCN_SCAN_MAX_CHANNELS]; WDI_MESSAGE_HEADER ScanHeader,ConnectHeader;
+    UCHAR *DeferredConnectTlv;
+    ULONG DeferredConnectLength;
+    WDI_MESSAGE_HEADER DeferredConnectHeader;
+    LONGLONG DeferredConnectAt;
     BOOLEAN ScanAborting; NTSTATUS ScanAbortStatus;LONGLONG ScanAbortAt;
     LONGLONG ScanAt,ConnectAt,SignalAt,SignalAttemptAt,ReachabilityAt; WIFIREQUEST KeyRequest; S8_KEY Keys[4]; ULONG KeyCount,KeyNext;BOOLEAN KeyDelete;LONGLONG KeyAt;
     S8_BSS *Bss; ULONG BssCount;

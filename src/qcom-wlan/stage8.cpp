@@ -177,6 +177,7 @@ static void S8Cleanup(WDFOBJECT Device)
     WcnP2pDestroy(H->S->D);HotspotDestroy(H->S->D);
     WcnTdlsDestroy(H->S->D);
     auto D=H->S->D;auto Secondary=(S8*)D->SecondaryStage8;if(Secondary){RtlSecureZeroMemory(Secondary,sizeof(S8));ExFreePoolWithTag(Secondary,WCN_TAG);D->SecondaryStage8=nullptr;}
+    S8Free(H->S->DeferredConnectTlv);
     if(H->S->Bss)ExFreePoolWithTag(H->S->Bss,WCN_TAG);RtlSecureZeroMemory(H->S,sizeof(S8));ExFreePoolWithTag(H->S,WCN_TAG);H->S=nullptr;
 }
 extern "C" BOOLEAN WcnStage8ConnectRequested(PWCN_DEVICE D,PWCN_JOIN J){auto S=S8Station(D,J);return S&&S->Connect&&!S->Stopped&&!S->Resetting&&!S->Fatal;}
@@ -390,9 +391,18 @@ static void S8ConnectFailure(S8 *S,const WDI_MESSAGE_HEADER &H,const UCHAR Mac[6
     if(GenerateWdiIndicationAssociationResultFromIhv(&List,0,&S->Tlv,&N,&Out)==NDIS_STATUS_SUCCESS){
         S8Indicate(S,&H,WDI_INDICATION_ASSOCIATION_RESULT,STATUS_SUCCESS,Out,N,true);FreeGenerated(Out);}
 }
+static void S8CancelDeferredConnect(S8 *S,NTSTATUS Status)
+{
+    auto Tlv=S->DeferredConnectTlv;
+    if(!Tlv)return;
+    S->DeferredConnectTlv=nullptr;
+    S8Free(Tlv);
+    S8Indicate(S,&S->DeferredConnectHeader,WDI_INDICATION_CONNECT_COMPLETE,Status);
+}
 static void S8ResetSession(S8 *S,bool Aborted=false)
 {
     auto D=S->D;auto J=S->J;
+    S8CancelDeferredConnect(S,(NTSTATUS)NDIS_STATUS_REQUEST_ABORTED);
     if(S->Resetting)return;S8ActionCancel(S,STATUS_CANCELLED);
     if(S->AdapterPeer){S8_ADAPTER_REF Ref(S);if(Ref.Handle){NET_EUI48_ADDRESS Mac;RtlCopyMemory(Mac.Value,J->Ap.Bssid,6);WifiAdapterRemovePeer(Ref.Handle,&Mac);}S->AdapterPeer=FALSE;}
     if(S->AssocIndicated){
@@ -439,14 +449,19 @@ static void S8ResetService(S8 *S)
     S->ResetStep++;
 }
 
-static NTSTATUS S8Connect(S8 *S,const WDI_MESSAGE_HEADER &H,const UCHAR *P,ULONG N,bool Roam=false)
+static bool S8CanConnect(S8 *S,bool Roam)
+{
+    return S->Radio&&!S->Limited&&!S->Resetting&&!S->RoamPending&&!S->Roaming&&
+           (Roam?(S->Connect&&S->LinkUp&&S->J->Authorized):!S->Connect);
+}
+static NTSTATUS S8Connect(S8 *S,const WDI_MESSAGE_HEADER &H,const UCHAR *P,ULONG N,bool Roam)
 {
     WDI_TASK_CONNECT_PARAMETERS C;WDI_TASK_ROAM_PARAMETERS Rc;
     auto Ns=Roam?ParseWdiTaskRoamToIhv(N,P,&S->Tlv,&Rc):ParseWdiTaskConnectToIhv(N,P,&S->Tlv,&C);NTSTATUS St=STATUS_NOT_SUPPORTED;
     auto &Qp=Roam?Rc.ConnectParameters:C.ConnectParameters;auto &Entries=Roam?Rc.PreferredBSSEntryList:C.PreferredBSSEntryList;
     auto Cleanup=[&](){if(Roam)CleanupParsedWdiTaskRoam(&Rc);else CleanupParsedWdiTaskConnect(&C);};
     if(Ns!=NDIS_STATUS_SUCCESS){Cleanup();return STATUS_INVALID_PARAMETER;}
-    if(!S->Radio||S->Limited||S->Resetting||S->RoamPending||S->Roaming||(!Roam&&S->Connect)||(Roam&&(!S->Connect||!S->LinkUp||!S->J->Authorized))||S->ScanPending||S->D->Scan.RuntimeScan){
+    if(!S8CanConnect(S,Roam)||S->ScanPending||S->D->Scan.RuntimeScan){
         if(Entries.ElementCount){auto B=&Entries.pElements[0];S8ConnectFailure(S,H,B->BSSID.Address,B->ChannelInfo.BandId,WDI_ASSOC_STATUS_ABORTED);}
         Cleanup();
         return (NTSTATUS)NDIS_STATUS_REQUEST_ABORTED;
@@ -507,6 +522,61 @@ static NTSTATUS S8Connect(S8 *S,const WDI_MESSAGE_HEADER &H,const UCHAR *P,ULONG
     }
     Cleanup();return St;
 }
+static void S8RunConnect(S8 *S,const WDI_MESSAGE_HEADER &H,UCHAR *Tlv,ULONG Length,bool Roam)
+{
+    NTSTATUS Status=S8Connect(S,H,Tlv,Length,Roam);
+    S8Free(Tlv);
+    if(!NT_SUCCESS(Status))
+        S8Indicate(S,&H,Roam?WDI_INDICATION_ROAM_COMPLETE:WDI_INDICATION_CONNECT_COMPLETE,Status);
+}
+
+static void S8ConnectCommand(S8 *S,WIFIREQUEST R,const WDI_MESSAGE_HEADER &H,const UCHAR *P,ULONG N,bool Roam)
+{
+    if(S->DeferredConnectTlv){
+        S8Complete(R,STATUS_DEVICE_BUSY);
+        return;
+    }
+    // WiFiCx owns the in/out buffer and can reclaim it after completion.
+    auto Tlv=(UCHAR*)S8Alloc(N);
+    if(!Tlv){
+        S8Complete(R,STATUS_INSUFFICIENT_RESOURCES);
+        return;
+    }
+    if(N)RtlCopyMemory(Tlv,P,N);
+    if(!Roam&&!S->Secondary&&!S->P2pRole&&S8CanConnect(S,false)&&(S->ScanPending||S->D->Scan.RuntimeScan)){
+        S->DeferredConnectHeader=H;
+        S->DeferredConnectTlv=Tlv;
+        S->DeferredConnectLength=N;
+        S->DeferredConnectAt=WcnNowMs();
+        S8Complete(R,STATUS_SUCCESS);
+        return;
+    }
+    S8Complete(R,STATUS_SUCCESS);
+    S8RunConnect(S,H,Tlv,N,Roam);
+}
+
+static void S8DeferredConnectService(S8 *S)
+{
+    if(!S->DeferredConnectTlv)return;
+    if(S->Stopped||S->AdapterGone||!S8CanConnect(S,false)){
+        S8CancelDeferredConnect(S,(NTSTATUS)NDIS_STATUS_REQUEST_ABORTED);
+        return;
+    }
+    if(S->D->Scan.Failed){
+        S8CancelDeferredConnect(S,STATUS_DEVICE_NOT_READY);
+        return;
+    }
+    if(WcnNowMs()-S->DeferredConnectAt>=8000){
+        S8CancelDeferredConnect(S,STATUS_IO_TIMEOUT);
+        return;
+    }
+    if(S->ScanPending||S->D->Scan.RuntimeScan)return;
+
+    auto Tlv=S->DeferredConnectTlv;
+    S->DeferredConnectTlv=nullptr;
+    S8RunConnect(S,S->DeferredConnectHeader,Tlv,S->DeferredConnectLength,false);
+}
+
 static bool S8OwnScan(S8 *S)
 {return S->ScanIssued&&S->ExpectedScanId==S->D->Scan.ScanId&&S->J->Vdev==S->D->Scan.ScanVdev;}
 static void S8ScanFinish(S8 *S,NTSTATUS Status)
@@ -516,7 +586,7 @@ static void S8ScanFinish(S8 *S,NTSTATUS Status)
 }
 static NTSTATUS S8Scan(S8 *S,const WDI_MESSAGE_HEADER &H,const UCHAR *P,ULONG N)
 {
-    if(!S->Radio||S->ScanPending||(S->Secondary&&S->Limited))return STATUS_DEVICE_BUSY;
+    if(!S->Radio||S->ScanPending||S->DeferredConnectTlv||(S->Secondary&&S->Limited))return STATUS_DEVICE_BUSY;
     WDI_SCAN_PARAMETERS Params;auto Ns=ParseWdiTaskScanToIhv(N,P,&S->Tlv,&Params);NTSTATUS St=Ns==NDIS_STATUS_SUCCESS?STATUS_SUCCESS:STATUS_INVALID_PARAMETER;
     WCN_SCAN_TARGET Target={};ULONG Count=0,Frequency[WCN_SCAN_MAX_CHANNELS];
     if(NT_SUCCESS(St)){
@@ -572,6 +642,10 @@ static void S8Handle(S8 *S,WIFIREQUEST R)
         WDI_TASK_ABORT_PARAMETERS K;auto Ns=ParseWdiAbortTaskToIhv(N,P,&S->Tlv,&K);St=STATUS_NOT_SUPPORTED;
         bool Match=Ns==NDIS_STATUS_SUCCESS&&K.CancelParameters.OriginalTaskOID==OID_WDI_TASK_SCAN&&S->ScanPending&&
             K.CancelParameters.OriginalTransactionId==S->ScanHeader.TransactionId&&K.CancelParameters.OriginalPortId==S->ScanHeader.PortId;
+        bool CancelDeferred=Ns==NDIS_STATUS_SUCCESS&&S->DeferredConnectTlv&&
+            K.CancelParameters.OriginalTaskOID==OID_WDI_TASK_CONNECT&&
+            K.CancelParameters.OriginalTransactionId==S->DeferredConnectHeader.TransactionId&&
+            K.CancelParameters.OriginalPortId==S->DeferredConnectHeader.PortId;
         auto ConnectTask=S->RoamPending?&S->RoamHeader:&S->ConnectHeader;
         bool CancelConnect=Ns==NDIS_STATUS_SUCCESS&&(S->ConnectPending||S->RoamPending)&&K.CancelParameters.OriginalTaskOID==(S->Roaming||S->RoamPending?OID_WDI_TASK_ROAM:OID_WDI_TASK_CONNECT)&&
             K.CancelParameters.OriginalTransactionId==ConnectTask->TransactionId&&K.CancelParameters.OriginalPortId==ConnectTask->PortId;
@@ -582,6 +656,7 @@ static void S8Handle(S8 *S,WIFIREQUEST R)
         St=Ns==NDIS_STATUS_SUCCESS?STATUS_SUCCESS:STATUS_INVALID_PARAMETER;
         CleanupParsedWdiAbortTaskToIhv(&K);
         if(CancelAction){S8Complete(R,St);S8ActionCancel(S,(NTSTATUS)NDIS_STATUS_REQUEST_ABORTED);return;}
+        if(CancelDeferred){S8Complete(R,St);S8CancelDeferredConnect(S,(NTSTATUS)NDIS_STATUS_REQUEST_ABORTED);return;}
         if(CancelConnect){S8Complete(R,St);S8CancelPendingRoam(S,(NTSTATUS)NDIS_STATUS_REQUEST_ABORTED);S8ResetSession(S,true);return;}
         if(Match&&S->ScanAborting){S8Complete(R,St);return;}
         if(Match&&S8OwnScan(S)&&S->D->Scan.RuntimeScan){if(!S->ScanAborting){S->ScanAborting=TRUE;S->ScanAbortAt=WcnNowMs();}S8Complete(R,St);return;}
@@ -590,8 +665,7 @@ static void S8Handle(S8 *S,WIFIREQUEST R)
             }return;}
     case WDI_TASK_CONNECT:
     case WDI_TASK_ROAM:
-        S8Complete(R,STATUS_SUCCESS);St=S8Connect(S,H,P,N,Id==WDI_TASK_ROAM);
-        if(!NT_SUCCESS(St))S8Indicate(S,&H,Id==WDI_TASK_ROAM?WDI_INDICATION_ROAM_COMPLETE:WDI_INDICATION_CONNECT_COMPLETE,St);return;
+        S8ConnectCommand(S,R,H,P,N,Id==WDI_TASK_ROAM);return;
     case WDI_SET_P2P_WPS_ENABLED:St=S8WpsCommand(S,H,P,N);break;
     case WDI_SET_OWE_DH_IE:St=S8OweCommand(S,H,P,N);break;
     case WDI_SET_FAST_BSS_TRANSITION_PARAMETERS:St=S8FtCommand(S,H,P,N);break;
@@ -701,7 +775,12 @@ static void S8ScanService(S8 *S)
 }
 static void S8Service(S8 *S)
 {
-    if(!S)return;auto D=S->D;if(S->Stopped&&!S->Secondary&&!S->P2pRole)return;S8SecondaryPolicy(S);
+    if(!S)return;auto D=S->D;
+    if(S->Stopped&&!S->Secondary&&!S->P2pRole){
+        S8CancelDeferredConnect(S,STATUS_CANCELLED);
+        return;
+    }
+    S8SecondaryPolicy(S);
     if(S->P2pRole&&!S->HotspotRole&&S->AdapterGone&&(S->Connect||S->J->Started)&&!S->Resetting&&!S->Fatal){S->AssocIndicated=FALSE;S8ResetSession(S);}
     if(!S->Fatal&&(D->Mhi.SysErr||D->Mhi.RddmFailed||D->Dp.Failed||D->Ce.SourceFailed)){
         S8ResetSession(S);
@@ -713,6 +792,7 @@ static void S8Service(S8 *S)
     if(S->Fatal){return;}
     if(S->Resetting){return;}
     S8ScanService(S);
+    S8DeferredConnectService(S);
     if(S->ConnectPending&&S->J->State>=9&&!S->J->Failed){NTSTATUS St=S8Association(S);if(!NT_SUCCESS(St)&&St!=STATUS_DEVICE_BUSY)WcnStage7Fail(S->J);}
     S8KeysService(S);
     if(S->AssocIndicated&&S->J->PairwiseInstalled&&S->J->GroupInstalled&&!S->J->Authorized&&!S->J->Failed&&
@@ -733,6 +813,7 @@ extern "C" VOID WcnStage8Service(PWCN_DEVICE D)
 static void S8StopState(S8 *S)
 {
     if(!S)return;S8ActionCancel(S,STATUS_CANCELLED);if(S->RoamPending){S8Indicate(S,&S->RoamHeader,WDI_INDICATION_ROAM_COMPLETE,STATUS_CANCELLED);S->RoamPending=FALSE;}KIRQL Irql;KeAcquireSpinLock(&S->Lock,&Irql);S->Stopped=TRUE;KeReleaseSpinLock(&S->Lock,Irql);
+    S8CancelDeferredConnect(S,STATUS_CANCELLED);
     while(S->ReqTail!=S->ReqHead){auto R=S->Requests[S->ReqTail];S->ReqTail=(S->ReqTail+1)%32;S8Complete(R,STATUS_CANCELLED,0);}
     if(S->KeyRequest){S8Complete(S->KeyRequest,STATUS_CANCELLED,0);S->KeyRequest=nullptr;}
     RtlSecureZeroMemory(S->Keys,sizeof(S->Keys));S8SetLink(S,false);
