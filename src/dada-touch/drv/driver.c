@@ -9,9 +9,7 @@
 #include "tap_haptics.h"
 #include "public.h"
 #include "entry_trace.h"
-#include "smmu_broker.h"
 #include "../../dada-haptics/abi.h"
-#include "../../platform/lock.h"
 
 DRIVER_INITIALIZE DriverEntry;
 DRIVER_INITIALIZE DadaImageEntry;
@@ -455,112 +453,9 @@ VOID DadaHid(WDFQUEUE queue, WDFREQUEST request, size_t output, size_t input, UL
     WdfRequestComplete(request, status);
 }
 
-static uint32_t broker_read(void *cookie, uint32_t offset)
-{
-    DADA_CONTEXT *d = cookie;
-    if (offset >= 0x100000 || (offset & 3)) return UINT32_MAX;
-    PUCHAR base = offset < 0x1000 ? d->mapped[6] : d->mapped[8];
-    return READ_REGISTER_ULONG((volatile ULONG *)(base + (offset < 0x1000 ? offset : offset - 0x1000)));
-}
-static void broker_write(void *cookie, uint32_t offset, uint32_t value)
-{
-    DADA_CONTEXT *d = cookie;
-    if (offset >= 0x1000 || (offset & 3)) return;
-    WRITE_REGISTER_ULONG((volatile ULONG *)((PUCHAR)d->mapped[6] + offset), value);
-}
-static int broker_configure(DADA_CONTEXT *d, DSB_REPLY *reply)
-{
-    __try { return DsbConfigureWlan(reply, d, broker_read, broker_write, 0x100000); }
-    __except(EXCEPTION_EXECUTE_HANDLER) { reply->route_reason = DSB_IO_ERROR; return DSB_IO_ERROR; }
-}
-static void broker_request(WDFQUEUE queue, WDFREQUEST request, size_t input)
-{
-    if (WdfRequestGetRequestorMode(request) != KernelMode) {
-        WdfRequestComplete(request, STATUS_ACCESS_DENIED); return;
-    }
-    DSB_REQUEST *in; DSB_REPLY *reply;
-    NTSTATUS status = WdfRequestRetrieveInputBuffer(request, sizeof(*in), (PVOID *)&in, NULL);
-    if (!NT_SUCCESS(status)) { WdfRequestComplete(request, status); return; }
-    if (input != sizeof(*in) || in->size != sizeof(*in) || in->version != DADA_SMMU_BROKER_VERSION) {
-        WdfRequestComplete(request, STATUS_INVALID_PARAMETER); return;
-    }
-    status = WdfRequestRetrieveOutputBuffer(request, sizeof(*reply), (PVOID *)&reply, NULL);
-    if (!NT_SUCCESS(status)) { WdfRequestComplete(request, status); return; }
-    RtlZeroMemory(reply, sizeof(*reply));
-    reply->size = sizeof(*reply); reply->version = DADA_SMMU_BROKER_VERSION;
-    DADA_CONTEXT *d = DadaContext(DadaDiagContext(WdfIoQueueGetDevice(queue))->target);
-    WdfWaitLockAcquire(d->lock, NULL);
-    if (d->mapped_count != 9 || d->stopping || !d->spi.SmmuReady) status = STATUS_DEVICE_NOT_READY;
-    else {
-        PLATFORM_LOCK_GUARD guard = {0}; status = PlatformLockAcquire(&guard, TRUE);
-        if (NT_SUCCESS(status)) {
-            int result = broker_configure(d, reply);
-            status = result == DSB_OK ? STATUS_SUCCESS : STATUS_DEVICE_CONFIGURATION_ERROR;
-            NTSTATUS released = PlatformLockRelease(&guard);
-            if (NT_SUCCESS(status)) status = released;
-        }
-    }
-    WdfWaitLockRelease(d->lock);
-    DadaTrace(600, status);
-    WdfRequestSetInformation(request, sizeof(*reply)); WdfRequestComplete(request, status);
-}
-
-static int broker_fastrpc_configure(DADA_CONTEXT *d, DSB_FASTRPC_REPLY *reply)
-{
-    __try { return DsbConfigureFastrpc(reply, d, broker_read, broker_write, 0x100000); }
-    __except(EXCEPTION_EXECUTE_HANDLER) { reply->route_reason = DSB_IO_ERROR; return DSB_IO_ERROR; }
-}
-static int broker_audio_configure(DADA_CONTEXT *d, DSB_AUDIO_REPLY *reply)
-{
-    __try { return DsbConfigureAudio(reply, d, broker_read, broker_write, 0x100000); }
-    __except(EXCEPTION_EXECUTE_HANDLER) { reply->route_reason = DSB_IO_ERROR; return DSB_IO_ERROR; }
-}
-static int broker_ir_configure(DADA_CONTEXT *d, DSB_IR_REPLY *reply)
-{
-    __try { return DsbConfigureIr(reply, d, broker_read, broker_write, 0x100000); }
-    __except(EXCEPTION_EXECUTE_HANDLER) { reply->route_reason = DSB_IO_ERROR; return DSB_IO_ERROR; }
-}
-static void broker_pair_request(WDFQUEUE queue, WDFREQUEST request, size_t input, ULONG kind)
-{
-    if (WdfRequestGetRequestorMode(request) != KernelMode) {
-        WdfRequestComplete(request, STATUS_ACCESS_DENIED); return;
-    }
-    DSB_REQUEST *in; DSB_FASTRPC_REPLY *reply;
-    NTSTATUS status = WdfRequestRetrieveInputBuffer(request, sizeof(*in), (PVOID *)&in, NULL);
-    if (!NT_SUCCESS(status)) { WdfRequestComplete(request, status); return; }
-    if (input != sizeof(*in) || in->size != sizeof(*in) || in->version != DADA_SMMU_BROKER_VERSION) {
-        WdfRequestComplete(request, STATUS_INVALID_PARAMETER); return;
-    }
-    status = WdfRequestRetrieveOutputBuffer(request, sizeof(*reply), (PVOID *)&reply, NULL);
-    if (!NT_SUCCESS(status)) { WdfRequestComplete(request, status); return; }
-    RtlZeroMemory(reply, sizeof(*reply));
-    reply->size = sizeof(*reply); reply->version = DADA_SMMU_BROKER_VERSION;
-    DADA_CONTEXT *d = DadaContext(DadaDiagContext(WdfIoQueueGetDevice(queue))->target);
-    WdfWaitLockAcquire(d->lock, NULL);
-    if (d->mapped_count != 9 || d->stopping || !d->spi.SmmuReady) status = STATUS_DEVICE_NOT_READY;
-    else {
-        PLATFORM_LOCK_GUARD guard = {0}; status = PlatformLockAcquire(&guard, TRUE);
-        if (NT_SUCCESS(status)) {
-            int result = kind == 2 ? broker_ir_configure(d, reply)
-                       : kind == 1 ? broker_audio_configure(d, reply)
-                       : broker_fastrpc_configure(d, reply);
-            status = result == DSB_OK ? STATUS_SUCCESS : STATUS_DEVICE_CONFIGURATION_ERROR;
-            NTSTATUS released = PlatformLockRelease(&guard);
-            if (NT_SUCCESS(status)) status = released;
-        }
-    }
-    WdfWaitLockRelease(d->lock);
-    DadaTrace(601u + kind, status);
-    WdfRequestSetInformation(request, sizeof(*reply)); WdfRequestComplete(request, status);
-}
-
 VOID DadaSnapshot(WDFQUEUE queue, WDFREQUEST request, size_t output, size_t input, ULONG code)
 {
     UNREFERENCED_PARAMETER(output);
-    if (code == DADA_SMMU_WLAN_IOCTL) { broker_request(queue, request, input); return; }
-    if (code == DADA_SMMU_FASTRPC_IOCTL) { broker_pair_request(queue, request, input, 0u); return; }
-    if (code == DADA_SMMU_AUDIO_IOCTL) { broker_pair_request(queue, request, input, 1u); return; }
-    if (code == DADA_SMMU_IR_IOCTL) { broker_pair_request(queue, request, input, 2u); return; }
     if (code != DADA_TOUCH_SNAPSHOT_IOCTL || input) { WdfRequestComplete(request, STATUS_INVALID_DEVICE_REQUEST); return; }
     DADA_TOUCH_SNAPSHOT *result;
     NTSTATUS status = WdfRequestRetrieveOutputBuffer(request, sizeof(*result), (PVOID *)&result, NULL);

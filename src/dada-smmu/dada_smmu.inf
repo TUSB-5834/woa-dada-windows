@@ -1,0 +1,51 @@
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider=%Provider%
+DriverVer=11/28/2026,26.11.28.1
+CatalogFile=dada_smmu.cat
+PnpLockdown=1
+
+[DestinationDirs]
+DefaultDestDir=13
+
+[SourceDisksNames]
+1=%Disk%,,,
+
+[SourceDisksFiles]
+dada_smmu.sys=1
+
+[Manufacturer]
+%Manufacturer%=Dada,NTarm64.10.0...26100
+
+[Dada.NTarm64.10.0...26100]
+%Device%=DadaSmmuInstall,ROOT\DADASMMU
+
+[DadaSmmuInstall.NT]
+CopyFiles=Files
+
+[Files]
+dada_smmu.sys
+
+[DadaSmmuInstall.NT.Services]
+AddService=dada_smmu,0x00000002,DadaSmmuService
+
+[DadaSmmuService]
+DisplayName=%Device%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\dada_smmu.sys
+
+[DadaSmmuInstall.NT.Wdf]
+KmdfService=dada_smmu,Wdf
+
+[Wdf]
+KmdfLibraryVersion=1.33
+
+[Strings]
+Provider="Dada WoA"
+Manufacturer="Xiaomi"
+Device="Xiaomi 15 Apps SMMU Routing Service"
+Disk="Xiaomi 15 Apps SMMU Driver"

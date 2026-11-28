@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "ir.h"
-#include "../dada-touch/drv/smmu_broker.h"
+#include "../dada-smmu/abi.h"
 
 /* GENI SE registers */
 #define SE_FORCE_DEFAULT        0x020u
@@ -333,17 +333,31 @@ static NTSTATUS EnsureSmmuConfigured(PDADA_IR_DEV dev) {
         return status;
     }
 
-    DECLARE_CONST_UNICODE_STRING(name, L"\\Device\\DadaTouchDiag");
+    DECLARE_CONST_UNICODE_STRING(name, DADA_SMMU_DEVICE_NT_PATH);
     WDF_IO_TARGET_OPEN_PARAMS open_params;
     WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(&open_params, (PUNICODE_STRING)&name,
                                                 GENERIC_READ | GENERIC_WRITE);
     open_params.ShareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE;
 
-    status = WdfIoTargetOpen(target, &open_params);
+    for (ULONG attempt = 0u; attempt < 10u; attempt++) {
+        status = WdfIoTargetOpen(target, &open_params);
+        if (NT_SUCCESS(status)) break;
+        if (status != STATUS_OBJECT_NAME_NOT_FOUND && status != STATUS_NO_SUCH_DEVICE) break;
+        SleepUs(100000u);
+    }
     if (NT_SUCCESS(status)) {
-        DSB_REQUEST req = { sizeof(req), DADA_SMMU_BROKER_VERSION };
-        DSB_IR_REPLY rep;
+        DADA_SMMU_MAP_REQ req;
+        DADA_SMMU_MAP_REPLY rep;
+        RtlZeroMemory(&req, sizeof(req));
         RtlZeroMemory(&rep, sizeof(rep));
+        req.size = sizeof(req);
+        req.version = DADA_SMMU_BROKER_VERSION;
+        req.client_tag = DADA_SMMU_TAG_IR;
+        req.count = 2u;
+        req.ids[0] = 0x0436u;
+        req.ids[1] = 0x0423u;
+        req.masks[0] = 0u;
+        req.masks[1] = 0u;
 
         WDF_MEMORY_DESCRIPTOR in_desc, out_desc;
         WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&in_desc, &req, sizeof(req));
@@ -353,11 +367,11 @@ static NTSTATUS EnsureSmmuConfigured(PDADA_IR_DEV dev) {
         WDF_REQUEST_SEND_OPTIONS_INIT(&opts, WDF_REQUEST_SEND_OPTION_TIMEOUT);
         WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&opts, WDF_REL_TIMEOUT_IN_MS(500));
 
-        status = WdfIoTargetSendIoctlSynchronously(target, NULL, DADA_SMMU_IR_IOCTL,
+        status = WdfIoTargetSendIoctlSynchronously(target, NULL, DADA_SMMU_MAP_STREAMS_IOCTL,
                                                    &in_desc, &out_desc, &opts, NULL);
         dev->Snap.SmmuRouteReason = rep.route_reason;
-        dev->Snap.SmmuSlot0 = rep.slot[0];
-        dev->Snap.SmmuSlot1 = rep.slot[1];
+        dev->Snap.SmmuSlot0 = rep.slots[0];
+        dev->Snap.SmmuSlot1 = rep.slots[1];
         dev->Snap.SmmuS2cr = rep.s2cr;
         if (NT_SUCCESS(status) && rep.route_reason != DSB_OK) {
             status = STATUS_DEVICE_CONFIGURATION_ERROR;

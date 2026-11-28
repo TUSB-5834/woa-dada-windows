@@ -961,7 +961,7 @@ static BOOLEAN SeeHandleGlink(USHORT cmd, USHORT p1, ULONG p2, ULONG tail, const
     return FALSE;
 }
 
-/* Request FastRPC cb@3 SMR programming from the single SMMU MMIO owner (TCH0 \\Device\\DadaTouchDiag). */
+/* Request FastRPC cb@3 SMR programming from the standalone SMMU service (\\Device\\DadaSmmu). */
 static NTSTATUS EnsureSmmuFastrpcConfigured(VOID) {
     if (gBus.SmmuReady) return STATUS_SUCCESS;
     if (!gBus.FilterDevice) return STATUS_DEVICE_NOT_READY;
@@ -971,11 +971,18 @@ static NTSTATUS EnsureSmmuFastrpcConfigured(VOID) {
         gBus.SmmuStatus = status;
         return status;
     }
-    DECLARE_CONST_UNICODE_STRING(name, L"\\Device\\DadaTouchDiag");
+    DECLARE_CONST_UNICODE_STRING(name, DADA_SMMU_DEVICE_NT_PATH);
     WDF_IO_TARGET_OPEN_PARAMS open_params;
     WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(&open_params, (PUNICODE_STRING)&name, GENERIC_READ | GENERIC_WRITE);
     open_params.ShareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE;
-    status = WdfIoTargetOpen(target, &open_params);
+    for (ULONG attempt = 0u; attempt < 10u; attempt++) {
+        status = WdfIoTargetOpen(target, &open_params);
+        if (NT_SUCCESS(status)) break;
+        if (status != STATUS_OBJECT_NAME_NOT_FOUND && status != STATUS_NO_SUCH_DEVICE) break;
+        LARGE_INTEGER delay;
+        delay.QuadPart = -1000000LL;
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    }
     if (NT_SUCCESS(status)) {
         DSB_REQUEST req = { sizeof(req), DADA_SMMU_BROKER_VERSION };
         DSB_FASTRPC_REPLY rep;

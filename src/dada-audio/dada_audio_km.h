@@ -4,7 +4,7 @@
 
 #include <ntddk.h>
 #include "dada_audio_hw.h"
-#include "../dada-touch/drv/smmu_broker.h"
+#include "../dada-smmu/abi.h"
 #include "../dada-sensors/abi.h"
 #include "../dada-haptics/abi.h"
 

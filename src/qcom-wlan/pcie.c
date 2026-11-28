@@ -529,17 +529,24 @@ NTSTATUS WcnSmmuSetup(VOID) {
     return status;
 }
 #else
-#include "../dada-touch/drv/smmu_broker.h"
+#include "../dada-smmu/abi.h"
 NTSTATUS WcnSmmuSetup(PWCN_DEVICE Dev)
 {
-    DECLARE_CONST_UNICODE_STRING(name, L"\\Device\\DadaTouchDiag");
+    DECLARE_CONST_UNICODE_STRING(name, DADA_SMMU_DEVICE_NT_PATH);
     WDFIOTARGET target;
     NTSTATUS status = WdfIoTargetCreate(Dev->Device, WDF_NO_OBJECT_ATTRIBUTES, &target);
     if (!NT_SUCCESS(status)) return status;
     WDF_IO_TARGET_OPEN_PARAMS open;
     WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(&open, &name, GENERIC_READ | GENERIC_WRITE);
     open.ShareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE;
-    status = WdfIoTargetOpen(target, &open);
+    for (ULONG attempt = 0u; attempt < 20u; attempt++) {
+        status = WdfIoTargetOpen(target, &open);
+        if (NT_SUCCESS(status)) break;
+        if (status != STATUS_OBJECT_NAME_NOT_FOUND && status != STATUS_NO_SUCH_DEVICE) break;
+        LARGE_INTEGER delay;
+        delay.QuadPart = -1000000LL;
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    }
     if (NT_SUCCESS(status)) {
         DSB_REQUEST request = {sizeof(request), DADA_SMMU_BROKER_VERSION};
         DSB_REPLY reply = {0}; ULONG_PTR bytes = 0;

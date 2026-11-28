@@ -98,7 +98,15 @@ static VOID ShmWriteWords(AUDIO_RUNTIME *rt, ULONG offset, const UCHAR *src, ULO
 }
 
 static NTSTATUS EnsureSmmuAudioConfigured(PDADA_AUDIO_DEV dev, AUDIO_RUNTIME *rt) {
-    NTSTATUS st = OpenKernelBrokerHandle(L"\\Device\\DadaTouchDiag", &rt->TouchHandle);
+    NTSTATUS st = STATUS_OBJECT_NAME_NOT_FOUND;
+    for (ULONG attempt = 0u; attempt < 10u; attempt++) {
+        st = OpenKernelBrokerHandle(DADA_SMMU_DEVICE_NT_PATH, &rt->TouchHandle);
+        if (NT_SUCCESS(st)) break;
+        if (st != STATUS_OBJECT_NAME_NOT_FOUND && st != STATUS_NO_SUCH_DEVICE) break;
+        LARGE_INTEGER delay;
+        delay.QuadPart = -1000000LL;
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    }
     if (!NT_SUCCESS(st)) {
         dev->SmmuStatus = st;
         return st;
