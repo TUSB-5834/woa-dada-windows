@@ -80,6 +80,7 @@ static struct {
 
     BOOLEAN VersionSent;
     BOOLEAN VersionReady;
+    BOOLEAN QrtrHelloSent;
     NTSTATUS LinkStatus;
 
     ULONG Smp2pInValid;
@@ -418,60 +419,83 @@ static NTSTATUS GlinkChanSend(GLINK_CHAN *ch, const UCHAR *data, ULONG len) {
     return STATUS_SUCCESS;
 }
 
+static VOID SendQrtrHello(ULONG dst_node) {
+    UCHAR hello[52];
+    RtlZeroMemory(hello, sizeof(hello));
+    ULONG *h = (ULONG *)hello;
+    h[0] = QRTR_PROTO_VER_1;
+    h[1] = QRTR_TYPE_HELLO;
+    h[2] = QRTR_LOCAL_NODE;
+    h[3] = QRTR_PORT_CTRL;
+    h[4] = 0u;
+    h[5] = 20u;
+    h[6] = dst_node;
+    h[7] = QRTR_PORT_CTRL;
+    h[8] = QRTR_TYPE_HELLO;
+    if (NT_SUCCESS(GlinkChanSend(&gModem.Ipcrtr, hello, sizeof(hello)))) {
+        KIRQL irql;
+        KeAcquireSpinLock(&gModem.RxLock, &irql);
+        gModem.QrtrTxPackets++;
+        KeReleaseSpinLock(&gModem.RxLock, irql);
+        gModem.QrtrHelloSent = TRUE;
+    }
+}
+
 static VOID InspectAndEnqueueQrtr(const UCHAR *pkt, ULONG len) {
     /* Track QRTR remote server table for diagnostics; forward full raw packet to service. */
-    if (len >= 32u) {
-        ULONG ver = *(const ULONG UNALIGNED *)(pkt + 0);
-        if (ver == QRTR_PROTO_VER_1) {
-            ULONG type = *(const ULONG UNALIGNED *)(pkt + 4);
-            ULONG src_node = *(const ULONG UNALIGNED *)(pkt + 8);
-            ULONG src_port = *(const ULONG UNALIGNED *)(pkt + 12);
-            ULONG confirm_rx = *(const ULONG UNALIGNED *)(pkt + 16);
-            ULONG payload_len = *(const ULONG UNALIGNED *)(pkt + 20);
-            if (payload_len <= len - 32u) {
-                const UCHAR *body = pkt + 32u;
-                if (type == QRTR_TYPE_NEW_SERVER && payload_len >= 20u) {
-                    const ULONG UNALIGNED *c = (const ULONG UNALIGNED *)body;
-                    QrtrRecordServer(c[1], c[2], c[3], c[4], TRUE);
-                } else if (type == QRTR_TYPE_DEL_SERVER && payload_len >= 20u) {
-                    const ULONG UNALIGNED *c = (const ULONG UNALIGNED *)body;
-                    QrtrRecordServer(c[1], c[2], c[3], c[4], FALSE);
-                } else if (type == QRTR_TYPE_BYE) {
-                    QrtrClearNodeServers(src_node);
-                } else if (type == QRTR_TYPE_HELLO) {
-                    /* Reply HELLO immediately so remote MPSS publishes its NEW_SERVER list. */
-                    UCHAR hello[52];
-                    RtlZeroMemory(hello, sizeof(hello));
-                    ULONG *h = (ULONG *)hello;
-                    h[0] = QRTR_PROTO_VER_1;
-                    h[1] = QRTR_TYPE_HELLO;
-                    h[2] = QRTR_LOCAL_NODE;
-                    h[3] = QRTR_PORT_CTRL;
-                    h[4] = 0u;
-                    h[5] = 20u;
-                    h[6] = src_node;
-                    h[7] = QRTR_PORT_CTRL;
-                    h[8] = QRTR_TYPE_HELLO;
-                    (VOID)GlinkChanSend(&gModem.Ipcrtr, hello, sizeof(hello));
-                }
-                if (type == QRTR_TYPE_DATA && confirm_rx != 0) {
-                    UCHAR rtx[52];
-                    RtlZeroMemory(rtx, sizeof(rtx));
-                    ULONG *h = (ULONG *)rtx;
-                    h[0] = QRTR_PROTO_VER_1;
-                    h[1] = QRTR_TYPE_RESUME_TX;
-                    h[2] = QRTR_LOCAL_NODE;
-                    h[3] = QRTR_PORT_CTRL;
-                    h[4] = 0u;
-                    h[5] = 20u;
-                    h[6] = src_node;
-                    h[7] = src_port;
-                    h[8] = QRTR_TYPE_RESUME_TX;
-                    h[9] = QRTR_LOCAL_NODE;
-                    h[10] = *(const ULONG UNALIGNED *)(pkt + 28);
-                    (VOID)GlinkChanSend(&gModem.Ipcrtr, rtx, sizeof(rtx));
-                }
-            }
+    ULONG type = 0, src_node = 0, src_port = 0, dst_port = 0, confirm_rx = 0, payload_len = 0;
+    const UCHAR *body = NULL;
+    if (len >= 32u && *(const ULONG UNALIGNED *)(pkt + 0) == QRTR_PROTO_VER_1) {
+        type = *(const ULONG UNALIGNED *)(pkt + 4);
+        src_node = *(const ULONG UNALIGNED *)(pkt + 8);
+        src_port = *(const ULONG UNALIGNED *)(pkt + 12);
+        confirm_rx = *(const ULONG UNALIGNED *)(pkt + 16);
+        payload_len = *(const ULONG UNALIGNED *)(pkt + 20);
+        dst_port = *(const ULONG UNALIGNED *)(pkt + 28);
+        if (payload_len <= len - 32u) body = pkt + 32u;
+    } else if (len >= 16u && pkt[0] == QRTR_PROTO_VER_2) {
+        ULONG opt_len = pkt[3];
+        if (16u + opt_len <= len) {
+            type = pkt[1];
+            confirm_rx = (pkt[2] & 1u) ? 1u : 0u;
+            payload_len = *(const ULONG UNALIGNED *)(pkt + 4);
+            src_node = *(const USHORT UNALIGNED *)(pkt + 8);
+            src_port = *(const USHORT UNALIGNED *)(pkt + 10);
+            dst_port = *(const USHORT UNALIGNED *)(pkt + 14);
+            if (src_port == 0xFFFFu) src_port = QRTR_PORT_CTRL;
+            if (dst_port == 0xFFFFu) dst_port = QRTR_PORT_CTRL;
+            if (payload_len <= len - 16u - opt_len) body = pkt + 16u + opt_len;
+        }
+    }
+
+    if (body) {
+        if (type == QRTR_TYPE_NEW_SERVER && payload_len >= 20u) {
+            const ULONG UNALIGNED *c = (const ULONG UNALIGNED *)body;
+            QrtrRecordServer(c[1], c[2], c[3], c[4], TRUE);
+        } else if (type == QRTR_TYPE_DEL_SERVER && payload_len >= 20u) {
+            const ULONG UNALIGNED *c = (const ULONG UNALIGNED *)body;
+            QrtrRecordServer(c[1], c[2], c[3], c[4], FALSE);
+        } else if (type == QRTR_TYPE_BYE) {
+            QrtrClearNodeServers(src_node);
+        } else if (type == QRTR_TYPE_HELLO) {
+            SendQrtrHello(src_node);
+        }
+        if (type == QRTR_TYPE_DATA && confirm_rx != 0) {
+            UCHAR rtx[52];
+            RtlZeroMemory(rtx, sizeof(rtx));
+            ULONG *h = (ULONG *)rtx;
+            h[0] = QRTR_PROTO_VER_1;
+            h[1] = QRTR_TYPE_RESUME_TX;
+            h[2] = QRTR_LOCAL_NODE;
+            h[3] = QRTR_PORT_CTRL;
+            h[4] = 0u;
+            h[5] = 20u;
+            h[6] = src_node;
+            h[7] = src_port;
+            h[8] = QRTR_TYPE_RESUME_TX;
+            h[9] = QRTR_LOCAL_NODE;
+            h[10] = dst_port;
+            (VOID)GlinkChanSend(&gModem.Ipcrtr, rtx, sizeof(rtx));
         }
     }
 
@@ -691,6 +715,14 @@ static BOOLEAN EnsureSmemAndGlinkReady(VOID) {
     UpdateSmp2pAndCrashReason();
 
     if (!gModem.Smp2pOut) {
+        /* If an earlier driver run mistakenly initialized IN item (435) as APSS->MPSS, clear its magic before MPSS boots. */
+        ULONG old_in_sz = 0;
+        PUCHAR old_in = SmemFind(DADA_MPSS_SMP2P_IN_ITEM, &old_in_sz);
+        if (old_in && old_in_sz >= 20u && !DadaMpssIsBooted() &&
+            Rd32(old_in, 0) == DADA_SMP2P_MAGIC && Rd16(old_in, 8u) == DADA_MPSS_LOCAL_PID) {
+            for (ULONG i = 0; i < min(old_in_sz, DADA_SMP2P_ITEM_SIZE); i += 4u) Wr32(old_in, i, 0u);
+            KeMemoryBarrier();
+        }
         ULONG out_sz = 0;
         gModem.Smp2pOut = SmemAlloc(DADA_MPSS_SMP2P_OUT_ITEM, DADA_SMP2P_ITEM_SIZE, &out_sz);
         if (!gModem.Smp2pOut || out_sz < 40u) {
@@ -698,7 +730,7 @@ static BOOLEAN EnsureSmemAndGlinkReady(VOID) {
             gModem.LinkStatus = STATUS_DEVICE_NOT_READY;
             return FALSE;
         }
-        if (Rd32(gModem.Smp2pOut, 0) != DADA_SMP2P_MAGIC) {
+        if (Rd32(gModem.Smp2pOut, 0) != DADA_SMP2P_MAGIC || !DadaMpssIsBooted()) {
             for (ULONG i = 0; i < DADA_SMP2P_ITEM_SIZE; i += 4u) Wr32(gModem.Smp2pOut, i, 0u);
             Wr32(gModem.Smp2pOut, 0, DADA_SMP2P_MAGIC);
             Wr16(gModem.Smp2pOut, 8u, (USHORT)DADA_MPSS_LOCAL_PID);
@@ -729,6 +761,13 @@ static BOOLEAN EnsureSmemAndGlinkReady(VOID) {
             gModem.LinkStatus = STATUS_DEVICE_NOT_READY;
             return FALSE;
         }
+        if (!DadaMpssIsBooted()) {
+            Wr32(gModem.Desc, 0u, 0u);
+            Wr32(gModem.Desc, 4u, 0u);
+            Wr32(gModem.Desc, 8u, 0u);
+            Wr32(gModem.Desc, 12u, 0u);
+            KeMemoryBarrier();
+        }
     }
     if (!gModem.VersionSent) {
         gModem.VersionSent = GlinkCmd(GLINK_CMD_VERSION, 1u, GLINK_FEATURES);
@@ -750,6 +789,9 @@ static VOID PollGlinkOnce(VOID) {
     if (!gModem.Stopping && gModem.VersionReady) {
         ChanPollOpen(&gModem.Ipcrtr);
         ChanPollOpen(&gModem.Ds);
+        if (!gModem.QrtrHelloSent && gModem.Ipcrtr.Acked && gModem.Ipcrtr.Rcid) {
+            SendQrtrHello(0xFFFFFFFFu);
+        }
     }
     for (ULONG msgs = 0; msgs < 128u; msgs++) {
         ULONG head = Rd32(gModem.Desc, 12u);
@@ -950,7 +992,15 @@ VOID DadaModemFillSnapshot(DADA_MODEM_SNAPSHOT *snap) {
 }
 
 NTSTATUS DadaModemQrtrSend(const UCHAR *data, ULONG len) {
-    NTSTATUS st = GlinkChanSend(&gModem.Ipcrtr, data, len);
+    NTSTATUS st = STATUS_DEVICE_BUSY;
+    for (ULONG tries = 0; tries < 50u; tries++) {
+        st = GlinkChanSend(&gModem.Ipcrtr, data, len);
+        if (st != STATUS_DEVICE_BUSY) break;
+        DadaModemTransportWake();
+        LARGE_INTEGER delay;
+        delay.QuadPart = -100000LL; /* 10 ms */
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    }
     if (NT_SUCCESS(st)) {
         KIRQL irql;
         KeAcquireSpinLock(&gModem.RxLock, &irql);

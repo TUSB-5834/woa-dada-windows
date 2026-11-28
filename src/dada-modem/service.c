@@ -336,7 +336,19 @@ static void run_modem_loop(int no_boot) {
         DadaRmtfsInit(&rmtfs, rinfo.PhysAddr, rinfo.BufferSize, &kRmtfsOps, &ctx);
 
         int published = 0;
+        int broadcast_sent = 0;
         while (WaitForSingleObject(gStopEvent, 0) != WAIT_OBJECT_0) {
+            if (!broadcast_sent) {
+                DADA_MODEM_SNAPSHOT snap;
+                DWORD sret = 0;
+                memset(&snap, 0, sizeof(snap));
+                if (DeviceIoControl(gDev, DADA_MODEM_SNAPSHOT_IOCTL, NULL, 0, &snap, sizeof(snap), &sret, NULL) &&
+                    snap.IpcrtrOpen) {
+                    publish_local_services(gDev, 0xFFFFFFFFu);
+                    broadcast_sent = 1;
+                    log_line("Broadcasted RMTFS(14) + PD-Mapper(64) + TQFTP(4096) on IPCRTR open");
+                }
+            }
             DADA_MODEM_RX_REQ rx_req = { 250u, 0u };
             DWORD got = 0;
             if (!DeviceIoControl(gDev, DADA_MODEM_QRTR_RX_IOCTL, &rx_req, sizeof(rx_req),
@@ -353,18 +365,21 @@ static void run_modem_loop(int no_boot) {
                 publish_local_services(gDev, pkt.SrcNode);
                 published = 1;
                 log_line("Published RMTFS(14) + PD-Mapper(64) + TQFTP(4096) to MPSS");
-                continue;
+                if (pkt.Type == DADA_QRTR_TYPE_HELLO) continue;
             }
             if (pkt.Type != DADA_QRTR_TYPE_DATA) continue;
 
             dm_u32 rlen = 0;
             if (pkt.DstPort == DADA_MODEM_PORT_RMTFS) {
                 rlen = DadaRmtfsHandleQmi(&rmtfs, pkt.Payload, pkt.Size, resp_qmi, sizeof(resp_qmi));
+                log_line(rlen ? "Served RMTFS QMI request" : "Ignored RMTFS packet");
             } else if (pkt.DstPort == DADA_MODEM_PORT_PDMAP) {
                 rlen = DadaPdMapHandleQmi(&pdmap, pkt.Payload, pkt.Size, resp_qmi, sizeof(resp_qmi));
+                log_line(rlen ? "Served PD-Mapper QMI request" : "Ignored PD-Mapper packet");
             } else if (pkt.DstPort == DADA_MODEM_PORT_TQFTP) {
                 rlen = DadaTqftpHandlePacket(&tqftp, &kTqftpOps, &ctx, pkt.SrcNode, pkt.SrcPort,
                                              pkt.Payload, pkt.Size, resp_qmi, sizeof(resp_qmi));
+                log_line(rlen ? "Served TQFTP packet" : "Ignored TQFTP packet");
             }
             if (rlen > 0) {
                 dm_u32 qlen = DadaQrtrPackV1(resp_qrtr, sizeof(resp_qrtr), DADA_QRTR_TYPE_DATA,

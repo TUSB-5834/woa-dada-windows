@@ -26,9 +26,10 @@
 #define DADA_IPCC_SIGNAL_GLINK      0u
 #define DADA_IPCC_SIGNAL_SMP2P      2u
 
+/* qcom,smem = <0x1b3 0x1ac> -> inbound=435 (0x1B3, MPSS->APSS), outbound=428 (0x1AC, APSS->MPSS) */
 #define DADA_SMP2P_MAGIC            0x504D5324u
-#define DADA_MPSS_SMP2P_OUT_ITEM    435u /* 0x1B3 */
-#define DADA_MPSS_SMP2P_IN_ITEM     428u /* 0x1AC */
+#define DADA_MPSS_SMP2P_IN_ITEM     435u /* 0x1B3 */
+#define DADA_MPSS_SMP2P_OUT_ITEM    428u /* 0x1AC */
 #define DADA_SMP2P_ITEM_SIZE        0x158u
 
 #define DADA_GLINK_DESC_ITEM        478u
