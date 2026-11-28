@@ -227,6 +227,32 @@ static void run_qmi_probe(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap) {
     puts_raw("}\n");
 }
 
+static void put_hex_bytes(const dm_u8 *buf, dm_u32 len) {
+    static const char hex[] = "0123456789abcdef";
+    puts_raw("\"");
+    for (dm_u32 i = 0; i < len; i++) {
+        char s[3] = { hex[buf[i] >> 4], hex[buf[i] & 0xFu], '\0' };
+        puts_raw(s);
+    }
+    puts_raw("\"");
+}
+
+static void print_smem_dump(const DADA_MODEM_SMEM_DUMP *d) {
+    puts_raw("{\n");
+    puts_raw("  \"partitionOff\": "); put_hex64(d->PartitionOff); puts_raw(",\n");
+    puts_raw("  \"partitionSize\": "); put_u64(d->PartitionSize); puts_raw(",\n");
+    puts_raw("  \"descLen\": "); put_u64(d->DescLen); puts_raw(",\n");
+    puts_raw("  \"descHex\": "); put_hex_bytes(d->Desc, d->DescLen < 32u ? d->DescLen : 32u); puts_raw(",\n");
+    puts_raw("  \"txLen\": "); put_u64(d->TxLen); puts_raw(",\n");
+    puts_raw("  \"txHeadHex\": "); put_hex_bytes(d->TxHead, d->TxLen < 512u ? d->TxLen : 512u); puts_raw(",\n");
+    puts_raw("  \"rxLen\": "); put_u64(d->RxLen); puts_raw(",\n");
+    puts_raw("  \"rxHeadHex\": "); put_hex_bytes(d->RxHead, d->RxLen < 512u ? d->RxLen : 512u); puts_raw(",\n");
+    puts_raw("  \"smp2pInLen\": "); put_u64(d->Smp2pInLen); puts_raw(",\n");
+    puts_raw("  \"smp2pInHex\": "); put_hex_bytes(d->Smp2pIn, d->Smp2pInLen < 128u ? d->Smp2pInLen : 128u); puts_raw(",\n");
+    puts_raw("  \"smp2pOutLen\": "); put_u64(d->Smp2pOutLen); puts_raw(",\n");
+    puts_raw("  \"smp2pOutHex\": "); put_hex_bytes(d->Smp2pOut, d->Smp2pOutLen < 128u ? d->Smp2pOutLen : 128u); puts_raw("\n}\n");
+}
+
 void mainCRTStartup(void) {
     gOut = GetStdHandle(STD_OUTPUT_HANDLE);
     LPWSTR cmd = GetCommandLineW();
@@ -239,6 +265,7 @@ void mainCRTStartup(void) {
                 if (cmd[i + 2] == L'b') mode = 1;
                 else if (cmd[i + 2] == L's' && cmd[i + 3] == L'h') mode = 2;
                 else if (cmd[i + 2] == L'p') mode = 3;
+                else if (cmd[i + 2] == L'd') mode = 5;
                 else if (cmd[i + 2] == L'a' && cmd[i + 3] == L't') {
                     mode = 4;
                     size_t j = i + 4;
@@ -288,6 +315,11 @@ void mainCRTStartup(void) {
         else rep.Data[sizeof(rep.Data) - 1] = '\0';
         puts_raw("{\"atBytes\": "); put_u64(rep.Bytes);
         puts_raw(", \"atResponse\": "); put_json_str((const char *)rep.Data); puts_raw("}\n");
+    } else if (mode == 5) {
+        static DADA_MODEM_SMEM_DUMP dump;
+        memset(&dump, 0, sizeof(dump));
+        DeviceIoControl(dev, DADA_MODEM_DUMP_SMEM_IOCTL, NULL, 0, &dump, sizeof(dump), &ret, NULL);
+        print_smem_dump(&dump);
     } else {
         static DADA_MODEM_SNAPSHOT snap;
         memset(&snap, 0, sizeof(snap));

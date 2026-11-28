@@ -38,6 +38,7 @@ typedef int64_t dm_i64;
 #define DADA_MODEM_RMTFS_WRITE_IOCTL    0x80022020u
 #define DADA_MODEM_AT_TX_IOCTL          0x80022024u
 #define DADA_MODEM_AT_RX_IOCTL          0x80022028u
+#define DADA_MODEM_DUMP_SMEM_IOCTL      0x8002202Cu
 
 typedef struct {
     dm_u32 Service;
@@ -145,5 +146,21 @@ typedef struct {
     dm_u32 Length;
     dm_u8 Data[1]; /* Followed by Length bytes total in the input buffer. */
 } DADA_MODEM_RMTFS_WRITE_REQ;
+
+typedef struct {
+    dm_u32 Size;
+    dm_u32 PartitionOff;
+    dm_u32 PartitionSize;
+    dm_u32 DescLen;
+    dm_u32 TxLen;
+    dm_u32 RxLen;
+    dm_u32 Smp2pInLen;
+    dm_u32 Smp2pOutLen;
+    dm_u8 Desc[32];
+    dm_u8 TxHead[512];
+    dm_u8 RxHead[512];
+    dm_u8 Smp2pIn[128];
+    dm_u8 Smp2pOut[128];
+} DADA_MODEM_SMEM_DUMP;
 
 #endif

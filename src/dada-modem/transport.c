@@ -602,8 +602,6 @@ static BOOLEAN ChanHandleGlink(GLINK_CHAN *ch, USHORT cmd, USHORT p1, ULONG p2, 
     if (cmd == GLINK_CMD_OPEN_ACK && p1 == ch->Cid) {
         ch->Acked = TRUE;
         ChanMaybeAdvertiseIntents(ch);
-        GlinkCmd(GLINK_CMD_RX_INTENT_REQ, (USHORT)ch->Cid,
-                 (ch->Cid == DADA_MODEM_IPCRTR_CID) ? 4096u : 512u);
         return TRUE;
     }
     if (cmd == GLINK_CMD_CLOSE_ACK && p1 == ch->Cid) {
@@ -751,6 +749,12 @@ static BOOLEAN EnsureSmemAndGlinkReady(VOID) {
 
     UpdateSmp2pAndCrashReason();
 
+    /* Never mutate SMEM or kick MPSS IPCC before MPSS is actually booted by this driver. */
+    if (!DadaMpssIsBooted()) {
+        gModem.LinkStatus = STATUS_DEVICE_NOT_READY;
+        return FALSE;
+    }
+
     if (!gModem.Smp2pOut) {
         /* If an earlier driver run mistakenly initialized IN item (435) as APSS->MPSS, clear its magic before MPSS boots. */
         ULONG old_in_sz = 0;
@@ -825,8 +829,7 @@ static VOID PollGlinkOnce(VOID) {
     if (!EnsureSmemAndGlinkReady()) return;
     if (!gModem.Stopping && gModem.VersionReady) {
         ChanPollOpen(&gModem.Ipcrtr);
-        ChanPollOpen(&gModem.Ds);
-        if (!gModem.QrtrHelloSent && gModem.Ipcrtr.Acked && gModem.Ipcrtr.Rcid) {
+        if (!gModem.QrtrHelloSent && gModem.Ipcrtr.Acked && gModem.Ipcrtr.Rcid && gModem.Ipcrtr.RemoteCount > 0) {
             SendQrtrHello(0xFFFFFFFFu);
         }
     }
@@ -860,10 +863,12 @@ static VOID PollGlinkOnce(VOID) {
 
         ULONG handled_cid = 0;
         if (cmd == GLINK_CMD_VERSION) {
-            GlinkCmd(GLINK_CMD_VERSION_ACK, p1, p2 & GLINK_FEATURES);
-            gModem.VersionReady = TRUE;
+            GlinkCmd(GLINK_CMD_VERSION_ACK, 1u, p2 & GLINK_FEATURES);
         } else if (cmd == GLINK_CMD_VERSION_ACK) {
-            gModem.VersionReady = TRUE;
+            if (p1 == 1u && (p2 & GLINK_FEATURES) == GLINK_FEATURES) {
+                gModem.VersionReady = TRUE;
+                gModem.LinkStatus = STATUS_SUCCESS;
+            }
         } else if (ChanHandleGlink(&gModem.Ipcrtr, cmd, p1, p2, tail, frame)) {
             handled_cid = DADA_MODEM_IPCRTR_CID;
         } else if (ChanHandleGlink(&gModem.Ds, cmd, p1, p2, tail, frame)) {
@@ -873,6 +878,11 @@ static VOID PollGlinkOnce(VOID) {
             GlinkCmd(GLINK_CMD_OPEN_ACK, p1, 0u);
         } else if (cmd == GLINK_CMD_CLOSE) {
             GlinkCmd(GLINK_CMD_CLOSE_ACK, p1, 0u);
+        } else if (cmd == GLINK_CMD_READ_NOTIF) {
+            KeMemoryBarrier();
+            Wr32(gModem.Desc, 8u, (tail + size) % gModem.RxLength);
+            KickIpcc(DADA_IPCC_SIGNAL_GLINK);
+            continue;
         }
 
         KeMemoryBarrier();
@@ -880,7 +890,6 @@ static VOID PollGlinkOnce(VOID) {
         if (handled_cid && (cmd == GLINK_CMD_TX_DATA || cmd == GLINK_CMD_TX_DATA_CONT) && !frame[1]) {
             GlinkCmd(GLINK_CMD_RX_DONE_REUSE, (USHORT)handled_cid, p2);
         }
-        KickIpcc(DADA_IPCC_SIGNAL_GLINK);
     }
 }
 
@@ -1026,6 +1035,45 @@ VOID DadaModemFillSnapshot(DADA_MODEM_SNAPSHOT *snap) {
     }
     RtlCopyMemory(snap->CrashReason, gModem.CrashReason, sizeof(snap->CrashReason));
     KeReleaseSpinLock(&gModem.StateLock, irql);
+}
+
+static VOID ReadSmemBytes(PUCHAR src, ULONG src_len, UCHAR *dst, ULONG cap) {
+    if (!src || !src_len) return;
+    ULONG n = min(src_len, cap);
+    for (ULONG i = 0; i < n; i++) dst[i] = READ_REGISTER_UCHAR(src + i);
+}
+
+VOID DadaModemDumpSmem(DADA_MODEM_SMEM_DUMP *dump) {
+    RtlZeroMemory(dump, sizeof(*dump));
+    dump->Size = sizeof(*dump);
+    if (!gModem.Smem) return;
+    if (!gModem.Partition) {
+        ULONG toc = DADA_SMEM_SIZE - 0x1000u;
+        if (Rd32(gModem.Smem, toc) == DADA_SMEM_TOC_MAGIC) {
+            ULONG count = Rd32(gModem.Smem, toc + 8u);
+            for (ULONG i = 0; i < count && i < 64u; i++) {
+                ULONG entry = toc + 32u + i * 48u;
+                USHORT h0 = Rd16(gModem.Smem, entry + 12u);
+                USHORT h1 = Rd16(gModem.Smem, entry + 14u);
+                if ((h0 == DADA_MPSS_LOCAL_PID && h1 == DADA_MPSS_REMOTE_PID) ||
+                    (h0 == DADA_MPSS_REMOTE_PID && h1 == DADA_MPSS_LOCAL_PID)) {
+                    gModem.Partition = Rd32(gModem.Smem, entry);
+                    gModem.PartitionSize = Rd32(gModem.Smem, entry + 4u);
+                    gModem.Cacheline = Rd32(gModem.Smem, entry + 16u);
+                }
+            }
+        }
+    }
+    dump->PartitionOff = gModem.Partition;
+    dump->PartitionSize = gModem.PartitionSize;
+    if (!gModem.Partition) return;
+    ULONG l = 0;
+    PUCHAR p;
+    p = SmemFind(DADA_GLINK_DESC_ITEM, &l); dump->DescLen = l; ReadSmemBytes(p, l, dump->Desc, sizeof(dump->Desc));
+    l = 0; p = SmemFind(DADA_GLINK_TX_ITEM, &l); dump->TxLen = l; ReadSmemBytes(p, l, dump->TxHead, sizeof(dump->TxHead));
+    l = 0; p = SmemFind(DADA_GLINK_RX_ITEM, &l); dump->RxLen = l; ReadSmemBytes(p, l, dump->RxHead, sizeof(dump->RxHead));
+    l = 0; p = SmemFind(DADA_MPSS_SMP2P_IN_ITEM, &l); dump->Smp2pInLen = l; ReadSmemBytes(p, l, dump->Smp2pIn, sizeof(dump->Smp2pIn));
+    l = 0; p = SmemFind(DADA_MPSS_SMP2P_OUT_ITEM, &l); dump->Smp2pOutLen = l; ReadSmemBytes(p, l, dump->Smp2pOut, sizeof(dump->Smp2pOut));
 }
 
 NTSTATUS DadaModemQrtrSend(const UCHAR *data, ULONG len) {

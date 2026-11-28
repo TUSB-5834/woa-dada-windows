@@ -148,6 +148,15 @@ static VOID ModemIoControl(WDFQUEUE queue, WDFREQUEST request, size_t out_len, s
         }
         break;
     }
+    case DADA_MODEM_DUMP_SMEM_IOCTL: {
+        DADA_MODEM_SMEM_DUMP *out_buf = NULL;
+        status = WdfRequestRetrieveOutputBuffer(request, sizeof(*out_buf), (PVOID *)&out_buf, NULL);
+        if (NT_SUCCESS(status)) {
+            DadaModemDumpSmem(out_buf);
+            info = sizeof(*out_buf);
+        }
+        break;
+    }
     default:
         status = STATUS_INVALID_DEVICE_REQUEST;
         break;
