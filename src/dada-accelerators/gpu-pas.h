@@ -6,4 +6,5 @@ typedef struct {
     ULONG Step, Calls, Interrupted, Sleeps, LastFunction, Incomplete;
     LONGLONG Scm, ServiceResult;
 } DADA_ZAP_RESULT;
-NTSTATUS DadaAuthenticateGpu(DADA_ZAP_RESULT *result);
+typedef NTSTATUS (*DADA_ZAP_TRACE)(HANDLE file, const DADA_ZAP_RESULT *result, NTSTATUS status);
+NTSTATUS DadaAuthenticateGpu(DADA_ZAP_RESULT *result, DADA_ZAP_TRACE trace, HANDLE file);

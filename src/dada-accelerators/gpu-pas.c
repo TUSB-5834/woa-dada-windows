@@ -98,7 +98,7 @@ static BOOLEAN ReservedCarveout(void)
     return reserved;
 }
 
-NTSTATUS DadaAuthenticateGpu(DADA_ZAP_RESULT *r)
+NTSTATUS DadaAuthenticateGpu(DADA_ZAP_RESULT *r, DADA_ZAP_TRACE trace, HANDLE file)
 {
     RtlZeroMemory(r, sizeof(*r));
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
@@ -107,7 +107,8 @@ NTSTATUS DadaAuthenticateGpu(DADA_ZAP_RESULT *r)
     r->Step = 1;
     NTSTATUS status = STATUS_DEVICE_CONFIGURATION_ERROR;
     PUCHAR meta = NULL;
-    if (!ReservedCarveout()) goto done;
+    if (!NT_SUCCESS(status = trace(file, r, STATUS_PENDING))) goto done;
+    if (!ReservedCarveout()) { status = STATUS_DEVICE_CONFIGURATION_ERROR; goto done; }
     PHYSICAL_ADDRESS low={0}, high, boundary={0};
     high.QuadPart=MAXULONG;
     meta=MmAllocateContiguousMemorySpecifyCache(PAGE_SIZE,low,high,boundary,MmNonCached);
@@ -118,12 +119,15 @@ NTSTATUS DadaAuthenticateGpu(DADA_ZAP_RESULT *r)
     RtlCopyMemory(meta,DadaZapMetadata,sizeof(DadaZapMetadata));
     KeMemoryBarrier();
     r->Step=2;
+    if (!NT_SUCCESS(status = trace(file, r, STATUS_PENDING))) goto done;
     status=Pas(PAS_INIT,0x82,MmGetPhysicalAddress(meta).QuadPart,0,r);
     if (!NT_SUCCESS(status)) goto done;
     r->Step=3;
+    if (!NT_SUCCESS(status = trace(file, r, STATUS_PENDING))) goto done;
     status=Pas(PAS_MEM,3,ZAP_BASE,PAGE_SIZE,r);
     if (!NT_SUCCESS(status)) goto done;
     r->Step=4;
+    if (!NT_SUCCESS(status = trace(file, r, STATUS_PENDING))) goto done;
     PHYSICAL_ADDRESS target = { .QuadPart=ZAP_BASE };
     PUCHAR mapped = MmMapIoSpaceEx(target,PAGE_SIZE,PAGE_READWRITE|PAGE_NOCACHE);
     if (!mapped) { status=STATUS_INSUFFICIENT_RESOURCES; goto done; }
@@ -131,9 +135,11 @@ NTSTATUS DadaAuthenticateGpu(DADA_ZAP_RESULT *r)
     KeMemoryBarrier();
     MmUnmapIoSpace(mapped,PAGE_SIZE);
     r->Step=5;
+    if (!NT_SUCCESS(status = trace(file, r, STATUS_PENDING))) goto done;
     status=Pas(PAS_AUTH,1,0,0,r);
     if (NT_SUCCESS(status)) r->Step=6;
 done:
+    trace(file, r, status);
     // A suspended SCM request can still reference its arguments. The memory
     // is intentionally retained for this boot if its completion is unknown.
     if (meta && !r->Incomplete) MmFreeContiguousMemorySpecifyCache(meta,PAGE_SIZE,MmNonCached);
