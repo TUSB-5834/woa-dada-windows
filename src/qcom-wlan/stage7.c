@@ -13,7 +13,7 @@
 
 VOID WcnStage7Fail(PWCN_JOIN J)
 {J->Failed=TRUE;}
-WCN_CONNECT_REASON WcnCheckJoinCandidate(PWCN_DEVICE Dev,const UCHAR *F,ULONG N,ULONG Frequency,LONG Rssi,const UCHAR *Name,ULONG NameLength,ULONG Auth,BOOLEAN Pmf,UCHAR Akm,BOOLEAN Hidden,PWCN_JOIN_AP Out,WCN_CANDIDATE_FACTS *Facts)
+WCN_CONNECT_REASON WcnCheckJoinCandidate(PWCN_DEVICE Dev,const UCHAR *F,ULONG N,ULONG Frequency,LONG Rssi,const UCHAR *Name,ULONG NameLength,ULONG Auth,BOOLEAN Pmf,UCHAR Akm,BOOLEAN Hidden,PWCN_JOIN_AP Out,WCN_CANDIDATE_FACTS *Facts,ULONG GroupMask)
 {
     WCN_JOIN_AP A={0};const UCHAR *Ssid=NULL,*Rsn=NULL;ULONG I,K,L,SsidLength=0,Rate,Index;BOOLEAN Wpa=FALSE,NeedHt=FALSE,NeedVht=FALSE,NeedHe=FALSE,NeedEht=FALSE;
     static const UCHAR Rates[]={2,4,11,22,12,18,24,36,48,72,96,108};
@@ -57,8 +57,9 @@ WCN_CONNECT_REASON WcnCheckJoinCandidate(PWCN_DEVICE Dev,const UCHAR *F,ULONG N,
     else{
         A.Pmf=Pmf;
         if(!Rsn)return WcnReasonRsnMissing;
-        WCN_CONNECT_REASON reason=WcnCheckRsnAkm(Rsn+2,Rsn[1],Auth,Akm,&A.Pmf,Facts);
+        WCN_CONNECT_REASON reason=WcnCheckRsnAkm(Rsn+2,Rsn[1],Auth,Akm,&A.Pmf,Facts,GroupMask);
         if(reason!=WcnReasonAccepted)return reason;
+        A.GroupTkip=(Rsn[7]==2);
     }
     A.Capability=Jle16(F+34);A.BeaconInterval=Jle16(F+32);
     if(!(A.Capability&1))return WcnReasonEssCapability;
@@ -74,7 +75,7 @@ WCN_CONNECT_REASON WcnCheckJoinCandidate(PWCN_DEVICE Dev,const UCHAR *F,ULONG N,
 
 BOOLEAN WcnJoinCandidate(PWCN_DEVICE Dev,const UCHAR *F,ULONG N,ULONG Frequency,LONG Rssi,const UCHAR *Name,ULONG NameLength,ULONG Auth,BOOLEAN Pmf,UCHAR Akm,BOOLEAN Hidden,PWCN_JOIN_AP Out)
 {
-    return WcnCheckJoinCandidate(Dev,F,N,Frequency,Rssi,Name,NameLength,Auth,Pmf,Akm,Hidden,Out,NULL)==WcnReasonAccepted;
+    return WcnCheckJoinCandidate(Dev,F,N,Frequency,Rssi,Name,NameLength,Auth,Pmf,Akm,Hidden,Out,NULL,WCN_GROUP_ALLOW_CCMP)==WcnReasonAccepted;
 }
 
 static NTSTATUS Jstart(PWCN_DEVICE Dev,PWCN_JOIN J,BOOLEAN Restart)
@@ -151,7 +152,7 @@ static NTSTATUS Jmanagement(PWCN_DEVICE Dev,PWCN_JOIN J,BOOLEAN Assoc)
         F[N++]=1;F[N++]=(UCHAR)First;RtlCopyMemory(F+N,J->Ap.Rates,First);N+=First;
         if(J->Ap.RateCount>First){ULONG More=J->Ap.RateCount-First;F[N++]=50;F[N++]=(UCHAR)More;RtlCopyMemory(F+N,J->Ap.Rates+First,More);N+=More;}}
         if(J->Ap.FtMode){ULONG L=WcnStage8FtIes(Dev,J,F+N);if(!L)return STATUS_INVALID_DEVICE_STATE;N+=L;}
-        else if(!Provisioning)N+=WcnRsnBuildCached(F+N,J->Ap.Auth,J->Ap.Pmf,J->H2e,J->Ap.HasPmkid?J->Ap.Pmkid:NULL);
+        else if(!Provisioning)N+=WcnRsnBuildCached(F+N,J->Ap.Auth,J->Ap.Pmf,J->H2e,J->Ap.HasPmkid?J->Ap.Pmkid:NULL,J->Ap.GroupTkip);
         N+=WcnPhyBuildIes(Dev,&J->Ap,F+N,FALSE);
         N+=WcnTdlsCapabilities(Dev,J,F+N);
         if(N>J->MgmtDma.Length)return STATUS_INVALID_BUFFER_SIZE;ULONG L=WcnStage8AssocIes(Dev,J,F+N,(ULONG)J->MgmtDma.Length-N);if(L==MAXULONG)return STATUS_INVALID_BUFFER_SIZE;N+=L;

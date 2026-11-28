@@ -4,7 +4,7 @@
 #include "public.h"
 
 static char buffer[16384];
-static DADA_WLAN_CONNECT_SNAPSHOT snapshot;
+static DADA_WLAN_GROUP_SNAPSHOT response;
 static unsigned used;
 static void text(const char *s) { while (*s && used < sizeof(buffer)) buffer[used++] = *s++; }
 static void number(uint32_t value)
@@ -86,59 +86,70 @@ static void evaluation(const char *name, const WCN_CONNECT_EVALUATION *e)
 }
 void mainCRTStartup(void)
 {
+    const DADA_WLAN_CONNECT_SNAPSHOT *snapshot = &response.connect;
     HANDLE device = CreateFileW(L"\\\\.\\DadaWlanDiag", GENERIC_READ,
                                FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     DWORD bytes = 0, error = 0, written;
     if (device == INVALID_HANDLE_VALUE) error = GetLastError();
     else {
         if (!DeviceIoControl(device, DADA_WLAN_SNAPSHOT_IOCTL, NULL, 0,
-                             &snapshot, sizeof(snapshot), &bytes, NULL)) error = GetLastError();
+                             &response, sizeof(response), &bytes, NULL)) error = GetLastError();
         CloseHandle(device);
     }
-    text("{\"collectorVersion\":"); number(3);
-    if (!error && ((bytes != sizeof(snapshot) && bytes != sizeof(snapshot.previous) && bytes != sizeof(snapshot.previous.base)) ||
-                   snapshot.previous.base.size != sizeof(snapshot.previous.base) || snapshot.previous.base.version != DADA_WLAN_SNAPSHOT_VERSION))
+    text("{\"collectorVersion\":"); number(4);
+    if (!error && ((bytes != sizeof(response) && bytes != sizeof(*snapshot) && bytes != sizeof(snapshot->previous) && bytes != sizeof(snapshot->previous.base)) ||
+                   snapshot->previous.base.size != sizeof(snapshot->previous.base) || snapshot->previous.base.version != DADA_WLAN_SNAPSHOT_VERSION))
         error = ERROR_INVALID_DATA;
     field("error", error);
     if (!error) {
-        field("stage", snapshot.previous.base.stage);
-        field("lastStatus", snapshot.previous.base.last_status);
-        field("interrupts", snapshot.previous.base.interrupts);
-        field("workerTicks", snapshot.previous.base.worker_ticks);
-        field("mhiReady", snapshot.previous.base.mhi_ready);
-        field("missionMode", snapshot.previous.base.mission_mode);
-        field("executionEnvironment", snapshot.previous.base.execution_environment);
-        field("systemError", snapshot.previous.base.system_error);
-        field("qmiStep", snapshot.previous.base.qmi_step);
-        field("qmiFailed", snapshot.previous.base.qmi_failed);
-        field("boardId", snapshot.previous.base.board_id);
-        field("wmiReady", snapshot.previous.base.wmi_ready);
-        field("scanState", snapshot.previous.base.scan_state);
-        field("apCount", snapshot.previous.base.ap_count);
-        field("runtimeReady", snapshot.previous.base.runtime_ready);
-        field("runtimeErrors", snapshot.previous.base.runtime_errors);
-        field("joinState", snapshot.previous.base.join_state);
-        field("joinFailed", snapshot.previous.base.join_failed);
-        field("dmaGuardReason", snapshot.previous.base.dma_guard_reason);
-        field("qmiMessage", snapshot.previous.base.qmi_message);
-        field("qmiResult", snapshot.previous.base.qmi_result);
-        field("qmiError", snapshot.previous.base.qmi_error);
-        field("smmuGuardReason", snapshot.previous.base.smmu.dma_guard_reason);
-        field("ufsDmaPath", snapshot.previous.base.smmu.stream[0].dma_path);
-        field("ufsSctlr", snapshot.previous.base.smmu.stream[0].sctlr);
-        if (bytes >= sizeof(snapshot.previous)) {
-            field("scanRequests", snapshot.previous.scan.scan_requests);
-            field("scanLiveRequests", snapshot.previous.scan.scan_live_requests);
-            field("scanLiveBatches", snapshot.previous.scan.scan_live_batches);
-            field("scanFirstLiveMs", snapshot.previous.scan.scan_first_live_ms);
-            field("connectRequests", snapshot.previous.scan.connect_requests);
-            field("connectDeferred", snapshot.previous.scan.connect_deferred);
-            field("connectEvaluated", snapshot.previous.scan.connect_evaluated);
-            field("connectStatus", snapshot.previous.scan.connect_status);
+        field("stage", snapshot->previous.base.stage);
+        field("lastStatus", snapshot->previous.base.last_status);
+        field("interrupts", snapshot->previous.base.interrupts);
+        field("workerTicks", snapshot->previous.base.worker_ticks);
+        field("mhiReady", snapshot->previous.base.mhi_ready);
+        field("missionMode", snapshot->previous.base.mission_mode);
+        field("executionEnvironment", snapshot->previous.base.execution_environment);
+        field("systemError", snapshot->previous.base.system_error);
+        field("qmiStep", snapshot->previous.base.qmi_step);
+        field("qmiFailed", snapshot->previous.base.qmi_failed);
+        field("boardId", snapshot->previous.base.board_id);
+        field("wmiReady", snapshot->previous.base.wmi_ready);
+        field("scanState", snapshot->previous.base.scan_state);
+        field("apCount", snapshot->previous.base.ap_count);
+        field("runtimeReady", snapshot->previous.base.runtime_ready);
+        field("runtimeErrors", snapshot->previous.base.runtime_errors);
+        field("joinState", snapshot->previous.base.join_state);
+        field("joinFailed", snapshot->previous.base.join_failed);
+        field("dmaGuardReason", snapshot->previous.base.dma_guard_reason);
+        field("qmiMessage", snapshot->previous.base.qmi_message);
+        field("qmiResult", snapshot->previous.base.qmi_result);
+        field("qmiError", snapshot->previous.base.qmi_error);
+        field("smmuGuardReason", snapshot->previous.base.smmu.dma_guard_reason);
+        field("ufsDmaPath", snapshot->previous.base.smmu.stream[0].dma_path);
+        field("ufsSctlr", snapshot->previous.base.smmu.stream[0].sctlr);
+        if (bytes >= sizeof(snapshot->previous)) {
+            field("scanRequests", snapshot->previous.scan.scan_requests);
+            field("scanLiveRequests", snapshot->previous.scan.scan_live_requests);
+            field("scanLiveBatches", snapshot->previous.scan.scan_live_batches);
+            field("scanFirstLiveMs", snapshot->previous.scan.scan_first_live_ms);
+            field("connectRequests", snapshot->previous.scan.connect_requests);
+            field("connectDeferred", snapshot->previous.scan.connect_deferred);
+            field("connectEvaluated", snapshot->previous.scan.connect_evaluated);
+            field("connectStatus", snapshot->previous.scan.connect_status);
         }
-        if (bytes == sizeof(snapshot)) {
-            evaluation("lastConnect", &snapshot.last);
-            evaluation("lastFailedConnect", &snapshot.last_failed);
+        if (bytes >= sizeof(*snapshot)) {
+            evaluation("lastConnect", &snapshot->last);
+            evaluation("lastFailedConnect", &snapshot->last_failed);
+        }
+        if (bytes == sizeof(response)) {
+            field("tkipSelected", response.tkip_selected);
+            field("tkipKeysParsed", response.tkip_keys_parsed);
+            field("tkipKeysSent", response.tkip_keys_sent);
+            field("tkipKeysReady", response.tkip_keys_ready);
+            field("tkipRx", response.tkip_rx);
+            field("tkipMicFailures", response.tkip_mic_failures);
+            field("stationGroupTkip", response.station_group_tkip);
+            field("stationAuthorized", response.station_authorized);
         }
     }
     text("}\r\n");

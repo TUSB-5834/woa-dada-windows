@@ -20,6 +20,7 @@
 #include <ntstrsafe.h>
 #include <wdf.h>
 #include "connect-reason.h"
+#include "station-key.h"
 #ifdef DADA_WLAN
 #include "../dada-wlan/public.h"
 #endif
@@ -443,7 +444,7 @@ typedef struct _WCN_JOIN_AP {
     ULONG Frequency, ChannelFlags, Power, Gain;
     USHORT Capability, BeaconInterval;
     LONG Rssi;
-    BOOLEAN Valid, Pmf, H2eOnly, Qos, Ht, Vht, Sgi;
+    BOOLEAN Valid, Pmf, GroupTkip, H2eOnly, Qos, Ht, Vht, Sgi;
     UCHAR Nss, Width, HtRateCount, HtRates[16], HtCap[26], VhtCap[12], Edca[16];
     ULONG Auth, CenterFrequency, PhyMode, RateKbps;
     BOOLEAN He,Eht,Dfs;UCHAR HeLength,EhtLength,HeCap[64],EhtCap[96];
@@ -457,8 +458,8 @@ typedef struct _WCN_BA {
     LONGLONG At;
 } WCN_BA;
 typedef struct _WCN_IGTK {UCHAR Key[16],Previous[16];ULONG64 Pn;BOOLEAN Valid,Known,PreviousKnown;} WCN_IGTK;
-typedef struct _WCN_CIPHER_KEY {UCHAR Key[16],Previous[16];ULONG64 Floor;BOOLEAN Known,PreviousKnown,Installed;} WCN_CIPHER_KEY;
-typedef struct _WCN_KEY_UPDATE {UCHAR Slot,Key[16],Rsc[6],Tid;BOOLEAN Delete,Sent,Ack,ReoSent,ResetPn;LONGLONG At;} WCN_KEY_UPDATE;
+typedef struct _WCN_CIPHER_KEY {UCHAR Key[WCN_TKIP_KEY_BYTES],Previous[16];ULONG64 Floor;BOOLEAN Known,PreviousKnown,Installed,Tkip;} WCN_CIPHER_KEY;
+typedef struct _WCN_KEY_UPDATE {UCHAR Slot,Key[WCN_TKIP_KEY_BYTES],Rsc[6],Tid;BOOLEAN Delete,Sent,Ack,ReoSent,ResetPn,Tkip;LONGLONG At;} WCN_KEY_UPDATE;
 typedef struct _WCN_RUNTIME {
     BOOLEAN Ready,ReoPending,ReoDone;USHORT ReoCmd,ReoTid,ReoTag;
     ULONG RuntimeErrors,ReoStatus,ReoOwner;ULONG64 ReoBase;
@@ -496,6 +497,7 @@ typedef struct _WCN_DEVICE {
     WDFDEVICE DadaDiag;
     DADA_WLAN_SCAN_TELEMETRY DadaWlanScan;
     KSPIN_LOCK DadaConnectLock;
+    volatile LONG DadaTkipSelected,DadaTkipKeysParsed,DadaTkipKeysSent,DadaTkipKeysReady,DadaTkipRx,DadaTkipMicFailures;
     WCN_CONNECT_EVALUATION DadaConnectLast, DadaConnectFailed;
     DSS_SNAPSHOT DadaSmmu;
     UCHAR DadaFactoryMac[6];
@@ -689,7 +691,7 @@ VOID WcnStage7Htt(PWCN_DEVICE Dev,const UCHAR *Payload,ULONG Length);
 BOOLEAN WcnStage7DataIdle(PWCN_DEVICE Dev,PWCN_JOIN J);
 
 VOID WcnCapabilitiesEvent(PWCN_DEVICE Dev,ULONG Event,const UCHAR *Data,ULONG Length);
-WCN_CONNECT_REASON WcnCheckJoinCandidate(PWCN_DEVICE Dev,const UCHAR *Frame,ULONG Length,ULONG Frequency,LONG Rssi,const UCHAR *Ssid,ULONG SsidLength,ULONG Auth,BOOLEAN Pmf,UCHAR Akm,BOOLEAN Hidden,PWCN_JOIN_AP Out,WCN_CANDIDATE_FACTS *Facts);
+WCN_CONNECT_REASON WcnCheckJoinCandidate(PWCN_DEVICE Dev,const UCHAR *Frame,ULONG Length,ULONG Frequency,LONG Rssi,const UCHAR *Ssid,ULONG SsidLength,ULONG Auth,BOOLEAN Pmf,UCHAR Akm,BOOLEAN Hidden,PWCN_JOIN_AP Out,WCN_CANDIDATE_FACTS *Facts,ULONG GroupMask);
 BOOLEAN WcnJoinCandidate(PWCN_DEVICE Dev,const UCHAR *Frame,ULONG Length,ULONG Frequency,LONG Rssi,const UCHAR *Ssid,ULONG SsidLength,ULONG Auth,BOOLEAN Pmf,UCHAR Akm,BOOLEAN Hidden,PWCN_JOIN_AP Out);
 
 struct wmi_peer_assoc_complete_cmd;

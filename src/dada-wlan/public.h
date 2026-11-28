@@ -29,13 +29,21 @@ typedef struct {
     DADA_WLAN_EXTENDED_SNAPSHOT previous;
     WCN_CONNECT_EVALUATION last, last_failed;
 } DADA_WLAN_CONNECT_SNAPSHOT;
+
+typedef struct {
+    DADA_WLAN_CONNECT_SNAPSHOT connect;
+    uint32_t tkip_selected, tkip_keys_parsed, tkip_keys_sent, tkip_keys_ready;
+    uint32_t tkip_rx, tkip_mic_failures, station_group_tkip, station_authorized;
+} DADA_WLAN_GROUP_SNAPSHOT;
 #ifdef __cplusplus
 static_assert(sizeof(DADA_WLAN_SNAPSHOT) == 232, "WLAN diagnostic ABI changed");
 static_assert(sizeof(DADA_WLAN_EXTENDED_SNAPSHOT) == 264, "Extended WLAN diagnostic ABI changed");
 static_assert(sizeof(DADA_WLAN_CONNECT_SNAPSHOT) == 1320, "Connect snapshot ABI changed");
+static_assert(sizeof(DADA_WLAN_GROUP_SNAPSHOT) == 1352, "Group key snapshot ABI changed");
 #else
 _Static_assert(sizeof(DADA_WLAN_SNAPSHOT) == 232, "WLAN diagnostic ABI changed");
 _Static_assert(sizeof(DADA_WLAN_EXTENDED_SNAPSHOT) == 264, "Extended WLAN diagnostic ABI changed");
 _Static_assert(sizeof(DADA_WLAN_CONNECT_SNAPSHOT) == 1320, "Connect snapshot ABI changed");
+_Static_assert(sizeof(DADA_WLAN_GROUP_SNAPSHOT) == 1352, "Group key snapshot ABI changed");
 #endif
 #endif

@@ -13,7 +13,7 @@ extern "C" {
 #define S8_RX_FRAMES 1024u
 struct S8_FRAME { ULONG Length; UCHAR Bytes[1536]; };
 struct S8_BSS { ULONG Length,Frequency,ScanId,ProbeLength,ProbeScanId; LONG Rssi; BOOLEAN PrimarySample,ScanReported; LONGLONG At,SignalAt,ProbeAt,ScanDiscoveredAt; UCHAR Bytes[2048],Probe[2048]; };
-struct S8_KEY { BOOLEAN Group,Sent,Management; UCHAR Index,Bytes[16],Rsc[6]; };
+struct S8_KEY { BOOLEAN Group,Sent,Management,Tkip; UCHAR Index,Bytes[WCN_TKIP_KEY_BYTES],Rsc[6]; };
 struct S8_FT {BOOLEAN Enabled,Reassoc,AwaitOs,Ready;UCHAR Mde[5],Request[512],AssocIes[512];ULONG RequestLength,AssocLength,Attempts;LONGLONG At;};
 struct S8 {
     PWCN_DEVICE D;PWCN_JOIN J;BOOLEAN Secondary,Limited;ULONG SecondaryBand; BOOLEAN HotspotRole,P2pRole,WpsEnabled,Provisioning;UCHAR Mac[6]; KSPIN_LOCK Lock; TLV_CONTEXT Tlv; KEVENT ReadyEvent;

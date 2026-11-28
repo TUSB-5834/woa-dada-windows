@@ -111,10 +111,14 @@ static NTSTATUS S8Caps(S8 *S)
         {DOT11_AUTH_ALGO_RSNA_PSK,DOT11_CIPHER_ALGO_BIP},{DOT11_AUTH_ALGO_RSNA,DOT11_CIPHER_ALGO_BIP},
         {DOT11_AUTH_ALGO_WPA3_SAE,DOT11_CIPHER_ALGO_BIP},{DOT11_AUTH_ALGO_WPA3_ENT,DOT11_CIPHER_ALGO_BIP},{DOT11_AUTH_ALGO_OWE,DOT11_CIPHER_ALGO_BIP}};
     C.MFPCapable=S->PmfAvailable;C.NumSupportedUnicastAlgorithms=C.NumSupportedMulticastDataAlgorithms=S->PmfAvailable?ARRAYSIZE(Pairs):4;
-    C.UnicastAlgorithmsList=C.MulticastDataAlgorithmsList=Pairs;
+    C.UnicastAlgorithmsList=Pairs;
+    DOT11_AUTH_CIPHER_PAIR multicast[ARRAYSIZE(Pairs)+1];
+    RtlCopyMemory(multicast,Pairs,C.NumSupportedUnicastAlgorithms*sizeof(Pairs[0]));
+    multicast[C.NumSupportedMulticastDataAlgorithms++]={DOT11_AUTH_ALGO_RSNA_PSK,DOT11_CIPHER_ALGO_TKIP};
+    C.MulticastDataAlgorithmsList=multicast;
     if(S->PmfAvailable){C.NumSupportedMulticastMgmtAlgorithms=ARRAYSIZE(Mgmt);C.MulticastMgmtAlgorithmsList=Mgmt;}
     // WCN uses Open/WEP as an EAP-WSC enrollment placeholder. Only explicit WPS
-    // IEs admit it; no WEP keys/data or TKIP are implemented or accepted.
+    // IEs admit it; WEP data keys are not supported.
     WIFI_STA_BANDS_COMBINATION Dual={};Dual.NumStaBands=2;Dual.BandIDs[0]=WDI_BAND_ID_2400;Dual.BandIDs[1]=WDI_BAND_ID_5000;C.NumSecondaryStaBandCombinations=1;C.SecondaryStaBandsCombinations=&Dual;
     St=WifiDeviceSetStationCapabilities(S->D->Device,&C);if(!NT_SUCCESS(St))return St;
     St=HotspotCapabilities(S->D);if(!NT_SUCCESS(St))return St;
@@ -362,7 +366,9 @@ static NTSTATUS S8Association(S8 *S)
     if(J->Ap.Auth==WCN_AUTH_OPEN&&!J->Authorized&&!S->Provisioning){NTSTATUS St=S8Authorize(S);if(!NT_SUCCESS(St))return St;}
     WDI_ASSOCIATION_RESULT_CONTAINER A;RtlCopyMemory(A.BSSID.Address,J->Ap.Bssid,6);
     auto P=&A.AssociationResultParameters;P->AssociationStatus=WDI_ASSOC_STATUS_SUCCESS;P->ReAssociation=J->Reassociate;P->AuthAlgorithm=(WDI_AUTH_ALGORITHM)J->Ap.Auth;
-    P->UnicastCipherAlgorithm=P->MulticastDataCipherAlgorithm=(WDI_CIPHER_ALGORITHM)(S->Provisioning?S->ProvisioningCipher:J->Ap.Auth==WCN_AUTH_OPEN?WDI_CIPHER_ALGO_NONE:WDI_CIPHER_ALGO_CCMP);P->MulticastMgmtCipherAlgorithm=J->Ap.Pmf?WDI_CIPHER_ALGO_BIP:WDI_CIPHER_ALGO_NONE;P->BandID=WcnIs2g(J->Ap.Frequency)?WDI_BAND_ID_2400:WDI_BAND_ID_5000;P->PortAuthorized=J->Authorized;P->WMMQoSEnabled=J->Ap.Qos;
+    P->UnicastCipherAlgorithm=(WDI_CIPHER_ALGORITHM)(S->Provisioning?S->ProvisioningCipher:J->Ap.Auth==WCN_AUTH_OPEN?WDI_CIPHER_ALGO_NONE:WDI_CIPHER_ALGO_CCMP);
+    P->MulticastDataCipherAlgorithm=J->Ap.GroupTkip?WDI_CIPHER_ALGO_TKIP:P->UnicastCipherAlgorithm;
+    P->MulticastMgmtCipherAlgorithm=J->Ap.Pmf?WDI_CIPHER_ALGO_BIP:WDI_CIPHER_ALGO_NONE;P->BandID=WcnIs2g(J->Ap.Frequency)?WDI_BAND_ID_2400:WDI_BAND_ID_5000;P->PortAuthorized=J->Authorized;P->WMMQoSEnabled=J->Ap.Qos;
     A.Optional.AssociationRequestFrame_IsPresent=A.Optional.AssociationResponseFrame_IsPresent=TRUE;
     A.AssociationRequestFrame.SimpleAssign(S->AssocRequest+24,S->AssocRequestSize-24);A.AssociationResponseFrame.SimpleAssign(S->AssocResponse+24,S->AssocResponseSize-24);
     if(S->AuthResponseSize>=30){A.Optional.AuthenticationResponseFrame_IsPresent=TRUE;A.AuthenticationResponseFrame.SimpleAssign(S->AuthResponse+24,S->AuthResponseSize-24);}
@@ -541,6 +547,10 @@ static NTSTATUS S8Connect(S8 *S,const WDI_MESSAGE_HEADER &H,const UCHAR *P,ULONG
         ULONG Auth=Q->AuthenticationAlgorithms.ElementCount==1?(ULONG)Q->AuthenticationAlgorithms.pElements[0]:0;
         BOOLEAN Pmf=Q->ConnectionSettings.MFPEnabled;ULONG Cipher=Auth==WCN_AUTH_OPEN?WDI_CIPHER_ALGO_NONE:WDI_CIPHER_ALGO_CCMP;
         if(!S->P2pRole&&Auth==WCN_AUTH_OPEN&&S8CipherAllowed(Q->UnicastCipherAlgorithms,WDI_CIPHER_ALGO_WEP)&&S8CipherAllowed(Q->MulticastCipherAlgorithms,WDI_CIPHER_ALGO_WEP))Cipher=WDI_CIPHER_ALGO_WEP;
+        ULONG groupMask=0;
+        if(S8CipherAllowed(Q->MulticastCipherAlgorithms,Cipher))groupMask=WCN_GROUP_ALLOW_CCMP;
+        if(!S->P2pRole&&Auth==WCN_AUTH_PSK&&S8CipherAllowed(Q->MulticastCipherAlgorithms,WDI_CIPHER_ALGO_TKIP))
+            groupMask|=WCN_GROUP_ALLOW_TKIP;
         if(Trace)Trace->cipher=Cipher;
         WCN_CONNECT_REASON gate=WcnReasonAccepted;
         if(!Name->ElementCount||Name->ElementCount>32)gate=WcnReasonSsidLength;
@@ -549,7 +559,7 @@ static NTSTATUS S8Connect(S8 *S,const WDI_MESSAGE_HEADER &H,const UCHAR *P,ULONG
         else if(Pmf&&!S->PmfAvailable)gate=WcnReasonPmfUnavailable;
         else if(WcnAuthNeedsPmf(Auth)&&!Pmf)gate=WcnReasonPmfRequired;
         else if(!S8CipherAllowed(Q->UnicastCipherAlgorithms,Cipher))gate=WcnReasonUnicastCipher;
-        else if(!S8CipherAllowed(Q->MulticastCipherAlgorithms,Cipher))gate=WcnReasonMulticastCipher;
+        else if(!groupMask)gate=WcnReasonMulticastCipher;
         else if(Roam&&(Name->ElementCount!=S->J->SsidLength||!Jeq(Name->pElements,S->J->Ssid,Name->ElementCount)||Auth!=S->J->Ap.Auth||Pmf!=S->J->Ap.Pmf))gate=WcnReasonRoamParameters;
         else if(Auth==WCN_AUTH_OWE&&!WcnOweDhGroup(S->OweDh,S->OweDhLength))gate=WcnReasonOweGroup;
         S->ConnectBssSize=0;
@@ -603,12 +613,14 @@ static NTSTATUS S8Connect(S8 *S,const WDI_MESSAGE_HEADER &H,const UCHAR *P,ULONG
                 CandidateWps=Info==1&&(Type==1||Type==2)&&(Auth==WCN_AUTH_OPEN||Auth==WCN_AUTH_PSK);
                 // MFPEnabled permits PMF advertisement; WCN Open/WEP enrollment has no RSN/PMF.
                 if((Cipher==WDI_CIPHER_ALGO_WEP&&!CandidateWps)||(Info==1&&(!CandidateWps||Roam||(Pmf&&Cipher!=WDI_CIPHER_ALGO_WEP)))){Reject(WcnReasonWpsPolicy);continue;}}
+            if(CandidateWps&&!(groupMask&WCN_GROUP_ALLOW_CCMP)){Reject(WcnReasonMulticastCipher);continue;}
             WCN_JOIN_AP Candidate;UCHAR Akm,Mode;
             if(!S8FtCandidate(S,*B,F,Length,Auth,&Akm,&Mode)){Reject(WcnReasonFtParameters);continue;}
             if(S->DisabledBands&(WcnIs2g(Frequency)?1u:2u)){Reject(WcnReasonBandDisabled);continue;}
             auto check=[&](ULONG auth,BOOLEAN pmf,UCHAR akm){
                 return WcnCheckJoinCandidate(S->D,F,Length,Frequency,Rssi,Name->pElements,Name->ElementCount,
-                    auth,pmf,akm,Q->ConnectionSettings.HiddenNetwork,&Candidate,Trace?&facts:nullptr);
+                    auth,pmf,akm,Q->ConnectionSettings.HiddenNetwork,&Candidate,Trace?&facts:nullptr,
+                    CandidateWps?(groupMask&WCN_GROUP_ALLOW_CCMP):groupMask);
             };
             WCN_CONNECT_REASON result=check(CandidateWps?WCN_AUTH_PSK:Auth,CandidateWps?FALSE:Pmf,CandidateWps?2:Akm);
             if(result!=WcnReasonAccepted&&CandidateWps&&!S->P2pRole){
@@ -631,6 +643,9 @@ static NTSTATUS S8Connect(S8 *S,const WDI_MESSAGE_HEADER &H,const UCHAR *P,ULONG
             if(S->P2pRole){if(Roam){Gate(WcnReasonP2pRoam);Cleanup();return STATUS_NOT_SUPPORTED;}St=P2pConnectIes(S,Q->AssociationRequestVendorIE,SelectedEntry->Optional.AssociationRequestVendorIE_IsPresent?&SelectedEntry->AssociationRequestVendorIE:nullptr,Wps);if(!NT_SUCCESS(St)){Gate(WcnReasonP2pConnectIes);Cleanup();return St;}}
             St=S8FtPrepare(S,*SelectedEntry,Selected);if(!NT_SUCCESS(St)){Gate(WcnReasonFtPrepare);Cleanup();return St;}
             if(!S->P2pRole){RtlZeroMemory(S->AssocVendor,sizeof(S->AssocVendor));S->AssocVendorLength=SelectedExtraLength;if(SelectedExtraLength)RtlCopyMemory(S->AssocVendor,SelectedExtra,SelectedExtraLength);}
+#ifdef DADA_WLAN
+            if(S->D->Stage8==S&&Selected.GroupTkip)InterlockedIncrement(&S->D->DadaTkipSelected);
+#endif
             if(Roam){S->RoamAp=Selected;S->RoamHeader=H;S->RoamPending=TRUE;S8ResetSession(S);St=STATUS_SUCCESS;Cleanup();return St;}
             S->J->PeerSeenAt=0;S->J->TxMcs=S->J->RxMcs=MAXULONG;S->J->Ap=Selected;S->Provisioning=SelectedWps;S->ProvisioningCipher=SelectedWps?Cipher:0;S->J->SsidLength=(UCHAR)Name->ElementCount;
             RtlZeroMemory(S->J->Ssid,32);RtlCopyMemory(S->J->Ssid,Name->pElements,Name->ElementCount);
