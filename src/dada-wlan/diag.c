@@ -92,6 +92,7 @@ VOID DadaWlanDiagCleanup(WDFOBJECT object)
 
 NTSTATUS DadaWlanDiagCreate(WDFDRIVER driver, WDFDEVICE target)
 {
+    KeInitializeSpinLock(&WcnGetDevice(target)->DadaConnectLock);
     DadaWlanReadFactoryMac(driver, WcnGetDevice(target));
     DECLARE_CONST_UNICODE_STRING(security, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
     DECLARE_CONST_UNICODE_STRING(name, L"\\Device\\DadaWlanDiag");
@@ -127,8 +128,9 @@ VOID DadaWlanSnapshot(WDFQUEUE queue, WDFREQUEST request, size_t output, size_t 
         WdfRequestComplete(request, STATUS_INVALID_DEVICE_REQUEST); return;
     }
     DADA_WLAN_SNAPSHOT *s;
-    // Existing collectors request the original 232-byte snapshot.
-    size_t size = output >= sizeof(DADA_WLAN_EXTENDED_SNAPSHOT) ? sizeof(DADA_WLAN_EXTENDED_SNAPSHOT) : sizeof(*s);
+    size_t size = sizeof(*s);
+    if (output >= sizeof(DADA_WLAN_CONNECT_SNAPSHOT)) size = sizeof(DADA_WLAN_CONNECT_SNAPSHOT);
+    else if (output >= sizeof(DADA_WLAN_EXTENDED_SNAPSHOT)) size = sizeof(DADA_WLAN_EXTENDED_SNAPSHOT);
     NTSTATUS status = WdfRequestRetrieveOutputBuffer(request, size, (PVOID *)&s, NULL);
     if (NT_SUCCESS(status)) {
         PWCN_DEVICE d = WcnGetDevice(DadaWlanDiagContext(WdfIoQueueGetDevice(queue))->target);
@@ -143,8 +145,17 @@ VOID DadaWlanSnapshot(WDFQUEUE queue, WDFREQUEST request, size_t output, size_t 
         s->join_state = d->Join.State; s->join_failed = d->Join.Failed;
         s->dma_guard_reason = d->DadaDmaGuardReason; s->smmu = d->DadaSmmu;
         s->qmi_message = d->DadaQmiMsg; s->qmi_result = d->DadaQmiResult; s->qmi_error = d->DadaQmiError;
-        if (size == sizeof(DADA_WLAN_EXTENDED_SNAPSHOT))
+        if (size >= sizeof(DADA_WLAN_EXTENDED_SNAPSHOT)) {
+            KIRQL irql;
+            KeAcquireSpinLock(&d->DadaConnectLock, &irql);
             ((DADA_WLAN_EXTENDED_SNAPSHOT *)s)->scan = d->DadaWlanScan;
+            if (size == sizeof(DADA_WLAN_CONNECT_SNAPSHOT)) {
+                DADA_WLAN_CONNECT_SNAPSHOT *full = (DADA_WLAN_CONNECT_SNAPSHOT *)s;
+                full->last = d->DadaConnectLast;
+                full->last_failed = d->DadaConnectFailed;
+            }
+            KeReleaseSpinLock(&d->DadaConnectLock, irql);
+        }
         WdfRequestSetInformation(request, size);
     }
     WdfRequestComplete(request, status);

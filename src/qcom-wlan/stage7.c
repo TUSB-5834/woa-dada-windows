@@ -13,46 +13,68 @@
 
 VOID WcnStage7Fail(PWCN_JOIN J)
 {J->Failed=TRUE;}
-BOOLEAN WcnJoinCandidate(PWCN_DEVICE Dev,const UCHAR *F,ULONG N,ULONG Frequency,LONG Rssi,const UCHAR *Name,ULONG NameLength,ULONG Auth,BOOLEAN Pmf,UCHAR Akm,BOOLEAN Hidden,PWCN_JOIN_AP Out)
+WCN_CONNECT_REASON WcnCheckJoinCandidate(PWCN_DEVICE Dev,const UCHAR *F,ULONG N,ULONG Frequency,LONG Rssi,const UCHAR *Name,ULONG NameLength,ULONG Auth,BOOLEAN Pmf,UCHAR Akm,BOOLEAN Hidden,PWCN_JOIN_AP Out,WCN_CANDIDATE_FACTS *Facts)
 {
     WCN_JOIN_AP A={0};const UCHAR *Ssid=NULL,*Rsn=NULL;ULONG I,K,L,SsidLength=0,Rate,Index;BOOLEAN Wpa=FALSE,NeedHt=FALSE,NeedVht=FALSE,NeedHe=FALSE,NeedEht=FALSE;
     static const UCHAR Rates[]={2,4,11,22,12,18,24,36,48,72,96,108};
-    if(!NameLength||NameLength>32||N<36||Rssi>0||Rssi< -127||((F[0]&0xfc)!=0x80&&(F[0]&0xfc)!=0x50))return FALSE;
+    if(!NameLength||NameLength>32||N<36||Rssi>0||Rssi< -127||((F[0]&0xfc)!=0x80&&(F[0]&0xfc)!=0x50))return WcnReasonFrameHeader;
     A.Frequency=WcnPrimaryFrequency(F,N,Frequency);
-    if(!WcnConnectFrequency(A.Frequency))return FALSE;
-    if(!WcnIs2g(A.Frequency)&&WcnIs2g(Frequency))return FALSE;
+    if(Facts)Facts->frequency=A.Frequency;
+    if(!WcnConnectFrequency(A.Frequency))return WcnReasonFrequency;
+    if(!WcnIs2g(A.Frequency)&&WcnIs2g(Frequency))return WcnReasonFrequencyBand;
     for(I=0;I<Dev->Scan.ChannelCount;I++)if(Dev->Scan.Channel[I].Frequency==A.Frequency)break;
-    if(I==Dev->Scan.ChannelCount)return FALSE;
+    if(I==Dev->Scan.ChannelCount)return WcnReasonChannelMissing;
     A.ChannelFlags=Dev->Scan.Channel[I].Flags;A.Power=Dev->Scan.Channel[I].Power;A.Gain=Dev->Scan.Channel[I].Gain;
-    if(A.ChannelFlags&(1u|2u|64u|(1u<<11)))return FALSE;
+    if(Facts)Facts->channel_flags=A.ChannelFlags;
+    if(A.ChannelFlags&(1u|2u|64u|(1u<<11)))return WcnReasonChannelFlags;
     for(I=36;I<N;I+=L+2){
-        if(N-I<2)return FALSE;L=F[I+1];if(L>N-I-2)return FALSE;
-        if(F[I]==0){if(Ssid||L>32)return FALSE;Ssid=F+I+2;SsidLength=L;}
+        if(N-I<2)return WcnReasonIeLength;L=F[I+1];if(L>N-I-2)return WcnReasonIeLength;
+        if(F[I]==0){if(Ssid||L>32)return WcnReasonSsidIe;Ssid=F+I+2;SsidLength=L;}
         if(F[I]==221&&L>=4&&Jeq(F+I+2,(const UCHAR*)"\x00\x50\xf2\x01",4))Wpa=TRUE;
         if(F[I]==127&&L>=5){A.TdlsProhibited=(F[I+6]&64)!=0;A.TdlsSwitchProhibited=(F[I+6]&128)!=0;}
-        if(F[I]==48){if(Rsn)return FALSE;Rsn=F+I;}
+        if(F[I]==48){if(Rsn)return WcnReasonDuplicateRsn;Rsn=F+I;}
         if(F[I]==1||F[I]==50){
-            if(!L||L>16)return FALSE;
+            if(!L||L>16)return WcnReasonRateIe;
             for(K=0;K<L;K++){
                 Rate=F[I+2+K]&127;
                 if(Rate==123&&(F[I+2+K]&128)&&Auth==WCN_AUTH_SAE){A.H2eOnly=TRUE;continue;}
                 if(F[I+2+K]&128){if(Rate==127){NeedHt=TRUE;continue;}if(Rate==126){NeedVht=TRUE;continue;}if(Rate==122){NeedHe=TRUE;continue;}if(Rate==121){NeedEht=TRUE;continue;}}
                 for(Index=WcnIs2g(A.Frequency)?0:4;Index<sizeof(Rates);Index++)if(Rate==Rates[Index])break;
-                if(Index==sizeof(Rates)){if(F[I+2+K]&128)return FALSE;continue;}
+                if(Index==sizeof(Rates)){
+                    if(F[I+2+K]&128){if(Facts)Facts->mandatory_rate=Rate;return WcnReasonMandatoryRate;}
+                    continue;
+                }
                 for(Index=0;Index<A.RateCount;Index++)if((ULONG)(A.Rates[Index]&127)==Rate)break;
                 if(Index<A.RateCount)A.Rates[Index]|=F[I+2+K]&128;
-                else if(A.RateCount<sizeof(A.Rates))A.Rates[A.RateCount++]=F[I+2+K];else return FALSE;
+                else if(A.RateCount<sizeof(A.Rates))A.Rates[A.RateCount++]=F[I+2+K];else return WcnReasonRateCapacity;
             }
         }
     }
-    if(!Ssid||!((SsidLength==NameLength&&Jeq(Ssid,Name,NameLength))||(Hidden&&WcnSsidHidden(Ssid,SsidLength)))||!A.RateCount||!WcnAuthSupported(Auth))return FALSE;
-    if(Auth==WCN_AUTH_OPEN){if(Rsn||Wpa||(Jle16(F+34)&16))return FALSE;}
-    else{A.Pmf=Pmf;if(!Rsn||!WcnRsnAcceptAkm(Rsn+2,Rsn[1],Auth,Akm,&A.Pmf))return FALSE;}
+    if(!Ssid||!((SsidLength==NameLength&&Jeq(Ssid,Name,NameLength))||(Hidden&&WcnSsidHidden(Ssid,SsidLength))))return WcnReasonSsidMismatch;
+    if(!A.RateCount)return WcnReasonRatesMissing;
+    if(!WcnAuthSupported(Auth))return WcnReasonAuthUnsupported;
+    if(Auth==WCN_AUTH_OPEN){if(Rsn||Wpa||(Jle16(F+34)&16))return WcnReasonOpenPrivacy;}
+    else{
+        A.Pmf=Pmf;
+        if(!Rsn)return WcnReasonRsnMissing;
+        WCN_CONNECT_REASON reason=WcnCheckRsnAkm(Rsn+2,Rsn[1],Auth,Akm,&A.Pmf,Facts);
+        if(reason!=WcnReasonAccepted)return reason;
+    }
     A.Capability=Jle16(F+34);A.BeaconInterval=Jle16(F+32);
-    if(!(A.Capability&1)||!A.BeaconInterval||(F[16]&1))return FALSE;
-    if(!WcnPhySelect(Dev,F,N,&A))return FALSE;
-    if((NeedHt&&!A.Ht)||(NeedVht&&!A.Vht)||(NeedHe&&!A.He)||(NeedEht&&!A.Eht))return FALSE;
-    RtlCopyMemory(A.Bssid,F+16,6);A.Rssi=Rssi;A.Valid=TRUE;A.Auth=Auth;A.Akm=Akm;*Out=A;return TRUE;
+    if(!(A.Capability&1))return WcnReasonEssCapability;
+    if(!A.BeaconInterval)return WcnReasonBeaconInterval;
+    if(F[16]&1)return WcnReasonGroupBssid;
+    if(!WcnPhySelect(Dev,F,N,&A))return WcnReasonPhyCapabilities;
+    if(NeedHt&&!A.Ht)return WcnReasonRequiredHt;
+    if(NeedVht&&!A.Vht)return WcnReasonRequiredVht;
+    if(NeedHe&&!A.He)return WcnReasonRequiredHe;
+    if(NeedEht&&!A.Eht)return WcnReasonRequiredEht;
+    RtlCopyMemory(A.Bssid,F+16,6);A.Rssi=Rssi;A.Valid=TRUE;A.Auth=Auth;A.Akm=Akm;*Out=A;return WcnReasonAccepted;
+}
+
+BOOLEAN WcnJoinCandidate(PWCN_DEVICE Dev,const UCHAR *F,ULONG N,ULONG Frequency,LONG Rssi,const UCHAR *Name,ULONG NameLength,ULONG Auth,BOOLEAN Pmf,UCHAR Akm,BOOLEAN Hidden,PWCN_JOIN_AP Out)
+{
+    return WcnCheckJoinCandidate(Dev,F,N,Frequency,Rssi,Name,NameLength,Auth,Pmf,Akm,Hidden,Out,NULL)==WcnReasonAccepted;
 }
 
 static NTSTATUS Jstart(PWCN_DEVICE Dev,PWCN_JOIN J,BOOLEAN Restart)

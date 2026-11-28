@@ -19,6 +19,7 @@
 #include <ntddk.h>
 #include <ntstrsafe.h>
 #include <wdf.h>
+#include "connect-reason.h"
 #ifdef DADA_WLAN
 #include "../dada-wlan/public.h"
 #endif
@@ -494,6 +495,8 @@ typedef struct _WCN_DEVICE {
 #ifdef DADA_WLAN
     WDFDEVICE DadaDiag;
     DADA_WLAN_SCAN_TELEMETRY DadaWlanScan;
+    KSPIN_LOCK DadaConnectLock;
+    WCN_CONNECT_EVALUATION DadaConnectLast, DadaConnectFailed;
     DSS_SNAPSHOT DadaSmmu;
     UCHAR DadaFactoryMac[6];
     BOOLEAN DadaFactoryMacValid;
@@ -686,6 +689,7 @@ VOID WcnStage7Htt(PWCN_DEVICE Dev,const UCHAR *Payload,ULONG Length);
 BOOLEAN WcnStage7DataIdle(PWCN_DEVICE Dev,PWCN_JOIN J);
 
 VOID WcnCapabilitiesEvent(PWCN_DEVICE Dev,ULONG Event,const UCHAR *Data,ULONG Length);
+WCN_CONNECT_REASON WcnCheckJoinCandidate(PWCN_DEVICE Dev,const UCHAR *Frame,ULONG Length,ULONG Frequency,LONG Rssi,const UCHAR *Ssid,ULONG SsidLength,ULONG Auth,BOOLEAN Pmf,UCHAR Akm,BOOLEAN Hidden,PWCN_JOIN_AP Out,WCN_CANDIDATE_FACTS *Facts);
 BOOLEAN WcnJoinCandidate(PWCN_DEVICE Dev,const UCHAR *Frame,ULONG Length,ULONG Frequency,LONG Rssi,const UCHAR *Ssid,ULONG SsidLength,ULONG Auth,BOOLEAN Pmf,UCHAR Akm,BOOLEAN Hidden,PWCN_JOIN_AP Out);
 
 struct wmi_peer_assoc_complete_cmd;
