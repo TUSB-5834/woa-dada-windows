@@ -490,39 +490,49 @@ static NTSTATUS APIENTRY ResetEngine(HANDLE adapter,DXGKARG_RESETENGINE *p) {
 DRIVER_INITIALIZE DriverEntry;
 NTSTATUS DriverEntry(PDRIVER_OBJECT object,PUNICODE_STRING path) {
 
-    DRIVER_INITIALIZATION_DATA d={0};d.Version=DXGKDDI_INTERFACE_VERSION;
-    d.DxgkDdiAddDevice=Add;d.DxgkDdiStartDevice=Start;d.DxgkDdiStopDevice=A830AdapterStop;d.DxgkDdiRemoveDevice=Remove;
-    d.DxgkDdiInterruptRoutine=Interrupt;d.DxgkDdiDpcRoutine=Dpc;d.DxgkDdiDispatchIoRequest=Dispatch;
-    d.DxgkDdiQueryChildRelations=Children;d.DxgkDdiQueryChildStatus=ChildStatus;d.DxgkDdiQueryDeviceDescriptor=Descriptor;
+    /* ARM64 dxgkrnl 26100.9457 copies 0x4d0 bytes for WDDM 2.6.
+       The 26100 WDK ends the public structure one pointer earlier. */
+    union {
+        DRIVER_INITIALIZATION_DATA Fields;
+        UCHAR Storage[0x4d0];
+    } registration;
+    C_ASSERT(DXGKDDI_INTERFACE_VERSION == 0xb004);
+    C_ASSERT(sizeof(registration) >= 0x4d0);
+    RtlZeroMemory(&registration, sizeof(registration));
+    PDRIVER_INITIALIZATION_DATA d = &registration.Fields;
+    d->Version=DXGKDDI_INTERFACE_VERSION;
+    d->DxgkDdiAddDevice=Add;d->DxgkDdiStartDevice=Start;d->DxgkDdiStopDevice=A830AdapterStop;d->DxgkDdiRemoveDevice=Remove;
+    d->DxgkDdiInterruptRoutine=Interrupt;d->DxgkDdiDpcRoutine=Dpc;d->DxgkDdiDispatchIoRequest=Dispatch;
+    d->DxgkDdiQueryChildRelations=Children;d->DxgkDdiQueryChildStatus=ChildStatus;d->DxgkDdiQueryDeviceDescriptor=Descriptor;
 #ifndef DADA_RENDER_ONLY
-    d.DxgkDdiUpdateMonitorLinkInfo=MonitorLink;
+    d->DxgkDdiUpdateMonitorLinkInfo=MonitorLink;
 #endif
-    d.DxgkDdiSetPowerState=Power;d.DxgkDdiResetDevice=ResetDevice;d.DxgkDdiUnload=Unload;
+    d->DxgkDdiSetPowerState=Power;d->DxgkDdiResetDevice=ResetDevice;d->DxgkDdiUnload=Unload;
 #ifndef DADA_RENDER_ONLY
-    d.DxgkDdiQueryInterface=Interface;
+    d->DxgkDdiQueryInterface=Interface;
 #endif
-    d.DxgkDdiCollectDbgInfo=Collect;
-    d.DxgkDdiStopCapture=StopCapture;d.DxgkDdiSetStablePowerState=StablePower;
-    d.DxgkDdiCalibrateGpuClock=Calibrate;
+    d->DxgkDdiCollectDbgInfo=Collect;
+    d->DxgkDdiStopCapture=StopCapture;d->DxgkDdiSetStablePowerState=StablePower;
+    d->DxgkDdiCalibrateGpuClock=Calibrate;
 #ifndef DADA_RENDER_ONLY
-    d.DxgkDdiPresent=Present;d.DxgkDdiControlInterrupt=ControlInterrupt;
+    d->DxgkDdiPresent=Present;d->DxgkDdiControlInterrupt=ControlInterrupt;
 #endif
-    d.DxgkDdiCancelCommand=Cancel;
-    d.DxgkDdiQueryAdapterInfo=A830Query;d.DxgkDdiCreateDevice=CreateDevice;d.DxgkDdiDestroyDevice=DestroyDevice;
-    d.DxgkDdiCreateAllocation=A830CreateAllocation;d.DxgkDdiDestroyAllocation=A830DestroyAllocation;
-    d.DxgkDdiOpenAllocation=Open;d.DxgkDdiCloseAllocation=Close;d.DxgkDdiDescribeAllocation=Describe;
-    d.DxgkDdiGetStandardAllocationDriverData=A830StandardAllocation;
-    d.DxgkDdiCreateContext=CreateContext;d.DxgkDdiDestroyContext=DestroyContext;
-    d.DxgkDdiCreateProcess=CreateProcess;d.DxgkDdiDestroyProcess=DestroyProcess;
-    d.DxgkDdiGetRootPageTableSize=RootSize;d.DxgkDdiSetRootPageTable=SetRoot;
-    d.DxgkDdiSubmitCommandVirtual=A830SubmitVirtual;
-    d.DxgkDdiRender=A830Render;d.DxgkDdiRenderKm=A830Render;d.DxgkDdiPatch=A830Patch;d.DxgkDdiSubmitCommand=A830Submit;
-    d.DxgkDdiEscape=A830Escape;
-    d.DxgkDdiBuildPagingBuffer=A830Paging;d.DxgkDdiPreemptCommand=Preempt;d.DxgkDdiQueryCurrentFence=Fence;
-    d.DxgkDdiGetNodeMetadata=Metadata;d.DxgkDdiResetFromTimeout=Reset;d.DxgkDdiRestartFromTimeout=Restart;
-    d.DxgkDdiQueryDependentEngineGroup=EngineGroup;d.DxgkDdiQueryEngineStatus=EngineStatus;d.DxgkDdiResetEngine=ResetEngine;
+    d->DxgkDdiCancelCommand=Cancel;
+    d->DxgkDdiQueryAdapterInfo=A830Query;d->DxgkDdiCreateDevice=CreateDevice;d->DxgkDdiDestroyDevice=DestroyDevice;
+    d->DxgkDdiCreateAllocation=A830CreateAllocation;d->DxgkDdiDestroyAllocation=A830DestroyAllocation;
+    d->DxgkDdiOpenAllocation=Open;d->DxgkDdiCloseAllocation=Close;d->DxgkDdiDescribeAllocation=Describe;
+    d->DxgkDdiGetStandardAllocationDriverData=A830StandardAllocation;
+    d->DxgkDdiCreateContext=CreateContext;d->DxgkDdiDestroyContext=DestroyContext;
+    d->DxgkDdiCreateProcess=CreateProcess;d->DxgkDdiDestroyProcess=DestroyProcess;
+    d->DxgkDdiGetRootPageTableSize=RootSize;d->DxgkDdiSetRootPageTable=SetRoot;
+    d->DxgkDdiSubmitCommandVirtual=A830SubmitVirtual;
+    d->DxgkDdiRender=A830Render;d->DxgkDdiRenderKm=A830Render;d->DxgkDdiPatch=A830Patch;d->DxgkDdiSubmitCommand=A830Submit;
+    d->DxgkDdiEscape=A830Escape;
+    d->DxgkDdiBuildPagingBuffer=A830Paging;d->DxgkDdiPreemptCommand=Preempt;d->DxgkDdiQueryCurrentFence=Fence;
+    d->DxgkDdiGetNodeMetadata=Metadata;d->DxgkDdiResetFromTimeout=Reset;d->DxgkDdiRestartFromTimeout=Restart;
+    d->DxgkDdiQueryDependentEngineGroup=EngineGroup;d->DxgkDdiQueryEngineStatus=EngineStatus;d->DxgkDdiResetEngine=ResetEngine;
 #ifndef DADA_RENDER_ONLY
-    A830DisplayDdi(&d);
+    A830DisplayDdi(d);
 #endif
 
 #ifdef DADA_RENDER_ONLY
@@ -530,7 +540,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT object,PUNICODE_STRING path) {
     DadaRenderOpenTrace();
     DadaRenderRecord(DadaRenderEntry, STATUS_PENDING);
 #endif
-    NTSTATUS status=DxgkInitialize(object,path,&d);
+    NTSTATUS status=DxgkInitialize(object,path,d);
 #ifdef DADA_RENDER_ONLY
     DadaRenderRecord(DadaRenderDxgkRegistration, status);
 #endif
