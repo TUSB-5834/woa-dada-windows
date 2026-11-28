@@ -532,31 +532,73 @@ static int wds_query_settings(HANDLE dev, dm_u32 wds_node, dm_u32 wds_port, dm_u
     return DadaWdsDecodeSettings(resp, rlen, out);
 }
 
-static void run_wds_connect(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap, const char *apn) {
+static void decode_qmi_result(const dm_u8 *buf, dm_u32 len, dm_u16 *res_out, dm_u16 *err_out) {
+    *res_out = 0xFFFFu;
+    *err_out = 0xFFFFu;
+    DADA_QMI_MSG q;
+    if (!DadaQmiDecode(buf, len, &q)) return;
+    dm_u32 cur = 0;
+    DADA_QMI_TLV tlv;
+    while (DadaQmiTlvNext(q.Tlvs, q.TlvLen, &cur, &tlv)) {
+        if (tlv.Type == 0x02u && tlv.Len == 4u) {
+            *res_out = (dm_u16)((dm_u16)tlv.Val[0] | ((dm_u16)tlv.Val[1] << 8));
+            *err_out = (dm_u16)((dm_u16)tlv.Val[2] | ((dm_u16)tlv.Val[3] << 8));
+            return;
+        }
+    }
+}
+
+static int run_wds_connect_ex(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap, const char *apn,
+                              dm_u32 *ipv4_out, dm_u32 *aggr_out) {
     dm_u8 req[256], resp[1024];
     dm_u32 rlen = 0, wda_node = 0, wda_port = 0, wds_node = 0, wds_port = 0;
     dm_u16 txn = 400u;
 
+    if (ipv4_out) *ipv4_out = 0u;
+    if (aggr_out) *aggr_out = DADA_WDA_AGGR_QMAPV5;
+
     DADA_WDA_FORMAT_RESP wda_rsp = { 0 };
     int wda_ok = 0;
+    dm_u32 used_iface = 1u;
+    dm_u32 used_aggr = DADA_WDA_AGGR_QMAPV5;
     if (find_server(snap, DADA_QMI_SVC_WDA, &wda_node, &wda_port)) {
-        dm_u32 n = DadaWdaBuildSetDataFormat(req, sizeof(req), txn, DADA_WDA_AGGR_QMAPV5, 7168u, 1u);
-        if (n && qmi_transact(dev, wda_node, wda_port, txn++, DADA_WDA_SET_DATA_FORMAT, req, n, resp, sizeof(resp), &rlen)) {
-            wda_ok = DadaWdaDecodeSetDataFormat(resp, rlen, &wda_rsp);
+        static const dm_u32 kTries[4][2] = {
+            { DADA_WDA_AGGR_QMAPV5, 1u },
+            { DADA_WDA_AGGR_QMAPV5, 0u },
+            { DADA_WDA_AGGR_QMAP,   1u },
+            { DADA_WDA_AGGR_QMAP,   0u }
+        };
+        for (int t = 0; t < 4; t++) {
+            DADA_WDA_FORMAT_RESP cand = { 0 };
+            dm_u32 n = DadaWdaBuildSetDataFormat(req, sizeof(req), txn, kTries[t][0], 7168u, kTries[t][1]);
+            if (n && qmi_transact(dev, wda_node, wda_port, txn++, DADA_WDA_SET_DATA_FORMAT, req, n, resp, sizeof(resp), &rlen) &&
+                DadaWdaDecodeSetDataFormat(resp, rlen, &cand)) {
+                wda_ok = 1;
+                wda_rsp = cand;
+                used_aggr = kTries[t][0];
+                used_iface = kTries[t][1];
+                if (cand.QmiResult == 0u) {
+                    if (cand.UlAggrProto) used_aggr = cand.UlAggrProto;
+                    break;
+                }
+            }
         }
     }
 
     int wds_found = find_server(snap, DADA_QMI_SVC_WDS, &wds_node, &wds_port);
     int bind_ok = 0, fam_ok = 0, start_ok = 0, set_ok = 0;
+    dm_u16 bind_res = 0xFFFFu, bind_err = 0xFFFFu, fam_res = 0xFFFFu, fam_err = 0xFFFFu;
     DADA_WDS_START_RESP start_rsp = { 0 };
     DADA_WDS_SETTINGS set = { 0 };
 
     if (wds_found) {
-        dm_u32 n = DadaWdsBuildBindMux(req, sizeof(req), txn, 1u, 1u);
+        dm_u32 n = DadaWdsBuildBindMux(req, sizeof(req), txn, used_iface, 1u);
         bind_ok = n && qmi_transact(dev, wds_node, wds_port, txn++, DADA_WDS_BIND_MUX_DATA_PORT, req, n, resp, sizeof(resp), &rlen);
+        if (bind_ok) decode_qmi_result(resp, rlen, &bind_res, &bind_err);
 
         n = DadaWdsBuildSetIpFamily(req, sizeof(req), txn, 4u);
         fam_ok = n && qmi_transact(dev, wds_node, wds_port, txn++, DADA_WDS_SET_IP_FAMILY, req, n, resp, sizeof(resp), &rlen);
+        if (fam_ok) decode_qmi_result(resp, rlen, &fam_res, &fam_err);
 
         n = DadaWdsBuildStartNet(req, sizeof(req), txn, apn, 4u);
         if (n && qmi_transact(dev, wds_node, wds_port, txn++, DADA_WDS_START_NET, req, n, resp, sizeof(resp), &rlen)) {
@@ -568,18 +610,27 @@ static void run_wds_connect(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap, const c
         }
     }
 
+    if (ipv4_out && set.HasIpv4) *ipv4_out = set.Ipv4Addr;
+    if (aggr_out) *aggr_out = used_aggr;
+
     puts_raw("{\n");
     puts_raw("  \"apn\": "); put_json_str(apn); puts_raw(",\n");
     puts_raw("  \"wdaReplied\": "); puts_raw(wda_ok ? "true" : "false");
     puts_raw(", \"wdaResult\": "); put_u64(wda_rsp.QmiResult);
     puts_raw(", \"wdaError\": "); put_u64(wda_rsp.QmiError);
+    puts_raw(", \"usedIfaceId\": "); put_u64(used_iface);
+    puts_raw(", \"usedAggrProto\": "); put_u64(used_aggr);
     puts_raw(", \"wdaLink\": "); put_u64(wda_rsp.LinkProtocol);
     puts_raw(", \"wdaUlAggr\": "); put_u64(wda_rsp.UlAggrProto);
     puts_raw(", \"wdaDlAggr\": "); put_u64(wda_rsp.DlAggrProto);
     puts_raw(", \"wdaDlMaxSize\": "); put_u64(wda_rsp.DlMaxSize); puts_raw(",\n");
     puts_raw("  \"wdsFound\": "); puts_raw(wds_found ? "true" : "false");
     puts_raw(", \"bindMuxReplied\": "); puts_raw(bind_ok ? "true" : "false");
-    puts_raw(", \"setIpFamilyReplied\": "); puts_raw(fam_ok ? "true" : "false"); puts_raw(",\n");
+    puts_raw(", \"bindMuxResult\": "); put_u64(bind_res);
+    puts_raw(", \"bindMuxError\": "); put_u64(bind_err);
+    puts_raw(", \"setIpFamilyReplied\": "); puts_raw(fam_ok ? "true" : "false");
+    puts_raw(", \"setIpFamilyResult\": "); put_u64(fam_res);
+    puts_raw(", \"setIpFamilyError\": "); put_u64(fam_err); puts_raw(",\n");
     puts_raw("  \"startReplied\": "); puts_raw(start_ok ? "true" : "false");
     puts_raw(", \"startResult\": "); put_u64(start_rsp.QmiResult);
     puts_raw(", \"startError\": "); put_u64(start_rsp.QmiError);
@@ -596,22 +647,33 @@ static void run_wds_connect(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap, const c
     puts_raw(", \"dns2\": "); put_ipv4(set.Dns2);
     puts_raw(", \"mtu\": "); put_u64(set.Mtu);
     puts_raw("\n}\n");
+    return (set_ok && set.HasIpv4) ? 1 : 0;
 }
 
-static void run_ipa_ping(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap, const char *dst_str) {
+static void run_wds_connect(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap, const char *apn) {
+    (void)run_wds_connect_ex(dev, snap, apn, NULL, NULL);
+}
+
+static void run_ipa_ping_ex(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap, const char *dst_str,
+                            dm_u32 known_src_ip, dm_u32 aggr_proto) {
     dm_u32 dst_ip = (223u << 24) | (5u << 16) | (5u << 8) | 5u;
     (void)parse_ipv4(dst_str, &dst_ip);
 
     dm_u32 wds_node = 0, wds_port = 0;
     DADA_WDS_SETTINGS set = { 0 };
     int has_src = 0;
-    if (find_server(snap, DADA_QMI_SVC_WDS, &wds_node, &wds_port)) {
+    if (known_src_ip != 0u) {
+        set.Ipv4Addr = known_src_ip;
+        set.HasIpv4 = 1u;
+        has_src = 1;
+    } else if (find_server(snap, DADA_QMI_SVC_WDS, &wds_node, &wds_port)) {
         has_src = wds_query_settings(dev, wds_node, wds_port, 500u, &set) && set.HasIpv4;
     }
 
     puts_raw("{\n");
     puts_raw("  \"srcIp\": "); put_ipv4(set.Ipv4Addr);
     puts_raw(", \"dstIp\": "); put_ipv4(dst_ip);
+    puts_raw(", \"aggrProto\": "); put_u64(aggr_proto);
     puts_raw(", \"hasSrcIp\": "); puts_raw(has_src ? "true" : "false"); puts_raw(",\n");
 
     if (!has_src) {
@@ -628,7 +690,9 @@ static void run_ipa_ping(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap, const char
 
     for (dm_u16 seq = 1u; seq <= 4u; seq++) {
         dm_u32 ip_len = DadaBuildIpv4IcmpEcho(ip_buf, sizeof(ip_buf), set.Ipv4Addr, dst_ip, 0xDA15u, seq, 32u);
-        dm_u32 qlen = DadaQmapV5Pack(qmap_buf, sizeof(qmap_buf), 1u, ip_buf, ip_len);
+        dm_u32 qlen = (aggr_proto == DADA_WDA_AGGR_QMAP)
+            ? DadaQmapV1Pack(qmap_buf, sizeof(qmap_buf), 1u, ip_buf, ip_len)
+            : DadaQmapV5Pack(qmap_buf, sizeof(qmap_buf), 1u, ip_buf, ip_len);
         DWORD wr = 0;
         if (qlen && DeviceIoControl(dev, DADA_MODEM_IPA_TX_IOCTL, qmap_buf, qlen, NULL, 0, &wr, NULL)) {
             sent++;
@@ -679,6 +743,45 @@ static void run_ipa_ping(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap, const char
     puts_raw("\n}\n");
 }
 
+static void run_ipa_ping(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap, const char *dst_str) {
+    run_ipa_ping_ex(dev, snap, dst_str, 0u, DADA_WDA_AGGR_QMAPV5);
+}
+
+static void run_fast_test(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap, const char *apn) {
+    puts_raw("=== FAST_TEST ONLINE ===\n");
+    run_set_op_mode(dev, snap, 0u);
+    puts_raw("=== FAST_TEST PROV ===\n");
+    run_provision_sim(dev, snap);
+
+    dm_u32 nas_node = 0, nas_port = 0;
+    DADA_NAS_SERVING_SYSTEM ss = { 0 };
+    if (find_server(snap, DADA_QMI_SVC_NAS, &nas_node, &nas_port)) {
+        dm_u8 req[32], resp[1024];
+        dm_u32 rlen = 0;
+        for (int w = 0; w < 24; w++) {
+            Sleep(500);
+            dm_u16 txn = (dm_u16)(600u + w);
+            dm_u32 n = DadaQmiBuildEmptyReq(req, sizeof(req), txn, DADA_NAS_GET_SERVING_SYSTEM);
+            if (qmi_transact(dev, nas_node, nas_port, txn, DADA_NAS_GET_SERVING_SYSTEM, req, n, resp, sizeof(resp), &rlen)) {
+                DadaNasDecodeServingSystem(resp, rlen, &ss);
+                if (ss.RegState == 1u && ss.PsAttach == 1u) break;
+            }
+        }
+    }
+    puts_raw("=== FAST_TEST NAS ===\n");
+    puts_raw("{\"regState\": "); put_u64(ss.RegState);
+    puts_raw(", \"psAttach\": "); put_u64(ss.PsAttach);
+    puts_raw(", \"mcc\": "); put_u64(ss.Mcc);
+    puts_raw(", \"mnc\": "); put_u64(ss.Mnc); puts_raw("}\n");
+
+    puts_raw("=== FAST_TEST WDS ===\n");
+    dm_u32 ipv4 = 0, aggr = DADA_WDA_AGGR_QMAPV5;
+    if (run_wds_connect_ex(dev, snap, apn, &ipv4, &aggr)) {
+        puts_raw("=== FAST_TEST PING ===\n");
+        run_ipa_ping_ex(dev, snap, "223.5.5.5", ipv4, aggr);
+    }
+}
+
 void mainCRTStartup(void) {
     gOut = GetStdHandle(STD_OUTPUT_HANDLE);
     LPWSTR cmd = GetCommandLineW();
@@ -701,6 +804,14 @@ void mainCRTStartup(void) {
                     } else mode = 10;
                 } else if (cmd[i + 2] == L'w' && cmd[i + 3] == L'd' && cmd[i + 4] == L's') {
                     mode = 12;
+                    size_t j = i + 2;
+                    while (cmd[j] && cmd[j] != L' ') j++;
+                    while (cmd[j] == L' ') j++;
+                    size_t k = 0;
+                    while (cmd[j] && cmd[j] != L' ' && k + 1 < sizeof(arg_str)) arg_str[k++] = (char)(cmd[j++] & 0x7Fu);
+                    arg_str[k] = '\0';
+                } else if (cmd[i + 2] == L'f' && cmd[i + 3] == L'a' && cmd[i + 4] == L's' && cmd[i + 5] == L't') {
+                    mode = 14;
                     size_t j = i + 2;
                     while (cmd[j] && cmd[j] != L' ') j++;
                     while (cmd[j] == L' ') j++;
@@ -800,6 +911,11 @@ void mainCRTStartup(void) {
         memset(&snap, 0, sizeof(snap));
         DeviceIoControl(dev, DADA_MODEM_SNAPSHOT_IOCTL, NULL, 0, &snap, sizeof(snap), &ret, NULL);
         run_ipa_ping(dev, &snap, arg_str[0] ? arg_str : "223.5.5.5");
+    } else if (mode == 14) {
+        static DADA_MODEM_SNAPSHOT snap;
+        memset(&snap, 0, sizeof(snap));
+        DeviceIoControl(dev, DADA_MODEM_SNAPSHOT_IOCTL, NULL, 0, &snap, sizeof(snap), &ret, NULL);
+        run_fast_test(dev, &snap, arg_str[0] ? arg_str : "ctnet");
     } else {
         static DADA_MODEM_SNAPSHOT snap;
         memset(&snap, 0, sizeof(snap));

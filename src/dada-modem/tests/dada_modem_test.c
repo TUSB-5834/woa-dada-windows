@@ -511,8 +511,13 @@ static void test_phase3_ipa_wds_qmap(void) {
     assert(DadaIpaHandleClientResp(&srv, irsp, rpos, &ires, &ierr, &send_ind) && ires == 0u && ierr == 0u && send_ind);
     dm_u32 ilen = DadaIpaBuildInitCompleteInd(ind, sizeof(ind), 1u);
     assert(ilen > 0u && DadaQmiDecode(ind, ilen, &q) && q.Flags == DADA_QMI_INDICATION && q.MsgId == DADA_IPA_QMI_INIT_COMPLETE);
+    /* Verify CONFIG_REQ (0x27) & INSTALL_FILTER_RULE (0x23) receive QMI_RESULT_SUCCESS */
+    rlen = DadaQmiBuildEmptyReq(ireg, sizeof(ireg), 3u, 0x0027u);
+    olen = DadaIpaHandleServerQmi(&srv, 0u, 33u, ireg, rlen, resp, sizeof(resp), &send_ind);
+    assert(olen == 14u && !send_ind && DadaQmiDecode(resp, olen, &q) && q.Flags == DADA_QMI_RESPONSE && q.MsgId == 0x0027u);
 
     /* 2. WDA & WDS builders and decoders */
+    assert(DADA_WDA_EP_TYPE_EMBEDDED == 4u);
     n = DadaWdaBuildSetDataFormat(req, sizeof(req), 10u, DADA_WDA_AGGR_QMAPV5, 7168u, 1u);
     assert(n > 0u && DadaQmiDecode(req, n, &q) && q.MsgId == DADA_WDA_SET_DATA_FORMAT);
     n = DadaWdsBuildBindMux(req, sizeof(req), 11u, 1u, 1u);
@@ -548,6 +553,13 @@ static void test_phase3_ipa_wds_qmap(void) {
     dm_u32 f1 = DadaQmapV5Pack(aggr, sizeof(aggr), 1u, ip1, l1);
     dm_u32 f2 = DadaQmapV5Pack(aggr + f1, sizeof(aggr) - f1, 1u, ip2, l1);
     assert(f1 == 68u && f2 == 68u);
+    {
+        dm_u8 v1buf[128];
+        dm_u32 v1len = DadaQmapV1Pack(v1buf, sizeof(v1buf), 1u, ip1, l1);
+        dm_u32 v1cur = 0;
+        DADA_QMAP_FRAME v1f;
+        assert(v1len == 64u && DadaQmapNextFrame(v1buf, v1len, &v1cur, &v1f) && v1f.PayloadLen == 60u && !v1f.HasNextHdr);
+    }
 
     dm_u32 qcur = 0;
     DADA_QMAP_FRAME qf;

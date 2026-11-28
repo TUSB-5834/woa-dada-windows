@@ -552,7 +552,7 @@ static void run_modem_loop(int no_boot) {
     DadaTqftpServerInit(&tqftp);
     DadaIpaQmiServerInit(&ipaqmi);
 
-    log_line("dada_modem_service starting (v12 IPA-first probe + auto QMI_IPA handshake)");
+    log_line("dada_modem_service starting (v13 IPA-first + QMI_IPA full ack + QRTR lookup trace)");
 
     while (WaitForSingleObject(gStopEvent, 0) != WAIT_OBJECT_0) {
         gDev = CreateFileW(L"\\\\.\\DadaModem", GENERIC_READ | GENERIC_WRITE,
@@ -661,6 +661,23 @@ static void run_modem_loop(int no_boot) {
                 if (svc == DADA_QMI_SVC_IPA && node != DADA_QRTR_LOCAL_NODE) {
                     maybe_send_ipa_init_driver(gDev, &ipaqmi, ipa_mem_off, node, port);
                 }
+                continue;
+            }
+            if (pkt.Type == DADA_QRTR_TYPE_NEW_LOOKUP && pkt.Size >= 20u) {
+                dm_u32 svc = (dm_u32)pkt.Payload[4] | ((dm_u32)pkt.Payload[5] << 8) |
+                             ((dm_u32)pkt.Payload[6] << 16) | ((dm_u32)pkt.Payload[7] << 24);
+                dm_u32 inst = (dm_u32)pkt.Payload[8] | ((dm_u32)pkt.Payload[9] << 8) |
+                              ((dm_u32)pkt.Payload[10] << 16) | ((dm_u32)pkt.Payload[11] << 24);
+                dm_u32 node = (dm_u32)pkt.Payload[12] | ((dm_u32)pkt.Payload[13] << 8) |
+                              ((dm_u32)pkt.Payload[14] << 16) | ((dm_u32)pkt.Payload[15] << 24);
+                dm_u32 port = (dm_u32)pkt.Payload[16] | ((dm_u32)pkt.Payload[17] << 8) |
+                              ((dm_u32)pkt.Payload[18] << 16) | ((dm_u32)pkt.Payload[19] << 24);
+                LOG_BUF lb = { { 0 }, 0 };
+                lb_str(&lb, "QRTR_LOOKUP svc="); lb_u32(&lb, svc);
+                lb_str(&lb, " inst="); lb_u32(&lb, inst);
+                lb_str(&lb, " from="); lb_u32(&lb, node);
+                lb_str(&lb, ":"); lb_u32(&lb, port);
+                log_line(lb.Buf);
                 continue;
             }
             if (pkt.Type != DADA_QRTR_TYPE_DATA) continue;

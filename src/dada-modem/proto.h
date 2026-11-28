@@ -19,6 +19,8 @@
 #define DADA_QRTR_TYPE_NEW_SERVER       4u
 #define DADA_QRTR_TYPE_DEL_SERVER       5u
 #define DADA_QRTR_TYPE_RESUME_TX        7u
+#define DADA_QRTR_TYPE_NEW_LOOKUP       10u
+#define DADA_QRTR_TYPE_DEL_LOOKUP       11u
 #define DADA_QRTR_PORT_CTRL             0xFFFFFFFEu
 #define DADA_QRTR_LOCAL_NODE            1u
 
@@ -78,7 +80,7 @@
 #define DADA_IPA_QMI_DRIVER_INIT_DONE   0x0035u
 
 #define DADA_WDA_SET_DATA_FORMAT        0x0020u
-#define DADA_WDA_EP_TYPE_EMBEDDED       5u
+#define DADA_WDA_EP_TYPE_EMBEDDED       4u
 #define DADA_WDA_LINK_RAW_IP            2u
 #define DADA_WDA_AGGR_QMAP              5u
 #define DADA_WDA_AGGR_QMAPV5            9u
@@ -386,6 +388,7 @@ dm_u32 DadaWdsBuildGetSettings(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id);
 int DadaWdsDecodeSettings(const dm_u8 *buf, dm_u32 len, DADA_WDS_SETTINGS *out);
 dm_u32 DadaWdsBuildStopNet(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id, dm_u32 pdh);
 
+dm_u32 DadaQmapV1Pack(dm_u8 *out, dm_u32 cap, dm_u8 mux_id, const dm_u8 *ip_pkt, dm_u32 ip_len);
 dm_u32 DadaQmapV5Pack(dm_u8 *out, dm_u32 cap, dm_u8 mux_id, const dm_u8 *ip_pkt, dm_u32 ip_len);
 int DadaQmapNextFrame(const dm_u8 *buf, dm_u32 len, dm_u32 *cursor, DADA_QMAP_FRAME *out);
 

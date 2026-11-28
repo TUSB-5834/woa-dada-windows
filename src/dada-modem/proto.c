@@ -1396,7 +1396,14 @@ dm_u32 DadaIpaHandleServerQmi(DADA_IPA_QMI_SERVER *srv, dm_u32 src_node, dm_u32 
         DadaQmiFinish(resp, pos);
         return pos;
     }
-    return 0u;
+    /* Ack other QMI_IPA server requests (e.g., 0x23 INSTALL_FILTER_RULE, 0x27 CONFIG_REQ) with QMI_RESULT_SUCCESS. */
+    {
+        dm_u32 pos = DadaQmiBegin(resp, resp_cap, DADA_QMI_RESPONSE, q.TxnId, q.MsgId);
+        pos = DadaQmiAddResult(resp, resp_cap, pos, 0u, 0u);
+        if (!pos) return 0u;
+        DadaQmiFinish(resp, pos);
+        return pos;
+    }
 }
 
 int DadaIpaHandleClientResp(DADA_IPA_QMI_SERVER *srv, const dm_u8 *resp, dm_u32 resp_len,
@@ -1566,6 +1573,17 @@ dm_u32 DadaWdsBuildStopNet(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id, dm_u32 pdh) {
     if (!pos) return 0u;
     DadaQmiFinish(buf, pos);
     return pos;
+}
+
+dm_u32 DadaQmapV1Pack(dm_u8 *out, dm_u32 cap, dm_u8 mux_id, const dm_u8 *ip_pkt, dm_u32 ip_len) {
+    if (!out || !ip_pkt || ip_len == 0u || ip_len > 0xFFFFu) return 0u;
+    if (4u + ip_len > cap) return 0u;
+    out[0] = 0u; /* flags=0 (data, no pad, no next hdr) */
+    out[1] = mux_id;
+    out[2] = (dm_u8)(ip_len >> 8);
+    out[3] = (dm_u8)(ip_len & 0xFFu);
+    memcpy(out + 4u, ip_pkt, ip_len);
+    return 4u + ip_len;
 }
 
 dm_u32 DadaQmapV5Pack(dm_u8 *out, dm_u32 cap, dm_u8 mux_id, const dm_u8 *ip_pkt, dm_u32 ip_len) {
