@@ -53,7 +53,11 @@ static NTSTATUS Add(PDEVICE_OBJECT device,PVOID *context) {
     KeInitializeDpc(&a->DisplayWake,DisplayWake,a);
     ExInitializeRundownProtection(&a->ScanoutAccess);
     for(ULONG i=0;i<A830_QUEUE_DEPTH;i++)InsertTailList(&a->Free,&a->Jobs[i].Entry);
-    a->Brightness=47;a->PanelBrightness=A830BacklightLevel(a->Brightness);*context=a;return STATUS_SUCCESS;
+    a->Brightness=47;a->PanelBrightness=A830BacklightLevel(a->Brightness);*context=a;
+#ifdef DADA_RENDER_ONLY
+    DadaRenderRecord(DadaRenderAddComplete, STATUS_SUCCESS);
+#endif
+    return STATUS_SUCCESS;
 }
 static VOID StopWorker(A830_ADAPTER *a) {
     InterlockedIncrement(&a->Generation);InterlockedExchange(&a->Failed,STATUS_DEVICE_NOT_READY);
@@ -114,7 +118,13 @@ static NTSTATUS Start(PVOID context,PDXGK_START_INFO start,PDXGKRNL_INTERFACE dx
     if(!NT_SUCCESS(displayStatus))return displayStatus;
     *sources=1;*children=1;
 #endif
+#ifdef DADA_RENDER_ONLY
+    DadaRenderRecord(DadaRenderStartDevice, STATUS_PENDING);
+#endif
     DXGK_DEVICE_INFO info={0};NTSTATUS status=dxgk->DxgkCbGetDeviceInformation(dxgk->DeviceHandle,&info);
+#ifdef DADA_RENDER_ONLY
+    DadaRenderRecord(DadaRenderDeviceInfo, status);
+#endif
     if (!NT_SUCCESS(status)) {
 #ifndef DADA_RENDER_ONLY
         A830DisplayStop(a);
@@ -122,8 +132,10 @@ static NTSTATUS Start(PVOID context,PDXGK_START_INFO start,PDXGKRNL_INTERFACE dx
         return status;
     }
 #ifdef DADA_RENDER_ONLY
-    DadaRenderRecord(DadaRenderStartDevice, STATUS_PENDING);
-    if (!info.TranslatedResourceList) return STATUS_DEVICE_CONFIGURATION_ERROR;
+    if (!info.TranslatedResourceList) {
+        DadaRenderRecord(DadaRenderResources, STATUS_DEVICE_CONFIGURATION_ERROR);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
 #endif
     PHYSICAL_ADDRESS registers={0};ULONG length=0;
     for(ULONG list=0;list<info.TranslatedResourceList->Count;list++) {
@@ -135,8 +147,10 @@ static NTSTATUS Start(PVOID context,PDXGK_START_INFO start,PDXGKRNL_INTERFACE dx
     }
 
 #ifdef DADA_RENDER_ONLY
-    if (registers.QuadPart != 0x03D00000 || length != GPU_WINDOW)
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    status = registers.QuadPart == 0x03D00000 && length == GPU_WINDOW ?
+        STATUS_SUCCESS : STATUS_DEVICE_CONFIGURATION_ERROR;
+    DadaRenderRecord(DadaRenderResources, status);
+    if (!NT_SUCCESS(status)) return status;
     status = DadaRenderAuthenticate();
     if (!NT_SUCCESS(status)) return status;
     DadaRenderRecord(DadaRenderBind, STATUS_PENDING);
@@ -537,7 +551,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT object,PUNICODE_STRING path) {
 
 #ifdef DADA_RENDER_ONLY
     DadaGpuDriverObject = object;
-    DadaRenderOpenTrace();
+    DadaRenderOpenTrace(object);
     DadaRenderRecord(DadaRenderEntry, STATUS_PENDING);
 #endif
     NTSTATUS status=DxgkInitialize(object,path,d);

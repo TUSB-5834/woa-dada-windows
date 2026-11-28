@@ -17,10 +17,13 @@ typedef enum {
     DadaRenderWorker,
     DadaRenderReady,
     DadaRenderDxgkRegistration,
-    DadaRenderBridgeRegistration
+    DadaRenderBridgeRegistration,
+    DadaRenderDeviceInfo,
+    DadaRenderResources,
+    DadaRenderAddComplete
 } DADA_RENDER_STAGE;
 
-VOID DadaRenderOpenTrace(VOID);
+VOID DadaRenderOpenTrace(PDRIVER_OBJECT driver);
 VOID DadaRenderCloseTrace(VOID);
 VOID DadaRenderRecord(DADA_RENDER_STAGE stage, NTSTATUS status);
 NTSTATUS DadaRenderAuthenticate(VOID);
