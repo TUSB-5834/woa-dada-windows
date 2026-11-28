@@ -56,6 +56,12 @@ NTSTATUS GpuPower(GPU *gpu,BOOLEAN enable);
 NTSTATUS GpuDb(GPU *gpu,PCSTR name,PULONG address,PULONG auxiliary,PULONG length);
 NTSTATUS GpuArc(GPU *gpu,PCSTR primary,PCSTR secondary,ULONG level,PULONG vote);
 NTSTATUS GpuRscWrite(GPU *gpu,ULONG address,ULONG value);
+#ifdef DADA_RENDER_ONLY
+extern PDRIVER_OBJECT DadaGpuDriverObject;
+#define GPU_FIRMWARE_PATH(leaf) leaf
+#else
+#define GPU_FIRMWARE_PATH(leaf) L"\\SystemRoot\\System32\\drivers\\qcom-gpu\\" leaf
+#endif
 NTSTATUS GpuFirmware(PCWSTR name,PUCHAR *data,PULONG size);
 NTSTATUS GpuStart(GPU *gpu);
 VOID GpuStop(GPU *gpu);

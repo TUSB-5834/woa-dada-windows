@@ -444,6 +444,7 @@ static NTSTATUS Execute(A830_ADAPTER *a,const A830_DMA *dma) {
         if(!dma->Destination || ((ULONG_PTR)dma->Destination&7))return STATUS_INVALID_PARAMETER;
         InterlockedExchange64((volatile LONG64 *)dma->Destination,(LONG64)dma->SourceShared);return STATUS_SUCCESS;
     }
+#ifndef DADA_RENDER_ONLY
     if(dma->Operation==6) {
         NTSTATUS status=A830MapPresent(a,(A830_DMA *)dma);if(!NT_SUCCESS(status))return status;
         status=A830CopyPresent(dma);if(!NT_SUCCESS(status))return status;
@@ -456,6 +457,7 @@ static NTSTATUS Execute(A830_ADAPTER *a,const A830_DMA *dma) {
         }
         KeMemoryBarrier();return STATUS_SUCCESS;
     }
+#endif
     if(dma->Operation==5)
         return A830BridgeExecuteClient(dma->Process,dma->Lease,dma->Payload.Commands,dma->Count);
     if(dma->Operation==2 || dma->Operation==3) {
@@ -490,15 +492,24 @@ A830_JOB *A830TakePending(A830_ADAPTER *a) {
 }
 VOID A830Worker(PVOID context) {
     A830_ADAPTER *a=context;
+#ifndef DADA_RENDER_ONLY
     const ULONGLONG vsyncPeriod=(10000000ULL+A830RefreshRate(a)/2)/A830RefreshRate(a);
     ULONGLONG nextVsync=KeQueryInterruptTime()+vsyncPeriod;
+#endif
     for(;;) {
-        LARGE_INTEGER timeout;ULONGLONG now=KeQueryInterruptTime();
+        LARGE_INTEGER timeout;
+#ifdef DADA_RENDER_ONLY
+        KeWaitForSingleObject(&a->Wake,Executive,KernelMode,FALSE,WorkerTimeout(a,TRUE,0,0,&timeout));
+#else
+        ULONGLONG now=KeQueryInterruptTime();
         BOOLEAN dpu=A830DpuEnabled(a);
         KeWaitForSingleObject(&a->Wake,Executive,KernelMode,FALSE,WorkerTimeout(a,dpu,now,nextVsync,&timeout));
+#endif
         PollCompletion(a);
         A830Retire(a);
+#ifndef DADA_RENDER_ONLY
         A830DpuWork(a);
+#endif
         A830BridgeCollectShared();
         if(a->Stopping)break;
         LONG64 fault=InterlockedExchange64(&a->FaultFence,0);
@@ -510,6 +521,7 @@ VOID A830Worker(PVOID context) {
             a->Notify.DmaPageFaulted.FaultErrorCode.IsDeviceSpecificCode=1;
             a->Notify.DmaPageFaulted.FaultErrorCode.DeviceSpecificCode=(ULONG)a->Failed&0x7fffffffu;Signal(a);
         }
+#ifndef DADA_RENDER_ONLY
         now=KeQueryInterruptTime();BOOLEAN tick=!dpu && a->VsyncEnabled && now>=nextVsync;
         if(tick)nextVsync=now+vsyncPeriod;
         if(QcomGpuScanoutEnabled(a))QcomGpuScanoutPump(a);
@@ -531,10 +543,13 @@ VOID A830Worker(PVOID context) {
             NTSTATUS status=a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle,NotifyVsync,a,0,&result);
             if(!NT_SUCCESS(status))InterlockedExchange(&a->Failed,status);
         }
+#endif
         InterlockedExchange(&a->WorkerBusy,1);
         for(;;) {
             if(a->Failed || a->Stopping)break;
+#ifndef DADA_RENDER_ONLY
             if(QcomGpuScanoutEnabled(a) && QcomGpuScanoutPump(a))break;
+#endif
             if(a->PreemptPending && !IsListEmpty(&a->Inflight))break;
             ULONG node,preemption;
             while(TakePreemption(a,&node,&preemption)) {

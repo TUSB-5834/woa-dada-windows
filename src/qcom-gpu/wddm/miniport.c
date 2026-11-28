@@ -35,9 +35,11 @@ static VOID RegisterHardwareInfo(PDEVICE_OBJECT device) {
 static NTSTATUS Add(PDEVICE_OBJECT device,PVOID *context) {
     A830_ADAPTER *a=ExAllocatePool2(POOL_FLAG_NON_PAGED,sizeof(*a),GPU_TAG);
     if(!a)return STATUS_INSUFFICIENT_RESOURCES;
+#ifndef DADA_RENDER_ONLY
     a->BrightnessWork=IoAllocateWorkItem(device);
     if(!a->BrightnessWork){ExFreePoolWithTag(a,GPU_TAG);return STATUS_INSUFFICIENT_RESOURCES;}
     KeInitializeEvent(&a->BrightnessIdle,NotificationEvent,TRUE);
+#endif
     RegisterHardwareInfo(device);
 
     GpuInitialize(&a->Hardware,Synchronize,a);KeInitializeSpinLock(&a->QueueLock);KeInitializeMutex(&a->DisplayPowerLock,0);
@@ -50,7 +52,9 @@ static NTSTATUS Add(PDEVICE_OBJECT device,PVOID *context) {
 static VOID StopWorker(A830_ADAPTER *a) {
     InterlockedIncrement(&a->Generation);InterlockedExchange(&a->Failed,STATUS_DEVICE_NOT_READY);
     InterlockedExchange(&a->Stopping,1);
+#ifndef DADA_RENDER_ONLY
     A830BrightnessStop(a);
+#endif
     KIRQL old;KeAcquireSpinLock(&a->ContextLock,&old);
     for(PLIST_ENTRY e=a->Contexts.Flink;e!=&a->Contexts;e=e->Flink) {
         A830_CONTEXT *c=CONTAINING_RECORD(e,A830_CONTEXT,Entry);A830_COMPLETION *page=(PVOID)c->CompletionBuffer.Cpu;
@@ -80,23 +84,37 @@ NTSTATUS A830AdapterStop(PVOID context) {
     A830_ADAPTER *a=context;
 
     StopWorker(a);
+#ifndef DADA_RENDER_ONLY
     NTSTATUS display=A830DpuStop(a);
     if(!NT_SUCCESS(display))return display;
     NTSTATUS copied=QcomGpuScanoutStop(a);if(!NT_SUCCESS(copied))return copied;
+#endif
     A830BridgeDetach(a);
-    GpuStop(&a->Hardware);A830MemoryStop(a);GpuUnbind(&a->Hardware);A830DisplayStop(a);return STATUS_SUCCESS;
+    GpuStop(&a->Hardware);A830MemoryStop(a);GpuUnbind(&a->Hardware);
+    a->GpuRegisters.QuadPart = 0;
+#ifndef DADA_RENDER_ONLY
+    A830DisplayStop(a);
+#endif
+    return STATUS_SUCCESS;
 }
 static NTSTATUS Start(PVOID context,PDXGK_START_INFO start,PDXGKRNL_INTERFACE dxgk,PULONG sources,PULONG children) {
     UNREFERENCED_PARAMETER(start);
     A830_ADAPTER *a=context;a->Dxgk=*dxgk;*sources=0;*children=0;
     InterlockedExchange(&a->Failed,0);
 
+#ifndef DADA_RENDER_ONLY
     NTSTATUS displayStatus=A830DisplayStart(a);
 
     if(!NT_SUCCESS(displayStatus))return displayStatus;
     *sources=1;*children=1;
+#endif
     DXGK_DEVICE_INFO info={0};NTSTATUS status=dxgk->DxgkCbGetDeviceInformation(dxgk->DeviceHandle,&info);
-    if(!NT_SUCCESS(status)){A830DisplayStop(a);return status;}
+    if (!NT_SUCCESS(status)) {
+#ifndef DADA_RENDER_ONLY
+        A830DisplayStop(a);
+#endif
+        return status;
+    }
     PHYSICAL_ADDRESS registers={0};ULONG length=0;
     for(ULONG list=0;list<info.TranslatedResourceList->Count;list++) {
         PCM_PARTIAL_RESOURCE_LIST resources=&info.TranslatedResourceList->List[list].PartialResourceList;
@@ -113,12 +131,14 @@ static NTSTATUS Start(PVOID context,PDXGK_START_INFO start,PDXGKRNL_INTERFACE dx
     if(NT_SUCCESS(status))status=GpuStart(&a->Hardware);
 
     if(NT_SUCCESS(status))status=A830MemoryStart(a);
+#ifndef DADA_RENDER_ONLY
     if(NT_SUCCESS(status)) {
         /* Map the two independent fallback frames before DPU can take over.
            Allocation/CreateResource retains an ordinary-BO escape path. */
         QcomGpuScanoutStart(a);
         A830DpuInitialize(a);
     }
+#endif
     if(NT_SUCCESS(status))status=StartWorker(a);
 
     if(NT_SUCCESS(status))A830BridgeAttach(a);
@@ -129,7 +149,9 @@ static NTSTATUS Start(PVOID context,PDXGK_START_INFO start,PDXGKRNL_INTERFACE dx
 static NTSTATUS Remove(PVOID context){
     A830_ADAPTER *a=context;KeRemoveQueueDpc(&a->DisplayWake);KeFlushQueuedDpcs();
     A830BridgeRemove();
+#ifndef DADA_RENDER_ONLY
     IoFreeWorkItem(a->BrightnessWork);
+#endif
     ExFreePoolWithTag(a,GPU_TAG);return STATUS_SUCCESS;
 }
 static BOOLEAN Interrupt(PVOID context,ULONG message) {
@@ -188,10 +210,27 @@ static NTSTATUS APIENTRY MonitorLink(HANDLE adapter,DXGKARG_UPDATEMONITORLINKINF
 static NTSTATUS Descriptor(PVOID context,ULONG child,PDXGK_DEVICE_DESCRIPTOR descriptor) {
     UNREFERENCED_PARAMETER(context);UNREFERENCED_PARAMETER(child);UNREFERENCED_PARAMETER(descriptor);return STATUS_MONITOR_NO_DESCRIPTOR;
 }
+#ifdef DADA_RENDER_ONLY
+static NTSTATUS ResetToFence(A830_ADAPTER *a, ULONG aborted[A830_NODE_COUNT]);
+#endif
 static NTSTATUS Power(PVOID context,ULONG uid,DEVICE_POWER_STATE state,POWER_ACTION action) {
     UNREFERENCED_PARAMETER(action);
     if(state<PowerDeviceD0 || state>PowerDeviceD3)return STATUS_INVALID_PARAMETER;
+#ifdef DADA_RENDER_ONLY
+    A830_ADAPTER *a = context;
+    if (uid != DISPLAY_ADAPTER_HW_ID) return STATUS_NOT_SUPPORTED;
+    if (!a->GpuRegisters.QuadPart) return STATUS_SUCCESS;
+    if (state != PowerDeviceD0) {
+        if (a->Thread) StopWorker(a);
+        return STATUS_SUCCESS;
+    }
+    if (a->Thread) return STATUS_SUCCESS;
+    ULONG aborted[A830_NODE_COUNT];
+    NTSTATUS status = ResetToFence(a, aborted);
+    return NT_SUCCESS(status) ? StartWorker(a) : status;
+#else
     return A830DisplayPower(context,uid,state==PowerDeviceD0);
+#endif
 }
 static VOID Unload(VOID){A830BridgeDestroy();}
 static NTSTATUS APIENTRY Collect(HANDLE adapter,const DXGKARG_COLLECTDBGINFO *p) {
@@ -200,10 +239,9 @@ static NTSTATUS APIENTRY Collect(HANDLE adapter,const DXGKARG_COLLECTDBGINFO *p)
 static NTSTATUS APIENTRY StopCapture(HANDLE adapter,const DXGKARG_STOPCAPTURE *p) {
     UNREFERENCED_PARAMETER(adapter);UNREFERENCED_PARAMETER(p);return STATUS_SUCCESS;
 }
-static NTSTATUS APIENTRY StablePower(HANDLE adapter,const DXGKARG_SETSTABLEPOWERSTATE *p) {
-    UNREFERENCED_PARAMETER(p);A830_ADAPTER *a=adapter;
-
-    return a->Hardware.Online?STATUS_SUCCESS:STATUS_DEVICE_NOT_READY;
+static VOID APIENTRY StablePower(HANDLE adapter,const DXGKARG_SETSTABLEPOWERSTATE *p) {
+    UNREFERENCED_PARAMETER(adapter);
+    UNREFERENCED_PARAMETER(p);
 }
 static NTSTATUS APIENTRY Calibrate(HANDLE adapter,UINT32 node,UINT32 engine,DXGKARG_CALIBRATEGPUCLOCK *p) {
     A830_ADAPTER *a=adapter;if(node || engine)return STATUS_INVALID_PARAMETER;
@@ -238,7 +276,9 @@ static VOID ResetDevice(PVOID context) {
     A830_ADAPTER *a=context;InterlockedExchange(&a->Failed,STATUS_DEVICE_HARDWARE_ERROR);
     /* Bugcheck callbacks cannot wait or delete timers. Restore inherited
        framebuffer addresses using the dedicated MMIO-only DPU hook. */
+#ifndef DADA_RENDER_ONLY
     A830DpuRestoreRegisters(a);
+#endif
     if(a->Hardware.Powered && a->Hardware.Stage>=6){Gw(&a->Hardware,REG_A8XX_CP_SQE_CNTL,3);Gw(&a->Hardware,REG_A8XX_RBBM_INT_0_MASK,0);}
 }
 static NTSTATUS Interface(PVOID context,PQUERY_INTERFACE query) {
@@ -371,7 +411,9 @@ static NTSTATUS ResetToFence(A830_ADAPTER *a,ULONG aborted[A830_NODE_COUNT]) {
     if(NT_SUCCESS(status))status=A830Map(a,&a->Memory.Segment,A830_SEGMENT_ADDRESS);
     if(NT_SUCCESS(status))status=A830Map(a,&a->Memory.Commands,A830_COMMAND_ADDRESS);
     if(NT_SUCCESS(status))status=A830SharedRestore(a);
+#ifndef DADA_RENDER_ONLY
     if(NT_SUCCESS(status))status=QcomGpuScanoutAfterReset(a);
+#endif
     if(NT_SUCCESS(status)) {
         /* All WDDM work up to this snapshot has now been quiesced/aborted.
            Do not use Hardware.Submitted: scanout copies have private fences. */
@@ -407,13 +449,21 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT object,PUNICODE_STRING path) {
     DRIVER_INITIALIZATION_DATA d={0};d.Version=DXGKDDI_INTERFACE_VERSION;
     d.DxgkDdiAddDevice=Add;d.DxgkDdiStartDevice=Start;d.DxgkDdiStopDevice=A830AdapterStop;d.DxgkDdiRemoveDevice=Remove;
     d.DxgkDdiInterruptRoutine=Interrupt;d.DxgkDdiDpcRoutine=Dpc;d.DxgkDdiDispatchIoRequest=Dispatch;
+#ifndef DADA_RENDER_ONLY
     d.DxgkDdiQueryChildRelations=Children;d.DxgkDdiQueryChildStatus=ChildStatus;d.DxgkDdiQueryDeviceDescriptor=Descriptor;
     d.DxgkDdiUpdateMonitorLinkInfo=MonitorLink;
-    d.DxgkDdiSetPowerState=Power;d.DxgkDdiResetDevice=ResetDevice;d.DxgkDdiUnload=Unload;d.DxgkDdiQueryInterface=Interface;
+#endif
+    d.DxgkDdiSetPowerState=Power;d.DxgkDdiResetDevice=ResetDevice;d.DxgkDdiUnload=Unload;
+#ifndef DADA_RENDER_ONLY
+    d.DxgkDdiQueryInterface=Interface;
+#endif
     d.DxgkDdiCollectDbgInfo=Collect;
     d.DxgkDdiStopCapture=StopCapture;d.DxgkDdiSetStablePowerState=StablePower;
     d.DxgkDdiCalibrateGpuClock=Calibrate;
-    d.DxgkDdiPresent=Present;d.DxgkDdiControlInterrupt=ControlInterrupt;d.DxgkDdiCancelCommand=Cancel;
+#ifndef DADA_RENDER_ONLY
+    d.DxgkDdiPresent=Present;d.DxgkDdiControlInterrupt=ControlInterrupt;
+#endif
+    d.DxgkDdiCancelCommand=Cancel;
     d.DxgkDdiQueryAdapterInfo=A830Query;d.DxgkDdiCreateDevice=CreateDevice;d.DxgkDdiDestroyDevice=DestroyDevice;
     d.DxgkDdiCreateAllocation=A830CreateAllocation;d.DxgkDdiDestroyAllocation=A830DestroyAllocation;
     d.DxgkDdiOpenAllocation=Open;d.DxgkDdiCloseAllocation=Close;d.DxgkDdiDescribeAllocation=Describe;
@@ -427,8 +477,13 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT object,PUNICODE_STRING path) {
     d.DxgkDdiBuildPagingBuffer=A830Paging;d.DxgkDdiPreemptCommand=Preempt;d.DxgkDdiQueryCurrentFence=Fence;
     d.DxgkDdiGetNodeMetadata=Metadata;d.DxgkDdiResetFromTimeout=Reset;d.DxgkDdiRestartFromTimeout=Restart;
     d.DxgkDdiQueryDependentEngineGroup=EngineGroup;d.DxgkDdiQueryEngineStatus=EngineStatus;d.DxgkDdiResetEngine=ResetEngine;
+#ifndef DADA_RENDER_ONLY
     A830DisplayDdi(&d);
+#endif
 
+#ifdef DADA_RENDER_ONLY
+    DadaGpuDriverObject = object;
+#endif
     NTSTATUS status=DxgkInitialize(object,path,&d);
     if(NT_SUCCESS(status))status=A830BridgeInitialize(object);
     return status;

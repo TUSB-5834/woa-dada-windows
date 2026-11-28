@@ -130,8 +130,8 @@ static VOID Pipe(GPU *g,ULONG pipe) {
 }
 static NTSTATUS Buffers(GPU *g) {
 
-    NTSTATUS status=Microcode(g,&g->Sqe,L"\\SystemRoot\\System32\\drivers\\qcom-gpu\\gen80000_sqe.fw",0x40010000);
-    if(NT_SUCCESS(status))status=Microcode(g,&g->Aqe,L"\\SystemRoot\\System32\\drivers\\qcom-gpu\\gen80000_aqe.fw",0x40030000);
+    NTSTATUS status=Microcode(g,&g->Sqe,GPU_FIRMWARE_PATH(L"gen80000_sqe.fw"),0x40010000);
+    if(NT_SUCCESS(status))status=Microcode(g,&g->Aqe,GPU_FIRMWARE_PATH(L"gen80000_aqe.fw"),0x40030000);
     if(NT_SUCCESS(status))status=GpuAllocate(&g->Memory,4096);
     if(NT_SUCCESS(status))status=GpuMap(g,0,&g->Memory,0x40000000);
     if(NT_SUCCESS(status))status=GpuAllocate(&g->Ring,32768);

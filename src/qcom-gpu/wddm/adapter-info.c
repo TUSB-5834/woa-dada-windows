@@ -45,14 +45,20 @@ NTSTATUS APIENTRY A830Query(HANDLE adapter,const DXGKARG_QUERYADAPTERINFO *q) {
         c->HighestAcceptableAddress.QuadPart=0xFFFFFFFFFFF;
         c->MemoryManagementCaps.VirtualAddressingSupported=1;c->MemoryManagementCaps.GpuMmuSupported=1;
         c->MemoryManagementCaps.NonCpuVisiblePrimary=1;
+#ifndef DADA_RENDER_ONLY
         c->FlipCaps.FlipOnVSyncMmIo=1;
         c->MaxQueuedFlipOnVSync=1;
+#endif
         c->MaxAllocationListSlotId=127;c->SchedulingCaps.MultiEngineAware=1;
         c->SchedulingCaps.PreemptionAware=1;c->SchedulingCaps.CancelCommandAware=1;
         c->GpuEngineTopology.NbAsymetricProcessingNodes=A830_NODE_COUNT;c->WDDMVersion=DXGKDDI_WDDMv2_4;
         c->PreemptionCaps.GraphicsPreemptionGranularity=D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
         c->PreemptionCaps.ComputePreemptionGranularity=D3DKMDT_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY;
-        c->SupportNonVGA=TRUE;c->SupportPerEngineTDR=TRUE;c->SupportSmoothRotation=TRUE;return STATUS_SUCCESS;
+        c->SupportNonVGA=TRUE;c->SupportPerEngineTDR=TRUE;
+#ifndef DADA_RENDER_ONLY
+        c->SupportSmoothRotation=TRUE;
+#endif
+        return STATUS_SUCCESS;
     }
     if(q->Type==DXGKQAITYPE_GPUMMUCAPS) {
         if(q->InputDataSize!=sizeof(DXGK_QUERYGPUMMUCAPSIN) || !q->pInputData || ((DXGK_QUERYGPUMMUCAPSIN *)q->pInputData)->PhysicalAdapterIndex ||

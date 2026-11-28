@@ -15,12 +15,16 @@ NTSTATUS A830MemoryStart(A830_ADAPTER *a) {
     if(NT_SUCCESS(status))status=A830Map(a,b,A830_SEGMENT_ADDRESS);
     if(NT_SUCCESS(status))status=GpuAllocate(&a->Memory.Commands,A830_COMMAND_BYTES);
     if(NT_SUCCESS(status))status=A830Map(a,&a->Memory.Commands,A830_COMMAND_ADDRESS);
+#ifndef DADA_RENDER_ONLY
     if(NT_SUCCESS(status))status=A830ScanoutStart(a);
+#endif
     return status;
 }
 VOID A830MemoryStop(A830_ADAPTER *a) {
     a->PagingRoot=0;
+#ifndef DADA_RENDER_ONLY
     A830ScanoutStop(a);
+#endif
 
     A830SharedStop(a);GpuFree(&a->Memory.Commands);GpuFree(&a->Memory.Segment);
 }
