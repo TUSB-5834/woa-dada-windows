@@ -68,6 +68,7 @@ static struct {
     PUCHAR Ipcc;
     ULONG Partition;
     ULONG PartitionSize;
+    ULONG Cacheline;
     PUCHAR Smp2pIn;
     ULONG Smp2pInSize;
     PUCHAR Smp2pOut;
@@ -149,33 +150,53 @@ static VOID SmemUnlock(VOID) {
 static PUCHAR SmemFind(ULONG wanted, ULONG *size_out) {
     if (!gModem.Smem || !gModem.Partition) return NULL;
     ULONG free_off = Rd32(gModem.Smem, gModem.Partition + 12u);
+    if (free_off < 32u || free_off > gModem.PartitionSize) return NULL;
     ULONG cursor = 32u;
     while (cursor + 16u <= free_off && cursor + 16u <= gModem.PartitionSize) {
         ULONG base = gModem.Partition + cursor;
         ULONG item_size = Rd32(gModem.Smem, base + 4u);
         USHORT pad_data = Rd16(gModem.Smem, base + 8u);
         USHORT pad_hdr = Rd16(gModem.Smem, base + 10u);
-        if (Rd16(gModem.Smem, base) != DADA_SMEM_CANARY) return NULL;
-        if (item_size < pad_data || cursor + 16u + pad_hdr + item_size > gModem.PartitionSize) return NULL;
+        if (Rd16(gModem.Smem, base) != DADA_SMEM_CANARY) break;
+        if (item_size < pad_data || cursor + 16u + pad_hdr + item_size > gModem.PartitionSize) break;
         if (Rd16(gModem.Smem, base + 2u) == wanted) {
             if (size_out) *size_out = item_size - pad_data;
             return gModem.Smem + base + 16u + pad_hdr;
         }
         cursor += 16u + pad_hdr + item_size;
     }
+    /* Cached SMEM entries grow backwards from PartitionSize down to cached_off. */
+    ULONG cached = Rd32(gModem.Smem, gModem.Partition + 16u);
+    if (cached < free_off || cached > gModem.PartitionSize || !gModem.Cacheline) return NULL;
+    ULONG hdr_sz = (16u + gModem.Cacheline - 1u) & ~(gModem.Cacheline - 1u);
+    if (hdr_sz > gModem.PartitionSize) return NULL;
+    for (ULONG at = gModem.PartitionSize - hdr_sz; at > cached; ) {
+        ULONG base = gModem.Partition + at;
+        ULONG item_size = Rd32(gModem.Smem, base + 4u);
+        USHORT pad_data = Rd16(gModem.Smem, base + 8u);
+        if (Rd16(gModem.Smem, base) != DADA_SMEM_CANARY || pad_data > item_size || item_size > at - cached) break;
+        if (Rd16(gModem.Smem, base + 2u) == wanted) {
+            if (size_out) *size_out = item_size - pad_data;
+            return gModem.Smem + base - item_size;
+        }
+        if (item_size > at || hdr_sz > at - item_size) break;
+        at -= item_size + hdr_sz;
+    }
     return NULL;
 }
 
-static PUCHAR SmemAlloc(ULONG item, ULONG size) {
+static PUCHAR SmemAlloc(ULONG item, ULONG size, ULONG *size_out) {
     PUCHAR found = NULL;
     ULONG aligned = (size + 7u) & ~7u;
     if (!SmemLock()) return NULL;
-    found = SmemFind(item, NULL);
+    found = SmemFind(item, size_out);
     if (!found) {
         ULONG free_off = Rd32(gModem.Smem, gModem.Partition + 12u);
         ULONG cached = Rd32(gModem.Smem, gModem.Partition + 16u);
-        if (free_off + 16u + aligned <= cached && cached <= gModem.PartitionSize) {
+        if (free_off >= 32u && cached <= gModem.PartitionSize && free_off <= cached &&
+            cached - free_off >= 16u && aligned <= cached - free_off - 16u) {
             ULONG base = gModem.Partition + free_off;
+            for (ULONG i = 0; i < aligned; i += 4u) Wr32(gModem.Smem, base + 16u + i, 0u);
             Wr16(gModem.Smem, base, DADA_SMEM_CANARY);
             Wr16(gModem.Smem, base + 2u, (USHORT)item);
             Wr32(gModem.Smem, base + 4u, aligned);
@@ -185,6 +206,7 @@ static PUCHAR SmemAlloc(ULONG item, ULONG size) {
             KeMemoryBarrier();
             Wr32(gModem.Smem, gModem.Partition + 12u, free_off + 16u + aligned);
             found = gModem.Smem + base + 16u;
+            if (size_out) *size_out = size;
         }
     }
     SmemUnlock();
@@ -236,7 +258,24 @@ static VOID UpdateSmp2pAndCrashReason(VOID) {
     if (!gModem.Smp2pIn) {
         gModem.Smp2pIn = SmemFind(DADA_MPSS_SMP2P_IN_ITEM, &gModem.Smp2pInSize);
     }
-    if (gModem.Smp2pIn && gModem.Smp2pInSize >= 16u && Rd32(gModem.Smp2pIn, 0) == DADA_SMP2P_MAGIC) {
+    if (gModem.Smp2pIn && gModem.Smp2pInSize >= 20u && Rd32(gModem.Smp2pIn, 0) == DADA_SMP2P_MAGIC) {
+        /* Negotiate SMP2P version/features and mirror RESTART_DONE -> RESTART_ACK (offset 16). */
+        ULONG peer_ver = Rd32(gModem.Smp2pIn, 4u);
+        if (gModem.Smp2pOut && (peer_ver & 0xFFu) >= 1u && (peer_ver & 0xFFu) <= 2u) {
+            ULONG out_ver = Rd32(gModem.Smp2pOut, 4u);
+            ULONG neg = (peer_ver & 0xFFu) | (peer_ver & out_ver & 0x100u);
+            if (out_ver != neg) {
+                Wr32(gModem.Smp2pOut, 4u, neg);
+                KickIpcc(DADA_IPCC_SIGNAL_SMP2P);
+            }
+            ULONG out_flags = Rd32(gModem.Smp2pOut, 16u);
+            ULONG ack = (Rd32(gModem.Smp2pIn, 16u) & 1u) << 1;
+            if ((out_flags & 2u) != ack && (peer_ver & 0x100u)) {
+                Wr32(gModem.Smp2pOut, 16u, (out_flags & ~2u) | ack);
+                KickIpcc(DADA_IPCC_SIGNAL_SMP2P);
+            }
+        }
+
         USHORT valid_entries = Rd16(gModem.Smp2pIn, 14u);
         USHORT total_entries = Rd16(gModem.Smp2pIn, 12u);
         if (valid_entries > total_entries) valid_entries = total_entries;
@@ -244,8 +283,9 @@ static VOID UpdateSmp2pAndCrashReason(VOID) {
         gModem.Smp2pInValid = 1u;
         gModem.Smp2pInEntries = valid_entries;
 
+        /* SMP2P packed header is 20 bytes (magic, ver/feat, local/remote pid, total/valid, flags). */
         for (USHORT i = 0; i < valid_entries; i++) {
-            ULONG off = 16u + (ULONG)i * 20u;
+            ULONG off = 20u + (ULONG)i * 20u;
             if (off + 20u > gModem.Smp2pInSize) break;
             CHAR name[17];
             for (ULONG c = 0; c < 16u; c += 4u) {
@@ -637,6 +677,7 @@ static BOOLEAN EnsureSmemAndGlinkReady(VOID) {
                 (h0 == DADA_MPSS_REMOTE_PID && h1 == DADA_MPSS_LOCAL_PID)) {
                 gModem.Partition = Rd32(gModem.Smem, entry);
                 gModem.PartitionSize = Rd32(gModem.Smem, entry + 4u);
+                gModem.Cacheline = Rd32(gModem.Smem, entry + 16u);
             }
         }
         if (!gModem.Partition || gModem.Partition + gModem.PartitionSize > DADA_SMEM_SIZE ||
@@ -650,8 +691,10 @@ static BOOLEAN EnsureSmemAndGlinkReady(VOID) {
     UpdateSmp2pAndCrashReason();
 
     if (!gModem.Smp2pOut) {
-        gModem.Smp2pOut = SmemAlloc(DADA_MPSS_SMP2P_OUT_ITEM, DADA_SMP2P_ITEM_SIZE);
-        if (!gModem.Smp2pOut) {
+        ULONG out_sz = 0;
+        gModem.Smp2pOut = SmemAlloc(DADA_MPSS_SMP2P_OUT_ITEM, DADA_SMP2P_ITEM_SIZE, &out_sz);
+        if (!gModem.Smp2pOut || out_sz < 40u) {
+            gModem.Smp2pOut = NULL;
             gModem.LinkStatus = STATUS_DEVICE_NOT_READY;
             return FALSE;
         }
@@ -661,10 +704,16 @@ static BOOLEAN EnsureSmemAndGlinkReady(VOID) {
             Wr16(gModem.Smp2pOut, 8u, (USHORT)DADA_MPSS_LOCAL_PID);
             Wr16(gModem.Smp2pOut, 10u, (USHORT)DADA_MPSS_REMOTE_PID);
             Wr16(gModem.Smp2pOut, 12u, 16u);
-            Wr16(gModem.Smp2pOut, 14u, 0u);
+            Wr16(gModem.Smp2pOut, 14u, 1u);
+            static const CHAR kMasterName[16] = "master-kernel";
+            for (ULONG i = 0; i < 16u; i += 4u) {
+                ULONG w = 0;
+                RtlCopyMemory(&w, kMasterName + i, 4u);
+                Wr32(gModem.Smp2pOut, 20u + i, w);
+            }
             KeMemoryBarrier();
-            UCHAR ver = (gModem.Smp2pIn != NULL && READ_REGISTER_UCHAR(gModem.Smp2pIn + 4u) != 0)
-                        ? READ_REGISTER_UCHAR(gModem.Smp2pIn + 4u) : 2u;
+            UCHAR ver = (gModem.Smp2pIn != NULL && gModem.Smp2pInSize >= 20u && (Rd32(gModem.Smp2pIn, 4u) & 0xFFu) != 0)
+                        ? (UCHAR)(Rd32(gModem.Smp2pIn, 4u) & 0xFFu) : 2u;
             Wr32(gModem.Smp2pOut, 4u, (1u << 8) | ver);
         }
         KickIpcc(DADA_IPCC_SIGNAL_SMP2P);
@@ -672,9 +721,9 @@ static BOOLEAN EnsureSmemAndGlinkReady(VOID) {
 
     if (!gModem.Desc || !gModem.TxFifo) {
         ULONG desc_len = 0;
-        gModem.Desc = SmemFind(DADA_GLINK_DESC_ITEM, &desc_len);
-        gModem.TxFifo = SmemFind(DADA_GLINK_TX_ITEM, &gModem.TxLength);
-        if (!gModem.Desc || !gModem.TxFifo || gModem.TxLength < 32u) {
+        gModem.Desc = SmemAlloc(DADA_GLINK_DESC_ITEM, 32u, &desc_len);
+        gModem.TxFifo = SmemAlloc(DADA_GLINK_TX_ITEM, 0x4000u, &gModem.TxLength);
+        if (!gModem.Desc || desc_len < 16u || !gModem.TxFifo || gModem.TxLength < 32u) {
             gModem.Desc = NULL;
             gModem.TxFifo = NULL;
             gModem.LinkStatus = STATUS_DEVICE_NOT_READY;

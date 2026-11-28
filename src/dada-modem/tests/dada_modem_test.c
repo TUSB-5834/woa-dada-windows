@@ -203,12 +203,26 @@ static void test_pdmap(void) {
         "    { \"provider\": \"wlan\", \"service\": \"fw\" }\n"
         "  ]\n"
         "}\n";
+    static const char kJson2[] =
+        "{\n"
+        "  \"sr_version\": { \"major\": 1, \"minor\": 1, \"patch\": 1 },\n"
+        "  \"sr_domain\": {\n"
+        "    \"soc\": \"msm\", \"domain\": \"modem\", \"subdomain\": \"oem_pd\",\n"
+        "    \"qmi_instance_id\": 180\n"
+        "  },\n"
+        "  \"sr_service\": [\n"
+        "    { \"provider\": \"oempd\", \"service\": \"srv1\" }\n"
+        "  ]\n"
+        "}\n";
     DADA_PDMAP_DB db;
     DadaPdMapInit(&db);
     assert(DadaPdMapLoadJson(&db, kJson, (dm_u32)strlen(kJson)) == 1);
-    assert(db.DomainCount == 1u && db.ServiceCount == 2u);
+    assert(DadaPdMapLoadJson(&db, kJson2, (dm_u32)strlen(kJson2)) == 1);
+    assert(db.DomainCount == 2u && db.ServiceCount == 3u);
     assert(strcmp(db.Domains[0].Name, "msm/modem/root_pd") == 0);
     assert(db.Domains[0].ServiceData == 42u);
+    assert(strcmp(db.Domains[1].Name, "msm/modem/oem_pd") == 0);
+    assert(db.Domains[1].Instance == 180u);
 
     dm_u8 req[128], resp[512];
     dm_u32 p = DadaQmiBegin(req, sizeof(req), DADA_QMI_REQUEST, 10u, DADA_SERVREG_GET_DOMAIN_LIST);
@@ -251,6 +265,24 @@ static int fake_tftp_read(void *ctx, const DADA_TQFTP_PATH *p, dm_u32 off, dm_u8
     return 1;
 }
 
+static dm_u8 gFakeTftpWriteBuf[64];
+static dm_u32 gFakeTftpWriteLen = 0;
+
+static int fake_tftp_write(void *ctx, const DADA_TQFTP_PATH *p, dm_u32 off, const dm_u8 *src, dm_u32 len, int trunc) {
+    (void)ctx;
+    if (p->Domain != DADA_TQFTP_DOMAIN_RW) return 0;
+    if (trunc) {
+        memset(gFakeTftpWriteBuf, 0, sizeof(gFakeTftpWriteBuf));
+        gFakeTftpWriteLen = 0;
+    }
+    if (len > 0 && src) {
+        if (off + len > sizeof(gFakeTftpWriteBuf)) return 0;
+        memcpy(gFakeTftpWriteBuf + off, src, len);
+        if (off + len > gFakeTftpWriteLen) gFakeTftpWriteLen = off + len;
+    }
+    return 1;
+}
+
 static void test_tqftp(void) {
     DADA_TQFTP_PATH tp;
     assert(DadaTqftpResolvePath("/readonly/vendor/mbn/mcfg.mbn", 0, &tp) == 1);
@@ -261,7 +293,7 @@ static void test_tqftp(void) {
 
     DADA_TQFTP_SESSION sess;
     memset(&sess, 0, sizeof(sess));
-    DADA_TQFTP_OPS ops = { fake_tftp_stat, fake_tftp_read };
+    DADA_TQFTP_OPS ops = { fake_tftp_stat, fake_tftp_read, fake_tftp_write };
 
     /* RRQ with blksize=8, tsize=0 */
     dm_u8 rrq[] = {
@@ -285,6 +317,24 @@ static void test_tqftp(void) {
     rlen = DadaTqftpHandlePacket(&sess, &ops, NULL, 0u, 99u, ack1, sizeof(ack1), resp, sizeof(resp));
     assert(rlen == 6u && resp[1] == DADA_TFTP_OP_DATA && resp[3] == 2u && memcmp(resp + 4, "89", 2u) == 0);
     assert(sess.Active == 0);
+
+    /* WRQ to /readwrite/server_check.txt + DATA("hello") -> ACK(1) */
+    dm_u8 wrq[] = {
+        0, 2,
+        '/', 'r', 'e', 'a', 'd', 'w', 'r', 'i', 't', 'e', '/', 's', 'e', 'r', 'v', 'e', 'r', '_', 'c', 'h', 'e', 'c', 'k', '.', 't', 'x', 't', 0,
+        'o', 'c', 't', 'e', 't', 0
+    };
+    rlen = DadaTqftpHandlePacket(&sess, &ops, NULL, 0u, 100u, wrq, sizeof(wrq), resp, sizeof(resp));
+    assert(rlen == 4u && resp[1] == DADA_TFTP_OP_ACK && resp[3] == 0u && sess.Active == 1 && sess.IsWrite == 1);
+    dm_u8 data1[] = { 0, 3, 0, 1, 'h', 'e', 'l', 'l', 'o' };
+    rlen = DadaTqftpHandlePacket(&sess, &ops, NULL, 0u, 100u, data1, sizeof(data1), resp, sizeof(resp));
+    assert(rlen == 4u && resp[1] == DADA_TFTP_OP_ACK && resp[3] == 1u && sess.Active == 0);
+    assert(gFakeTftpWriteLen == 5u && memcmp(gFakeTftpWriteBuf, "hello", 5u) == 0);
+
+    /* WRQ to /readonly/... must be rejected */
+    dm_u8 wrq_ro[] = { 0, 2, '/', 'r', 'e', 'a', 'd', 'o', 'n', 'l', 'y', '/', 'x', 0, 'o', 'c', 't', 'e', 't', 0 };
+    rlen = DadaTqftpHandlePacket(&sess, &ops, NULL, 0u, 101u, wrq_ro, sizeof(wrq_ro), resp, sizeof(resp));
+    assert(rlen > 4u && resp[1] == DADA_TFTP_OP_ERROR);
 }
 
 static void test_qmi_clients(void) {

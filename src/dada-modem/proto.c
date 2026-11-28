@@ -526,7 +526,8 @@ int DadaPdMapLoadJson(DADA_PDMAP_DB *db, const char *json, dm_u32 len) {
     if ((v = find_key_in_range(dom_open, dom_close, "soc")) != NULL) parse_json_str(v, dom_close, soc, sizeof(soc));
     if ((v = find_key_in_range(dom_open, dom_close, "domain")) != NULL) parse_json_str(v, dom_close, domain_name, sizeof(domain_name));
     if ((v = find_key_in_range(dom_open, dom_close, "subdomain")) != NULL) parse_json_str(v, dom_close, subdomain, sizeof(subdomain));
-    if ((v = find_key_in_range(dom_open, dom_close, "qmi-instance-id")) != NULL) parse_json_u32(v, dom_close, &dom.Instance);
+    if ((v = find_key_in_range(dom_open, dom_close, "qmi_instance_id")) != NULL) parse_json_u32(v, dom_close, &dom.Instance);
+    else if ((v = find_key_in_range(dom_open, dom_close, "qmi-instance-id")) != NULL) parse_json_u32(v, dom_close, &dom.Instance);
     if ((v = find_key_in_range(dom_open, dom_close, "service_data_valid")) != NULL) {
         dm_u32 tmp = 0;
         if (parse_json_u32(v, dom_close, &tmp)) dom.ServiceDataValid = (dm_u8)(tmp != 0);
@@ -831,7 +832,7 @@ dm_u32 DadaTqftpHandlePacket(DADA_TQFTP_SESSION *sess, const DADA_TQFTP_OPS *ops
     }
 
     if (op == DADA_TFTP_OP_ACK) {
-        if (!sess->Active || sess->RemoteNode != src_node || sess->RemotePort != src_port) return 0;
+        if (!sess->Active || sess->IsWrite || sess->RemoteNode != src_node || sess->RemotePort != src_port) return 0;
         dm_u16 ack_blk = rd16be(req + 2);
         dm_u16 next_blk = (dm_u16)(ack_blk + 1u);
         sess->NextBlock = next_blk;
@@ -839,7 +840,98 @@ dm_u32 DadaTqftpHandlePacket(DADA_TQFTP_SESSION *sess, const DADA_TQFTP_OPS *ops
     }
 
     if (op == DADA_TFTP_OP_WRQ) {
-        return tftp_error(resp, resp_cap, 2u, "read-only tqftp");
+        const char *p = (const char *)(req + 2);
+        const char *end = (const char *)(req + req_len);
+        const char *z = (const char *)memchr(p, '\0', (size_t)(end - p));
+        if (!z) return tftp_error(resp, resp_cap, 4u, "bad wrq");
+        const char *fname = p;
+        p = z + 1;
+        z = (const char *)memchr(p, '\0', (size_t)(end - p));
+        if (!z) return tftp_error(resp, resp_cap, 4u, "bad mode");
+        p = z + 1;
+
+        DADA_TQFTP_PATH resolved;
+        if (!DadaTqftpResolvePath(fname, 1, &resolved) || resolved.Domain != DADA_TQFTP_DOMAIN_RW) {
+            return tftp_error(resp, resp_cap, 2u, "access violation");
+        }
+        if (!ops || !ops->WriteFileAt) {
+            return tftp_error(resp, resp_cap, 2u, "read-only tqftp");
+        }
+
+        dm_u32 blksize = 512u;
+        dm_u32 seek = 0u;
+        int has_opts = 0, want_blksize = 0, want_seek = 0;
+        while (p < end) {
+            const char *kz = (const char *)memchr(p, '\0', (size_t)(end - p));
+            if (!kz) break;
+            const char *key = p;
+            p = kz + 1;
+            if (p >= end) break;
+            const char *vz = (const char *)memchr(p, '\0', (size_t)(end - p));
+            if (!vz) break;
+            const char *val = p;
+            p = vz + 1;
+
+            dm_u32 num = 0;
+            if (p_streq_ci(key, "blksize") && parse_u32_dec(val, &num)) {
+                if (num < 8u) num = 8u;
+                if (num > 8192u) num = 8192u;
+                blksize = num;
+                want_blksize = 1;
+                has_opts = 1;
+            } else if (p_streq_ci(key, "seek") && parse_u32_dec(val, &num)) {
+                seek = num;
+                want_seek = 1;
+                has_opts = 1;
+            }
+        }
+
+        if (!ops->WriteFileAt(ops_ctx, &resolved, seek, NULL, 0u, seek == 0u ? 1 : 0)) {
+            return tftp_error(resp, resp_cap, 2u, "open write failed");
+        }
+
+        memset(sess, 0, sizeof(*sess));
+        sess->Active = 1;
+        sess->IsWrite = 1;
+        sess->Path = resolved;
+        sess->BlkSize = blksize;
+        sess->SeekOffset = seek;
+        sess->NextBlock = 1u;
+        sess->RemoteNode = src_node;
+        sess->RemotePort = src_port;
+
+        if (has_opts) {
+            wr16be(resp, DADA_TFTP_OP_OACK);
+            dm_u32 pos = 2u;
+            if (want_blksize) pos = tftp_append_opt(resp, resp_cap, pos, "blksize", blksize);
+            if (want_seek) pos = tftp_append_opt(resp, resp_cap, pos, "seek", seek);
+            return pos;
+        }
+        wr16be(resp, DADA_TFTP_OP_ACK);
+        wr16be(resp + 2, 0u);
+        return 4u;
+    }
+
+    if (op == DADA_TFTP_OP_DATA) {
+        if (!sess->Active || !sess->IsWrite || sess->RemoteNode != src_node || sess->RemotePort != src_port) {
+            return tftp_error(resp, resp_cap, 5u, "unknown transfer");
+        }
+        if (!ops || !ops->WriteFileAt) {
+            return tftp_error(resp, resp_cap, 0u, "io error");
+        }
+        dm_u16 blk = rd16be(req + 2);
+        dm_u32 dlen = req_len - 4u;
+        if (blk == 0u || dlen > sess->BlkSize) {
+            return tftp_error(resp, resp_cap, 4u, "bad data block");
+        }
+        dm_u32 off = sess->SeekOffset + (dm_u32)(blk - 1u) * sess->BlkSize;
+        if (dlen > 0 && !ops->WriteFileAt(ops_ctx, &sess->Path, off, req + 4, dlen, 0)) {
+            return tftp_error(resp, resp_cap, 3u, "write failed");
+        }
+        if (dlen < sess->BlkSize) sess->Active = 0;
+        wr16be(resp, DADA_TFTP_OP_ACK);
+        wr16be(resp + 2, blk);
+        return 4u;
     }
     return 0;
 }

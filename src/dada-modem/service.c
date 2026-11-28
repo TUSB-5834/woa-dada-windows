@@ -213,6 +213,27 @@ static int tqftp_read_at(void *cookie, const DADA_TQFTP_PATH *tp, dm_u32 offset,
     return 1;
 }
 
+static int tqftp_write_at(void *cookie, const DADA_TQFTP_PATH *tp, dm_u32 offset,
+                          const dm_u8 *src, dm_u32 len, int truncate) {
+    MODEM_SVC_CTX *ctx = (MODEM_SVC_CTX *)cookie;
+    if (tp->Domain != DADA_TQFTP_DOMAIN_RW) return 0;
+    WCHAR path[MAX_PATH];
+    if (!tqftp_build_win_path(ctx, tp, path, MAX_PATH)) return 0;
+    ensure_dirs_for_file(path);
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, truncate ? CREATE_ALWAYS : OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    int ok = 1;
+    if (len > 0 && src) {
+        LARGE_INTEGER li;
+        li.QuadPart = (LONGLONG)offset;
+        DWORD wr = 0;
+        ok = SetFilePointerEx(h, li, NULL, FILE_BEGIN) && WriteFile(h, src, len, &wr, NULL) && wr == len;
+    }
+    CloseHandle(h);
+    return ok;
+}
+
 static void load_pd_jsons(MODEM_SVC_CTX *ctx, DADA_PDMAP_DB *db) {
     WCHAR pattern[MAX_PATH];
     if (!join_path_ascii(ctx->RoRoot, "pd\\*.jsn", pattern, MAX_PATH)) return;
@@ -254,7 +275,7 @@ static void publish_local_services(HANDLE dev, dm_u32 mpss_node) {
     dm_u32 n;
     n = DadaQrtrPackNewServer(pkt, sizeof(pkt), DADA_QMI_SVC_RMTFS, 1u, DADA_QRTR_LOCAL_NODE, DADA_MODEM_PORT_RMTFS, mpss_node);
     send_qrtr(dev, pkt, n);
-    n = DadaQrtrPackNewServer(pkt, sizeof(pkt), DADA_QMI_SVC_SERVREG_LOC, 1u, DADA_QRTR_LOCAL_NODE, DADA_MODEM_PORT_PDMAP, mpss_node);
+    n = DadaQrtrPackNewServer(pkt, sizeof(pkt), DADA_QMI_SVC_SERVREG_LOC, 0x0101u, DADA_QRTR_LOCAL_NODE, DADA_MODEM_PORT_PDMAP, mpss_node);
     send_qrtr(dev, pkt, n);
     n = DadaQrtrPackNewServer(pkt, sizeof(pkt), DADA_QRTR_SVC_TQFTP, 1u, DADA_QRTR_LOCAL_NODE, DADA_MODEM_PORT_TQFTP, mpss_node);
     send_qrtr(dev, pkt, n);
@@ -311,7 +332,7 @@ static void run_modem_loop(int no_boot) {
         static const DADA_RMTFS_OPS kRmtfsOps = {
             rmtfs_read_part, rmtfs_write_part, rmtfs_sync_part, rmtfs_read_shmem, rmtfs_write_shmem
         };
-        static const DADA_TQFTP_OPS kTqftpOps = { tqftp_stat, tqftp_read_at };
+        static const DADA_TQFTP_OPS kTqftpOps = { tqftp_stat, tqftp_read_at, tqftp_write_at };
         DadaRmtfsInit(&rmtfs, rinfo.PhysAddr, rinfo.BufferSize, &kRmtfsOps, &ctx);
 
         int published = 0;
@@ -331,7 +352,7 @@ static void run_modem_loop(int no_boot) {
             if (pkt.Type == DADA_QRTR_TYPE_HELLO || (!published && pkt.SrcNode != DADA_QRTR_LOCAL_NODE)) {
                 publish_local_services(gDev, pkt.SrcNode);
                 published = 1;
-                log_line("Published RMTFS(14) + PD-Mapper(66) + TQFTP(4096) to MPSS");
+                log_line("Published RMTFS(14) + PD-Mapper(64) + TQFTP(4096) to MPSS");
                 continue;
             }
             if (pkt.Type != DADA_QRTR_TYPE_DATA) continue;

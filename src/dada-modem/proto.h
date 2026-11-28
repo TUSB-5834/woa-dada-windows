@@ -30,7 +30,7 @@
 #define DADA_QMI_SVC_UIM                0x0Bu
 #define DADA_QMI_SVC_RMTFS              0x0Eu   /* 14 */
 #define DADA_QMI_SVC_WDA                0x1Au
-#define DADA_QMI_SVC_SERVREG_LOC        0x42u   /* 66 */
+#define DADA_QMI_SVC_SERVREG_LOC        0x40u   /* 64 (pd-mapper SERVREG_LOC) */
 #define DADA_QRTR_SVC_TQFTP             0x1000u /* 4096 */
 
 #define DADA_MODEM_PORT_RMTFS           0x4010u
@@ -192,10 +192,12 @@ typedef struct {
 typedef struct {
     int (*StatFile)(void *ctx, const DADA_TQFTP_PATH *path, dm_u32 *size_out);
     int (*ReadFileAt)(void *ctx, const DADA_TQFTP_PATH *path, dm_u32 offset, dm_u8 *dst, dm_u32 len, dm_u32 *got_out);
+    int (*WriteFileAt)(void *ctx, const DADA_TQFTP_PATH *path, dm_u32 offset, const dm_u8 *src, dm_u32 len, int truncate);
 } DADA_TQFTP_OPS;
 
 typedef struct {
     int Active;
+    int IsWrite;
     DADA_TQFTP_PATH Path;
     dm_u32 FileSize;
     dm_u32 BlkSize;
