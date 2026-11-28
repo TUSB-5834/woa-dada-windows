@@ -1,5 +1,8 @@
 #include "adapter.h"
 #include "../regs.h"
+#ifdef DADA_RENDER_ONLY
+#include "../../dada-accelerators/gpu-render.h"
+#endif
 
 static BOOLEAN Barrier(PVOID context){UNREFERENCED_PARAMETER(context);return TRUE;}
 static VOID Synchronize(PVOID context) {
@@ -33,6 +36,9 @@ static VOID RegisterHardwareInfo(PDEVICE_OBJECT device) {
     ZwClose(key);
 }
 static NTSTATUS Add(PDEVICE_OBJECT device,PVOID *context) {
+#ifdef DADA_RENDER_ONLY
+    DadaRenderRecord(DadaRenderAddDevice, STATUS_PENDING);
+#endif
     A830_ADAPTER *a=ExAllocatePool2(POOL_FLAG_NON_PAGED,sizeof(*a),GPU_TAG);
     if(!a)return STATUS_INSUFFICIENT_RESOURCES;
 #ifndef DADA_RENDER_ONLY
@@ -115,6 +121,10 @@ static NTSTATUS Start(PVOID context,PDXGK_START_INFO start,PDXGKRNL_INTERFACE dx
 #endif
         return status;
     }
+#ifdef DADA_RENDER_ONLY
+    DadaRenderRecord(DadaRenderStartDevice, STATUS_PENDING);
+    if (!info.TranslatedResourceList) return STATUS_DEVICE_CONFIGURATION_ERROR;
+#endif
     PHYSICAL_ADDRESS registers={0};ULONG length=0;
     for(ULONG list=0;list<info.TranslatedResourceList->Count;list++) {
         PCM_PARTIAL_RESOURCE_LIST resources=&info.TranslatedResourceList->List[list].PartialResourceList;
@@ -124,12 +134,22 @@ static NTSTATUS Start(PVOID context,PDXGK_START_INFO start,PDXGKRNL_INTERFACE dx
         }
     }
 
+#ifdef DADA_RENDER_ONLY
+    if (registers.QuadPart != 0x03D00000 || length != GPU_WINDOW)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    status = DadaRenderAuthenticate();
+    if (!NT_SUCCESS(status)) return status;
+    DadaRenderRecord(DadaRenderBind, STATUS_PENDING);
+#endif
     a->GpuRegisters=registers;a->GpuRegisterSize=length;
 
     status=GpuBind(&a->Hardware,registers,length);
 
     if(NT_SUCCESS(status))status=GpuStart(&a->Hardware);
 
+#ifdef DADA_RENDER_ONLY
+    if (NT_SUCCESS(status)) DadaRenderRecord(DadaRenderMemory, STATUS_PENDING);
+#endif
     if(NT_SUCCESS(status))status=A830MemoryStart(a);
 #ifndef DADA_RENDER_ONLY
     if(NT_SUCCESS(status)) {
@@ -139,9 +159,15 @@ static NTSTATUS Start(PVOID context,PDXGK_START_INFO start,PDXGKRNL_INTERFACE dx
         A830DpuInitialize(a);
     }
 #endif
+#ifdef DADA_RENDER_ONLY
+    if (NT_SUCCESS(status)) DadaRenderRecord(DadaRenderWorker, STATUS_PENDING);
+#endif
     if(NT_SUCCESS(status))status=StartWorker(a);
 
     if(NT_SUCCESS(status))A830BridgeAttach(a);
+#ifdef DADA_RENDER_ONLY
+    DadaRenderRecord(DadaRenderReady, status);
+#endif
     if(!NT_SUCCESS(status))A830AdapterStop(a);
 
     return status;
@@ -232,7 +258,12 @@ static NTSTATUS Power(PVOID context,ULONG uid,DEVICE_POWER_STATE state,POWER_ACT
     return A830DisplayPower(context,uid,state==PowerDeviceD0);
 #endif
 }
-static VOID Unload(VOID){A830BridgeDestroy();}
+static VOID Unload(VOID){
+    A830BridgeDestroy();
+#ifdef DADA_RENDER_ONLY
+    DadaRenderCloseTrace();
+#endif
+}
 static NTSTATUS APIENTRY Collect(HANDLE adapter,const DXGKARG_COLLECTDBGINFO *p) {
     UNREFERENCED_PARAMETER(adapter);UNREFERENCED_PARAMETER(p);return STATUS_NOT_SUPPORTED;
 }
@@ -483,8 +514,14 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT object,PUNICODE_STRING path) {
 
 #ifdef DADA_RENDER_ONLY
     DadaGpuDriverObject = object;
+    DadaRenderOpenTrace();
+    DadaRenderRecord(DadaRenderEntry, STATUS_PENDING);
 #endif
     NTSTATUS status=DxgkInitialize(object,path,&d);
     if(NT_SUCCESS(status))status=A830BridgeInitialize(object);
+#ifdef DADA_RENDER_ONLY
+    DadaRenderRecord(DadaRenderInitialize, status);
+    if (!NT_SUCCESS(status)) DadaRenderCloseTrace();
+#endif
     return status;
 }

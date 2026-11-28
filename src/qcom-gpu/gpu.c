@@ -1,3 +1,9 @@
+#ifdef DADA_RENDER_ONLY
+#include "../dada-accelerators/gpu-render.h"
+#define START_STAGE(stage) DadaRenderRecord(stage, STATUS_PENDING)
+#else
+#define START_STAGE(stage) ((void)0)
+#endif
 #include "gpu.h"
 #include "regs.h"
 #include "tables.h"
@@ -199,11 +205,26 @@ static NTSTATUS StartLocked(GPU *g) {
     g->Fault=0;g->Submitted=0;g->Sequence=0;g->GmuResetReleased=FALSE;
     g->LastSubmitTime=g->PendingSince=g->RaisedAt=0;
     g->Stage=1;
+    START_STAGE(DadaRenderPower);
     NTSTATUS status=GpuPower(g,TRUE);
-    if(NT_SUCCESS(status)){g->Powered=TRUE;g->Stage=2;status=GpuMmuStart(g);}
-    if(NT_SUCCESS(status))status=Buffers(g);
-    if(NT_SUCCESS(status)){g->Stage=3;status=GpuGmuStart(g);}
-    if(NT_SUCCESS(status))status=Core(g);
+    if(NT_SUCCESS(status)){
+        g->Powered=TRUE;g->Stage=2;
+        START_STAGE(DadaRenderMmu);
+        status=GpuMmuStart(g);
+    }
+    if(NT_SUCCESS(status)){
+        START_STAGE(DadaRenderBuffers);
+        status=Buffers(g);
+    }
+    if(NT_SUCCESS(status)){
+        g->Stage=3;
+        START_STAGE(DadaRenderGmu);
+        status=GpuGmuStart(g);
+    }
+    if(NT_SUCCESS(status)){
+        START_STAGE(DadaRenderCore);
+        status=Core(g);
+    }
     if(NT_SUCCESS(status)){KIRQL old;KeAcquireSpinLock(&g->RingLock,&old);g->Stage=7;g->Online=TRUE;KeReleaseSpinLock(&g->RingLock,old);}
     else {g->Fault=(ULONG)status;GpuStop(g);}
     return status;
