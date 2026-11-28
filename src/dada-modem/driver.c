@@ -33,7 +33,15 @@ static VOID ModemIoControl(WDFQUEUE queue, WDFREQUEST request, size_t out_len, s
         DADA_MODEM_BOOT_REPLY *out_buf = NULL;
         status = WdfRequestRetrieveOutputBuffer(request, sizeof(*out_buf), (PVOID *)&out_buf, NULL);
         if (NT_SUCCESS(status)) {
-            (VOID)DadaMpssBootFromWindows(out_buf);
+            NTSTATUS tst = DadaModemTransportStart();
+            if (!NT_SUCCESS(tst)) {
+                RtlZeroMemory(out_buf, sizeof(*out_buf));
+                out_buf->Size = sizeof(*out_buf);
+                out_buf->Step = 0u;
+                out_buf->NtStatus = (dm_i32)tst;
+            } else {
+                (VOID)DadaMpssBootFromWindows(out_buf);
+            }
             info = sizeof(*out_buf);
             status = STATUS_SUCCESS; /* Return structured Step/NtStatus/ScmRet to caller */
         }
@@ -170,9 +178,9 @@ static VOID ModemIoControl(WDFQUEUE queue, WDFREQUEST request, size_t out_len, s
 static NTSTATUS ModemD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
     UNREFERENCED_PARAMETER(previous);
     MODEM_DEVICE_CONTEXT *ctx = ModemContext(device);
-    NTSTATUS st = DadaModemTransportStart();
-    if (NT_SUCCESS(st)) ctx->Active = 1u;
-    return st;
+    /* Lazy init: touch zero hardware / allocate zero pool / start zero threads at OS boot. */
+    ctx->Active = 1u;
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS ModemD0Exit(WDFDEVICE device, WDF_POWER_DEVICE_STATE target) {

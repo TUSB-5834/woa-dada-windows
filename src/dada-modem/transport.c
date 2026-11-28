@@ -5,8 +5,8 @@
  */
 #include "modem.h"
 
-#define MODEM_QRTR_RX_SLOTS         64u
-#define MODEM_CLIENT_QRTR_RX_SLOTS  16u
+#define MODEM_QRTR_RX_SLOTS         32u
+#define MODEM_CLIENT_QRTR_RX_SLOTS  8u
 #define MODEM_AT_RX_SLOTS           16u
 #define MODEM_GLINK_INTENT_SLOTS    64u
 #define MODEM_IPCRTR_INTENT_SIZE    DADA_MODEM_MAX_QRTR_PKT
@@ -982,6 +982,11 @@ NTSTATUS DadaModemTransportStart(VOID) {
 }
 
 VOID DadaModemTransportStop(VOID) {
+    if (!gModem.Initialized && !gModem.Thread && !gModem.Smem && !gModem.Mutex && !gModem.Ipcc &&
+        !gModem.QrtrRxRing && !gModem.ClientQrtrRxRing && !gModem.AtRxRing &&
+        !gModem.Ipcrtr.ReasmBuf && !gModem.Ds.ReasmBuf) {
+        return;
+    }
     InterlockedExchange(&gModem.Stopping, 1);
     if (gModem.Initialized) {
         KeSetEvent(&gModem.WakeEvent, IO_NO_INCREMENT, FALSE);
@@ -1017,6 +1022,10 @@ VOID DadaModemFillSnapshot(DADA_MODEM_SNAPSHOT *snap) {
     RtlZeroMemory(snap, sizeof(*snap));
     snap->Size = sizeof(*snap);
     snap->Version = DADA_MODEM_ABI_VERSION;
+    if (!gModem.Initialized) {
+        snap->LinkStatus = (dm_i32)STATUS_DEVICE_NOT_READY;
+        return;
+    }
     snap->MpssBooted = DadaMpssIsBooted() ? 1u : 0u;
     snap->MpssAlive = DadaModemTransportIsAlive() ? 1u : 0u;
     snap->DsmAssigned = DadaMpssIsDsmAssigned() ? 1u : 0u;
@@ -1103,6 +1112,7 @@ VOID DadaModemDumpSmem(DADA_MODEM_SMEM_DUMP *dump) {
 }
 
 NTSTATUS DadaModemQrtrSend(const UCHAR *data, ULONG len) {
+    if (!gModem.Initialized) return STATUS_DEVICE_NOT_READY;
     NTSTATUS st = STATUS_DEVICE_BUSY;
     for (ULONG tries = 0; tries < 50u; tries++) {
         st = GlinkChanSend(&gModem.Ipcrtr, data, len);
@@ -1124,6 +1134,7 @@ NTSTATUS DadaModemQrtrSend(const UCHAR *data, ULONG len) {
 
 NTSTATUS DadaModemQrtrRecv(ULONG timeout_ms, ULONG filter_port, DADA_MODEM_QRTR_RX_REP *rep) {
     RtlZeroMemory(rep, sizeof(*rep));
+    if (!gModem.Initialized) return STATUS_DEVICE_NOT_READY;
     BOOLEAN client_q = (filter_port == QRTR_PORT_QMI_CLIENT);
     PKEVENT evt = client_q ? &gModem.ClientQrtrRxEvent : &gModem.QrtrRxEvent;
     for (ULONG pass = 0; pass < 2u; pass++) {
@@ -1162,6 +1173,7 @@ NTSTATUS DadaModemQrtrRecv(ULONG timeout_ms, ULONG filter_port, DADA_MODEM_QRTR_
 }
 
 NTSTATUS DadaModemAtSend(const UCHAR *data, ULONG len) {
+    if (!gModem.Initialized) return STATUS_DEVICE_NOT_READY;
     NTSTATUS st = GlinkChanSend(&gModem.Ds, data, len);
     if (NT_SUCCESS(st)) {
         KIRQL irql;
@@ -1175,6 +1187,7 @@ NTSTATUS DadaModemAtSend(const UCHAR *data, ULONG len) {
 
 NTSTATUS DadaModemAtRecv(ULONG timeout_ms, DADA_MODEM_AT_RX_REP *rep) {
     RtlZeroMemory(rep, sizeof(*rep));
+    if (!gModem.Initialized) return STATUS_DEVICE_NOT_READY;
     for (ULONG pass = 0; pass < 2u; pass++) {
         KIRQL irql;
         KeAcquireSpinLock(&gModem.RxLock, &irql);
