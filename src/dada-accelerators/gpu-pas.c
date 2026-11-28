@@ -129,11 +129,20 @@ NTSTATUS DadaAuthenticateGpu(DADA_ZAP_RESULT *r, DADA_ZAP_TRACE trace, HANDLE fi
     r->Step=4;
     if (!NT_SUCCESS(status = trace(file, r, STATUS_PENDING))) goto done;
     PHYSICAL_ADDRESS target = { .QuadPart=ZAP_BASE };
-    PUCHAR mapped = MmMapIoSpaceEx(target,PAGE_SIZE,PAGE_READWRITE|PAGE_NOCACHE);
-    if (!mapped) { status=STATUS_INSUFFICIENT_RESOURCES; goto done; }
-    RtlCopyMemory(mapped,DadaZapShader,sizeof(DadaZapShader));
-    KeMemoryBarrier();
-    MmUnmapIoSpace(mapped,PAGE_SIZE);
+    // The target is reserved firmware RAM. Linux adreno_gpu uses
+    // MEMREMAP_WC here, as does the working Windows ADSP segment loader.
+    PUCHAR mapped = MmMapIoSpaceEx(target, PAGE_SIZE, PAGE_READWRITE | PAGE_WRITECOMBINE);
+    if (!mapped) { status = STATUS_INSUFFICIENT_RESOURCES; goto done; }
+    r->Step = 41;
+    status = trace(file, r, STATUS_PENDING);
+    if (NT_SUCCESS(status)) {
+        RtlCopyMemory(mapped, DadaZapShader, sizeof(DadaZapShader));
+        KeMemoryBarrier();
+        r->Step = 42;
+        status = trace(file, r, STATUS_PENDING);
+    }
+    MmUnmapIoSpace(mapped, PAGE_SIZE);
+    if (!NT_SUCCESS(status)) goto done;
     r->Step=5;
     if (!NT_SUCCESS(status = trace(file, r, STATUS_PENDING))) goto done;
     status=Pas(PAS_AUTH,1,0,0,r);
