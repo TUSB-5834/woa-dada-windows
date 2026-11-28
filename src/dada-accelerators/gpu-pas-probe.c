@@ -2,6 +2,7 @@
  * Demand-start, RAM-boot WinPE comparison of PAS 13 before WDDM is involved.
  * The board check is independent of any user-supplied service parameters.
  */
+#include <ntifs.h>
 #include "gpu-pas.h"
 
 static NTSTATUS OpenKey(PCWSTR path, PHANDLE key)
