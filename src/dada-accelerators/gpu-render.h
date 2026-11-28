@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #pragma once
-#include <ntddk.h>
+#include <ntifs.h>
 
 typedef enum {
     DadaRenderEntry = 100,
