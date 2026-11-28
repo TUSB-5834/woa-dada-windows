@@ -117,7 +117,7 @@ VOID NpuWakeTimer(PEX_TIMER timer, PVOID context);
 VOID NpuRpcReply(NPU *n, ULONGLONG context, ULONG result);
 
 #ifdef DADA_CDSP
-NTSTATUS DadaObserveCdsp(NPU *n);
+VOID DadaSampleCdspPeer(NPU *n, DADA_CDSP_PEER_SAMPLE *sample);
 #endif
 NTSTATUS NpuLinkStart(NPU *n);
 VOID NpuLinkPoll(NPU *n);

@@ -130,17 +130,21 @@ static VOID ReadFifo(NPU *n, ULONG offset, VOID *data, ULONG length) {
         RtlCopyMemory((PUCHAR)data + i, &word, min(4u, length - i));
     }
 }
-static ULONG PeerState(NPU *n) {
-    ULONG entries = min((ULONG)Read16(n->In, 14), 16u);
-    for (ULONG i = 0; i < entries && SMP2P_HEADER + i * 20 + 20 <= n->InSize; i++) {
+static BOOLEAN ReadKernelState(PUCHAR inbound, ULONG entries, PULONG state) {
+    static const CHAR kernel[] = "slave-kernel";
+    for (ULONG i = 0; i < entries; ++i) {
+        ULONG offset = SMP2P_HEADER + i * 20;
         CHAR name[16];
-        for (ULONG j = 0; j < 16; j += 4) {
-            ULONG word = NpuRead(n->In, SMP2P_HEADER + i * 20 + j);
-            RtlCopyMemory(name + j, &word, 4);
+        for (ULONG j = 0; j < sizeof(name); j += 4) {
+            ULONG word = NpuRead(inbound, offset + j);
+            RtlCopyMemory(name + j, &word, sizeof(word));
         }
-        if (!memcmp(name, "slave-kernel\0", 13)) return NpuRead(n->In, SMP2P_HEADER + i * 20 + 16);
+        if (memcmp(name, kernel, sizeof(kernel)) == 0) {
+            *state = NpuRead(inbound, offset + sizeof(name));
+            return TRUE;
+        }
     }
-    return 0;
+    return FALSE;
 }
 static ULONG DspState(NPU *n) {
     if (!n->In) n->In = Find(n, SMP2P_IN, &n->InSize);
@@ -160,7 +164,11 @@ static ULONG DspState(NPU *n) {
         NpuWrite(n->Out, 16, (flags & ~2u) | ack);
         Kick(n, 2);
     }
-    return PeerState(n);
+    ULONG state = 0;
+    ULONG entries = min(16u, (n->InSize - SMP2P_HEADER) / 20);
+    entries = min(entries, (ULONG)Read16(n->In, 14));
+    ReadKernelState(n->In, entries, &state);
+    return state;
 }
 ULONG NpuSocId(NPU *n) {
     ULONG toc = NPU_SMEM_SIZE - PAGE_SIZE;
@@ -180,45 +188,61 @@ ULONG NpuSocId(NPU *n) {
     }
     return 0;
 }
-static NTSTATUS FindCdspPartition(NPU *n) {
+static NTSTATUS FindCdspPartition(NPU *n, PULONG offset, PULONG bytes, PULONG cacheline) {
     ULONG toc = NPU_SMEM_SIZE - PAGE_SIZE;
-    if (NpuRead(n->Smem, toc) != 0x434f5424) return STATUS_DEVICE_NOT_READY;
+    if (!n->Smem || NpuRead(n->Smem, toc) != 0x434f5424) return STATUS_DEVICE_NOT_READY;
     ULONG count = NpuRead(n->Smem, toc + 8);
     if (!count || count > (PAGE_SIZE - 32) / 48) return STATUS_DEVICE_CONFIGURATION_ERROR;
-    for (ULONG i = 0; i < count; i++) {
+    for (ULONG i = 0; i < count; ++i) {
         ULONG entry = toc + 32 + i * 48;
         USHORT host0 = Read16(n->Smem, entry + 12), host1 = Read16(n->Smem, entry + 14);
-        if ((host0 == 0 && host1 == 5) || (host0 == 5 && host1 == 0)) {
-            n->Partition = NpuRead(n->Smem, entry);
-            n->PartitionSize = NpuRead(n->Smem, entry + 4);
-            n->Cacheline = NpuRead(n->Smem, entry + 16);
-            break;
-        }
+        if (!((host0 == 0 && host1 == 5) || (host0 == 5 && host1 == 0))) continue;
+        ULONG start = NpuRead(n->Smem, entry);
+        ULONG length = NpuRead(n->Smem, entry + 4);
+        ULONG line = NpuRead(n->Smem, entry + 16);
+        if (!start || start >= toc || length < 32 || length > toc - start ||
+            line < 8 || line > PAGE_SIZE || (line & (line - 1u)) ||
+            NpuRead(n->Smem, start) != 0x54525024) return STATUS_DEVICE_NOT_READY;
+        *offset = start;
+        *bytes = length;
+        *cacheline = line;
+        return STATUS_SUCCESS;
     }
-    if (!n->Partition || n->Partition >= toc || n->PartitionSize > toc - n->Partition ||
-        n->PartitionSize < 32 || NpuRead(n->Smem, n->Partition) != 0x54525024 ||
-        n->Cacheline < 8 || n->Cacheline > PAGE_SIZE || (n->Cacheline & (n->Cacheline - 1u)))
-        return STATUS_DEVICE_NOT_READY;
-    return STATUS_SUCCESS;
+    return STATUS_DEVICE_NOT_READY;
 }
 #ifdef DADA_CDSP
-// An inbound SMP2P flag may survive a warm reset. It justifies attempting
-// the normal protocol. Only a live GLINK exchange can establish readiness.
-NTSTATUS DadaObserveCdsp(NPU *n) {
-    NTSTATUS status = FindCdspPartition(n);
+// The AP can observe item 94 before opening GLINK. Re-walk the private
+// partition on every query without allocating an item or acknowledging a signal.
+static NTSTATUS ReadCdspPeer(NPU *n, DADA_CDSP_PEER_SAMPLE *sample) {
+    ULONG offset, bytes, cacheline, length = 0;
+    NTSTATUS status = FindCdspPartition(n, &offset, &bytes, &cacheline);
     if (!NT_SUCCESS(status)) return status;
-    n->In = Find(n, SMP2P_IN, &n->InSize);
-    if (!n->In || n->InSize < SMP2P_HEADER) return STATUS_NOT_FOUND;
-    ULONG version = NpuRead(n->In, 4) & 255u;
-    if (NpuRead(n->In, 0) != 0x504d5324 || (version != 1 && version != 2) ||
-        Read16(n->In, 8) != 5 || Read16(n->In, 10) != 0)
-        return STATUS_DEVICE_PROTOCOL_ERROR;
-    n->State = PeerState(n);
-    return (n->State & 3) == 2 ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
+    sample->PartitionBytes = bytes;
+    PUCHAR in = FindPartition(n->Smem + offset, bytes, cacheline, SMP2P_IN, &length);
+    if (!in) return STATUS_NOT_FOUND;
+    sample->InboundBytes = length;
+    if (length < SMP2P_HEADER) return STATUS_INFO_LENGTH_MISMATCH;
+    sample->Version = NpuRead(in, 4) & 255u;
+    if (NpuRead(in, 0) != 0x504d5324 || (sample->Version != 1 && sample->Version != 2) ||
+        Read16(in, 8) != 5 || Read16(in, 10) != 0) return STATUS_DEVICE_PROTOCOL_ERROR;
+    ULONG total = Read16(in, 12);
+    sample->ValidEntries = Read16(in, 14);
+    if (sample->ValidEntries > total || sample->ValidEntries > 16 ||
+        sample->ValidEntries > (length - SMP2P_HEADER) / 20) return STATUS_DEVICE_PROTOCOL_ERROR;
+    ULONG state = 0;
+    sample->HasKernelEntry = ReadKernelState(in, sample->ValidEntries, &state);
+    sample->State = state;
+    return sample->HasKernelEntry && (state & 3u) == 2 ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
+}
+VOID DadaSampleCdspPeer(NPU *n, DADA_CDSP_PEER_SAMPLE *sample) {
+    RtlZeroMemory(sample, sizeof(*sample));
+    sample->Abi = QCOM_NPU_ABI;
+    sample->SampledAtMs = (ULONG)(KeQueryInterruptTime() / 10000);
+    sample->Status = (ULONG)ReadCdspPeer(n, sample);
 }
 #endif
 NTSTATUS NpuLinkStart(NPU *n) {
-    NTSTATUS status = FindCdspPartition(n);
+    NTSTATUS status = FindCdspPartition(n, &n->Partition, &n->PartitionSize, &n->Cacheline);
     if (!NT_SUCCESS(status)) return status;
     ULONG size = 0;
     n->Out = Allocate(n, SMP2P_OUT, SMP2P_SIZE, &size);

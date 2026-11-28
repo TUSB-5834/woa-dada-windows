@@ -113,7 +113,10 @@ NTSTATUS NpuEnter(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
     n->Poisoned = FALSE;
 #ifdef DADA_CDSP
     n->Firmware = n->Online = FALSE;
-    n->LastStatus = DadaObserveCdsp(n);
+    DADA_CDSP_PEER_SAMPLE peer;
+    DadaSampleCdspPeer(n, &peer);
+    n->LastStatus = peer.Status;
+    n->State = peer.State;
     WDFKEY key;
     if (NT_SUCCESS(WdfDeviceOpenRegistryKey(device,PLUGPLAY_REGKEY_DEVICE,KEY_SET_VALUE,
                                            WDF_NO_OBJECT_ATTRIBUTES,&key))) {
@@ -159,6 +162,19 @@ VOID NpuControl(WDFQUEUE queue, WDFREQUEST request, SIZE_T output, SIZE_T input,
     NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
     ULONG bytes = 0;
     NPU_CLIENT *session = NULL;
+#ifdef DADA_CDSP
+    if (code == DADA_CDSP_QUERY_PEER) {
+        DADA_CDSP_PEER_SAMPLE *sample;
+        status = input ? STATUS_INVALID_PARAMETER :
+            WdfRequestRetrieveOutputBuffer(request, sizeof(*sample), (PVOID *)&sample, NULL);
+        if (NT_SUCCESS(status)) {
+            DadaSampleCdspPeer(n, sample);
+            bytes = sizeof(*sample);
+        }
+        WdfRequestCompleteWithInformation(request, status, bytes);
+        return;
+    }
+#endif
     if (code != QCOM_NPU_QUERY && code != QCOM_NPU_QUERY_MEMORY) {
         session = NpuClientGet(n, request, &status);
         if (!session) { WdfRequestComplete(request, status); return; }
