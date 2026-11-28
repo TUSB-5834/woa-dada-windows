@@ -157,8 +157,8 @@ typedef struct {
     dm_u32 Smp2pInLen;
     dm_u32 Smp2pOutLen;
     dm_u8 Desc[32];
-    dm_u8 TxHead[512];
-    dm_u8 RxHead[512];
+    dm_u8 TxHead[2048];
+    dm_u8 RxHead[2048];
     dm_u8 Smp2pIn[128];
     dm_u8 Smp2pOut[128];
 } DADA_MODEM_SMEM_DUMP;

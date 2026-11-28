@@ -162,6 +162,19 @@ static void test_rmtfs(void) {
     assert(rlen > 0 && srv.ReadSectors == 2u);
     assert(fake.Shmem[512] == 0x5Au && fake.Shmem[1535] == 0x5Au);
 
+    /* 4b. RW_IOVEC read using absolute physical address (ShmemPhys + 0x200) */
+    memset(fake.Shmem, 0, sizeof(fake.Shmem));
+    p = DadaQmiBegin(req, sizeof(req), DADA_QMI_REQUEST, 44u, DADA_RMTFS_RW_IOVEC);
+    dir = 0u;
+    dm_u8 iov_phys[1 + 12] = { 1,  2, 0, 0, 0,  0x00, 0x02, 0x00, 0x90,  2, 0, 0, 0 };
+    p = DadaQmiAddTlv(req, sizeof(req), p, 0x01u, cid_le, 4u);
+    p = DadaQmiAddTlv(req, sizeof(req), p, 0x02u, &dir, 1u);
+    p = DadaQmiAddTlv(req, sizeof(req), p, 0x03u, iov_phys, sizeof(iov_phys));
+    DadaQmiFinish(req, p);
+    rlen = DadaRmtfsHandleQmi(&srv, req, p, resp, sizeof(resp));
+    assert(rlen > 0 && srv.ReadSectors == 4u);
+    assert(fake.Shmem[512] == 0x5Au && fake.Shmem[1535] == 0x5Au);
+
     /* 5. RW_IOVEC write 1 sector from shmem offset 0 -> sector 0 with force_sync */
     memset(fake.Shmem, 0xA5u, 512);
     p = DadaQmiBegin(req, sizeof(req), DADA_QMI_REQUEST, 5u, DADA_RMTFS_RW_IOVEC);
@@ -225,6 +238,7 @@ static void test_pdmap(void) {
     assert(db.Domains[1].Instance == 180u);
 
     dm_u8 req[128], resp[512];
+    assert(DADA_SERVREG_IND_REGISTER == 0x20u && DADA_SERVREG_GET_DOMAIN_LIST == 0x21u);
     dm_u32 p = DadaQmiBegin(req, sizeof(req), DADA_QMI_REQUEST, 10u, DADA_SERVREG_GET_DOMAIN_LIST);
     p = DadaQmiAddTlv(req, sizeof(req), p, 0x01u, "tms/servreg", 11u);
     DadaQmiFinish(req, p);

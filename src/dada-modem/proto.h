@@ -55,8 +55,8 @@
 #define DADA_RMTFS_MAX_HANDLES          8u
 
 /* QMI SERVREG_LOC (PD-Mapper) message IDs */
-#define DADA_SERVREG_GET_DOMAIN_LIST    0x20u
-#define DADA_SERVREG_IND_REGISTER       0x21u
+#define DADA_SERVREG_IND_REGISTER       0x20u
+#define DADA_SERVREG_GET_DOMAIN_LIST    0x21u
 #define DADA_SERVREG_PFR                0x22u
 
 /* QMI DMS / UIM / NAS control-plane message IDs */

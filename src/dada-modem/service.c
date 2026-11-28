@@ -172,36 +172,54 @@ static int rmtfs_write_shmem(void *cookie, dm_u32 shmem_off, const dm_u8 *src, d
     return DeviceIoControl(ctx->Dev, DADA_MODEM_RMTFS_WRITE_IOCTL, io_buf, 8u + len, NULL, 0, &ret, NULL) != 0;
 }
 
-static int tqftp_build_win_path(MODEM_SVC_CTX *ctx, const DADA_TQFTP_PATH *tp, WCHAR *out, size_t cap) {
+static int tqftp_build_win_path_root(const WCHAR *root, const DADA_TQFTP_PATH *tp, WCHAR *out, size_t cap) {
     char rel[160];
     memcpy(rel, "rfs\\", 4);
     size_t rl = strlen(tp->RelPath);
     if (rl + 5 >= sizeof(rel)) return 0;
     memcpy(rel + 4, tp->RelPath, rl + 1);
-    const WCHAR *root = (tp->Domain == DADA_TQFTP_DOMAIN_RW) ? ctx->RwRoot : ctx->RoRoot;
     return join_path_ascii(root, rel, out, cap);
+}
+
+static int tqftp_build_win_path(MODEM_SVC_CTX *ctx, const DADA_TQFTP_PATH *tp, WCHAR *out, size_t cap) {
+    const WCHAR *root = (tp->Domain == DADA_TQFTP_DOMAIN_RW) ? ctx->RwRoot : ctx->RoRoot;
+    return tqftp_build_win_path_root(root, tp, out, cap);
 }
 
 static int tqftp_stat(void *cookie, const DADA_TQFTP_PATH *tp, dm_u32 *size_out) {
     MODEM_SVC_CTX *ctx = (MODEM_SVC_CTX *)cookie;
     WCHAR path[MAX_PATH];
-    if (!tqftp_build_win_path(ctx, tp, path, MAX_PATH)) return 0;
     WIN32_FILE_ATTRIBUTE_DATA fad;
-    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &fad) ||
-        (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-        return 0;
+    if (tqftp_build_win_path(ctx, tp, path, MAX_PATH) &&
+        GetFileAttributesExW(path, GetFileExInfoStandard, &fad) &&
+        !(fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        *size_out = fad.nFileSizeLow;
+        return 1;
     }
-    *size_out = fad.nFileSizeLow;
-    return 1;
+    if (tp->Domain == DADA_TQFTP_DOMAIN_RW &&
+        tqftp_build_win_path_root(ctx->RoRoot, tp, path, MAX_PATH) &&
+        GetFileAttributesExW(path, GetFileExInfoStandard, &fad) &&
+        !(fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        *size_out = fad.nFileSizeLow;
+        return 1;
+    }
+    return 0;
 }
 
 static int tqftp_read_at(void *cookie, const DADA_TQFTP_PATH *tp, dm_u32 offset,
                          dm_u8 *dst, dm_u32 len, dm_u32 *got_out) {
     MODEM_SVC_CTX *ctx = (MODEM_SVC_CTX *)cookie;
     WCHAR path[MAX_PATH];
-    if (!tqftp_build_win_path(ctx, tp, path, MAX_PATH)) return 0;
-    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE h = INVALID_HANDLE_VALUE;
+    if (tqftp_build_win_path(ctx, tp, path, MAX_PATH)) {
+        h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    }
+    if (h == INVALID_HANDLE_VALUE && tp->Domain == DADA_TQFTP_DOMAIN_RW &&
+        tqftp_build_win_path_root(ctx->RoRoot, tp, path, MAX_PATH)) {
+        h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    }
     if (h == INVALID_HANDLE_VALUE) return 0;
     LARGE_INTEGER li;
     li.QuadPart = (LONGLONG)offset;

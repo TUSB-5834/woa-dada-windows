@@ -378,12 +378,23 @@ dm_u32 DadaRmtfsHandleQmi(DADA_RMTFS_SERVER *srv, const dm_u8 *req, dm_u32 req_l
         for (dm_u32 i = 0; i < count && ok; i++) {
             const dm_u8 *e = iov_tlv + 1u + i * 12u;
             dm_u32 sector_addr = rd32(e + 0);
-            dm_u32 shmem_off = rd32(e + 4);
+            dm_u32 raw_addr = rd32(e + 4);
             dm_u32 num_sector = rd32(e + 8);
             if (num_sector == 0) continue;
             if (num_sector > srv->ShmemSize / DADA_RMTFS_SECTOR_SIZE) { ok = 0; break; }
             dm_u32 bytes = num_sector * DADA_RMTFS_SECTOR_SIZE;
-            if (shmem_off > srv->ShmemSize || bytes > srv->ShmemSize - shmem_off) { ok = 0; break; }
+            /* MPSS passes either a 0-based offset or an absolute physical address (ShmemPhys + off). */
+            dm_u32 shmem_off;
+            if (raw_addr < srv->ShmemSize) {
+                shmem_off = raw_addr;
+            } else if (srv->ShmemPhys != 0 && (dm_u64)raw_addr >= srv->ShmemPhys &&
+                       (dm_u64)raw_addr - srv->ShmemPhys < (dm_u64)srv->ShmemSize) {
+                shmem_off = (dm_u32)((dm_u64)raw_addr - srv->ShmemPhys);
+            } else {
+                ok = 0;
+                break;
+            }
+            if (bytes > srv->ShmemSize - shmem_off) { ok = 0; break; }
 
             dm_u64 file_off = (dm_u64)sector_addr * (dm_u64)DADA_RMTFS_SECTOR_SIZE;
             dm_u32 done = 0;

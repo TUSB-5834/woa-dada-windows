@@ -7,7 +7,7 @@
 
 #define MODEM_QRTR_RX_SLOTS         32u
 #define MODEM_AT_RX_SLOTS           16u
-#define MODEM_GLINK_INTENT_SLOTS    16u
+#define MODEM_GLINK_INTENT_SLOTS    64u
 #define MODEM_IPCRTR_INTENT_SIZE    DADA_MODEM_MAX_QRTR_PKT
 #define MODEM_DS_INTENT_SIZE        DADA_MODEM_MAX_AT_BYTES
 
@@ -383,14 +383,17 @@ static NTSTATUS GlinkChanSend(GLINK_CHAN *ch, const UCHAR *data, ULONG len) {
     if (len == 0 || len > ch->MaxIntentSize) return STATUS_INVALID_PARAMETER;
 
     ULONG chosen = MODEM_GLINK_INTENT_SLOTS;
+    ULONG best_sz = MAXULONG;
     KIRQL irql;
     KeAcquireSpinLock(&gModem.StateLock, &irql);
     for (ULONG i = 0; i < ch->RemoteCount; i++) {
-        if (ch->RemoteFree[i] && ch->RemoteSize[i] >= len) {
-            ch->RemoteFree[i] = FALSE;
+        if (ch->RemoteFree[i] && ch->RemoteSize[i] >= len && ch->RemoteSize[i] < best_sz) {
+            best_sz = ch->RemoteSize[i];
             chosen = i;
-            break;
         }
+    }
+    if (chosen < MODEM_GLINK_INTENT_SLOTS) {
+        ch->RemoteFree[chosen] = FALSE;
     }
     ULONG riid = (chosen < MODEM_GLINK_INTENT_SLOTS) ? ch->RemoteIid[chosen] : 0u;
     BOOLEAN need_req = (chosen == MODEM_GLINK_INTENT_SLOTS && !ch->Requested);

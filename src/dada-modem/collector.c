@@ -244,9 +244,9 @@ static void print_smem_dump(const DADA_MODEM_SMEM_DUMP *d) {
     puts_raw("  \"descLen\": "); put_u64(d->DescLen); puts_raw(",\n");
     puts_raw("  \"descHex\": "); put_hex_bytes(d->Desc, d->DescLen < 32u ? d->DescLen : 32u); puts_raw(",\n");
     puts_raw("  \"txLen\": "); put_u64(d->TxLen); puts_raw(",\n");
-    puts_raw("  \"txHeadHex\": "); put_hex_bytes(d->TxHead, d->TxLen < 512u ? d->TxLen : 512u); puts_raw(",\n");
+    puts_raw("  \"txHeadHex\": "); put_hex_bytes(d->TxHead, d->TxLen < 2048u ? d->TxLen : 2048u); puts_raw(",\n");
     puts_raw("  \"rxLen\": "); put_u64(d->RxLen); puts_raw(",\n");
-    puts_raw("  \"rxHeadHex\": "); put_hex_bytes(d->RxHead, d->RxLen < 512u ? d->RxLen : 512u); puts_raw(",\n");
+    puts_raw("  \"rxHeadHex\": "); put_hex_bytes(d->RxHead, d->RxLen < 2048u ? d->RxLen : 2048u); puts_raw(",\n");
     puts_raw("  \"smp2pInLen\": "); put_u64(d->Smp2pInLen); puts_raw(",\n");
     puts_raw("  \"smp2pInHex\": "); put_hex_bytes(d->Smp2pIn, d->Smp2pInLen < 128u ? d->Smp2pInLen : 128u); puts_raw(",\n");
     puts_raw("  \"smp2pOutLen\": "); put_u64(d->Smp2pOutLen); puts_raw(",\n");
