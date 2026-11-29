@@ -873,26 +873,24 @@ static void run_net_up(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap, const char *
             if (DadaQmiDecode(resp, rlen, &q)) {
                 dm_u32 cur = 0; DADA_QMI_TLV tlv;
                 while (DadaQmiTlvNext(q.Tlvs, q.TlvLen, &cur, &tlv)) {
-                    if (tlv.Type == 0x10u && tlv.Len >= 10u) {
+                    if (tlv.Type == 0x10u && tlv.Len >= 22u) {
                         dm_u16 gw_pri = (dm_u16)(tlv.Val[0] | ((dm_u16)tlv.Val[1] << 8));
-                        dm_u8 ncards = tlv.Val[8];
-                        if (gw_pri == 0xFFFFu && ncards >= 1u) {
-                            dm_u32 off = 9u;
-                            if (off + 8u <= tlv.Len && tlv.Val[off] == 1u && tlv.Val[off + 7u] >= 1u) {
-                                off += 8u;
-                                if (off + 4u <= tlv.Len) {
-                                    dm_u8 alen = tlv.Val[off + 3u];
-                                    if (alen > 0u && alen <= 32u && off + 4u + alen <= tlv.Len) {
-                                        dm_u8 p_sess[2] = { 0u, 1u };
-                                        dm_u8 p_app[36];
-                                        p_app[0] = 1u; p_app[1] = alen;
-                                        memcpy(p_app + 2u, tlv.Val + off + 4u, alen);
-                                        dm_u32 pos = DadaQmiBegin(req, sizeof(req), DADA_QMI_REQUEST, 803u, 0x0038u);
-                                        pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x01u, p_sess, 2u);
-                                        pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x10u, p_app, (dm_u16)(2u + alen));
-                                        DadaQmiFinish(req, pos);
-                                        (void)qmi_transact(dev, node, port, 803u, 0x0038u, req, pos, resp, sizeof(resp), &rlen);
-                                    }
+                        const dm_u8 *p = tlv.Val + 9u;
+                        const dm_u8 *end = tlv.Val + tlv.Len;
+                        if (gw_pri == 0xFFFFu && p + 6u <= end && p[5] >= 1u) {
+                            p += 6u;
+                            if (p + 7u <= end) {
+                                dm_u8 alen = p[6];
+                                if (alen > 0u && alen <= 32u && p + 7u + alen <= end) {
+                                    dm_u8 p_sess[2] = { 0u, 1u };
+                                    dm_u8 p_app[36];
+                                    p_app[0] = 1u; p_app[1] = alen;
+                                    memcpy(p_app + 2u, p + 7u, alen);
+                                    dm_u32 pos = DadaQmiBegin(req, sizeof(req), DADA_QMI_REQUEST, 803u, 0x0038u);
+                                    pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x01u, p_sess, 2u);
+                                    pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x10u, p_app, (dm_u16)(2u + alen));
+                                    DadaQmiFinish(req, pos);
+                                    (void)qmi_transact(dev, node, port, 803u, 0x0038u, req, pos, resp, sizeof(resp), &rlen);
                                 }
                             }
                         }

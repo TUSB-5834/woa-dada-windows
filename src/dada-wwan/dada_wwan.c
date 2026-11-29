@@ -282,7 +282,7 @@ static VOID WwanRxThreadFn(PVOID ctx) {
         NTSTATUS st = ZwDeviceIoControlFile(hmod, NULL, NULL, NULL, &iosb,
                                             DADA_MODEM_IPA_RX_IOCTL,
                                             &req, sizeof(req), rx_rep, sizeof(*rx_rep));
-        if (st == STATUS_TIMEOUT) {
+        if (st == STATUS_TIMEOUT || st == STATUS_IO_TIMEOUT) {
             continue;
         }
         if (!NT_SUCCESS(st)) {
