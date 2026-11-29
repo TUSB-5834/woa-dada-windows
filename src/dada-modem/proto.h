@@ -405,4 +405,16 @@ dm_u32 DadaBuildIpv4IcmpEcho(dm_u8 *out, dm_u32 cap, dm_u32 src_ip, dm_u32 dst_i
 int DadaParseIpv4IcmpReply(const dm_u8 *pkt, dm_u32 len, dm_u32 *src_ip_out, dm_u32 *dst_ip_out,
                            dm_u8 *ttl_out, dm_u16 *id_out, dm_u16 *seq_out);
 
+/* Phase 3B: L2 Ethernet + synthetic ARP gateway <-> Raw-IP QMAP v5/v1 bridge helpers */
+void DadaWwanComputeSubnet(dm_u32 ip_host, dm_u32 *mask_out, dm_u32 *gw_out, dm_u8 *prefix_out);
+int DadaWwanHandleTxEth(const dm_u8 *eth, dm_u32 eth_len,
+                        const dm_u8 local_mac[6], const dm_u8 gw_mac[6],
+                        dm_u32 local_ip, dm_u32 gw_ip,
+                        dm_u8 mux_id, dm_u32 aggr_proto,
+                        dm_u8 *qmap_out, dm_u32 qmap_cap, dm_u32 *qmap_len_out,
+                        dm_u8 *arp_reply_out, dm_u32 arp_cap, dm_u32 *arp_len_out);
+dm_u32 DadaWwanWrapRxIpv4(const dm_u8 *ip_pkt, dm_u32 ip_len,
+                          const dm_u8 local_mac[6], const dm_u8 gw_mac[6],
+                          dm_u8 *eth_out, dm_u32 eth_cap);
+
 #endif

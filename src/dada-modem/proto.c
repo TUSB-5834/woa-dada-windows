@@ -1265,14 +1265,14 @@ int DadaNasDecodeSignalInfo(const dm_u8 *buf, dm_u32 len, DADA_NAS_SIGNAL_INFO *
             out->HasLte = 1u;
             out->LteRssi = (dm_i32)(signed char)tlv.Val[0];
             out->LteRsrq = (dm_i32)(signed char)tlv.Val[1];
-            out->LteRsrp = (dm_i32)(int16_t)rd16(tlv.Val + 2);
-            out->LteSnr  = (dm_i32)(int16_t)rd16(tlv.Val + 4);
+            out->LteRsrp = (dm_i32)(signed short)rd16(tlv.Val + 2);
+            out->LteSnr  = (dm_i32)(signed short)rd16(tlv.Val + 4);
         } else if (tlv.Type == 0x17u && tlv.Len >= 4u) {
             /* NR5G Signal Strength: rsrp(i16), snr(i16) [, rsrq(i16)] */
             out->HasNr5g = 1u;
-            out->Nr5gRsrp = (dm_i32)(int16_t)rd16(tlv.Val + 0);
-            out->Nr5gSnr  = (dm_i32)(int16_t)rd16(tlv.Val + 2);
-            if (tlv.Len >= 6u) out->Nr5gRsrq = (dm_i32)(int16_t)rd16(tlv.Val + 4);
+            out->Nr5gRsrp = (dm_i32)(signed short)rd16(tlv.Val + 0);
+            out->Nr5gSnr  = (dm_i32)(signed short)rd16(tlv.Val + 2);
+            if (tlv.Len >= 6u) out->Nr5gRsrq = (dm_i32)(signed short)rd16(tlv.Val + 4);
         }
     }
     return 1;
@@ -1719,4 +1719,105 @@ int DadaParseIpv4IcmpReply(const dm_u8 *pkt, dm_u32 len, dm_u32 *src_ip_out, dm_
     if (id_out) *id_out = (dm_u16)(((dm_u16)icmp[4] << 8) | icmp[5]);
     if (seq_out) *seq_out = (dm_u16)(((dm_u16)icmp[6] << 8) | icmp[7]);
     return 1;
+}
+
+void DadaWwanComputeSubnet(dm_u32 ip_host, dm_u32 *mask_out, dm_u32 *gw_out, dm_u8 *prefix_out) {
+    static const dm_u8 kPrefixes[6] = { 30u, 29u, 28u, 24u, 16u, 8u };
+    dm_u8 best_p = 8u;
+    dm_u32 best_mask = 0xFF000000u;
+    for (int i = 0; i < 6; i++) {
+        dm_u8 p = kPrefixes[i];
+        dm_u32 mask = 0xFFFFFFFFu << (32u - p);
+        dm_u32 host = ip_host & ~mask;
+        dm_u32 bcast = ~mask;
+        if (host != 0u && host != bcast) {
+            best_p = p;
+            best_mask = mask;
+            break;
+        }
+    }
+    dm_u32 net = ip_host & best_mask;
+    dm_u32 host = ip_host & ~best_mask;
+    dm_u32 gw = net | ((host == 1u) ? 2u : 1u);
+    if (mask_out) *mask_out = best_mask;
+    if (gw_out) *gw_out = gw;
+    if (prefix_out) *prefix_out = best_p;
+}
+
+int DadaWwanHandleTxEth(const dm_u8 *eth, dm_u32 eth_len,
+                        const dm_u8 local_mac[6], const dm_u8 gw_mac[6],
+                        dm_u32 local_ip, dm_u32 gw_ip,
+                        dm_u8 mux_id, dm_u32 aggr_proto,
+                        dm_u8 *qmap_out, dm_u32 qmap_cap, dm_u32 *qmap_len_out,
+                        dm_u8 *arp_reply_out, dm_u32 arp_cap, dm_u32 *arp_len_out) {
+    if (qmap_len_out) *qmap_len_out = 0u;
+    if (arp_len_out) *arp_len_out = 0u;
+    if (!eth || eth_len < 14u || !local_mac || !gw_mac) return 0;
+
+    dm_u16 etype = (dm_u16)(((dm_u16)eth[12] << 8) | eth[13]);
+
+    /* 1. Synthetic ARP responder for on-link gateway (and any non-local unicast IPv4) */
+    if (etype == 0x0806u && eth_len >= 42u && arp_reply_out && arp_cap >= 42u) {
+        const dm_u8 *arp = eth + 14u;
+        dm_u16 htype = (dm_u16)(((dm_u16)arp[0] << 8) | arp[1]);
+        dm_u16 ptype = (dm_u16)(((dm_u16)arp[2] << 8) | arp[3]);
+        dm_u16 oper = (dm_u16)(((dm_u16)arp[6] << 8) | arp[7]);
+        if (htype == 1u && ptype == 0x0800u && arp[4] == 6u && arp[5] == 4u && oper == 1u) {
+            dm_u32 spa = ((dm_u32)arp[14] << 24) | ((dm_u32)arp[15] << 16) | ((dm_u32)arp[16] << 8) | arp[17];
+            dm_u32 tpa = ((dm_u32)arp[24] << 24) | ((dm_u32)arp[25] << 16) | ((dm_u32)arp[26] << 8) | arp[27];
+            /* Never answer DAD/gratuitous probes for our own local IP */
+            if (tpa != 0u && tpa != local_ip && (tpa == gw_ip || spa == local_ip)) {
+                memcpy(arp_reply_out + 0u, arp + 8u, 6u);  /* dst = requester SHA */
+                memcpy(arp_reply_out + 6u, gw_mac, 6u);    /* src = gw_mac */
+                arp_reply_out[12] = 0x08u;
+                arp_reply_out[13] = 0x06u;
+                dm_u8 *r = arp_reply_out + 14u;
+                r[0] = 0x00u; r[1] = 0x01u; /* Ethernet */
+                r[2] = 0x08u; r[3] = 0x00u; /* IPv4 */
+                r[4] = 6u;    r[5] = 4u;
+                r[6] = 0x00u; r[7] = 0x02u; /* ARP Reply */
+                memcpy(r + 8u, gw_mac, 6u);     /* SHA = gw_mac */
+                memcpy(r + 14u, arp + 24u, 4u); /* SPA = requested TPA */
+                memcpy(r + 18u, arp + 8u, 6u);  /* THA = requester SHA */
+                memcpy(r + 24u, arp + 14u, 4u); /* TPA = requester SPA */
+                if (arp_len_out) *arp_len_out = 42u;
+                return 2; /* ARP reply synthesized */
+            }
+        }
+        return 0;
+    }
+
+    /* 2. IPv4 unicast packet -> strip 14B Ethernet header -> wrap QMAP v5/v1 */
+    if (etype == 0x0800u && eth_len >= 34u && qmap_out) {
+        /* Drop L2 broadcast/multicast (e.g. mDNS/SSDP/NBNS) before sending over cellular */
+        if (eth[0] & 0x01u) return 0;
+        const dm_u8 *ip = eth + 14u;
+        dm_u32 ip_len = eth_len - 14u;
+        if ((ip[0] >> 4) != 4u) return 0;
+        dm_u16 tot_len = (dm_u16)(((dm_u16)ip[2] << 8) | ip[3]);
+        if (tot_len < 20u || (dm_u32)tot_len > ip_len) return 0;
+        /* Use IP header Total Length (strips any trailing Ethernet 60B padding) */
+        dm_u32 qlen = (aggr_proto == DADA_WDA_AGGR_QMAP)
+            ? DadaQmapV1Pack(qmap_out, qmap_cap, mux_id, ip, tot_len)
+            : DadaQmapV5Pack(qmap_out, qmap_cap, mux_id, ip, tot_len);
+        if (qlen == 0u) return 0;
+        if (qmap_len_out) *qmap_len_out = qlen;
+        return 1; /* QMAP packet ready */
+    }
+
+    return 0;
+}
+
+dm_u32 DadaWwanWrapRxIpv4(const dm_u8 *ip_pkt, dm_u32 ip_len,
+                          const dm_u8 local_mac[6], const dm_u8 gw_mac[6],
+                          dm_u8 *eth_out, dm_u32 eth_cap) {
+    if (!ip_pkt || !local_mac || !gw_mac || !eth_out) return 0u;
+    if (ip_len < 20u || ip_len > 1500u || (ip_pkt[0] >> 4) != 4u) return 0u;
+    if (14u + ip_len > eth_cap) return 0u;
+    memcpy(eth_out + 0u, local_mac, 6u);
+    memcpy(eth_out + 6u, gw_mac, 6u);
+    eth_out[12] = 0x08u;
+    eth_out[13] = 0x00u;
+    memcpy(eth_out + 14u, ip_pkt, ip_len);
+    return 14u + ip_len;
 }

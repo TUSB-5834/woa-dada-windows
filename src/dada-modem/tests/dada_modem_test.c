@@ -571,6 +571,55 @@ static void test_phase3_ipa_wds_qmap(void) {
     assert(DadaParseIpv4IcmpReply(aggr + qf.PayloadOff, qf.PayloadLen, &rsrc, &rdst, &ttl, &rid, &rseq));
     assert(rsrc == 0x0A020304u && rdst == 0xDF050505u && ttl == 64u && rid == 0xDA15u && rseq == 1u);
     assert(!DadaQmapNextFrame(aggr, f1 + f2, &qcur, &qf));
+
+    /* 4. Phase 3B WWAN subnet calculation + ARP responder + Ethernet <-> QMAP v5 bridge */
+    {
+        dm_u32 mask = 0, gw = 0; dm_u8 pref = 0;
+        DadaWwanComputeSubnet(0x0A05AEB1u /* 10.5.174.177 */, &mask, &gw, &pref);
+        assert(pref == 30u && mask == 0xFFFFFFFCu && gw == 0x0A05AEB2u);
+        DadaWwanComputeSubnet(0x0A05AE00u /* .0 */, &mask, &gw, &pref);
+        assert(pref == 16u && gw != 0x0A05AE00u && (gw & mask) == (0x0A05AE00u & mask));
+        DadaWwanComputeSubnet(0x0A05AE03u /* .3 */, &mask, &gw, &pref);
+        assert(pref == 29u && mask == 0xFFFFFFF8u && gw == 0x0A05AE01u);
+
+        static const dm_u8 lmac[6] = { 0x02, 0xDA, 0xDA, 0x56, 0x00, 0x01 };
+        static const dm_u8 gmac[6] = { 0x02, 0xDA, 0xDA, 0x56, 0x00, 0xFE };
+        dm_u8 arp_req[42] = { 0 };
+        memset(arp_req, 0xFF, 6u);
+        memcpy(arp_req + 6u, lmac, 6u);
+        arp_req[12] = 0x08; arp_req[13] = 0x06;
+        arp_req[15] = 1; arp_req[16] = 0x08; arp_req[18] = 6; arp_req[19] = 4; arp_req[21] = 1;
+        memcpy(arp_req + 22u, lmac, 6u);
+        arp_req[28] = 10; arp_req[29] = 5; arp_req[30] = 174; arp_req[31] = 177;
+        arp_req[38] = 10; arp_req[39] = 5; arp_req[40] = 174; arp_req[41] = 178;
+
+        dm_u8 qbuf[160], arp_rep[64];
+        dm_u32 qlen = 0, alen = 0;
+        assert(DadaWwanHandleTxEth(arp_req, sizeof(arp_req), lmac, gmac, 0x0A05AEB1u, 0x0A05AEB2u, 1u, DADA_WDA_AGGR_QMAPV5,
+                                   qbuf, sizeof(qbuf), &qlen, arp_rep, sizeof(arp_rep), &alen) == 2);
+        assert(alen == 42u && qlen == 0u && arp_rep[21] == 2u && memcmp(arp_rep + 22u, gmac, 6u) == 0);
+        assert(arp_rep[28] == 10 && arp_rep[31] == 178 && arp_rep[38] == 10 && arp_rep[41] == 177);
+
+        /* DAD probe for own IP must be ignored */
+        arp_req[41] = 177;
+        assert(DadaWwanHandleTxEth(arp_req, sizeof(arp_req), lmac, gmac, 0x0A05AEB1u, 0x0A05AEB2u, 1u, DADA_WDA_AGGR_QMAPV5,
+                                   qbuf, sizeof(qbuf), &qlen, arp_rep, sizeof(arp_rep), &alen) == 0);
+
+        /* IPv4 Ethernet TX (with trailing Ethernet pad) -> stripped QMAP v5 -> RX wrapped Ethernet */
+        dm_u8 eth_tx[80] = { 0 };
+        memcpy(eth_tx, gmac, 6u);
+        memcpy(eth_tx + 6u, lmac, 6u);
+        eth_tx[12] = 0x08; eth_tx[13] = 0x00;
+        memcpy(eth_tx + 14u, ip1, l1);
+        assert(DadaWwanHandleTxEth(eth_tx, 14u + l1 + 6u /* extra pad */, lmac, gmac, 0x0A05AEB1u, 0x0A05AEB2u, 1u,
+                                   DADA_WDA_AGGR_QMAPV5, qbuf, sizeof(qbuf), &qlen, arp_rep, sizeof(arp_rep), &alen) == 1);
+        assert(qlen == 8u + l1 && alen == 0u);
+        dm_u32 c2 = 0; DADA_QMAP_FRAME f3;
+        assert(DadaQmapNextFrame(qbuf, qlen, &c2, &f3) && f3.MuxId == 1u && f3.PayloadLen == l1);
+        dm_u8 eth_rx[128];
+        dm_u32 elen = DadaWwanWrapRxIpv4(qbuf + f3.PayloadOff, f3.PayloadLen, lmac, gmac, eth_rx, sizeof(eth_rx));
+        assert(elen == 14u + l1 && memcmp(eth_rx, lmac, 6u) == 0 && memcmp(eth_rx + 6u, gmac, 6u) == 0 && eth_rx[12] == 0x08);
+    }
 }
 
 int main(void) {

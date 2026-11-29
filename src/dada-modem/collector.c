@@ -14,6 +14,7 @@
 #include <string.h>
 #include "abi.h"
 #include "proto.h"
+#include "../dada-wwan/wwan_abi.h"
 
 static HANDLE gOut = NULL;
 
@@ -549,13 +550,13 @@ static void decode_qmi_result(const dm_u8 *buf, dm_u32 len, dm_u16 *res_out, dm_
     }
 }
 
-static int run_wds_connect_ex(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap, const char *apn,
-                              dm_u32 *ipv4_out, dm_u32 *aggr_out) {
+static int run_wds_connect_full(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap, const char *apn,
+                                DADA_WDS_SETTINGS *set_out, dm_u32 *aggr_out, int quiet) {
     dm_u8 req[256], resp[1024];
     dm_u32 rlen = 0, dpm_node = 0, dpm_port = 0, wda_node = 0, wda_port = 0, wds_node = 0, wds_port = 0;
     dm_u16 txn = 400u;
 
-    if (ipv4_out) *ipv4_out = 0u;
+    if (set_out) memset(set_out, 0, sizeof(*set_out));
     if (aggr_out) *aggr_out = DADA_WDA_AGGR_QMAPV5;
 
     /* 0. QMI_DPM_OPEN_PORT (service 47 / 0x2F): bind embedded IPA HW data port before WDA/WDS! */
@@ -673,10 +674,10 @@ static int run_wds_connect_ex(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap, const
             }
         }
 
-        /* Inspect 3GPP profiles 1..3 (WDS_GET_PROFILE_SETTINGS 0x002B) to find carrier default profile index */
+        /* Inspect 3GPP profiles 1..4 (WDS_GET_PROFILE_SETTINGS 0x002B) to find carrier default profile index */
         dm_u8 prof_idx = 1u;
         {
-            puts_raw("/* profiles:");
+            if (!quiet) puts_raw("/* profiles:");
             for (dm_u8 p = 1u; p <= 4u; p++) {
                 dm_u8 pt[2] = { 0u /* 3GPP */, p };
                 dm_u32 pos = DadaQmiBegin(req, sizeof(req), DADA_QMI_REQUEST, txn, 0x002Bu);
@@ -696,13 +697,13 @@ static int run_wds_connect_ex(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap, const
                             }
                         }
                         if (pname[0]) {
-                            puts_raw(" "); put_u64(p); puts_raw("="); puts_raw(pname);
+                            if (!quiet) { puts_raw(" "); put_u64(p); puts_raw("="); puts_raw(pname); }
                             if (apn && strcmp(pname, apn) == 0) prof_idx = p;
                         }
                     }
                 }
             }
-            puts_raw(" */\n");
+            if (!quiet) puts_raw(" */\n");
         }
 
         dm_u32 n = DadaWdsBuildSetIpFamily(req, sizeof(req), txn, 4u);
@@ -737,8 +738,12 @@ static int run_wds_connect_ex(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap, const
         }
     }
 
-    if (ipv4_out && set.HasIpv4) *ipv4_out = set.Ipv4Addr;
+    if (set_out) *set_out = set;
     if (aggr_out) *aggr_out = used_aggr;
+
+    if (quiet) {
+        return (set_ok && set.HasIpv4) ? 1 : 0;
+    }
 
     puts_raw("{\n");
     puts_raw("  \"apn\": "); put_json_str(apn);
@@ -790,8 +795,179 @@ static int run_wds_connect_ex(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap, const
     return (set_ok && set.HasIpv4) ? 1 : 0;
 }
 
+static int run_wds_connect_ex(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap, const char *apn,
+                              dm_u32 *ipv4_out, dm_u32 *aggr_out) {
+    DADA_WDS_SETTINGS set = { 0 };
+    int ok = run_wds_connect_full(dev, snap, apn, &set, aggr_out, 0);
+    if (ipv4_out && set.HasIpv4) *ipv4_out = set.Ipv4Addr;
+    return ok;
+}
+
 static void run_wds_connect(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap, const char *apn) {
     (void)run_wds_connect_ex(dev, snap, apn, NULL, NULL);
+}
+
+static void run_net_status(void) {
+    HANDLE wwan = CreateFileW(DADA_WWAN_USER_PATH_W, GENERIC_READ | GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (wwan == INVALID_HANDLE_VALUE) {
+        puts_raw("{\"wwanOpen\": false, \"win32Error\": "); put_u64(GetLastError()); puts_raw("}\n");
+        return;
+    }
+    DADA_WWAN_STATS st;
+    memset(&st, 0, sizeof(st));
+    DWORD got = 0;
+    BOOL ok = DeviceIoControl(wwan, DADA_WWAN_GET_STATS_IOCTL, NULL, 0, &st, sizeof(st), &got, NULL);
+    CloseHandle(wwan);
+    puts_raw("{\n  \"wwanOpen\": true, \"ioctlOk\": "); puts_raw(ok ? "true" : "false");
+    puts_raw(", \"linkUp\": "); put_u64(st.LinkUp);
+    puts_raw(", \"modemConnected\": "); put_u64(st.ModemConnected);
+    puts_raw(", \"ipv4\": "); put_ipv4(st.Ipv4HostOrder);
+    puts_raw(", \"synthGateway\": "); put_ipv4(st.GwHostOrder);
+    puts_raw(", \"mtu\": "); put_u64(st.Mtu);
+    puts_raw(", \"muxId\": "); put_u64(st.MuxId);
+    puts_raw(", \"aggrProto\": "); put_u64(st.AggrProto);
+    puts_raw(",\n  \"txEthFrames\": "); put_u64(st.TxEthFrames);
+    puts_raw(", \"txIpv4Sent\": "); put_u64(st.TxIpv4Sent);
+    puts_raw(", \"txArpReplies\": "); put_u64(st.TxArpReplies);
+    puts_raw(", \"txDropped\": "); put_u64(st.TxDropped);
+    puts_raw(", \"rxQmapBatches\": "); put_u64(st.RxQmapBatches);
+    puts_raw(", \"rxIpv4Delivered\": "); put_u64(st.RxIpv4Delivered);
+    puts_raw(", \"rxDropped\": "); put_u64(st.RxDropped);
+    puts_raw(", \"lastModemStatus\": "); put_hex64((dm_u32)st.LastModemStatus);
+    puts_raw("\n}\n");
+}
+
+static void run_net_down(void) {
+    HANDLE wwan = CreateFileW(DADA_WWAN_USER_PATH_W, GENERIC_READ | GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (wwan == INVALID_HANDLE_VALUE) {
+        puts_raw("{\"wwanOpen\": false, \"win32Error\": "); put_u64(GetLastError()); puts_raw("}\n");
+        return;
+    }
+    DADA_WWAN_LINK_CFG cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.Size = sizeof(cfg);
+    cfg.LinkUp = 0u;
+    DWORD got = 0;
+    BOOL ok = DeviceIoControl(wwan, DADA_WWAN_SET_LINK_IOCTL, &cfg, sizeof(cfg), NULL, 0, &got, NULL);
+    CloseHandle(wwan);
+    puts_raw("{\"wwanOpen\": true, \"linkDownOk\": "); puts_raw(ok ? "true" : "false"); puts_raw("}\n");
+}
+
+static void run_net_up(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap, const char *apn) {
+    dm_u8 req[256], resp[1024];
+    dm_u32 rlen = 0, node = 0, port = 0;
+
+    /* 1. Ensure DMS online (mode 0) */
+    if (find_server(snap, DADA_QMI_SVC_DMS, &node, &port)) {
+        dm_u32 n = DadaDmsBuildSetOpMode(req, sizeof(req), 801u, 0u);
+        (void)qmi_transact(dev, node, port, 801u, DADA_DMS_SET_OP_MODE, req, n, resp, sizeof(resp), &rlen);
+    }
+
+    /* 2. Provision primary USIM if not already active */
+    if (find_server(snap, DADA_QMI_SVC_UIM, &node, &port)) {
+        dm_u32 n = DadaQmiBuildEmptyReq(req, sizeof(req), 802u, DADA_UIM_GET_CARD_STATUS);
+        if (qmi_transact(dev, node, port, 802u, DADA_UIM_GET_CARD_STATUS, req, n, resp, sizeof(resp), &rlen)) {
+            DADA_QMI_MSG q;
+            if (DadaQmiDecode(resp, rlen, &q)) {
+                dm_u32 cur = 0; DADA_QMI_TLV tlv;
+                while (DadaQmiTlvNext(q.Tlvs, q.TlvLen, &cur, &tlv)) {
+                    if (tlv.Type == 0x10u && tlv.Len >= 10u) {
+                        dm_u16 gw_pri = (dm_u16)(tlv.Val[0] | ((dm_u16)tlv.Val[1] << 8));
+                        dm_u8 ncards = tlv.Val[8];
+                        if (gw_pri == 0xFFFFu && ncards >= 1u) {
+                            dm_u32 off = 9u;
+                            if (off + 8u <= tlv.Len && tlv.Val[off] == 1u && tlv.Val[off + 7u] >= 1u) {
+                                off += 8u;
+                                if (off + 4u <= tlv.Len) {
+                                    dm_u8 alen = tlv.Val[off + 3u];
+                                    if (alen > 0u && alen <= 32u && off + 4u + alen <= tlv.Len) {
+                                        dm_u8 p_sess[2] = { 0u, 1u };
+                                        dm_u8 p_app[36];
+                                        p_app[0] = 1u; p_app[1] = alen;
+                                        memcpy(p_app + 2u, tlv.Val + off + 4u, alen);
+                                        dm_u32 pos = DadaQmiBegin(req, sizeof(req), DADA_QMI_REQUEST, 803u, 0x0038u);
+                                        pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x01u, p_sess, 2u);
+                                        pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x10u, p_app, (dm_u16)(2u + alen));
+                                        DadaQmiFinish(req, pos);
+                                        (void)qmi_transact(dev, node, port, 803u, 0x0038u, req, pos, resp, sizeof(resp), &rlen);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* 3. Wait for 5G/4G PS attach (up to 15s) */
+    DADA_NAS_SERVING_SYSTEM ss = { 0 };
+    if (find_server(snap, DADA_QMI_SVC_NAS, &node, &port)) {
+        for (int w = 0; w < 30; w++) {
+            dm_u16 txn = (dm_u16)(810u + w);
+            dm_u32 n = DadaQmiBuildEmptyReq(req, sizeof(req), txn, DADA_NAS_GET_SERVING_SYSTEM);
+            if (qmi_transact(dev, node, port, txn, DADA_NAS_GET_SERVING_SYSTEM, req, n, resp, sizeof(resp), &rlen)) {
+                DadaNasDecodeServingSystem(resp, rlen, &ss);
+                if (ss.RegState == 1u && ss.PsAttach == 1u) break;
+            }
+            Sleep(500);
+        }
+    }
+
+    /* 4. Dial WDS quietly and retrieve IPv4 / DNS / MTU */
+    DADA_WDS_SETTINGS set = { 0 };
+    dm_u32 aggr = DADA_WDA_AGGR_QMAPV5;
+    int dial_ok = run_wds_connect_full(dev, snap, apn, &set, &aggr, 1);
+
+    dm_u32 mask = 0u, synth_gw = 0u;
+    dm_u8 prefix = 0u;
+    int wwan_open = 0, wwan_ok = 0;
+    DWORD wwan_err = 0u;
+    if (dial_ok && set.HasIpv4) {
+        DadaWwanComputeSubnet(set.Ipv4Addr, &mask, &synth_gw, &prefix);
+        HANDLE wwan = CreateFileW(DADA_WWAN_USER_PATH_W, GENERIC_READ | GENERIC_WRITE,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        if (wwan != INVALID_HANDLE_VALUE) {
+            wwan_open = 1;
+            DADA_WWAN_LINK_CFG cfg;
+            memset(&cfg, 0, sizeof(cfg));
+            cfg.Size = sizeof(cfg);
+            cfg.LinkUp = 1u;
+            cfg.Ipv4HostOrder = set.Ipv4Addr;
+            cfg.GwHostOrder = synth_gw;
+            cfg.Mtu = (set.Mtu >= 576u && set.Mtu <= 1500u) ? set.Mtu : 1500u;
+            cfg.MuxId = 1u;
+            cfg.AggrProto = aggr;
+            DWORD got = 0;
+            wwan_ok = DeviceIoControl(wwan, DADA_WWAN_SET_LINK_IOCTL, &cfg, sizeof(cfg), NULL, 0, &got, NULL) ? 1 : 0;
+            if (!wwan_ok) wwan_err = GetLastError();
+            CloseHandle(wwan);
+        } else {
+            wwan_err = GetLastError();
+        }
+    }
+
+    puts_raw("{\n");
+    puts_raw("  \"apn\": "); put_json_str(apn);
+    puts_raw(", \"regState\": "); put_u64(ss.RegState);
+    puts_raw(", \"psAttach\": "); put_u64(ss.PsAttach);
+    puts_raw(", \"mcc\": "); put_u64(ss.Mcc);
+    puts_raw(", \"mnc\": "); put_u64(ss.Mnc);
+    puts_raw(", \"dialOk\": "); puts_raw(dial_ok ? "true" : "false");
+    puts_raw(", \"aggrProto\": "); put_u64(aggr);
+    puts_raw(",\n  \"ipv4\": "); put_ipv4(set.Ipv4Addr);
+    puts_raw(", \"subnetMask\": "); put_ipv4(mask);
+    puts_raw(", \"prefix\": "); put_u64(prefix);
+    puts_raw(", \"synthGateway\": "); put_ipv4(synth_gw);
+    puts_raw(", \"dns1\": "); put_ipv4(set.Dns1);
+    puts_raw(", \"dns2\": "); put_ipv4(set.Dns2);
+    puts_raw(", \"mtu\": "); put_u64(set.Mtu ? set.Mtu : 1500u);
+    puts_raw(",\n  \"wwanOpen\": "); puts_raw(wwan_open ? "true" : "false");
+    puts_raw(", \"wwanLinkUp\": "); puts_raw(wwan_ok ? "true" : "false");
+    puts_raw(", \"wwanError\": "); put_u64(wwan_err);
+    puts_raw("\n}\n");
 }
 
 static void run_ipa_ping_ex(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap, const char *dst_str,
@@ -1134,6 +1310,17 @@ void mainCRTStartup(void) {
                     size_t k = 0;
                     while (cmd[j] && cmd[j] != L' ' && k + 1 < sizeof(arg_str)) arg_str[k++] = (char)(cmd[j++] & 0x7Fu);
                     arg_str[k] = '\0';
+                } else if (cmd[i + 2] == L'n' && cmd[i + 3] == L'e' && cmd[i + 4] == L't' && cmd[i + 5] == L'-') {
+                    if (cmd[i + 6] == L'u') {
+                        mode = 16;
+                        size_t j = i + 2;
+                        while (cmd[j] && cmd[j] != L' ') j++;
+                        while (cmd[j] == L' ') j++;
+                        size_t k = 0;
+                        while (cmd[j] && cmd[j] != L' ' && k + 1 < sizeof(arg_str)) arg_str[k++] = (char)(cmd[j++] & 0x7Fu);
+                        arg_str[k] = '\0';
+                    } else if (cmd[i + 6] == L'd') mode = 17;
+                    else mode = 18;
                 } else if (cmd[i + 2] == L'b') mode = 1;
                 else if (cmd[i + 2] == L's' && cmd[i + 3] == L'h') mode = 2;
                 else if (cmd[i + 2] == L'p' && cmd[i + 3] == L'r' && cmd[i + 4] == L'o' && cmd[i + 5] == L'v') mode = 9;
@@ -1154,6 +1341,15 @@ void mainCRTStartup(void) {
                 }
             }
         }
+    }
+
+    if (mode == 17) {
+        run_net_down();
+        ExitProcess(0);
+    }
+    if (mode == 18) {
+        run_net_status();
+        ExitProcess(0);
     }
 
     HANDLE dev = CreateFileW(L"\\\\.\\DadaModem", GENERIC_READ | GENERIC_WRITE,
@@ -1237,6 +1433,11 @@ void mainCRTStartup(void) {
         memset(&snap, 0, sizeof(snap));
         DeviceIoControl(dev, DADA_MODEM_SNAPSHOT_IOCTL, NULL, 0, &snap, sizeof(snap), &ret, NULL);
         run_wda_scan(dev, &snap);
+    } else if (mode == 16) {
+        static DADA_MODEM_SNAPSHOT snap;
+        memset(&snap, 0, sizeof(snap));
+        DeviceIoControl(dev, DADA_MODEM_SNAPSHOT_IOCTL, NULL, 0, &snap, sizeof(snap), &ret, NULL);
+        run_net_up(dev, &snap, arg_str[0] ? arg_str : "ctnet");
     } else {
         static DADA_MODEM_SNAPSHOT snap;
         memset(&snap, 0, sizeof(snap));
