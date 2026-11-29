@@ -153,6 +153,7 @@ static struct {
     SEE_SAMPLE_SLOT Samples[DadaSensorCount];
     SEE_SAMPLE_SLOT ActivityAlt;
     volatile LONG64 Demands[DadaSensorCount];
+    DADA_GLINK_OPEN_LOG OpenLog;
 } gBus;
 
 /* GUID_CONSOLE_DISPLAY_STATE: 6fe69556-704a-47a0-8f24-c28d936fda47 */
@@ -1339,6 +1340,7 @@ static VOID PollGlinkOnce(VOID) {
         RpcPoll();
         SeePoll();
         DadaAudioGlinkPoll(gBus.VersionReady, gBus.Stopping != 0, AudioGlinkSendCb, NULL);
+        DadaPmicGlinkPoll(gBus.VersionReady, gBus.Stopping != 0, AudioGlinkSendCb, NULL);
     }
     for (ULONG msgs = 0; msgs < 128u; msgs++) {
         ULONG head = Rd32(gBus.Desc, 12);
@@ -1367,9 +1369,24 @@ static VOID PollGlinkOnce(VOID) {
         }
         if (avail < size) return;
 
+        if (cmd == GLINK_CMD_OPEN) {
+            ULONG idx = gBus.OpenLog.Count;
+            gBus.OpenLog.TotalSeen++;
+            if (idx < DADA_GLINK_OPEN_LOG_MAX) {
+                ULONG nlen = p2 & 0xFFFFu;
+                ULONG copylen = nlen < 31u ? nlen : 31u;
+                RtlZeroMemory(&gBus.OpenLog.Entries[idx], sizeof(gBus.OpenLog.Entries[idx]));
+                gBus.OpenLog.Entries[idx].Rcid = p1;
+                gBus.OpenLog.Entries[idx].Len = nlen;
+                if (copylen > 0) FifoRead(tail + 8u, (UCHAR *)gBus.OpenLog.Entries[idx].Name, copylen);
+                gBus.OpenLog.Count = idx + 1u;
+            }
+        }
+
         ULONG cid = DadaAudioGlinkHandle(cmd, p1, p2, tail, frame, AudioGlinkFifoReadCb, AudioGlinkSendCb, NULL) ? DADA_AUDIO_CID
                   : RpcHandleGlink(cmd, p1, p2, tail, frame) ? DADA_RPC_CID
                   : SeeHandleGlink(cmd, p1, p2, tail, frame) ? DADA_SEE_CID
+                  : DadaPmicGlinkHandle(cmd, p1, p2, tail, frame, AudioGlinkFifoReadCb, AudioGlinkSendCb, NULL) ? DADA_PMIC_CID
                   : 0u;
         if (cid) {
             Wr32(gBus.Desc, 8, (tail + size) % gBus.RxLength);
@@ -1439,7 +1456,7 @@ static VOID WorkerThread(PVOID context) {
             if (SeeSensorActive(i, now)) { any_active = TRUE; break; }
         }
         LARGE_INTEGER wait;
-        wait.QuadPart = audio_active ? -10000LL : (any_active ? -50000LL : -500000LL); /* 1 ms audio, 5 ms sensor, 50 ms idle */
+        wait.QuadPart = (audio_active || DadaPmicGlinkIsActive(now)) ? -10000LL : (any_active ? -50000LL : -500000LL); /* 1 ms audio/pmic, 5 ms sensor, 50 ms idle */
         KeWaitForSingleObject(&gBus.WakeEvent, Executive, KernelMode, FALSE, &wait);
     }
     if (audio_boosted) {
@@ -1872,7 +1889,19 @@ VOID DadaTransportControlIo(WDFQUEUE queue, WDFREQUEST request, size_t out_len, 
         WdfRequestCompleteWithInformation(request, status, NT_SUCCESS(status) ? sizeof(*out_diag) : 0);
         return;
     }
+    if (code == DADA_GLINK_OPENS_IOCTL) {
+        DADA_GLINK_OPEN_LOG *out_log = NULL;
+        NTSTATUS status = WdfRequestRetrieveOutputBuffer(request, sizeof(*out_log), (PVOID *)&out_log, NULL);
+        if (NT_SUCCESS(status)) {
+            RtlCopyMemory(out_log, &gBus.OpenLog, sizeof(*out_log));
+        }
+        WdfRequestCompleteWithInformation(request, status, NT_SUCCESS(status) ? sizeof(*out_log) : 0);
+        return;
+    }
     if (DadaAudioGlinkHandleIoctl(request, out_len, in_len, code, gBus.VersionReady, AudioGlinkSendCb, NULL)) {
+        return;
+    }
+    if (DadaPmicGlinkHandleIoctl(request, out_len, in_len, code, gBus.VersionReady, AudioGlinkSendCb, NULL)) {
         return;
     }
     WdfRequestComplete(request, STATUS_INVALID_DEVICE_REQUEST);
@@ -1908,6 +1937,7 @@ NTSTATUS DadaTransportStart(WDFDEVICE filter_device, ULONG axis_sign_mask) {
         gBus.BrightnessPct = 25;
         gBus.CurrentDbv = (LONG)DadaAlsBrightnessToDbv(25u, 1u);
         DadaAudioGlinkInit();
+        DadaPmicGlinkInit();
         gBus.SmmuSlot[0] = gBus.SmmuSlot[1] = MAXULONG;
         gBus.SmmuStatus = STATUS_DEVICE_NOT_READY;
         gBus.LinkStatus = STATUS_DEVICE_NOT_READY;
@@ -1996,6 +2026,7 @@ VOID DadaTransportStop(VOID) {
         if (gBus.SeeAcked) GlinkCmd(GLINK_CMD_CLOSE, DADA_SEE_CID, 0);
     }
     DadaAudioGlinkOnStop(gBus.VersionReady, AudioGlinkSendCb, NULL);
+    DadaPmicGlinkOnStop(gBus.VersionReady, AudioGlinkSendCb, NULL);
     if (gBus.VersionReady) {
         SleepMs(5);
     }

@@ -38,8 +38,30 @@ typedef int64_t ds_i64;
 #define DADA_AUDIO_GPR_TX_IOCTL      0x80012024u
 #define DADA_AUDIO_GPR_RX_IOCTL      0x80012028u
 
-#define DADA_AUDIO_GPR_BROKER_VERSION 1u
-#define DADA_AUDIO_GPR_MAX_PKT        1024u
+/* PMIC GLINK ("PMIC_RTR_ADSP_APPS", LCID 2) broker IOCTLs for UCSI / MCA charging / Type-C. */
+#define DADA_PMIC_GLINK_STATUS_IOCTL 0x80012030u
+#define DADA_PMIC_GLINK_TX_IOCTL     0x80012034u
+#define DADA_PMIC_GLINK_RX_IOCTL     0x80012038u
+#define DADA_GLINK_OPENS_IOCTL       0x8001203Cu
+
+#define DADA_GLINK_OPEN_LOG_MAX      32u
+
+typedef struct {
+    ds_u32 Rcid;
+    ds_u32 Len;
+    char Name[32];
+} DADA_GLINK_OPEN_ENTRY;
+
+typedef struct {
+    ds_u32 Count;
+    ds_u32 TotalSeen;
+    DADA_GLINK_OPEN_ENTRY Entries[DADA_GLINK_OPEN_LOG_MAX];
+} DADA_GLINK_OPEN_LOG;
+
+#define DADA_AUDIO_GPR_BROKER_VERSION  1u
+#define DADA_AUDIO_GPR_MAX_PKT         1024u
+#define DADA_PMIC_GLINK_BROKER_VERSION 1u
+#define DADA_PMIC_GLINK_MAX_PKT        1024u
 
 typedef struct {
     ds_u32 Version;

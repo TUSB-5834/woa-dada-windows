@@ -9,6 +9,7 @@
 #include "als_cal.h"
 #include "proto.h"
 #include "audio_glink.h"
+#include "pmic_glink.h"
 #include "../dada-smmu/abi.h"
 
 #define DADA_FB_PHYS             0xFC800000ULL
