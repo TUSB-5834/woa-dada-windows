@@ -309,5 +309,33 @@ void DadaHfiBuildCreateHandle(DADA_HFI_PKT_CREATE_HANDLE *pkt, uint32_t packet_t
 int DadaIspValidateElfHeader(const uint8_t *mdt, uint32_t mdt_bytes,
                              uint32_t carveout_size, DADA_ICP_ELF_SUMMARY *out);
 
-/* Portable CCI word-stream encoder for 16-bit reg read (OVX9100 0x300A / S5KJN5 0x0000) */
+/* Portable CCI word-stream encoders (OVX9100 0x300A / S5KJN5 0x0000) */
 uint32_t DadaCciEncodeRead16(uint8_t slave7, uint16_t reg_addr, uint32_t read_bytes, uint32_t out_words[5]);
+uint32_t DadaCciEncodeWrite16x8(uint8_t slave7, uint16_t reg_addr, uint8_t value, uint32_t out_words[5]);
+
+/* Compact binary sensor register table staged locally (never committed to git) */
+#define DADA_SENSOR_REG_BIN_MAGIC     0x47525344u /* 'DSRG' */
+
+#pragma pack(push, 1)
+typedef struct _DADA_SENSOR_REG_BIN_HDR {
+    uint32_t magic;
+    uint16_t width;
+    uint16_t height;
+    uint32_t stride;
+    uint32_t data_rate_mbps;
+    uint32_t settle_cnt;
+    uint16_t init_count;
+    uint16_t mode_count;
+    uint16_t on_count;
+    uint16_t off_count;
+} DADA_SENSOR_REG_BIN_HDR;
+
+typedef struct _DADA_SENSOR_REG_ENTRY {
+    uint16_t addr;
+    uint8_t  val;
+    uint8_t  delay_ms;
+} DADA_SENSOR_REG_ENTRY;
+#pragma pack(pop)
+
+_Static_assert(sizeof(DADA_SENSOR_REG_BIN_HDR) == 28u, "DADA_SENSOR_REG_BIN_HDR size mismatch");
+_Static_assert(sizeof(DADA_SENSOR_REG_ENTRY) == 4u, "DADA_SENSOR_REG_ENTRY size mismatch");

@@ -27,10 +27,14 @@
 #define DADA_CCI0_SIZE                0x00001000u
 #define DADA_CCI1_PHYS                0x0AC7C000ULL
 #define DADA_CCI1_SIZE                0x00001000u
+#define DADA_CSIPHY3_PHYS             0x0ADAF000ULL
+#define DADA_CSIPHY3_SIZE             0x00002000u
 #define DADA_CSID0_PHYS               0x0AD27000ULL
 #define DADA_CSID0_SIZE               0x00003000u
 #define DADA_TFE0_PHYS                0x0AC86000ULL
 #define DADA_TFE0_SIZE                0x00010000u
+#define DADA_MNOC_PHYS                0x01780000ULL
+#define DADA_MNOC_SIZE                0x0005B800u
 #define DADA_CAM_CRM_PHYS             0x0ADCB000ULL
 #define DADA_CAM_CRM_SIZE             0x00005000u
 #define DADA_TLMM_PHYS                0x0F100000ULL
@@ -65,4 +69,5 @@ NTSTATUS DadaIspHfiPing(_In_ const DADA_ISP_PING_REQ *req, _Out_ DADA_ISP_PING_R
 NTSTATUS DadaIspShutdownIcp(_In_ ULONG core_mask, _Out_ DADA_ISP_BOOT_REPLY *reply);
 NTSTATUS DadaIspProbeSensor(_In_ const DADA_ISP_SENSOR_REQ *req, _Out_ DADA_ISP_SENSOR_REPLY *reply);
 NTSTATUS DadaIspCreateHandle(_In_ const DADA_ISP_HANDLE_REQ *req, _Out_ DADA_ISP_HANDLE_REPLY *reply);
+NTSTATUS DadaIspCaptureRaw(_In_ const DADA_ISP_CAPTURE_REQ *req, _Out_ DADA_ISP_CAPTURE_REPLY *reply);
 VOID     DadaIspCleanupAll(VOID);

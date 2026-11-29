@@ -11,18 +11,19 @@ ARM64 KMDF 1.33 driver (`dada_isp.sys`, `Class=Camera`, hardware ID `ROOT\DADAIS
   - CSR handshake (`+0x024` `HFI_VERSION=0x01000100`, `+0x044` `API_VERSION=0x03000016`, `+0x02C` `ICP_INIT_RESP=1`, `+0x200..+0x210` OB IRQ, `+0x300` `HOST2ICPINT` doorbell).
   - Domain-0 System HFI: `SYS_INIT` (`0x00010001` -> `0x00020001`) & `SYS_PING` (`0x00010005` -> `0x00020006` `PING_ACK`), verified live solo and concurrently on both ICP0 and ICP1.
   - Domain-1 (`IPE0`) & Domain-4 (`OFE`) Engine Handles: `IPEBPS_CREATE_HANDLE` (`0x01010008` -> `0x01020008`) & `OFE_CREATE_HANDLE` (`0x04010008` -> `0x04020008`), verified live for both RT (`type=2`) and NRT (`type=3`) sessions.
-- **Xiaomi 15 Hardware Sensor Probes (Both Rear CCI Sensors Live-Verified)**:
-  - **Wide (`OVX9100` / OV50H)** *(live verified `0x5650`)*: `CCI0 M1 (0x0AC7B000)`, 7-bit `0x10`, `idReg=0x300A`, `chipId=0x5650`, C-PHY 3L (`CSIPHY3 0x0ADAF000`).
+- **Xiaomi 15 Hardware Sensor Probes & Front-End Capture (`CSIPHY3 -> CSID0 -> MC_TFE0`)**:
+  - **Wide (`OVX9100` / OV50H)** *(live verified `0x5650` + live C-PHY 3L streaming)*: `CCI0 M1 (0x0AC7B000)`, 7-bit `0x10`, `idReg=0x300A`, `chipId=0x5650`, `CSIPHY3 (0x0ADAF000)` -> `CSID0 (0x0AD27000)` (`2,402` packets/frame at Mode 24 `2560×1920@30fps` RAW10) -> `MC_TFE0 (0x0AC86000)` WM23 (`DADA_ISP_CAPTURE_RAW_IOCTL`).
   - **Tele 3x (`S5KJN5`)** *(live verified `0x38E5`)*: `CCI1 M0 (0x0AC7C000)`, 7-bit `0x2D`, `idReg=0x0000`, `chipId=0x38E5`, D-PHY 4L (`CSIPHY1 0x0ADAB000`).
 
-## Firmware Staging (Read-Only on Windows)
+## Firmware & Sensor Register Table Staging (Read-Only on Windows)
 
-Stage the unmodified stock Xiaomi 15 firmware split segments into:
+Stage the unmodified stock Xiaomi 15 firmware split segments and locally exported `DSRG` sensor mode register table into:
 
 ```text
-C:\ProgramData\Dada\Isp\firmware\
-  CAMERA_ICP.mdt, CAMERA_ICP.b00 .. CAMERA_ICP.b20
-  CAMERA_ICP_1.mdt, CAMERA_ICP_1.b00 .. CAMERA_ICP_1.b20
+C:\ProgramData\Dada\Isp\
+  ovx9100_mode24.bin                      (exported locally via parse-dada-sensormodule.py --export-dsrg)
+  firmware\CAMERA_ICP.mdt, CAMERA_ICP.b00 .. CAMERA_ICP.b20
+  firmware\CAMERA_ICP_1.mdt, CAMERA_ICP_1.b00 .. CAMERA_ICP_1.b20
 ```
 
 ## Safety Guarantees
@@ -36,7 +37,7 @@ C:\ProgramData\Dada\Isp\firmware\
 ## Host Tests & Build
 
 ```bash
-python3 tools/test-dada-isp.py --output artifacts/dada-isp-host-tests-v14
-python3 tools/build-dada-isp.py --kit "<path-to-wdk-c>" --output artifacts/dada-isp-build-v14
-python3 tools/sign-dada-isp.py --build artifacts/dada-isp-build-v14 --output artifacts/dada-isp-signed-v14
+python3 tools/test-dada-isp.py --output artifacts/dada-isp-host-tests-v22
+python3 tools/build-dada-isp.py --kit "<path-to-wdk-c>" --output artifacts/dada-isp-build-v22
+python3 tools/sign-dada-isp.py --build artifacts/dada-isp-build-v22 --output artifacts/dada-isp-signed-v22
 ```

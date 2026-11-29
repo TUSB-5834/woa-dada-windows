@@ -262,3 +262,14 @@ uint32_t DadaCciEncodeRead16(uint8_t slave7, uint16_t reg_addr, uint32_t read_by
     out_words[4] = 7u; /* UNLOCK */
     return 5u;
 }
+
+uint32_t DadaCciEncodeWrite16x8(uint8_t slave7, uint16_t reg_addr, uint8_t value, uint32_t out_words[5]) {
+    if (!out_words || slave7 > 0x7Fu) return 0u;
+    /* 1-byte write to 16-bit reg address + REPORT_ID (triggers M1_Q0_REPORT_DONE 0x10000) */
+    out_words[0] = 6u; /* LOCK */
+    out_words[1] = 1u | ((uint32_t)slave7 << 4) | (3u << 16); /* SET_PARAM: slave + Fast+ */
+    out_words[2] = 0x39u | ((uint32_t)(reg_addr >> 8) << 8) | ((uint32_t)(reg_addr & 0xFFu) << 16) | ((uint32_t)value << 24);
+    out_words[3] = 7u; /* UNLOCK */
+    out_words[4] = 0x308u; /* REPORT */
+    return 5u;
+}

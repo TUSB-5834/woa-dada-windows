@@ -53,6 +53,7 @@ static void test_abi_layouts(void) {
     assert(DADA_ISP_HFI_PING_IOCTL != DADA_ISP_SHUTDOWN_ICP_IOCTL);
     assert(DADA_ISP_SHUTDOWN_ICP_IOCTL != DADA_ISP_PROBE_SENSOR_IOCTL);
     assert(DADA_ISP_PROBE_SENSOR_IOCTL != DADA_ISP_CREATE_HANDLE_IOCTL);
+    assert(DADA_ISP_CREATE_HANDLE_IOCTL != DADA_ISP_CAPTURE_RAW_IOCTL);
 
     /* Verify CREATE_HANDLE packet builder for IPE0 and OFE */
     DADA_HFI_PKT_CREATE_HANDLE ch = {0};
@@ -261,6 +262,15 @@ static void test_cci_encoder(void) {
     assert(DadaCciEncodeRead16(0x80u, 0x300Au, 2u, words) == 0u);
     assert(DadaCciEncodeRead16(0x10u, 0x300Au, 0u, words) == 0u);
     assert(DadaCciEncodeRead16(0x10u, 0x300Au, 33u, words) == 0u);
+
+    /* Write 1-byte to 16-bit reg addr (OVX9100 StreamOn 0x0100 = 0x01) */
+    assert(DadaCciEncodeWrite16x8(0x10u, 0x0100u, 0x01u, words) == 5u);
+    assert(words[0] == 6u);
+    assert(words[1] == (1u | (0x10u << 4) | (3u << 16)));
+    assert(words[2] == (0x39u | (0x01u << 8) | (0x00u << 16) | (0x01u << 24)));
+    assert(words[3] == 7u);
+    assert(words[4] == 0x308u);
+    assert(DadaCciEncodeWrite16x8(0x80u, 0x0100u, 0x01u, words) == 0u);
 }
 
 int main(int argc, char **argv) {

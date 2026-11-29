@@ -209,6 +209,69 @@ void mainCRTStartup(void) {
         PutStr(",\n  \"msgWriteIdx\": "); PutU32(rep.MsgWriteIdx);
         PutStr(",\n  \"msgReadIdx\": "); PutU32(rep.MsgReadIdx);
         PutStr("\n}\n");
+    } else if (WstrContains(cmd, "capture-raw")) {
+        DADA_ISP_CAPTURE_REQ req = { sizeof(req), DADA_ISP_ABI_VERSION, 0u, 0u, 1200u, 0u };
+        if (WstrContains(cmd, " rx")) req.Flags |= 1u;
+        if (WstrContains(cmd, " frame")) req.Flags |= 2u;
+        if (WstrContains(cmd, " prime")) req.Flags |= 4u;
+        if (WstrContains(cmd, " qos")) req.Flags |= 8u;
+        /* Parse optional rate=<dec> and settle=<dec> */
+        for (const wchar_t *p = cmd; *p; p++) {
+            if (p[0] == L'r' && p[1] == L'a' && p[2] == L't' && p[3] == L'e' && p[4] == L'=') {
+                ULONG v = 0; const wchar_t *q = p + 5;
+                while (*q >= L'0' && *q <= L'9') { v = v * 10u + (ULONG)(*q - L'0'); q++; }
+                req.DataRateMbps = v;
+            } else if (p[0] == L's' && p[1] == L'e' && p[2] == L't' && p[3] == L't' && p[4] == L'l' && p[5] == L'e' && p[6] == L'=') {
+                ULONG v = 0; const wchar_t *q = p + 7;
+                while (*q >= L'0' && *q <= L'9') { v = v * 10u + (ULONG)(*q - L'0'); q++; }
+                req.SettleCount = v;
+            }
+        }
+        DADA_ISP_CAPTURE_REPLY rep = {0};
+        if (!DeviceIoControl(h, DADA_ISP_CAPTURE_RAW_IOCTL, &req, sizeof(req), &rep, sizeof(rep), &ret, NULL)) {
+            PutStr("{\"error\":\"ioctl_failed\",\"win32\":"); PutU32(GetLastError()); PutStr("}\n");
+            FlushOut(); CloseHandle(h); ExitProcess(2u);
+        }
+        PutStr("{\n  \"op\": \"capture-raw\",\n  \"step\": "); PutU32(rep.Step);
+        PutStr(",\n  \"ntStatus\": \""); PutHex((uint32_t)rep.NtStatus, 8);
+        PutStr("\",\n  \"width\": "); PutU32(rep.Width);
+        PutStr(",\n  \"height\": "); PutU32(rep.Height);
+        PutStr(",\n  \"stride\": "); PutU32(rep.Stride);
+        PutStr(",\n  \"frameBytes\": "); PutU32(rep.FrameBytes);
+        PutStr(",\n  \"sensorChipId\": \""); PutHex(rep.SensorChipId, 4);
+        PutStr("\",\n  \"regsWritten\": "); PutU32(rep.RegsWritten);
+        PutStr(",\n  \"phyRateIndex\": "); PutU32(rep.PhyRateIndex);
+        PutStr(",\n  \"cpasRtStatus\": \""); PutHex(rep.CpasRtStatus, 8);
+        PutStr("\",\n  \"csidVersion\": \""); PutHex(rep.CsidVersion, 8);
+        PutStr("\",\n  \"tfeVersion\": \""); PutHex(rep.TfeVersion, 8);
+        PutStr("\",\n  \"csidIrq\": \""); PutHex(rep.CsidIrq, 8);
+        PutStr("\",\n  \"csidRxIrq\": \""); PutHex(rep.CsidRxIrq, 8);
+        PutStr("\",\n  \"csidRdi0Irq\": \""); PutHex(rep.CsidRdi0Irq, 8);
+        PutStr("\",\n  \"csidRdi0Status\": \""); PutHex(rep.CsidRdi0Status, 8);
+        PutStr("\",\n  \"csidShortPkt\": \""); PutHex(rep.CsidShortPkt, 8);
+        PutStr("\",\n  \"csidLongPkt\": \""); PutHex(rep.CsidLongPkt, 8);
+        PutStr("\",\n  \"tfeIrq\": \""); PutHex(rep.TfeIrq, 8);
+        PutStr("\",\n  \"tfeBusIrq\": \""); PutHex(rep.TfeBusIrq, 8);
+        PutStr("\",\n  \"tfeOverflow\": \""); PutHex(rep.TfeOverflow, 8);
+        PutStr("\",\n  \"tfeSizeErr\": \""); PutHex(rep.TfeSizeErr, 8);
+        PutStr("\",\n  \"tfeWmConsumed\": \""); PutHex(rep.TfeWmConsumed, 8);
+        PutStr("\",\n  \"tfeWmFrame\": \""); PutHex(rep.TfeWmFrame, 8);
+        PutStr("\",\n  \"tfeWmFifo\": \""); PutHex(rep.TfeWmFifo, 8);
+        PutStr("\",\n  \"tfeWmClient\": \""); PutHex(rep.TfeWmClient, 8);
+        PutStr("\",\n  \"tfeTopSplitter\": \""); PutHex(rep.TfeTopSplitter, 8);
+        PutStr("\",\n  \"camNocRdiFill\": \""); PutHex(rep.CamNocRdiFill, 8);
+        PutStr("\",\n  \"hfTbuOtLow\": \""); PutHex(rep.HfTbuOtLow, 8);
+        PutStr("\",\n  \"smmuIfeS2cr\": \""); PutHex(rep.SmmuIfeS2cr, 8);
+        PutStr("\",\n  \"smmuCbFsr\": \""); PutHex(rep.SmmuCbFsr, 8);
+        PutStr("\",\n  \"scmQosRet\": \""); PutHex(rep.ScmQosRet, 8);
+        PutStr("\",\n  \"packets\": "); PutU32(rep.Packets);
+        PutStr(",\n  \"measuredSize\": \""); PutHex(rep.MeasuredSize, 8);
+        PutStr("\",\n  \"nonZeroBytes\": "); PutU32(rep.NonZeroBytes);
+        PutStr(",\n  \"firstWord0\": \""); PutHex(rep.FirstWord0, 8);
+        PutStr("\",\n  \"firstWord1\": \""); PutHex(rep.FirstWord1, 8);
+        PutStr("\",\n  \"frameSavedOk\": "); PutU32(rep.FrameSavedOk);
+        PutStr(",\n  \"framePhys\": \""); PutHex(rep.FramePhys, 8);
+        PutStr("\"\n}\n");
     } else {
         DADA_ISP_SNAPSHOT snap = {0};
         if (!DeviceIoControl(h, DADA_ISP_SNAPSHOT_IOCTL, NULL, 0, &snap, sizeof(snap), &ret, NULL)) {

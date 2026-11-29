@@ -116,6 +116,24 @@ static VOID IspIoControl(WDFQUEUE queue, WDFREQUEST request, size_t out_len, siz
         }
         break;
     }
+    case DADA_ISP_CAPTURE_RAW_IOCTL: {
+        DADA_ISP_CAPTURE_REQ *req = NULL;
+        DADA_ISP_CAPTURE_REPLY *rep = NULL;
+        status = WdfRequestRetrieveInputBuffer(request, sizeof(*req), (PVOID *)&req, NULL);
+        if (NT_SUCCESS(status)) {
+            if (in_len != sizeof(*req) || req->Size != sizeof(*req) || req->Abi != DADA_ISP_ABI_VERSION) {
+                status = STATUS_INVALID_PARAMETER;
+            } else {
+                status = WdfRequestRetrieveOutputBuffer(request, sizeof(*rep), (PVOID *)&rep, NULL);
+                if (NT_SUCCESS(status)) {
+                    (VOID)DadaIspCaptureRaw(req, rep);
+                    info = sizeof(*rep);
+                    status = STATUS_SUCCESS;
+                }
+            }
+        }
+        break;
+    }
     default:
         status = STATUS_INVALID_DEVICE_REQUEST;
         break;

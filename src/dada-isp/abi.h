@@ -35,6 +35,7 @@ typedef uint64_t ULONGLONG;
 #define DADA_ISP_SHUTDOWN_ICP_IOCTL   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x963, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 #define DADA_ISP_PROBE_SENSOR_IOCTL   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x964, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 #define DADA_ISP_CREATE_HANDLE_IOCTL  CTL_CODE(FILE_DEVICE_UNKNOWN, 0x965, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+#define DADA_ISP_CAPTURE_RAW_IOCTL    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x966, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 
 #define DADA_ISP_CORE_ICP0            0u
 #define DADA_ISP_CORE_ICP1            1u
@@ -176,3 +177,56 @@ typedef struct _DADA_ISP_HANDLE_REPLY {
     ULONG MsgWriteIdx;
     ULONG MsgReadIdx;
 } DADA_ISP_HANDLE_REPLY;
+
+typedef struct _DADA_ISP_CAPTURE_REQ {
+    ULONG Size;
+    ULONG Abi;
+    ULONG Flags;        /* bit 0: rx_only, bit 1: frame_mode (1D WM23 0x10001), bit 2: prime_tfe, bit 3: scm_qos */
+    ULONG SettleCount;  /* 0 = use sensor bin / PhyRates default */
+    ULONG TimeoutMs;    /* 100..5000 (default 1000) */
+    ULONG DataRateMbps; /* 0 = C-PHY default (hdr->data_rate_mbps * 2.28), else explicit Mbps */
+} DADA_ISP_CAPTURE_REQ;
+
+typedef struct _DADA_ISP_CAPTURE_REPLY {
+    ULONG Size;
+    ULONG Abi;
+    ULONG Step;
+    LONG  NtStatus;
+    ULONG Width;
+    ULONG Height;
+    ULONG Stride;
+    ULONG FrameBytes;
+    ULONG SensorChipId;
+    ULONG RegsWritten;
+    ULONG CsidVersion;
+    ULONG TfeVersion;
+    ULONG CsidIrq;
+    ULONG CsidRxIrq;
+    ULONG TfeIrq;
+    ULONG TfeBusIrq;
+    ULONG Packets;
+    ULONG MeasuredSize;
+    ULONG NonZeroBytes;
+    ULONG FirstWord0;
+    ULONG FirstWord1;
+    ULONG FrameSavedOk;
+    ULONG PhyRateIndex;
+    ULONG CpasRtStatus;
+    ULONG CsidShortPkt;
+    ULONG CsidLongPkt;
+    ULONG CsidRdi0Irq;
+    ULONG CsidRdi0Status;
+    ULONG TfeWmConsumed;
+    ULONG TfeWmFrame;
+    ULONG TfeWmFifo;
+    ULONG TfeWmClient;
+    ULONG TfeOverflow;
+    ULONG TfeSizeErr;
+    ULONG TfeTopSplitter;
+    ULONG CamNocRdiFill;
+    ULONG HfTbuOtLow;
+    ULONG SmmuCbFsr;
+    ULONG SmmuIfeS2cr;
+    ULONG ScmQosRet;
+    ULONGLONG FramePhys;
+} DADA_ISP_CAPTURE_REPLY;
