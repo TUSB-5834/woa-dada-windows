@@ -29,13 +29,17 @@
 #define DADA_QMI_SVC_DMS                0x02u
 #define DADA_QMI_SVC_NAS                0x03u
 #define DADA_QMI_SVC_WMS                0x05u
+#define DADA_QMI_SVC_VOICE              0x09u
 #define DADA_QMI_SVC_UIM                0x0Bu
 #define DADA_QMI_SVC_RMTFS              0x0Eu   /* 14 */
+#define DADA_QMI_SVC_IMS                0x12u   /* 18 (IMS Settings) */
 #define DADA_QMI_SVC_WDA                0x1Au
+#define DADA_QMI_SVC_IMSA               0x21u   /* 33 (IMS Application) */
 #define DADA_QMI_SVC_DPM                0x2Fu   /* 47 (Data Port Mapper) */
 #define DADA_QMI_SVC_IPA                0x31u   /* 49 */
 #define DADA_QMI_SVC_SERVREG_LOC        0x40u   /* 64 (pd-mapper SERVREG_LOC) */
 #define DADA_QRTR_SVC_QWESC             0x55u   /* 85 (QWES channel on MPSS) */
+#define DADA_QMI_SVC_IMSDCM             0x0302u /* 770 (IMS Data Connection Manager) */
 #define DADA_QRTR_SVC_QTEELS            0x0423u /* 1059 (QTEE License Service) */
 #define DADA_QRTR_SVC_TQFTP             0x1000u /* 4096 */
 #define DADA_QRTR_SVC_MINK_MODEM        0x1395u /* 5013 (MINK Modem Opener) */
@@ -48,8 +52,11 @@
 #define DADA_MODEM_PORT_MINK            0x4015u
 #define DADA_MODEM_PORT_QTEELS          0x4016u
 #define DADA_MODEM_PORT_QWESC_CLI       0x4017u
+#define DADA_MODEM_PORT_IMSDCM          0x4018u
 #define DADA_MODEM_PORT_QMI_CLIENT      0x4020u
 #define DADA_MODEM_PORT_MBIM_CLI        0x4028u
+#define DADA_MODEM_PORT_IMS_WDS         0x4029u
+#define DADA_MODEM_PORT_WMS_CLI         0x402Au
 
 /* QMI message types */
 #define DADA_QMI_REQUEST                0x00u
@@ -102,6 +109,7 @@
 
 #define DADA_WDS_START_NET              0x0020u
 #define DADA_WDS_STOP_NET               0x0021u
+#define DADA_WDS_GET_PKT_SRVC_STATUS    0x0022u
 #define DADA_WDS_GET_SETTINGS           0x002Du
 #define DADA_WDS_SET_IP_FAMILY          0x004Du
 #define DADA_WDS_BIND_SUBSCRIPTION      0x00AFu
@@ -151,6 +159,8 @@ typedef struct {
 dm_u32 DadaQrtrPackV1(dm_u8 *out, dm_u32 cap, dm_u32 type, dm_u32 src_node, dm_u32 src_port,
                       dm_u32 dst_node, dm_u32 dst_port, const dm_u8 *payload, dm_u32 payload_len);
 dm_u32 DadaQrtrPackNewServer(dm_u8 *out, dm_u32 cap, dm_u32 service, dm_u32 instance,
+                             dm_u32 node, dm_u32 port, dm_u32 dst_node);
+dm_u32 DadaQrtrPackDelServer(dm_u8 *out, dm_u32 cap, dm_u32 service, dm_u32 instance,
                              dm_u32 node, dm_u32 port, dm_u32 dst_node);
 int DadaQrtrUnpack(const dm_u8 *raw, dm_u32 len, DADA_QRTR_PACKET *pkt);
 
@@ -371,6 +381,10 @@ typedef struct {
     dm_u32 Dns2;
     dm_u32 Mtu;
     dm_u8 IpFamily;
+    dm_u8 HasIpv6;
+    dm_u8 Ipv6Addr[16]; /* network-order 16 bytes from TLV 0x25 */
+    dm_u8 Ipv6Prefix;
+    dm_u8 HasPcscf;
 } DADA_WDS_SETTINGS;
 
 typedef struct {
@@ -398,12 +412,17 @@ dm_u32 DadaWdaBuildSetDataFormat(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id,
                                  dm_u32 aggr_proto, dm_u32 dl_max_size, dm_u32 iface_id);
 int DadaWdaDecodeSetDataFormat(const dm_u8 *buf, dm_u32 len, DADA_WDA_FORMAT_RESP *out);
 
+dm_u32 DadaWdsBuildBindSubscription(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id, dm_u32 subscription);
 dm_u32 DadaWdsBuildBindMux(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id, dm_u32 iface_id, dm_u8 mux_id);
 dm_u32 DadaWdsBuildSetIpFamily(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id, dm_u8 family);
 dm_u32 DadaWdsBuildStartNet(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id, const char *apn, dm_u8 ip_family);
+dm_u32 DadaWdsBuildStartNetIms(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id, const char *apn,
+                               dm_u8 ip_family, dm_u8 profile_3gpp, dm_u8 call_type);
 int DadaWdsDecodeStartNet(const dm_u8 *buf, dm_u32 len, DADA_WDS_START_RESP *out);
 dm_u32 DadaWdsBuildGetSettings(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id);
+dm_u32 DadaWdsBuildGetSettingsMask(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id, dm_u32 req_mask);
 int DadaWdsDecodeSettings(const dm_u8 *buf, dm_u32 len, DADA_WDS_SETTINGS *out);
+int DadaWdsDecodePktSrvcStatus(const dm_u8 *buf, dm_u32 len, dm_u8 *conn_status_out);
 dm_u32 DadaWdsBuildStopNet(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id, dm_u32 pdh);
 
 dm_u32 DadaQmapV1Pack(dm_u8 *out, dm_u32 cap, dm_u8 mux_id, const dm_u8 *ip_pkt, dm_u32 ip_len);

@@ -16,6 +16,7 @@
 #include "proto.h"
 #include "qtee_svc.h"
 #include "mbim_bridge.h"
+#include "ims_dcm_svc.h"
 
 static HANDLE gStopEvent = NULL;
 static HANDLE gDev = INVALID_HANDLE_VALUE;
@@ -710,6 +711,7 @@ static void run_modem_loop(int no_boot) {
     static DADA_QTEE_SVC qtee_svc;
     static MINK_BRIDGE_STATE mink_bridge;
     static DADA_MBIM_BRIDGE mbim_bridge;
+    static DADA_IMSDCM_SVC ims_dcm;
     static DADA_MODEM_QRTR_RX_REP rx_rep;
     static dm_u8 resp_qmi[12288];
     static dm_u8 resp_qrtr[12384];
@@ -732,7 +734,7 @@ static void run_modem_loop(int no_boot) {
     DadaTqftpServerInit(&tqftp);
     DadaIpaQmiServerInit(&ipaqmi);
 
-    log_line("dada_modem_service starting (v25 MBBCx/MBIMEx2 + QTEE-RO-RPMB/FS/GPFS + IPFM + 5013/1059-4TLV + IPA-first)");
+    log_line("dada_modem_service starting (v36 IMS-DCM + QMI_WMS/MBIM-SMS + MBBCx/MBIMEx2 + QTEE-RO + IPA-first)");
 
     while (WaitForSingleObject(gStopEvent, 0) != WAIT_OBJECT_0) {
         gDev = CreateFileW(L"\\\\.\\DadaModem", GENERIC_READ | GENERIC_WRITE,
@@ -799,8 +801,10 @@ static void run_modem_loop(int no_boot) {
             }
         }
 
-        /* Start native Windows 11 MBBCx/MBIMEx 2.0 <-> QRTR QMI bridge thread */
+        /* Start IMS DCM relay (0x0302/0x0101) & native Windows 11 MBBCx/MBIMEx 2.0 + SMS bridge */
+        (void)DadaImsDcmSvcStart(&ims_dcm, gStopEvent, log_line);
         (void)DadaMbimBridgeStart(&mbim_bridge, gDev, gStopEvent, log_line);
+        DadaMbimBridgeSetImsDcm(&mbim_bridge, &ims_dcm);
 
         DADA_MODEM_RMTFS_INFO rinfo;
         DWORD rret = 0;
@@ -941,8 +945,14 @@ static void run_modem_loop(int no_boot) {
                                         pkt.Payload, pkt.Size, resp_qmi, sizeof(resp_qmi));
             } else if (pkt.DstPort == DADA_MODEM_PORT_QTEELS) {
                 handle_qteels_1059(gDev, &qtee_svc, pkt.SrcNode, pkt.SrcPort, pkt.Payload, pkt.Size);
+            } else if (pkt.DstPort == DADA_MODEM_PORT_IMSDCM) {
+                DadaImsDcmSvcDeliverDcm(&ims_dcm, pkt.SrcNode, pkt.SrcPort, pkt.Payload, pkt.Size);
+            } else if (pkt.DstPort == DADA_MODEM_PORT_IMS_WDS) {
+                DadaImsDcmSvcDeliverWds(&ims_dcm, pkt.SrcNode, pkt.SrcPort, pkt.Payload, pkt.Size);
             } else if (pkt.DstPort == DADA_MODEM_PORT_MBIM_CLI) {
                 DadaMbimBridgeDeliverQrtr(&mbim_bridge, pkt.SrcNode, pkt.SrcPort, pkt.Payload, pkt.Size);
+            } else if (pkt.DstPort == DADA_MODEM_PORT_WMS_CLI) {
+                DadaMbimBridgeDeliverWms(&mbim_bridge, pkt.SrcNode, pkt.SrcPort, pkt.Payload, pkt.Size);
             } else {
                 LOG_BUF lb = { { 0 }, 0 };
                 lb_str(&lb, "QRTR_OTHER src="); lb_u32(&lb, pkt.SrcNode);
@@ -959,6 +969,7 @@ static void run_modem_loop(int no_boot) {
             }
         }
         DadaMbimBridgeStop(&mbim_bridge);
+        DadaImsDcmSvcStop(&ims_dcm);
         DadaQteeSvcStop(&qtee_svc);
         CloseHandle(gDev);
         gDev = INVALID_HANDLE_VALUE;

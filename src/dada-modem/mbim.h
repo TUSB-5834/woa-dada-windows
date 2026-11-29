@@ -79,6 +79,22 @@ extern "C" {
 #define DADA_MBIM_CID_SMS_DELETE            4u
 #define DADA_MBIM_CID_SMS_STORE_STATUS      5u
 
+/* MBIM SMS flags & message status (USB-IF MBIM 1.0 Section 10.5.17-21) */
+#define DADA_MBIM_SMS_FLAG_ALL              0u
+#define DADA_MBIM_SMS_FLAG_INDEX            1u
+#define DADA_MBIM_SMS_FLAG_NEW              2u
+#define DADA_MBIM_SMS_FLAG_OLD              3u
+#define DADA_MBIM_SMS_FLAG_SENT             4u
+#define DADA_MBIM_SMS_FLAG_DRAFT            5u
+
+#define DADA_MBIM_SMS_STATUS_NEW            0u
+#define DADA_MBIM_SMS_STATUS_OLD            1u
+#define DADA_MBIM_SMS_STATUS_DRAFT          2u
+#define DADA_MBIM_SMS_STATUS_SENT           3u
+
+#define DADA_MBIM_SMS_MAX_SLOTS             32u
+#define DADA_MBIM_SMS_MAX_PDU               180u
+
 /* MBIM DataClass bits (Windows 11 WDK 26100 wwan.h: 0x20=LTE, 0x40=5G) */
 #define DADA_MBIM_DC_NONE               0x00000000u
 #define DADA_MBIM_DC_LTE                0x00000020u
@@ -188,6 +204,21 @@ typedef struct {
     dm_u64 OutPackets;
     dm_u32 InDiscards;
     dm_u32 OutDiscards;
+
+    /* SMS store (3GPP PDU) */
+    dm_u32 SmsReady;
+    char SmsScAddress[32];
+    dm_u32 SmsNextIndex;
+    dm_u32 SmsLastNewIndex;
+    struct {
+        dm_u8 Used;
+        dm_u8 Status;       /* DADA_MBIM_SMS_STATUS_* */
+        dm_u8 ModemStorage; /* 0=UIM, 1=NV, 0xFF=RAM-only */
+        dm_u32 Index;       /* 1-based MBIM MessageIndex */
+        dm_u32 ModemIndex;
+        dm_u16 PduLen;
+        dm_u8 Pdu[DADA_MBIM_SMS_MAX_PDU];
+    } Sms[DADA_MBIM_SMS_MAX_SLOTS];
 } DADA_MBIM_STATE;
 
 typedef struct {
@@ -195,9 +226,15 @@ typedef struct {
     int (*OnConnect)(void *ctx, dm_u32 session_id, dm_u32 activate, const char *apn, dm_u32 ip_type, DADA_MBIM_STATE *st);
     int (*OnSwitchSlot)(void *ctx, dm_u32 slot_index, DADA_MBIM_STATE *st);
     void (*OnRefreshStats)(void *ctx, DADA_MBIM_STATE *st);
+    int (*OnSmsSend)(void *ctx, const dm_u8 *pdu, dm_u16 pdu_len, dm_u32 *msg_ref_out, DADA_MBIM_STATE *st);
+    int (*OnSmsDelete)(void *ctx, dm_u32 flag, dm_u32 index, DADA_MBIM_STATE *st);
+    int (*OnSmsSetConfig)(void *ctx, const char *sc_addr, DADA_MBIM_STATE *st);
 } DADA_MBIM_OPS;
 
 void DadaMbimStateInit(DADA_MBIM_STATE *st);
+dm_u32 DadaMbimSmsStoreAdd(DADA_MBIM_STATE *st, dm_u8 status, dm_u8 modem_storage,
+                           dm_u32 modem_index, const dm_u8 *pdu, dm_u16 pdu_len);
+void DadaMbimSmsStoreDeleteLocal(DADA_MBIM_STATE *st, dm_u32 flag, dm_u32 index);
 dm_u32 DadaMbimRsrpToRssi(dm_i32 rsrp_dbm);
 const char *DadaMbimDefaultApnForPlmn(const char *plmn);
 const char *DadaMbimProviderNameForPlmn(const char *plmn);
@@ -227,6 +264,8 @@ dm_u32 DadaMbimBuildIndSignalState(const DADA_MBIM_STATE *st, dm_u8 *out, dm_u32
 dm_u32 DadaMbimBuildIndConnect(const DADA_MBIM_STATE *st, dm_u32 session_id, dm_u8 *out, dm_u32 cap);
 dm_u32 DadaMbimBuildIndIpConfig(const DADA_MBIM_STATE *st, dm_u32 session_id, dm_u8 *out, dm_u32 cap);
 dm_u32 DadaMbimBuildIndSlotStatus(const DADA_MBIM_STATE *st, dm_u32 slot_idx, dm_u8 *out, dm_u32 cap);
+dm_u32 DadaMbimBuildIndSmsRead(const DADA_MBIM_STATE *st, dm_u32 msg_index, dm_u8 *out, dm_u32 cap);
+dm_u32 DadaMbimBuildIndSmsStatus(const DADA_MBIM_STATE *st, dm_u32 flag, dm_u32 msg_index, dm_u8 *out, dm_u32 cap);
 
 #ifdef __cplusplus
 }

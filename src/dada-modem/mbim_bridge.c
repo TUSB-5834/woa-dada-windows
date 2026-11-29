@@ -5,11 +5,14 @@
  */
 #include "mbim_bridge.h"
 #include "proto.h"
+#include "wms.h"
+#include "ims_dcm.h"
 #include "../dada-wwan/wwan_abi.h"
 
 void *memcpy(void *dst, const void *src, size_t n);
 void *memset(void *dst, int v, size_t n);
 int memcmp(const void *a, const void *b, size_t n);
+size_t strlen(const char *s);
 
 typedef struct {
     char Buf[384];
@@ -77,6 +80,11 @@ static void format_plmn(dm_u16 mcc, dm_u16 mnc, char *out, dm_u32 cap) {
     }
 }
 
+void DadaMbimBridgeSetImsDcm(DADA_MBIM_BRIDGE *b, DADA_IMSDCM_SVC *ims_dcm) {
+    if (!b) return;
+    b->ImsDcm = ims_dcm;
+}
+
 void DadaMbimBridgeDeliverQrtr(DADA_MBIM_BRIDGE *b, dm_u32 src_node, dm_u32 src_port, const dm_u8 *data, dm_u32 len) {
     if (!b || !b->Started || !data || len == 0u || len > 2048u) return;
     EnterCriticalSection(&b->QrtrLock);
@@ -91,6 +99,22 @@ void DadaMbimBridgeDeliverQrtr(DADA_MBIM_BRIDGE *b, dm_u32 src_node, dm_u32 src_
         SetEvent(b->QrtrRxEvent);
     }
     LeaveCriticalSection(&b->QrtrLock);
+}
+
+void DadaMbimBridgeDeliverWms(DADA_MBIM_BRIDGE *b, dm_u32 src_node, dm_u32 src_port, const dm_u8 *data, dm_u32 len) {
+    if (!b || !b->Started || !data || len == 0u || len > 2048u) return;
+    EnterCriticalSection(&b->WmsLock);
+    dm_u32 next = (b->WmsHead + 1u) % DADA_MBIM_QRTR_Q_SLOTS;
+    if (next != b->WmsTail) {
+        DADA_MBIM_QRTR_SLOT *slot = &b->WmsQ[b->WmsHead];
+        slot->SrcNode = src_node;
+        slot->SrcPort = src_port;
+        slot->Len = len;
+        memcpy(slot->Data, data, len);
+        b->WmsHead = next;
+        SetEvent(b->WmsRxEvent);
+    }
+    LeaveCriticalSection(&b->WmsLock);
 }
 
 static int find_qmi_server(DADA_MBIM_BRIDGE *b, dm_u32 svc, dm_u32 *node_out, dm_u32 *port_out) {
@@ -168,6 +192,95 @@ static int mbim_qmi_transact(DADA_MBIM_BRIDGE *b, dm_u32 svc, dm_u16 msg_id,
                              const dm_u8 *req_qmi, dm_u32 req_len, dm_u16 txn_id,
                              dm_u8 *resp_out, dm_u32 resp_cap, dm_u32 *resp_len_out) {
     return mbim_qmi_transact_to(b, svc, msg_id, req_qmi, req_len, txn_id, resp_out, resp_cap, resp_len_out, 1200u);
+}
+
+static void wms_stash_indication(DADA_MBIM_BRIDGE *b, const DADA_MBIM_QRTR_SLOT *item) {
+    dm_u32 next = (b->WmsIndHead + 1u) % DADA_MBIM_WMS_IND_SLOTS;
+    if (next != b->WmsIndTail) {
+        b->WmsIndQ[b->WmsIndHead] = *item;
+        b->WmsIndHead = next;
+    }
+}
+
+static int wms_qmi_transact_to(DADA_MBIM_BRIDGE *b, dm_u32 svc, dm_u16 msg_id,
+                               const dm_u8 *req_qmi, dm_u32 req_len, dm_u16 txn_id,
+                               dm_u8 *resp_out, dm_u32 resp_cap, dm_u32 *resp_len_out,
+                               DWORD timeout_ms) {
+    dm_u32 node = 0, port = 0;
+    if (!find_qmi_server(b, svc, &node, &port)) return 0;
+
+    static dm_u8 qrtr[1024];
+    dm_u32 qlen = DadaQrtrPackV1(qrtr, sizeof(qrtr), DADA_QRTR_TYPE_DATA,
+                                 DADA_QRTR_LOCAL_NODE, DADA_MODEM_PORT_WMS_CLI,
+                                 node, port, req_qmi, req_len);
+    if (!qlen) return 0;
+
+    HANDLE h = (b->ModemTxDev != INVALID_HANDLE_VALUE) ? b->ModemTxDev : b->ModemDev;
+    DWORD tx_ret = 0;
+    if (!DeviceIoControl(h, DADA_MODEM_QRTR_TX_IOCTL, qrtr, qlen, NULL, 0, &tx_ret, NULL)) {
+        return 0;
+    }
+
+    DWORD deadline = GetTickCount() + timeout_ms;
+    while (WaitForSingleObject(b->StopEvent, 0) != WAIT_OBJECT_0) {
+        static DADA_MBIM_QRTR_SLOT item;
+        int got = 0;
+        EnterCriticalSection(&b->WmsLock);
+        if (b->WmsTail != b->WmsHead) {
+            item = b->WmsQ[b->WmsTail];
+            b->WmsTail = (b->WmsTail + 1u) % DADA_MBIM_QRTR_Q_SLOTS;
+            got = 1;
+        }
+        LeaveCriticalSection(&b->WmsLock);
+
+        if (got) {
+            DADA_QMI_MSG q;
+            if (DadaQmiDecode(item.Data, item.Len, &q)) {
+                if (q.Flags == DADA_QMI_RESPONSE && q.TxnId == txn_id && q.MsgId == msg_id) {
+                    dm_u32 n = item.Len <= resp_cap ? item.Len : resp_cap;
+                    memcpy(resp_out, item.Data, n);
+                    if (resp_len_out) *resp_len_out = n;
+                    return 1;
+                }
+                if (q.Flags == DADA_QMI_INDICATION && q.MsgId == DADA_WMS_EVENT_REPORT_IND) {
+                    wms_stash_indication(b, &item);
+                }
+            }
+            continue;
+        }
+
+        DWORD now = GetTickCount();
+        if ((int)(deadline - now) <= 0) break;
+        DWORD rem = deadline - now;
+        if (rem > 100u) rem = 100u;
+        WaitForSingleObject(b->WmsRxEvent, rem);
+    }
+    return 0;
+}
+
+static void append_sms_inbox_file(const DADA_SMS_DECODED *dec, dm_u32 msg_idx, dm_u8 on_ims) {
+    HANDLE h = CreateFileW(L"C:\\ProgramData\\Dada\\Modem\\sms-inbox.txt",
+                           FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    static char line[768];
+    MBLOG hdr = { { 0 }, 0 };
+    ml_str(&hdr, "[#"); ml_u32(&hdr, msg_idx);
+    ml_str(&hdr, " ims="); ml_u32(&hdr, on_ims);
+    ml_str(&hdr, " "); ml_str(&hdr, dec->Timestamp);
+    ml_str(&hdr, "] From "); ml_str(&hdr, dec->Sender);
+    ml_str(&hdr, ": ");
+    dm_u32 pos = 0;
+    for (dm_u32 i = 0; hdr.Buf[i] && pos + 4u < sizeof(line); i++) line[pos++] = hdr.Buf[i];
+    for (dm_u32 i = 0; dec->Text[i] && pos + 4u < sizeof(line); i++) {
+        char c = dec->Text[i];
+        line[pos++] = (c == '\r' || c == '\n') ? ' ' : c;
+    }
+    line[pos++] = '\r';
+    line[pos++] = '\n';
+    DWORD wr = 0;
+    WriteFile(h, line, pos, &wr, NULL);
+    CloseHandle(h);
 }
 
 static int wwan_send_mbim(DADA_MBIM_BRIDGE *b, const dm_u8 *data, dm_u32 len) {
@@ -410,6 +523,13 @@ static void refresh_dynamic_state(DADA_MBIM_BRIDGE *b, int push_ind) {
         }
     }
 
+    if (b->ImsDcm) {
+        int is_reg = (b->State.RegisterState == DADA_MBIM_REG_HOME ||
+                      b->State.RegisterState == DADA_MBIM_REG_ROAMING) ? 1 : 0;
+        dm_u32 slot1 = (b->State.ActiveSlot < 2u ? b->State.ActiveSlot : 0u) + 1u;
+        DadaImsDcmSvcSetRegistered(b->ImsDcm, is_reg, slot1);
+    }
+
     if (!push_ind) return;
 
     dm_u32 ilen;
@@ -441,6 +561,238 @@ static void refresh_dynamic_state(DADA_MBIM_BRIDGE *b, int push_ind) {
     if (b->State.Rssi != old_rssi) {
         ilen = DadaMbimBuildIndSignalState(&b->State, ind, sizeof(ind));
         if (ilen) wwan_send_mbim(b, ind, ilen);
+    }
+}
+
+/* ==================== QMI_WMS / QMI_IMSA SMS & IMS Integration ==================== */
+
+static dm_u8 wms_tag_to_mbim_status(dm_u8 tag) {
+    switch (tag) {
+    case DADA_WMS_TAG_MT_NOT_READ: return DADA_MBIM_SMS_STATUS_NEW;
+    case DADA_WMS_TAG_MT_READ:     return DADA_MBIM_SMS_STATUS_OLD;
+    case DADA_WMS_TAG_MO_SENT:     return DADA_MBIM_SMS_STATUS_SENT;
+    case DADA_WMS_TAG_MO_NOT_SENT: return DADA_MBIM_SMS_STATUS_DRAFT;
+    default:                       return DADA_MBIM_SMS_STATUS_OLD;
+    }
+}
+
+static void wms_sync_storage(DADA_MBIM_BRIDGE *b, dm_u8 storage_type) {
+    static dm_u8 req[128], resp[1024];
+    dm_u32 rlen = 0;
+    dm_u16 txn = ++b->NextWmsTxn;
+    dm_u32 n = DadaWmsBuildListMessages(req, sizeof(req), txn, storage_type);
+    if (!wms_qmi_transact_to(b, DADA_QMI_SVC_WMS, DADA_WMS_LIST_MESSAGES, req, n, txn, resp, sizeof(resp), &rlen, 2500u)) {
+        return;
+    }
+    static DADA_WMS_LIST_RESP lr;
+    if (!DadaWmsDecodeListMessages(resp, rlen, &lr) || lr.QmiResult != 0u) return;
+
+    for (dm_u32 i = 0; i < lr.Count && i < DADA_WMS_LIST_MAX; i++) {
+        txn = ++b->NextWmsTxn;
+        n = DadaWmsBuildRawRead(req, sizeof(req), txn, storage_type, lr.Items[i].MemoryIndex);
+        if (!wms_qmi_transact_to(b, DADA_QMI_SVC_WMS, DADA_WMS_RAW_READ, req, n, txn, resp, sizeof(resp), &rlen, 2500u)) {
+            continue;
+        }
+        static DADA_WMS_READ_RESP rr;
+        if (DadaWmsDecodeRawRead(resp, rlen, &rr) && rr.QmiResult == 0u && rr.PduLen > 0u) {
+            (void)DadaMbimSmsStoreAdd(&b->State, wms_tag_to_mbim_status(rr.Tag),
+                                      storage_type, lr.Items[i].MemoryIndex, rr.Pdu, rr.PduLen);
+        }
+    }
+}
+
+static void ensure_wms_initialized(DADA_MBIM_BRIDGE *b) {
+    if (b->WmsInitialized) return;
+    if (b->State.ReadyState != DADA_MBIM_READY_INITIALIZED) return;
+
+    static dm_u8 req[128], resp[512];
+    dm_u32 rlen = 0;
+    dm_u16 txn;
+
+    /* 1. WMS BIND_SUBSCRIPTION (0x4C, 1-byte primary=0) */
+    txn = ++b->NextWmsTxn;
+    dm_u8 sub = (dm_u8)(b->State.ActiveSlot < 2u ? b->State.ActiveSlot : 0u);
+    dm_u32 n = DadaWmsBuildBindSub(req, sizeof(req), txn, sub);
+    if (!wms_qmi_transact_to(b, DADA_QMI_SVC_WMS, DADA_WMS_BIND_SUBSCRIPTION, req, n, txn, resp, sizeof(resp), &rlen, 2000u)) {
+        return;
+    }
+
+    /* 2. WMS GET_SMSC_ADDRESS (0x34) */
+    txn = ++b->NextWmsTxn;
+    n = DadaQmiBuildEmptyReq(req, sizeof(req), txn, DADA_WMS_GET_SMSC_ADDRESS);
+    if (wms_qmi_transact_to(b, DADA_QMI_SVC_WMS, DADA_WMS_GET_SMSC_ADDRESS, req, n, txn, resp, sizeof(resp), &rlen, 2000u)) {
+        DADA_WMS_SMSC_RESP sc;
+        if (DadaWmsDecodeSmsc(resp, rlen, &sc) && sc.QmiResult == 0u && sc.Digits[0]) {
+            mb_strcpy(b->State.SmsScAddress, sizeof(b->State.SmsScAddress), sc.Digits);
+        }
+    }
+
+    /* 3. WMS SET_EVENT_REPORT (0x01, enable MT indication) */
+    txn = ++b->NextWmsTxn;
+    n = DadaWmsBuildSetEventReport(req, sizeof(req), txn, 1u);
+    int ev_ok = wms_qmi_transact_to(b, DADA_QMI_SVC_WMS, DADA_WMS_SET_EVENT_REPORT, req, n, txn, resp, sizeof(resp), &rlen, 2000u);
+
+    /* 4. Load existing messages from NV and UIM */
+    wms_sync_storage(b, DADA_WMS_STORAGE_NV);
+    wms_sync_storage(b, DADA_WMS_STORAGE_UIM);
+
+    b->WmsInitialized = 1;
+    b->State.SmsReady = 1u;
+
+    MBLOG lb = { { 0 }, 0 };
+    ml_str(&lb, "WMS_INIT ok=1 evOk="); ml_u32(&lb, (dm_u32)ev_ok);
+    ml_str(&lb, " smsc="); ml_str(&lb, b->State.SmsScAddress[0] ? b->State.SmsScAddress : "none");
+    mb_log(b, lb.Buf);
+}
+
+static void poll_imsa_status(DADA_MBIM_BRIDGE *b) {
+    if (b->State.RegisterState != DADA_MBIM_REG_HOME &&
+        b->State.RegisterState != DADA_MBIM_REG_ROAMING) {
+        return;
+    }
+    static dm_u8 req[64], resp[512];
+    dm_u32 rlen = 0;
+    dm_u16 txn;
+    if (!b->ImsaBound) {
+        txn = ++b->NextWmsTxn;
+        dm_u32 n = DadaImsaBuildBindSub(req, sizeof(req), txn, b->State.ActiveSlot < 2u ? b->State.ActiveSlot : 0u);
+        if (wms_qmi_transact_to(b, DADA_QMI_SVC_IMSA, DADA_IMSA_BIND_SUBSCRIPTION, req, n, txn, resp, sizeof(resp), &rlen, 1500u)) {
+            b->ImsaBound = 1;
+        } else {
+            return;
+        }
+    }
+    txn = ++b->NextWmsTxn;
+    dm_u32 n = DadaQmiBuildEmptyReq(req, sizeof(req), txn, DADA_IMSA_GET_REG_STATUS);
+    DADA_IMSA_REG_STATUS reg;
+    memset(&reg, 0, sizeof(reg));
+    if (!wms_qmi_transact_to(b, DADA_QMI_SVC_IMSA, DADA_IMSA_GET_REG_STATUS, req, n, txn, resp, sizeof(resp), &rlen, 1500u) ||
+        !DadaImsaDecodeRegStatus(resp, rlen, &reg)) {
+        return;
+    }
+    int rval = reg.HasRegStatus ? (int)reg.RegStatus : (reg.HasLegacyReg ? (int)reg.LegacyReg : -1);
+
+    txn = ++b->NextWmsTxn;
+    n = DadaQmiBuildEmptyReq(req, sizeof(req), txn, DADA_IMSA_GET_SERVICES_STATUS);
+    DADA_IMSA_SERVICES svc;
+    memset(&svc, 0, sizeof(svc));
+    if (wms_qmi_transact_to(b, DADA_QMI_SVC_IMSA, DADA_IMSA_GET_SERVICES_STATUS, req, n, txn, resp, sizeof(resp), &rlen, 1500u)) {
+        (void)DadaImsaDecodeServices(resp, rlen, &svc);
+    }
+
+    if (rval != b->LastImsReg || svc.SmsStatus != b->LastImsSms || svc.VoipStatus != b->LastImsVoip) {
+        b->LastImsReg = rval;
+        b->LastImsSms = svc.SmsStatus;
+        b->LastImsVoip = svc.VoipStatus;
+        MBLOG lb = { { 0 }, 0 };
+        ml_str(&lb, "IMSA_STATUS reg="); ml_u32(&lb, (dm_u32)(rval >= 0 ? rval : 99));
+        ml_str(&lb, " err="); ml_u32(&lb, reg.RegError);
+        ml_str(&lb, " sms="); ml_u32(&lb, svc.SmsStatus);
+        ml_str(&lb, " voip="); ml_u32(&lb, svc.VoipStatus);
+        mb_log(b, lb.Buf);
+    }
+}
+
+static void handle_wms_indication_packet(DADA_MBIM_BRIDGE *b, const dm_u8 *data, dm_u32 len) {
+    static DADA_WMS_EVENT_IND ev;
+    if (!DadaWmsDecodeEventInd(data, len, &ev)) return;
+
+    static dm_u8 req[128], resp[512], mbim_ind[512];
+    dm_u32 rlen = 0;
+
+    if (ev.Kind == 2u && ev.PduLen > 0u) {
+        /* Transfer-route MT SMS (standard for IMS SMS): ACK immediately so carrier does not resend */
+        if (ev.AckRequired) {
+            dm_u16 txn = ++b->NextWmsTxn;
+            dm_u32 n = DadaWmsBuildSendAck(req, sizeof(req), txn, ev.TransactionId, DADA_WMS_PROTO_WCDMA, 1u);
+            (void)wms_qmi_transact_to(b, DADA_QMI_SVC_WMS, DADA_WMS_SEND_ACK, req, n, txn, resp, sizeof(resp), &rlen, 2000u);
+        }
+        static dm_u8 norm_pdu[DADA_MBIM_SMS_MAX_PDU];
+        dm_u16 norm_len = 0u;
+        if (!DadaSmsNormalizeDeliverPdu(ev.Pdu, ev.PduLen, norm_pdu, sizeof(norm_pdu), &norm_len)) {
+            norm_len = ev.PduLen <= sizeof(norm_pdu) ? ev.PduLen : (dm_u16)sizeof(norm_pdu);
+            memcpy(norm_pdu, ev.Pdu, norm_len);
+        }
+        dm_u32 idx = DadaMbimSmsStoreAdd(&b->State, DADA_MBIM_SMS_STATUS_NEW,
+                                         DADA_WMS_STORAGE_NONE, 0u, norm_pdu, norm_len);
+        static DADA_SMS_DECODED dec;
+        int dec_ok = DadaSmsDecodeDeliverPdu(norm_pdu, norm_len, &dec);
+        if (dec_ok) {
+            append_sms_inbox_file(&dec, idx, ev.SmsOnIms);
+        }
+        MBLOG lb = { { 0 }, 0 };
+        ml_str(&lb, "SMS_RX_MT_ROUTE idx="); ml_u32(&lb, idx);
+        ml_str(&lb, " fmt="); ml_u32(&lb, ev.Format);
+        ml_str(&lb, " ims="); ml_u32(&lb, ev.SmsOnIms);
+        ml_str(&lb, " ack="); ml_u32(&lb, ev.AckRequired);
+        ml_str(&lb, " raw="); ml_u32(&lb, ev.PduLen);
+        ml_str(&lb, " norm="); ml_u32(&lb, norm_len);
+        ml_str(&lb, " dec="); ml_u32(&lb, (dm_u32)dec_ok);
+        if (dec_ok) { ml_str(&lb, " from="); ml_str(&lb, dec.Sender); }
+        ml_str(&lb, " hdr="); ml_hex(&lb, ev.Pdu, ev.PduLen < 16u ? ev.PduLen : 16u);
+        mb_log(b, lb.Buf);
+        if (idx > 0u) {
+            dm_u32 ilen = DadaMbimBuildIndSmsRead(&b->State, idx, mbim_ind, sizeof(mbim_ind));
+            if (ilen) wwan_send_mbim(b, mbim_ind, ilen);
+        }
+    } else if (ev.Kind == 1u) {
+        /* Stored MT SMS: read raw PDU from NV/UIM, store in RAM cache, push MBIM indication */
+        dm_u16 txn = ++b->NextWmsTxn;
+        dm_u32 n = DadaWmsBuildRawRead(req, sizeof(req), txn, ev.StorageType, ev.MemoryIndex);
+        if (wms_qmi_transact_to(b, DADA_QMI_SVC_WMS, DADA_WMS_RAW_READ, req, n, txn, resp, sizeof(resp), &rlen, 2500u)) {
+            static DADA_WMS_READ_RESP rr;
+            if (DadaWmsDecodeRawRead(resp, rlen, &rr) && rr.QmiResult == 0u && rr.PduLen > 0u) {
+                static dm_u8 norm_pdu[DADA_MBIM_SMS_MAX_PDU];
+                dm_u16 norm_len = 0u;
+                if (!DadaSmsNormalizeDeliverPdu(rr.Pdu, rr.PduLen, norm_pdu, sizeof(norm_pdu), &norm_len)) {
+                    norm_len = rr.PduLen <= sizeof(norm_pdu) ? rr.PduLen : (dm_u16)sizeof(norm_pdu);
+                    memcpy(norm_pdu, rr.Pdu, norm_len);
+                }
+                dm_u32 idx = DadaMbimSmsStoreAdd(&b->State, DADA_MBIM_SMS_STATUS_NEW,
+                                                 ev.StorageType, ev.MemoryIndex, norm_pdu, norm_len);
+                static DADA_SMS_DECODED dec;
+                int dec_ok = DadaSmsDecodeDeliverPdu(norm_pdu, norm_len, &dec);
+                if (dec_ok) {
+                    append_sms_inbox_file(&dec, idx, ev.SmsOnIms);
+                }
+                MBLOG lb = { { 0 }, 0 };
+                ml_str(&lb, "SMS_RX_MT_STORED idx="); ml_u32(&lb, idx);
+                ml_str(&lb, " st="); ml_u32(&lb, ev.StorageType);
+                ml_str(&lb, " memIdx="); ml_u32(&lb, ev.MemoryIndex);
+                ml_str(&lb, " raw="); ml_u32(&lb, rr.PduLen);
+                ml_str(&lb, " norm="); ml_u32(&lb, norm_len);
+                if (dec_ok) { ml_str(&lb, " from="); ml_str(&lb, dec.Sender); }
+                mb_log(b, lb.Buf);
+                if (idx > 0u) {
+                    dm_u32 ilen = DadaMbimBuildIndSmsRead(&b->State, idx, mbim_ind, sizeof(mbim_ind));
+                    if (ilen) wwan_send_mbim(b, mbim_ind, ilen);
+                }
+            }
+        }
+    }
+}
+
+static void drain_wms_indications(DADA_MBIM_BRIDGE *b) {
+    /* 1. Drain any indications stashed during synchronous WMS transactions */
+    while (b->WmsIndTail != b->WmsIndHead) {
+        static DADA_MBIM_QRTR_SLOT stashed;
+        stashed = b->WmsIndQ[b->WmsIndTail];
+        b->WmsIndTail = (b->WmsIndTail + 1u) % DADA_MBIM_WMS_IND_SLOTS;
+        handle_wms_indication_packet(b, stashed.Data, stashed.Len);
+    }
+    /* 2. Drain live unsolicited WMS packets from WmsQ */
+    for (;;) {
+        static DADA_MBIM_QRTR_SLOT item;
+        int got = 0;
+        EnterCriticalSection(&b->WmsLock);
+        if (b->WmsTail != b->WmsHead) {
+            item = b->WmsQ[b->WmsTail];
+            b->WmsTail = (b->WmsTail + 1u) % DADA_MBIM_QRTR_Q_SLOTS;
+            got = 1;
+        }
+        LeaveCriticalSection(&b->WmsLock);
+        if (!got) break;
+        handle_wms_indication_packet(b, item.Data, item.Len);
     }
 }
 
@@ -623,6 +975,67 @@ static void mbim_op_refresh_stats(void *ctx, DADA_MBIM_STATE *st) {
     }
 }
 
+static int mbim_op_sms_send(void *ctx, const dm_u8 *pdu, dm_u16 pdu_len, dm_u32 *msg_ref_out, DADA_MBIM_STATE *st) {
+    DADA_MBIM_BRIDGE *b = (DADA_MBIM_BRIDGE *)ctx;
+    (void)st;
+    ensure_wms_initialized(b);
+    static dm_u8 req[256], resp[256];
+    dm_u32 rlen = 0;
+    dm_u16 txn = ++b->NextWmsTxn;
+    dm_u32 n = DadaWmsBuildRawSend(req, sizeof(req), txn, pdu, pdu_len);
+    if (!n) return 0;
+    DADA_WMS_SEND_RESP sr;
+    memset(&sr, 0, sizeof(sr));
+    int tx_ok = wms_qmi_transact_to(b, DADA_QMI_SVC_WMS, DADA_WMS_RAW_SEND, req, n, txn, resp, sizeof(resp), &rlen, 15000u);
+    int dec_ok = tx_ok ? DadaWmsDecodeRawSend(resp, rlen, &sr) : 0;
+    int ok = (dec_ok && sr.QmiResult == 0u) ? 1 : 0;
+    if (ok && msg_ref_out) *msg_ref_out = sr.MessageId;
+
+    MBLOG lb = { { 0 }, 0 };
+    ml_str(&lb, "MBIM_SMS_SEND ok="); ml_u32(&lb, (dm_u32)ok);
+    ml_str(&lb, " pduLen="); ml_u32(&lb, pdu_len);
+    ml_str(&lb, " msgId="); ml_u32(&lb, sr.MessageId);
+    ml_str(&lb, " ims="); ml_u32(&lb, sr.SmsOnIms);
+    ml_str(&lb, " qErr="); ml_u32(&lb, sr.QmiError);
+    if (sr.HasRpCause) { ml_str(&lb, " rp="); ml_u32(&lb, sr.RpCause); }
+    if (sr.HasTpCause) { ml_str(&lb, " tp="); ml_u32(&lb, sr.TpCause); }
+    mb_log(b, lb.Buf);
+    return ok;
+}
+
+static int mbim_op_sms_delete(void *ctx, dm_u32 flag, dm_u32 index, DADA_MBIM_STATE *st) {
+    DADA_MBIM_BRIDGE *b = (DADA_MBIM_BRIDGE *)ctx;
+    static dm_u8 req[64], resp[128];
+    dm_u32 rlen = 0;
+    for (dm_u32 i = 0; i < DADA_MBIM_SMS_MAX_SLOTS; i++) {
+        if (!st->Sms[i].Used) continue;
+        int match = 0;
+        if (flag == DADA_MBIM_SMS_FLAG_ALL) match = 1;
+        else if (flag == DADA_MBIM_SMS_FLAG_INDEX) match = (st->Sms[i].Index == index);
+        else if (flag == DADA_MBIM_SMS_FLAG_NEW) match = (st->Sms[i].Status == DADA_MBIM_SMS_STATUS_NEW);
+        else if (flag == DADA_MBIM_SMS_FLAG_OLD) match = (st->Sms[i].Status == DADA_MBIM_SMS_STATUS_OLD);
+        else if (flag == DADA_MBIM_SMS_FLAG_SENT) match = (st->Sms[i].Status == DADA_MBIM_SMS_STATUS_SENT);
+        else if (flag == DADA_MBIM_SMS_FLAG_DRAFT) match = (st->Sms[i].Status == DADA_MBIM_SMS_STATUS_DRAFT);
+        if (match && st->Sms[i].ModemStorage != DADA_WMS_STORAGE_NONE) {
+            dm_u16 txn = ++b->NextWmsTxn;
+            dm_u32 n = DadaWmsBuildDelete(req, sizeof(req), txn, st->Sms[i].ModemStorage,
+                                          1, st->Sms[i].ModemIndex, 0, 0u);
+            if (n) {
+                (void)wms_qmi_transact_to(b, DADA_QMI_SVC_WMS, DADA_WMS_DELETE, req, n, txn, resp, sizeof(resp), &rlen, 2000u);
+            }
+        }
+    }
+    DadaMbimSmsStoreDeleteLocal(st, flag, index);
+    return 1;
+}
+
+static int mbim_op_sms_set_config(void *ctx, const char *sc_addr, DADA_MBIM_STATE *st) {
+    (void)ctx;
+    (void)sc_addr;
+    (void)st;
+    return 1;
+}
+
 static DWORD WINAPI wwansvc_refresh_thread(LPVOID param) {
     DADA_MBIM_BRIDGE *b = (DADA_MBIM_BRIDGE *)param;
     SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
@@ -674,7 +1087,10 @@ static DWORD WINAPI mbim_thread_fn(LPVOID param) {
         mbim_op_set_radio,
         mbim_op_connect,
         mbim_op_switch_slot,
-        mbim_op_refresh_stats
+        mbim_op_refresh_stats,
+        mbim_op_sms_send,
+        mbim_op_sms_delete,
+        mbim_op_sms_set_config
     };
     static DADA_WWAN_MBIM_MSG rx_msg;
     static dm_u8 rsp_buf[DADA_WWAN_MBIM_MAX_FRAG];
@@ -700,6 +1116,8 @@ static DWORD WINAPI mbim_thread_fn(LPVOID param) {
             /* Initial QMI pull & push full state snapshot to Windows WwanSvc */
             refresh_modem_identity(b);
             refresh_dynamic_state(b, 0);
+            ensure_wms_initialized(b);
+            poll_imsa_status(b);
             b->StateInitialized = 1;
             maybe_refresh_wwansvc_after_fallback(b);
             dm_u32 ilen;
@@ -778,6 +1196,9 @@ static DWORD WINAPI mbim_thread_fn(LPVOID param) {
                 }
             }
 
+            /* Always drain unsolicited WMS MT SMS indications promptly */
+            drain_wms_indications(b);
+
             DWORD now = GetTickCount();
             if ((now - last_poll) >= 5000u) {
                 last_poll = now;
@@ -785,6 +1206,8 @@ static DWORD WINAPI mbim_thread_fn(LPVOID param) {
                     refresh_modem_identity(b);
                 }
                 refresh_dynamic_state(b, 1);
+                ensure_wms_initialized(b);
+                poll_imsa_status(b);
                 maybe_refresh_wwansvc_after_fallback(b);
             }
         }
@@ -819,9 +1242,13 @@ int DadaMbimBridgeStart(DADA_MBIM_BRIDGE *b, HANDLE modem_dev, HANDLE stop_event
     b->StopEvent = stop_event;
     b->LogFn = log_fn;
     b->NextQmiTxn = 500u;
+    b->NextWmsTxn = 900u;
+    b->LastImsReg = -1;
     DadaMbimStateInit(&b->State);
     InitializeCriticalSection(&b->QrtrLock);
     b->QrtrRxEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
+    InitializeCriticalSection(&b->WmsLock);
+    b->WmsRxEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
     b->Started = 1;
     b->Thread = CreateThread(NULL, 0, mbim_thread_fn, b, 0, NULL);
     return b->Thread != NULL ? 1 : 0;
@@ -831,6 +1258,7 @@ void DadaMbimBridgeStop(DADA_MBIM_BRIDGE *b) {
     if (!b || !b->Started) return;
     b->Started = 0;
     if (b->QrtrRxEvent) SetEvent(b->QrtrRxEvent);
+    if (b->WmsRxEvent) SetEvent(b->WmsRxEvent);
     if (b->Thread) {
         WaitForSingleObject(b->Thread, 2500u);
         CloseHandle(b->Thread);
@@ -840,5 +1268,10 @@ void DadaMbimBridgeStop(DADA_MBIM_BRIDGE *b) {
         CloseHandle(b->QrtrRxEvent);
         b->QrtrRxEvent = NULL;
     }
+    if (b->WmsRxEvent) {
+        CloseHandle(b->WmsRxEvent);
+        b->WmsRxEvent = NULL;
+    }
     DeleteCriticalSection(&b->QrtrLock);
+    DeleteCriticalSection(&b->WmsLock);
 }

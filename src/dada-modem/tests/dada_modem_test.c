@@ -5,6 +5,8 @@
 #include "../proto.h"
 #include "../qtee_proto.h"
 #include "../mbim.h"
+#include "../ims_dcm.h"
+#include "../wms.h"
 
 /* ---------------- Fake in-memory CoW EFS + 4 MiB RMTFS shmem ---------------- */
 typedef struct {
@@ -861,7 +863,7 @@ static void test_mbim_ex2(void) {
 
     dm_u32 radio_hook = 0, slot_hook = 0;
     char apn_hook[64] = "";
-    DADA_MBIM_OPS ops = { mock_mbim_set_radio, mock_mbim_connect, mock_mbim_switch_slot, NULL };
+    DADA_MBIM_OPS ops = { mock_mbim_set_radio, mock_mbim_connect, mock_mbim_switch_slot, NULL, NULL, NULL, NULL };
     dm_u8 req[256], rsp[1024];
 
     /* 1. OPEN_MSG */
@@ -970,6 +972,225 @@ static void test_mbim_ex2(void) {
     }
 }
 
+static int mock_sms_send_hook(void *ctx, const dm_u8 *pdu, dm_u16 pdu_len, dm_u32 *msg_ref_out, DADA_MBIM_STATE *st) {
+    (void)st;
+    dm_u32 *last_len = (dm_u32 *)ctx;
+    *last_len = pdu_len;
+    assert(pdu_len > 5u && pdu[0] == 0x00u);
+    *msg_ref_out = 42u;
+    return 1;
+}
+
+static void test_ims_dcm(void) {
+    /* 1. IPv6 RFC 5952 formatting & link-local/unspecified rejection */
+    static const dm_u8 v6_good[16] = { 0x24, 0x0e, 0x03, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x12, 0x34, 0x00, 0x01 };
+    static const dm_u8 v6_ll[16]   = { 0xfe, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01 };
+    static const dm_u8 v6_zero[16] = { 0 };
+    char ip[64];
+    assert(DadaImsFormatIpv6(v6_good, ip, sizeof(ip)) == 1);
+    assert(strcmp(ip, "240e:3b4::1234:1") == 0);
+    assert(DadaImsFormatIpv6(v6_ll, ip, sizeof(ip)) == 0);
+    assert(DadaImsFormatIpv6(v6_zero, ip, sizeof(ip)) == 0);
+    assert(DadaImsFormatIpv4(0x0A1772E5u, ip, sizeof(ip)) == 1);
+    assert(strcmp(ip, "10.23.114.229") == 0);
+    assert(DadaImsFormatIpv4(0xA9FE0102u, ip, sizeof(ip)) == 0);
+
+    /* 2. QMI_IMSDCM 0x20 PDP_ACTIVATE parse + response + indication */
+    dm_u8 req[128], rsp[256];
+    dm_u32 pos = DadaQmiBegin(req, sizeof(req), DADA_QMI_REQUEST, 7u, DADA_IMSDCM_PDP_ACTIVATE);
+    dm_u8 t1[1 + 3 + 16];
+    memset(t1, 0, sizeof(t1));
+    t1[0] = 3u; t1[1] = 'i'; t1[2] = 'm'; t1[3] = 's';
+    t1[4 + 4] = 2u;    /* rat = 2 */
+    t1[4 + 8] = 1u;    /* family = 1 (IPv6) */
+    t1[4 + 12] = 2u;   /* profile = 2 */
+    t1[4 + 14] = 0xFFu; t1[4 + 15] = 0xFFu; /* profile_3gpp2 = 0xffff */
+    pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x01u, t1, sizeof(t1));
+    dm_u32 seq = 11u, sub = 0u, slot = 1u, inst = 99u;
+    pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x10u, &seq, 4u);
+    pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x11u, &sub, 4u);
+    pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x12u, &slot, 4u);
+    pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x13u, &inst, 4u);
+    DadaQmiFinish(req, pos);
+
+    DADA_IMSDCM_ACTIVATE_REQ areq;
+    dm_u16 txn = 0;
+    assert(DadaImsDcmParseActivate(req, pos, &txn, &areq) == 1);
+    assert(txn == 7u && strcmp(areq.Apn, "ims") == 0 && areq.Family == 1u && areq.Profile == 2u && areq.Slot == 1u);
+
+    dm_u32 rlen = DadaImsDcmBuildActivateResp(rsp, sizeof(rsp), txn, &areq, 1u);
+    DADA_QMI_MSG q;
+    assert(rlen > 7u && DadaQmiDecode(rsp, rlen, &q) && q.Flags == DADA_QMI_RESPONSE && q.MsgId == DADA_IMSDCM_PDP_ACTIVATE);
+
+    rlen = DadaImsDcmBuildActivateInd(rsp, sizeof(rsp), 1u, &areq, 1u, "240e:3b4::1234:1", 0u);
+    assert(rlen > 7u && DadaQmiDecode(rsp, rlen, &q) && q.Flags == DADA_QMI_INDICATION && q.MsgId == DADA_IMSDCM_PDP_ACTIVATE);
+    int found_addr = 0;
+    dm_u32 cur = 0;
+    DADA_QMI_TLV tlv;
+    while (DadaQmiTlvNext(q.Tlvs, q.TlvLen, &cur, &tlv)) {
+        if (tlv.Type == 0x11u) {
+            assert(tlv.Len == 5u + 16u && tlv.Val[0] == 1u && tlv.Val[4] == 16u);
+            assert(memcmp(tlv.Val + 5u, "240e:3b4::1234:1", 16u) == 0);
+            found_addr = 1;
+        }
+    }
+    assert(found_addr == 1);
+
+    /* 3. WDS IMS helpers & IPv6 TLV 0x25 settings decode */
+    dm_u32 wlen = DadaWdsBuildStartNetIms(req, sizeof(req), 12u, "ims", 6u, 2u, 1u);
+    assert(wlen > 7u && DadaQmiDecode(req, wlen, &q) && q.MsgId == DADA_WDS_START_NET);
+    pos = DadaQmiBegin(rsp, sizeof(rsp), DADA_QMI_RESPONSE, 13u, DADA_WDS_GET_SETTINGS);
+    pos = DadaQmiAddResult(rsp, sizeof(rsp), pos, 0u, 0u);
+    dm_u8 v6_tlv[17];
+    memcpy(v6_tlv, v6_good, 16u);
+    v6_tlv[16] = 64u;
+    pos = DadaQmiAddTlv(rsp, sizeof(rsp), pos, 0x25u, v6_tlv, 17u);
+    DadaQmiFinish(rsp, pos);
+    DADA_WDS_SETTINGS ws;
+    assert(DadaWdsDecodeSettings(rsp, pos, &ws) == 1 && ws.HasIpv6 == 1u && ws.Ipv6Prefix == 64u);
+    assert(DadaImsFormatIpv6(ws.Ipv6Addr, ip, sizeof(ip)) == 1 && strcmp(ip, "240e:3b4::1234:1") == 0);
+
+    /* 4. IMSA registration & services decode */
+    pos = DadaQmiBegin(rsp, sizeof(rsp), DADA_QMI_RESPONSE, 14u, DADA_IMSA_GET_REG_STATUS);
+    pos = DadaQmiAddResult(rsp, sizeof(rsp), pos, 0u, 0u);
+    dm_u8 reg_v = 2u;
+    pos = DadaQmiAddTlv(rsp, sizeof(rsp), pos, 0x12u, &reg_v, 1u);
+    DadaQmiFinish(rsp, pos);
+    DADA_IMSA_REG_STATUS ir;
+    assert(DadaImsaDecodeRegStatus(rsp, pos, &ir) == 1 && ir.HasRegStatus && ir.RegStatus == 2u);
+}
+
+static void test_wms_and_mbim_sms(void) {
+    /* 1. QMI_WMS builders & transfer-route indication */
+    dm_u8 buf[512];
+    dm_u32 n = DadaWmsBuildBindSub(buf, sizeof(buf), 1u, 0u);
+    DADA_QMI_MSG q;
+    assert(n == 7u + 4u && DadaQmiDecode(buf, n, &q) && q.MsgId == DADA_WMS_BIND_SUBSCRIPTION);
+    n = DadaWmsBuildSendAck(buf, sizeof(buf), 2u, 0x12345678u, DADA_WMS_PROTO_WCDMA, 1u);
+    assert(n == 7u + 9u && DadaQmiDecode(buf, n, &q) && q.MsgId == DADA_WMS_SEND_ACK);
+
+    /* 2. 3GPP SMS-SUBMIT encode (GSM-7 & UCS-2 Chinese) */
+    dm_u8 pdu[180];
+    dm_u16 pdu_len = 0;
+    assert(DadaSmsEncodeSubmitPdu("+8610001", "Hello 5G!", pdu, sizeof(pdu), &pdu_len) == 1);
+    assert(pdu[0] == 0x00u && pdu[1] == 0x11u && pdu_len > 15u);
+
+    dm_u8 pdu_cn[180];
+    dm_u16 pdu_cn_len = 0;
+    assert(DadaSmsEncodeSubmitPdu("10001", "\xE4\xBD\xA0\xE5\xA5\xBD" "15", pdu_cn, sizeof(pdu_cn), &pdu_cn_len) == 1);
+    assert(pdu_cn[0] == 0x00u && pdu_cn_len > 16u);
+
+    /* 3. 3GPP SMS-DELIVER decode (UCS-2 Chinese "你好") */
+    static const dm_u8 deliver_cn[] = {
+        0x00,                   /* SCA len = 0 */
+        0x04,                   /* TP-MTI = SMS-DELIVER */
+        0x05, 0x81, 0x01, 0x00, 0xF1, /* OA = "10001" */
+        0x00,                   /* PID */
+        0x08,                   /* DCS = UCS-2 */
+        0x62, 0x11, 0x92, 0x91, 0x03, 0x54, 0x23, /* SCTS: 26-11-29 19:30:45 */
+        0x04,                   /* UDL = 4 bytes */
+        0x4F, 0x60, 0x59, 0x7D  /* U+4F60 U+597D ("你好") */
+    };
+    DADA_SMS_DECODED dec;
+    assert(DadaSmsDecodeDeliverPdu(deliver_cn, sizeof(deliver_cn), &dec) == 1);
+    assert(strcmp(dec.Sender, "10001") == 0);
+    assert(strcmp(dec.Timestamp, "26-11-29 19:30:45") == 0);
+    assert(strcmp(dec.Text, "\xE4\xBD\xA0\xE5\xA5\xBD") == 0);
+
+    /* 3b. Normalize raw TPDU without SCA header (IMS transfer-route MT SMS) -> prepends 0x00 */
+    {
+        dm_u8 norm[180];
+        dm_u16 norm_len = 0u;
+        assert(DadaSmsNormalizeDeliverPdu(deliver_cn + 1u, (dm_u16)(sizeof(deliver_cn) - 1u),
+                                          norm, sizeof(norm), &norm_len) == 1);
+        assert(norm_len == sizeof(deliver_cn) && norm[0] == 0x00u);
+        assert(DadaSmsDecodeDeliverPdu(norm, norm_len, &dec) == 1);
+        assert(strcmp(dec.Sender, "10001") == 0 && strcmp(dec.Text, "\xE4\xBD\xA0\xE5\xA5\xBD") == 0);
+    }
+
+    /* 4. QMI_WMS EVENT_REPORT_IND (TLV 0x11 transfer-route) */
+    dm_u32 pos = DadaQmiBegin(buf, sizeof(buf), DADA_QMI_INDICATION, 9u, DADA_WMS_EVENT_REPORT_IND);
+    dm_u8 tr[8 + sizeof(deliver_cn)];
+    tr[0] = 0u; /* ack_indicator = SEND_ACK */
+    tr[1] = 0x78u; tr[2] = 0x56u; tr[3] = 0x34u; tr[4] = 0x12u;
+    tr[5] = DADA_WMS_FORMAT_GW_PP;
+    tr[6] = (dm_u8)sizeof(deliver_cn); tr[7] = 0u;
+    memcpy(tr + 8u, deliver_cn, sizeof(deliver_cn));
+    pos = DadaQmiAddTlv(buf, sizeof(buf), pos, 0x11u, tr, sizeof(tr));
+    dm_u8 ims_flag = 1u;
+    pos = DadaQmiAddTlv(buf, sizeof(buf), pos, 0x19u, &ims_flag, 1u);
+    DadaQmiFinish(buf, pos);
+
+    DADA_WMS_EVENT_IND ev;
+    assert(DadaWmsDecodeEventInd(buf, pos, &ev) == 1);
+    assert(ev.Kind == 2u && ev.AckRequired == 1u && ev.TransactionId == 0x12345678u && ev.SmsOnIms == 1u);
+    assert(ev.PduLen == sizeof(deliver_cn) && memcmp(ev.Pdu, deliver_cn, sizeof(deliver_cn)) == 0);
+
+    /* 5. MBIM UUID_SMS full 5 CIDs + Indications */
+    DADA_MBIM_STATE st;
+    DadaMbimStateInit(&st);
+    strcpy(st.SmsScAddress, "+8613800100500");
+    dm_u32 idx = DadaMbimSmsStoreAdd(&st, DADA_MBIM_SMS_STATUS_NEW, DADA_WMS_STORAGE_NONE, 0u,
+                                     deliver_cn, sizeof(deliver_cn));
+    assert(idx == 1u);
+
+    dm_u32 sent_pdu_len = 0u;
+    DADA_MBIM_OPS ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.OnSmsSend = mock_sms_send_hook;
+
+    dm_u8 req[512], rsp[1024];
+    /* 5a. SMS_CONFIG includes UTF-16LE ScAddress */
+    dm_u32 qlen = make_mbim_cmd(req, 100u, DADA_MBIM_UUID_SMS, DADA_MBIM_CID_SMS_CONFIG, DADA_MBIM_CMD_QUERY, NULL, 0u);
+    dm_u32 rlen = DadaMbimHandleMessage(&st, &ops, &sent_pdu_len, req, qlen, rsp, sizeof(rsp));
+    assert(rlen > 48u + 24u && *(dm_u32 *)(rsp + 40) == 0u && *(dm_u32 *)(rsp + 48 + 20) == 28u);
+
+    /* 5b. SMS_READ ALL returns ElementCount=1 with exact PDU */
+    dm_u32 read_req[3] = { 0u, DADA_MBIM_SMS_FLAG_ALL, 0u };
+    qlen = make_mbim_cmd(req, 101u, DADA_MBIM_UUID_SMS, DADA_MBIM_CID_SMS_READ, DADA_MBIM_CMD_QUERY,
+                         (const dm_u8 *)read_req, sizeof(read_req));
+    rlen = DadaMbimHandleMessage(&st, &ops, &sent_pdu_len, req, qlen, rsp, sizeof(rsp));
+    assert(rlen > 48u + 32u && *(dm_u32 *)(rsp + 40) == 0u && *(dm_u32 *)(rsp + 48 + 4) == 1u);
+    dm_u32 rec_off = *(dm_u32 *)(rsp + 48 + 8);
+    assert(*(dm_u32 *)(rsp + 48 + rec_off + 0) == 1u); /* MessageIndex */
+    assert(*(dm_u32 *)(rsp + 48 + rec_off + 8) == 16u); /* PduDataOffset */
+    assert(*(dm_u32 *)(rsp + 48 + rec_off + 12) == sizeof(deliver_cn));
+    assert(memcmp(rsp + 48 + rec_off + 16u, deliver_cn, sizeof(deliver_cn)) == 0);
+
+    /* 5c. SMS_SEND SET passes PDU to OnSmsSend and returns MessageReference=42 */
+    dm_u8 send_in[256];
+    memset(send_in, 0, sizeof(send_in));
+    *(dm_u32 *)(send_in + 0) = 0u;      /* Format = PDU */
+    *(dm_u32 *)(send_in + 4) = 8u;      /* PduDataOffset relative to MBIM_SMS_SEND_PDU */
+    *(dm_u32 *)(send_in + 8) = pdu_len; /* PduDataSize */
+    memcpy(send_in + 12u, pdu, pdu_len);
+    qlen = make_mbim_cmd(req, 102u, DADA_MBIM_UUID_SMS, DADA_MBIM_CID_SMS_SEND, DADA_MBIM_CMD_SET,
+                         send_in, 12u + pdu_len);
+    rlen = DadaMbimHandleMessage(&st, &ops, &sent_pdu_len, req, qlen, rsp, sizeof(rsp));
+    assert(rlen == 48u + 4u && *(dm_u32 *)(rsp + 40) == 0u && *(dm_u32 *)(rsp + 48) == 42u);
+    assert(sent_pdu_len == pdu_len);
+
+    /* 5d. SMS_STORE_STATUS reports NewMessage idx=1 */
+    qlen = make_mbim_cmd(req, 103u, DADA_MBIM_UUID_SMS, DADA_MBIM_CID_SMS_STORE_STATUS, DADA_MBIM_CMD_QUERY, NULL, 0u);
+    rlen = DadaMbimHandleMessage(&st, &ops, &sent_pdu_len, req, qlen, rsp, sizeof(rsp));
+    assert(rlen == 48u + 8u && *(dm_u32 *)(rsp + 48) == 2u && *(dm_u32 *)(rsp + 52) == 1u);
+
+    /* 5e. Indications */
+    assert(DadaMbimBuildIndSmsRead(&st, 1u, rsp, sizeof(rsp)) > 44u + 32u);
+    assert(DadaMbimBuildIndSmsStatus(&st, 2u, 1u, rsp, sizeof(rsp)) == 44u + 8u);
+
+    /* 5f. SMS_DELETE removes message 1 */
+    dm_u32 del_in[2] = { DADA_MBIM_SMS_FLAG_INDEX, 1u };
+    qlen = make_mbim_cmd(req, 104u, DADA_MBIM_UUID_SMS, DADA_MBIM_CID_SMS_DELETE, DADA_MBIM_CMD_SET,
+                         (const dm_u8 *)del_in, sizeof(del_in));
+    rlen = DadaMbimHandleMessage(&st, &ops, &sent_pdu_len, req, qlen, rsp, sizeof(rsp));
+    assert(rlen == 48u && *(dm_u32 *)(rsp + 40) == 0u);
+    qlen = make_mbim_cmd(req, 105u, DADA_MBIM_UUID_SMS, DADA_MBIM_CID_SMS_READ, DADA_MBIM_CMD_QUERY,
+                         (const dm_u8 *)read_req, sizeof(read_req));
+    rlen = DadaMbimHandleMessage(&st, &ops, &sent_pdu_len, req, qlen, rsp, sizeof(rsp));
+    assert(rlen == 48u + 8u && *(dm_u32 *)(rsp + 48 + 4) == 0u);
+}
+
 int main(void) {
     test_qrtr();
     test_rmtfs();
@@ -979,6 +1200,8 @@ int main(void) {
     test_phase3_ipa_wds_qmap();
     test_qtee_proto();
     test_mbim_ex2();
-    printf("dada_modem host tests passed (QRTR, RMTFS, PD-Mapper, TQFTP, DMS/UIM/NAS, IPA/WDA/WDS/QMAP, QTEE, MBIMEx2)\n");
+    test_ims_dcm();
+    test_wms_and_mbim_sms();
+    printf("dada_modem host tests passed (QRTR, RMTFS, PD-Mapper, TQFTP, DMS/UIM/NAS, IPA/WDA/WDS/QMAP, QTEE, MBIMEx2, IMS-DCM, WMS/SMS)\n");
     return 0;
 }

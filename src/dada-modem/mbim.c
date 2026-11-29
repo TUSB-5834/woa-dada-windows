@@ -162,6 +162,71 @@ void DadaMbimStateInit(DADA_MBIM_STATE *st) {
     st->ActivationState = DADA_MBIM_ACT_DEACTIVATED;
     st->IpType = 1u;
     st->Mtu = 1500u;
+    st->SmsReady = 1u;
+    st->SmsNextIndex = 1u;
+}
+
+static int sms_flag_matches(dm_u32 flag, dm_u32 target_index, dm_u32 msg_index, dm_u8 msg_status) {
+    switch (flag) {
+    case DADA_MBIM_SMS_FLAG_ALL:   return 1;
+    case DADA_MBIM_SMS_FLAG_INDEX: return (msg_index == target_index) ? 1 : 0;
+    case DADA_MBIM_SMS_FLAG_NEW:   return (msg_status == DADA_MBIM_SMS_STATUS_NEW) ? 1 : 0;
+    case DADA_MBIM_SMS_FLAG_OLD:   return (msg_status == DADA_MBIM_SMS_STATUS_OLD) ? 1 : 0;
+    case DADA_MBIM_SMS_FLAG_SENT:  return (msg_status == DADA_MBIM_SMS_STATUS_SENT) ? 1 : 0;
+    case DADA_MBIM_SMS_FLAG_DRAFT: return (msg_status == DADA_MBIM_SMS_STATUS_DRAFT) ? 1 : 0;
+    default: return 0;
+    }
+}
+
+dm_u32 DadaMbimSmsStoreAdd(DADA_MBIM_STATE *st, dm_u8 status, dm_u8 modem_storage,
+                           dm_u32 modem_index, const dm_u8 *pdu, dm_u16 pdu_len) {
+    if (!st || !pdu || pdu_len == 0u || pdu_len > DADA_MBIM_SMS_MAX_PDU) return 0u;
+    /* Deduplicate modem-backed messages already loaded into RAM */
+    if (modem_storage != 0xFFu) {
+        for (dm_u32 i = 0; i < DADA_MBIM_SMS_MAX_SLOTS; i++) {
+            if (st->Sms[i].Used && st->Sms[i].ModemStorage == modem_storage &&
+                st->Sms[i].ModemIndex == modem_index) {
+                st->Sms[i].Status = status;
+                st->Sms[i].PduLen = pdu_len;
+                memcpy(st->Sms[i].Pdu, pdu, pdu_len);
+                return st->Sms[i].Index;
+            }
+        }
+    }
+    dm_u32 slot = DADA_MBIM_SMS_MAX_SLOTS;
+    for (dm_u32 i = 0; i < DADA_MBIM_SMS_MAX_SLOTS; i++) {
+        if (!st->Sms[i].Used) { slot = i; break; }
+    }
+    if (slot == DADA_MBIM_SMS_MAX_SLOTS) {
+        /* Evict oldest entry (lowest Index) */
+        slot = 0u;
+        for (dm_u32 i = 1u; i < DADA_MBIM_SMS_MAX_SLOTS; i++) {
+            if (st->Sms[i].Index < st->Sms[slot].Index) slot = i;
+        }
+    }
+    if (st->SmsNextIndex == 0u) st->SmsNextIndex = 1u;
+    dm_u32 idx = st->SmsNextIndex++;
+    st->Sms[slot].Used = 1u;
+    st->Sms[slot].Status = status;
+    st->Sms[slot].ModemStorage = modem_storage;
+    st->Sms[slot].Index = idx;
+    st->Sms[slot].ModemIndex = modem_index;
+    st->Sms[slot].PduLen = pdu_len;
+    memcpy(st->Sms[slot].Pdu, pdu, pdu_len);
+    if (status == DADA_MBIM_SMS_STATUS_NEW) {
+        st->SmsLastNewIndex = idx;
+    }
+    return idx;
+}
+
+void DadaMbimSmsStoreDeleteLocal(DADA_MBIM_STATE *st, dm_u32 flag, dm_u32 index) {
+    if (!st) return;
+    for (dm_u32 i = 0; i < DADA_MBIM_SMS_MAX_SLOTS; i++) {
+        if (st->Sms[i].Used && sms_flag_matches(flag, index, st->Sms[i].Index, st->Sms[i].Status)) {
+            st->Sms[i].Used = 0u;
+            st->Sms[i].PduLen = 0u;
+        }
+    }
 }
 
 dm_u32 DadaMbimRsrpToRssi(dm_i32 rsrp_dbm) {
@@ -563,6 +628,92 @@ static dm_u32 encode_ms_slot_status(const DADA_MBIM_STATE *st, dm_u32 slot_idx, 
     return 8u;
 }
 
+static dm_u32 encode_sms_config(const DADA_MBIM_STATE *st, dm_u8 *info, dm_u32 cap) {
+    /* USB-IF MBIM 1.0 Table 10-108: 24-byte fixed header + UTF-16LE ScAddress */
+    if (cap < 24u) return 0u;
+    memset(info, 0, 24u);
+    dm_u32 pos = 24u, off = 0u, sz = 0u;
+    wr32_le(info + 0u, st->SmsReady ? 1u : 0u);  /* SmsStorageState = Initialized */
+    wr32_le(info + 4u, 0u);                      /* Format = PDU */
+    wr32_le(info + 8u, DADA_MBIM_SMS_MAX_SLOTS); /* MaxMessages */
+    wr32_le(info + 12u, 160u);                   /* CdmaShortMessageSize */
+    if (st->SmsScAddress[0]) {
+        mbim_append_utf16(info, cap, &pos, st->SmsScAddress, &off, &sz);
+    }
+    wr32_le(info + 16u, off);
+    wr32_le(info + 20u, sz);
+    return pos;
+}
+
+static dm_u32 encode_sms_read(const DADA_MBIM_STATE *st, dm_u32 flag, dm_u32 target_idx, dm_u8 *info, dm_u32 cap) {
+    /* USB-IF MBIM 1.0 Table 10-115: Format(4) + ElementCount(4) + OL_PAIR[N] + MBIM_SMS_PDU_RECORD[N] */
+    if (cap < 8u) return 0u;
+    dm_u32 match_slots[DADA_MBIM_SMS_MAX_SLOTS];
+    dm_u32 match_cnt = 0u;
+    for (dm_u32 i = 0; i < DADA_MBIM_SMS_MAX_SLOTS; i++) {
+        if (st->Sms[i].Used && st->Sms[i].PduLen > 0u &&
+            sms_flag_matches(flag, target_idx, st->Sms[i].Index, st->Sms[i].Status)) {
+            match_slots[match_cnt++] = i;
+        }
+    }
+    /* Compute how many records fit into cap */
+    dm_u32 count = 0u;
+    dm_u32 needed_body = 0u;
+    for (dm_u32 k = 0; k < match_cnt; k++) {
+        dm_u32 rec_sz = 16u + align4(st->Sms[match_slots[k]].PduLen);
+        if (8u + (count + 1u) * 8u + needed_body + rec_sz > cap) break;
+        needed_body += rec_sz;
+        count++;
+    }
+
+    wr32_le(info + 0u, 0u);    /* Format = PDU */
+    wr32_le(info + 4u, count); /* ElementCount */
+    dm_u32 pos = 8u + count * 8u;
+    for (dm_u32 k = 0; k < count; k++) {
+        dm_u32 si = match_slots[k];
+        dm_u32 plen = st->Sms[si].PduLen;
+        dm_u32 rec_sz = 16u + align4(plen);
+        wr32_le(info + 8u + k * 8u + 0u, pos);
+        wr32_le(info + 8u + k * 8u + 4u, 16u + plen);
+
+        dm_u8 *rec = info + pos;
+        memset(rec, 0, rec_sz);
+        wr32_le(rec + 0u, st->Sms[si].Index);
+        wr32_le(rec + 4u, st->Sms[si].Status);
+        wr32_le(rec + 8u, 16u); /* PduDataOffset relative to MBIM_SMS_PDU_RECORD */
+        wr32_le(rec + 12u, plen);
+        memcpy(rec + 16u, st->Sms[si].Pdu, plen);
+        pos += rec_sz;
+    }
+    return pos;
+}
+
+static dm_u32 encode_sms_store_status(const DADA_MBIM_STATE *st, dm_u8 *info, dm_u32 cap) {
+    if (cap < 8u) return 0u;
+    dm_u32 used_cnt = 0u;
+    dm_u32 new_idx = 0u;
+    for (dm_u32 i = 0; i < DADA_MBIM_SMS_MAX_SLOTS; i++) {
+        if (st->Sms[i].Used) {
+            used_cnt++;
+            if (st->Sms[i].Status == DADA_MBIM_SMS_STATUS_NEW && st->Sms[i].Index > new_idx) {
+                new_idx = st->Sms[i].Index;
+            }
+        }
+    }
+    dm_u32 flag = 0u; /* None */
+    dm_u32 idx = 0u;
+    if (used_cnt >= DADA_MBIM_SMS_MAX_SLOTS) {
+        flag = 1u; /* MessageStoreFull */
+        idx = new_idx;
+    } else if (new_idx > 0u) {
+        flag = 2u; /* NewMessage */
+        idx = new_idx;
+    }
+    wr32_le(info + 0u, flag);
+    wr32_le(info + 4u, idx);
+    return 8u;
+}
+
 /* ==================== Main Control Message Dispatcher ==================== */
 
 dm_u32 DadaMbimHandleMessage(
@@ -796,27 +947,92 @@ dm_u32 DadaMbimHandleMessage(
             break;
         }
     } else if (memcmp(uuid, DADA_MBIM_UUID_SMS, 16u) == 0) {
-        if (cid == DADA_MBIM_CID_SMS_CONFIG && out_cap >= 24u) {
-            /* USB-IF MBIM 1.0 Table 10-108: 24-byte fixed header (incl. ScAddressOffset/Size) */
-            memset(out_info, 0, 24u);
-            wr32_le(out_info + 0u, 1u);   /* SmsStorageState = Initialized */
-            wr32_le(out_info + 4u, 0u);   /* Format = PDU */
-            wr32_le(out_info + 8u, 10u);  /* MaxMessages */
-            wr32_le(out_info + 12u, 160u);/* CdmaShortMessageSize */
-            wr32_le(out_info + 16u, 0u);  /* ScAddressOffset */
-            wr32_le(out_info + 20u, 0u);  /* ScAddressSize */
-            out_len = 24u;
-            status = DADA_MBIM_STATUS_SUCCESS;
-        } else if (cid == DADA_MBIM_CID_SMS_READ && out_cap >= 8u) {
-            wr32_le(out_info + 0u, 0u); /* Format = PDU */
-            wr32_le(out_info + 4u, 0u); /* ElementCount = 0 */
-            out_len = 8u;
-            status = DADA_MBIM_STATUS_SUCCESS;
-        } else if (cid == DADA_MBIM_CID_SMS_STORE_STATUS && out_cap >= 8u) {
-            wr32_le(out_info + 0u, 0u); /* Flag = None */
-            wr32_le(out_info + 4u, 0u); /* MessageIndex = 0 */
-            out_len = 8u;
-            status = DADA_MBIM_STATUS_SUCCESS;
+        switch (cid) {
+        case DADA_MBIM_CID_SMS_CONFIG:
+            if (cmd_type == DADA_MBIM_CMD_SET && in_len >= 12u) {
+                dm_u32 sc_off = rd32_le(in_buf + 4u);
+                dm_u32 sc_sz = rd32_le(in_buf + 8u);
+                if (sc_sz > 0u) {
+                    char sc[32];
+                    mbim_read_utf16(in_buf, in_len, sc_off, sc_sz, sc, sizeof(sc));
+                    if (sc[0]) {
+                        str_copy(st->SmsScAddress, sizeof(st->SmsScAddress), sc);
+                        if (ops && ops->OnSmsSetConfig) {
+                            (void)ops->OnSmsSetConfig(ops_ctx, sc, st);
+                        }
+                    }
+                }
+            }
+            out_len = encode_sms_config(st, out_info, out_cap);
+            status = out_len ? DADA_MBIM_STATUS_SUCCESS : DADA_MBIM_STATUS_FAILURE;
+            break;
+        case DADA_MBIM_CID_SMS_READ: {
+            dm_u32 flag = (in_len >= 8u) ? rd32_le(in_buf + 4u) : DADA_MBIM_SMS_FLAG_ALL;
+            dm_u32 idx = (in_len >= 12u) ? rd32_le(in_buf + 8u) : 0u;
+            out_len = encode_sms_read(st, flag, idx, out_info, out_cap);
+            status = out_len ? DADA_MBIM_STATUS_SUCCESS : DADA_MBIM_STATUS_FAILURE;
+            break;
+        }
+        case DADA_MBIM_CID_SMS_SEND:
+            if (cmd_type == DADA_MBIM_CMD_SET && in_len >= 12u && out_cap >= 4u) {
+                dm_u32 fmt = rd32_le(in_buf + 0u);
+                if (fmt != 0u) {
+                    status = DADA_MBIM_STATUS_INVALID_PARAM;
+                } else {
+                    /* MBIM_SMS_SEND_PDU starts at in_buf + 4: PduDataOffset(4), PduDataSize(4) */
+                    dm_u32 pdu_off = rd32_le(in_buf + 4u);
+                    dm_u32 pdu_sz = rd32_le(in_buf + 8u);
+                    const dm_u8 *pdu = NULL;
+                    if (pdu_sz > 0u && pdu_sz <= DADA_MBIM_SMS_MAX_PDU) {
+                        if (4u + pdu_off <= in_len && pdu_sz <= in_len - (4u + pdu_off)) {
+                            pdu = in_buf + 4u + pdu_off;
+                        } else if (pdu_off >= 12u && pdu_off <= in_len && pdu_sz <= in_len - pdu_off) {
+                            pdu = in_buf + pdu_off;
+                        }
+                    }
+                    if (!pdu) {
+                        status = DADA_MBIM_STATUS_INVALID_PARAM;
+                    } else {
+                        dm_u32 msg_ref = 1u;
+                        int ok = 1;
+                        if (ops && ops->OnSmsSend) {
+                            ok = ops->OnSmsSend(ops_ctx, pdu, (dm_u16)pdu_sz, &msg_ref, st);
+                        }
+                        if (ok) {
+                            wr32_le(out_info + 0u, msg_ref);
+                            out_len = 4u;
+                            status = DADA_MBIM_STATUS_SUCCESS;
+                        } else {
+                            status = DADA_MBIM_STATUS_FAILURE;
+                        }
+                    }
+                }
+            } else {
+                status = DADA_MBIM_STATUS_INVALID_PARAM;
+            }
+            break;
+        case DADA_MBIM_CID_SMS_DELETE:
+            if (cmd_type == DADA_MBIM_CMD_SET && in_len >= 8u) {
+                dm_u32 flag = rd32_le(in_buf + 0u);
+                dm_u32 idx = rd32_le(in_buf + 4u);
+                if (ops && ops->OnSmsDelete) {
+                    (void)ops->OnSmsDelete(ops_ctx, flag, idx, st);
+                } else {
+                    DadaMbimSmsStoreDeleteLocal(st, flag, idx);
+                }
+                out_len = 0u;
+                status = DADA_MBIM_STATUS_SUCCESS;
+            } else {
+                status = DADA_MBIM_STATUS_INVALID_PARAM;
+            }
+            break;
+        case DADA_MBIM_CID_SMS_STORE_STATUS:
+            out_len = encode_sms_store_status(st, out_info, out_cap);
+            status = out_len ? DADA_MBIM_STATUS_SUCCESS : DADA_MBIM_STATUS_FAILURE;
+            break;
+        default:
+            status = DADA_MBIM_STATUS_NO_DEVICE_SUP;
+            break;
         }
     }
 
@@ -903,4 +1119,17 @@ dm_u32 DadaMbimBuildIndSlotStatus(const DADA_MBIM_STATE *st, dm_u32 slot_idx, dm
     if (!st || !out || cap < 64u) return 0u;
     dm_u32 ilen = encode_ms_slot_status(st, slot_idx, out + 44u, cap - 44u);
     return ilen ? DadaMbimBuildIndicate(out, cap, DADA_MBIM_UUID_MS_BC_EXT, DADA_MBIM_CID_MS_SLOT_INFO_STATUS, NULL, ilen) : 0u;
+}
+
+dm_u32 DadaMbimBuildIndSmsRead(const DADA_MBIM_STATE *st, dm_u32 msg_index, dm_u8 *out, dm_u32 cap) {
+    if (!st || !out || cap < 96u) return 0u;
+    dm_u32 ilen = encode_sms_read(st, DADA_MBIM_SMS_FLAG_INDEX, msg_index, out + 44u, cap - 44u);
+    return ilen ? DadaMbimBuildIndicate(out, cap, DADA_MBIM_UUID_SMS, DADA_MBIM_CID_SMS_READ, NULL, ilen) : 0u;
+}
+
+dm_u32 DadaMbimBuildIndSmsStatus(const DADA_MBIM_STATE *st, dm_u32 flag, dm_u32 msg_index, dm_u8 *out, dm_u32 cap) {
+    if (!st || !out || cap < 64u) return 0u;
+    wr32_le(out + 44u, flag);
+    wr32_le(out + 48u, msg_index);
+    return DadaMbimBuildIndicate(out, cap, DADA_MBIM_UUID_SMS, DADA_MBIM_CID_SMS_STORE_STATUS, NULL, 8u);
 }

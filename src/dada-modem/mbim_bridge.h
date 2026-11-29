@@ -8,10 +8,12 @@
 
 #include <windows.h>
 #include "mbim.h"
+#include "ims_dcm_svc.h"
 
 typedef void (*DADA_MBIM_LOG_FN)(const char *line);
 
 #define DADA_MBIM_QRTR_Q_SLOTS  16u
+#define DADA_MBIM_WMS_IND_SLOTS 8u
 
 typedef struct {
     dm_u32 SrcNode;
@@ -32,6 +34,23 @@ typedef struct {
     DADA_MBIM_QRTR_SLOT QrtrQ[DADA_MBIM_QRTR_Q_SLOTS];
     dm_u32 QrtrHead;
     dm_u32 QrtrTail;
+
+    /* Dedicated QMI_WMS (port 0x402A) RX & unsolicited indication queues */
+    HANDLE WmsRxEvent;
+    CRITICAL_SECTION WmsLock;
+    DADA_MBIM_QRTR_SLOT WmsQ[DADA_MBIM_QRTR_Q_SLOTS];
+    dm_u32 WmsHead;
+    dm_u32 WmsTail;
+    DADA_MBIM_QRTR_SLOT WmsIndQ[DADA_MBIM_WMS_IND_SLOTS];
+    dm_u32 WmsIndHead;
+    dm_u32 WmsIndTail;
+    dm_u16 NextWmsTxn;
+    int WmsInitialized;
+    int ImsaBound;
+    int LastImsReg;
+    dm_u32 LastImsSms;
+    dm_u32 LastImsVoip;
+
     dm_u16 NextQmiTxn;
     dm_u32 ActivePdh;
     int WdaConfigured;
@@ -40,12 +59,15 @@ typedef struct {
     int StateInitialized;
     int WwanRefreshed;
     int Started;
+    DADA_IMSDCM_SVC *ImsDcm;
     DADA_MBIM_LOG_FN LogFn;
     DADA_MBIM_STATE State;
 } DADA_MBIM_BRIDGE;
 
 int DadaMbimBridgeStart(DADA_MBIM_BRIDGE *b, HANDLE modem_dev, HANDLE stop_event, DADA_MBIM_LOG_FN log_fn);
+void DadaMbimBridgeSetImsDcm(DADA_MBIM_BRIDGE *b, DADA_IMSDCM_SVC *ims_dcm);
 void DadaMbimBridgeDeliverQrtr(DADA_MBIM_BRIDGE *b, dm_u32 src_node, dm_u32 src_port, const dm_u8 *data, dm_u32 len);
+void DadaMbimBridgeDeliverWms(DADA_MBIM_BRIDGE *b, dm_u32 src_node, dm_u32 src_port, const dm_u8 *data, dm_u32 len);
 void DadaMbimBridgeStop(DADA_MBIM_BRIDGE *b);
 
 #endif
