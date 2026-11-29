@@ -264,6 +264,7 @@ dm_u32 DadaMbimBuildIndSignalState(const DADA_MBIM_STATE *st, dm_u8 *out, dm_u32
 dm_u32 DadaMbimBuildIndConnect(const DADA_MBIM_STATE *st, dm_u32 session_id, dm_u8 *out, dm_u32 cap);
 dm_u32 DadaMbimBuildIndIpConfig(const DADA_MBIM_STATE *st, dm_u32 session_id, dm_u8 *out, dm_u32 cap);
 dm_u32 DadaMbimBuildIndSlotStatus(const DADA_MBIM_STATE *st, dm_u32 slot_idx, dm_u8 *out, dm_u32 cap);
+dm_u32 DadaMbimBuildIndSmsConfig(const DADA_MBIM_STATE *st, dm_u8 *out, dm_u32 cap);
 dm_u32 DadaMbimBuildIndSmsRead(const DADA_MBIM_STATE *st, dm_u32 msg_index, dm_u8 *out, dm_u32 cap);
 dm_u32 DadaMbimBuildIndSmsStatus(const DADA_MBIM_STATE *st, dm_u32 flag, dm_u32 msg_index, dm_u8 *out, dm_u32 cap);
 

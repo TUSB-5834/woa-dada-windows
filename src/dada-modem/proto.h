@@ -57,6 +57,9 @@
 #define DADA_MODEM_PORT_MBIM_CLI        0x4028u
 #define DADA_MODEM_PORT_IMS_WDS         0x4029u
 #define DADA_MODEM_PORT_WMS_CLI         0x402Au
+#define DADA_MODEM_PORT_VOICE_CLI       0x402Bu
+#define DADA_MODEM_PORT_VOICE_CLI1      0x402Cu
+#define DADA_MODEM_PORT_WMS_CLI1        0x402Du
 
 /* QMI message types */
 #define DADA_QMI_REQUEST                0x00u

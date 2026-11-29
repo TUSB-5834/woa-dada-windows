@@ -7,6 +7,8 @@
 #include "../mbim.h"
 #include "../ims_dcm.h"
 #include "../wms.h"
+#include "../voice.h"
+#include "../phone_ipc_proto.h"
 
 /* ---------------- Fake in-memory CoW EFS + 4 MiB RMTFS shmem ---------------- */
 typedef struct {
@@ -1191,6 +1193,94 @@ static void test_wms_and_mbim_sms(void) {
     assert(rlen == 48u + 8u && *(dm_u32 *)(rsp + 48 + 4) == 0u);
 }
 
+static void test_voice_and_phone_ipc(void) {
+    /* 1. QMI_VOICE builders & response/indication decoders */
+    dm_u8 buf[256];
+    DADA_QMI_MSG q;
+    dm_u32 n = DadaVoiceBuildIndRegister(buf, sizeof(buf), 10u);
+    assert(n > 7u && DadaQmiDecode(buf, n, &q) && q.MsgId == DADA_VOICE_IND_REGISTER);
+
+    n = DadaVoiceBuildDialCall(buf, sizeof(buf), 11u, "+86 10001", 0xFFu);
+    assert(n > 7u && DadaQmiDecode(buf, n, &q) && q.MsgId == DADA_VOICE_DIAL_CALL);
+
+    n = DadaVoiceBuildEndCall(buf, sizeof(buf), 12u, 1u);
+    assert(n > 7u && DadaQmiDecode(buf, n, &q) && q.MsgId == DADA_VOICE_END_CALL);
+
+    n = DadaVoiceBuildAnswerCall(buf, sizeof(buf), 13u, 1u);
+    assert(n > 7u && DadaQmiDecode(buf, n, &q) && q.MsgId == DADA_VOICE_ANSWER_CALL);
+
+    n = DadaVoiceBuildBurstDtmf(buf, sizeof(buf), 14u, 1u, "123#*");
+    assert(n > 7u && DadaQmiDecode(buf, n, &q) && q.MsgId == DADA_VOICE_BURST_DTMF);
+
+    /* Mock DIAL_CALL response with CallId=2 */
+    dm_u32 pos = DadaQmiBegin(buf, sizeof(buf), DADA_QMI_RESPONSE, 11u, DADA_VOICE_DIAL_CALL);
+    pos = DadaQmiAddResult(buf, sizeof(buf), pos, 0u, 0u);
+    dm_u8 cid = 2u;
+    pos = DadaQmiAddTlv(buf, sizeof(buf), pos, 0x10u, &cid, 1u);
+    DadaQmiFinish(buf, pos);
+    DADA_VOICE_CALL_RESP vr;
+    assert(DadaVoiceDecodeCallResp(buf, pos, DADA_VOICE_DIAL_CALL, &vr) == 1);
+    assert(vr.QmiResult == 0u && vr.HasCallId == 1u && vr.CallId == 2u);
+
+    /* Mock ALL_CALL_STATUS_IND (0x002E) with 1 incoming VoNR call from 13800138000 */
+    pos = DadaQmiBegin(buf, sizeof(buf), DADA_QMI_INDICATION, 1u, DADA_VOICE_ALL_CALL_STATUS_IND);
+    dm_u8 cinfo[1 + 7] = { 1u, 2u, DADA_VOICE_STATE_INCOMING, DADA_VOICE_TYPE_VOICE, DADA_VOICE_DIR_MT, DADA_VOICE_MODE_NR5G, 0u, 0u };
+    pos = DadaQmiAddTlv(buf, sizeof(buf), pos, 0x01u, cinfo, sizeof(cinfo));
+    dm_u8 rnum[1 + 3 + 11] = { 1u, 2u, 0u, 11u, '1','3','8','0','0','1','3','8','0','0','0' };
+    pos = DadaQmiAddTlv(buf, sizeof(buf), pos, 0x10u, rnum, sizeof(rnum));
+    DadaQmiFinish(buf, pos);
+    DADA_VOICE_ALL_CALLS ac;
+    assert(DadaVoiceDecodeAllCallStatus(buf, pos, &ac) == 1);
+    assert(ac.Count == 1u && ac.Calls[0].CallId == 2u && ac.Calls[0].State == DADA_VOICE_STATE_INCOMING);
+    assert(strcmp(ac.Calls[0].Number, "13800138000") == 0);
+    assert(strcmp(DadaVoiceModeName(ac.Calls[0].Mode), "VoNR") == 0);
+
+    /* 2. Multipart SMS encoder (Chinese > 70 chars -> 2 UDH parts) & UDH concat parser */
+    const char *long_cn = "你好小米十五一二三四五六七八九十你好小米十五一二三四五六七八九十你好小米十五一二三四五六七八九十你好小米十五一二三四五六七八九十你好小米十五一二三四五六七八九十";
+    dm_u8 pdus[4][DADA_SMS_MAX_PDU_BYTES];
+    dm_u16 lens[4];
+    dm_u32 pcnt = 0;
+    assert(DadaSmsEncodeSubmitMultipart("10001", long_cn, 0x5Au, pdus, lens, 4u, &pcnt) == 1);
+    assert(pcnt == 2u && lens[0] > 20u && lens[1] > 10u);
+    assert((pdus[0][1] & 0x40u) == 0x40u); /* UDHI set */
+
+    /* Verify UDH concat metadata extraction on SMS-DELIVER */
+    static const dm_u8 udh_deliver[] = {
+        0x00, 0x44, 0x05, 0x81, 0x01, 0x00, 0xF1, 0x00, 0x08,
+        0x62, 0x11, 0x92, 0x02, 0x00, 0x00, 0x23,
+        0x0A, 0x05, 0x00, 0x03, 0x7F, 0x02, 0x01, 0x4F, 0x60, 0x59, 0x7D
+    };
+    DADA_SMS_DECODED dec;
+    assert(DadaSmsDecodeDeliverPdu(udh_deliver, sizeof(udh_deliver), &dec) == 1);
+    assert(dec.HasUdh == 1u && dec.ConcatRef == 0x7Fu && dec.ConcatTotal == 2u && dec.ConcatSeq == 1u);
+    assert(strcmp(dec.Text, "你好") == 0);
+
+    /* 3. Phone IPC NDJSON parser & formatter (with UTF-8 / \uXXXX escapes) */
+    const char *req_json = "{\"id\":42,\"cmd\":\"send_sms\",\"slot\":1,\"to\":\"+8610001\",\"text\":\"\\u4f60\\u597d\\n102\"}";
+    DADA_PHONE_REQ pr;
+    assert(DadaPhoneParseReq(req_json, (dm_u32)strlen(req_json), &pr) == 1);
+    assert(pr.Id == 42u && pr.Cmd == DADA_PHONE_CMD_SEND_SMS && pr.Slot == 1u);
+    assert(strcmp(pr.Number, "+8610001") == 0 && strcmp(pr.Text, "你好\n102") == 0);
+
+    char jout[2048];
+    dm_u32 jn = DadaPhoneFormatCallEvent(jout, sizeof(jout), 0u, ac.Calls, ac.Count);
+    assert(jn > 30u && strstr(jout, "\"event\":\"call_status\"") != NULL && strstr(jout, "\"13800138000\"") != NULL);
+
+    jn = DadaPhoneFormatSmsEvent(jout, sizeof(jout), 0u, "898603", "10001", "你好\"测试\"", "26-11-29 21:00:00", 1, 0x7Fu, 1u, 2u);
+    assert(jn > 40u && strstr(jout, "\"event\":\"sms_received\"") != NULL && strstr(jout, "\"concat_ref\":127") != NULL);
+
+    DADA_PHONE_STATE_SNAPSHOT snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.ActiveSlot = 0u;
+    snap.VoiceReady = 1u;
+    snap.SmsReady = 1u;
+    snap.Sims[0].Slot = 0u; snap.Sims[0].Active = 1u; snap.Sims[0].Present = 1u; snap.Sims[0].Ready = 1u;
+    strcpy(snap.Sims[0].Carrier, "China Telecom");
+    snap.Sims[1].Slot = 1u;
+    jn = DadaPhoneFormatState(jout, sizeof(jout), 0, 7u, &snap);
+    assert(jn > 60u && strstr(jout, "\"id\":7") != NULL && strstr(jout, "\"China Telecom\"") != NULL);
+}
+
 int main(void) {
     test_qrtr();
     test_rmtfs();
@@ -1202,6 +1292,7 @@ int main(void) {
     test_mbim_ex2();
     test_ims_dcm();
     test_wms_and_mbim_sms();
-    printf("dada_modem host tests passed (QRTR, RMTFS, PD-Mapper, TQFTP, DMS/UIM/NAS, IPA/WDA/WDS/QMAP, QTEE, MBIMEx2, IMS-DCM, WMS/SMS)\n");
+    test_voice_and_phone_ipc();
+    printf("dada_modem host tests passed (QRTR, RMTFS, PD-Mapper, TQFTP, DMS/UIM/NAS, IPA/WDA/WDS/QMAP, QTEE, MBIMEx2, IMS-DCM, WMS/SMS, VOICE/PhoneIPC)\n");
     return 0;
 }

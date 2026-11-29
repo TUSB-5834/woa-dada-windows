@@ -103,6 +103,9 @@ typedef struct {
     char Timestamp[24]; /* "YY-MM-DD HH:MM:SS" */
     dm_u8 Dcs;
     dm_u8 HasUdh;
+    dm_u16 ConcatRef;   /* 0 if single-part */
+    dm_u8 ConcatTotal;  /* 0 or 1 if single-part */
+    dm_u8 ConcatSeq;    /* 1..ConcatTotal if multipart */
     char Text[512];     /* UTF-8 decoded text */
 } DADA_SMS_DECODED;
 
@@ -128,6 +131,10 @@ int DadaSmsNormalizeDeliverPdu(const dm_u8 *raw, dm_u16 raw_len,
                                dm_u8 *out, dm_u32 out_cap, dm_u16 *out_len);
 int DadaSmsEncodeSubmitPdu(const char *recipient, const char *utf8_text,
                            dm_u8 *pdu_out, dm_u32 cap, dm_u16 *len_out);
+/* Split arbitrary UTF-8 text into 1..max_parts 3GPP TS 23.040 SUBMIT PDUs (with UDH when >1 part). */
+int DadaSmsEncodeSubmitMultipart(const char *recipient, const char *utf8_text, dm_u8 concat_ref,
+                                 dm_u8 (*pdus_out)[DADA_SMS_MAX_PDU_BYTES], dm_u16 *lens_out,
+                                 dm_u32 max_parts, dm_u32 *part_count_out);
 int DadaSmsDecodeDeliverPdu(const dm_u8 *pdu, dm_u32 pdu_len, DADA_SMS_DECODED *out);
 
 #ifdef __cplusplus

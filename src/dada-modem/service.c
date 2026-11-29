@@ -953,6 +953,8 @@ static void run_modem_loop(int no_boot) {
                 DadaMbimBridgeDeliverQrtr(&mbim_bridge, pkt.SrcNode, pkt.SrcPort, pkt.Payload, pkt.Size);
             } else if (pkt.DstPort == DADA_MODEM_PORT_WMS_CLI) {
                 DadaMbimBridgeDeliverWms(&mbim_bridge, pkt.SrcNode, pkt.SrcPort, pkt.Payload, pkt.Size);
+            } else if (pkt.DstPort == DADA_MODEM_PORT_VOICE_CLI) {
+                DadaMbimBridgeDeliverVoice(&mbim_bridge, pkt.SrcNode, pkt.SrcPort, pkt.Payload, pkt.Size);
             } else {
                 LOG_BUF lb = { { 0 }, 0 };
                 lb_str(&lb, "QRTR_OTHER src="); lb_u32(&lb, pkt.SrcNode);

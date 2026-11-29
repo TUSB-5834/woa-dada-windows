@@ -1121,6 +1121,12 @@ dm_u32 DadaMbimBuildIndSlotStatus(const DADA_MBIM_STATE *st, dm_u32 slot_idx, dm
     return ilen ? DadaMbimBuildIndicate(out, cap, DADA_MBIM_UUID_MS_BC_EXT, DADA_MBIM_CID_MS_SLOT_INFO_STATUS, NULL, ilen) : 0u;
 }
 
+dm_u32 DadaMbimBuildIndSmsConfig(const DADA_MBIM_STATE *st, dm_u8 *out, dm_u32 cap) {
+    if (!st || !out || cap < 96u) return 0u;
+    dm_u32 ilen = encode_sms_config(st, out + 44u, cap - 44u);
+    return ilen ? DadaMbimBuildIndicate(out, cap, DADA_MBIM_UUID_SMS, DADA_MBIM_CID_SMS_CONFIG, NULL, ilen) : 0u;
+}
+
 dm_u32 DadaMbimBuildIndSmsRead(const DADA_MBIM_STATE *st, dm_u32 msg_index, dm_u8 *out, dm_u32 cap) {
     if (!st || !out || cap < 96u) return 0u;
     dm_u32 ilen = encode_sms_read(st, DADA_MBIM_SMS_FLAG_INDEX, msg_index, out + 44u, cap - 44u);

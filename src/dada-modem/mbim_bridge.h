@@ -9,6 +9,8 @@
 #include <windows.h>
 #include "mbim.h"
 #include "ims_dcm_svc.h"
+#include "voice.h"
+#include "phone_ipc.h"
 
 typedef void (*DADA_MBIM_LOG_FN)(const char *line);
 
@@ -38,6 +40,7 @@ typedef struct {
     /* Dedicated QMI_WMS (port 0x402A) RX & unsolicited indication queues */
     HANDLE WmsRxEvent;
     CRITICAL_SECTION WmsLock;
+    CRITICAL_SECTION WmsOpLock;
     DADA_MBIM_QRTR_SLOT WmsQ[DADA_MBIM_QRTR_Q_SLOTS];
     dm_u32 WmsHead;
     dm_u32 WmsTail;
@@ -45,11 +48,32 @@ typedef struct {
     dm_u32 WmsIndHead;
     dm_u32 WmsIndTail;
     dm_u16 NextWmsTxn;
+    dm_u8 NextSmsConcatRef;
     int WmsInitialized;
     int ImsaBound;
     int LastImsReg;
     dm_u32 LastImsSms;
     dm_u32 LastImsVoip;
+
+    /* Dedicated QMI_VOICE (port 0x402B) RX & unsolicited call-status queues */
+    HANDLE VoiceRxEvent;
+    CRITICAL_SECTION VoiceLock;
+    CRITICAL_SECTION VoiceOpLock;
+    DADA_MBIM_QRTR_SLOT VoiceQ[DADA_MBIM_QRTR_Q_SLOTS];
+    dm_u32 VoiceHead;
+    dm_u32 VoiceTail;
+    DADA_MBIM_QRTR_SLOT VoiceIndQ[DADA_MBIM_WMS_IND_SLOTS];
+    dm_u32 VoiceIndHead;
+    dm_u32 VoiceIndTail;
+    dm_u16 NextVoiceTxn;
+    int VoiceInitialized;
+
+    /* Phone IPC server (\\.\pipe\DadaPhone) & thread-safe snapshot state */
+    CRITICAL_SECTION StateLock;
+    DADA_VOICE_ALL_CALLS CurrentCalls;
+    char AudioRoute[16];
+    dm_u8 AudioMute;
+    DADA_PHONE_IPC PhoneIpc;
 
     dm_u16 NextQmiTxn;
     dm_u32 ActivePdh;
@@ -68,6 +92,7 @@ int DadaMbimBridgeStart(DADA_MBIM_BRIDGE *b, HANDLE modem_dev, HANDLE stop_event
 void DadaMbimBridgeSetImsDcm(DADA_MBIM_BRIDGE *b, DADA_IMSDCM_SVC *ims_dcm);
 void DadaMbimBridgeDeliverQrtr(DADA_MBIM_BRIDGE *b, dm_u32 src_node, dm_u32 src_port, const dm_u8 *data, dm_u32 len);
 void DadaMbimBridgeDeliverWms(DADA_MBIM_BRIDGE *b, dm_u32 src_node, dm_u32 src_port, const dm_u8 *data, dm_u32 len);
+void DadaMbimBridgeDeliverVoice(DADA_MBIM_BRIDGE *b, dm_u32 src_node, dm_u32 src_port, const dm_u8 *data, dm_u32 len);
 void DadaMbimBridgeStop(DADA_MBIM_BRIDGE *b);
 
 #endif

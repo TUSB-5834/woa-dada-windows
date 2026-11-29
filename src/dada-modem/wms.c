@@ -434,6 +434,119 @@ int DadaSmsEncodeSubmitPdu(const char *recipient, const char *utf8_text,
     return 1;
 }
 
+int DadaSmsEncodeSubmitMultipart(const char *recipient, const char *utf8_text, dm_u8 concat_ref,
+                                 dm_u8 (*pdus_out)[DADA_SMS_MAX_PDU_BYTES], dm_u16 *lens_out,
+                                 dm_u32 max_parts, dm_u32 *part_count_out) {
+    if (!recipient || !utf8_text || !pdus_out || !lens_out || !part_count_out || max_parts == 0u) return 0;
+    *part_count_out = 0u;
+
+    /* Parse recipient digits once */
+    dm_u8 toa = 0x81u;
+    const char *p = recipient;
+    if (*p == '+') { toa = 0x91u; p++; }
+    char digits[24];
+    dm_u32 dcnt = 0;
+    while (*p && dcnt < 20u) {
+        if (*p >= '0' && *p <= '9') digits[dcnt++] = *p;
+        else if (*p != ' ' && *p != '-') return 0;
+        p++;
+    }
+    if (dcnt == 0u) return 0;
+
+    /* Inspect full message: check if pure GSM-7 and count codepoints */
+    int use_ucs2 = 0;
+    dm_u32 total_cp = 0;
+    dm_u32 upos = 0, cp = 0;
+    while (utf8_next_cp(utf8_text, &upos, &cp)) {
+        dm_u8 g = 0;
+        if (!use_ucs2 && !ascii_to_gsm7(cp, &g)) use_ucs2 = 1;
+        total_cp++;
+    }
+
+    if ((!use_ucs2 && total_cp <= 160u) || (use_ucs2 && total_cp <= 70u)) {
+        if (!DadaSmsEncodeSubmitPdu(recipient, utf8_text, pdus_out[0], DADA_SMS_MAX_PDU_BYTES, &lens_out[0])) {
+            return 0;
+        }
+        *part_count_out = 1u;
+        return 1;
+    }
+
+    dm_u32 per_part = use_ucs2 ? 67u : 153u;
+    dm_u32 parts = (total_cp + per_part - 1u) / per_part;
+    if (parts > max_parts) parts = max_parts;
+    if (parts > 255u) parts = 255u;
+
+    upos = 0;
+    for (dm_u32 seq = 1u; seq <= parts; seq++) {
+        dm_u8 *pdu = pdus_out[seq - 1u];
+        dm_u32 pos = 0;
+        pdu[pos++] = 0x00u; /* SCA len = 0 */
+        pdu[pos++] = 0x51u; /* SMS-SUBMIT(01) | VPF=Rel(10) | UDHI(0x40) */
+        pdu[pos++] = 0x00u; /* TP-MR */
+        pdu[pos++] = (dm_u8)dcnt;
+        pdu[pos++] = toa;
+        for (dm_u32 i = 0; i < dcnt; i += 2u) {
+            dm_u8 lo = (dm_u8)(digits[i] - '0');
+            dm_u8 hi = (i + 1u < dcnt) ? (dm_u8)(digits[i + 1u] - '0') : 0x0Fu;
+            pdu[pos++] = (dm_u8)(lo | (hi << 4));
+        }
+        pdu[pos++] = 0x00u; /* TP-PID */
+        pdu[pos++] = use_ucs2 ? 0x08u : 0x00u;
+        pdu[pos++] = 0xAAu; /* TP-VP */
+
+        dm_u32 udl_pos = pos++;
+        /* 6-byte UDH for 8-bit concatenated SMS */
+        pdu[pos++] = 0x05u; /* UDHL */
+        pdu[pos++] = 0x00u; /* IEI = 8-bit concat */
+        pdu[pos++] = 0x03u; /* IEL */
+        pdu[pos++] = concat_ref;
+        pdu[pos++] = (dm_u8)parts;
+        pdu[pos++] = (dm_u8)seq;
+
+        if (!use_ucs2) {
+            dm_u8 septets[153];
+            dm_u32 scnt = 0;
+            while (scnt < 153u && utf8_next_cp(utf8_text, &upos, &cp)) {
+                dm_u8 g = '?';
+                (void)ascii_to_gsm7(cp, &g);
+                septets[scnt++] = g;
+            }
+            /* UDH is 6 bytes = 48 bits; pad 1 fill bit so text begins at septet boundary (bit 49 = 7 septets) */
+            dm_u32 total_septets = 7u + scnt;
+            pdu[udl_pos] = (dm_u8)total_septets;
+            dm_u32 text_bytes = ((scnt * 7u + 1u) + 7u) / 8u;
+            if (pos + text_bytes > DADA_SMS_MAX_PDU_BYTES) return 0;
+            memset(pdu + pos, 0, text_bytes);
+            for (dm_u32 i = 0; i < scnt; i++) {
+                dm_u32 bit = 1u + i * 7u; /* 1 fill bit after 6-byte UDH */
+                dm_u32 bidx = bit / 8u;
+                dm_u32 sh = bit % 8u;
+                pdu[pos + bidx] |= (dm_u8)((septets[i] & 0x7Fu) << sh);
+                if (sh > 1u && bidx + 1u < text_bytes) {
+                    pdu[pos + bidx + 1u] |= (dm_u8)((septets[i] & 0x7Fu) >> (8u - sh));
+                }
+            }
+            pos += text_bytes;
+        } else {
+            dm_u32 ubytes = 6u;
+            dm_u32 ucnt = 0;
+            while (ucnt < 67u && utf8_next_cp(utf8_text, &upos, &cp)) {
+                if (cp > 0xFFFFu) cp = '?';
+                if (pos + 2u > DADA_SMS_MAX_PDU_BYTES) break;
+                pdu[pos++] = (dm_u8)((cp >> 8) & 0xFFu);
+                pdu[pos++] = (dm_u8)(cp & 0xFFu);
+                ubytes += 2u;
+                ucnt++;
+            }
+            pdu[udl_pos] = (dm_u8)ubytes;
+        }
+        lens_out[seq - 1u] = (dm_u16)pos;
+    }
+
+    *part_count_out = parts;
+    return 1;
+}
+
 static char bcd_nibble(dm_u8 n) {
     if (n <= 9u) return (char)('0' + n);
     if (n == 0xAu) return '*';
@@ -588,6 +701,23 @@ int DadaSmsDecodeDeliverPdu(const dm_u8 *pdu, dm_u32 pdu_len, DADA_SMS_DECODED *
     if (out->HasUdh && ud_avail > 0u) {
         udh_bytes = (dm_u32)ud[0] + 1u;
         if (udh_bytes > ud_avail) udh_bytes = ud_avail;
+        /* Parse 3GPP TS 23.040 concat IEI (0x00 = 8-bit ref, 0x08 = 16-bit ref) */
+        dm_u32 ie = 1u;
+        while (ie + 2u <= udh_bytes) {
+            dm_u8 iei = ud[ie];
+            dm_u8 iel = ud[ie + 1u];
+            if (ie + 2u + iel > udh_bytes) break;
+            if (iei == 0x00u && iel == 0x03u) {
+                out->ConcatRef = ud[ie + 2u];
+                out->ConcatTotal = ud[ie + 3u];
+                out->ConcatSeq = ud[ie + 4u];
+            } else if (iei == 0x08u && iel == 0x04u) {
+                out->ConcatRef = (dm_u16)(((dm_u16)ud[ie + 2u] << 8) | ud[ie + 3u]);
+                out->ConcatTotal = ud[ie + 4u];
+                out->ConcatSeq = ud[ie + 5u];
+            }
+            ie += 2u + iel;
+        }
     }
 
     if (alphabet == 2u) {

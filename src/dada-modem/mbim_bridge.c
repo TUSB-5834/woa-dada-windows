@@ -6,7 +6,9 @@
 #include "mbim_bridge.h"
 #include "proto.h"
 #include "wms.h"
+#include "voice.h"
 #include "ims_dcm.h"
+#include "phone_ipc.h"
 #include "../dada-wwan/wwan_abi.h"
 
 void *memcpy(void *dst, const void *src, size_t n);
@@ -117,23 +119,42 @@ void DadaMbimBridgeDeliverWms(DADA_MBIM_BRIDGE *b, dm_u32 src_node, dm_u32 src_p
     LeaveCriticalSection(&b->WmsLock);
 }
 
+void DadaMbimBridgeDeliverVoice(DADA_MBIM_BRIDGE *b, dm_u32 src_node, dm_u32 src_port, const dm_u8 *data, dm_u32 len) {
+    if (!b || !b->Started || !data || len == 0u || len > 2048u) return;
+    EnterCriticalSection(&b->VoiceLock);
+    dm_u32 next = (b->VoiceHead + 1u) % DADA_MBIM_QRTR_Q_SLOTS;
+    if (next != b->VoiceTail) {
+        DADA_MBIM_QRTR_SLOT *slot = &b->VoiceQ[b->VoiceHead];
+        slot->SrcNode = src_node;
+        slot->SrcPort = src_port;
+        slot->Len = len;
+        memcpy(slot->Data, data, len);
+        b->VoiceHead = next;
+        SetEvent(b->VoiceRxEvent);
+    }
+    LeaveCriticalSection(&b->VoiceLock);
+}
+
 static int find_qmi_server(DADA_MBIM_BRIDGE *b, dm_u32 svc, dm_u32 *node_out, dm_u32 *port_out) {
     static DADA_MODEM_SNAPSHOT snap;
     HANDLE h = (b->ModemTxDev != INVALID_HANDLE_VALUE) ? b->ModemTxDev : b->ModemDev;
     DWORD ret = 0;
+    int found = 0;
+    EnterCriticalSection(&b->StateLock);
     memset(&snap, 0, sizeof(snap));
-    if (!DeviceIoControl(h, DADA_MODEM_SNAPSHOT_IOCTL, NULL, 0, &snap, sizeof(snap), &ret, NULL)) {
-        return 0;
-    }
-    dm_u32 cap = (dm_u32)(sizeof(snap.Servers) / sizeof(snap.Servers[0]));
-    for (dm_u32 i = 0; i < snap.ServerCount && i < cap; i++) {
-        if (snap.Servers[i].Service == svc && snap.Servers[i].Node != DADA_QRTR_LOCAL_NODE) {
-            *node_out = snap.Servers[i].Node;
-            *port_out = snap.Servers[i].Port;
-            return 1;
+    if (DeviceIoControl(h, DADA_MODEM_SNAPSHOT_IOCTL, NULL, 0, &snap, sizeof(snap), &ret, NULL)) {
+        dm_u32 cap = (dm_u32)(sizeof(snap.Servers) / sizeof(snap.Servers[0]));
+        for (dm_u32 i = 0; i < snap.ServerCount && i < cap; i++) {
+            if (snap.Servers[i].Service == svc && snap.Servers[i].Node != DADA_QRTR_LOCAL_NODE) {
+                *node_out = snap.Servers[i].Node;
+                *port_out = snap.Servers[i].Port;
+                found = 1;
+                break;
+            }
         }
     }
-    return 0;
+    LeaveCriticalSection(&b->StateLock);
+    return found;
 }
 
 static int mbim_qmi_transact_to(DADA_MBIM_BRIDGE *b, dm_u32 svc, dm_u16 msg_id,
@@ -601,9 +622,256 @@ static void wms_sync_storage(DADA_MBIM_BRIDGE *b, dm_u8 storage_type) {
     }
 }
 
+static void build_phone_state_snapshot(DADA_MBIM_BRIDGE *b, DADA_PHONE_STATE_SNAPSHOT *out) {
+    memset(out, 0, sizeof(*out));
+    EnterCriticalSection(&b->StateLock);
+    out->ActiveSlot = (dm_u8)(b->State.ActiveSlot < 2u ? b->State.ActiveSlot : 0u);
+    out->VoiceReady = b->VoiceInitialized ? 1u : 0u;
+    out->SmsReady = b->State.SmsReady ? 1u : 0u;
+    mb_strcpy(out->AudioRoute, sizeof(out->AudioRoute), b->AudioRoute[0] ? b->AudioRoute : "earpiece");
+    out->AudioMute = b->AudioMute;
+
+    const char *rat = "NoService";
+    if (b->State.DataClass & DADA_MBIM_DC_5G) rat = "5G";
+    else if (b->State.DataClass & DADA_MBIM_DC_LTE) rat = "LTE";
+    else if (b->State.RegisterState == DADA_MBIM_REG_HOME || b->State.RegisterState == DADA_MBIM_REG_ROAMING) rat = "Cellular";
+
+    dm_u32 pct = 0u;
+    if (b->State.Rssi <= 31u) pct = (b->State.Rssi * 100u) / 31u;
+
+    for (dm_u32 i = 0; i < DADA_PHONE_MAX_SIMS; i++) {
+        DADA_PHONE_SIM_SNAPSHOT *s = &out->Sims[i];
+        s->Slot = (dm_u8)i;
+        s->Active = (i == out->ActiveSlot) ? 1u : 0u;
+        s->Present = (b->State.SlotStates[i] != DADA_MBIM_SLOT_OFF_EMPTY) ? 1u : 0u;
+        if (s->Active) {
+            s->Ready = (b->State.ReadyState == DADA_MBIM_READY_INITIALIZED) ? 1u : 0u;
+            mb_strcpy(s->Iccid, sizeof(s->Iccid), b->State.SimIccId);
+            mb_strcpy(s->Imsi, sizeof(s->Imsi), b->State.SubscriberId);
+            mb_strcpy(s->Plmn, sizeof(s->Plmn), b->State.ProviderId);
+            mb_strcpy(s->Carrier, sizeof(s->Carrier), b->State.ProviderName);
+            mb_strcpy(s->Rat, sizeof(s->Rat), rat);
+            s->SignalPct = pct;
+            s->RsrpDbm = b->State.RsrpDbm;
+            s->ImsReg = (dm_u8)(b->LastImsReg >= 0 ? b->LastImsReg : 0);
+            s->ImsSms = (dm_u8)b->LastImsSms;
+            s->ImsVoip = (dm_u8)b->LastImsVoip;
+            mb_strcpy(s->Smsc, sizeof(s->Smsc), b->State.SmsScAddress);
+        } else {
+            mb_strcpy(s->Carrier, sizeof(s->Carrier), s->Present ? "Standby SIM" : "");
+            mb_strcpy(s->Rat, sizeof(s->Rat), s->Present ? "Standby" : "Absent");
+        }
+    }
+
+    out->CallCount = b->CurrentCalls.Count <= DADA_VOICE_MAX_CALLS ? b->CurrentCalls.Count : DADA_VOICE_MAX_CALLS;
+    for (dm_u32 i = 0; i < out->CallCount; i++) {
+        out->CallSlot[i] = out->ActiveSlot;
+        out->Calls[i] = b->CurrentCalls.Calls[i];
+    }
+    LeaveCriticalSection(&b->StateLock);
+}
+
+static void broadcast_phone_state(DADA_MBIM_BRIDGE *b) {
+    if (!b || !b->PhoneIpc.Started) return;
+    static DADA_PHONE_STATE_SNAPSHOT snap;
+    static char jbuf[4096];
+    EnterCriticalSection(&b->StateLock);
+    /* Re-use build_phone_state_snapshot safely outside or via recursive CS (Win32 CS is recursive) */
+    build_phone_state_snapshot(b, &snap);
+    dm_u32 jlen = DadaPhoneFormatState(jbuf, sizeof(jbuf), 1, 0u, &snap);
+    LeaveCriticalSection(&b->StateLock);
+    if (jlen > 0u) DadaPhoneIpcBroadcast(&b->PhoneIpc, jbuf, jlen);
+}
+
+static void broadcast_phone_sms(DADA_MBIM_BRIDGE *b, const DADA_SMS_DECODED *dec, dm_u8 on_ims) {
+    if (!b || !b->PhoneIpc.Started || !dec) return;
+    static char jbuf[2048];
+    dm_u8 slot = 0u;
+    char iccid[32];
+    EnterCriticalSection(&b->StateLock);
+    slot = (dm_u8)(b->State.ActiveSlot < 2u ? b->State.ActiveSlot : 0u);
+    mb_strcpy(iccid, sizeof(iccid), b->State.SimIccId);
+    dm_u32 jlen = DadaPhoneFormatSmsEvent(jbuf, sizeof(jbuf), slot, iccid,
+                                          dec->Sender, dec->Text, dec->Timestamp,
+                                          on_ims ? 1 : 0, dec->ConcatRef, dec->ConcatSeq, dec->ConcatTotal);
+    LeaveCriticalSection(&b->StateLock);
+    if (jlen > 0u) DadaPhoneIpcBroadcast(&b->PhoneIpc, jbuf, jlen);
+}
+
+/* ==================== QMI_VOICE (svc 9, port 0x402B) ==================== */
+
+static void voice_stash_indication(DADA_MBIM_BRIDGE *b, const DADA_MBIM_QRTR_SLOT *item) {
+    dm_u32 next = (b->VoiceIndHead + 1u) % DADA_MBIM_WMS_IND_SLOTS;
+    if (next != b->VoiceIndTail) {
+        b->VoiceIndQ[b->VoiceIndHead] = *item;
+        b->VoiceIndHead = next;
+    }
+}
+
+/* Caller must hold b->VoiceOpLock */
+static int voice_qmi_transact_to(DADA_MBIM_BRIDGE *b, dm_u16 msg_id,
+                                 const dm_u8 *req_qmi, dm_u32 req_len, dm_u16 txn_id,
+                                 dm_u8 *resp_out, dm_u32 resp_cap, dm_u32 *resp_len_out,
+                                 DWORD timeout_ms) {
+    dm_u32 node = 0, port = 0;
+    if (!find_qmi_server(b, DADA_QMI_SVC_VOICE, &node, &port)) return 0;
+
+    static dm_u8 qrtr[1024];
+    dm_u32 qlen = DadaQrtrPackV1(qrtr, sizeof(qrtr), DADA_QRTR_TYPE_DATA,
+                                 DADA_QRTR_LOCAL_NODE, DADA_MODEM_PORT_VOICE_CLI,
+                                 node, port, req_qmi, req_len);
+    if (!qlen) return 0;
+
+    HANDLE h = (b->ModemTxDev != INVALID_HANDLE_VALUE) ? b->ModemTxDev : b->ModemDev;
+    DWORD tx_ret = 0;
+    if (!DeviceIoControl(h, DADA_MODEM_QRTR_TX_IOCTL, qrtr, qlen, NULL, 0, &tx_ret, NULL)) {
+        return 0;
+    }
+
+    DWORD deadline = GetTickCount() + timeout_ms;
+    while (WaitForSingleObject(b->StopEvent, 0) != WAIT_OBJECT_0) {
+        static DADA_MBIM_QRTR_SLOT item;
+        int got = 0;
+        EnterCriticalSection(&b->VoiceLock);
+        if (b->VoiceTail != b->VoiceHead) {
+            item = b->VoiceQ[b->VoiceTail];
+            b->VoiceTail = (b->VoiceTail + 1u) % DADA_MBIM_QRTR_Q_SLOTS;
+            got = 1;
+        }
+        LeaveCriticalSection(&b->VoiceLock);
+
+        if (got) {
+            DADA_QMI_MSG q;
+            if (DadaQmiDecode(item.Data, item.Len, &q)) {
+                if (q.Flags == DADA_QMI_RESPONSE && q.TxnId == txn_id && q.MsgId == msg_id) {
+                    dm_u32 n = item.Len <= resp_cap ? item.Len : resp_cap;
+                    memcpy(resp_out, item.Data, n);
+                    if (resp_len_out) *resp_len_out = n;
+                    return 1;
+                }
+                if (q.Flags == DADA_QMI_INDICATION) {
+                    voice_stash_indication(b, &item);
+                }
+            }
+            continue;
+        }
+
+        DWORD now = GetTickCount();
+        if ((int)(deadline - now) <= 0) break;
+        DWORD rem = deadline - now;
+        if (rem > 50u) rem = 50u;
+        WaitForSingleObject(b->VoiceRxEvent, rem);
+    }
+    return 0;
+}
+
+static void handle_voice_indication_packet(DADA_MBIM_BRIDGE *b, const dm_u8 *data, dm_u32 len) {
+    static DADA_VOICE_ALL_CALLS calls;
+    if (!DadaVoiceDecodeAllCallStatus(data, len, &calls)) return;
+
+    dm_u8 slot = 0u;
+    EnterCriticalSection(&b->StateLock);
+    b->CurrentCalls = calls;
+    slot = (dm_u8)(b->State.ActiveSlot < 2u ? b->State.ActiveSlot : 0u);
+    LeaveCriticalSection(&b->StateLock);
+
+    MBLOG lb = { { 0 }, 0 };
+    ml_str(&lb, "VOICE_CALL_STATUS cnt="); ml_u32(&lb, calls.Count);
+    for (dm_u32 i = 0; i < calls.Count && i < 2u; i++) {
+        ml_str(&lb, " [#"); ml_u32(&lb, calls.Calls[i].CallId);
+        ml_str(&lb, " "); ml_str(&lb, DadaVoiceStateName(calls.Calls[i].State));
+        ml_str(&lb, " "); ml_str(&lb, DadaVoiceDirectionName(calls.Calls[i].Direction));
+        ml_str(&lb, " "); ml_str(&lb, DadaVoiceModeName(calls.Calls[i].Mode));
+        if (calls.Calls[i].Number[0]) { ml_str(&lb, " "); ml_str(&lb, calls.Calls[i].Number); }
+        if (calls.Calls[i].EndReason) { ml_str(&lb, " end="); ml_u32(&lb, calls.Calls[i].EndReason); }
+        ml_str(&lb, "]");
+    }
+    mb_log(b, lb.Buf);
+
+    if (b->PhoneIpc.Started) {
+        static char jbuf[2048];
+        dm_u32 jlen = DadaPhoneFormatCallEvent(jbuf, sizeof(jbuf), slot, calls.Calls, calls.Count);
+        if (jlen > 0u) DadaPhoneIpcBroadcast(&b->PhoneIpc, jbuf, jlen);
+    }
+}
+
+static void drain_voice_indications(DADA_MBIM_BRIDGE *b) {
+    EnterCriticalSection(&b->VoiceOpLock);
+    while (b->VoiceIndTail != b->VoiceIndHead) {
+        static DADA_MBIM_QRTR_SLOT stashed;
+        stashed = b->VoiceIndQ[b->VoiceIndTail];
+        b->VoiceIndTail = (b->VoiceIndTail + 1u) % DADA_MBIM_WMS_IND_SLOTS;
+        handle_voice_indication_packet(b, stashed.Data, stashed.Len);
+    }
+    for (;;) {
+        static DADA_MBIM_QRTR_SLOT item;
+        int got = 0;
+        EnterCriticalSection(&b->VoiceLock);
+        if (b->VoiceTail != b->VoiceHead) {
+            item = b->VoiceQ[b->VoiceTail];
+            b->VoiceTail = (b->VoiceTail + 1u) % DADA_MBIM_QRTR_Q_SLOTS;
+            got = 1;
+        }
+        LeaveCriticalSection(&b->VoiceLock);
+        if (!got) break;
+        handle_voice_indication_packet(b, item.Data, item.Len);
+    }
+    LeaveCriticalSection(&b->VoiceOpLock);
+}
+
+static void ensure_voice_initialized(DADA_MBIM_BRIDGE *b) {
+    if (b->VoiceInitialized) return;
+    if (b->State.ReadyState != DADA_MBIM_READY_INITIALIZED) return;
+
+    EnterCriticalSection(&b->VoiceOpLock);
+    if (b->VoiceInitialized) { LeaveCriticalSection(&b->VoiceOpLock); return; }
+
+    static dm_u8 req[128], resp[512];
+    dm_u32 rlen = 0;
+    dm_u16 txn;
+
+    /* 1. Optional BIND_SUBSCRIPTION (ignore if firmware auto-binds primary) */
+    dm_u8 sub = (dm_u8)(b->State.ActiveSlot < 2u ? b->State.ActiveSlot : 0u);
+    txn = ++b->NextVoiceTxn;
+    dm_u32 n = DadaVoiceBuildBindSub(req, sizeof(req), txn, sub);
+    int bind_ok = voice_qmi_transact_to(b, DADA_VOICE_BIND_SUBSCRIPTION, req, n, txn, resp, sizeof(resp), &rlen, 1200u);
+
+    /* 2. INDICATION_REGISTER (0x0003) */
+    txn = ++b->NextVoiceTxn;
+    n = DadaVoiceBuildIndRegister(req, sizeof(req), txn);
+    int ind_ok = voice_qmi_transact_to(b, DADA_VOICE_IND_REGISTER, req, n, txn, resp, sizeof(resp), &rlen, 1500u);
+
+    /* 3. GET_ALL_CALL_INFO (0x002F) to sync any existing call */
+    txn = ++b->NextVoiceTxn;
+    n = DadaVoiceBuildGetAllCallInfo(req, sizeof(req), txn);
+    int info_ok = voice_qmi_transact_to(b, DADA_VOICE_GET_ALL_CALL_INFO, req, n, txn, resp, sizeof(resp), &rlen, 1500u);
+    if (info_ok) {
+        static DADA_VOICE_ALL_CALLS calls;
+        if (DadaVoiceDecodeAllCallStatus(resp, rlen, &calls) && calls.QmiResult == 0u) {
+            EnterCriticalSection(&b->StateLock);
+            b->CurrentCalls = calls;
+            LeaveCriticalSection(&b->StateLock);
+        }
+    }
+
+    if (ind_ok || info_ok) {
+        b->VoiceInitialized = 1;
+        MBLOG lb = { { 0 }, 0 };
+        ml_str(&lb, "VOICE_INIT ok=1 bind="); ml_u32(&lb, (dm_u32)bind_ok);
+        ml_str(&lb, " ind="); ml_u32(&lb, (dm_u32)ind_ok);
+        ml_str(&lb, " info="); ml_u32(&lb, (dm_u32)info_ok);
+        mb_log(b, lb.Buf);
+    }
+    LeaveCriticalSection(&b->VoiceOpLock);
+    if (b->VoiceInitialized) broadcast_phone_state(b);
+}
+
 static void ensure_wms_initialized(DADA_MBIM_BRIDGE *b) {
     if (b->WmsInitialized) return;
     if (b->State.ReadyState != DADA_MBIM_READY_INITIALIZED) return;
+
+    EnterCriticalSection(&b->WmsOpLock);
+    if (b->WmsInitialized) { LeaveCriticalSection(&b->WmsOpLock); return; }
 
     static dm_u8 req[128], resp[512];
     dm_u32 rlen = 0;
@@ -614,6 +882,7 @@ static void ensure_wms_initialized(DADA_MBIM_BRIDGE *b) {
     dm_u8 sub = (dm_u8)(b->State.ActiveSlot < 2u ? b->State.ActiveSlot : 0u);
     dm_u32 n = DadaWmsBuildBindSub(req, sizeof(req), txn, sub);
     if (!wms_qmi_transact_to(b, DADA_QMI_SVC_WMS, DADA_WMS_BIND_SUBSCRIPTION, req, n, txn, resp, sizeof(resp), &rlen, 2000u)) {
+        LeaveCriticalSection(&b->WmsOpLock);
         return;
     }
 
@@ -638,11 +907,18 @@ static void ensure_wms_initialized(DADA_MBIM_BRIDGE *b) {
 
     b->WmsInitialized = 1;
     b->State.SmsReady = 1u;
+    LeaveCriticalSection(&b->WmsOpLock);
+
+    /* Push SMS_CONFIG ready indication to WwanSvc so netsh/IMbnSms sees SmsStorageInitialized */
+    static dm_u8 cfg_ind[256];
+    dm_u32 ilen = DadaMbimBuildIndSmsConfig(&b->State, cfg_ind, sizeof(cfg_ind));
+    if (ilen) wwan_send_mbim(b, cfg_ind, ilen);
 
     MBLOG lb = { { 0 }, 0 };
     ml_str(&lb, "WMS_INIT ok=1 evOk="); ml_u32(&lb, (dm_u32)ev_ok);
     ml_str(&lb, " smsc="); ml_str(&lb, b->State.SmsScAddress[0] ? b->State.SmsScAddress : "none");
     mb_log(b, lb.Buf);
+    broadcast_phone_state(b);
 }
 
 static void poll_imsa_status(DADA_MBIM_BRIDGE *b) {
@@ -650,6 +926,7 @@ static void poll_imsa_status(DADA_MBIM_BRIDGE *b) {
         b->State.RegisterState != DADA_MBIM_REG_ROAMING) {
         return;
     }
+    EnterCriticalSection(&b->WmsOpLock);
     static dm_u8 req[64], resp[512];
     dm_u32 rlen = 0;
     dm_u16 txn;
@@ -659,6 +936,7 @@ static void poll_imsa_status(DADA_MBIM_BRIDGE *b) {
         if (wms_qmi_transact_to(b, DADA_QMI_SVC_IMSA, DADA_IMSA_BIND_SUBSCRIPTION, req, n, txn, resp, sizeof(resp), &rlen, 1500u)) {
             b->ImsaBound = 1;
         } else {
+            LeaveCriticalSection(&b->WmsOpLock);
             return;
         }
     }
@@ -668,6 +946,7 @@ static void poll_imsa_status(DADA_MBIM_BRIDGE *b) {
     memset(&reg, 0, sizeof(reg));
     if (!wms_qmi_transact_to(b, DADA_QMI_SVC_IMSA, DADA_IMSA_GET_REG_STATUS, req, n, txn, resp, sizeof(resp), &rlen, 1500u) ||
         !DadaImsaDecodeRegStatus(resp, rlen, &reg)) {
+        LeaveCriticalSection(&b->WmsOpLock);
         return;
     }
     int rval = reg.HasRegStatus ? (int)reg.RegStatus : (reg.HasLegacyReg ? (int)reg.LegacyReg : -1);
@@ -679,6 +958,7 @@ static void poll_imsa_status(DADA_MBIM_BRIDGE *b) {
     if (wms_qmi_transact_to(b, DADA_QMI_SVC_IMSA, DADA_IMSA_GET_SERVICES_STATUS, req, n, txn, resp, sizeof(resp), &rlen, 1500u)) {
         (void)DadaImsaDecodeServices(resp, rlen, &svc);
     }
+    LeaveCriticalSection(&b->WmsOpLock);
 
     if (rval != b->LastImsReg || svc.SmsStatus != b->LastImsSms || svc.VoipStatus != b->LastImsVoip) {
         b->LastImsReg = rval;
@@ -690,6 +970,7 @@ static void poll_imsa_status(DADA_MBIM_BRIDGE *b) {
         ml_str(&lb, " sms="); ml_u32(&lb, svc.SmsStatus);
         ml_str(&lb, " voip="); ml_u32(&lb, svc.VoipStatus);
         mb_log(b, lb.Buf);
+        broadcast_phone_state(b);
     }
 }
 
@@ -719,6 +1000,7 @@ static void handle_wms_indication_packet(DADA_MBIM_BRIDGE *b, const dm_u8 *data,
         int dec_ok = DadaSmsDecodeDeliverPdu(norm_pdu, norm_len, &dec);
         if (dec_ok) {
             append_sms_inbox_file(&dec, idx, ev.SmsOnIms);
+            broadcast_phone_sms(b, &dec, ev.SmsOnIms);
         }
         MBLOG lb = { { 0 }, 0 };
         ml_str(&lb, "SMS_RX_MT_ROUTE idx="); ml_u32(&lb, idx);
@@ -754,6 +1036,7 @@ static void handle_wms_indication_packet(DADA_MBIM_BRIDGE *b, const dm_u8 *data,
                 int dec_ok = DadaSmsDecodeDeliverPdu(norm_pdu, norm_len, &dec);
                 if (dec_ok) {
                     append_sms_inbox_file(&dec, idx, ev.SmsOnIms);
+                    broadcast_phone_sms(b, &dec, ev.SmsOnIms);
                 }
                 MBLOG lb = { { 0 }, 0 };
                 ml_str(&lb, "SMS_RX_MT_STORED idx="); ml_u32(&lb, idx);
@@ -773,6 +1056,7 @@ static void handle_wms_indication_packet(DADA_MBIM_BRIDGE *b, const dm_u8 *data,
 }
 
 static void drain_wms_indications(DADA_MBIM_BRIDGE *b) {
+    EnterCriticalSection(&b->WmsOpLock);
     /* 1. Drain any indications stashed during synchronous WMS transactions */
     while (b->WmsIndTail != b->WmsIndHead) {
         static DADA_MBIM_QRTR_SLOT stashed;
@@ -794,6 +1078,7 @@ static void drain_wms_indications(DADA_MBIM_BRIDGE *b) {
         if (!got) break;
         handle_wms_indication_packet(b, item.Data, item.Len);
     }
+    LeaveCriticalSection(&b->WmsOpLock);
 }
 
 /* ==================== MBIM Action Callbacks ==================== */
@@ -979,17 +1264,19 @@ static int mbim_op_sms_send(void *ctx, const dm_u8 *pdu, dm_u16 pdu_len, dm_u32 
     DADA_MBIM_BRIDGE *b = (DADA_MBIM_BRIDGE *)ctx;
     (void)st;
     ensure_wms_initialized(b);
+    EnterCriticalSection(&b->WmsOpLock);
     static dm_u8 req[256], resp[256];
     dm_u32 rlen = 0;
     dm_u16 txn = ++b->NextWmsTxn;
     dm_u32 n = DadaWmsBuildRawSend(req, sizeof(req), txn, pdu, pdu_len);
-    if (!n) return 0;
+    if (!n) { LeaveCriticalSection(&b->WmsOpLock); return 0; }
     DADA_WMS_SEND_RESP sr;
     memset(&sr, 0, sizeof(sr));
     int tx_ok = wms_qmi_transact_to(b, DADA_QMI_SVC_WMS, DADA_WMS_RAW_SEND, req, n, txn, resp, sizeof(resp), &rlen, 15000u);
     int dec_ok = tx_ok ? DadaWmsDecodeRawSend(resp, rlen, &sr) : 0;
     int ok = (dec_ok && sr.QmiResult == 0u) ? 1 : 0;
     if (ok && msg_ref_out) *msg_ref_out = sr.MessageId;
+    LeaveCriticalSection(&b->WmsOpLock);
 
     MBLOG lb = { { 0 }, 0 };
     ml_str(&lb, "MBIM_SMS_SEND ok="); ml_u32(&lb, (dm_u32)ok);
@@ -1005,6 +1292,7 @@ static int mbim_op_sms_send(void *ctx, const dm_u8 *pdu, dm_u16 pdu_len, dm_u32 
 
 static int mbim_op_sms_delete(void *ctx, dm_u32 flag, dm_u32 index, DADA_MBIM_STATE *st) {
     DADA_MBIM_BRIDGE *b = (DADA_MBIM_BRIDGE *)ctx;
+    EnterCriticalSection(&b->WmsOpLock);
     static dm_u8 req[64], resp[128];
     dm_u32 rlen = 0;
     for (dm_u32 i = 0; i < DADA_MBIM_SMS_MAX_SLOTS; i++) {
@@ -1026,6 +1314,7 @@ static int mbim_op_sms_delete(void *ctx, dm_u32 flag, dm_u32 index, DADA_MBIM_ST
         }
     }
     DadaMbimSmsStoreDeleteLocal(st, flag, index);
+    LeaveCriticalSection(&b->WmsOpLock);
     return 1;
 }
 
@@ -1034,6 +1323,220 @@ static int mbim_op_sms_set_config(void *ctx, const char *sc_addr, DADA_MBIM_STAT
     (void)sc_addr;
     (void)st;
     return 1;
+}
+
+/* ==================== Phone IPC Command Handler (\\.\pipe\DadaPhone) ==================== */
+
+static int is_emergency_number(const char *s) {
+    if (!s) return 0;
+    static const char *const kEmerg[] = { "110", "112", "119", "120", "122", "911" };
+    for (dm_u32 i = 0; i < 6u; i++) {
+        const char *a = s, *b = kEmerg[i];
+        while (*a && *b && *a == *b) { a++; b++; }
+        if (*a == '\0' && *b == '\0') return 1;
+    }
+    return 0;
+}
+
+static dm_u32 phone_ipc_on_req(void *ctx, const DADA_PHONE_REQ *req, char *resp_out, dm_u32 resp_cap) {
+    DADA_MBIM_BRIDGE *b = (DADA_MBIM_BRIDGE *)ctx;
+    if (!b || !req) return 0u;
+
+    if (req->Cmd == DADA_PHONE_CMD_PING) {
+        return DadaPhoneFormatResp(resp_out, resp_cap, req->Id, 1, NULL, 0u, 0u, 0u);
+    }
+
+    if (req->Cmd == DADA_PHONE_CMD_GET_STATE) {
+        DADA_PHONE_STATE_SNAPSHOT *snap = (DADA_PHONE_STATE_SNAPSHOT *)VirtualAlloc(
+            NULL, sizeof(*snap), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!snap) return DadaPhoneFormatResp(resp_out, resp_cap, req->Id, 0, "oom", 0u, 0u, 0u);
+        build_phone_state_snapshot(b, snap);
+        dm_u32 n = DadaPhoneFormatState(resp_out, resp_cap, 0, req->Id, snap);
+        VirtualFree(snap, 0, MEM_RELEASE);
+        return n;
+    }
+
+    if (req->Cmd == DADA_PHONE_CMD_SET_AUDIO) {
+        EnterCriticalSection(&b->StateLock);
+        if (req->Route[0]) mb_strcpy(b->AudioRoute, sizeof(b->AudioRoute), req->Route);
+        if (req->HasMute) b->AudioMute = req->Mute ? 1u : 0u;
+        LeaveCriticalSection(&b->StateLock);
+        broadcast_phone_state(b);
+        return DadaPhoneFormatResp(resp_out, resp_cap, req->Id, 1, NULL, 0u, 0u, 0u);
+    }
+
+    if (req->Cmd == DADA_PHONE_CMD_DIAL) {
+        if (!req->Number[0]) return DadaPhoneFormatResp(resp_out, resp_cap, req->Id, 0, "empty_number", 0u, 0u, 0u);
+        ensure_voice_initialized(b);
+        EnterCriticalSection(&b->VoiceOpLock);
+        static dm_u8 qreq[128], qresp[256];
+        dm_u32 rlen = 0;
+        dm_u16 txn = ++b->NextVoiceTxn;
+        dm_u8 ctype = is_emergency_number(req->Number) ? DADA_VOICE_TYPE_EMERGENCY : 0xFFu;
+        dm_u32 n = DadaVoiceBuildDialCall(qreq, sizeof(qreq), txn, req->Number, ctype);
+        DADA_VOICE_CALL_RESP vr;
+        memset(&vr, 0, sizeof(vr));
+        int ok = 0;
+        if (n && voice_qmi_transact_to(b, DADA_VOICE_DIAL_CALL, qreq, n, txn, qresp, sizeof(qresp), &rlen, 5000u) &&
+            DadaVoiceDecodeCallResp(qresp, rlen, DADA_VOICE_DIAL_CALL, &vr) && vr.QmiResult == 0u) {
+            ok = 1;
+        }
+        LeaveCriticalSection(&b->VoiceOpLock);
+
+        MBLOG lb = { { 0 }, 0 };
+        ml_str(&lb, "PHONE_DIAL slot="); ml_u32(&lb, req->Slot);
+        ml_str(&lb, " num="); ml_str(&lb, req->Number);
+        ml_str(&lb, " ok="); ml_u32(&lb, (dm_u32)ok);
+        ml_str(&lb, " cid="); ml_u32(&lb, vr.CallId);
+        ml_str(&lb, " qErr="); ml_u32(&lb, vr.QmiError);
+        mb_log(b, lb.Buf);
+        return DadaPhoneFormatResp(resp_out, resp_cap, req->Id, ok, ok ? NULL : "dial_failed", vr.CallId, 0u, 0u);
+    }
+
+    if (req->Cmd == DADA_PHONE_CMD_ANSWER) {
+        dm_u8 cid = req->CallId;
+        if (cid == 0u) {
+            EnterCriticalSection(&b->StateLock);
+            for (dm_u32 i = 0; i < b->CurrentCalls.Count; i++) {
+                dm_u8 st = b->CurrentCalls.Calls[i].State;
+                if (st == DADA_VOICE_STATE_INCOMING || st == DADA_VOICE_STATE_WAITING || st == DADA_VOICE_STATE_SETUP) {
+                    cid = b->CurrentCalls.Calls[i].CallId;
+                    break;
+                }
+            }
+            LeaveCriticalSection(&b->StateLock);
+        }
+        if (cid == 0u) return DadaPhoneFormatResp(resp_out, resp_cap, req->Id, 0, "no_incoming_call", 0u, 0u, 0u);
+        EnterCriticalSection(&b->VoiceOpLock);
+        static dm_u8 qreq[64], qresp[256];
+        dm_u32 rlen = 0;
+        dm_u16 txn = ++b->NextVoiceTxn;
+        dm_u32 n = DadaVoiceBuildAnswerCall(qreq, sizeof(qreq), txn, cid);
+        DADA_VOICE_CALL_RESP vr;
+        memset(&vr, 0, sizeof(vr));
+        int ok = (n && voice_qmi_transact_to(b, DADA_VOICE_ANSWER_CALL, qreq, n, txn, qresp, sizeof(qresp), &rlen, 4000u) &&
+                  DadaVoiceDecodeCallResp(qresp, rlen, DADA_VOICE_ANSWER_CALL, &vr) && vr.QmiResult == 0u) ? 1 : 0;
+        LeaveCriticalSection(&b->VoiceOpLock);
+
+        MBLOG lb = { { 0 }, 0 };
+        ml_str(&lb, "PHONE_ANSWER cid="); ml_u32(&lb, cid);
+        ml_str(&lb, " ok="); ml_u32(&lb, (dm_u32)ok);
+        ml_str(&lb, " qErr="); ml_u32(&lb, vr.QmiError);
+        mb_log(b, lb.Buf);
+        return DadaPhoneFormatResp(resp_out, resp_cap, req->Id, ok, ok ? NULL : "answer_failed", cid, 0u, 0u);
+    }
+
+    if (req->Cmd == DADA_PHONE_CMD_HANGUP) {
+        dm_u8 cid = req->CallId;
+        if (cid == 0u) {
+            EnterCriticalSection(&b->StateLock);
+            for (dm_u32 i = 0; i < b->CurrentCalls.Count; i++) {
+                if (b->CurrentCalls.Calls[i].State != DADA_VOICE_STATE_END) {
+                    cid = b->CurrentCalls.Calls[i].CallId;
+                    break;
+                }
+            }
+            LeaveCriticalSection(&b->StateLock);
+        }
+        if (cid == 0u) return DadaPhoneFormatResp(resp_out, resp_cap, req->Id, 0, "no_active_call", 0u, 0u, 0u);
+        EnterCriticalSection(&b->VoiceOpLock);
+        static dm_u8 qreq[64], qresp[256];
+        dm_u32 rlen = 0;
+        dm_u16 txn = ++b->NextVoiceTxn;
+        dm_u32 n = DadaVoiceBuildEndCall(qreq, sizeof(qreq), txn, cid);
+        DADA_VOICE_CALL_RESP vr;
+        memset(&vr, 0, sizeof(vr));
+        int ok = (n && voice_qmi_transact_to(b, DADA_VOICE_END_CALL, qreq, n, txn, qresp, sizeof(qresp), &rlen, 4000u) &&
+                  DadaVoiceDecodeCallResp(qresp, rlen, DADA_VOICE_END_CALL, &vr) && vr.QmiResult == 0u) ? 1 : 0;
+        LeaveCriticalSection(&b->VoiceOpLock);
+
+        MBLOG lb = { { 0 }, 0 };
+        ml_str(&lb, "PHONE_HANGUP cid="); ml_u32(&lb, cid);
+        ml_str(&lb, " ok="); ml_u32(&lb, (dm_u32)ok);
+        ml_str(&lb, " qErr="); ml_u32(&lb, vr.QmiError);
+        mb_log(b, lb.Buf);
+        return DadaPhoneFormatResp(resp_out, resp_cap, req->Id, ok, ok ? NULL : "hangup_failed", cid, 0u, 0u);
+    }
+
+    if (req->Cmd == DADA_PHONE_CMD_DTMF) {
+        dm_u8 cid = req->CallId;
+        if (cid == 0u) {
+            EnterCriticalSection(&b->StateLock);
+            if (b->CurrentCalls.Count > 0u) cid = b->CurrentCalls.Calls[0].CallId;
+            LeaveCriticalSection(&b->StateLock);
+        }
+        if (cid == 0u || !req->Text[0]) return DadaPhoneFormatResp(resp_out, resp_cap, req->Id, 0, "bad_dtmf", 0u, 0u, 0u);
+        EnterCriticalSection(&b->VoiceOpLock);
+        static dm_u8 qreq[96], qresp[256];
+        dm_u32 rlen = 0;
+        dm_u16 txn = ++b->NextVoiceTxn;
+        dm_u32 n = DadaVoiceBuildBurstDtmf(qreq, sizeof(qreq), txn, cid, req->Text);
+        DADA_VOICE_CALL_RESP vr;
+        memset(&vr, 0, sizeof(vr));
+        int ok = (n && voice_qmi_transact_to(b, DADA_VOICE_BURST_DTMF, qreq, n, txn, qresp, sizeof(qresp), &rlen, 3000u) &&
+                  DadaVoiceDecodeCallResp(qresp, rlen, DADA_VOICE_BURST_DTMF, &vr) && vr.QmiResult == 0u) ? 1 : 0;
+        LeaveCriticalSection(&b->VoiceOpLock);
+        return DadaPhoneFormatResp(resp_out, resp_cap, req->Id, ok, ok ? NULL : "dtmf_failed", cid, 0u, 0u);
+    }
+
+    if (req->Cmd == DADA_PHONE_CMD_REFRESH_CALLS) {
+        ensure_voice_initialized(b);
+        EnterCriticalSection(&b->VoiceOpLock);
+        static dm_u8 qreq[32], qresp[512];
+        dm_u32 rlen = 0;
+        dm_u16 txn = ++b->NextVoiceTxn;
+        dm_u32 n = DadaVoiceBuildGetAllCallInfo(qreq, sizeof(qreq), txn);
+        int ok = 0;
+        if (voice_qmi_transact_to(b, DADA_VOICE_GET_ALL_CALL_INFO, qreq, n, txn, qresp, sizeof(qresp), &rlen, 2500u)) {
+            static DADA_VOICE_ALL_CALLS calls;
+            if (DadaVoiceDecodeAllCallStatus(qresp, rlen, &calls) && calls.QmiResult == 0u) {
+                EnterCriticalSection(&b->StateLock);
+                b->CurrentCalls = calls;
+                LeaveCriticalSection(&b->StateLock);
+                ok = 1;
+            }
+        }
+        LeaveCriticalSection(&b->VoiceOpLock);
+        if (ok) broadcast_phone_state(b);
+        return DadaPhoneFormatResp(resp_out, resp_cap, req->Id, ok, ok ? NULL : "refresh_failed", 0u, 0u, 0u);
+    }
+
+    if (req->Cmd == DADA_PHONE_CMD_SEND_SMS) {
+        if (!req->Number[0] || !req->Text[0]) {
+            return DadaPhoneFormatResp(resp_out, resp_cap, req->Id, 0, "empty_sms", 0u, 0u, 0u);
+        }
+        ensure_wms_initialized(b);
+        dm_u8 (*pdus)[DADA_SMS_MAX_PDU_BYTES] = (dm_u8 (*)[DADA_SMS_MAX_PDU_BYTES])VirtualAlloc(
+            NULL, 8u * DADA_SMS_MAX_PDU_BYTES, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!pdus) return DadaPhoneFormatResp(resp_out, resp_cap, req->Id, 0, "oom", 0u, 0u, 0u);
+        dm_u16 lens[8];
+        dm_u32 parts = 0;
+        dm_u8 ref = ++b->NextSmsConcatRef;
+        if (ref == 0u) ref = ++b->NextSmsConcatRef;
+        int enc_ok = DadaSmsEncodeSubmitMultipart(req->Number, req->Text, ref, pdus, lens, 8u, &parts);
+        int all_ok = enc_ok && parts > 0u;
+        dm_u32 last_msg_id = 0u;
+        for (dm_u32 i = 0; all_ok && i < parts; i++) {
+            dm_u32 mid = 0u;
+            if (!mbim_op_sms_send(b, pdus[i], lens[i], &mid, &b->State)) {
+                all_ok = 0;
+                break;
+            }
+            last_msg_id = mid;
+        }
+        VirtualFree(pdus, 0, MEM_RELEASE);
+        return DadaPhoneFormatResp(resp_out, resp_cap, req->Id, all_ok,
+                                   all_ok ? NULL : (enc_ok ? "sms_send_failed" : "sms_encode_failed"),
+                                   0u, last_msg_id, parts);
+    }
+
+    if (req->Cmd == DADA_PHONE_CMD_SWITCH_SLOT) {
+        int ok = mbim_op_switch_slot(b, req->Slot, &b->State);
+        if (ok) broadcast_phone_state(b);
+        return DadaPhoneFormatResp(resp_out, resp_cap, req->Id, ok, ok ? NULL : "switch_slot_failed", 0u, 0u, 0u);
+    }
+
+    return DadaPhoneFormatResp(resp_out, resp_cap, req->Id, 0, "unknown_cmd", 0u, 0u, 0u);
 }
 
 static DWORD WINAPI wwansvc_refresh_thread(LPVOID param) {
@@ -1117,6 +1620,7 @@ static DWORD WINAPI mbim_thread_fn(LPVOID param) {
             refresh_modem_identity(b);
             refresh_dynamic_state(b, 0);
             ensure_wms_initialized(b);
+            ensure_voice_initialized(b);
             poll_imsa_status(b);
             b->StateInitialized = 1;
             maybe_refresh_wwansvc_after_fallback(b);
@@ -1128,11 +1632,13 @@ static DWORD WINAPI mbim_thread_fn(LPVOID param) {
             if ((ilen = DadaMbimBuildIndRegisterState(&b->State, rsp_buf, sizeof(rsp_buf))) > 0u) wwan_send_mbim(b, rsp_buf, ilen);
             if ((ilen = DadaMbimBuildIndPacketService(&b->State, rsp_buf, sizeof(rsp_buf))) > 0u) wwan_send_mbim(b, rsp_buf, ilen);
             if ((ilen = DadaMbimBuildIndSignalState(&b->State, rsp_buf, sizeof(rsp_buf))) > 0u) wwan_send_mbim(b, rsp_buf, ilen);
+            if (b->State.SmsReady && (ilen = DadaMbimBuildIndSmsConfig(&b->State, rsp_buf, sizeof(rsp_buf))) > 0u) wwan_send_mbim(b, rsp_buf, ilen);
+            broadcast_phone_state(b);
         }
 
         DWORD last_poll = GetTickCount();
         while (WaitForSingleObject(b->StopEvent, 0) != WAIT_OBJECT_0 && b->WwanDev != INVALID_HANDLE_VALUE) {
-            DADA_WWAN_MBIM_WAIT_REQ wreq = { 200u, 0u };
+            DADA_WWAN_MBIM_WAIT_REQ wreq = { 50u, 0u };
             DWORD got = 0;
             BOOL ok = DeviceIoControl(b->WwanDev, DADA_WWAN_MBIM_RX_IOCTL,
                                       &wreq, sizeof(wreq), &rx_msg, sizeof(rx_msg), &got, NULL);
@@ -1196,8 +1702,9 @@ static DWORD WINAPI mbim_thread_fn(LPVOID param) {
                 }
             }
 
-            /* Always drain unsolicited WMS MT SMS indications promptly */
+            /* Always drain unsolicited WMS MT SMS & VOICE call-status indications promptly */
             drain_wms_indications(b);
+            drain_voice_indications(b);
 
             DWORD now = GetTickCount();
             if ((now - last_poll) >= 5000u) {
@@ -1207,6 +1714,7 @@ static DWORD WINAPI mbim_thread_fn(LPVOID param) {
                 }
                 refresh_dynamic_state(b, 1);
                 ensure_wms_initialized(b);
+                ensure_voice_initialized(b);
                 poll_imsa_status(b);
                 maybe_refresh_wwansvc_after_fallback(b);
             }
@@ -1243,13 +1751,21 @@ int DadaMbimBridgeStart(DADA_MBIM_BRIDGE *b, HANDLE modem_dev, HANDLE stop_event
     b->LogFn = log_fn;
     b->NextQmiTxn = 500u;
     b->NextWmsTxn = 900u;
+    b->NextVoiceTxn = 1300u;
     b->LastImsReg = -1;
+    mb_strcpy(b->AudioRoute, sizeof(b->AudioRoute), "earpiece");
     DadaMbimStateInit(&b->State);
     InitializeCriticalSection(&b->QrtrLock);
     b->QrtrRxEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
     InitializeCriticalSection(&b->WmsLock);
+    InitializeCriticalSection(&b->WmsOpLock);
     b->WmsRxEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
+    InitializeCriticalSection(&b->VoiceLock);
+    InitializeCriticalSection(&b->VoiceOpLock);
+    b->VoiceRxEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
+    InitializeCriticalSection(&b->StateLock);
     b->Started = 1;
+    (void)DadaPhoneIpcStart(&b->PhoneIpc, stop_event, phone_ipc_on_req, b, log_fn);
     b->Thread = CreateThread(NULL, 0, mbim_thread_fn, b, 0, NULL);
     return b->Thread != NULL ? 1 : 0;
 }
@@ -1257,8 +1773,10 @@ int DadaMbimBridgeStart(DADA_MBIM_BRIDGE *b, HANDLE modem_dev, HANDLE stop_event
 void DadaMbimBridgeStop(DADA_MBIM_BRIDGE *b) {
     if (!b || !b->Started) return;
     b->Started = 0;
+    DadaPhoneIpcStop(&b->PhoneIpc);
     if (b->QrtrRxEvent) SetEvent(b->QrtrRxEvent);
     if (b->WmsRxEvent) SetEvent(b->WmsRxEvent);
+    if (b->VoiceRxEvent) SetEvent(b->VoiceRxEvent);
     if (b->Thread) {
         WaitForSingleObject(b->Thread, 2500u);
         CloseHandle(b->Thread);
@@ -1272,6 +1790,14 @@ void DadaMbimBridgeStop(DADA_MBIM_BRIDGE *b) {
         CloseHandle(b->WmsRxEvent);
         b->WmsRxEvent = NULL;
     }
+    if (b->VoiceRxEvent) {
+        CloseHandle(b->VoiceRxEvent);
+        b->VoiceRxEvent = NULL;
+    }
     DeleteCriticalSection(&b->QrtrLock);
     DeleteCriticalSection(&b->WmsLock);
+    DeleteCriticalSection(&b->WmsOpLock);
+    DeleteCriticalSection(&b->VoiceLock);
+    DeleteCriticalSection(&b->VoiceOpLock);
+    DeleteCriticalSection(&b->StateLock);
 }
