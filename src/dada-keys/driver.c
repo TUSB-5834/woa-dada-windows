@@ -185,8 +185,13 @@ static VOID Poll(WDFTIMER timer) {
             (VOID)SendKeyHaptics(c, now_ms, 100u, 0u, DADA_HAPTICS_PLAY_SRC_KEYS);
         }
     }
-    if (c->online)
-        WdfTimerStart(timer, WDF_REL_TIMEOUT_IN_MS(10));
+    if (c->online) {
+        ULONG next_ms = (InterlockedCompareExchange(&c->display_on, 0, 0) ||
+                         c->core.raw || c->core.stable || c->core.candidate || c->feedback.volume)
+                            ? 10u
+                            : 30u;
+        WdfTimerStart(timer, WDF_REL_TIMEOUT_IN_MS(next_ms));
+    }
 }
 static VOID Snapshot(DK_CONTEXT *c, DK_SNAPSHOT *out) {
     *out = c->hardware;
@@ -264,6 +269,20 @@ static NTSTATUS Release(WDFDEVICE device, WDFCMRESLIST resources) {
     DkHardwareUnmap(DkContext(device));
     return STATUS_SUCCESS;
 }
+static const GUID kKeysDisplayStateGuid = {
+    0x6fe69556, 0x704a, 0x47a0, {0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47}};
+
+static NTSTATUS NTAPI DkDisplayPowerCallback(LPCGUID guid, PVOID value, ULONG len, PVOID ctx) {
+    DK_CONTEXT *c = (DK_CONTEXT *)ctx;
+    if (c && guid && value && len >= sizeof(ULONG) &&
+        RtlCompareMemory(guid, &kKeysDisplayStateGuid, sizeof(GUID)) == sizeof(GUID)) {
+        LONG on = (*(const ULONG *)value != 0u) ? 1 : 0;
+        if (InterlockedExchange(&c->display_on, on) != on && on && c->online)
+            WdfTimerStart(c->timer, WDF_REL_TIMEOUT_IN_MS(10));
+    }
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS Start(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
     UNREFERENCED_PARAMETER(previous);
     DK_CONTEXT *c = DkContext(device);
@@ -289,6 +308,11 @@ static NTSTATUS Start(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
         c->hardware.Version = 1;
     }
     Neutral(c);
+    c->display_on = 1;
+    if (!c->display_power) {
+        (VOID)PoRegisterPowerSettingCallback(NULL, &kKeysDisplayStateGuid, DkDisplayPowerCallback,
+                                             c, &c->display_power);
+    }
     WdfTimerStart(c->timer, WDF_REL_TIMEOUT_IN_MS(10));
     return STATUS_SUCCESS;
 }
@@ -299,6 +323,10 @@ static NTSTATUS Stop(WDFDEVICE device, WDF_POWER_DEVICE_STATE target) {
     KeAcquireSpinLock(&c->queue_lock, &irql);
     c->online = FALSE;
     KeReleaseSpinLock(&c->queue_lock, irql);
+    if (c->display_power) {
+        (VOID)PoUnregisterPowerSettingCallback(c->display_power);
+        c->display_power = NULL;
+    }
     WdfTimerStop(c->timer, TRUE);
     dk_enable(&c->core, 0);
     Neutral(c);
