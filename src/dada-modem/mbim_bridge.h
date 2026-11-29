@@ -33,6 +33,8 @@ typedef struct {
     dm_u16 NextQmiTxn;
     dm_u32 ActivePdh;
     int WdaConfigured;
+    int UserRadioOff;
+    int SimProvisioned;
     int Started;
     DADA_MBIM_LOG_FN LogFn;
     DADA_MBIM_STATE State;

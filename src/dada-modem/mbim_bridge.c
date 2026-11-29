@@ -164,7 +164,64 @@ static int wwan_send_mbim(DADA_MBIM_BRIDGE *b, const dm_u8 *data, dm_u32 len) {
                            NULL, 0, &ret, NULL) ? 1 : 0;
 }
 
-/* ==================== QMI State Refresh ==================== */
+/* ==================== QMI Cold-Boot Auto-Provision & State Refresh ==================== */
+
+static void ensure_sim_provisioned(DADA_MBIM_BRIDGE *b, const dm_u8 *card_resp, dm_u32 card_rlen) {
+    if (b->SimProvisioned) return;
+    DADA_QMI_MSG q;
+    if (!DadaQmiDecode(card_resp, card_rlen, &q)) return;
+
+    dm_u16 gw_pri = 0xFFFFu;
+    dm_u8 aid[32];
+    dm_u8 aid_len = 0;
+    dm_u32 cur = 0;
+    DADA_QMI_TLV tlv;
+    while (DadaQmiTlvNext(q.Tlvs, q.TlvLen, &cur, &tlv)) {
+        if (tlv.Type == 0x10u && tlv.Len >= 22u) {
+            gw_pri = (dm_u16)((dm_u16)tlv.Val[0] | ((dm_u16)tlv.Val[1] << 8));
+            const dm_u8 *p = tlv.Val + 9u; /* skip 4x u16 + num_slot */
+            const dm_u8 *end = tlv.Val + tlv.Len;
+            if (p + 6u <= end && p[5] >= 1u) {
+                p += 6u; /* slot 0 header -> app 0 */
+                if (p + 7u <= end) {
+                    dm_u8 al = p[6];
+                    if (al > 0u && al <= sizeof(aid) && p + 7u + al <= end) {
+                        aid_len = al;
+                        memcpy(aid, p + 7u, al);
+                    }
+                }
+            }
+        }
+    }
+
+    if (gw_pri != 0xFFFFu) {
+        b->SimProvisioned = 1;
+        return;
+    }
+    if (aid_len == 0u) return;
+
+    dm_u8 req[128], resp[256];
+    dm_u32 rlen = 0;
+    dm_u16 txn = ++b->NextQmiTxn;
+    dm_u8 sess_tlv[2] = { 0u /* PRIMARY_GW */, 1u /* ACTIVATE */ };
+    dm_u8 app_tlv[2 + 32];
+    app_tlv[0] = (dm_u8)((b->State.ActiveSlot < 2u ? b->State.ActiveSlot : 0u) + 1u);
+    app_tlv[1] = aid_len;
+    memcpy(app_tlv + 2u, aid, aid_len);
+
+    dm_u32 pos = DadaQmiBegin(req, sizeof(req), DADA_QMI_REQUEST, txn, 0x0038u);
+    pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x01u, sess_tlv, 2u);
+    pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x10u, app_tlv, (dm_u16)(2u + aid_len));
+    DadaQmiFinish(req, pos);
+
+    int ok = mbim_qmi_transact(b, DADA_QMI_SVC_UIM, 0x0038u, req, pos, txn, resp, sizeof(resp), &rlen);
+    MBLOG lb = { { 0 }, 0 };
+    ml_str(&lb, "MBIM_AUTO_PROVISION_SIM slot="); ml_u32(&lb, app_tlv[0]);
+    ml_str(&lb, " aidLen="); ml_u32(&lb, aid_len);
+    ml_str(&lb, " ok="); ml_u32(&lb, (dm_u32)ok);
+    mb_log(b, lb.Buf);
+    if (ok) b->SimProvisioned = 1;
+}
 
 static void refresh_modem_identity(DADA_MBIM_BRIDGE *b) {
     dm_u8 req[128], resp[1024];
@@ -226,6 +283,7 @@ static void refresh_dynamic_state(DADA_MBIM_BRIDGE *b, int push_ind) {
     dm_u16 txn;
 
     dm_u32 old_ready = b->State.ReadyState;
+    int old_had_id = (b->State.SimIccId[0] != '\0' && b->State.SubscriberId[0] != '\0') ? 1 : 0;
     dm_u32 old_sw = b->State.SwRadioState;
     dm_u32 old_reg = b->State.RegisterState;
     dm_u32 old_dc = b->State.DataClass;
@@ -234,20 +292,29 @@ static void refresh_dynamic_state(DADA_MBIM_BRIDGE *b, int push_ind) {
     dm_u32 old_s0 = b->State.SlotStates[0];
     dm_u32 old_s1 = b->State.SlotStates[1];
 
-    /* 1. DMS Operating Mode */
+    /* 1. DMS Operating Mode (auto-online on cold boot unless user explicitly turned radio off) */
     txn = ++b->NextQmiTxn;
     dm_u32 n = DadaQmiBuildEmptyReq(req, sizeof(req), txn, DADA_DMS_GET_OP_MODE);
     if (mbim_qmi_transact(b, DADA_QMI_SVC_DMS, DADA_DMS_GET_OP_MODE, req, n, txn, resp, sizeof(resp), &rlen)) {
         DADA_DMS_INFO dms;
         if (DadaDmsDecodeOpModeResp(resp, rlen, &dms) && dms.HasOperatingMode) {
+            if (dms.OperatingMode != 0u && !b->UserRadioOff) {
+                dm_u16 otxn = ++b->NextQmiTxn;
+                dm_u32 on_n = DadaDmsBuildSetOpMode(req, sizeof(req), otxn, 0u);
+                if (mbim_qmi_transact(b, DADA_QMI_SVC_DMS, DADA_DMS_SET_OP_MODE, req, on_n, otxn, resp, sizeof(resp), &rlen)) {
+                    dms.OperatingMode = 0u;
+                    mb_log(b, "MBIM_AUTO_ONLINE ok=1");
+                }
+            }
             b->State.SwRadioState = (dms.OperatingMode == 0u) ? 1u : 0u;
         }
     }
 
-    /* 2. UIM Card Status */
+    /* 2. UIM Card Status + auto-provision primary USIM session on cold boot */
     txn = ++b->NextQmiTxn;
     n = DadaQmiBuildEmptyReq(req, sizeof(req), txn, DADA_UIM_GET_CARD_STATUS);
     if (mbim_qmi_transact(b, DADA_QMI_SVC_UIM, DADA_UIM_GET_CARD_STATUS, req, n, txn, resp, sizeof(resp), &rlen)) {
+        ensure_sim_provisioned(b, resp, rlen);
         DADA_UIM_CARD_STATUS uim;
         if (DadaUimDecodeCardStatus(resp, rlen, &uim)) {
             b->State.SlotCount = (uim.SlotCount >= 1u && uim.SlotCount <= 2u) ? uim.SlotCount : 2u;
@@ -260,10 +327,10 @@ static void refresh_dynamic_state(DADA_MBIM_BRIDGE *b, int push_ind) {
             }
             dm_u32 act = b->State.ActiveSlot < 2u ? b->State.ActiveSlot : 0u;
             if (b->State.SlotStates[act] == DADA_MBIM_SLOT_ACTIVE) {
-                b->State.ReadyState = DADA_MBIM_READY_INITIALIZED;
                 if (!b->State.SimIccId[0] || !b->State.SubscriberId[0]) {
                     refresh_modem_identity(b);
                 }
+                b->State.ReadyState = DADA_MBIM_READY_INITIALIZED;
             } else if (b->State.SlotStates[act] == DADA_MBIM_SLOT_NOT_READY) {
                 b->State.ReadyState = DADA_MBIM_READY_OFF;
             } else {
@@ -340,7 +407,8 @@ static void refresh_dynamic_state(DADA_MBIM_BRIDGE *b, int push_ind) {
         ilen = DadaMbimBuildIndSlotStatus(&b->State, 1u, ind, sizeof(ind));
         if (ilen) wwan_send_mbim(b, ind, ilen);
     }
-    if (b->State.ReadyState != old_ready) {
+    int now_has_id = (b->State.SimIccId[0] != '\0' && b->State.SubscriberId[0] != '\0') ? 1 : 0;
+    if (b->State.ReadyState != old_ready || (now_has_id && !old_had_id)) {
         ilen = DadaMbimBuildIndSubscriberReady(&b->State, ind, sizeof(ind));
         if (ilen) wwan_send_mbim(b, ind, ilen);
     }
@@ -362,6 +430,7 @@ static void refresh_dynamic_state(DADA_MBIM_BRIDGE *b, int push_ind) {
 
 static int mbim_op_set_radio(void *ctx, dm_u32 radio_on, DADA_MBIM_STATE *st) {
     DADA_MBIM_BRIDGE *b = (DADA_MBIM_BRIDGE *)ctx;
+    b->UserRadioOff = radio_on ? 0 : 1;
     dm_u8 req[64], resp[256];
     dm_u32 rlen = 0;
     dm_u16 txn = ++b->NextQmiTxn;
