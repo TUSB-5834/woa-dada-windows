@@ -836,6 +836,11 @@ static void run_net_status(void) {
     puts_raw(", \"rxIpv4Delivered\": "); put_u64(st.RxIpv4Delivered);
     puts_raw(", \"rxDropped\": "); put_u64(st.RxDropped);
     puts_raw(", \"lastModemStatus\": "); put_hex64((dm_u32)st.LastModemStatus);
+    puts_raw(",\n  \"serviceAttached\": "); put_u64(st.ServiceAttached);
+    puts_raw(", \"adapterCount\": "); put_u64(st.AdapterCount);
+    puts_raw(", \"mbimCmdRx\": "); put_u64(st.MbimCmdRx);
+    puts_raw(", \"mbimRspTx\": "); put_u64(st.MbimRspTx);
+    puts_raw(", \"mbimFallback\": "); put_u64(st.MbimFallback);
     puts_raw("\n}\n");
 }
 

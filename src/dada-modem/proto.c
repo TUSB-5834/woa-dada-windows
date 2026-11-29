@@ -1821,3 +1821,119 @@ dm_u32 DadaWwanWrapRxIpv4(const dm_u8 *ip_pkt, dm_u32 ip_len,
     memcpy(eth_out + 14u, ip_pkt, ip_len);
     return 14u + ip_len;
 }
+
+/* ---------------- Phase 4 QMI SIM/IMEI/Multi-slot helpers ---------------- */
+
+int DadaDmsDecodeImei(const dm_u8 *buf, dm_u32 len, char *imei_out, dm_u32 cap) {
+    DADA_QMI_MSG q;
+    if (!imei_out || cap == 0u) return 0;
+    imei_out[0] = '\0';
+    if (!DadaQmiDecode(buf, len, &q) || q.Flags != DADA_QMI_RESPONSE || q.MsgId != DADA_DMS_GET_IDS) {
+        return 0;
+    }
+    dm_u32 cur = 0;
+    DADA_QMI_TLV tlv;
+    int got = 0;
+    while (DadaQmiTlvNext(q.Tlvs, q.TlvLen, &cur, &tlv)) {
+        if (tlv.Type == 0x11u && tlv.Len > 0) {
+            dm_u32 n = tlv.Len < cap - 1u ? tlv.Len : cap - 1u;
+            memcpy(imei_out, tlv.Val, n);
+            imei_out[n] = '\0';
+            got = 1;
+        }
+    }
+    return got;
+}
+
+dm_u32 DadaUimBuildReadTransparent(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id,
+                                   dm_u8 session_type, dm_u16 file_id,
+                                   const dm_u8 *path, dm_u8 path_len) {
+    if (!buf || path_len > 16u) return 0u;
+    dm_u8 sess[2] = { session_type, 0u };
+    dm_u8 fdesc[3 + 16];
+    fdesc[0] = (dm_u8)(file_id & 0xFFu);
+    fdesc[1] = (dm_u8)((file_id >> 8) & 0xFFu);
+    fdesc[2] = path_len;
+    if (path && path_len > 0u) memcpy(fdesc + 3u, path, path_len);
+    dm_u8 rinfo[4] = { 0u, 0u, 0u, 0u }; /* offset=0, length=0 (read whole EF) */
+
+    dm_u32 pos = DadaQmiBegin(buf, cap, DADA_QMI_REQUEST, txn_id, DADA_UIM_READ_TRANSPARENT);
+    pos = DadaQmiAddTlv(buf, cap, pos, 0x01u, sess, 2u);
+    pos = DadaQmiAddTlv(buf, cap, pos, 0x02u, fdesc, (dm_u16)(3u + path_len));
+    pos = DadaQmiAddTlv(buf, cap, pos, 0x03u, rinfo, 4u);
+    if (pos) DadaQmiFinish(buf, pos);
+    return pos;
+}
+
+int DadaUimDecodeReadTransparent(const dm_u8 *buf, dm_u32 len,
+                                 dm_u8 *data_out, dm_u32 cap, dm_u32 *len_out) {
+    DADA_QMI_MSG q;
+    if (len_out) *len_out = 0u;
+    if (!data_out || !DadaQmiDecode(buf, len, &q) || q.Flags != DADA_QMI_RESPONSE ||
+        q.MsgId != DADA_UIM_READ_TRANSPARENT) {
+        return 0;
+    }
+    dm_u16 qres = 1u;
+    dm_u32 cur = 0;
+    DADA_QMI_TLV tlv;
+    int got = 0;
+    while (DadaQmiTlvNext(q.Tlvs, q.TlvLen, &cur, &tlv)) {
+        if (tlv.Type == 0x02u && tlv.Len == 4u) {
+            qres = rd16(tlv.Val);
+        } else if (tlv.Type == 0x11u && tlv.Len >= 2u) {
+            dm_u16 dlen = rd16(tlv.Val);
+            if ((dm_u32)dlen + 2u <= tlv.Len) {
+                dm_u32 n = dlen <= cap ? (dm_u32)dlen : cap;
+                memcpy(data_out, tlv.Val + 2u, n);
+                if (len_out) *len_out = n;
+                got = 1;
+            }
+        }
+    }
+    return (qres == 0u && got) ? 1 : 0;
+}
+
+void DadaUimDecodeIccidBcd(const dm_u8 *bcd, dm_u32 bcd_len, char *out, dm_u32 cap) {
+    if (!out || cap == 0u) return;
+    dm_u32 k = 0;
+    for (dm_u32 i = 0; i < bcd_len && k + 1u < cap; i++) {
+        dm_u8 lo = (dm_u8)(bcd[i] & 0x0Fu);
+        dm_u8 hi = (dm_u8)((bcd[i] >> 4) & 0x0Fu);
+        if (lo <= 9u && k + 1u < cap) out[k++] = (char)('0' + lo);
+        if (hi <= 9u && k + 1u < cap) out[k++] = (char)('0' + hi);
+    }
+    out[k] = '\0';
+}
+
+void DadaUimDecodeImsiBcd(const dm_u8 *bcd, dm_u32 bcd_len, char *out, dm_u32 cap) {
+    if (!out || cap == 0u) return;
+    out[0] = '\0';
+    if (!bcd || bcd_len < 2u) return;
+    dm_u32 nbytes = bcd[0];
+    if (nbytes + 1u > bcd_len) nbytes = bcd_len - 1u;
+    dm_u32 k = 0;
+    /* Byte 1 high nibble is first IMSI digit; bytes 2..nbytes are lo then hi */
+    dm_u8 d0 = (dm_u8)((bcd[1] >> 4) & 0x0Fu);
+    if (d0 <= 9u && k + 1u < cap) out[k++] = (char)('0' + d0);
+    for (dm_u32 i = 2u; i <= nbytes && k + 1u < cap; i++) {
+        dm_u8 lo = (dm_u8)(bcd[i] & 0x0Fu);
+        dm_u8 hi = (dm_u8)((bcd[i] >> 4) & 0x0Fu);
+        if (lo <= 9u && k + 1u < cap) out[k++] = (char)('0' + lo);
+        if (hi <= 9u && k + 1u < cap) out[k++] = (char)('0' + hi);
+    }
+    out[k] = '\0';
+}
+
+dm_u32 DadaUimBuildSwitchSlot(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id, dm_u8 logical_slot, dm_u32 physical_slot) {
+    dm_u8 p_le[4] = {
+        (dm_u8)(physical_slot & 0xFFu),
+        (dm_u8)((physical_slot >> 8) & 0xFFu),
+        (dm_u8)((physical_slot >> 16) & 0xFFu),
+        (dm_u8)((physical_slot >> 24) & 0xFFu)
+    };
+    dm_u32 pos = DadaQmiBegin(buf, cap, DADA_QMI_REQUEST, txn_id, DADA_UIM_SWITCH_SLOT);
+    pos = DadaQmiAddTlv(buf, cap, pos, 0x01u, &logical_slot, 1u);
+    pos = DadaQmiAddTlv(buf, cap, pos, 0x02u, p_le, 4u);
+    if (pos) DadaQmiFinish(buf, pos);
+    return pos;
+}

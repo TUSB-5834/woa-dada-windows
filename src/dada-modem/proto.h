@@ -49,6 +49,7 @@
 #define DADA_MODEM_PORT_QTEELS          0x4016u
 #define DADA_MODEM_PORT_QWESC_CLI       0x4017u
 #define DADA_MODEM_PORT_QMI_CLIENT      0x4020u
+#define DADA_MODEM_PORT_MBIM_CLI        0x4028u
 
 /* QMI message types */
 #define DADA_QMI_REQUEST                0x00u
@@ -74,9 +75,13 @@
 /* QMI DMS / UIM / NAS control-plane message IDs */
 #define DADA_DMS_GET_MODEL              0x0022u
 #define DADA_DMS_GET_REV                0x0023u
+#define DADA_DMS_GET_IDS                0x0025u
 #define DADA_DMS_GET_OP_MODE            0x002Du
 #define DADA_DMS_SET_OP_MODE            0x002Eu
+#define DADA_UIM_READ_TRANSPARENT       0x0020u
 #define DADA_UIM_GET_CARD_STATUS        0x002Fu
+#define DADA_UIM_SWITCH_SLOT            0x0047u
+#define DADA_UIM_GET_SLOTS_STATUS       0x0048u
 #define DADA_NAS_GET_SERVING_SYSTEM     0x0024u
 #define DADA_NAS_GET_SIGNAL_INFO        0x004Fu
 
@@ -422,5 +427,16 @@ int DadaWwanHandleTxEth(const dm_u8 *eth, dm_u32 eth_len,
 dm_u32 DadaWwanWrapRxIpv4(const dm_u8 *ip_pkt, dm_u32 ip_len,
                           const dm_u8 local_mac[6], const dm_u8 gw_mac[6],
                           dm_u8 *eth_out, dm_u32 eth_cap);
+
+/* Phase 4 QMI SIM/IMEI/Multi-slot helpers for MBIMEx 2.0 */
+int DadaDmsDecodeImei(const dm_u8 *buf, dm_u32 len, char *imei_out, dm_u32 cap);
+dm_u32 DadaUimBuildReadTransparent(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id,
+                                   dm_u8 session_type, dm_u16 file_id,
+                                   const dm_u8 *path, dm_u8 path_len);
+int DadaUimDecodeReadTransparent(const dm_u8 *buf, dm_u32 len,
+                                 dm_u8 *data_out, dm_u32 cap, dm_u32 *len_out);
+void DadaUimDecodeIccidBcd(const dm_u8 *bcd, dm_u32 bcd_len, char *out, dm_u32 cap);
+void DadaUimDecodeImsiBcd(const dm_u8 *bcd, dm_u32 bcd_len, char *out, dm_u32 cap);
+dm_u32 DadaUimBuildSwitchSlot(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id, dm_u8 logical_slot, dm_u32 physical_slot);
 
 #endif

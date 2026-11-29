@@ -4,6 +4,7 @@
 #include <string.h>
 #include "../proto.h"
 #include "../qtee_proto.h"
+#include "../mbim.h"
 
 /* ---------------- Fake in-memory CoW EFS + 4 MiB RMTFS shmem ---------------- */
 typedef struct {
@@ -796,6 +797,161 @@ static void test_qtee_proto(void) {
     }
 }
 
+static dm_u32 make_mbim_cmd(dm_u8 *buf, dm_u32 txn, const dm_u8 uuid[16], dm_u32 cid, dm_u32 ctype, const dm_u8 *info, dm_u32 ilen) {
+    memset(buf, 0, 48u);
+    *(dm_u32 *)(buf + 0) = DADA_MBIM_COMMAND_MSG;
+    *(dm_u32 *)(buf + 4) = 48u + ilen;
+    *(dm_u32 *)(buf + 8) = txn;
+    *(dm_u32 *)(buf + 12) = 1u;
+    *(dm_u32 *)(buf + 16) = 0u;
+    memcpy(buf + 20, uuid, 16u);
+    *(dm_u32 *)(buf + 36) = cid;
+    *(dm_u32 *)(buf + 40) = ctype;
+    *(dm_u32 *)(buf + 44) = ilen;
+    if (info && ilen) memcpy(buf + 48, info, ilen);
+    return 48u + ilen;
+}
+
+static int mock_mbim_set_radio(void *ctx, dm_u32 on, DADA_MBIM_STATE *st) {
+    *(dm_u32 *)ctx = on + 10u;
+    st->SwRadioState = on;
+    return 1;
+}
+
+static int mock_mbim_connect(void *ctx, dm_u32 sid, dm_u32 act, const char *apn, dm_u32 ipt, DADA_MBIM_STATE *st) {
+    (void)sid;
+    strcpy((char *)ctx, apn);
+    st->ActivationState = act ? DADA_MBIM_ACT_ACTIVATED : DADA_MBIM_ACT_DEACTIVATED;
+    st->IpType = ipt;
+    st->Ipv4HostOrder = 0x0A1772E5u; /* 10.23.114.229 */
+    st->Ipv4PrefixLen = 30u;
+    st->Ipv4GwHostOrder = 0x0A1772E6u;
+    st->Ipv4Dns1HostOrder = 0xCA608056u; /* 202.96.128.86 */
+    st->Ipv4Dns2HostOrder = 0xCA608685u;
+    st->Mtu = 1500u;
+    return 1;
+}
+
+static int mock_mbim_switch_slot(void *ctx, dm_u32 slot, DADA_MBIM_STATE *st) {
+    *(dm_u32 *)ctx = slot + 100u;
+    st->ActiveSlot = slot;
+    return 1;
+}
+
+static void test_mbim_ex2(void) {
+    DADA_MBIM_STATE st;
+    DadaMbimStateInit(&st);
+    strcpy(st.DeviceId, "861234567890123");
+    strcpy(st.SubscriberId, "460110123456789");
+    strcpy(st.SimIccId, "89861124000000000001");
+    st.ReadyState = DADA_MBIM_READY_INITIALIZED;
+    st.SlotStates[0] = DADA_MBIM_SLOT_ACTIVE;
+    st.SlotStates[1] = DADA_MBIM_SLOT_OFF_EMPTY;
+    st.SwRadioState = 1u;
+    st.RegisterState = DADA_MBIM_REG_HOME;
+    st.DataClass = DADA_MBIM_DC_5G_SA;
+    st.PacketState = DADA_MBIM_PS_ATTACHED;
+    st.FrequencyRange = 1u;
+    strcpy(st.ProviderId, "46011");
+    strcpy(st.ProviderName, "China Telecom");
+    st.RsrpDbm = -89;
+    st.SnrTenthDb = 215;
+    st.Rssi = DadaMbimRsrpToRssi(st.RsrpDbm);
+    assert(st.Rssi >= 15u && st.Rssi <= 25u);
+
+    dm_u32 radio_hook = 0, slot_hook = 0;
+    char apn_hook[64] = "";
+    DADA_MBIM_OPS ops = { mock_mbim_set_radio, mock_mbim_connect, mock_mbim_switch_slot, NULL };
+    dm_u8 req[256], rsp[1024];
+
+    /* 1. OPEN_MSG */
+    memset(req, 0, 16u);
+    *(dm_u32 *)(req + 0) = DADA_MBIM_OPEN_MSG;
+    *(dm_u32 *)(req + 4) = 16u;
+    *(dm_u32 *)(req + 8) = 1u;
+    *(dm_u32 *)(req + 12) = 4096u;
+    dm_u32 rlen = DadaMbimHandleMessage(&st, &ops, &radio_hook, req, 16u, rsp, sizeof(rsp));
+    assert(rlen == 16u && *(dm_u32 *)(rsp + 0) == DADA_MBIM_OPEN_DONE && *(dm_u32 *)(rsp + 12) == 0u && st.Opened == 1u);
+
+    /* 2. DEVICE_CAPS (64B fixed header + UTF-16LE strings capped per MBIM 1.0 Table 10-7) */
+    strcpy(st.FirmwareInfo, "MPSS.DE.7.0.c5-00042-PAKALA_GEN_PACK-1.119719.115  1  [Sep 16 2026]");
+    dm_u32 qlen = make_mbim_cmd(req, 2u, DADA_MBIM_UUID_BASIC_CONNECT, DADA_MBIM_CID_DEVICE_CAPS, DADA_MBIM_CMD_QUERY, NULL, 0u);
+    rlen = DadaMbimHandleMessage(&st, &ops, &radio_hook, req, qlen, rsp, sizeof(rsp));
+    assert(rlen > 48u + 64u && *(dm_u32 *)(rsp + 40) == 0u);
+    assert(*(dm_u32 *)(rsp + 48 + 16) == (DADA_MBIM_DC_LTE | DADA_MBIM_DC_5G));
+    assert(*(dm_u32 *)(rsp + 48 + 40) == 64u && *(dm_u32 *)(rsp + 48 + 44) == 30u); /* 15-digit IMEI * 2 */
+    assert(*(dm_u32 *)(rsp + 48 + 52) == 60u); /* FirmwareInfo strictly capped at 30 chars (60B) */
+
+    /* 3. SUBSCRIBER_READY_STATUS */
+    qlen = make_mbim_cmd(req, 3u, DADA_MBIM_UUID_BASIC_CONNECT, DADA_MBIM_CID_SUBSCRIBER_READY, DADA_MBIM_CMD_QUERY, NULL, 0u);
+    rlen = DadaMbimHandleMessage(&st, &ops, &radio_hook, req, qlen, rsp, sizeof(rsp));
+    assert(rlen > 48u + 28u && *(dm_u32 *)(rsp + 48 + 0) == DADA_MBIM_READY_INITIALIZED);
+    assert(*(dm_u32 *)(rsp + 48 + 8) == 30u && *(dm_u32 *)(rsp + 48 + 16) == 40u);
+
+    /* 4. REGISTER_STATE_V2 (52B hdr + PreferredDataClasses), PACKET_SERVICE_V2 (32B), SIGNAL_STATE_V2 (52B) */
+    qlen = make_mbim_cmd(req, 40u, DADA_MBIM_UUID_BASIC_CONNECT, DADA_MBIM_CID_REGISTER_STATE, DADA_MBIM_CMD_QUERY, NULL, 0u);
+    rlen = DadaMbimHandleMessage(&st, &ops, &radio_hook, req, qlen, rsp, sizeof(rsp));
+    assert(rlen > 48u + 52u && *(dm_u32 *)(rsp + 48 + 4) == DADA_MBIM_REG_HOME &&
+           *(dm_u32 *)(rsp + 48 + 20) == 52u && *(dm_u32 *)(rsp + 48 + 48) == (DADA_MBIM_DC_LTE | DADA_MBIM_DC_5G));
+
+    qlen = make_mbim_cmd(req, 4u, DADA_MBIM_UUID_BASIC_CONNECT, DADA_MBIM_CID_PACKET_SERVICE, DADA_MBIM_CMD_QUERY, NULL, 0u);
+    rlen = DadaMbimHandleMessage(&st, &ops, &radio_hook, req, qlen, rsp, sizeof(rsp));
+    assert(rlen == 48u + 32u && *(dm_u32 *)(rsp + 48 + 4) == DADA_MBIM_PS_ATTACHED &&
+           *(dm_u32 *)(rsp + 48 + 8) == DADA_MBIM_DC_5G_SA && *(dm_u32 *)(rsp + 48 + 28) == 1u);
+
+    qlen = make_mbim_cmd(req, 5u, DADA_MBIM_UUID_BASIC_CONNECT, DADA_MBIM_CID_SIGNAL_STATE, DADA_MBIM_CMD_QUERY, NULL, 0u);
+    rlen = DadaMbimHandleMessage(&st, &ops, &radio_hook, req, qlen, rsp, sizeof(rsp));
+    assert(rlen == 48u + 52u && *(dm_u32 *)(rsp + 48 + 20) == 28u && *(dm_u32 *)(rsp + 48 + 24) == 24u &&
+           *(dm_u32 *)(rsp + 48 + 28) == 1u && *(dm_u32 *)(rsp + 48 + 48) == DADA_MBIM_DC_5G_SA);
+
+    /* 5. CONNECT (SET with UTF-16LE "ctnet") -> IP_CONFIGURATION (BE IPv4) */
+    dm_u8 conn_in[80];
+    memset(conn_in, 0, sizeof(conn_in));
+    *(dm_u32 *)(conn_in + 0) = 0u;  /* SessionId */
+    *(dm_u32 *)(conn_in + 4) = 1u;  /* Activate */
+    *(dm_u32 *)(conn_in + 8) = 60u; /* AccessStringOffset */
+    *(dm_u32 *)(conn_in + 12) = 10u;/* "ctnet" = 10 bytes UTF-16LE */
+    *(dm_u32 *)(conn_in + 40) = 1u; /* IPv4 */
+    conn_in[60] = 'c'; conn_in[62] = 't'; conn_in[64] = 'n'; conn_in[66] = 'e'; conn_in[68] = 't';
+    qlen = make_mbim_cmd(req, 6u, DADA_MBIM_UUID_BASIC_CONNECT, DADA_MBIM_CID_CONNECT, DADA_MBIM_CMD_SET, conn_in, 72u);
+    rlen = DadaMbimHandleMessage(&st, &ops, apn_hook, req, qlen, rsp, sizeof(rsp));
+    assert(rlen == 48u + 36u && *(dm_u32 *)(rsp + 40) == 0u && *(dm_u32 *)(rsp + 48 + 4) == DADA_MBIM_ACT_ACTIVATED);
+    assert(strcmp(apn_hook, "ctnet") == 0);
+
+    dm_u32 sid0 = 0u;
+    qlen = make_mbim_cmd(req, 7u, DADA_MBIM_UUID_BASIC_CONNECT, DADA_MBIM_CID_IP_CONFIGURATION, DADA_MBIM_CMD_QUERY, (const dm_u8 *)&sid0, 4u);
+    rlen = DadaMbimHandleMessage(&st, &ops, apn_hook, req, qlen, rsp, sizeof(rsp));
+    assert(rlen == 48u + 80u && *(dm_u32 *)(rsp + 48 + 4) == 0x0Fu && *(dm_u32 *)(rsp + 48 + 52) == 1500u);
+    assert(rsp[48 + 64] == 10u && rsp[48 + 65] == 23u && rsp[48 + 66] == 114u && rsp[48 + 67] == 229u); /* Big-Endian IPv4 */
+
+    /* 6. MS Basic Connect Extensions: SYS_CAPS (20B), SLOT_MAPPINGS (16B + SET), VERSION (4B) */
+    qlen = make_mbim_cmd(req, 8u, DADA_MBIM_UUID_MS_BC_EXT, DADA_MBIM_CID_MS_SYS_CAPS, DADA_MBIM_CMD_QUERY, NULL, 0u);
+    rlen = DadaMbimHandleMessage(&st, &ops, &slot_hook, req, qlen, rsp, sizeof(rsp));
+    assert(rlen == 48u + 20u && *(dm_u32 *)(rsp + 48 + 0) == 1u && *(dm_u32 *)(rsp + 48 + 4) == 2u);
+
+    dm_u8 slot_set[16];
+    *(dm_u32 *)(slot_set + 0) = 1u;  /* MapCount */
+    *(dm_u32 *)(slot_set + 4) = 12u; /* Offset */
+    *(dm_u32 *)(slot_set + 8) = 4u;  /* Size */
+    *(dm_u32 *)(slot_set + 12) = 1u; /* Switch to slot 1 */
+    qlen = make_mbim_cmd(req, 9u, DADA_MBIM_UUID_MS_BC_EXT, DADA_MBIM_CID_MS_SLOT_MAPPINGS, DADA_MBIM_CMD_SET, slot_set, 16u);
+    rlen = DadaMbimHandleMessage(&st, &ops, &slot_hook, req, qlen, rsp, sizeof(rsp));
+    assert(rlen == 48u + 16u && slot_hook == 101u && *(dm_u32 *)(rsp + 48 + 12) == 1u);
+
+    /* 7. Indications & SIM BCD decoders */
+    assert(DadaMbimBuildIndSubscriberReady(&st, rsp, sizeof(rsp)) > 44u + 28u && *(dm_u32 *)(rsp + 0) == DADA_MBIM_INDICATE_STATUS_MSG);
+    assert(DadaMbimBuildIndIpConfig(&st, 0u, rsp, sizeof(rsp)) == 44u + 80u);
+    {
+        static const dm_u8 iccid_bcd[10] = { 0x98, 0x68, 0x11, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10 };
+        char out[32];
+        DadaUimDecodeIccidBcd(iccid_bcd, 10u, out, sizeof(out));
+        assert(strcmp(out, "89861124000000000001") == 0);
+        static const dm_u8 imsi_bcd[9] = { 0x08, 0x49, 0x06, 0x11, 0x10, 0x32, 0x54, 0x76, 0x98 };
+        DadaUimDecodeImsiBcd(imsi_bcd, 9u, out, sizeof(out));
+        assert(strcmp(out, "460110123456789") == 0);
+    }
+}
+
 int main(void) {
     test_qrtr();
     test_rmtfs();
@@ -804,6 +960,7 @@ int main(void) {
     test_qmi_clients();
     test_phase3_ipa_wds_qmap();
     test_qtee_proto();
-    printf("dada_modem host tests passed (QRTR, RMTFS, PD-Mapper, TQFTP, DMS/UIM/NAS, IPA/WDA/WDS/QMAP, QTEE-RPMB/FS/GPFS/LXCOM/QTEELS)\n");
+    test_mbim_ex2();
+    printf("dada_modem host tests passed (QRTR, RMTFS, PD-Mapper, TQFTP, DMS/UIM/NAS, IPA/WDA/WDS/QMAP, QTEE, MBIMEx2)\n");
     return 0;
 }

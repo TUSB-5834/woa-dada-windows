@@ -1,45 +1,80 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
- * KMDF 1.33 + NetAdapterCx 2.5 cellular Ethernet-to-QMAPv5 bridge driver
+ * KMDF 1.33 + MBBCx 1.0 + NetAdapterCx 2.5 Raw IP cellular adapter driver
  * for Xiaomi 15 (dada, ROOT\DADAWWAN).
  *
- * Safety invariants:
- *  - Zero hardware touch / zero threads / zero \Device\DadaModem access at OS boot.
- *  - Starts in MediaConnectStateDisconnected until DADA_WWAN_SET_LINK_IOCTL(LinkUp=1).
- *  - Translates Ethernet IPv4 + synthetic ARP gateway <-> QMAP v5/v1 over \Device\DadaModem.
+ * Architecture:
+ *  - Control plane: MBBCx 1.0 (MBIM 1.0 Errata + MBIMEx 2.0) bridged via
+ *    \\.\DadaWwan IOCTLs to dada_modem_service.exe (MBIM <-> QRTR QMI).
+ *    When the user-mode service is not yet attached (e.g. cold OS boot), a
+ *    minimal in-kernel fallback answers OPEN/CLOSE/DEVICE_CAPS/RADIO_STATE/
+ *    MS_VERSION/SYS_CAPS cleanly so Windows WwanSvc never stalls.
+ *  - Data plane: Native Raw IPv4/IPv6 (NetPacketLayer2TypeNull) bridged to
+ *    IPA v5.5 QMAP v5/v1 over \Device\DadaModem. Zero hardware touch at boot.
  */
 #include <ntifs.h>
 #include <wdf.h>
 #include <netadaptercx.h>
 #include <net/ringcollection.h>
 #include <net/virtualaddress.h>
+#include <mbbcx.h>
 #include "wwan_abi.h"
 #include "../dada-modem/proto.h"
 
-#define WWAN_TAG            'WdaD'
-#define WWAN_TX_SLOTS       64u
-#define WWAN_RX_SLOTS       128u
-#define WWAN_MAX_ETH_FRAME  1536u
+#define WWAN_TAG             'WdaD'
+#define WWAN_TX_SLOTS        64u
+#define WWAN_RX_SLOTS        128u
+#define WWAN_MAX_IP_FRAME    2048u
+#define WWAN_MBIM_SLOTS      16u
+#define WWAN_MAX_SESSIONS    4u
+
+/* Minimal MBIM constants for pre-service boot fallback */
+#define MBIM_OPEN_MSG            0x00000001u
+#define MBIM_CLOSE_MSG           0x00000002u
+#define MBIM_COMMAND_MSG         0x00000003u
+#define MBIM_OPEN_DONE           0x80000001u
+#define MBIM_CLOSE_DONE          0x80000002u
+#define MBIM_COMMAND_DONE        0x80000003u
+#define MBIM_STATUS_SUCCESS      0u
+#define MBIM_STATUS_NOT_INIT     14u
+
+static const UCHAR kUuidBasicConnect[16] = {
+    0xA2, 0x89, 0xCC, 0x33, 0xBC, 0xBB, 0x8B, 0x4F,
+    0xB6, 0xB0, 0x13, 0x3E, 0xC2, 0xAA, 0xE6, 0xDF
+};
+static const UCHAR kUuidSms[16] = {
+    0x53, 0x3F, 0xBE, 0xEB, 0x14, 0xFE, 0x44, 0x67,
+    0x9F, 0x90, 0x33, 0xA2, 0x23, 0xE5, 0x6C, 0x3F
+};
+static const UCHAR kUuidMsBasicConnectExt[16] = {
+    0x3D, 0x01, 0xDC, 0xC5, 0xFE, 0xF5, 0x4D, 0x05,
+    0x0D, 0x3A, 0xBE, 0xF7, 0x05, 0x8E, 0x9A, 0xAF
+};
 
 DRIVER_INITIALIZE DriverEntry;
 DRIVER_INITIALIZE DadaWwanEntry;
 DRIVER_INITIALIZE FxDriverEntry;
 void __security_init_cookie(void);
 
-static const UCHAR kLocalMac[6] = { 0x02u, 0xDAu, 0xDAu, 0x56u, 0x00u, 0x01u };
-static const UCHAR kGwMac[6]    = { 0x02u, 0xDAu, 0xDAu, 0x56u, 0x00u, 0xFEu };
+typedef struct {
+    ULONG Length;
+    UCHAR Bytes[WWAN_MAX_IP_FRAME];
+} WWAN_FRAME;
 
 typedef struct {
     ULONG Length;
-    UCHAR Bytes[WWAN_MAX_ETH_FRAME];
-} WWAN_FRAME;
+    UCHAR Bytes[DADA_WWAN_MBIM_MAX_FRAG];
+} WWAN_MBIM_SLOT;
 
 typedef struct _WWAN_STATE {
     WDFDEVICE Device;
-    NETADAPTER Adapter;
     KSPIN_LOCK Lock;
     KMUTEX StateMutex;
     KEVENT TxEvent;
+    KEVENT CmdEvent;
+
+    NETADAPTER Adapters[WWAN_MAX_SESSIONS];
+    ULONG AdapterCount;
 
     NETPACKETQUEUE TxQueue;
     NETPACKETQUEUE RxQueue;
@@ -47,11 +82,11 @@ typedef struct _WWAN_STATE {
     BOOLEAN TxArmed;
     BOOLEAN RxRunning;
     BOOLEAN RxArmed;
-    BOOLEAN AdapterStarted;
     BOOLEAN LinkUp;
     volatile LONG Stopping;
     volatile LONG ModemConnected;
     volatile LONG LastModemStatus;
+    volatile LONG ServiceAttached;
 
     ULONG Ipv4HostOrder;
     ULONG GwHostOrder;
@@ -61,11 +96,17 @@ typedef struct _WWAN_STATE {
 
     ULONG TxHead;
     ULONG TxTail;
-    ULONG TxGen;
     ULONG RxHead;
     ULONG RxTail;
     WWAN_FRAME *TxRing;
     WWAN_FRAME *RxRing;
+
+    ULONG CmdHead;
+    ULONG CmdTail;
+    ULONG RspHead;
+    ULONG RspTail;
+    WWAN_MBIM_SLOT *CmdRing;
+    WWAN_MBIM_SLOT *RspRing;
 
     PKTHREAD TxThread;
     PKTHREAD RxThread;
@@ -77,6 +118,12 @@ typedef struct _WWAN_STATE {
     volatile LONG64 RxQmapBatches;
     volatile LONG64 RxIpv4Delivered;
     volatile LONG64 RxDropped;
+
+    volatile LONG MbimCmdRx;
+    volatile LONG MbimRspTx;
+    volatile LONG MbimFallback;
+    volatile LONG MbimCmdDropped;
+    volatile LONG MbimRspDropped;
 } WWAN_STATE;
 
 typedef struct {
@@ -86,22 +133,276 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(WWAN_DEV_CTX, WwanGetDevCtx);
 
 typedef struct {
     WWAN_STATE *S;
+    ULONG SessionId;
 } WWAN_ADAPTER_CTX;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(WWAN_ADAPTER_CTX, WwanGetAdapterCtx);
 
 typedef struct {
     WWAN_STATE *S;
+    ULONG SessionId;
     BOOLEAN IsRx;
     const NET_RING_COLLECTION *Rings;
     NET_EXTENSION VaExt;
 } WWAN_QUEUE_CTX;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(WWAN_QUEUE_CTX, WwanGetQueueCtx);
 
+static ULONG Rd32Le(const UCHAR *p) {
+    return (ULONG)p[0] | ((ULONG)p[1] << 8) | ((ULONG)p[2] << 16) | ((ULONG)p[3] << 24);
+}
+
+static VOID Wr32Le(UCHAR *p, ULONG v) {
+    p[0] = (UCHAR)(v & 0xFFu);
+    p[1] = (UCHAR)((v >> 8) & 0xFFu);
+    p[2] = (UCHAR)((v >> 16) & 0xFFu);
+    p[3] = (UCHAR)((v >> 24) & 0xFFu);
+}
+
+static VOID Wr16Le(UCHAR *p, USHORT v) {
+    p[0] = (UCHAR)(v & 0xFFu);
+    p[1] = (UCHAR)((v >> 8) & 0xFFu);
+}
+
 static VOID WwanSleepMs(ULONG ms) {
     LARGE_INTEGER dt;
     dt.QuadPart = -10000LL * (LONGLONG)ms;
     KeDelayExecutionThread(KernelMode, FALSE, &dt);
 }
+
+/* ==================== MBIM Control Queue Helpers ==================== */
+
+static BOOLEAN WwanPushMbimRsp(WWAN_STATE *s, const UCHAR *data, ULONG len) {
+    if (!s || !s->RspRing || !data || len == 0u || len > DADA_WWAN_MBIM_MAX_FRAG) return FALSE;
+    BOOLEAN pushed = FALSE;
+    KIRQL irql;
+    KeAcquireSpinLock(&s->Lock, &irql);
+    ULONG next = (s->RspHead + 1u) % WWAN_MBIM_SLOTS;
+    if (next != s->RspTail) {
+        RtlCopyMemory(s->RspRing[s->RspHead].Bytes, data, len);
+        s->RspRing[s->RspHead].Length = len;
+        s->RspHead = next;
+        pushed = TRUE;
+    }
+    KeReleaseSpinLock(&s->Lock, irql);
+    if (pushed) {
+        InterlockedIncrement(&s->MbimRspTx);
+        MbbDeviceResponseAvailable(s->Device);
+    } else {
+        InterlockedIncrement(&s->MbimRspDropped);
+    }
+    return pushed;
+}
+
+static BOOLEAN WwanPopMbimRsp(WWAN_STATE *s, UCHAR *out, ULONG cap, ULONG *out_len, BOOLEAN *more_avail) {
+    *out_len = 0u;
+    *more_avail = FALSE;
+    if (!s || !s->RspRing) return FALSE;
+    BOOLEAN popped = FALSE;
+    KIRQL irql;
+    KeAcquireSpinLock(&s->Lock, &irql);
+    if (s->RspTail != s->RspHead) {
+        WWAN_MBIM_SLOT *slot = &s->RspRing[s->RspTail];
+        ULONG n = slot->Length <= cap ? slot->Length : cap;
+        RtlCopyMemory(out, slot->Bytes, n);
+        *out_len = n;
+        s->RspTail = (s->RspTail + 1u) % WWAN_MBIM_SLOTS;
+        *more_avail = (s->RspTail != s->RspHead) ? TRUE : FALSE;
+        popped = TRUE;
+    }
+    KeReleaseSpinLock(&s->Lock, irql);
+    return popped;
+}
+
+static BOOLEAN WwanPushMbimCmd(WWAN_STATE *s, const UCHAR *data, ULONG len) {
+    if (!s || !s->CmdRing || !data || len == 0u || len > DADA_WWAN_MBIM_MAX_FRAG) return FALSE;
+    BOOLEAN pushed = FALSE;
+    KIRQL irql;
+    KeAcquireSpinLock(&s->Lock, &irql);
+    ULONG next = (s->CmdHead + 1u) % WWAN_MBIM_SLOTS;
+    if (next != s->CmdTail) {
+        RtlCopyMemory(s->CmdRing[s->CmdHead].Bytes, data, len);
+        s->CmdRing[s->CmdHead].Length = len;
+        s->CmdHead = next;
+        pushed = TRUE;
+    }
+    KeReleaseSpinLock(&s->Lock, irql);
+    if (pushed) {
+        InterlockedIncrement(&s->MbimCmdRx);
+        KeSetEvent(&s->CmdEvent, IO_NO_INCREMENT, FALSE);
+    } else {
+        InterlockedIncrement(&s->MbimCmdDropped);
+    }
+    return pushed;
+}
+
+static BOOLEAN WwanPopMbimCmd(WWAN_STATE *s, UCHAR *out, ULONG cap, ULONG *out_len) {
+    *out_len = 0u;
+    if (!s || !s->CmdRing) return FALSE;
+    BOOLEAN popped = FALSE;
+    KIRQL irql;
+    KeAcquireSpinLock(&s->Lock, &irql);
+    if (s->CmdTail != s->CmdHead) {
+        WWAN_MBIM_SLOT *slot = &s->CmdRing[s->CmdTail];
+        ULONG n = slot->Length <= cap ? slot->Length : cap;
+        RtlCopyMemory(out, slot->Bytes, n);
+        *out_len = n;
+        s->CmdTail = (s->CmdTail + 1u) % WWAN_MBIM_SLOTS;
+        popped = TRUE;
+    }
+    KeReleaseSpinLock(&s->Lock, irql);
+    return popped;
+}
+
+/* Minimal pre-service fallback so WwanSvc initializes cleanly before dada_modem_service starts */
+static VOID WwanHandleFallbackMbim(WWAN_STATE *s, const UCHAR *req, ULONG len) {
+    if (len < 12u) return;
+    ULONG msg_type = Rd32Le(req + 0u);
+    ULONG txn_id = Rd32Le(req + 8u);
+    UCHAR rsp[512];
+    RtlZeroMemory(rsp, sizeof(rsp));
+    InterlockedIncrement(&s->MbimFallback);
+
+    if (msg_type == MBIM_OPEN_MSG || msg_type == MBIM_CLOSE_MSG) {
+        Wr32Le(rsp + 0u, msg_type == MBIM_OPEN_MSG ? MBIM_OPEN_DONE : MBIM_CLOSE_DONE);
+        Wr32Le(rsp + 4u, 16u);
+        Wr32Le(rsp + 8u, txn_id);
+        Wr32Le(rsp + 12u, MBIM_STATUS_SUCCESS);
+        WwanPushMbimRsp(s, rsp, 16u);
+        return;
+    }
+    if (msg_type != MBIM_COMMAND_MSG || len < 48u) return;
+
+    const UCHAR *uuid = req + 20u;
+    ULONG cid = Rd32Le(req + 36u);
+    ULONG status = MBIM_STATUS_NOT_INIT;
+    ULONG info_len = 0u;
+    UCHAR *info = rsp + 48u;
+
+    if (RtlEqualMemory(uuid, kUuidBasicConnect, 16u)) {
+        if (cid == 1u) { /* MBIM_CID_DEVICE_CAPS (64-byte fixed header) */
+            Wr32Le(info + 0u, 1u);          /* DeviceType = Embedded */
+            Wr32Le(info + 4u, 1u);          /* CellularClass = GSM */
+            Wr32Le(info + 8u, 1u);          /* VoiceClass = NoVoice */
+            Wr32Le(info + 12u, 2u);         /* SimClass = SimRemovable */
+            Wr32Le(info + 16u, 0x00000060u);/* DataClass = LTE | 5G */
+            Wr32Le(info + 20u, 0u);         /* SmsCaps */
+            Wr32Le(info + 24u, 0u);         /* ControlCaps */
+            Wr32Le(info + 28u, 4u);         /* MaxSessions */
+            status = MBIM_STATUS_SUCCESS;
+            info_len = 64u;
+        } else if (cid == 2u) { /* MBIM_CID_SUBSCRIBER_READY_STATUS */
+            Wr32Le(info + 0u, 0u);          /* ReadyState = Off */
+            status = MBIM_STATUS_SUCCESS;
+            info_len = 28u;
+        } else if (cid == 3u) { /* MBIM_CID_RADIO_STATE */
+            Wr32Le(info + 0u, 1u);          /* HwRadioState = On */
+            Wr32Le(info + 4u, 0u);          /* SwRadioState = Off */
+            status = MBIM_STATUS_SUCCESS;
+            info_len = 8u;
+        } else if (cid == 16u) { /* MBIM_CID_DEVICE_SERVICES */
+            /* 3 services: Basic Connect, SMS, MS Basic Connect Extensions */
+            Wr32Le(info + 0u, 3u);  /* DeviceServicesCount */
+            Wr32Le(info + 4u, 0u);  /* MaxDssSessions */
+            /* 3 OL_PAIR entries at offset 8..31 */
+            ULONG off0 = 32u;
+            ULONG sz0 = 24u + 16u * 4u; /* 16 CIDs */
+            ULONG off1 = off0 + sz0;
+            ULONG sz1 = 24u + 5u * 4u;  /* 5 CIDs */
+            ULONG off2 = off1 + sz1;
+            ULONG sz2 = 24u + 6u * 4u;  /* 6 CIDs */
+            Wr32Le(info + 8u, off0);  Wr32Le(info + 12u, sz0);
+            Wr32Le(info + 16u, off1); Wr32Le(info + 20u, sz1);
+            Wr32Le(info + 24u, off2); Wr32Le(info + 28u, sz2);
+
+            static const ULONG kBcCids[16] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 19, 20 };
+            RtlCopyMemory(info + off0, kUuidBasicConnect, 16u);
+            Wr32Le(info + off0 + 20u, 16u);
+            for (ULONG i = 0; i < 16u; i++) Wr32Le(info + off0 + 24u + i * 4u, kBcCids[i]);
+
+            static const ULONG kSmsCids[5] = { 1, 2, 3, 4, 5 };
+            RtlCopyMemory(info + off1, kUuidSms, 16u);
+            Wr32Le(info + off1 + 20u, 5u);
+            for (ULONG i = 0; i < 5u; i++) Wr32Le(info + off1 + 24u + i * 4u, kSmsCids[i]);
+
+            static const ULONG kExtCids[6] = { 1, 5, 6, 7, 8, 15 };
+            RtlCopyMemory(info + off2, kUuidMsBasicConnectExt, 16u);
+            Wr32Le(info + off2 + 20u, 6u);
+            for (ULONG i = 0; i < 6u; i++) Wr32Le(info + off2 + 24u + i * 4u, kExtCids[i]);
+
+            status = MBIM_STATUS_SUCCESS;
+            info_len = off2 + sz2;
+        }
+    } else if (RtlEqualMemory(uuid, kUuidMsBasicConnectExt, 16u)) {
+        if (cid == 5u) { /* MBIM_CID_MS_SYS_CAPS */
+            Wr32Le(info + 0u, 1u); /* NumberOfExecutors */
+            Wr32Le(info + 4u, 2u); /* NumberOfSlots */
+            Wr32Le(info + 8u, 1u); /* Concurrency */
+            Wr32Le(info + 12u, 0x8750DADAu);
+            Wr32Le(info + 16u, 0u);
+            status = MBIM_STATUS_SUCCESS;
+            info_len = 20u;
+        } else if (cid == 15u) { /* MBIM_CID_MS_VERSION */
+            Wr16Le(info + 0u, 0x0100u);
+            Wr16Le(info + 2u, 0x0200u);
+            status = MBIM_STATUS_SUCCESS;
+            info_len = 4u;
+        }
+    }
+
+    ULONG total = 48u + info_len;
+    Wr32Le(rsp + 0u, MBIM_COMMAND_DONE);
+    Wr32Le(rsp + 4u, total);
+    Wr32Le(rsp + 8u, txn_id);
+    Wr32Le(rsp + 12u, 1u); /* TotalFragments */
+    Wr32Le(rsp + 16u, 0u); /* CurrentFragment */
+    RtlCopyMemory(rsp + 20u, uuid, 16u);
+    Wr32Le(rsp + 36u, cid);
+    Wr32Le(rsp + 40u, status);
+    Wr32Le(rsp + 44u, info_len);
+    WwanPushMbimRsp(s, rsp, total);
+}
+
+static VOID WwanSendMbimFragment(WDFDEVICE device, MBBREQUEST send_req) {
+    WWAN_STATE *s = WwanGetDevCtx(device)->S;
+    size_t len = 0;
+    PVOID buf = MbbRequestGetBuffer(send_req, &len);
+    if (!s || !buf || len == 0 || len > DADA_WWAN_MBIM_MAX_FRAG) {
+        MbbRequestComplete(send_req, STATUS_INVALID_PARAMETER);
+        return;
+    }
+
+    if (InterlockedCompareExchange(&s->ServiceAttached, 0, 0) != 0) {
+        (VOID)WwanPushMbimCmd(s, (const UCHAR *)buf, (ULONG)len);
+    } else {
+        WwanHandleFallbackMbim(s, (const UCHAR *)buf, (ULONG)len);
+    }
+    MbbRequestComplete(send_req, STATUS_SUCCESS);
+}
+
+static VOID WwanReceiveMbimFragment(WDFDEVICE device, MBBREQUEST recv_req) {
+    WWAN_STATE *s = WwanGetDevCtx(device)->S;
+    size_t cap = 0;
+    PVOID buf = MbbRequestGetBuffer(recv_req, &cap);
+    if (!s || !buf || cap == 0) {
+        MbbRequestCompleteWithInformation(recv_req, STATUS_INVALID_PARAMETER, 0);
+        return;
+    }
+
+    ULONG got = 0;
+    BOOLEAN more = FALSE;
+    (VOID)WwanPopMbimRsp(s, (UCHAR *)buf, (ULONG)cap, &got, &more);
+    MbbRequestCompleteWithInformation(recv_req, STATUS_SUCCESS, got);
+    if (more) {
+        MbbDeviceResponseAvailable(device);
+    }
+}
+
+static VOID WwanSendDssData(WDFDEVICE device, DSS_SESSION_ID session_id, WDFMEMORY data) {
+    UNREFERENCED_PARAMETER(device);
+    UNREFERENCED_PARAMETER(session_id);
+    MbbDeviceSendDeviceServiceSessionDataComplete(data, STATUS_NOT_SUPPORTED);
+}
+
+/* ==================== Raw IP Data Path (QMAP v5/v1 <-> \Device\DadaModem) ==================== */
 
 static VOID WwanNotifyTx(WWAN_STATE *s) {
     NETPACKETQUEUE notify = NULL;
@@ -119,8 +420,11 @@ static VOID WwanNotifyTx(WWAN_STATE *s) {
     }
 }
 
-static BOOLEAN WwanEnqueueRxEth(WWAN_STATE *s, const UCHAR *eth, ULONG len) {
-    if (!s || !s->RxRing || !eth || len < 14u || len > WWAN_MAX_ETH_FRAME) return FALSE;
+static BOOLEAN WwanEnqueueRxIp(WWAN_STATE *s, const UCHAR *ip, ULONG len) {
+    if (!s || !s->RxRing || !ip || len < 20u || len > WWAN_MAX_IP_FRAME) return FALSE;
+    UCHAR ver = (UCHAR)(ip[0] >> 4);
+    if (ver != 4u && ver != 6u) return FALSE;
+
     BOOLEAN pushed = FALSE;
     NETPACKETQUEUE notify = NULL;
     KIRQL irql;
@@ -128,7 +432,7 @@ static BOOLEAN WwanEnqueueRxEth(WWAN_STATE *s, const UCHAR *eth, ULONG len) {
     ULONG next = (s->RxHead + 1u) % WWAN_RX_SLOTS;
     if (next != s->RxTail && s->LinkUp) {
         WWAN_FRAME *slot = &s->RxRing[s->RxHead];
-        RtlCopyMemory(slot->Bytes, eth, len);
+        RtlCopyMemory(slot->Bytes, ip, len);
         slot->Length = len;
         s->RxHead = next;
         pushed = TRUE;
@@ -163,34 +467,31 @@ static NTSTATUS WwanOpenModemHandle(HANDLE *out_handle) {
 static VOID WwanTxThreadFn(PVOID ctx) {
     WWAN_STATE *s = (WWAN_STATE *)ctx;
     UCHAR *qmap_buf = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, DADA_MODEM_MAX_IPA_TX, WWAN_TAG);
-    UCHAR *eth_copy = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, WWAN_MAX_ETH_FRAME, WWAN_TAG);
-    UCHAR arp_rep[64];
+    UCHAR *ip_copy = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, WWAN_MAX_IP_FRAME, WWAN_TAG);
     HANDLE hmod = NULL;
 
-    if (!qmap_buf || !eth_copy) {
+    if (!qmap_buf || !ip_copy) {
         if (qmap_buf) ExFreePoolWithTag(qmap_buf, WWAN_TAG);
-        if (eth_copy) ExFreePoolWithTag(eth_copy, WWAN_TAG);
+        if (ip_copy) ExFreePoolWithTag(ip_copy, WWAN_TAG);
         PsTerminateSystemThread(STATUS_INSUFFICIENT_RESOURCES);
         return;
     }
 
     while (!InterlockedCompareExchange(&s->Stopping, 0, 0)) {
-        ULONG eth_len = 0;
-        ULONG local_ip = 0, gw_ip = 0, mux_id = 1u, aggr = DADA_WDA_AGGR_QMAPV5;
+        ULONG ip_len = 0;
+        ULONG mux_id = 1u, aggr = DADA_WDA_AGGR_QMAPV5;
         BOOLEAN have_pkt = FALSE;
 
         KIRQL irql;
         KeAcquireSpinLock(&s->Lock, &irql);
         if (s->TxRing && s->TxTail != s->TxHead) {
             WWAN_FRAME *slot = &s->TxRing[s->TxTail];
-            eth_len = slot->Length;
-            if (eth_len <= WWAN_MAX_ETH_FRAME) {
-                RtlCopyMemory(eth_copy, slot->Bytes, eth_len);
+            ip_len = slot->Length;
+            if (ip_len >= 20u && ip_len <= WWAN_MAX_IP_FRAME) {
+                RtlCopyMemory(ip_copy, slot->Bytes, ip_len);
                 have_pkt = TRUE;
             }
             s->TxTail = (s->TxTail + 1u) % WWAN_TX_SLOTS;
-            local_ip = s->Ipv4HostOrder;
-            gw_ip = s->GwHostOrder;
             mux_id = s->MuxId ? s->MuxId : 1u;
             aggr = s->AggrProto ? s->AggrProto : DADA_WDA_AGGR_QMAPV5;
         }
@@ -198,7 +499,7 @@ static VOID WwanTxThreadFn(PVOID ctx) {
 
         if (!have_pkt) {
             LARGE_INTEGER to;
-            to.QuadPart = -10000LL * 50LL; /* 50 ms */
+            to.QuadPart = -10000LL * 50LL;
             KeWaitForSingleObject(&s->TxEvent, Executive, KernelMode, FALSE, &to);
             continue;
         }
@@ -206,59 +507,53 @@ static VOID WwanTxThreadFn(PVOID ctx) {
         WwanNotifyTx(s);
         InterlockedIncrement64(&s->TxEthFrames);
 
-        dm_u32 qlen = 0, alen = 0;
-        int kind = DadaWwanHandleTxEth(eth_copy, eth_len, kLocalMac, kGwMac,
-                                       local_ip, gw_ip, (dm_u8)mux_id, aggr,
-                                       qmap_buf, DADA_MODEM_MAX_IPA_TX, &qlen,
-                                       arp_rep, sizeof(arp_rep), &alen);
-        if (kind == 2 && alen > 0u) {
-            if (WwanEnqueueRxEth(s, arp_rep, alen)) {
-                InterlockedIncrement64(&s->TxArpReplies);
-            }
-        } else if (kind == 1 && qlen > 0u) {
-            if (!hmod) {
-                NTSTATUS ost = WwanOpenModemHandle(&hmod);
-                InterlockedExchange(&s->LastModemStatus, (LONG)ost);
-                InterlockedExchange(&s->ModemConnected, NT_SUCCESS(ost) ? 1 : 0);
-            }
-            if (hmod) {
-                IO_STATUS_BLOCK iosb;
-                RtlZeroMemory(&iosb, sizeof(iosb));
-                NTSTATUS st = ZwDeviceIoControlFile(hmod, NULL, NULL, NULL, &iosb,
-                                                    DADA_MODEM_IPA_TX_IOCTL,
-                                                    qmap_buf, qlen, NULL, 0);
-                InterlockedExchange(&s->LastModemStatus, (LONG)st);
-                if (NT_SUCCESS(st)) {
-                    InterlockedIncrement64(&s->TxIpv4Sent);
-                } else {
-                    InterlockedIncrement64(&s->TxDropped);
-                    if (st == STATUS_DEVICE_NOT_READY || st == STATUS_INVALID_HANDLE) {
-                        ZwClose(hmod);
-                        hmod = NULL;
-                        InterlockedExchange(&s->ModemConnected, 0);
-                    }
-                }
+        dm_u32 qlen = (aggr == 5u)
+            ? DadaQmapV1Pack(qmap_buf, DADA_MODEM_MAX_IPA_TX, (dm_u8)mux_id, ip_copy, ip_len)
+            : DadaQmapV5Pack(qmap_buf, DADA_MODEM_MAX_IPA_TX, (dm_u8)mux_id, ip_copy, ip_len);
+        if (qlen == 0u) {
+            InterlockedIncrement64(&s->TxDropped);
+            continue;
+        }
+
+        if (!hmod) {
+            NTSTATUS ost = WwanOpenModemHandle(&hmod);
+            InterlockedExchange(&s->LastModemStatus, (LONG)ost);
+            InterlockedExchange(&s->ModemConnected, NT_SUCCESS(ost) ? 1 : 0);
+        }
+        if (hmod) {
+            IO_STATUS_BLOCK iosb;
+            RtlZeroMemory(&iosb, sizeof(iosb));
+            NTSTATUS st = ZwDeviceIoControlFile(hmod, NULL, NULL, NULL, &iosb,
+                                                DADA_MODEM_IPA_TX_IOCTL,
+                                                qmap_buf, qlen, NULL, 0);
+            InterlockedExchange(&s->LastModemStatus, (LONG)st);
+            if (NT_SUCCESS(st)) {
+                InterlockedIncrement64(&s->TxIpv4Sent);
             } else {
                 InterlockedIncrement64(&s->TxDropped);
+                if (st == STATUS_DEVICE_NOT_READY || st == STATUS_INVALID_HANDLE) {
+                    ZwClose(hmod);
+                    hmod = NULL;
+                    InterlockedExchange(&s->ModemConnected, 0);
+                }
             }
+        } else {
+            InterlockedIncrement64(&s->TxDropped);
         }
     }
 
     if (hmod) ZwClose(hmod);
     ExFreePoolWithTag(qmap_buf, WWAN_TAG);
-    ExFreePoolWithTag(eth_copy, WWAN_TAG);
+    ExFreePoolWithTag(ip_copy, WWAN_TAG);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
 static VOID WwanRxThreadFn(PVOID ctx) {
     WWAN_STATE *s = (WWAN_STATE *)ctx;
     DADA_MODEM_IPA_RX_REP *rx_rep = (DADA_MODEM_IPA_RX_REP *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*rx_rep), WWAN_TAG);
-    UCHAR *eth_buf = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, WWAN_MAX_ETH_FRAME, WWAN_TAG);
     HANDLE hmod = NULL;
 
-    if (!rx_rep || !eth_buf) {
-        if (rx_rep) ExFreePoolWithTag(rx_rep, WWAN_TAG);
-        if (eth_buf) ExFreePoolWithTag(eth_buf, WWAN_TAG);
+    if (!rx_rep) {
         PsTerminateSystemThread(STATUS_INSUFFICIENT_RESOURCES);
         return;
     }
@@ -282,9 +577,7 @@ static VOID WwanRxThreadFn(PVOID ctx) {
         NTSTATUS st = ZwDeviceIoControlFile(hmod, NULL, NULL, NULL, &iosb,
                                             DADA_MODEM_IPA_RX_IOCTL,
                                             &req, sizeof(req), rx_rep, sizeof(*rx_rep));
-        if (st == STATUS_TIMEOUT || st == STATUS_IO_TIMEOUT) {
-            continue;
-        }
+        if (st == STATUS_TIMEOUT || st == STATUS_IO_TIMEOUT) continue;
         if (!NT_SUCCESS(st)) {
             InterlockedExchange(&s->LastModemStatus, (LONG)st);
             if (st != STATUS_DEVICE_NOT_READY) {
@@ -302,20 +595,15 @@ static VOID WwanRxThreadFn(PVOID ctx) {
         dm_u32 cur = 0u;
         DADA_QMAP_FRAME f;
         while (DadaQmapNextFrame(rx_rep->Data, rx_rep->Bytes, &cur, &f)) {
-            if (f.IsCmd || f.PayloadLen < 20u) continue;
-            dm_u32 elen = DadaWwanWrapRxIpv4(rx_rep->Data + f.PayloadOff, f.PayloadLen,
-                                             kLocalMac, kGwMac, eth_buf, WWAN_MAX_ETH_FRAME);
-            if (elen > 0u) {
-                if (WwanEnqueueRxEth(s, eth_buf, elen)) {
-                    InterlockedIncrement64(&s->RxIpv4Delivered);
-                }
+            if (f.IsCmd || f.PayloadLen < 20u || f.PayloadLen > WWAN_MAX_IP_FRAME) continue;
+            if (WwanEnqueueRxIp(s, rx_rep->Data + f.PayloadOff, f.PayloadLen)) {
+                InterlockedIncrement64(&s->RxIpv4Delivered);
             }
         }
     }
 
     if (hmod) ZwClose(hmod);
     ExFreePoolWithTag(rx_rep, WWAN_TAG);
-    ExFreePoolWithTag(eth_buf, WWAN_TAG);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
@@ -367,6 +655,8 @@ static NTSTATUS WwanStartWorkersLocked(WWAN_STATE *s) {
     return STATUS_SUCCESS;
 }
 
+/* ==================== NetAdapterCx Packet Queues ==================== */
+
 static VOID WwanReturnAllPackets(WWAN_QUEUE_CTX *q) {
     NET_RING *pr = NetRingCollectionGetPacketRing(q->Rings);
     NET_RING *fr = NetRingCollectionGetFragmentRing(q->Rings);
@@ -381,6 +671,7 @@ static VOID WwanReturnAllPackets(WWAN_QUEUE_CTX *q) {
 
 static VOID WwanQueueStart(NETPACKETQUEUE queue) {
     WWAN_QUEUE_CTX *q = WwanGetQueueCtx(queue);
+    if (q->SessionId != 0u) return;
     KIRQL irql;
     KeAcquireSpinLock(&q->S->Lock, &irql);
     if (q->IsRx) q->S->RxRunning = TRUE;
@@ -390,6 +681,7 @@ static VOID WwanQueueStart(NETPACKETQUEUE queue) {
 
 static VOID WwanQueueStop(NETPACKETQUEUE queue) {
     WWAN_QUEUE_CTX *q = WwanGetQueueCtx(queue);
+    if (q->SessionId != 0u) return;
     KIRQL irql;
     KeAcquireSpinLock(&q->S->Lock, &irql);
     if (q->IsRx) { q->S->RxRunning = FALSE; q->S->RxArmed = FALSE; }
@@ -399,14 +691,15 @@ static VOID WwanQueueStop(NETPACKETQUEUE queue) {
 
 static VOID WwanQueueCleanup(WDFOBJECT obj) {
     WWAN_QUEUE_CTX *q = WwanGetQueueCtx((NETPACKETQUEUE)obj);
+    if (!q || !q->S || q->SessionId != 0u) return;
     KIRQL irql;
     KeAcquireSpinLock(&q->S->Lock, &irql);
     if (q->IsRx) {
-        q->S->RxQueue = NULL;
+        if (q->S->RxQueue == (NETPACKETQUEUE)obj) q->S->RxQueue = NULL;
         q->S->RxRunning = FALSE;
         q->S->RxArmed = FALSE;
     } else {
-        q->S->TxQueue = NULL;
+        if (q->S->TxQueue == (NETPACKETQUEUE)obj) q->S->TxQueue = NULL;
         q->S->TxRunning = FALSE;
         q->S->TxArmed = FALSE;
     }
@@ -415,6 +708,7 @@ static VOID WwanQueueCleanup(WDFOBJECT obj) {
 
 static VOID WwanQueueNotify(NETPACKETQUEUE queue, BOOLEAN enabled) {
     WWAN_QUEUE_CTX *q = WwanGetQueueCtx(queue);
+    if (q->SessionId != 0u) return;
     WWAN_STATE *s = q->S;
     BOOLEAN ready = FALSE;
     KIRQL irql;
@@ -443,14 +737,11 @@ static VOID WwanQueueCancel(NETPACKETQUEUE queue) {
     WWAN_QUEUE_CTX *q = WwanGetQueueCtx(queue);
     WwanQueueStop(queue);
     WwanReturnAllPackets(q);
+    if (q->SessionId != 0u) return;
     KIRQL irql;
     KeAcquireSpinLock(&q->S->Lock, &irql);
-    if (q->IsRx) {
-        q->S->RxHead = q->S->RxTail = 0u;
-    } else {
-        q->S->TxHead = q->S->TxTail = 0u;
-        q->S->TxGen++;
-    }
+    if (q->IsRx) q->S->RxHead = q->S->RxTail = 0u;
+    else q->S->TxHead = q->S->TxTail = 0u;
     KeReleaseSpinLock(&q->S->Lock, irql);
 }
 
@@ -459,8 +750,13 @@ static VOID WwanQueueAdvance(NETPACKETQUEUE queue) {
     WWAN_STATE *s = q->S;
     NET_RING *pr = NetRingCollectionGetPacketRing(q->Rings);
     NET_RING *fr = NetRingCollectionGetFragmentRing(q->Rings);
-    BOOLEAN kick_tx = FALSE;
 
+    if (q->SessionId != 0u) {
+        if (!q->IsRx) WwanReturnAllPackets(q);
+        return;
+    }
+
+    BOOLEAN kick_tx = FALSE;
     KIRQL irql;
     KeAcquireSpinLock(&s->Lock, &irql);
     if (q->IsRx) {
@@ -477,10 +773,12 @@ static VOID WwanQueueAdvance(NETPACKETQUEUE queue) {
             RtlZeroMemory(pkt, sizeof(*pkt));
             pkt->FragmentIndex = fr->BeginIndex;
             pkt->FragmentCount = 1;
-            pkt->Layout.Layer2Type = NetPacketLayer2TypeEthernet;
-            pkt->Layout.Layer2HeaderLength = 14;
-            if (slot->Length >= 14u && slot->Bytes[12] == 0x08u && slot->Bytes[13] == 0x00u) {
+            pkt->Layout.Layer2Type = NetPacketLayer2TypeNull;
+            pkt->Layout.Layer2HeaderLength = 0;
+            if (slot->Length >= 20u && (slot->Bytes[0] >> 4) == 4u) {
                 pkt->Layout.Layer3Type = NetPacketLayer3TypeIPv4UnspecifiedOptions;
+            } else if (slot->Length >= 40u && (slot->Bytes[0] >> 4) == 6u) {
+                pkt->Layout.Layer3Type = NetPacketLayer3TypeIPv6UnspecifiedExtensions;
             }
             if (!va || frag->Capacity < slot->Length) {
                 pkt->Ignore = 1;
@@ -515,7 +813,7 @@ static VOID WwanQueueAdvance(NETPACKETQUEUE queue) {
                 PVOID va = NetExtensionGetFragmentVirtualAddress(&q->VaExt, idx)->VirtualAddress;
                 ULONG len = (ULONG)frag->ValidLength;
                 ULONG off = (ULONG)frag->Offset;
-                if (!va || off > frag->Capacity || len > frag->Capacity - off || len > WWAN_MAX_ETH_FRAME - size) {
+                if (!va || off > frag->Capacity || len > frag->Capacity - off || len > WWAN_MAX_IP_FRAME - size) {
                     bad = TRUE;
                     break;
                 }
@@ -525,7 +823,7 @@ static VOID WwanQueueAdvance(NETPACKETQUEUE queue) {
                 }
                 idx = NetRingIncrementIndex(fr, idx);
             }
-            if (!bad && size >= 14u) {
+            if (!bad && size >= 20u && ((slot->Bytes[0] >> 4) == 4u || (slot->Bytes[0] >> 4) == 6u)) {
                 slot->Length = size;
                 s->TxHead = next;
                 kick_tx = TRUE;
@@ -543,7 +841,8 @@ static VOID WwanQueueAdvance(NETPACKETQUEUE queue) {
 }
 
 static NTSTATUS WwanCreateQueueCommon(NETADAPTER adapter, PVOID init, BOOLEAN is_rx) {
-    WWAN_STATE *s = WwanGetAdapterCtx(adapter)->S;
+    WWAN_ADAPTER_CTX *actx = WwanGetAdapterCtx(adapter);
+    WWAN_STATE *s = actx->S;
     WDF_OBJECT_ATTRIBUTES attr;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, WWAN_QUEUE_CTX);
     attr.EvtCleanupCallback = WwanQueueCleanup;
@@ -561,6 +860,7 @@ static NTSTATUS WwanCreateQueueCommon(NETADAPTER adapter, PVOID init, BOOLEAN is
 
     WWAN_QUEUE_CTX *q = WwanGetQueueCtx(queue);
     q->S = s;
+    q->SessionId = actx->SessionId;
     q->IsRx = is_rx;
     q->Rings = is_rx ? NetRxQueueGetRingCollection(queue) : NetTxQueueGetRingCollection(queue);
 
@@ -572,11 +872,13 @@ static NTSTATUS WwanCreateQueueCommon(NETADAPTER adapter, PVOID init, BOOLEAN is
     if (is_rx) NetRxQueueGetExtension(queue, &query, &q->VaExt);
     else NetTxQueueGetExtension(queue, &query, &q->VaExt);
 
-    KIRQL irql;
-    KeAcquireSpinLock(&s->Lock, &irql);
-    if (is_rx) s->RxQueue = queue;
-    else s->TxQueue = queue;
-    KeReleaseSpinLock(&s->Lock, irql);
+    if (actx->SessionId == 0u) {
+        KIRQL irql;
+        KeAcquireSpinLock(&s->Lock, &irql);
+        if (is_rx) s->RxQueue = queue;
+        else s->TxQueue = queue;
+        KeReleaseSpinLock(&s->Lock, irql);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -588,10 +890,74 @@ static NTSTATUS WwanCreateRxQueue(NETADAPTER adapter, NETRXQUEUE_INIT *init) {
     return WwanCreateQueueCommon(adapter, init, TRUE);
 }
 
-static VOID WwanSetReceiveFilter(NETADAPTER adapter, NETRECEIVEFILTER filter) {
-    UNREFERENCED_PARAMETER(adapter);
-    UNREFERENCED_PARAMETER(filter);
+static VOID WwanAdapterCleanup(WDFOBJECT obj) {
+    WWAN_ADAPTER_CTX *actx = WwanGetAdapterCtx((NETADAPTER)obj);
+    if (!actx || !actx->S) return;
+    WWAN_STATE *s = actx->S;
+    KIRQL irql;
+    KeAcquireSpinLock(&s->Lock, &irql);
+    if (actx->SessionId < WWAN_MAX_SESSIONS && s->Adapters[actx->SessionId] == (NETADAPTER)obj) {
+        s->Adapters[actx->SessionId] = NULL;
+        if (s->AdapterCount > 0u) s->AdapterCount--;
+    }
+    KeReleaseSpinLock(&s->Lock, irql);
 }
+
+static NTSTATUS WwanCreateAdapter(WDFDEVICE device, NETADAPTER_INIT *adapter_init) {
+    WWAN_STATE *s = WwanGetDevCtx(device)->S;
+    if (!s || !adapter_init) return STATUS_INVALID_PARAMETER;
+
+    NET_ADAPTER_DATAPATH_CALLBACKS dp;
+    NET_ADAPTER_DATAPATH_CALLBACKS_INIT(&dp, WwanCreateTxQueue, WwanCreateRxQueue);
+    NetAdapterInitSetDatapathCallbacks(adapter_init, &dp);
+
+    WDF_OBJECT_ATTRIBUTES aattr;
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&aattr, WWAN_ADAPTER_CTX);
+    aattr.EvtCleanupCallback = WwanAdapterCleanup;
+
+    NETADAPTER adapter = NULL;
+    NTSTATUS st = NetAdapterCreate(adapter_init, &aattr, &adapter);
+    if (!NT_SUCCESS(st)) return st;
+
+    st = MbbAdapterInitialize(adapter);
+    if (!NT_SUCCESS(st)) return st;
+
+    ULONG sid = MbbAdapterGetSessionId(adapter);
+    WWAN_ADAPTER_CTX *actx = WwanGetAdapterCtx(adapter);
+    actx->S = s;
+    actx->SessionId = sid;
+
+    NET_ADAPTER_LINK_LAYER_CAPABILITIES ll;
+    NET_ADAPTER_LINK_LAYER_CAPABILITIES_INIT(&ll, 1000000000ULL, 1000000000ULL);
+    NetAdapterSetLinkLayerCapabilities(adapter, &ll);
+    NetAdapterSetLinkLayerMtuSize(adapter, 1500u);
+
+    NET_ADAPTER_TX_CAPABILITIES tx;
+    NET_ADAPTER_TX_CAPABILITIES_INIT(&tx, 1u);
+    tx.MaximumNumberOfFragments = 16u;
+
+    NET_ADAPTER_RX_CAPABILITIES rx;
+    NET_ADAPTER_RX_CAPABILITIES_INIT_SYSTEM_MANAGED(&rx, WWAN_MAX_IP_FRAME, 1u);
+    NetAdapterSetDataPathCapabilities(adapter, &tx, &rx);
+
+    NET_ADAPTER_LINK_STATE ls;
+    NET_ADAPTER_LINK_STATE_INIT_DISCONNECTED(&ls);
+    NetAdapterSetLinkState(adapter, &ls);
+
+    st = NetAdapterStart(adapter);
+    if (!NT_SUCCESS(st)) return st;
+
+    KIRQL irql;
+    KeAcquireSpinLock(&s->Lock, &irql);
+    if (sid < WWAN_MAX_SESSIONS) {
+        if (!s->Adapters[sid]) s->AdapterCount++;
+        s->Adapters[sid] = adapter;
+    }
+    KeReleaseSpinLock(&s->Lock, irql);
+    return STATUS_SUCCESS;
+}
+
+/* ==================== User-Mode IOCTL Bridge (\\.\DadaWwan) ==================== */
 
 static VOID WwanIoControl(WDFQUEUE queue, WDFREQUEST request, size_t out_len, size_t in_len, ULONG code) {
     WWAN_STATE *s = WwanGetDevCtx(WdfIoQueueGetDevice(queue))->S;
@@ -603,8 +969,14 @@ static VOID WwanIoControl(WDFQUEUE queue, WDFREQUEST request, size_t out_len, si
         st = WdfRequestRetrieveInputBuffer(request, sizeof(*cfg), (PVOID *)&cfg, NULL);
         if (NT_SUCCESS(st)) {
             KeWaitForSingleObject(&s->StateMutex, Executive, KernelMode, FALSE, NULL);
+            NETADAPTER ad = NULL;
+            KIRQL irql;
+            KeAcquireSpinLock(&s->Lock, &irql);
+            ad = s->Adapters[0];
+            if (ad) WdfObjectReference(ad);
+            KeReleaseSpinLock(&s->Lock, irql);
+
             if (cfg->LinkUp) {
-                KIRQL irql;
                 KeAcquireSpinLock(&s->Lock, &irql);
                 s->Ipv4HostOrder = cfg->Ipv4HostOrder;
                 s->GwHostOrder = cfg->GwHostOrder;
@@ -615,27 +987,26 @@ static VOID WwanIoControl(WDFQUEUE queue, WDFREQUEST request, size_t out_len, si
                 KeReleaseSpinLock(&s->Lock, irql);
 
                 st = WwanStartWorkersLocked(s);
-                if (NT_SUCCESS(st) && s->Adapter && s->AdapterStarted) {
+                if (NT_SUCCESS(st) && ad) {
+                    NetAdapterSetLinkLayerMtuSize(ad, s->Mtu);
                     NET_ADAPTER_LINK_STATE ls;
                     NET_ADAPTER_LINK_STATE_INIT(&ls, 1000000000ULL,
                                                 MediaConnectStateConnected,
                                                 MediaDuplexStateFull,
                                                 NetAdapterPauseFunctionTypeUnsupported,
                                                 NetAdapterAutoNegotiationFlagNone);
-                    NetAdapterSetLinkState(s->Adapter, &ls);
+                    NetAdapterSetLinkState(ad, &ls);
                 } else if (!NT_SUCCESS(st)) {
-                    KIRQL irql2;
-                    KeAcquireSpinLock(&s->Lock, &irql2);
+                    KeAcquireSpinLock(&s->Lock, &irql);
                     s->LinkUp = FALSE;
-                    KeReleaseSpinLock(&s->Lock, irql2);
+                    KeReleaseSpinLock(&s->Lock, irql);
                 }
             } else {
-                if (s->Adapter && s->AdapterStarted) {
+                if (ad) {
                     NET_ADAPTER_LINK_STATE ls;
                     NET_ADAPTER_LINK_STATE_INIT_DISCONNECTED(&ls);
-                    NetAdapterSetLinkState(s->Adapter, &ls);
+                    NetAdapterSetLinkState(ad, &ls);
                 }
-                KIRQL irql;
                 KeAcquireSpinLock(&s->Lock, &irql);
                 s->LinkUp = FALSE;
                 s->TxHead = s->TxTail = 0u;
@@ -644,6 +1015,7 @@ static VOID WwanIoControl(WDFQUEUE queue, WDFREQUEST request, size_t out_len, si
                 WwanStopWorkersLocked(s);
                 st = STATUS_SUCCESS;
             }
+            if (ad) WdfObjectDereference(ad);
             KeReleaseMutex(&s->StateMutex, FALSE);
         }
     } else if (code == DADA_WWAN_GET_STATS_IOCTL) {
@@ -660,9 +1032,11 @@ static VOID WwanIoControl(WDFQUEUE queue, WDFREQUEST request, size_t out_len, si
             out->Mtu = s->Mtu;
             out->MuxId = s->MuxId;
             out->AggrProto = s->AggrProto;
+            out->AdapterCount = s->AdapterCount;
             KeReleaseSpinLock(&s->Lock, irql);
             out->ModemConnected = (dm_u32)InterlockedCompareExchange(&s->ModemConnected, 0, 0);
             out->LastModemStatus = (dm_i32)InterlockedCompareExchange(&s->LastModemStatus, 0, 0);
+            out->ServiceAttached = (dm_u32)InterlockedCompareExchange(&s->ServiceAttached, 0, 0);
             out->TxEthFrames = (dm_u64)InterlockedCompareExchange64(&s->TxEthFrames, 0, 0);
             out->TxIpv4Sent = (dm_u64)InterlockedCompareExchange64(&s->TxIpv4Sent, 0, 0);
             out->TxArpReplies = (dm_u64)InterlockedCompareExchange64(&s->TxArpReplies, 0, 0);
@@ -670,60 +1044,93 @@ static VOID WwanIoControl(WDFQUEUE queue, WDFREQUEST request, size_t out_len, si
             out->RxQmapBatches = (dm_u64)InterlockedCompareExchange64(&s->RxQmapBatches, 0, 0);
             out->RxIpv4Delivered = (dm_u64)InterlockedCompareExchange64(&s->RxIpv4Delivered, 0, 0);
             out->RxDropped = (dm_u64)InterlockedCompareExchange64(&s->RxDropped, 0, 0);
+            out->MbimCmdRx = (dm_u32)InterlockedCompareExchange(&s->MbimCmdRx, 0, 0);
+            out->MbimRspTx = (dm_u32)InterlockedCompareExchange(&s->MbimRspTx, 0, 0);
+            out->MbimFallback = (dm_u32)InterlockedCompareExchange(&s->MbimFallback, 0, 0);
+            out->MbimCmdDropped = (dm_u32)InterlockedCompareExchange(&s->MbimCmdDropped, 0, 0);
+            out->MbimRspDropped = (dm_u32)InterlockedCompareExchange(&s->MbimRspDropped, 0, 0);
             info = sizeof(*out);
+        }
+    } else if (code == DADA_WWAN_MBIM_ATTACH_IOCTL) {
+        DADA_WWAN_MBIM_ATTACH_REQ *req = NULL;
+        st = WdfRequestRetrieveInputBuffer(request, sizeof(*req), (PVOID *)&req, NULL);
+        if (NT_SUCCESS(st)) {
+            InterlockedExchange(&s->ServiceAttached, req->Attach ? 1 : 0);
+            if (!req->Attach) {
+                KIRQL irql;
+                KeAcquireSpinLock(&s->Lock, &irql);
+                s->CmdHead = s->CmdTail = 0u;
+                KeReleaseSpinLock(&s->Lock, irql);
+                KeSetEvent(&s->CmdEvent, IO_NO_INCREMENT, FALSE);
+            }
+            st = STATUS_SUCCESS;
+        }
+    } else if (code == DADA_WWAN_MBIM_RX_IOCTL) {
+        DADA_WWAN_MBIM_WAIT_REQ *req = NULL;
+        DADA_WWAN_MBIM_MSG *out = NULL;
+        ULONG timeout_ms = 200u;
+        if (in_len >= sizeof(*req) && NT_SUCCESS(WdfRequestRetrieveInputBuffer(request, sizeof(*req), (PVOID *)&req, NULL))) {
+            timeout_ms = req->TimeoutMs;
+            if (timeout_ms > 500u) timeout_ms = 500u;
+        }
+        st = WdfRequestRetrieveOutputBuffer(request, sizeof(*out), (PVOID *)&out, NULL);
+        if (NT_SUCCESS(st)) {
+            ULONG got = 0u;
+            if (!WwanPopMbimCmd(s, out->Data, DADA_WWAN_MBIM_MAX_FRAG, &got)) {
+                LARGE_INTEGER to;
+                to.QuadPart = -10000LL * (LONGLONG)timeout_ms;
+                KeWaitForSingleObject(&s->CmdEvent, Executive, KernelMode, FALSE, &to);
+                (VOID)WwanPopMbimCmd(s, out->Data, DADA_WWAN_MBIM_MAX_FRAG, &got);
+            }
+            if (got > 0u) {
+                out->Length = got;
+                out->Flags = 0u;
+                info = sizeof(*out);
+                st = STATUS_SUCCESS;
+            } else {
+                st = STATUS_IO_TIMEOUT;
+            }
+        }
+    } else if (code == DADA_WWAN_MBIM_TX_IOCTL) {
+        DADA_WWAN_MBIM_MSG *in_msg = NULL;
+        st = WdfRequestRetrieveInputBuffer(request, FIELD_OFFSET(DADA_WWAN_MBIM_MSG, Data), (PVOID *)&in_msg, NULL);
+        if (NT_SUCCESS(st)) {
+            if (in_msg->Length == 0u || in_msg->Length > DADA_WWAN_MBIM_MAX_FRAG ||
+                in_len < FIELD_OFFSET(DADA_WWAN_MBIM_MSG, Data) + in_msg->Length) {
+                st = STATUS_INVALID_PARAMETER;
+            } else {
+                st = WwanPushMbimRsp(s, in_msg->Data, in_msg->Length)
+                    ? STATUS_SUCCESS
+                    : STATUS_INSUFFICIENT_RESOURCES;
+            }
         }
     }
 
     UNREFERENCED_PARAMETER(out_len);
-    UNREFERENCED_PARAMETER(in_len);
     WdfRequestCompleteWithInformation(request, st, info);
 }
+
+/* ==================== PnP & Driver Entry ==================== */
 
 static NTSTATUS WwanPrepareHardware(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST trans) {
     UNREFERENCED_PARAMETER(raw);
     UNREFERENCED_PARAMETER(trans);
-    WWAN_STATE *s = WwanGetDevCtx(device)->S;
-    if (!s || !s->Adapter || s->AdapterStarted) return STATUS_SUCCESS;
 
-    NET_ADAPTER_LINK_LAYER_CAPABILITIES ll;
-    NET_ADAPTER_LINK_LAYER_CAPABILITIES_INIT(&ll, 1000000000ULL, 1000000000ULL);
-    NetAdapterSetLinkLayerCapabilities(s->Adapter, &ll);
-    NetAdapterSetLinkLayerMtuSize(s->Adapter, 1500u);
-
-    NET_ADAPTER_TX_CAPABILITIES tx;
-    NET_ADAPTER_TX_CAPABILITIES_INIT(&tx, 1u);
-    tx.MaximumNumberOfFragments = 16u;
-
-    NET_ADAPTER_RX_CAPABILITIES rx;
-    NET_ADAPTER_RX_CAPABILITIES_INIT_SYSTEM_MANAGED(&rx, WWAN_MAX_ETH_FRAME, 1u);
-    NetAdapterSetDataPathCapabilities(s->Adapter, &tx, &rx);
-
-    NET_ADAPTER_LINK_LAYER_ADDRESS mac;
-    NET_ADAPTER_LINK_LAYER_ADDRESS_INIT(&mac, 6u, kLocalMac);
-    NetAdapterSetPermanentLinkLayerAddress(s->Adapter, &mac);
-    NetAdapterSetCurrentLinkLayerAddress(s->Adapter, &mac);
-
-    NET_ADAPTER_RECEIVE_FILTER_CAPABILITIES rf;
-    NET_ADAPTER_RECEIVE_FILTER_CAPABILITIES_INIT(&rf, WwanSetReceiveFilter);
-    rf.SupportedPacketFilters = (NET_PACKET_FILTER_FLAGS)(
-        NDIS_PACKET_TYPE_DIRECTED | NDIS_PACKET_TYPE_MULTICAST |
-        NDIS_PACKET_TYPE_ALL_MULTICAST | NDIS_PACKET_TYPE_BROADCAST);
-    rf.MaximumMulticastAddresses = 32u;
-    NetAdapterSetReceiveFilterCapabilities(s->Adapter, &rf);
-
-    NET_ADAPTER_LINK_STATE ls;
-    NET_ADAPTER_LINK_STATE_INIT_DISCONNECTED(&ls);
-    NetAdapterSetLinkState(s->Adapter, &ls);
-
-    NTSTATUS st = NetAdapterStart(s->Adapter);
-    if (NT_SUCCESS(st)) s->AdapterStarted = TRUE;
-    return st;
+    MBB_DEVICE_MBIM_PARAMETERS mbim;
+    MBB_DEVICE_MBIM_PARAMETERS_INIT(&mbim,
+                                    MbbMbimVersion1Dot0Errata,
+                                    DADA_WWAN_MBIM_MAX_FRAG,
+                                    MbbMbimExtendedVersion2Dot0);
+    MbbDeviceSetMbimParameters(device, &mbim);
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS WwanReleaseHardware(WDFDEVICE device, WDFCMRESLIST trans) {
     UNREFERENCED_PARAMETER(trans);
     WWAN_STATE *s = WwanGetDevCtx(device)->S;
     if (!s) return STATUS_SUCCESS;
+    InterlockedExchange(&s->ServiceAttached, 0);
+    KeSetEvent(&s->CmdEvent, IO_NO_INCREMENT, FALSE);
     KeWaitForSingleObject(&s->StateMutex, Executive, KernelMode, FALSE, NULL);
     KIRQL irql;
     KeAcquireSpinLock(&s->Lock, &irql);
@@ -738,9 +1145,13 @@ static VOID WwanDeviceCleanup(WDFOBJECT obj) {
     WWAN_DEV_CTX *dctx = WwanGetDevCtx((WDFDEVICE)obj);
     WWAN_STATE *s = dctx->S;
     if (!s) return;
+    InterlockedExchange(&s->ServiceAttached, 0);
+    KeSetEvent(&s->CmdEvent, IO_NO_INCREMENT, FALSE);
     WwanStopWorkersLocked(s);
     if (s->TxRing) ExFreePoolWithTag(s->TxRing, WWAN_TAG);
     if (s->RxRing) ExFreePoolWithTag(s->RxRing, WWAN_TAG);
+    if (s->CmdRing) ExFreePoolWithTag(s->CmdRing, WWAN_TAG);
+    if (s->RspRing) ExFreePoolWithTag(s->RspRing, WWAN_TAG);
     ExFreePoolWithTag(s, WWAN_TAG);
     dctx->S = NULL;
 }
@@ -748,6 +1159,9 @@ static VOID WwanDeviceCleanup(WDFOBJECT obj) {
 static NTSTATUS WwanDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init) {
     UNREFERENCED_PARAMETER(driver);
     NTSTATUS st = NetDeviceInitConfig(init);
+    if (!NT_SUCCESS(st)) return st;
+
+    st = MbbDeviceInitConfig(init);
     if (!NT_SUCCESS(st)) return st;
 
     WDF_PNPPOWER_EVENT_CALLBACKS pnp;
@@ -769,9 +1183,13 @@ static NTSTATUS WwanDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init) {
     if (!s) return STATUS_INSUFFICIENT_RESOURCES;
     s->TxRing = (WWAN_FRAME *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(WWAN_FRAME) * WWAN_TX_SLOTS, WWAN_TAG);
     s->RxRing = (WWAN_FRAME *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(WWAN_FRAME) * WWAN_RX_SLOTS, WWAN_TAG);
-    if (!s->TxRing || !s->RxRing) {
+    s->CmdRing = (WWAN_MBIM_SLOT *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(WWAN_MBIM_SLOT) * WWAN_MBIM_SLOTS, WWAN_TAG);
+    s->RspRing = (WWAN_MBIM_SLOT *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(WWAN_MBIM_SLOT) * WWAN_MBIM_SLOTS, WWAN_TAG);
+    if (!s->TxRing || !s->RxRing || !s->CmdRing || !s->RspRing) {
         if (s->TxRing) ExFreePoolWithTag(s->TxRing, WWAN_TAG);
         if (s->RxRing) ExFreePoolWithTag(s->RxRing, WWAN_TAG);
+        if (s->CmdRing) ExFreePoolWithTag(s->CmdRing, WWAN_TAG);
+        if (s->RspRing) ExFreePoolWithTag(s->RspRing, WWAN_TAG);
         ExFreePoolWithTag(s, WWAN_TAG);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -782,7 +1200,17 @@ static NTSTATUS WwanDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init) {
     KeInitializeSpinLock(&s->Lock);
     KeInitializeMutex(&s->StateMutex, 0);
     KeInitializeEvent(&s->TxEvent, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&s->CmdEvent, SynchronizationEvent, FALSE);
     WwanGetDevCtx(device)->S = s;
+
+    MBB_DEVICE_CONFIG mbb_cfg;
+    MBB_DEVICE_CONFIG_INIT(&mbb_cfg,
+                           WwanSendMbimFragment,
+                           WwanReceiveMbimFragment,
+                           WwanSendDssData,
+                           WwanCreateAdapter);
+    st = MbbDeviceInitialize(device, &mbb_cfg);
+    if (!NT_SUCCESS(st)) return st;
 
     DECLARE_CONST_UNICODE_STRING(sym_name, DADA_WWAN_SYMLINK_NAME_W);
     st = WdfDeviceCreateSymbolicLink(device, &sym_name);
@@ -793,25 +1221,7 @@ static NTSTATUS WwanDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init) {
     qcfg.PowerManaged = WdfFalse;
     qcfg.EvtIoDeviceControl = WwanIoControl;
     st = WdfIoQueueCreate(device, &qcfg, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
-    if (!NT_SUCCESS(st)) return st;
-
-    NETADAPTER_INIT *ainit = NetAdapterInitAllocate(device);
-    if (!ainit) return STATUS_INSUFFICIENT_RESOURCES;
-
-    NET_ADAPTER_DATAPATH_CALLBACKS dp;
-    NET_ADAPTER_DATAPATH_CALLBACKS_INIT(&dp, WwanCreateTxQueue, WwanCreateRxQueue);
-    NetAdapterInitSetDatapathCallbacks(ainit, &dp);
-
-    WDF_OBJECT_ATTRIBUTES aattr;
-    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&aattr, WWAN_ADAPTER_CTX);
-    NETADAPTER adapter = NULL;
-    st = NetAdapterCreate(ainit, &aattr, &adapter);
-    NetAdapterInitFree(ainit);
-    if (!NT_SUCCESS(st)) return st;
-
-    WwanGetAdapterCtx(adapter)->S = s;
-    s->Adapter = adapter;
-    return STATUS_SUCCESS;
+    return st;
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path) {

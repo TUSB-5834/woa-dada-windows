@@ -15,6 +15,7 @@
 #include "abi.h"
 #include "proto.h"
 #include "qtee_svc.h"
+#include "mbim_bridge.h"
 
 static HANDLE gStopEvent = NULL;
 static HANDLE gDev = INVALID_HANDLE_VALUE;
@@ -708,6 +709,7 @@ static void run_modem_loop(int no_boot) {
     static DADA_IPA_QMI_SERVER ipaqmi;
     static DADA_QTEE_SVC qtee_svc;
     static MINK_BRIDGE_STATE mink_bridge;
+    static DADA_MBIM_BRIDGE mbim_bridge;
     static DADA_MODEM_QRTR_RX_REP rx_rep;
     static dm_u8 resp_qmi[12288];
     static dm_u8 resp_qrtr[12384];
@@ -730,7 +732,7 @@ static void run_modem_loop(int no_boot) {
     DadaTqftpServerInit(&tqftp);
     DadaIpaQmiServerInit(&ipaqmi);
 
-    log_line("dada_modem_service starting (v24 QTEE-RO-RPMB/FS/GPFS + IPFM + 5013/1059-4TLV + IPA-first)");
+    log_line("dada_modem_service starting (v25 MBBCx/MBIMEx2 + QTEE-RO-RPMB/FS/GPFS + IPFM + 5013/1059-4TLV + IPA-first)");
 
     while (WaitForSingleObject(gStopEvent, 0) != WAIT_OBJECT_0) {
         gDev = CreateFileW(L"\\\\.\\DadaModem", GENERIC_READ | GENERIC_WRITE,
@@ -741,6 +743,19 @@ static void run_modem_loop(int no_boot) {
         }
         ctx.Dev = gDev;
 
+        /* Auto-detect already-running MPSS so service restarts attach cleanly without re-booting MPSS */
+        int effective_no_boot = no_boot;
+        if (!effective_no_boot) {
+            static DADA_MODEM_SNAPSHOT pre_snap;
+            DWORD pret = 0;
+            memset(&pre_snap, 0, sizeof(pre_snap));
+            if (DeviceIoControl(gDev, DADA_MODEM_SNAPSHOT_IOCTL, NULL, 0, &pre_snap, sizeof(pre_snap), &pret, NULL) &&
+                pre_snap.MpssAlive && pre_snap.IpcrtrOpen) {
+                effective_no_boot = 1;
+                log_line("Detected live MPSS (mpssAlive=1, ipcrtrOpen=1); attaching without re-booting");
+            }
+        }
+
         /* Start QTEE read-only listeners (8192 RPMB, 10 FS, 28672 GPFS) + IPFM warm-up BEFORE MPSS boot */
         if (!qtee_svc.Started) {
             (void)DadaQteeSvcStart(&qtee_svc, L"C:\\ProgramData\\Dada\\Modem\\ro\\pfm\\licenses", gStopEvent, log_line);
@@ -748,7 +763,7 @@ static void run_modem_loop(int no_boot) {
 
         int ipa_started = 0;
         dm_u32 ipa_mem_off = 0;
-        if (!no_boot) {
+        if (!effective_no_boot) {
             /* Match Linux ipa_probe -> remoteproc_mpss order: bring up IPA/SMMU/SMEM497/GSI BEFORE booting MPSS. */
             DADA_MODEM_IPA_STATUS ipa_st;
             DWORD iret = 0;
@@ -777,8 +792,15 @@ static void run_modem_loop(int no_boot) {
             if (DeviceIoControl(gDev, DADA_MODEM_IPA_STATUS_IOCTL, NULL, 0, &ipa_st, sizeof(ipa_st), &iret, NULL)) {
                 ipa_started = ipa_st.Started ? 1 : 0;
                 ipa_mem_off = ipa_st.MemOffset;
+                if (ipa_st.DataEnabled) {
+                    ipaqmi.InitDriverSent = 1;
+                    ipaqmi.InitCompleteSent = 1;
+                }
             }
         }
+
+        /* Start native Windows 11 MBBCx/MBIMEx 2.0 <-> QRTR QMI bridge thread */
+        (void)DadaMbimBridgeStart(&mbim_bridge, gDev, gStopEvent, log_line);
 
         DADA_MODEM_RMTFS_INFO rinfo;
         DWORD rret = 0;
@@ -919,6 +941,8 @@ static void run_modem_loop(int no_boot) {
                                         pkt.Payload, pkt.Size, resp_qmi, sizeof(resp_qmi));
             } else if (pkt.DstPort == DADA_MODEM_PORT_QTEELS) {
                 handle_qteels_1059(gDev, &qtee_svc, pkt.SrcNode, pkt.SrcPort, pkt.Payload, pkt.Size);
+            } else if (pkt.DstPort == DADA_MODEM_PORT_MBIM_CLI) {
+                DadaMbimBridgeDeliverQrtr(&mbim_bridge, pkt.SrcNode, pkt.SrcPort, pkt.Payload, pkt.Size);
             } else {
                 LOG_BUF lb = { { 0 }, 0 };
                 lb_str(&lb, "QRTR_OTHER src="); lb_u32(&lb, pkt.SrcNode);
@@ -934,6 +958,7 @@ static void run_modem_loop(int no_boot) {
                 send_qrtr(gDev, resp_qrtr, qlen);
             }
         }
+        DadaMbimBridgeStop(&mbim_bridge);
         DadaQteeSvcStop(&qtee_svc);
         CloseHandle(gDev);
         gDev = INVALID_HANDLE_VALUE;

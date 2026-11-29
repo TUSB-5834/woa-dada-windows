@@ -1,0 +1,45 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/*
+ * User-mode MBBCx (\\.\DadaWwan) <-> QRTR QMI (\\.\DadaModem) bridge running
+ * inside dada_modem_service.exe.
+ */
+#ifndef DADA_MODEM_MBIM_BRIDGE_H
+#define DADA_MODEM_MBIM_BRIDGE_H
+
+#include <windows.h>
+#include "mbim.h"
+
+typedef void (*DADA_MBIM_LOG_FN)(const char *line);
+
+#define DADA_MBIM_QRTR_Q_SLOTS  16u
+
+typedef struct {
+    dm_u32 SrcNode;
+    dm_u32 SrcPort;
+    dm_u32 Len;
+    dm_u8 Data[2048];
+} DADA_MBIM_QRTR_SLOT;
+
+typedef struct {
+    HANDLE ModemDev;
+    HANDLE WwanDev;
+    HANDLE StopEvent;
+    HANDLE Thread;
+    HANDLE QrtrRxEvent;
+    CRITICAL_SECTION QrtrLock;
+    DADA_MBIM_QRTR_SLOT QrtrQ[DADA_MBIM_QRTR_Q_SLOTS];
+    dm_u32 QrtrHead;
+    dm_u32 QrtrTail;
+    dm_u16 NextQmiTxn;
+    dm_u32 ActivePdh;
+    int WdaConfigured;
+    int Started;
+    DADA_MBIM_LOG_FN LogFn;
+    DADA_MBIM_STATE State;
+} DADA_MBIM_BRIDGE;
+
+int DadaMbimBridgeStart(DADA_MBIM_BRIDGE *b, HANDLE modem_dev, HANDLE stop_event, DADA_MBIM_LOG_FN log_fn);
+void DadaMbimBridgeDeliverQrtr(DADA_MBIM_BRIDGE *b, dm_u32 src_node, dm_u32 src_port, const dm_u8 *data, dm_u32 len);
+void DadaMbimBridgeStop(DADA_MBIM_BRIDGE *b);
+
+#endif
