@@ -46,5 +46,14 @@ int main(void)
     failure(0, 0, 1, DB_BUSY); failure(0, 0, 0xffffffffu, DB_BUSY);
     failure(1, 0, 0, DB_LINES_LOW); failure(0, 0, 0, DB_NACK);
     failure(0, 1, 0, DB_CLOCK_TIMEOUT);
-    puts("Battery sample validation and failure-path GPIO restoration passed");
+    assert(DbMahToMwh(5400) == 20898);
+    assert(DbMahToMwh(4680) == 18112);
+    assert(DbSignedRateMw(-3619, 3892) == -14085);
+    assert(DbSignedRateMw(-503, 4143) == -2084);
+    assert(DbSignedRateMw(2500, 4200) == 10500);
+    assert(DbEstimatedSeconds(12600, -2084, 0) == 21765);
+    assert(DbEstimatedSeconds(12600, -2084, -3600) == 12600);
+    assert(DbEstimatedSeconds(12600, -20, 0) == DB_UNKNOWN_TIME);
+    assert(DbEstimatedSeconds(12600, 1500, 0) == DB_UNKNOWN_TIME);
+    puts("Battery sample validation, mW/mWh math, and failure-path GPIO restoration passed");
 }
