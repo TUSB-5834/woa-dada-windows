@@ -22,11 +22,12 @@
 #include "../dada-modem/proto.h"
 
 #define WWAN_TAG             'WdaD'
-#define WWAN_TX_SLOTS        64u
-#define WWAN_RX_SLOTS        128u
+#define WWAN_TX_SLOTS        512u
+#define WWAN_RX_SLOTS        2048u
 #define WWAN_MAX_IP_FRAME    2048u
 #define WWAN_MBIM_SLOTS      16u
 #define WWAN_MAX_SESSIONS    4u
+#define WWAN_LINK_SPEED_BPS  2500000000ULL /* 2.5 Gbps for generous TCP auto-tuning window */
 
 /* Minimal MBIM constants for pre-service boot fallback */
 #define MBIM_OPEN_MSG            0x00000001u
@@ -420,35 +421,47 @@ static VOID WwanNotifyTx(WWAN_STATE *s) {
     }
 }
 
-static BOOLEAN WwanEnqueueRxIp(WWAN_STATE *s, const UCHAR *ip, ULONG len) {
-    if (!s || !s->RxRing || !ip || len < 20u || len > WWAN_MAX_IP_FRAME) return FALSE;
-    UCHAR ver = (UCHAR)(ip[0] >> 4);
-    if (ver != 4u && ver != 6u) return FALSE;
+static VOID WwanEnqueueRxBatch(WWAN_STATE *s, const UCHAR *qmap_buf, ULONG qmap_len) {
+    if (!s || !s->RxRing || !qmap_buf || qmap_len == 0u) return;
 
-    BOOLEAN pushed = FALSE;
+    ULONG delivered = 0u;
+    ULONG dropped = 0u;
     NETPACKETQUEUE notify = NULL;
     KIRQL irql;
     KeAcquireSpinLock(&s->Lock, &irql);
-    ULONG next = (s->RxHead + 1u) % WWAN_RX_SLOTS;
-    if (next != s->RxTail && s->LinkUp) {
-        WWAN_FRAME *slot = &s->RxRing[s->RxHead];
-        RtlCopyMemory(slot->Bytes, ip, len);
-        slot->Length = len;
-        s->RxHead = next;
-        pushed = TRUE;
-        if (s->RxQueue && s->RxRunning && s->RxArmed) {
+    if (s->LinkUp) {
+        dm_u32 cur = 0u;
+        DADA_QMAP_FRAME f;
+        while (DadaQmapNextFrame(qmap_buf, qmap_len, &cur, &f)) {
+            if (f.IsCmd || f.PayloadLen < 20u || f.PayloadLen > WWAN_MAX_IP_FRAME) continue;
+            const UCHAR *ip = qmap_buf + f.PayloadOff;
+            UCHAR ver = (UCHAR)(ip[0] >> 4);
+            if (ver != 4u && ver != 6u) continue;
+            ULONG next = (s->RxHead + 1u) % WWAN_RX_SLOTS;
+            if (next != s->RxTail) {
+                WWAN_FRAME *slot = &s->RxRing[s->RxHead];
+                RtlCopyMemory(slot->Bytes, ip, f.PayloadLen);
+                slot->Length = f.PayloadLen;
+                s->RxHead = next;
+                delivered++;
+            } else {
+                dropped++;
+            }
+        }
+        if (delivered > 0u && s->RxQueue && s->RxRunning && s->RxArmed) {
             s->RxArmed = FALSE;
             notify = s->RxQueue;
             WdfObjectReference(notify);
         }
     }
     KeReleaseSpinLock(&s->Lock, irql);
+
     if (notify) {
         NetRxQueueNotifyMoreReceivedPacketsAvailable(notify);
         WdfObjectDereference(notify);
     }
-    if (!pushed) InterlockedIncrement64(&s->RxDropped);
-    return pushed;
+    if (delivered > 0u) InterlockedExchangeAdd64(&s->RxIpv4Delivered, (LONG64)delivered);
+    if (dropped > 0u) InterlockedExchangeAdd64(&s->RxDropped, (LONG64)dropped);
 }
 
 static NTSTATUS WwanOpenModemHandle(HANDLE *out_handle) {
@@ -476,6 +489,8 @@ static VOID WwanTxThreadFn(PVOID ctx) {
         PsTerminateSystemThread(STATUS_INSUFFICIENT_RESOURCES);
         return;
     }
+
+    KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
 
     while (!InterlockedCompareExchange(&s->Stopping, 0, 0)) {
         ULONG ip_len = 0;
@@ -521,11 +536,17 @@ static VOID WwanTxThreadFn(PVOID ctx) {
             InterlockedExchange(&s->ModemConnected, NT_SUCCESS(ost) ? 1 : 0);
         }
         if (hmod) {
-            IO_STATUS_BLOCK iosb;
-            RtlZeroMemory(&iosb, sizeof(iosb));
-            NTSTATUS st = ZwDeviceIoControlFile(hmod, NULL, NULL, NULL, &iosb,
-                                                DADA_MODEM_IPA_TX_IOCTL,
-                                                qmap_buf, qlen, NULL, 0);
+            NTSTATUS st = STATUS_DEVICE_BUSY;
+            for (ULONG attempt = 0; attempt < 20u; attempt++) {
+                IO_STATUS_BLOCK iosb;
+                RtlZeroMemory(&iosb, sizeof(iosb));
+                st = ZwDeviceIoControlFile(hmod, NULL, NULL, NULL, &iosb,
+                                           DADA_MODEM_IPA_TX_IOCTL,
+                                           qmap_buf, qlen, NULL, 0);
+                if (st != STATUS_DEVICE_BUSY) break;
+                if (InterlockedCompareExchange(&s->Stopping, 0, 0)) break;
+                KeStallExecutionProcessor(50);
+            }
             InterlockedExchange(&s->LastModemStatus, (LONG)st);
             if (NT_SUCCESS(st)) {
                 InterlockedIncrement64(&s->TxIpv4Sent);
@@ -557,6 +578,8 @@ static VOID WwanRxThreadFn(PVOID ctx) {
         PsTerminateSystemThread(STATUS_INSUFFICIENT_RESOURCES);
         return;
     }
+
+    KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
 
     while (!InterlockedCompareExchange(&s->Stopping, 0, 0)) {
         if (!hmod) {
@@ -591,15 +614,7 @@ static VOID WwanRxThreadFn(PVOID ctx) {
 
         if (rx_rep->Bytes == 0u || rx_rep->Bytes > DADA_MODEM_MAX_IPA_RX) continue;
         InterlockedIncrement64(&s->RxQmapBatches);
-
-        dm_u32 cur = 0u;
-        DADA_QMAP_FRAME f;
-        while (DadaQmapNextFrame(rx_rep->Data, rx_rep->Bytes, &cur, &f)) {
-            if (f.IsCmd || f.PayloadLen < 20u || f.PayloadLen > WWAN_MAX_IP_FRAME) continue;
-            if (WwanEnqueueRxIp(s, rx_rep->Data + f.PayloadOff, f.PayloadLen)) {
-                InterlockedIncrement64(&s->RxIpv4Delivered);
-            }
-        }
+        WwanEnqueueRxBatch(s, rx_rep->Data, rx_rep->Bytes);
     }
 
     if (hmod) ZwClose(hmod);
@@ -928,7 +943,7 @@ static NTSTATUS WwanCreateAdapter(WDFDEVICE device, NETADAPTER_INIT *adapter_ini
     actx->SessionId = sid;
 
     NET_ADAPTER_LINK_LAYER_CAPABILITIES ll;
-    NET_ADAPTER_LINK_LAYER_CAPABILITIES_INIT(&ll, 1000000000ULL, 1000000000ULL);
+    NET_ADAPTER_LINK_LAYER_CAPABILITIES_INIT(&ll, WWAN_LINK_SPEED_BPS, WWAN_LINK_SPEED_BPS);
     NetAdapterSetLinkLayerCapabilities(adapter, &ll);
     NetAdapterSetLinkLayerMtuSize(adapter, 1500u);
 
@@ -993,7 +1008,7 @@ static VOID WwanIoControl(WDFQUEUE queue, WDFREQUEST request, size_t out_len, si
                        updates, aborting in-flight MBIM_CID_CONNECT. Carrier MTU is passed
                        to TCP/IP via MBIM_CID_IP_CONFIGURATION instead. */
                     NET_ADAPTER_LINK_STATE ls;
-                    NET_ADAPTER_LINK_STATE_INIT(&ls, 1000000000ULL,
+                    NET_ADAPTER_LINK_STATE_INIT(&ls, WWAN_LINK_SPEED_BPS,
                                                 MediaConnectStateConnected,
                                                 MediaDuplexStateFull,
                                                 NetAdapterPauseFunctionTypeUnsupported,

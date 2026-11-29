@@ -122,11 +122,11 @@
 #define IPA_RING_ELEM_SIZE                  16u
 #define IPA_RING_BYTES                      (IPA_RING_COUNT * IPA_RING_ELEM_SIZE)
 #define IPA_LAN_RX_BUFS                     16u
-#define IPA_MODEM_RX_BUFS                   32u
-#define IPA_MODEM_TX_BUFS                   32u
+#define IPA_MODEM_RX_BUFS                   128u
+#define IPA_MODEM_TX_BUFS                   128u
 #define IPA_RX_BUF_SIZE                     DADA_MODEM_MAX_IPA_RX /* 8192 */
 #define IPA_TX_BUF_SIZE                     DADA_MODEM_MAX_IPA_TX /* 4096 */
-#define IPA_RX_QUEUE_SLOTS                  64u
+#define IPA_RX_QUEUE_SLOTS                  256u
 
 /* GSI opcodes / states / TRE flags */
 #define GSI_CH_TYPE_GPI                     2u
@@ -686,7 +686,7 @@ static VOID IpaProgramEndpoints(VOID) {
     IpaWr32(gIpa.Reg, IPA_REG_ENDP_INIT_SEQ(IPA_EP_AP_MODEM_TX), 0x04u); /* 2_PASS_SKIP_LAST_UC */
     IpaWr32(gIpa.Reg, IPA_REG_ENDP_STATUS(IPA_EP_AP_MODEM_TX), 1u | (IPA_EP_MODEM_AP_RX << 1));
 
-    /* 4. AP_MODEM_RX (ep 24): QMAP v5 (8B hdr), inline checksum, aggr 6KB/500us + SW_EOF */
+    /* 4. AP_MODEM_RX (ep 24): QMAP v5 (8B hdr), inline checksum, aggr 7KB/200us + SW_EOF */
     IpaWr32(gIpa.Reg, IPA_REG_ENDP_INIT_CFG(IPA_EP_AP_MODEM_RX), (1u << 1));
     IpaWr32(gIpa.Reg, IPA_REG_ENDP_INIT_HDR(IPA_EP_AP_MODEM_RX),
             8u | (1u << 6) | (1u << 7) | (1u << 19) | (2u << 20));
@@ -694,7 +694,7 @@ static VOID IpaProgramEndpoints(VOID) {
             1u | (1u << 1) | (1u << 3));
     IpaWr32(gIpa.Reg, IPA_REG_ENDP_INIT_HDR_META_MASK(IPA_EP_AP_MODEM_RX), 0xFF000000u);
     IpaWr32(gIpa.Reg, IPA_REG_ENDP_INIT_AGGR(IPA_EP_AP_MODEM_RX),
-            1u | (4u << 2) | (6u << 5) | (5u << 12) | (1u << 23));
+            1u | (4u << 2) | (7u << 5) | (2u << 12) | (1u << 23));
     IpaWr32(gIpa.Reg, IPA_REG_ENDP_INIT_HOLB_EN(IPA_EP_AP_MODEM_RX), 0u);
     IpaWr32(gIpa.Reg, IPA_REG_ENDP_INIT_RSRC_GRP(IPA_EP_AP_MODEM_RX), 1u); /* DST_DL */
     IpaWr32(gIpa.Reg, IPA_REG_ENDP_STATUS(IPA_EP_AP_MODEM_RX), 0u);
@@ -800,14 +800,15 @@ static VOID IpaSubmitRxBuf(IPA_GSI_CHAN *c, ULONGLONG pool_phys, ULONG *tre_map,
     c->TreIdx++;
 }
 
-static VOID IpaPollChannelRx(IPA_GSI_CHAN *c, PUCHAR pool_virt, ULONGLONG pool_phys,
-                             ULONG *tre_map, BOOLEAN is_modem_rx) {
+static ULONG IpaPollChannelRx(IPA_GSI_CHAN *c, PUCHAR pool_virt, ULONGLONG pool_phys,
+                              ULONG *tre_map, BOOLEAN is_modem_rx) {
     ULONG rp = IpaRd32(gIpa.Gsi, GSI_REG_EV_CNTXT_4(c->EvId));
     ULONG hw_idx = (rp - (ULONG)c->EvPhys) / IPA_RING_ELEM_SIZE;
-    if (hw_idx >= IPA_RING_COUNT || hw_idx == (c->EvIdx % IPA_RING_COUNT)) return;
+    if (hw_idx >= IPA_RING_COUNT || hw_idx == (c->EvIdx % IPA_RING_COUNT)) return 0u;
 
     ULONG idx = c->EvIdx % IPA_RING_COUNT;
     ULONG reposted = 0u;
+    BOOLEAN wake_rx = FALSE;
     while (idx != hw_idx) {
         KeMemoryBarrier();
         GSI_EVENT ev = c->EvVirt[idx];
@@ -826,7 +827,7 @@ static VOID IpaPollChannelRx(IPA_GSI_CHAN *c, PUCHAR pool_virt, ULONGLONG pool_p
                         RtlCopyMemory(s->Data, pool_virt + (SIZE_T)buf_idx * IPA_RX_BUF_SIZE, len);
                         gIpa.RxHead = (gIpa.RxHead + 1u) % IPA_RX_QUEUE_SLOTS;
                         gIpa.RxCount++;
-                        KeSetEvent(&gIpa.RxEvent, IO_NO_INCREMENT, FALSE);
+                        wake_rx = TRUE;
                     } else {
                         gIpa.RxDropped++;
                     }
@@ -842,29 +843,40 @@ static VOID IpaPollChannelRx(IPA_GSI_CHAN *c, PUCHAR pool_virt, ULONGLONG pool_p
     }
     GsiEvDoorbell(c, hw_idx);
     if (reposted > 0u) GsiChDoorbell(c);
+    if (wake_rx) KeSetEvent(&gIpa.RxEvent, IO_NO_INCREMENT, FALSE);
+    return reposted;
 }
 
-static VOID IpaPollModemTxCompletions(VOID) {
+static ULONG IpaPollModemTxCompletions(VOID) {
     IPA_GSI_CHAN *c = &gIpa.ChModemTx;
     ULONG rp = IpaRd32(gIpa.Gsi, GSI_REG_EV_CNTXT_4(c->EvId));
     ULONG hw_idx = (rp - (ULONG)c->EvPhys) / IPA_RING_ELEM_SIZE;
-    if (hw_idx >= IPA_RING_COUNT || hw_idx == (c->EvIdx % IPA_RING_COUNT)) return;
+    if (hw_idx >= IPA_RING_COUNT || hw_idx == (c->EvIdx % IPA_RING_COUNT)) return 0u;
 
+    ULONG done = 0u;
     KIRQL irql;
     KeAcquireSpinLock(&gIpa.TxLock, &irql);
     ULONG idx = c->EvIdx % IPA_RING_COUNT;
     while (idx != hw_idx) {
         gIpa.TxCompleted++;
         if (gIpa.ModemTxInFlight > 0u) gIpa.ModemTxInFlight--;
+        done++;
         idx = (idx + 1u) % IPA_RING_COUNT;
     }
     GsiEvDoorbell(c, hw_idx);
     KeReleaseSpinLock(&gIpa.TxLock, irql);
+    return done;
 }
 
 static VOID IpaPollThreadFn(PVOID ctx) {
     UNREFERENCED_PARAMETER(ctx);
+    KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
+
+    ULONGLONG last_active = 0ULL;
+    ULONG burst_spins = 0u;
+    ULONG stall_spins = 0u;
     while (!InterlockedCompareExchange(&gIpa.Stopping, 0, 0)) {
+        ULONG work = 0u;
         if (gIpa.Started && gIpa.Gsi) {
             if (gIpa.Reg) {
                 ULONG irq_stts = IpaRd32(gIpa.Reg, IPA_REG_IRQ_STTS);
@@ -873,14 +885,42 @@ static VOID IpaPollThreadFn(PVOID ctx) {
                     IpaWr32(gIpa.Reg, IPA_REG_IRQ_CLR, irq_stts);
                 }
             }
-            IpaPollChannelRx(&gIpa.ChLanRx, gIpa.LanRxPoolVirt, gIpa.LanRxPoolPhys, gIpa.LanRxBufForTre, FALSE);
+            (VOID)IpaPollChannelRx(&gIpa.ChLanRx, gIpa.LanRxPoolVirt, gIpa.LanRxPoolPhys, gIpa.LanRxBufForTre, FALSE);
             if (gIpa.DataEnabled) {
-                IpaPollModemTxCompletions();
-                IpaPollChannelRx(&gIpa.ChModemRx, gIpa.ModemRxPoolVirt, gIpa.ModemRxPoolPhys, gIpa.ModemRxBufForTre, TRUE);
+                work += IpaPollModemTxCompletions();
+                work += IpaPollChannelRx(&gIpa.ChModemRx, gIpa.ModemRxPoolVirt, gIpa.ModemRxPoolPhys, gIpa.ModemRxBufForTre, TRUE);
             }
         }
+
+        if (work > 0u) {
+            last_active = KeQueryInterruptTime();
+            stall_spins = 0u;
+            burst_spins++;
+            if ((burst_spins & 31u) == 0u) {
+                LARGE_INTEGER zero = { .QuadPart = 0 };
+                KeDelayExecutionThread(KernelMode, FALSE, &zero);
+            }
+            continue;
+        }
+
+        burst_spins = 0u;
+        if (gIpa.DataEnabled && last_active != 0ULL) {
+            ULONGLONG now = KeQueryInterruptTime();
+            /* Adaptive NAPI-like 4ms active window: 50us poll bypasses Windows 15.625ms timer tick */
+            if (now >= last_active && (now - last_active) < 40000ULL) {
+                KeStallExecutionProcessor(50);
+                stall_spins++;
+                if ((stall_spins & 7u) == 0u) {
+                    LARGE_INTEGER zero = { .QuadPart = 0 };
+                    KeDelayExecutionThread(KernelMode, FALSE, &zero);
+                }
+                continue;
+            }
+        }
+        stall_spins = 0u;
+
         LARGE_INTEGER timeout;
-        timeout.QuadPart = gIpa.DataEnabled ? -10000LL : -200000LL; /* 1 ms active, 20 ms idle */
+        timeout.QuadPart = gIpa.DataEnabled ? -10000LL : -200000LL; /* 1 ms active idle, 20 ms off */
         KeWaitForSingleObject(&gIpa.WakeEvent, Executive, KernelMode, FALSE, &timeout);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
@@ -1202,6 +1242,7 @@ NTSTATUS DadaIpaRx(ULONG timeout_ms, DADA_MODEM_IPA_RX_REP *rep) {
         }
         KeReleaseSpinLock(&gIpa.RxLock, irql);
         if (pass == 0u && timeout_ms > 0u) {
+            KeSetEvent(&gIpa.WakeEvent, IO_NO_INCREMENT, FALSE);
             LARGE_INTEGER to;
             to.QuadPart = -(LONGLONG)timeout_ms * 10000LL;
             NTSTATUS wst = KeWaitForSingleObject(&gIpa.RxEvent, Executive, KernelMode, FALSE, &to);

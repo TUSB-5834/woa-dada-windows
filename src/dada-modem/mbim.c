@@ -153,8 +153,8 @@ void DadaMbimStateInit(DADA_MBIM_STATE *st) {
     st->RegisterState = DADA_MBIM_REG_DEREGISTERED;
     st->RegisterMode = 1u; /* Automatic */
     st->PacketState = DADA_MBIM_PS_DETACHED;
-    st->UplinkSpeed = 150000000ULL;
-    st->DownlinkSpeed = 1000000000ULL;
+    st->UplinkSpeed = 500000000ULL;
+    st->DownlinkSpeed = 2500000000ULL;
     st->Rssi = 99u;
     st->ErrorRate = 99u;
     st->SignalInterval = 5u;
