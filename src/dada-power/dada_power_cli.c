@@ -1,0 +1,263 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* User-mode CLI for Xiaomi 15 DadaPower (Phases 1B..5: Buck, Type-C, FastChg, Wireless). */
+#include <windows.h>
+#include <stdint.h>
+#include <string.h>
+#include "abi.h"
+#include "../dada-sensors/abi.h"
+
+static HANDLE gOut;
+
+static void ps(const char *s) {
+    DWORD w = 0;
+    WriteFile(gOut, s, (DWORD)strlen(s), &w, NULL);
+}
+static void pu32(uint32_t v) {
+    char b[16], r[16]; int n = 0, k = 0;
+    if (!v) b[n++] = '0';
+    else { while (v) { r[k++] = (char)('0' + v % 10u); v /= 10u; } while (k) b[n++] = r[--k]; }
+    b[n] = 0; ps(b);
+}
+static void pi32(int32_t v) {
+    if (v < 0) { ps("-"); pu32((uint32_t)(-(int64_t)v)); } else pu32((uint32_t)v);
+}
+static void px32(uint32_t v) {
+    static const char h[] = "0123456789abcdef";
+    char b[11]; b[0] = '0'; b[1] = 'x';
+    for (int i = 0; i < 8; i++) b[2 + i] = h[(v >> (28 - i * 4)) & 0xfu];
+    b[10] = 0; ps(b);
+}
+static void px8(uint8_t v) {
+    static const char h[] = "0123456789abcdef";
+    char b[3]; b[0] = h[v >> 4]; b[1] = h[v & 0xfu]; b[2] = 0; ps(b);
+}
+static void pbytes(const uint8_t *p, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) { px8(p[i]); if (i + 1u < n) ps(" "); }
+}
+
+static int cmd_contains(const char *needle) {
+    const WCHAR *cmd = GetCommandLineW();
+    if (!cmd) return 0;
+    size_t nlen = strlen(needle);
+    for (; *cmd; cmd++) {
+        size_t i = 0;
+        for (; i < nlen; i++) {
+            WCHAR c = cmd[i];
+            if (!c) break;
+            if (c >= L'A' && c <= L'Z') c = (WCHAR)(c + 32);
+            if ((WCHAR)needle[i] != c) break;
+        }
+        if (i == nlen) return 1;
+    }
+    return 0;
+}
+
+static const char *chg_type_name(int32_t t) {
+    switch (t) {
+    case 0: return "UNKNOWN"; case 1: return "SDP"; case 2: return "CDP";
+    case 3: return "DCP"; case 4: return "FLOAT"; case 5: return "HVDCP2";
+    case 6: return "HVDCP3"; case 7: return "HVDCP3_B"; case 8: return "HVDCP3P5";
+    case 9: return "TYPEC"; case 10: return "PD"; case 11: return "PD_VERIFY";
+    case 12: return "PPS"; case 14: return "ACA"; case 15: return "OCP";
+    default: return "OTHER";
+    }
+}
+
+static const char *jeita_name(uint32_t z) {
+    switch (z) {
+    case DADA_JEITA_COLD_STOP: return "COLD_STOP(<0C)";
+    case DADA_JEITA_COOL_LOW:  return "COOL_LOW(0-5C)";
+    case DADA_JEITA_COOL_MID:  return "COOL_MID(5-10C)";
+    case DADA_JEITA_COOL_HIGH: return "COOL_HIGH(10-15C)";
+    case DADA_JEITA_NORMAL:    return "NORMAL(15-45C)";
+    case DADA_JEITA_WARM_LOW:  return "WARM_LOW(45-48C)";
+    case DADA_JEITA_WARM_HIGH: return "WARM_HIGH(48-55C)";
+    case DADA_JEITA_HOT_STOP:  return "HOT_STOP(>=55C)";
+    default: return "UNKNOWN";
+    }
+}
+
+static const char *fc_state_name(uint32_t st) {
+    switch (st) {
+    case 0: return "IDLE";
+    case 1: return "PD9V_BUCK";
+    case 2: return "PPS_PREPARE";
+    case 3: return "PPS_CP_ACTIVE";
+    case 4: return "FAULT_LOCKOUT";
+    default: return "OTHER";
+    }
+}
+
+static void print_status(HANDLE hp) {
+    DADA_POWER_STATUS_REP s;
+    DWORD got = 0;
+    memset(&s, 0, sizeof(s));
+    if (!DeviceIoControl(hp, DADA_POWER_STATUS_IOCTL, NULL, 0, &s, sizeof(s), &got, NULL)) {
+        ps("ERROR: DADA_POWER_STATUS_IOCTL failed, err="); pu32(GetLastError()); ps("\n");
+        return;
+    }
+
+    ps("=== DADA POWER STATUS v4 (tick="); pu32(s.TickCount); ps(") ===\n");
+    ps("  GLINK: open="); pu32(s.PmicOpen); ps(" ack="); pu32(s.PmicAcked);
+    ps(" rcid="); pu32(s.PmicRcid); ps(" sync="); pu32(s.SyncDone);
+    ps(" err="); pu32(s.SyncErrors); ps(" SC8585="); pu32(s.Sc8585Present);
+    ps(" ovpGate="); pu32(s.Sc8585OvpGateEn); ps("\n");
+
+    ps("  GAUGE(src="); pu32(s.GaugeSource); ps("): vbat="); pu32(s.VbatMv);
+    ps(" mV  ibat="); pi32(s.IbatMa); ps(" mA  soc="); pu32(s.Soc);
+    ps("%  tbat="); pi32(s.TbatDeciC / 10); ps(".");
+    pu32((uint32_t)((s.TbatDeciC < 0 ? -s.TbatDeciC : s.TbatDeciC) % 10)); ps(" C\n");
+
+    ps("\n=== PHASE 2: WIRED BUCK ===\n");
+    ps("  usb="); pi32(s.UsbOnline); ps(" type="); pi32(s.UsbRealType);
+    ps("("); ps(chg_type_name(s.UsbRealType)); ps(")");
+    ps(" vbus="); pi32(s.BusVoltMv); ps(" mV  ibus="); pi32(s.BusCurrMa);
+    ps(" mA  vsys="); pi32(s.VsysVoltMv); ps(" mV\n");
+    ps("  adsp_icl="); pi32(s.AdspIclMa); ps(" mA  chg_st="); pi32(s.ChgStatus);
+    ps(" zone="); ps(jeita_name(s.JeitaZone)); ps(" en="); pu32(s.PolicyEnableChg);
+    ps(" tgt_icl="); pi32(s.PolicyIclMa); ps(" tgt_ichg="); pi32(s.PolicyIchgMa);
+    ps(" wrErr="); pu32(s.BuckWriteErrors); ps("\n");
+
+    ps("\n=== PHASE 3: TYPE-C / UCSI / PHY / SMMU ===\n");
+    ps("  USBC_PAN: en="); pu32(s.PanEnSent); ps(" cnt="); pu32(s.PanNotifyCount);
+    ps(" orient="); pu32(s.PanOrient); ps(" mux="); pu32(s.PanMuxCtrl); ps("\n");
+    ps("  UCSI: init="); pu32(s.UcsiInitDone); ps(" valid="); pu32(s.UcsiValid);
+    ps(" cci="); px32(s.UcsiCci); ps(" flags="); px32(s.UcsiConnStatus);
+    ps(" conn="); pu32(s.UcsiConnected);
+    ps(" pwrDir="); pu32(s.UcsiPowerDir); ps(" partner="); pu32(s.UcsiPartnerType);
+    ps(" rdo="); px32(s.UcsiRdo); ps("\n");
+    ps("  PD_MCA: state="); pi32(s.PdCurrentState); ps(" role="); pi32(s.PdDataRole);
+    ps(" tcMode="); pi32(s.TypecMode); ps(" ccOrient="); pi32(s.TypecCcOrient);
+    ps(" ppsMaxW="); pi32(s.PpsMaxPowerW); ps(" pdoValid="); pu32(s.PdoValid); ps("\n");
+    ps("  SMMU(0x40): slot="); pu32(s.UsbSmmuSlot); ps(" s2cr="); px32(s.UsbSmmuS2cr);
+    ps(" eUSB2_host="); pu32(s.Eusb2HostApplied);
+    ps(" e8=0x"); px8((uint8_t)s.Eusb2ForceEnE8); ps(" ed=0x"); px8((uint8_t)s.Eusb2ForceValED); ps("\n");
+    ps("  QMP: ok="); pu32(s.QmpAccessible); ps(" mode00="); px32(s.QmpModeCtrl00);
+    ps(" rst10="); px32(s.QmpResetOvrd10); ps(" typec1C="); px32(s.QmpTypecCtrl1C);
+    ps(" pcs="); px32(s.QmpPcsStatus); ps(" actOrient="); pu32(s.ActiveOrient); ps("\n");
+    ps("  PORTSC1="); px32(s.XhciPortSc1); ps(" PORTSC2="); px32(s.XhciPortSc2); ps("\n");
+
+    ps("\n=== PHASE 4: WIRED FAST CHARGING (en="); pu32(s.FastChgEnabled); ps(") ===\n");
+    ps("  state="); ps(fc_state_name(s.FastChgState));
+    ps(" ratio="); pu32(s.FastChgRatio); ps(":1");
+    ps(" fault="); px32(s.FastChgFaultReason);
+    ps(" reqPPS="); pu32(s.FastChgReqPpsMv); ps("mV/"); pu32(s.FastChgReqPpsMa); ps("mA\n");
+    ps("  SC8585 CP: sw="); pu32(s.CpSwitching); ps(" vbus="); pu32(s.CpVbusMv);
+    ps("mV ibus="); pu32(s.CpIbusMa); ps("mA vbat="); pu32(s.CpVbatMv);
+    ps("mV tdie="); pi32(s.CpTdieC); ps("C flt13="); px32(s.CpFaultReg13); ps("\n");
+    if (s.PdoValid) {
+        for (unsigned i = 0; i < DADA_PD_MAX_PDOS; i++) {
+            if (s.Pdos[i].MaxVoltMv == 0 && s.Pdos[i].MaxCurrMa == 0) continue;
+            ps("    PDO["); pu32(i + 1u); ps("] ");
+            pi32(s.Pdos[i].MinVoltMv); ps(".."); pi32(s.Pdos[i].MaxVoltMv);
+            ps(" mV @ "); pi32(s.Pdos[i].MaxCurrMa); ps(" mA\n");
+        }
+    }
+
+    ps("\n=== PHASE 5: WIRELESS CHARGING NU1652 (en="); pu32(s.WlsEnabled); ps(") ===\n");
+    ps("  pwrGood="); pu32(s.WlsPowerGood); ps(" comm="); pu32(s.WlsCommOk);
+    ps(" fod="); pu32(s.WlsFodApplied); ps(" wpcGate="); pu32(s.WlsWpcGateEn);
+    ps(" icl="); pi32(s.WlsAppliedIclMa); ps(" mA\n");
+    ps("  vout="); pu32(s.WlsVoutMv); ps(" mV  vrect="); pu32(s.WlsVrectMv);
+    ps(" mV  iout="); pu32(s.WlsIoutMa); ps(" mA  temp="); pu32(s.WlsTempC);
+    ps(" C  mode="); pu32(s.WlsPowerMode); ps(" txMax="); pu32(s.WlsTxMaxPowerW); ps(" W\n");
+}
+
+static void print_probe(HANDLE hp, uint32_t flags) {
+    DADA_POWER_PROBE_REQ req = { DADA_POWER_ABI_VERSION, flags };
+    DADA_POWER_PROBE_REP rep;
+    DWORD got = 0;
+    memset(&rep, 0, sizeof(rep));
+    if (!DeviceIoControl(hp, DADA_POWER_PROBE_IOCTL, &req, sizeof(req), &rep, sizeof(rep), &got, NULL)) {
+        ps("ERROR: DADA_POWER_PROBE_IOCTL failed, err="); pu32(GetLastError()); ps("\n");
+        return;
+    }
+    ps("\n=== PROBE ===\n");
+    ps("  SC8585@6e: ok="); pu32(rep.Sc8585Ok); ps(" dev_id=0x"); px8(rep.Sc8585DeviceId);
+    ps(" regs[00..17]: "); pbytes(rep.Sc8585Regs00_17, 24u); ps("\n");
+    ps("  NU1652@41: ok="); pu32(rep.Nu1652Ok); ps(" regs[20..2F]: "); pbytes(rep.Nu1652Regs20_2F, 16u); ps("\n");
+    ps("  eUSB2@7fd: ok="); pu32(rep.Eusb2Ok); ps(" en46=0x"); px8(rep.Eusb2EnCtl46);
+    ps(" tune: "); pbytes(rep.Eusb2Tune50_5B, 12u); ps("\n");
+}
+
+static void mca_read_print(HANDLE hp, uint32_t prop) {
+    DADA_POWER_MCA_REQ req;
+    DADA_POWER_MCA_REP rep;
+    DWORD got = 0;
+    memset(&req, 0, sizeof(req));
+    memset(&rep, 0, sizeof(rep));
+    req.Version = DADA_POWER_ABI_VERSION;
+    req.IsWrite = 0u;
+    req.PropId = prop;
+    req.DataLen = 84u;
+    if (!DeviceIoControl(hp, DADA_POWER_MCA_IOCTL, &req, sizeof(req), &rep, sizeof(rep), &got, NULL)) {
+        ps("  "); px32(prop); ps(": ioctl_err="); pu32(GetLastError()); ps("\n");
+        return;
+    }
+    uint32_t w0 = (uint32_t)rep.Data[0] | ((uint32_t)rep.Data[1] << 8) | ((uint32_t)rep.Data[2] << 16) | ((uint32_t)rep.Data[3] << 24);
+    uint32_t w1 = (uint32_t)rep.Data[4] | ((uint32_t)rep.Data[5] << 8) | ((uint32_t)rep.Data[6] << 16) | ((uint32_t)rep.Data[7] << 24);
+    uint32_t w2 = (uint32_t)rep.Data[8] | ((uint32_t)rep.Data[9] << 8) | ((uint32_t)rep.Data[10] << 16) | ((uint32_t)rep.Data[11] << 24);
+    ps("  "); px32(prop); ps(": ok="); pu32(rep.Ok); ps(" rc="); px32(rep.RemoteRc);
+    ps(" w0="); pi32((int32_t)w0); ps("("); px32(w0); ps(")");
+    if (w1 || w2) { ps(" w1="); pi32((int32_t)w1); ps(" w2="); pi32((int32_t)w2); }
+    ps("\n");
+}
+
+static void run_scanpd(HANDLE hp) {
+    ps("=== MCA PD PROP SCAN (0x21000..0x2102C) ===\n");
+    for (uint32_t p = 0x21000u; p <= 0x2102cu; p++) {
+        mca_read_print(hp, p);
+    }
+    ps("=== MCA USB PROP SCAN (0x20001..0x20010) ===\n");
+    for (uint32_t p = 0x20001u; p <= 0x20010u; p++) {
+        mca_read_print(hp, p);
+    }
+    ps("=== MCA BUCK PROP SCAN (0x2001..0x202A) ===\n");
+    for (uint32_t p = 0x2001u; p <= 0x202au; p++) {
+        mca_read_print(hp, p);
+    }
+}
+
+static void send_ctrl(HANDLE hp, uint32_t cmd, uint32_t val, const char *msg) {
+    DADA_POWER_CTRL_REQ req = { DADA_POWER_ABI_VERSION, cmd, val, 0u };
+    DWORD got = 0;
+    DeviceIoControl(hp, DADA_POWER_CTRL_IOCTL, &req, sizeof(req), NULL, 0, &got, NULL);
+    ps(msg); ps("\n");
+    Sleep(1200);
+}
+
+void mainCRTStartup(void) {
+    gOut = GetStdHandle(STD_OUTPUT_HANDLE);
+
+    HANDLE hp = CreateFileW(L"\\\\.\\DadaPower", GENERIC_READ | GENERIC_WRITE,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (hp == INVALID_HANDLE_VALUE) {
+        ps("ERROR: open \\\\.\\DadaPower failed, err="); pu32(GetLastError()); ps("\n");
+        ExitProcess(1);
+    }
+
+    if (cmd_contains("suspend")) send_ctrl(hp, DADA_CTRL_CMD_SET_SUSPEND, 1u, "Sent SUSPEND=1");
+    else if (cmd_contains("resume")) send_ctrl(hp, DADA_CTRL_CMD_SET_SUSPEND, 0u, "Sent SUSPEND=0");
+    else if (cmd_contains("resync")) send_ctrl(hp, DADA_CTRL_CMD_FORCE_RESYNC, 1u, "Sent FORCE_RESYNC");
+    else if (cmd_contains("cc1")) send_ctrl(hp, DADA_CTRL_CMD_FORCE_ORIENT, 1u, "Sent FORCE_ORIENT=CC1");
+    else if (cmd_contains("cc2")) send_ctrl(hp, DADA_CTRL_CMD_FORCE_ORIENT, 2u, "Sent FORCE_ORIENT=CC2");
+    else if (cmd_contains("ccauto")) send_ctrl(hp, DADA_CTRL_CMD_FORCE_ORIENT, 0u, "Sent FORCE_ORIENT=AUTO");
+    else if (cmd_contains("otg_on")) send_ctrl(hp, DADA_CTRL_CMD_SET_OTG_BOOST, 1u, "Sent OTG_BOOST=1");
+    else if (cmd_contains("otg_off")) send_ctrl(hp, DADA_CTRL_CMD_SET_OTG_BOOST, 0u, "Sent OTG_BOOST=0");
+    else if (cmd_contains("fast_on")) send_ctrl(hp, DADA_CTRL_CMD_SET_FAST_CHG, 1u, "Sent FAST_CHG=1");
+    else if (cmd_contains("fast_off")) send_ctrl(hp, DADA_CTRL_CMD_SET_FAST_CHG, 0u, "Sent FAST_CHG=0");
+    else if (cmd_contains("wls_on")) send_ctrl(hp, DADA_CTRL_CMD_SET_WLS_CHG, 1u, "Sent WLS_CHG=1");
+    else if (cmd_contains("wls_off")) send_ctrl(hp, DADA_CTRL_CMD_SET_WLS_CHG, 0u, "Sent WLS_CHG=0");
+
+    print_status(hp);
+
+    if (cmd_contains("probe")) {
+        print_probe(hp, cmd_contains("wake") ? DADA_PROBE_FLAG_WAKE_SC8585 : 0u);
+    }
+    if (cmd_contains("scanpd")) {
+        run_scanpd(hp);
+    }
+
+    CloseHandle(hp);
+    ExitProcess(0);
+}
