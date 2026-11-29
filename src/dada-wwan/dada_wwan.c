@@ -284,8 +284,8 @@ static VOID WwanHandleFallbackMbim(WWAN_STATE *s, const UCHAR *req, ULONG len) {
             Wr32Le(info + 8u, 1u);          /* VoiceClass = NoVoice */
             Wr32Le(info + 12u, 2u);         /* SimClass = SimRemovable */
             Wr32Le(info + 16u, 0x00000060u);/* DataClass = LTE | 5G */
-            Wr32Le(info + 20u, 0u);         /* SmsCaps */
-            Wr32Le(info + 24u, 0u);         /* ControlCaps */
+            Wr32Le(info + 20u, 0x00000003u);/* SmsCaps = PDU_Receive | PDU_Send */
+            Wr32Le(info + 24u, 0x00000001u);/* ControlCaps = RegManual */
             Wr32Le(info + 28u, 4u);         /* MaxSessions */
             status = MBIM_STATUS_SUCCESS;
             info_len = 64u;
@@ -988,7 +988,10 @@ static VOID WwanIoControl(WDFQUEUE queue, WDFREQUEST request, size_t out_len, si
 
                 st = WwanStartWorkersLocked(s);
                 if (NT_SUCCESS(st) && ad) {
-                    NetAdapterSetLinkLayerMtuSize(ad, s->Mtu);
+                    /* Do NOT call NetAdapterSetLinkLayerMtuSize after NetAdapterStart:
+                       NetAdapterCx tears down and rebinds all Tx/Rx queues on dynamic MTU
+                       updates, aborting in-flight MBIM_CID_CONNECT. Carrier MTU is passed
+                       to TCP/IP via MBIM_CID_IP_CONFIGURATION instead. */
                     NET_ADAPTER_LINK_STATE ls;
                     NET_ADAPTER_LINK_STATE_INIT(&ls, 1000000000ULL,
                                                 MediaConnectStateConnected,

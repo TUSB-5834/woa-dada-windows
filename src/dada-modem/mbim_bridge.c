@@ -38,6 +38,15 @@ static void ml_ipv4(MBLOG *b, dm_u32 ip) {
     ml_u32(b, ip & 0xFFu);
 }
 
+static void ml_hex(MBLOG *b, const dm_u8 *p, dm_u32 len) {
+    static const char kHex[] = "0123456789abcdef";
+    for (dm_u32 i = 0; i < len && b->Len + 2u < sizeof(b->Buf); i++) {
+        b->Buf[b->Len++] = kHex[(p[i] >> 4) & 0xFu];
+        b->Buf[b->Len++] = kHex[p[i] & 0xFu];
+    }
+    b->Buf[b->Len] = '\0';
+}
+
 static void mb_log(DADA_MBIM_BRIDGE *b, const char *s) {
     if (b && b->LogFn && s) b->LogFn(s);
 }
@@ -86,9 +95,10 @@ void DadaMbimBridgeDeliverQrtr(DADA_MBIM_BRIDGE *b, dm_u32 src_node, dm_u32 src_
 
 static int find_qmi_server(DADA_MBIM_BRIDGE *b, dm_u32 svc, dm_u32 *node_out, dm_u32 *port_out) {
     static DADA_MODEM_SNAPSHOT snap;
+    HANDLE h = (b->ModemTxDev != INVALID_HANDLE_VALUE) ? b->ModemTxDev : b->ModemDev;
     DWORD ret = 0;
     memset(&snap, 0, sizeof(snap));
-    if (!DeviceIoControl(b->ModemDev, DADA_MODEM_SNAPSHOT_IOCTL, NULL, 0, &snap, sizeof(snap), &ret, NULL)) {
+    if (!DeviceIoControl(h, DADA_MODEM_SNAPSHOT_IOCTL, NULL, 0, &snap, sizeof(snap), &ret, NULL)) {
         return 0;
     }
     dm_u32 cap = (dm_u32)(sizeof(snap.Servers) / sizeof(snap.Servers[0]));
@@ -102,9 +112,10 @@ static int find_qmi_server(DADA_MBIM_BRIDGE *b, dm_u32 svc, dm_u32 *node_out, dm
     return 0;
 }
 
-static int mbim_qmi_transact(DADA_MBIM_BRIDGE *b, dm_u32 svc, dm_u16 msg_id,
-                             const dm_u8 *req_qmi, dm_u32 req_len, dm_u16 txn_id,
-                             dm_u8 *resp_out, dm_u32 resp_cap, dm_u32 *resp_len_out) {
+static int mbim_qmi_transact_to(DADA_MBIM_BRIDGE *b, dm_u32 svc, dm_u16 msg_id,
+                                const dm_u8 *req_qmi, dm_u32 req_len, dm_u16 txn_id,
+                                dm_u8 *resp_out, dm_u32 resp_cap, dm_u32 *resp_len_out,
+                                DWORD timeout_ms) {
     dm_u32 node = 0, port = 0;
     if (!find_qmi_server(b, svc, &node, &port)) return 0;
 
@@ -114,12 +125,13 @@ static int mbim_qmi_transact(DADA_MBIM_BRIDGE *b, dm_u32 svc, dm_u16 msg_id,
                                  node, port, req_qmi, req_len);
     if (!qlen) return 0;
 
+    HANDLE h = (b->ModemTxDev != INVALID_HANDLE_VALUE) ? b->ModemTxDev : b->ModemDev;
     DWORD tx_ret = 0;
-    if (!DeviceIoControl(b->ModemDev, DADA_MODEM_QRTR_TX_IOCTL, qrtr, qlen, NULL, 0, &tx_ret, NULL)) {
+    if (!DeviceIoControl(h, DADA_MODEM_QRTR_TX_IOCTL, qrtr, qlen, NULL, 0, &tx_ret, NULL)) {
         return 0;
     }
 
-    DWORD deadline = GetTickCount() + 2500u;
+    DWORD deadline = GetTickCount() + timeout_ms;
     while (WaitForSingleObject(b->StopEvent, 0) != WAIT_OBJECT_0) {
         DADA_MBIM_QRTR_SLOT item;
         int got = 0;
@@ -150,6 +162,12 @@ static int mbim_qmi_transact(DADA_MBIM_BRIDGE *b, dm_u32 svc, dm_u16 msg_id,
         WaitForSingleObject(b->QrtrRxEvent, rem);
     }
     return 0;
+}
+
+static int mbim_qmi_transact(DADA_MBIM_BRIDGE *b, dm_u32 svc, dm_u16 msg_id,
+                             const dm_u8 *req_qmi, dm_u32 req_len, dm_u16 txn_id,
+                             dm_u8 *resp_out, dm_u32 resp_cap, dm_u32 *resp_len_out) {
+    return mbim_qmi_transact_to(b, svc, msg_id, req_qmi, req_len, txn_id, resp_out, resp_cap, resp_len_out, 1200u);
 }
 
 static int wwan_send_mbim(DADA_MBIM_BRIDGE *b, const dm_u8 *data, dm_u32 len) {
@@ -503,7 +521,7 @@ static int mbim_op_connect(void *ctx, dm_u32 session_id, dm_u32 activate, const 
     DADA_WDS_START_RESP sr;
     memset(&sr, 0, sizeof(sr));
     int start_ok = 0;
-    if (mbim_qmi_transact(b, DADA_QMI_SVC_WDS, DADA_WDS_START_NET, req, n, txn, resp, sizeof(resp), &rlen) &&
+    if (mbim_qmi_transact_to(b, DADA_QMI_SVC_WDS, DADA_WDS_START_NET, req, n, txn, resp, sizeof(resp), &rlen, 5000u) &&
         DadaWdsDecodeStartNet(resp, rlen, &sr)) {
         if (sr.QmiResult == 0u || sr.QmiError == 0x001Au /* NO_EFFECT = already connected */) {
             if (sr.PacketDataHandle) b->ActivePdh = sr.PacketDataHandle;
@@ -516,8 +534,9 @@ static int mbim_op_connect(void *ctx, dm_u32 session_id, dm_u32 activate, const 
     memset(&ws, 0, sizeof(ws));
     txn = ++b->NextQmiTxn;
     n = DadaWdsBuildGetSettings(req, sizeof(req), txn);
-    int got_ip = (mbim_qmi_transact(b, DADA_QMI_SVC_WDS, DADA_WDS_GET_SETTINGS, req, n, txn, resp, sizeof(resp), &rlen) &&
-                  DadaWdsDecodeSettings(resp, rlen, &ws) && ws.HasIpv4 && ws.Ipv4Addr != 0u);
+    int gs_tx = mbim_qmi_transact_to(b, DADA_QMI_SVC_WDS, DADA_WDS_GET_SETTINGS, req, n, txn, resp, sizeof(resp), &rlen, 2500u);
+    int gs_dec = gs_tx ? DadaWdsDecodeSettings(resp, rlen, &ws) : 0;
+    int got_ip = (gs_dec && ws.HasIpv4 && ws.Ipv4Addr != 0u) ? 1 : 0;
 
     if (!got_ip) {
         MBLOG lb = { { 0 }, 0 };
@@ -525,6 +544,9 @@ static int mbim_op_connect(void *ctx, dm_u32 session_id, dm_u32 activate, const 
         ml_str(&lb, " startOk="); ml_u32(&lb, (dm_u32)start_ok);
         ml_str(&lb, " qmiRes="); ml_u32(&lb, sr.QmiResult);
         ml_str(&lb, " qmiErr="); ml_u32(&lb, sr.QmiError);
+        ml_str(&lb, " gsTx="); ml_u32(&lb, (dm_u32)gs_tx);
+        ml_str(&lb, " gsDec="); ml_u32(&lb, (dm_u32)gs_dec);
+        ml_str(&lb, " gsLen="); ml_u32(&lb, rlen);
         mb_log(b, lb.Buf);
         st->ActivationState = DADA_MBIM_ACT_DEACTIVATED;
         return 0;
@@ -601,6 +623,49 @@ static void mbim_op_refresh_stats(void *ctx, DADA_MBIM_STATE *st) {
     }
 }
 
+static DWORD WINAPI wwansvc_refresh_thread(LPVOID param) {
+    DADA_MBIM_BRIDGE *b = (DADA_MBIM_BRIDGE *)param;
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (!scm) return 0;
+    SC_HANDLE svc = OpenServiceW(scm, L"WwanSvc", SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS);
+    if (svc) {
+        SERVICE_STATUS ss;
+        memset(&ss, 0, sizeof(ss));
+        if (ControlService(svc, SERVICE_CONTROL_STOP, &ss)) {
+            for (int i = 0; i < 40; i++) {
+                if (WaitForSingleObject(b->StopEvent, 100) == WAIT_OBJECT_0) {
+                    CloseServiceHandle(svc);
+                    CloseServiceHandle(scm);
+                    return 0;
+                }
+                if (QueryServiceStatus(svc, &ss) && ss.dwCurrentState == SERVICE_STOPPED) break;
+            }
+            BOOL ok = StartServiceW(svc, 0, NULL);
+            if (b->Started) {
+                MBLOG lb = { { 0 }, 0 };
+                ml_str(&lb, "MBIM_WWANSVC_REFRESH startOk="); ml_u32(&lb, (dm_u32)ok);
+                mb_log(b, lb.Buf);
+            }
+        }
+        CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
+    return 0;
+}
+
+static void maybe_refresh_wwansvc_after_fallback(DADA_MBIM_BRIDGE *b) {
+    if (b->WwanRefreshed || b->WwanDev == INVALID_HANDLE_VALUE || !b->State.DeviceId[0]) return;
+    DADA_WWAN_STATS ws;
+    DWORD ret = 0;
+    memset(&ws, 0, sizeof(ws));
+    if (DeviceIoControl(b->WwanDev, DADA_WWAN_GET_STATS_IOCTL, NULL, 0, &ws, sizeof(ws), &ret, NULL) &&
+        ws.MbimFallback > 0u) {
+        b->WwanRefreshed = 1;
+        HANDLE th = CreateThread(NULL, 0, wwansvc_refresh_thread, b, 0, NULL);
+        if (th) CloseHandle(th);
+    }
+}
+
 /* ==================== Worker Thread ==================== */
 
 static DWORD WINAPI mbim_thread_fn(LPVOID param) {
@@ -635,6 +700,8 @@ static DWORD WINAPI mbim_thread_fn(LPVOID param) {
             /* Initial QMI pull & push full state snapshot to Windows WwanSvc */
             refresh_modem_identity(b);
             refresh_dynamic_state(b, 0);
+            b->StateInitialized = 1;
+            maybe_refresh_wwansvc_after_fallback(b);
             dm_u32 ilen;
             if ((ilen = DadaMbimBuildIndRadioState(&b->State, rsp_buf, sizeof(rsp_buf))) > 0u) wwan_send_mbim(b, rsp_buf, ilen);
             if ((ilen = DadaMbimBuildIndSlotStatus(&b->State, 0u, rsp_buf, sizeof(rsp_buf))) > 0u) wwan_send_mbim(b, rsp_buf, ilen);
@@ -652,6 +719,7 @@ static DWORD WINAPI mbim_thread_fn(LPVOID param) {
             BOOL ok = DeviceIoControl(b->WwanDev, DADA_WWAN_MBIM_RX_IOCTL,
                                       &wreq, sizeof(wreq), &rx_msg, sizeof(rx_msg), &got, NULL);
             if (ok && rx_msg.Length >= 12u) {
+                DWORD t0 = GetTickCount();
                 dm_u32 mtype = (dm_u32)rx_msg.Data[0] | ((dm_u32)rx_msg.Data[1] << 8) |
                                ((dm_u32)rx_msg.Data[2] << 16) | ((dm_u32)rx_msg.Data[3] << 24);
                 dm_u32 cid = (rx_msg.Length >= 40u)
@@ -663,15 +731,12 @@ static DWORD WINAPI mbim_thread_fn(LPVOID param) {
                        ((dm_u32)rx_msg.Data[42] << 16) | ((dm_u32)rx_msg.Data[43] << 24))
                     : 0u;
 
-                /* Keep QMI state fresh on key queries */
-                if (mtype == DADA_MBIM_COMMAND_MSG && ctype == DADA_MBIM_CMD_QUERY &&
-                    (cid == DADA_MBIM_CID_SUBSCRIBER_READY || cid == DADA_MBIM_CID_REGISTER_STATE ||
-                     cid == DADA_MBIM_CID_PACKET_SERVICE || cid == DADA_MBIM_CID_SIGNAL_STATE ||
-                     cid == DADA_MBIM_CID_DEVICE_CAPS)) {
-                    if (!b->State.DeviceId[0] || !b->State.SimIccId[0] || !b->State.SubscriberId[0]) {
-                        refresh_modem_identity(b);
-                    }
+                /* Never block MBIM queries on slow QMI polls; reply instantly from cache.
+                   Only fetch once if initial identity/state hasn't been populated yet. */
+                if (!b->StateInitialized) {
+                    refresh_modem_identity(b);
                     refresh_dynamic_state(b, 0);
+                    b->StateInitialized = 1;
                 }
 
                 dm_u32 rlen = DadaMbimHandleMessage(&b->State, &kOps, b,
@@ -681,11 +746,28 @@ static DWORD WINAPI mbim_thread_fn(LPVOID param) {
                     wwan_send_mbim(b, rsp_buf, rlen);
                 }
 
+                DWORD dt = GetTickCount() - t0;
+                const char *sname = "OTH";
+                int is_oth = 1;
+                if (rx_msg.Length >= 36u) {
+                    if (memcmp(rx_msg.Data + 20u, DADA_MBIM_UUID_BASIC_CONNECT, 16u) == 0) { sname = "BC"; is_oth = 0; }
+                    else if (memcmp(rx_msg.Data + 20u, DADA_MBIM_UUID_SMS, 16u) == 0) { sname = "SMS"; is_oth = 0; }
+                    else if (memcmp(rx_msg.Data + 20u, DADA_MBIM_UUID_MS_BC_EXT, 16u) == 0) { sname = "EXT"; is_oth = 0; }
+                }
+                dm_u32 rst = (rlen >= 44u && mtype == DADA_MBIM_COMMAND_MSG)
+                    ? ((dm_u32)rsp_buf[40] | ((dm_u32)rsp_buf[41] << 8) | ((dm_u32)rsp_buf[42] << 16) | ((dm_u32)rsp_buf[43] << 24))
+                    : 0u;
                 MBLOG lb = { { 0 }, 0 };
-                ml_str(&lb, "MBIM_CMD type="); ml_u32(&lb, mtype);
+                ml_str(&lb, "MBIM_CMD svc="); ml_str(&lb, sname);
+                ml_str(&lb, " type="); ml_u32(&lb, mtype);
                 ml_str(&lb, " cid="); ml_u32(&lb, cid);
                 ml_str(&lb, " set="); ml_u32(&lb, ctype);
+                ml_str(&lb, " st="); ml_u32(&lb, rst);
                 ml_str(&lb, " rlen="); ml_u32(&lb, rlen);
+                ml_str(&lb, " dt="); ml_u32(&lb, (dm_u32)dt);
+                if (is_oth && rx_msg.Length >= 36u) {
+                    ml_str(&lb, " uuid="); ml_hex(&lb, rx_msg.Data + 20u, 16u);
+                }
                 mb_log(b, lb.Buf);
             } else if (!ok) {
                 DWORD err = GetLastError();
@@ -697,9 +779,13 @@ static DWORD WINAPI mbim_thread_fn(LPVOID param) {
             }
 
             DWORD now = GetTickCount();
-            if ((now - last_poll) >= 3000u) {
+            if ((now - last_poll) >= 5000u) {
                 last_poll = now;
+                if (!b->State.DeviceId[0] || !b->State.SimIccId[0] || !b->State.SubscriberId[0]) {
+                    refresh_modem_identity(b);
+                }
                 refresh_dynamic_state(b, 1);
+                maybe_refresh_wwansvc_after_fallback(b);
             }
         }
     }
@@ -711,6 +797,11 @@ static DWORD WINAPI mbim_thread_fn(LPVOID param) {
         CloseHandle(b->WwanDev);
         b->WwanDev = INVALID_HANDLE_VALUE;
     }
+    if (b->OwnsModemTxDev && b->ModemTxDev != INVALID_HANDLE_VALUE) {
+        CloseHandle(b->ModemTxDev);
+        b->ModemTxDev = INVALID_HANDLE_VALUE;
+        b->OwnsModemTxDev = 0;
+    }
     mb_log(b, "MBIM_BRIDGE thread exiting");
     return 0;
 }
@@ -719,6 +810,11 @@ int DadaMbimBridgeStart(DADA_MBIM_BRIDGE *b, HANDLE modem_dev, HANDLE stop_event
     if (!b || modem_dev == INVALID_HANDLE_VALUE) return 0;
     memset(b, 0, sizeof(*b));
     b->ModemDev = modem_dev;
+    /* Open a dedicated handle to \\.\DadaModem so TX/SNAPSHOT IOCTLs never serialize
+       behind the main thread's synchronous 100ms QRTR_RX_IOCTL FileObject lock. */
+    b->ModemTxDev = CreateFileW(L"\\\\.\\DadaModem", GENERIC_READ | GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    b->OwnsModemTxDev = (b->ModemTxDev != INVALID_HANDLE_VALUE) ? 1 : 0;
     b->WwanDev = INVALID_HANDLE_VALUE;
     b->StopEvent = stop_event;
     b->LogFn = log_fn;

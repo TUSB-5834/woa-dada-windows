@@ -22,6 +22,8 @@ typedef struct {
 
 typedef struct {
     HANDLE ModemDev;
+    HANDLE ModemTxDev;
+    int OwnsModemTxDev;
     HANDLE WwanDev;
     HANDLE StopEvent;
     HANDLE Thread;
@@ -35,6 +37,8 @@ typedef struct {
     int WdaConfigured;
     int UserRadioOff;
     int SimProvisioned;
+    int StateInitialized;
+    int WwanRefreshed;
     int Started;
     DADA_MBIM_LOG_FN LogFn;
     DADA_MBIM_STATE State;

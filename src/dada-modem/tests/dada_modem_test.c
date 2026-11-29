@@ -892,7 +892,10 @@ static void test_mbim_ex2(void) {
     qlen = make_mbim_cmd(req, 40u, DADA_MBIM_UUID_BASIC_CONNECT, DADA_MBIM_CID_REGISTER_STATE, DADA_MBIM_CMD_QUERY, NULL, 0u);
     rlen = DadaMbimHandleMessage(&st, &ops, &radio_hook, req, qlen, rsp, sizeof(rsp));
     assert(rlen > 48u + 52u && *(dm_u32 *)(rsp + 48 + 4) == DADA_MBIM_REG_HOME &&
-           *(dm_u32 *)(rsp + 48 + 20) == 52u && *(dm_u32 *)(rsp + 48 + 48) == (DADA_MBIM_DC_LTE | DADA_MBIM_DC_5G));
+           *(dm_u32 *)(rsp + 48 + 12) == (DADA_MBIM_DC_LTE | DADA_MBIM_DC_5G) &&
+           *(dm_u32 *)(rsp + 48 + 20) == 52u &&
+           *(dm_u32 *)(rsp + 48 + 44) == 2u &&
+           *(dm_u32 *)(rsp + 48 + 48) == (DADA_MBIM_DC_LTE | DADA_MBIM_DC_5G));
 
     qlen = make_mbim_cmd(req, 4u, DADA_MBIM_UUID_BASIC_CONNECT, DADA_MBIM_CID_PACKET_SERVICE, DADA_MBIM_CMD_QUERY, NULL, 0u);
     rlen = DadaMbimHandleMessage(&st, &ops, &radio_hook, req, qlen, rsp, sizeof(rsp));
@@ -901,8 +904,18 @@ static void test_mbim_ex2(void) {
 
     qlen = make_mbim_cmd(req, 5u, DADA_MBIM_UUID_BASIC_CONNECT, DADA_MBIM_CID_SIGNAL_STATE, DADA_MBIM_CMD_QUERY, NULL, 0u);
     rlen = DadaMbimHandleMessage(&st, &ops, &radio_hook, req, qlen, rsp, sizeof(rsp));
+    /* MBIM_RSRP_SNR_INFO layout: [32]=RSRP(-89+157=68), [36]=SNR(215/5+46=89), [40]=RsrpThr(0xFFFFFFFF), [44]=SnrThr, [48]=SystemType */
     assert(rlen == 48u + 52u && *(dm_u32 *)(rsp + 48 + 20) == 28u && *(dm_u32 *)(rsp + 48 + 24) == 24u &&
-           *(dm_u32 *)(rsp + 48 + 28) == 1u && *(dm_u32 *)(rsp + 48 + 48) == DADA_MBIM_DC_5G_SA);
+           *(dm_u32 *)(rsp + 48 + 28) == 1u &&
+           *(dm_u32 *)(rsp + 48 + 32) == 68u &&
+           *(dm_u32 *)(rsp + 48 + 36) == 89u &&
+           *(dm_u32 *)(rsp + 48 + 40) == 0xFFFFFFFFu &&
+           *(dm_u32 *)(rsp + 48 + 44) == 0xFFFFFFFFu &&
+           *(dm_u32 *)(rsp + 48 + 48) == DADA_MBIM_DC_5G_SA);
+
+    qlen = make_mbim_cmd(req, 51u, DADA_MBIM_UUID_BASIC_CONNECT, DADA_MBIM_CID_EMERGENCY_MODE, DADA_MBIM_CMD_QUERY, NULL, 0u);
+    rlen = DadaMbimHandleMessage(&st, &ops, &radio_hook, req, qlen, rsp, sizeof(rsp));
+    assert(rlen == 48u + 4u && *(dm_u32 *)(rsp + 40) == 0u && *(dm_u32 *)(rsp + 48 + 0) == 0u);
 
     /* 5. CONNECT (SET with UTF-16LE "ctnet") -> IP_CONFIGURATION (BE IPv4) */
     dm_u8 conn_in[80];
@@ -937,6 +950,11 @@ static void test_mbim_ex2(void) {
     qlen = make_mbim_cmd(req, 9u, DADA_MBIM_UUID_MS_BC_EXT, DADA_MBIM_CID_MS_SLOT_MAPPINGS, DADA_MBIM_CMD_SET, slot_set, 16u);
     rlen = DadaMbimHandleMessage(&st, &ops, &slot_hook, req, qlen, rsp, sizeof(rsp));
     assert(rlen == 48u + 16u && slot_hook == 101u && *(dm_u32 *)(rsp + 48 + 12) == 1u);
+
+    /* 6b. SMS_CONFIGURATION exact 24B header (48+24=72) */
+    qlen = make_mbim_cmd(req, 10u, DADA_MBIM_UUID_SMS, DADA_MBIM_CID_SMS_CONFIG, DADA_MBIM_CMD_QUERY, NULL, 0u);
+    rlen = DadaMbimHandleMessage(&st, &ops, &slot_hook, req, qlen, rsp, sizeof(rsp));
+    assert(rlen == 48u + 24u && *(dm_u32 *)(rsp + 40) == 0u && *(dm_u32 *)(rsp + 48 + 0) == 1u);
 
     /* 7. Indications & SIM BCD decoders */
     assert(DadaMbimBuildIndSubscriberReady(&st, rsp, sizeof(rsp)) > 44u + 28u && *(dm_u32 *)(rsp + 0) == DADA_MBIM_INDICATE_STATUS_MSG);

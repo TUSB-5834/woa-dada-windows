@@ -59,6 +59,7 @@ extern "C" {
 #define DADA_MBIM_CID_PACKET_STATS          20u
 #define DADA_MBIM_CID_IP_PACKET_FILTERS     22u
 #define DADA_MBIM_CID_MULTICARRIER_PROV     23u
+#define DADA_MBIM_CID_EMERGENCY_MODE        24u
 
 /* Microsoft Basic Connect Extensions CIDs */
 #define DADA_MBIM_CID_MS_PROV_CONTEXT_V2    1u

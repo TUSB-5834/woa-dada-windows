@@ -246,9 +246,9 @@ static dm_u32 encode_radio_state(const DADA_MBIM_STATE *st, dm_u8 *info, dm_u32 
 
 static dm_u32 encode_pin(const DADA_MBIM_STATE *st, dm_u8 *info, dm_u32 cap) {
     if (cap < 12u) return 0u;
-    wr32_le(info + 0u, st->PinState ? 2u : 0u); /* PinType: 0=None, 2=Pin1 */
-    wr32_le(info + 4u, st->PinState ? 1u : 0u); /* PinState: 0=Unlocked, 1=Locked */
-    wr32_le(info + 8u, 3u);                     /* RemainingAttempts */
+    wr32_le(info + 0u, st->PinState ? 2u : 0u);          /* PinType: 0=None, 2=Pin1 */
+    wr32_le(info + 4u, st->PinState ? 1u : 0u);          /* PinState: 0=Unlocked, 1=Locked */
+    wr32_le(info + 8u, st->PinState ? 3u : 0xFFFFFFFFu); /* RemainingAttempts */
     return 12u;
 }
 
@@ -302,12 +302,20 @@ static dm_u32 encode_register_state(const DADA_MBIM_STATE *st, dm_u8 *info, dm_u
     dm_u32 hdr = (st->HostMbimExtVer >= 0x0200u) ? 52u : 48u;
     if (cap < hdr) return 0u;
     memset(info, 0, hdr);
+    int registered = (st->RegisterState == DADA_MBIM_REG_HOME ||
+                      st->RegisterState == DADA_MBIM_REG_ROAMING ||
+                      st->RegisterState == DADA_MBIM_REG_PARTNER) ? 1 : 0;
+    dm_u32 avail_dc = 0u;
+    if (registered) {
+        if (st->DataClass == DADA_MBIM_DC_5G) avail_dc = DADA_MBIM_DC_LTE | DADA_MBIM_DC_5G;
+        else avail_dc = st->DataClass;
+    }
     wr32_le(info + 0u, 0u); /* NwError */
     wr32_le(info + 4u, st->RegisterState);
     wr32_le(info + 8u, st->RegisterMode ? st->RegisterMode : 1u);
-    wr32_le(info + 12u, st->DataClass);
-    wr32_le(info + 16u, st->RegisterState >= DADA_MBIM_REG_HOME ? 1u : 0u); /* GSM */
-    wr32_le(info + 44u, 0u); /* RegistrationFlag */
+    wr32_le(info + 12u, avail_dc);
+    wr32_le(info + 16u, registered ? 1u : 0u); /* GSM */
+    wr32_le(info + 44u, registered ? 0x00000002u : 0u); /* PacketServiceAutomaticAttach */
     if (hdr >= 52u) {
         wr32_le(info + 48u, DADA_MBIM_DC_LTE | DADA_MBIM_DC_5G); /* PreferredDataClasses */
     }
@@ -362,9 +370,10 @@ static dm_u32 encode_signal_state(const DADA_MBIM_STATE *st, dm_u8 *info, dm_u32
         wr32_le(info + 20u, 28u); /* RsrpSnrOffset */
         wr32_le(info + 24u, 24u); /* RsrpSnrSize = 4 + 20 */
         wr32_le(info + 28u, 1u);  /* ElementCount = 1 */
+        /* MBIMEx 2.0 MBIM_RSRP_SNR_INFO (20B): RSRP, SNR, RsrpThreshold, SnrThreshold, SystemType */
         wr32_le(info + 32u, (dm_u32)rsrp_code);
-        wr32_le(info + 36u, 0xFFFFFFFFu); /* RsrpThreshold */
-        wr32_le(info + 40u, (dm_u32)snr_code);
+        wr32_le(info + 36u, (dm_u32)snr_code);
+        wr32_le(info + 40u, 0xFFFFFFFFu); /* RsrpThreshold */
         wr32_le(info + 44u, 0xFFFFFFFFu); /* SnrThreshold */
         wr32_le(info + 48u, st->DataClass);
         return 52u;
@@ -483,11 +492,11 @@ static dm_u32 encode_prov_contexts(const DADA_MBIM_STATE *st, int is_v2, dm_u8 *
 }
 
 static dm_u32 encode_device_services(dm_u8 *info, dm_u32 cap) {
-    static const dm_u32 kBcCids[17] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 19, 20, 22 };
+    static const dm_u32 kBcCids[18] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 19, 20, 22, 24 };
     static const dm_u32 kSmsCids[5] = { 1, 2, 3, 4, 5 };
     static const dm_u32 kExtCids[6] = { 1, 5, 6, 7, 8, 15 };
     dm_u32 off0 = 32u;
-    dm_u32 sz0 = 24u + 17u * 4u;
+    dm_u32 sz0 = 24u + 18u * 4u;
     dm_u32 off1 = off0 + sz0;
     dm_u32 sz1 = 24u + 5u * 4u;
     dm_u32 off2 = off1 + sz1;
@@ -502,8 +511,8 @@ static dm_u32 encode_device_services(dm_u8 *info, dm_u32 cap) {
     wr32_le(info + 24u, off2); wr32_le(info + 28u, sz2);
 
     memcpy(info + off0, DADA_MBIM_UUID_BASIC_CONNECT, 16u);
-    wr32_le(info + off0 + 20u, 17u);
-    for (dm_u32 i = 0; i < 17u; i++) wr32_le(info + off0 + 24u + i * 4u, kBcCids[i]);
+    wr32_le(info + off0 + 20u, 18u);
+    for (dm_u32 i = 0; i < 18u; i++) wr32_le(info + off0 + 24u + i * 4u, kBcCids[i]);
 
     memcpy(info + off1, DADA_MBIM_UUID_SMS, 16u);
     wr32_le(info + off1 + 20u, 5u);
@@ -720,6 +729,13 @@ dm_u32 DadaMbimHandleMessage(
             }
             status = DADA_MBIM_STATUS_SUCCESS;
             break;
+        case DADA_MBIM_CID_EMERGENCY_MODE:
+            if (out_cap >= 4u) {
+                wr32_le(out_info + 0u, 0u); /* MBIM_EMERGENCY_MODE_OFF */
+                out_len = 4u;
+            }
+            status = DADA_MBIM_STATUS_SUCCESS;
+            break;
         default:
             status = DADA_MBIM_STATUS_NO_DEVICE_SUP;
             break;
@@ -780,13 +796,16 @@ dm_u32 DadaMbimHandleMessage(
             break;
         }
     } else if (memcmp(uuid, DADA_MBIM_UUID_SMS, 16u) == 0) {
-        if (cid == DADA_MBIM_CID_SMS_CONFIG && out_cap >= 20u) {
-            memset(out_info, 0, 20u);
-            wr32_le(out_info + 0u, 1u); /* SmsStorageState = Initialized */
-            wr32_le(out_info + 4u, 0u); /* Format = PDU */
-            wr32_le(out_info + 8u, 10u);/* MaxMessages */
-            wr32_le(out_info + 12u, 160u);
-            out_len = 20u;
+        if (cid == DADA_MBIM_CID_SMS_CONFIG && out_cap >= 24u) {
+            /* USB-IF MBIM 1.0 Table 10-108: 24-byte fixed header (incl. ScAddressOffset/Size) */
+            memset(out_info, 0, 24u);
+            wr32_le(out_info + 0u, 1u);   /* SmsStorageState = Initialized */
+            wr32_le(out_info + 4u, 0u);   /* Format = PDU */
+            wr32_le(out_info + 8u, 10u);  /* MaxMessages */
+            wr32_le(out_info + 12u, 160u);/* CdmaShortMessageSize */
+            wr32_le(out_info + 16u, 0u);  /* ScAddressOffset */
+            wr32_le(out_info + 20u, 0u);  /* ScAddressSize */
+            out_len = 24u;
             status = DADA_MBIM_STATUS_SUCCESS;
         } else if (cid == DADA_MBIM_CID_SMS_READ && out_cap >= 8u) {
             wr32_le(out_info + 0u, 0u); /* Format = PDU */
