@@ -102,6 +102,26 @@ BOOLEAN SmProcessorNotification(PEPHANDLE handle, ULONG notification, PVOID data
         ((PPEP_PPM_QUERY_PLATFORM_STATES)data)->PlatformStateCount = 0;
         return TRUE;
     }
+    if (notification == PEP_NOTIFY_PPM_QUERY_VETO_REASONS) {
+        if (!data)
+            return FALSE;
+        ((PPEP_PPM_QUERY_VETO_REASONS)data)->VetoReasonCount = 1;
+        return TRUE;
+    }
+    if (notification == PEP_NOTIFY_PPM_QUERY_VETO_REASON) {
+        static const WCHAR reason[] = L"RetentionDisabled";
+        PPEP_PPM_QUERY_VETO_REASON query = data;
+        if (!query || query->VetoReason != 1)
+            return FALSE;
+        if (!query->Name) {
+            query->NameSize = sizeof(reason);
+            return TRUE;
+        }
+        if (query->NameSize < sizeof(reason))
+            return FALSE;
+        RtlCopyMemory(query->Name, reason, sizeof(reason));
+        return TRUE;
+    }
     if (notification == PEP_NOTIFY_PPM_PERF_CHECK_COMPLETE) {
         if (KeQueryInterruptTime() - Sm.LastSample >= 200000)
             SmWake();
@@ -115,8 +135,9 @@ BOOLEAN SmProcessorNotification(PEPHANDLE handle, ULONG notification, PVOID data
         information->IdleProcessorsDiscounted = TRUE;
         information->SchedulerDirectedTransitionsSupported = FALSE;
         information->AffinitizePerfSet = FALSE;
-        information->WorstCaseTransitionLatency = 2000000;
-        information->WorstCaseTransitionOverhead = 1000000;
+        /* Units are 100 ns: match the 20 ms passive worker interval, 1 ms overhead. */
+        information->WorstCaseTransitionLatency = 200000;
+        information->WorstCaseTransitionOverhead = 10000;
         return TRUE;
     }
     if (!core)
@@ -127,7 +148,7 @@ BOOLEAN SmProcessorNotification(PEPHANDLE handle, ULONG notification, PVOID data
         PPEP_PPM_QUERY_CAPABILITIES capabilities = data;
         RtlZeroMemory(capabilities, sizeof(*capabilities));
         capabilities->FeedbackCounterCount = 2;
-        capabilities->IdleStateCount = 1;
+        capabilities->IdleStateCount = 2;
         capabilities->PerformanceStatesSupported = TRUE;
         capabilities->DiscretePerformanceStateCount = SM_LEVEL_COUNT;
         return TRUE;
@@ -148,8 +169,11 @@ BOOLEAN SmProcessorNotification(PEPHANDLE handle, ULONG notification, PVOID data
     case PEP_NOTIFY_PPM_FEEDBACK_READ: {
         PPEP_PPM_FEEDBACK_READ read = data;
         ULONG khz = (ULONG)InterlockedCompareExchange((volatile LONG *)&Sm.ObservedKhz[domain], 0, 0);
+        ULONGLONG max_age = (Sm.Applied[domain] == 0)
+                                ? (InterlockedCompareExchange(&Sm.DisplayOn, 0, 0) ? 15000000ULL : 30000000ULL)
+                                : 5000000ULL;
         if (read->CounterIndex >= 2 || !khz || !Sm.LastObservation ||
-            KeQueryInterruptTime() - Sm.LastObservation > 5000000)
+            KeQueryInterruptTime() - Sm.LastObservation > max_age)
             return FALSE;
         /* Report the firmware's current level, including firmware-side limits. */
         read->InstantaneousValue = read->CounterIndex ? khz : (khz + 500) / 1000;
@@ -188,8 +212,9 @@ BOOLEAN SmProcessorNotification(PEPHANDLE handle, ULONG notification, PVOID data
     }
     case PEP_NOTIFY_PPM_PERF_SET: {
         PPEP_PPM_PERF_SET request = data;
+        ULONG ceiling = SmChooseLevel(domain, request->MaximumPerformance, request->MaximumPerformance);
         index = SmChooseLevel(domain, request->DesiredPerformance, request->MaximumPerformance);
-        SmRequestLevel(domain, index);
+        SmRequestPerf(domain, index, ceiling);
         return TRUE;
     }
     case PEP_NOTIFY_PPM_PERF_SET_STATE: {
@@ -200,7 +225,7 @@ BOOLEAN SmProcessorNotification(PEPHANDLE handle, ULONG notification, PVOID data
                               request->MaximumPerformanceState);
         if (index == MAXULONG)
             return FALSE;
-        SmRequestLevel(domain, index);
+        SmRequestPerf(domain, index, SmLevelFromState(request->MaximumPerformanceState));
         return TRUE;
     }
     case PEP_NOTIFY_PPM_QUERY_PERF_EPP_SUPPORT:
@@ -212,21 +237,32 @@ BOOLEAN SmProcessorNotification(PEPHANDLE handle, ULONG notification, PVOID data
         return TRUE;
     case PEP_NOTIFY_PPM_QUERY_IDLE_STATES_V2: {
         PPEP_PPM_QUERY_IDLE_STATES_V2 states = data;
-        if (states->Count != 1)
+        PEP_PROCESSOR_IDLE_STATE_V2 *idle;
+        if (states->Count != 2)
             return FALSE;
-        RtlZeroMemory(states->IdleStates, sizeof(states->IdleStates[0]));
-        states->IdleStates[0].Interruptible = TRUE;
-        states->IdleStates[0].CacheCoherent = TRUE;
-        states->IdleStates[0].ThreadContextRetained = TRUE;
-        states->IdleStates[0].WakesSpuriously = TRUE;
-        states->IdleStates[0].Latency = 10;
-        states->IdleStates[0].BreakEvenDuration = 10;
+        idle = states->IdleStates;
+        RtlZeroMemory(idle, 2 * sizeof(*idle));
+        for (i = 0; i < 2; i++) {
+            idle[i].Interruptible = TRUE;
+            idle[i].CacheCoherent = TRUE;
+            idle[i].ThreadContextRetained = TRUE;
+            idle[i].WakesSpuriously = TRUE;
+        }
+        idle[0].Latency = 10;
+        idle[0].BreakEvenDuration = 10;
+        /* Live dada DTB /cpus/idle-states: medium-cluster0-c4 (93+129 us, min 560 us)
+         * and large-cluster1-c4 (172+130 us, min 686 us), arm,psci-suspend-param = 0x4. */
+        idle[1].Latency = domain ? 3020 : 2220;
+        idle[1].BreakEvenDuration = domain ? 6860 : 5600;
         return TRUE;
     }
     case PEP_NOTIFY_PPM_TEST_IDLE_STATE: {
         PPEP_PPM_TEST_IDLE_STATE state = data;
-        state->VetoReason =
-            state->ProcessorState == 0 && state->PlatformState == PEP_PLATFORM_IDLE_STATE_NONE ? 0 : 1;
+        state->VetoReason = state->ProcessorState < 2 &&
+                            (!state->ProcessorState || InterlockedCompareExchange(&Sm.Retention, 0, 0)) &&
+                            state->PlatformState == PEP_PLATFORM_IDLE_STATE_NONE
+                                ? 0
+                                : 1;
         return TRUE;
     }
     case PEP_NOTIFY_PPM_IDLE_COMPLETE:
@@ -234,7 +270,7 @@ BOOLEAN SmProcessorNotification(PEPHANDLE handle, ULONG notification, PVOID data
     case PEP_NOTIFY_PPM_IDLE_PRE_EXECUTE:
     case PEP_NOTIFY_PPM_IDLE_EXECUTE: {
         PPEP_PPM_IDLE_EXECUTE state = data;
-        if (state->ProcessorState != 0 || state->PlatformState != PEP_PLATFORM_IDLE_STATE_NONE ||
+        if (state->ProcessorState >= 2 || state->PlatformState != PEP_PLATFORM_IDLE_STATE_NONE ||
             KeGetCurrentProcessorNumber() != core->Number) {
             state->Status = STATUS_INVALID_PARAMETER;
             return TRUE;
@@ -242,7 +278,15 @@ BOOLEAN SmProcessorNotification(PEPHANDLE handle, ULONG notification, PVOID data
         state->Status = STATUS_SUCCESS;
         if (notification == PEP_NOTIFY_PPM_IDLE_EXECUTE) {
             __dsb(_ARM64_BARRIER_SY);
-            __wfi();
+            if (!state->ProcessorState || !InterlockedCompareExchange(&Sm.Retention, 0, 0)) {
+                __wfi();
+            } else if (SmPsci(SM_CPU_SUSPEND, 4) < 0) {
+                InterlockedIncrement(&Sm.RetentionRejects);
+                InterlockedExchange(&Sm.Retention, 0);
+                __wfi();
+            } else {
+                InterlockedIncrement(&Sm.RetentionEntries);
+            }
         }
         return TRUE;
     }

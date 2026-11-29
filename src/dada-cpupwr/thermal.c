@@ -35,7 +35,7 @@ VOID SmThermalUpdate(VOID) {
         InterlockedExchange(&Sm.Temperature[d], temperature);
         InterlockedExchange((volatile LONG *)&Sm.SensorMask[d], (LONG)mask);
         ULONG previous = (ULONG)Sm.CoolingBand[d];
-        ULONG band = temperature == (LONG)MINLONG ? 2 : SmCoolingBand(previous, temperature);
+        ULONG band = temperature == (LONG)MINLONG ? SM_COOLING_BAND_EMERGENCY : SmCoolingBand(previous, temperature);
         /* Only recovery waits for 500 ms; heating and sensor loss act now. */
         if (band < previous) {
             if (!Sm.CoolingSince[d])
@@ -53,6 +53,7 @@ ULONG SmEffectiveCeiling(ULONG domain) {
     if (domain >= 2 || Sm.Fault)
         return 0;
     ULONG band = (ULONG)Sm.CoolingBand[domain];
-    ULONG limit = band >= 2 ? 0 : band == 1 ? (domain ? 6u : 10u) : 15u;
+    ULONG display_on = (ULONG)InterlockedCompareExchange(&Sm.DisplayOn, 0, 0);
+    ULONG limit = min(SmCoolingCeiling(domain, band), SmStandbyCeiling(domain, display_on));
     return min(limit, (ULONG)Sm.Ceiling[domain]);
 }

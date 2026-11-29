@@ -1,14 +1,47 @@
 #include "cpupower.h"
 SM_CONTEXT Sm;
 
+static const GUID kConsoleDisplayStateGuid = {
+    0x6fe69556, 0x704a, 0x47a0, {0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47}};
+
+__declspec(noinline) LONG SmPsci(ULONG function, ULONG state) {
+    register ULONGLONG x0 __asm__("x0") = function;
+    register ULONGLONG x1 __asm__("x1") = state;
+    register ULONGLONG x2 __asm__("x2") = 0;
+    register ULONGLONG x3 __asm__("x3") = 0;
+    __asm__ volatile("dsb sy\n\tsmc #0"
+                     : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
+                     :
+                     : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+                       "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
+    return (LONG)x0;
+}
+
+static NTSTATUS NTAPI SmDisplayPowerCallback(LPCGUID guid, PVOID value, ULONG len, PVOID ctx) {
+    UNREFERENCED_PARAMETER(ctx);
+    if (guid && value && len >= sizeof(ULONG) &&
+        RtlCompareMemory(guid, &kConsoleDisplayStateGuid, sizeof(GUID)) == sizeof(GUID)) {
+        LONG on = (*(const ULONG *)value != 0u) ? 1 : 0;
+        if (InterlockedExchange(&Sm.DisplayOn, on) != on)
+            SmWake();
+    }
+    return STATUS_SUCCESS;
+}
+
 VOID SmWake(VOID) {
     if (!Sm.Stopping && (!Sm.Runtime || Sm.RegisteredMask == 255) &&
         KeGetCurrentIrql() <= DISPATCH_LEVEL)
         KeSetEvent(&Sm.Wake, 0, FALSE);
 }
-VOID SmRequestLevel(ULONG domain, ULONG ceiling) {
-    InterlockedExchange(&Sm.Ceiling[domain], (LONG)SmClampLevel(ceiling));
-    SmWake();
+VOID SmRequestPerf(ULONG domain, ULONG desired, ULONG ceiling) {
+    LONG clamped_ceiling = (LONG)SmClampLevel(ceiling);
+    LONG clamped_desired = (LONG)SmClampLevel(desired);
+    if (clamped_desired > clamped_ceiling)
+        clamped_desired = clamped_ceiling;
+    LONG old_ceiling = InterlockedExchange(&Sm.Ceiling[domain], clamped_ceiling);
+    LONG old_desired = InterlockedExchange(&Sm.Desired[domain], clamped_desired);
+    if (old_ceiling != clamped_ceiling || old_desired != clamped_desired)
+        SmWake();
 }
 
 static NTSTATUS ReadLoad(VOID) {
@@ -60,6 +93,11 @@ static VOID Worker(PVOID context) {
             timeout.QuadPart = -1000000;
             continue;
         }
+        if (!Sm.DisplayPowerTried) {
+            Sm.DisplayPowerTried = TRUE;
+            (VOID)PoRegisterPowerSettingCallback(NULL, &kConsoleDisplayStateGuid, SmDisplayPowerCallback,
+                                                 NULL, &Sm.DisplayPowerHandle);
+        }
         ULONGLONG interval = Sm.Fault ? 1000000 : 200000;
         ULONGLONG elapsed = KeQueryInterruptTime() - Sm.LastSample;
         if (elapsed < interval) {
@@ -79,9 +117,10 @@ static VOID Worker(PVOID context) {
             down[0] = down[1] = 0;
         } else {
             for (ULONG d = 0; d < 2; d++) {
-                ULONG current = Sm.Applied[d] < 0 ? 0 : (ULONG)Sm.Applied[d];
+                ULONG current = Sm.Applied[d] < 0 ? SmClampLevel(Sm.ObservedLevel[d]) : (ULONG)Sm.Applied[d];
                 ULONG ceiling = SmEffectiveCeiling(d);
-                ULONG target = SmDemand(d, current, Sm.Busy[d], ceiling);
+                ULONG desired = (ULONG)InterlockedCompareExchange(&Sm.Desired[d], 0, 0);
+                ULONG target = SmDemand(d, current, Sm.Busy[d], desired, ceiling);
                 if (target < current && Sm.Busy[d] > 2 && current <= ceiling && ++down[d] < 2)
                     target = current;
                 else
@@ -101,9 +140,16 @@ static VOID Worker(PVOID context) {
             }
         }
         InterlockedExchange(&Sm.Fault, SmRecoverySample(&Sm.Recovery, healthy));
-        timeout.QuadPart = Sm.Fault ? -1000000 :
-            (Sm.Busy[0] > 2 || Sm.Busy[1] > 2 || Sm.Applied[0] > 0 || Sm.Applied[1] > 0 ||
-             Sm.CoolingBand[0] || Sm.CoolingBand[1]) ? -200000 : -1000000;
+        if (Sm.Fault) {
+            timeout.QuadPart = -1000000;
+        } else if (Sm.Busy[0] > 2 || Sm.Busy[1] > 2 || Sm.Applied[0] > 0 || Sm.Applied[1] > 0 ||
+                   Sm.CoolingBand[0] || Sm.CoolingBand[1]) {
+            timeout.QuadPart = -200000;
+        } else {
+            /* Coalesce idle worker wakeups: 400 ms screen-on (within 500 ms feedback window),
+             * 2000 ms screen-off so CPUCP mailbox/MMIO stays quiet during standby. */
+            timeout.QuadPart = InterlockedCompareExchange(&Sm.DisplayOn, 0, 0) ? -4000000 : -20000000;
+        }
     }
     if (Sm.Runtime && Sm.RegisteredMask == 255) SafeLevels();
     PsTerminateSystemThread(STATUS_SUCCESS);
@@ -127,6 +173,10 @@ static NTSTATUS Shutdown(PDEVICE_OBJECT device, PIRP irp) {
     return Finish(irp, STATUS_SUCCESS);
 }
 static VOID Unload(PDRIVER_OBJECT driver) {
+    if (Sm.DisplayPowerHandle) {
+        (VOID)PoUnregisterPowerSettingCallback(Sm.DisplayPowerHandle);
+        Sm.DisplayPowerHandle = NULL;
+    }
     InterlockedExchange(&Sm.Stopping, 1);
     KeSetEvent(&Sm.Wake, 0, FALSE);
     if (Sm.Thread) {
@@ -162,7 +212,11 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path) {
     driver->MajorFunction[IRP_MJ_CLOSE] = SmCreateClose;
     driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = SmControl;
     SmThermalInitialize();
-    Sm.Retention = 0;
+    Sm.DisplayOn = 1;
+    if (SmReadUlongParam(L"EnableRetention", 0) == 1)
+        Sm.Retention = SmPsci(0x8400000Au, SM_CPU_SUSPEND) >= 0 ? 1 : 0;
+    else
+        Sm.Retention = 0;
     NTSTATUS status = SmScmiInitialize();
     SmInitRecord(status);
     if (!NT_SUCCESS(status))

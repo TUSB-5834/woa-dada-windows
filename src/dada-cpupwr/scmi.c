@@ -167,6 +167,7 @@ NTSTATUS SmScmiInitialize(VOID) {
             Sm.FirmwareKhz[domain][index] = reply.Words[4];
         }
         Sm.Ceiling[domain] = SM_LEVEL_COUNT - 1;
+        Sm.Desired[domain] = 0;
         Sm.Applied[domain] = -1;
     }
     ULONG bytes = 0;
