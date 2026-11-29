@@ -118,7 +118,7 @@ typedef struct {
     PUCHAR Cpas;
     ISP_RPMH_VOTE BcmVotes[8];
     ULONG BcmVoteCount;
-    ISP_REG_SAVE BusSaves[16];
+    ISP_REG_SAVE BusSaves[64];
     ULONG BusSaveCount;
     ULONG CrmOriginal;
     ULONG CrmBwStates[2];
@@ -453,7 +453,10 @@ static VOID TopRestoreAllRegs(ISP_REG_SAVE *saves, ULONG cnt) {
             Wr32(s->Base, s->Offset, s->Original);
         } else {
             Wr32(s->Base, s->Offset, s->Original);
-            if (s->Offset == DADA_CAMCC_TITAN_TOP_GDSC && (s->Original & 3u) == 1u) {
+            if ((s->Offset == DADA_CAMCC_TITAN_TOP_GDSC ||
+                 s->Offset == DADA_CAMCC_IPE0_GDSC ||
+                 s->Offset == DADA_CAMCC_OFE_GDSC) &&
+                (s->Original & 3u) == 1u) {
                 (VOID)PollReg(s->Base, s->Offset + 4u, 0x8000u, 0x8000u, 20000u);
             }
         }
@@ -495,30 +498,43 @@ static NTSTATUS EnableRcg(ISP_REG_SAVE *saves, ULONG *cnt, ULONG cap, PUCHAR bas
     return st;
 }
 
-static NTSTATUS EnablePll0(ISP_REG_SAVE *saves, ULONG *cnt, ULONG cap, PUCHAR camcc) {
-    ULONG mode = Rd32(camcc, 0u);
+static NTSTATUS EnablePll(ISP_REG_SAVE *saves, ULONG *cnt, ULONG cap, PUCHAR camcc,
+                          ULONG base, ULONG l_val, ULONG alpha_val, ULONG user_val) {
+    ULONG mode = Rd32(camcc, base);
     if (mode & 0x80000000u) return STATUS_SUCCESS;
-    static const struct { ULONG off; ULONG val; } kRegs[] = {
-        { 0x10u, 0x0044003Eu }, /* L = 0x3e (1200 MHz VCO, PLL0_OUT_EVEN = 600 MHz) */
-        { 0x14u, 0x00008000u }, /* ALPHA = 0x8000 */
-        { 0x18u, 0x00008400u }, /* USER_CTL */
-        { 0x1Cu, 0x00000002u }, /* USER_CTL_U */
-        { 0x20u, 0x19660387u }, /* CONFIG_CTL */
-        { 0x24u, 0x098060A0u }, /* CONFIG_CTL_U */
-        { 0x28u, 0xB416CB20u }, /* CONFIG_CTL_U1 */
-        { 0x04u, 0x00000000u }, /* OPMODE standby */
+    const struct { ULONG off; ULONG val; } regs[] = {
+        { base + 0x10u, 0x00440000u | l_val }, /* CAL_L=0x44, L */
+        { base + 0x14u, alpha_val },           /* ALPHA */
+        { base + 0x18u, user_val },            /* USER_CTL */
+        { base + 0x1Cu, 0x00000002u },         /* USER_CTL_U */
+        { base + 0x20u, 0x19660387u },         /* CONFIG_CTL */
+        { base + 0x24u, 0x098060A0u },         /* CONFIG_CTL_U */
+        { base + 0x28u, 0xB416CB20u },         /* CONFIG_CTL_U1 */
+        { base + 0x04u, 0x00000000u },         /* OPMODE standby */
     };
-    for (ULONG i = 0; i < RTL_NUMBER_OF(kRegs); i++) {
-        TopSaveWr32(saves, cnt, cap, camcc, kRegs[i].off, kRegs[i].val);
+    for (ULONG i = 0; i < RTL_NUMBER_OF(regs); i++) {
+        TopSaveWr32(saves, cnt, cap, camcc, regs[i].off, regs[i].val);
     }
-    TopSaveWr32(saves, cnt, cap, camcc, 0x00u, mode | 4u);
-    TopSaveWr32(saves, cnt, cap, camcc, 0x04u, 1u);
-    NTSTATUS st = PollReg(camcc, 0x00u, 0x80000000u, 0x80000000u, 10000u);
+    TopSaveWr32(saves, cnt, cap, camcc, base + 0x00u, mode | 4u);
+    TopSaveWr32(saves, cnt, cap, camcc, base + 0x04u, 1u);
+    NTSTATUS st = PollReg(camcc, base + 0x00u, 0x80000000u, 0x80000000u, 10000u);
     if (NT_SUCCESS(st)) {
-        TopSaveWr32(saves, cnt, cap, camcc, 0x18u, Rd32(camcc, 0x18u) | 7u);
-        TopSaveWr32(saves, cnt, cap, camcc, 0x00u, Rd32(camcc, 0x00u) | 1u);
+        TopSaveWr32(saves, cnt, cap, camcc, base + 0x18u, Rd32(camcc, base + 0x18u) | 7u);
+        TopSaveWr32(saves, cnt, cap, camcc, base + 0x00u, Rd32(camcc, base + 0x00u) | 1u);
     }
     return st;
+}
+
+static NTSTATUS EnablePll0(ISP_REG_SAVE *saves, ULONG *cnt, ULONG cap, PUCHAR camcc) {
+    /* PLL0: L=0x3e, ALPHA=0x8000, USER=0x8400 -> 1200 MHz VCO, 600 MHz PLL0_OUT_EVEN */
+    return EnablePll(saves, cnt, cap, camcc, 0x0000u, 0x3Eu, 0x8000u, 0x8400u);
+}
+
+static NTSTATUS EnableGdsc(ISP_REG_SAVE *saves, ULONG *cnt, ULONG cap, PUCHAR camcc, ULONG gdsc_off) {
+    if (Rd32(camcc, gdsc_off + 4u) & 0x10000u) return STATUS_SUCCESS;
+    TopSaveWr32(saves, cnt, cap, camcc, gdsc_off, (Rd32(camcc, gdsc_off) & ~7u) | 0x800u);
+    SleepUs(1u);
+    return PollReg(camcc, gdsc_off + 4u, 0x10000u, 0x10000u, 20000u);
 }
 
 /* Ref-counted SM8750 camera top power/clock domain (RPMh ARC + GCC gates + CAMCC titan_top_gdsc + PLL0 + CCI/ICP) */
@@ -826,6 +842,58 @@ static NTSTATUS IcpBusAcquire(VOID) {
     Wr32(cpas, 0xF4u, 1u);
     (VOID)PollReg(cpas, 0xF0u, 1u, 1u, 20000u);
     (VOID)PollReg(cpas, 0xF8u, 1u, 1u, 20000u);
+
+    /* 6. Enable IPE0 (ICP0 engine) & OFE (ICP1 engine) PLL1/PLL2 + GDSCs + RCGs + branches
+     *    Verified against upstream Linux camcc-sm8750.c & Xiaomi 15 live.dtb */
+    st = EnablePll(gIcpBus.BusSaves, &gIcpBus.BusSaveCount, RTL_NUMBER_OF(gIcpBus.BusSaves),
+                   gTopPower.Camcc, 0x1000u, 0x22u, 0xA2AAu, 0x0400u); /* PLL1: 332.5 MHz out_even */
+    if (NT_SUCCESS(st)) {
+        st = EnablePll(gIcpBus.BusSaves, &gIcpBus.BusSaveCount, RTL_NUMBER_OF(gIcpBus.BusSaves),
+                       gTopPower.Camcc, 0x2000u, 0x23u, 0x4AAAu, 0x0400u); /* PLL2: 338.8 MHz out_even */
+    }
+    if (NT_SUCCESS(st)) {
+        st = EnableGdsc(gIcpBus.BusSaves, &gIcpBus.BusSaveCount, RTL_NUMBER_OF(gIcpBus.BusSaves),
+                        gTopPower.Camcc, DADA_CAMCC_IPE0_GDSC);
+    }
+    if (NT_SUCCESS(st)) {
+        st = EnableGdsc(gIcpBus.BusSaves, &gIcpBus.BusSaveCount, RTL_NUMBER_OF(gIcpBus.BusSaves),
+                        gTopPower.Camcc, DADA_CAMCC_OFE_GDSC);
+    }
+    if (NT_SUCCESS(st)) {
+        /* cam_cc_ipe_nps_clk_src (0x10190) -> src 4 (PLL1_OUT_EVEN), div 1 */
+        st = EnableRcg(gIcpBus.BusSaves, &gIcpBus.BusSaveCount, RTL_NUMBER_OF(gIcpBus.BusSaves),
+                       gTopPower.Camcc, 0x10190u, 0x100401u, TRUE);
+    }
+    if (NT_SUCCESS(st)) {
+        /* cam_cc_ofe_clk_src (0x1011C) -> src 5 (PLL2_OUT_EVEN), div 1 */
+        st = EnableRcg(gIcpBus.BusSaves, &gIcpBus.BusSaveCount, RTL_NUMBER_OF(gIcpBus.BusSaves),
+                       gTopPower.Camcc, 0x1011Cu, 0x100501u, TRUE);
+    }
+    static const ULONG kIpeOfeBranches[] = {
+        /* IPE0 (6 branches from qcom,ipe0@ac42000) */
+        0x101D4u, /* cam_cc_ipe_nps_ahb_clk */
+        0x101D8u, /* cam_cc_ipe_nps_fast_ahb_clk */
+        0x101DCu, /* cam_cc_ipe_pps_fast_ahb_clk */
+        0x101A8u, /* cam_cc_ipe_nps_clk */
+        0x101BCu, /* cam_cc_ipe_pps_clk */
+        0x101B8u, /* cam_cc_camnoc_nrt_ipe_nps_clk */
+        /* OFE (10 branches from qcom,ofe@ac2a000) */
+        0x10118u, /* cam_cc_ofe_ahb_clk */
+        0x100F4u, /* cam_cc_ofe_main_fast_ahb_clk */
+        0x100F8u, /* cam_cc_ofe_anchor_fast_ahb_clk */
+        0x100FCu, /* cam_cc_ofe_hdr_fast_ahb_clk */
+        0x10134u, /* cam_cc_ofe_main_clk */
+        0x10148u, /* cam_cc_ofe_anchor_clk */
+        0x1015Cu, /* cam_cc_ofe_hdr_clk */
+        0x10144u, /* cam_cc_camnoc_nrt_ofe_main_clk */
+        0x10158u, /* cam_cc_camnoc_nrt_ofe_anchor_clk */
+        0x1016Cu, /* cam_cc_camnoc_nrt_ofe_hdr_clk */
+    };
+    for (ULONG i = 0; i < RTL_NUMBER_OF(kIpeOfeBranches) && NT_SUCCESS(st); i++) {
+        st = EnableBranch(gIcpBus.BusSaves, &gIcpBus.BusSaveCount, RTL_NUMBER_OF(gIcpBus.BusSaves),
+                          gTopPower.Camcc, kIpeOfeBranches[i], FALSE);
+    }
+    if (!NT_SUCCESS(st)) goto fail;
 
     gIcpBus.RefCount = 1u;
     return STATUS_SUCCESS;
@@ -1441,6 +1509,16 @@ static VOID SaveWr32(ISP_REG_SAVE *saves, ULONG *cnt, ULONG cap, PUCHAR base, UL
     TopSaveWr32(saves, cnt, cap, base, off, val);
 }
 
+static VOID TlmmClaimPin(ISP_REG_SAVE *saves, ULONG *cnt, ULONG cap, PUCHAR tlmm, ULONG pin, ULONG low10) {
+    ULONG off = pin * 0x1000u;
+    ULONG orig = Rd32(tlmm, off);
+    ULONG ctl = (orig & ~0x3FFu) | (low10 & 0x3FFu);
+    /* SM8750 TLMM: when BIT(11) EGPIO_PRESENT is set (e.g. gpio6 CAM_RESET1),
+     * BIT(12) EGPIO_ENABLE MUST be set to 1 so Apps TLMM owns the pad instead of LPI/SSC! */
+    if (orig & (1u << 11)) ctl |= (1u << 12);
+    SaveWr32(saves, cnt, cap, tlmm, off, ctl);
+}
+
 static VOID RestoreAllRegs(ISP_REG_SAVE *saves, ULONG cnt) {
     TopRestoreAllRegs(saves, cnt);
 }
@@ -1499,20 +1577,32 @@ NTSTATUS DadaIspProbeSensor(_In_ const DADA_ISP_SENSOR_REQ *req, _Out_ DADA_ISP_
     BOOLEAN top_acquired = FALSE;
     NTSTATUS status = STATUS_SUCCESS;
 
-    /* Step 1: Acquire SM8750 camera top power (cx/mx/mxc/mmcx + GCC + titan_top_gdsc) + sensor rails */
+    /* Step 1: Acquire SM8750 camera top power + exact OVX9100 / S5KJN5 power-up sequence */
     reply->Step = 1u;
     status = TopPowerAcquire();
     if (NT_SUCCESS(status)) top_acquired = TRUE;
-    if (NT_SUCCESS(status)) status = RpmhVoteRail(db, rsc, "bobb2", 3296u, FALSE, votes, &vote_cnt, RTL_NUMBER_OF(votes));
-    if (NT_SUCCESS(status)) status = RpmhVoteRail(db, rsc, is_tele ? "ldom7" : "ldob2", is_tele ? 3104u : 3304u, FALSE, votes, &vote_cnt, RTL_NUMBER_OF(votes));
-    if (NT_SUCCESS(status)) status = RpmhVoteRail(db, rsc, "ldob10", 1800u, FALSE, votes, &vote_cnt, RTL_NUMBER_OF(votes));
-    if (!is_tele && NT_SUCCESS(status)) {
-        /* pm_v8i_s7 (smpi7 1.224V) is the parent buck supplying pm_v8i_l1 (ldoi1 1.2V VDIG) */
-        status = RpmhVoteRail(db, rsc, "smpi7", 1224u, FALSE, votes, &vote_cnt, RTL_NUMBER_OF(votes));
+    if (NT_SUCCESS(status)) {
+        /* Hold Reset LOW first so OmniVision/Samsung see a clean rising edge after rails + MCLK stabilize */
+        TlmmClaimPin(saves, &save_cnt, RTL_NUMBER_OF(saves), tlmm, reset_gpio, 0x201u);
+        SaveWr32(saves, &save_cnt, RTL_NUMBER_OF(saves), tlmm, reset_gpio * 0x1000u + 4u, 0u);
     }
-    if (NT_SUCCESS(status)) status = RpmhVoteRail(db, rsc, is_tele ? "ldob11" : "ldoi1", is_tele ? 1000u : 1200u, FALSE, votes, &vote_cnt, RTL_NUMBER_OF(votes));
+    if (NT_SUCCESS(status)) { status = RpmhVoteRail(db, rsc, "bobb2", 3296u, FALSE, votes, &vote_cnt, RTL_NUMBER_OF(votes)); SleepMs(2u); }
+    if (NT_SUCCESS(status)) { status = RpmhVoteRail(db, rsc, is_tele ? "ldom7" : "ldob2", is_tele ? 3104u : 3304u, FALSE, votes, &vote_cnt, RTL_NUMBER_OF(votes)); SleepMs(1u); }
+    if (NT_SUCCESS(status)) {
+        /* VANA AVDD LDO enable GPIO (gpio127 for Wide, gpio129 for Tele3x) */
+        TlmmClaimPin(saves, &save_cnt, RTL_NUMBER_OF(saves), tlmm, avdd_gpio, 0x203u);
+        SaveWr32(saves, &save_cnt, RTL_NUMBER_OF(saves), tlmm, avdd_gpio * 0x1000u + 4u, 2u);
+        SleepMs(1u);
+    }
+    if (NT_SUCCESS(status)) { status = RpmhVoteRail(db, rsc, "ldob10", 1800u, FALSE, votes, &vote_cnt, RTL_NUMBER_OF(votes)); SleepMs(1u); }
+    if (!is_tele && NT_SUCCESS(status)) {
+        /* pm_v8i_s7 (smpi7, DTB 1224..1340 mV, init 1256 mV) is the parent buck supplying pm_v8i_l1 (ldoi1 1.2V VDIG) */
+        status = RpmhVoteRail(db, rsc, "smpi7", 1300u, FALSE, votes, &vote_cnt, RTL_NUMBER_OF(votes));
+        SleepMs(1u);
+    }
+    if (NT_SUCCESS(status)) { status = RpmhVoteRail(db, rsc, is_tele ? "ldob11" : "ldoi1", is_tele ? 1000u : 1200u, FALSE, votes, &vote_cnt, RTL_NUMBER_OF(votes)); SleepMs(2u); }
 
-    /* Step 2: Configure MCLK1/MCLK3 (19.2 MHz XO) + AVDD/Reset GPIO + CCI pinmux */
+    /* Step 2: Configure MCLK1/MCLK3 (19.2 MHz XO) + CCI pinmux AFTER power rails stabilize */
     if (NT_SUCCESS(status)) {
         reply->Step = 2u;
         const ULONG mclk_rcg  = is_tele ? 0x4054u : 0x401Cu;
@@ -1523,22 +1613,13 @@ NTSTATUS DadaIspProbeSensor(_In_ const DADA_ISP_SENSOR_REQ *req, _Out_ DADA_ISP_
 
     if (NT_SUCCESS(status)) {
         reply->Step = 3u;
-        /* Hold Reset LOW first so OmniVision/Samsung see a clean rising edge after rails + MCLK stabilize */
-        SaveWr32(saves, &save_cnt, RTL_NUMBER_OF(saves), tlmm, reset_gpio * 0x1000u, 0x201u);
-        SaveWr32(saves, &save_cnt, RTL_NUMBER_OF(saves), tlmm, reset_gpio * 0x1000u + 4u, 0u);
-        /* AVDD output high */
-        SaveWr32(saves, &save_cnt, RTL_NUMBER_OF(saves), tlmm, avdd_gpio * 0x1000u, 0x203u);
-        SaveWr32(saves, &save_cnt, RTL_NUMBER_OF(saves), tlmm, avdd_gpio * 0x1000u + 4u, 2u);
-        /* MCLK + CCI SDA/SCL mux */
-        SaveWr32(saves, &save_cnt, RTL_NUMBER_OF(saves), tlmm, mclk_gpio * 0x1000u,
-                 (Rd32(tlmm, mclk_gpio * 0x1000u) & ~0x3FFu) | 0x204u);
-        SaveWr32(saves, &save_cnt, RTL_NUMBER_OF(saves), tlmm, sda_gpio * 0x1000u,
-                 (Rd32(tlmm, sda_gpio * 0x1000u) & ~0x3FFu) | 7u);
-        SaveWr32(saves, &save_cnt, RTL_NUMBER_OF(saves), tlmm, scl_gpio * 0x1000u,
-                 (Rd32(tlmm, scl_gpio * 0x1000u) & ~0x3FFu) | 7u);
-        SleepMs(3u);
+        /* MCLK + CCI SDA/SCL mux (matching dada_cci_i2c_sda1_active/scl1_active: func=1, bias-disable=0, drv=2mA) */
+        TlmmClaimPin(saves, &save_cnt, RTL_NUMBER_OF(saves), tlmm, mclk_gpio, 0x204u);
+        TlmmClaimPin(saves, &save_cnt, RTL_NUMBER_OF(saves), tlmm, sda_gpio, 4u);
+        TlmmClaimPin(saves, &save_cnt, RTL_NUMBER_OF(saves), tlmm, scl_gpio, 4u);
+        SleepMs(2u);
         /* Release Reset HIGH */
-        SaveWr32(saves, &save_cnt, RTL_NUMBER_OF(saves), tlmm, reset_gpio * 0x1000u, 0x203u);
+        TlmmClaimPin(saves, &save_cnt, RTL_NUMBER_OF(saves), tlmm, reset_gpio, 0x203u);
         SaveWr32(saves, &save_cnt, RTL_NUMBER_OF(saves), tlmm, reset_gpio * 0x1000u + 4u, 2u);
         SleepMs(10u);
     }
@@ -1620,6 +1701,41 @@ NTSTATUS DadaIspProbeSensor(_In_ const DADA_ISP_SENSOR_REQ *req, _Out_ DADA_ISP_
                         ULONG id = (((raw >> 8) & 0xFFu) << 8) | ((raw >> 16) & 0xFFu);
                         reply->ObservedChipId = id;
                         reply->ChipIdMatched = (id == expect_id) ? 1u : 0u;
+                    } else {
+                        /* Diagnostic fallback: check Wide EEPROM (0x50) + read back TLMM pin levels
+                         * into ObservedChipId (with ChipIdMatched=0):
+                         *   bit 0: avdd_gpio (127) IN, bit 1: avdd OUT
+                         *   bit 2: reset_gpio (6) IN,  bit 3: reset OUT
+                         *   bit 4: sda (115) IN,       bit 5: scl (116) IN
+                         *   bit 8: EEPROM 0x50 ACKed on CCI0 M1 */
+                        ULONG diag_bits =
+                            ((Rd32(tlmm, avdd_gpio * 0x1000u + 4u) & 3u) << 0) |
+                            ((Rd32(tlmm, reset_gpio * 0x1000u + 4u) & 3u) << 2) |
+                            ((Rd32(tlmm, sda_gpio * 0x1000u + 4u) & 1u) << 4) |
+                            ((Rd32(tlmm, scl_gpio * 0x1000u + 4u) & 1u) << 5);
+                        Wr32(cci, 0x34u, 2u);
+                        (VOID)PollReg(cci, 0xC0Cu, 0x04000000u, 0x04000000u, 20000u);
+                        Wr32(cci, 0xC08u, 0x04000000u);
+                        Wr32(cci, 0xC00u, 1u);
+                        Wr32(cci, 4u, 0x3F001u);
+                        (VOID)PollReg(cci, 0xC0Cu, 0x01000000u, 0x01000000u, 20000u);
+                        Wr32(cci, 0xC08u, 0x61FFF000u);
+                        Wr32(cci, 0xC00u, 1u);
+                        Wr32(cci, 0x34u, 0u);
+                        Wr32(cci, mbase + 0x00u, (0x26u << 16) | 0x38u);
+                        Wr32(cci, mbase + 0x04u, (0x28u << 16) | 0x28u);
+                        Wr32(cci, mbase + 0x08u, (0x16u << 16) | 0x23u);
+                        Wr32(cci, mbase + 0x0Cu, 0x3Eu);
+                        Wr32(cci, mbase + 0x10u, 0x63u);
+                        uint32_t ee_words[5] = {0};
+                        ULONG ee_cnt = DadaCciEncodeRead16(0x50u, 0x0000u, 2u, ee_words);
+                        for (ULONG i = 0; i < ee_cnt; i++) Wr32(cci, qbase + 0x10u, ee_words[i]);
+                        Wr32(cci, qbase + 0x00u, ee_cnt);
+                        Wr32(cci, 8u, qtrig);
+                        if (NT_SUCCESS(PollReg(cci, 0xC0Cu, done_bit, done_bit, 50000u))) {
+                            diag_bits |= 0x0100u;
+                        }
+                        reply->ObservedChipId = 0xD000u | diag_bits;
                     }
                 }
             } else {
