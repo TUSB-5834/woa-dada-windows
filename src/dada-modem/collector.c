@@ -149,7 +149,8 @@ static int qmi_transact(HANDLE dev, dm_u32 dst_node, dm_u32 dst_port, dm_u16 txn
     if (!qlen || !DeviceIoControl(dev, DADA_MODEM_QRTR_TX_IOCTL, tx_pkt, qlen, NULL, 0, &ret, NULL)) {
         return 0;
     }
-    for (int tries = 0; tries < 10; tries++) {
+    int max_tries = (msg_id == DADA_WDS_START_NET) ? 60 : 10;
+    for (int tries = 0; tries < max_tries; tries++) {
         DADA_MODEM_RX_REQ req = { 250u, DADA_MODEM_PORT_QMI_CLIENT };
         if (!DeviceIoControl(dev, DADA_MODEM_QRTR_RX_IOCTL, &req, sizeof(req), &rx_rep, sizeof(rx_rep), &ret, NULL)) {
             continue;
@@ -551,34 +552,86 @@ static void decode_qmi_result(const dm_u8 *buf, dm_u32 len, dm_u16 *res_out, dm_
 static int run_wds_connect_ex(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap, const char *apn,
                               dm_u32 *ipv4_out, dm_u32 *aggr_out) {
     dm_u8 req[256], resp[1024];
-    dm_u32 rlen = 0, wda_node = 0, wda_port = 0, wds_node = 0, wds_port = 0;
+    dm_u32 rlen = 0, dpm_node = 0, dpm_port = 0, wda_node = 0, wda_port = 0, wds_node = 0, wds_port = 0;
     dm_u16 txn = 400u;
 
     if (ipv4_out) *ipv4_out = 0u;
     if (aggr_out) *aggr_out = DADA_WDA_AGGR_QMAPV5;
 
+    /* 0. QMI_DPM_OPEN_PORT (service 47 / 0x2F): bind embedded IPA HW data port before WDA/WDS! */
+    int dpm_found = find_server(snap, DADA_QMI_SVC_DPM, &dpm_node, &dpm_port);
+    int dpm_ok = 0;
+    dm_u16 dpm_res = 0xFFFFu, dpm_err = 0xFFFFu;
+    dm_u32 used_ep = DADA_WDA_EP_TYPE_EMBEDDED;
+    dm_u32 used_iface = 1u;
+    dm_u32 dpm_rx = 2u, dpm_tx = 24u;
+    if (dpm_found) {
+        /* SM8750 IPA embedded endpoints: ep=4 (EMBEDDED), iface=1, rx=modem_tx(2), tx=modem_rx(24) */
+        static const dm_u32 kDpmCands[2][4] = {
+            { DADA_WDA_EP_TYPE_EMBEDDED, 1u,  2u, 24u },
+            { DADA_WDA_EP_TYPE_EMBEDDED, 0u,  2u, 24u }
+        };
+        for (int d = 0; d < 2; d++) {
+            dm_u32 n = DadaDpmBuildOpenPort(req, sizeof(req), txn,
+                                            kDpmCands[d][0], kDpmCands[d][1],
+                                            kDpmCands[d][2], kDpmCands[d][3]);
+            if (n && qmi_transact(dev, dpm_node, dpm_port, txn++, DADA_DPM_OPEN_PORT, req, n, resp, sizeof(resp), &rlen)) {
+                decode_qmi_result(resp, rlen, &dpm_res, &dpm_err);
+                dpm_ok = 1;
+                used_ep = kDpmCands[d][0];
+                used_iface = kDpmCands[d][1];
+                dpm_rx = kDpmCands[d][2];
+                dpm_tx = kDpmCands[d][3];
+                if (dpm_res == 0u || dpm_err == 26u /* NO_EFFECT: already open */) break;
+            }
+        }
+    }
+
     DADA_WDA_FORMAT_RESP wda_rsp = { 0 };
     int wda_ok = 0;
-    dm_u32 used_iface = 1u;
     dm_u32 used_aggr = DADA_WDA_AGGR_QMAPV5;
+    dm_u8 wda_get_hex[128], wda_set_hex[128], wds_set_hex[192], wds_stat_hex[64];
+    dm_u32 wda_get_len = 0, wda_set_len = 0, wds_set_len = 0, wds_stat_len = 0;
     if (find_server(snap, DADA_QMI_SVC_WDA, &wda_node, &wda_port)) {
-        static const dm_u32 kTries[4][2] = {
-            { DADA_WDA_AGGR_QMAPV5, 1u },
-            { DADA_WDA_AGGR_QMAPV5, 0u },
-            { DADA_WDA_AGGR_QMAP,   1u },
-            { DADA_WDA_AGGR_QMAP,   0u }
+        /* 1. Query current WDA data format for (used_ep, used_iface) */
+        {
+            dm_u32 ep_pair[2] = { used_ep, used_iface };
+            dm_u32 pos = DadaQmiBegin(req, sizeof(req), DADA_QMI_REQUEST, txn, DADA_WDA_GET_DATA_FORMAT);
+            pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x10u, (const dm_u8 *)ep_pair, 8u);
+            DadaQmiFinish(req, pos);
+            if (qmi_transact(dev, wda_node, wda_port, txn++, DADA_WDA_GET_DATA_FORMAT, req, pos, resp, sizeof(resp), &rlen)) {
+                wda_get_len = rlen < sizeof(wda_get_hex) ? rlen : (dm_u32)sizeof(wda_get_hex);
+                memcpy(wda_get_hex, resp, wda_get_len);
+            }
+        }
+
+        /* 2. Set WDA data format on embedded (ep=4, iface=1): match ModemManager QMAPv5 TLVs */
+        static const dm_u32 kTries[3][2] = {
+            { DADA_WDA_AGGR_QMAPV5, 7168u  },
+            { DADA_WDA_AGGR_QMAPV5, 32768u },
+            { DADA_WDA_AGGR_QMAP,   7168u  }
         };
-        for (int t = 0; t < 4; t++) {
+        for (int a = 0; a < 3; a++) {
+            dm_u32 lp = DADA_WDA_LINK_RAW_IP, ag = kTries[a][0], dmd = 32u, dms = kTries[a][1];
+            dm_u32 ep_pair[2] = { used_ep, used_iface };
+            dm_u32 pos = DadaQmiBegin(req, sizeof(req), DADA_QMI_REQUEST, txn, DADA_WDA_SET_DATA_FORMAT);
+            pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x11u, (const dm_u8 *)&lp, 4u);
+            pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x12u, (const dm_u8 *)&ag, 4u);
+            pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x13u, (const dm_u8 *)&ag, 4u);
+            pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x15u, (const dm_u8 *)&dmd, 4u);
+            pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x16u, (const dm_u8 *)&dms, 4u);
+            pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x17u, (const dm_u8 *)ep_pair, 8u);
+            DadaQmiFinish(req, pos);
             DADA_WDA_FORMAT_RESP cand = { 0 };
-            dm_u32 n = DadaWdaBuildSetDataFormat(req, sizeof(req), txn, kTries[t][0], 7168u, kTries[t][1]);
-            if (n && qmi_transact(dev, wda_node, wda_port, txn++, DADA_WDA_SET_DATA_FORMAT, req, n, resp, sizeof(resp), &rlen) &&
+            if (qmi_transact(dev, wda_node, wda_port, txn++, DADA_WDA_SET_DATA_FORMAT, req, pos, resp, sizeof(resp), &rlen) &&
                 DadaWdaDecodeSetDataFormat(resp, rlen, &cand)) {
                 wda_ok = 1;
                 wda_rsp = cand;
-                used_aggr = kTries[t][0];
-                used_iface = kTries[t][1];
-                if (cand.QmiResult == 0u) {
-                    if (cand.UlAggrProto) used_aggr = cand.UlAggrProto;
+                wda_set_len = rlen < sizeof(wda_set_hex) ? rlen : (dm_u32)sizeof(wda_set_hex);
+                memcpy(wda_set_hex, resp, wda_set_len);
+                used_aggr = ag;
+                if (cand.QmiResult == 0u && cand.UlAggrProto != 0u && cand.DlAggrProto != 0u) {
+                    used_aggr = cand.UlAggrProto;
                     break;
                 }
             }
@@ -587,26 +640,100 @@ static int run_wds_connect_ex(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap, const
 
     int wds_found = find_server(snap, DADA_QMI_SVC_WDS, &wds_node, &wds_port);
     int bind_ok = 0, fam_ok = 0, start_ok = 0, set_ok = 0;
+    dm_u16 sub_res = 0xFFFFu, sub_err = 0xFFFFu;
     dm_u16 bind_res = 0xFFFFu, bind_err = 0xFFFFu, fam_res = 0xFFFFu, fam_err = 0xFFFFu;
     DADA_WDS_START_RESP start_rsp = { 0 };
     DADA_WDS_SETTINGS set = { 0 };
 
     if (wds_found) {
-        dm_u32 n = DadaWdsBuildBindMux(req, sizeof(req), txn, used_iface, 1u);
-        bind_ok = n && qmi_transact(dev, wds_node, wds_port, txn++, DADA_WDS_BIND_MUX_DATA_PORT, req, n, resp, sizeof(resp), &rlen);
-        if (bind_ok) decode_qmi_result(resp, rlen, &bind_res, &bind_err);
+        /* Bind WDS client to PRIMARY subscription (slot 0) on DSDS modems */
+        {
+            dm_u32 sub = 0u; /* PRIMARY */
+            dm_u32 pos = DadaQmiBegin(req, sizeof(req), DADA_QMI_REQUEST, txn, DADA_WDS_BIND_SUBSCRIPTION);
+            pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x01u, (const dm_u8 *)&sub, 4u);
+            DadaQmiFinish(req, pos);
+            if (qmi_transact(dev, wds_node, wds_port, txn++, DADA_WDS_BIND_SUBSCRIPTION, req, pos, resp, sizeof(resp), &rlen)) {
+                decode_qmi_result(resp, rlen, &sub_res, &sub_err);
+            }
+        }
 
-        n = DadaWdsBuildSetIpFamily(req, sizeof(req), txn, 4u);
+        /* Bind MUX port on (used_ep, used_iface, mux_id=1), try ct=0, 1, 2 */
+        for (dm_u32 ct = 0u; ct <= 2u; ct++) {
+            dm_u32 ep_pair[2] = { used_ep, used_iface };
+            dm_u8 mux = 1u;
+            dm_u32 pos = DadaQmiBegin(req, sizeof(req), DADA_QMI_REQUEST, txn, DADA_WDS_BIND_MUX_DATA_PORT);
+            pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x10u, (const dm_u8 *)ep_pair, 8u);
+            pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x11u, &mux, 1u);
+            if (ct > 0u) pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x13u, (const dm_u8 *)&ct, 4u);
+            DadaQmiFinish(req, pos);
+            if (qmi_transact(dev, wds_node, wds_port, txn++, DADA_WDS_BIND_MUX_DATA_PORT, req, pos, resp, sizeof(resp), &rlen)) {
+                bind_ok = 1;
+                decode_qmi_result(resp, rlen, &bind_res, &bind_err);
+                if (bind_res == 0u) break;
+            }
+        }
+
+        /* Inspect 3GPP profiles 1..3 (WDS_GET_PROFILE_SETTINGS 0x002B) to find carrier default profile index */
+        dm_u8 prof_idx = 1u;
+        {
+            puts_raw("/* profiles:");
+            for (dm_u8 p = 1u; p <= 4u; p++) {
+                dm_u8 pt[2] = { 0u /* 3GPP */, p };
+                dm_u32 pos = DadaQmiBegin(req, sizeof(req), DADA_QMI_REQUEST, txn, 0x002Bu);
+                pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x01u, pt, 2u);
+                DadaQmiFinish(req, pos);
+                if (qmi_transact(dev, wds_node, wds_port, txn++, 0x002Bu, req, pos, resp, sizeof(resp), &rlen)) {
+                    DADA_QMI_MSG q;
+                    if (DadaQmiDecode(resp, rlen, &q)) {
+                        dm_u32 cur = 0;
+                        DADA_QMI_TLV tlv;
+                        char pname[64] = "";
+                        while (DadaQmiTlvNext(q.Tlvs, q.TlvLen, &cur, &tlv)) {
+                            if (tlv.Type == 0x14u && tlv.Len > 0) {
+                                dm_u32 n = tlv.Len < 63u ? tlv.Len : 63u;
+                                memcpy(pname, tlv.Val, n);
+                                pname[n] = '\0';
+                            }
+                        }
+                        if (pname[0]) {
+                            puts_raw(" "); put_u64(p); puts_raw("="); puts_raw(pname);
+                            if (apn && strcmp(pname, apn) == 0) prof_idx = p;
+                        }
+                    }
+                }
+            }
+            puts_raw(" */\n");
+        }
+
+        dm_u32 n = DadaWdsBuildSetIpFamily(req, sizeof(req), txn, 4u);
         fam_ok = n && qmi_transact(dev, wds_node, wds_port, txn++, DADA_WDS_SET_IP_FAMILY, req, n, resp, sizeof(resp), &rlen);
         if (fam_ok) decode_qmi_result(resp, rlen, &fam_res, &fam_err);
 
-        n = DadaWdsBuildStartNet(req, sizeof(req), txn, apn, 4u);
-        if (n && qmi_transact(dev, wds_node, wds_port, txn++, DADA_WDS_START_NET, req, n, resp, sizeof(resp), &rlen)) {
-            start_ok = DadaWdsDecodeStartNet(resp, rlen, &start_rsp);
+        /* Start network using 3GPP profile index (TLV 0x31) + IPv4 preference (TLV 0x19), matching ModemManager */
+        {
+            dm_u8 fam = 4u;
+            dm_u32 pos = DadaQmiBegin(req, sizeof(req), DADA_QMI_REQUEST, txn, DADA_WDS_START_NET);
+            pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x31u, &prof_idx, 1u);
+            pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x19u, &fam, 1u);
+            DadaQmiFinish(req, pos);
+            if (qmi_transact(dev, wds_node, wds_port, txn++, DADA_WDS_START_NET, req, pos, resp, sizeof(resp), &rlen)) {
+                start_ok = DadaWdsDecodeStartNet(resp, rlen, &start_rsp);
+            }
         }
 
-        if (start_ok && start_rsp.QmiResult == 0u) {
-            set_ok = wds_query_settings(dev, wds_node, wds_port, txn++, &set);
+        /* Query WDS_GET_PKT_SRVC_STATUS (0x0022) and WDS_GET_CURRENT_SETTINGS (0x002D) raw */
+        {
+            dm_u32 sn = DadaQmiBuildEmptyReq(req, sizeof(req), txn, 0x0022u);
+            if (sn && qmi_transact(dev, wds_node, wds_port, txn++, 0x0022u, req, sn, resp, sizeof(resp), &rlen)) {
+                wds_stat_len = rlen < sizeof(wds_stat_hex) ? rlen : (dm_u32)sizeof(wds_stat_hex);
+                memcpy(wds_stat_hex, resp, wds_stat_len);
+            }
+            dm_u32 qn = DadaWdsBuildGetSettings(req, sizeof(req), txn);
+            if (qn && qmi_transact(dev, wds_node, wds_port, txn++, DADA_WDS_GET_SETTINGS, req, qn, resp, sizeof(resp), &rlen)) {
+                wds_set_len = rlen < sizeof(wds_set_hex) ? rlen : (dm_u32)sizeof(wds_set_hex);
+                memcpy(wds_set_hex, resp, wds_set_len);
+                set_ok = DadaWdsDecodeSettings(resp, rlen, &set);
+            }
         }
     }
 
@@ -614,17 +741,28 @@ static int run_wds_connect_ex(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap, const
     if (aggr_out) *aggr_out = used_aggr;
 
     puts_raw("{\n");
-    puts_raw("  \"apn\": "); put_json_str(apn); puts_raw(",\n");
+    puts_raw("  \"apn\": "); put_json_str(apn);
+    puts_raw(", \"dpmFound\": "); puts_raw(dpm_found ? "true" : "false");
+    puts_raw(", \"dpmReplied\": "); puts_raw(dpm_ok ? "true" : "false");
+    puts_raw(", \"dpmResult\": "); put_u64(dpm_res);
+    puts_raw(", \"dpmError\": "); put_u64(dpm_err);
+    puts_raw(", \"usedEp\": "); put_u64(used_ep);
+    puts_raw(", \"usedIfaceId\": "); put_u64(used_iface);
+    puts_raw(", \"dpmRx\": "); put_u64(dpm_rx);
+    puts_raw(", \"dpmTx\": "); put_u64(dpm_tx); puts_raw(",\n");
+    puts_raw("  \"wdaGetHex\": "); put_hex_bytes(wda_get_hex, wda_get_len);
+    puts_raw(", \"wdaSetHex\": "); put_hex_bytes(wda_set_hex, wda_set_len); puts_raw(",\n");
     puts_raw("  \"wdaReplied\": "); puts_raw(wda_ok ? "true" : "false");
     puts_raw(", \"wdaResult\": "); put_u64(wda_rsp.QmiResult);
     puts_raw(", \"wdaError\": "); put_u64(wda_rsp.QmiError);
-    puts_raw(", \"usedIfaceId\": "); put_u64(used_iface);
     puts_raw(", \"usedAggrProto\": "); put_u64(used_aggr);
     puts_raw(", \"wdaLink\": "); put_u64(wda_rsp.LinkProtocol);
     puts_raw(", \"wdaUlAggr\": "); put_u64(wda_rsp.UlAggrProto);
     puts_raw(", \"wdaDlAggr\": "); put_u64(wda_rsp.DlAggrProto);
     puts_raw(", \"wdaDlMaxSize\": "); put_u64(wda_rsp.DlMaxSize); puts_raw(",\n");
     puts_raw("  \"wdsFound\": "); puts_raw(wds_found ? "true" : "false");
+    puts_raw(", \"bindSubResult\": "); put_u64(sub_res);
+    puts_raw(", \"bindSubError\": "); put_u64(sub_err);
     puts_raw(", \"bindMuxReplied\": "); puts_raw(bind_ok ? "true" : "false");
     puts_raw(", \"bindMuxResult\": "); put_u64(bind_res);
     puts_raw(", \"bindMuxError\": "); put_u64(bind_err);
@@ -639,6 +777,8 @@ static int run_wds_connect_ex(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap, const
     puts_raw(", \"verboseType\": "); put_u64(start_rsp.VerboseType);
     puts_raw(", \"verboseReason\": "); put_u64(start_rsp.VerboseReason); puts_raw(",\n");
     puts_raw("  \"settingsReplied\": "); puts_raw(set_ok ? "true" : "false");
+    puts_raw(", \"wdsStatHex\": "); put_hex_bytes(wds_stat_hex, wds_stat_len);
+    puts_raw(", \"wdsSetHex\": "); put_hex_bytes(wds_set_hex, wds_set_len);
     puts_raw(", \"hasIpv4\": "); put_u64(set.HasIpv4);
     puts_raw(", \"ipv4\": "); put_ipv4(set.Ipv4Addr);
     puts_raw(", \"subnetMask\": "); put_ipv4(set.SubnetMask);
@@ -667,6 +807,21 @@ static void run_ipa_ping_ex(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap, const c
         set.HasIpv4 = 1u;
         has_src = 1;
     } else if (find_server(snap, DADA_QMI_SVC_WDS, &wds_node, &wds_port)) {
+        /* Bind subscription/mux/ip_family on this client before querying active settings */
+        dm_u8 req[64], resp[256];
+        dm_u32 rlen = 0;
+        dm_u32 sub = 0u;
+        dm_u32 pos = DadaQmiBegin(req, sizeof(req), DADA_QMI_REQUEST, 497u, DADA_WDS_BIND_SUBSCRIPTION);
+        pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x01u, (const dm_u8 *)&sub, 4u);
+        DadaQmiFinish(req, pos);
+        (void)qmi_transact(dev, wds_node, wds_port, 497u, DADA_WDS_BIND_SUBSCRIPTION, req, pos, resp, sizeof(resp), &rlen);
+
+        dm_u32 n = DadaWdsBuildBindMux(req, sizeof(req), 498u, 1u, 1u);
+        (void)qmi_transact(dev, wds_node, wds_port, 498u, DADA_WDS_BIND_MUX_DATA_PORT, req, n, resp, sizeof(resp), &rlen);
+
+        n = DadaWdsBuildSetIpFamily(req, sizeof(req), 499u, 4u);
+        (void)qmi_transact(dev, wds_node, wds_port, 499u, DADA_WDS_SET_IP_FAMILY, req, n, resp, sizeof(resp), &rlen);
+
         has_src = wds_query_settings(dev, wds_node, wds_port, 500u, &set) && set.HasIpv4;
     }
 
@@ -682,7 +837,8 @@ static void run_ipa_ping_ex(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap, const c
     }
 
     static DADA_MODEM_IPA_RX_REP rx_rep;
-    dm_u8 ip_buf[128], qmap_buf[160];
+    dm_u8 ip_buf[128], qmap_buf[160], first_rx[64];
+    dm_u32 first_rx_len = 0;
     dm_u32 sent = 0, replies = 0, raw_rx_frames = 0, qmap_subframes = 0;
     dm_u8 last_ttl = 0;
     dm_u32 last_reply_src = 0;
@@ -705,6 +861,10 @@ static void run_ipa_ping_ex(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap, const c
                 continue;
             }
             raw_rx_frames++;
+            if (first_rx_len == 0u && rx_rep.Bytes > 0u) {
+                first_rx_len = rx_rep.Bytes < sizeof(first_rx) ? rx_rep.Bytes : (dm_u32)sizeof(first_rx);
+                memcpy(first_rx, rx_rep.Data, first_rx_len);
+            }
             dm_u32 cur = 0;
             DADA_QMAP_FRAME f;
             int matched = 0;
@@ -738,7 +898,8 @@ static void run_ipa_ping_ex(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap, const c
     puts_raw(", \"lastSeq\": "); put_u64(last_seq);
     puts_raw(", \"lastTtl\": "); put_u64(last_ttl);
     puts_raw(", \"rawRxFrames\": "); put_u64(raw_rx_frames);
-    puts_raw(", \"qmapSubframes\": "); put_u64(qmap_subframes); puts_raw(",\n");
+    puts_raw(", \"qmapSubframes\": "); put_u64(qmap_subframes);
+    puts_raw(", \"firstRxHex\": "); put_hex_bytes(first_rx, first_rx_len); puts_raw(",\n");
     print_ipa_status_fields(&st);
     puts_raw("\n}\n");
 }
@@ -782,6 +943,159 @@ static void run_fast_test(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap, const cha
     }
 }
 
+static void run_wda_scan(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap) {
+    dm_u8 req[256], resp[1024];
+    dm_u32 rlen = 0, wda_node = 0, wda_port = 0, wds_node = 0, wds_port = 0;
+    dm_u16 txn = 700u;
+
+    puts_raw("{\n  \"wdaGetSamples\": [\n");
+    int first_s = 1;
+    dm_u32 hit_ep = 0, hit_iface = 0;
+    int have_hit = 0;
+    if (find_server(snap, DADA_QMI_SVC_WDA, &wda_node, &wda_port)) {
+        static const dm_u32 kEps[6] = { 5u, 4u, 3u, 2u, 1u, 0u };
+        for (int e = 0; e < 6; e++) {
+            for (dm_u32 iface = 0u; iface < 32u; iface++) {
+                dm_u32 ep_pair[2] = { kEps[e], iface };
+                dm_u32 pos = DadaQmiBegin(req, sizeof(req), DADA_QMI_REQUEST, txn, DADA_WDA_GET_DATA_FORMAT);
+                pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x10u, (const dm_u8 *)ep_pair, 8u);
+                DadaQmiFinish(req, pos);
+                if (qmi_transact(dev, wda_node, wda_port, txn++, DADA_WDA_GET_DATA_FORMAT, req, pos, resp, sizeof(resp), &rlen)) {
+                    dm_u16 qres = 0xFFFFu, qerr = 0xFFFFu;
+                    decode_qmi_result(resp, rlen, &qres, &qerr);
+                    if (qres == 0u || iface == 0u || iface == 1u || iface == 8u || (qerr != 48u && qerr != 3u)) {
+                        if (!first_s) puts_raw(",\n");
+                        first_s = 0;
+                        puts_raw("    {\"ep\": "); put_u64(kEps[e]);
+                        puts_raw(", \"iface\": "); put_u64(iface);
+                        puts_raw(", \"res\": "); put_u64(qres);
+                        puts_raw(", \"err\": "); put_u64(qerr);
+                        if (qres == 0u) {
+                            puts_raw(", \"hex\": "); put_hex_bytes(resp, rlen < 160u ? rlen : 160u);
+                        }
+                        puts_raw("}");
+                        if (qres == 0u && !have_hit) {
+                            have_hit = 1;
+                            hit_ep = kEps[e];
+                            hit_iface = iface;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    puts_raw("\n  ],\n  \"bindMuxHits\": [\n");
+    int first_b = 1;
+    dm_u32 mux_ep = hit_ep, mux_iface = hit_iface, mux_ct = 0;
+    int have_mux = 0;
+    if (find_server(snap, DADA_QMI_SVC_WDS, &wds_node, &wds_port)) {
+        /* Try WDS BIND_SUBSCRIPTION (0x00AF) first */
+        {
+            dm_u32 sub = 0u; /* PRIMARY */
+            dm_u32 pos = DadaQmiBegin(req, sizeof(req), DADA_QMI_REQUEST, txn, DADA_WDS_BIND_SUBSCRIPTION);
+            pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x01u, (const dm_u8 *)&sub, 4u);
+            DadaQmiFinish(req, pos);
+            (void)qmi_transact(dev, wds_node, wds_port, txn++, DADA_WDS_BIND_SUBSCRIPTION, req, pos, resp, sizeof(resp), &rlen);
+        }
+        static const dm_u32 kEpsB[3] = { 5u, 4u, 3u };
+        for (int e = 0; e < 3 && !have_mux; e++) {
+            for (dm_u32 iface = 0u; iface < 16u && !have_mux; iface++) {
+                for (dm_u32 ct = 0u; ct <= 2u; ct++) {
+                    dm_u32 ep_pair[2] = { kEpsB[e], iface };
+                    dm_u8 mux = 1u;
+                    dm_u32 pos = DadaQmiBegin(req, sizeof(req), DADA_QMI_REQUEST, txn, DADA_WDS_BIND_MUX_DATA_PORT);
+                    pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x10u, (const dm_u8 *)ep_pair, 8u);
+                    pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x11u, &mux, 1u);
+                    if (ct > 0u) pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x13u, (const dm_u8 *)&ct, 4u);
+                    DadaQmiFinish(req, pos);
+                    if (qmi_transact(dev, wds_node, wds_port, txn++, DADA_WDS_BIND_MUX_DATA_PORT, req, pos, resp, sizeof(resp), &rlen)) {
+                        dm_u16 qres = 0xFFFFu, qerr = 0xFFFFu;
+                        decode_qmi_result(resp, rlen, &qres, &qerr);
+                        if (qres == 0u || (iface <= 1u && ct <= 1u)) {
+                            if (!first_b) puts_raw(",\n");
+                            first_b = 0;
+                            puts_raw("    {\"ep\": "); put_u64(kEpsB[e]);
+                            puts_raw(", \"iface\": "); put_u64(iface);
+                            puts_raw(", \"ct\": "); put_u64(ct);
+                            puts_raw(", \"res\": "); put_u64(qres);
+                            puts_raw(", \"err\": "); put_u64(qerr); puts_raw("}");
+                        }
+                        if (qres == 0u) {
+                            have_mux = 1;
+                            mux_ep = kEpsB[e];
+                            mux_iface = iface;
+                            mux_ct = ct;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    puts_raw("\n  ]");
+
+    /* If we discovered a valid endpoint from WDA or WDS, immediately dial ctnet & ping 223.5.5.5! */
+    if (have_hit || have_mux) {
+        dm_u32 ep = have_mux ? mux_ep : hit_ep;
+        dm_u32 iface = have_mux ? mux_iface : hit_iface;
+        puts_raw(",\n  \"autoDialEp\": "); put_u64(ep);
+        puts_raw(", \"autoDialIface\": "); put_u64(iface);
+        puts_raw(", \"autoDialCt\": "); put_u64(mux_ct);
+        dm_u32 aggr = DADA_WDA_AGGR_QMAPV5;
+        if (wda_port) {
+            dm_u32 ep_pair[2] = { ep, iface };
+            dm_u8 qos = 0u;
+            dm_u32 lp = DADA_WDA_LINK_RAW_IP, dmd = 16u, dms = 7168u;
+            static const dm_u32 kAg[2] = { DADA_WDA_AGGR_QMAPV5, DADA_WDA_AGGR_QMAP };
+            for (int a = 0; a < 2; a++) {
+                dm_u32 ag = kAg[a];
+                dm_u32 pos = DadaQmiBegin(req, sizeof(req), DADA_QMI_REQUEST, txn, DADA_WDA_SET_DATA_FORMAT);
+                pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x10u, &qos, 1u);
+                pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x11u, (const dm_u8 *)&lp, 4u);
+                pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x12u, (const dm_u8 *)&ag, 4u);
+                pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x13u, (const dm_u8 *)&ag, 4u);
+                pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x15u, (const dm_u8 *)&dmd, 4u);
+                pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x16u, (const dm_u8 *)&dms, 4u);
+                pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x17u, (const dm_u8 *)ep_pair, 8u);
+                DadaQmiFinish(req, pos);
+                if (qmi_transact(dev, wda_node, wda_port, txn++, DADA_WDA_SET_DATA_FORMAT, req, pos, resp, sizeof(resp), &rlen)) {
+                    DADA_WDA_FORMAT_RESP wr = { 0 };
+                    if (DadaWdaDecodeSetDataFormat(resp, rlen, &wr) && wr.QmiResult == 0u) {
+                        aggr = wr.UlAggrProto ? wr.UlAggrProto : ag;
+                        puts_raw(", \"autoWdaOk\": true, \"autoWdaAggr\": "); put_u64(aggr);
+                        break;
+                    }
+                }
+            }
+        }
+        if (wds_port) {
+            dm_u32 n = DadaWdsBuildSetIpFamily(req, sizeof(req), txn, 4u);
+            (void)qmi_transact(dev, wds_node, wds_port, txn++, DADA_WDS_SET_IP_FAMILY, req, n, resp, sizeof(resp), &rlen);
+            n = DadaWdsBuildStartNet(req, sizeof(req), txn, "ctnet", 0u);
+            DADA_WDS_START_RESP sr = { 0 };
+            if (n && qmi_transact(dev, wds_node, wds_port, txn++, DADA_WDS_START_NET, req, n, resp, sizeof(resp), &rlen) &&
+                DadaWdsDecodeStartNet(resp, rlen, &sr)) {
+                puts_raw(", \"autoStartRes\": "); put_u64(sr.QmiResult);
+                puts_raw(", \"autoStartErr\": "); put_u64(sr.QmiError);
+                puts_raw(", \"autoPdh\": "); put_hex64(sr.PacketDataHandle);
+                if (sr.QmiResult == 0u) {
+                    DADA_WDS_SETTINGS ws = { 0 };
+                    if (wds_query_settings(dev, wds_node, wds_port, txn++, &ws) && ws.HasIpv4) {
+                        puts_raw(", \"autoIpv4\": "); put_ipv4(ws.Ipv4Addr);
+                        puts_raw(", \"autoGw\": "); put_ipv4(ws.Gateway);
+                        puts_raw(", \"autoDns1\": "); put_ipv4(ws.Dns1);
+                        puts_raw(", \"autoMtu\": "); put_u64(ws.Mtu);
+                        puts_raw("\n}\n=== AUTO PING 223.5.5.5 ===\n");
+                        run_ipa_ping_ex(dev, snap, "223.5.5.5", ws.Ipv4Addr, aggr);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    puts_raw("\n}\n");
+}
+
 void mainCRTStartup(void) {
     gOut = GetStdHandle(STD_OUTPUT_HANDLE);
     LPWSTR cmd = GetCommandLineW();
@@ -802,6 +1116,8 @@ void mainCRTStartup(void) {
                         while (cmd[j] && cmd[j] != L' ' && k + 1 < sizeof(arg_str)) arg_str[k++] = (char)(cmd[j++] & 0x7Fu);
                         arg_str[k] = '\0';
                     } else mode = 10;
+                } else if (cmd[i + 2] == L'w' && cmd[i + 3] == L'd' && cmd[i + 4] == L'a') {
+                    mode = 15;
                 } else if (cmd[i + 2] == L'w' && cmd[i + 3] == L'd' && cmd[i + 4] == L's') {
                     mode = 12;
                     size_t j = i + 2;
@@ -916,6 +1232,11 @@ void mainCRTStartup(void) {
         memset(&snap, 0, sizeof(snap));
         DeviceIoControl(dev, DADA_MODEM_SNAPSHOT_IOCTL, NULL, 0, &snap, sizeof(snap), &ret, NULL);
         run_fast_test(dev, &snap, arg_str[0] ? arg_str : "ctnet");
+    } else if (mode == 15) {
+        static DADA_MODEM_SNAPSHOT snap;
+        memset(&snap, 0, sizeof(snap));
+        DeviceIoControl(dev, DADA_MODEM_SNAPSHOT_IOCTL, NULL, 0, &snap, sizeof(snap), &ret, NULL);
+        run_wda_scan(dev, &snap);
     } else {
         static DADA_MODEM_SNAPSHOT snap;
         memset(&snap, 0, sizeof(snap));

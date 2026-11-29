@@ -516,8 +516,10 @@ static void test_phase3_ipa_wds_qmap(void) {
     olen = DadaIpaHandleServerQmi(&srv, 0u, 33u, ireg, rlen, resp, sizeof(resp), &send_ind);
     assert(olen == 14u && !send_ind && DadaQmiDecode(resp, olen, &q) && q.Flags == DADA_QMI_RESPONSE && q.MsgId == 0x0027u);
 
-    /* 2. WDA & WDS builders and decoders */
+    /* 2. DPM, WDA & WDS builders and decoders */
     assert(DADA_WDA_EP_TYPE_EMBEDDED == 4u);
+    n = DadaDpmBuildOpenPort(req, sizeof(req), 9u, DADA_WDA_EP_TYPE_EMBEDDED, 1u, 2u, 24u);
+    assert(n == 7u + 3u + 17u && DadaQmiDecode(req, n, &q) && q.MsgId == DADA_DPM_OPEN_PORT);
     n = DadaWdaBuildSetDataFormat(req, sizeof(req), 10u, DADA_WDA_AGGR_QMAPV5, 7168u, 1u);
     assert(n > 0u && DadaQmiDecode(req, n, &q) && q.MsgId == DADA_WDA_SET_DATA_FORMAT);
     n = DadaWdsBuildBindMux(req, sizeof(req), 11u, 1u, 1u);

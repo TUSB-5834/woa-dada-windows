@@ -32,6 +32,7 @@
 #define DADA_QMI_SVC_UIM                0x0Bu
 #define DADA_QMI_SVC_RMTFS              0x0Eu   /* 14 */
 #define DADA_QMI_SVC_WDA                0x1Au
+#define DADA_QMI_SVC_DPM                0x2Fu   /* 47 (Data Port Mapper) */
 #define DADA_QMI_SVC_IPA                0x31u   /* 49 */
 #define DADA_QMI_SVC_SERVREG_LOC        0x40u   /* 64 (pd-mapper SERVREG_LOC) */
 #define DADA_QRTR_SVC_TQFTP             0x1000u /* 4096 */
@@ -80,7 +81,10 @@
 #define DADA_IPA_QMI_DRIVER_INIT_DONE   0x0035u
 
 #define DADA_WDA_SET_DATA_FORMAT        0x0020u
-#define DADA_WDA_EP_TYPE_EMBEDDED       4u
+#define DADA_WDA_GET_DATA_FORMAT        0x0021u
+#define DADA_DPM_OPEN_PORT              0x0020u
+#define DADA_DPM_CLOSE_PORT             0x0021u
+#define DADA_WDA_EP_TYPE_EMBEDDED       4u /* QMI_DATA_ENDPOINT_TYPE_EMBEDDED (5 is BAM_DMUX) */
 #define DADA_WDA_LINK_RAW_IP            2u
 #define DADA_WDA_AGGR_QMAP              5u
 #define DADA_WDA_AGGR_QMAPV5            9u
@@ -89,6 +93,7 @@
 #define DADA_WDS_STOP_NET               0x0021u
 #define DADA_WDS_GET_SETTINGS           0x002Du
 #define DADA_WDS_SET_IP_FAMILY          0x004Du
+#define DADA_WDS_BIND_SUBSCRIPTION      0x00AFu
 #define DADA_WDS_BIND_MUX_DATA_PORT     0x00A2u
 
 /* QMAP v5 framing constants */
@@ -376,6 +381,8 @@ dm_u32 DadaIpaHandleServerQmi(DADA_IPA_QMI_SERVER *srv, dm_u32 src_node, dm_u32 
 int DadaIpaHandleClientResp(DADA_IPA_QMI_SERVER *srv, const dm_u8 *resp, dm_u32 resp_len,
                             dm_u16 *qmi_res_out, dm_u16 *qmi_err_out, int *should_send_ind_out);
 
+dm_u32 DadaDpmBuildOpenPort(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id,
+                            dm_u32 ep_type, dm_u32 iface_id, dm_u32 rx_id, dm_u32 tx_id);
 dm_u32 DadaWdaBuildSetDataFormat(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id,
                                  dm_u32 aggr_proto, dm_u32 dl_max_size, dm_u32 iface_id);
 int DadaWdaDecodeSetDataFormat(const dm_u8 *buf, dm_u32 len, DADA_WDA_FORMAT_RESP *out);

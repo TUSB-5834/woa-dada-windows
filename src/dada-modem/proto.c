@@ -1435,20 +1435,33 @@ int DadaIpaHandleClientResp(DADA_IPA_QMI_SERVER *srv, const dm_u8 *resp, dm_u32 
     return 1;
 }
 
+dm_u32 DadaDpmBuildOpenPort(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id,
+                            dm_u32 ep_type, dm_u32 iface_id, dm_u32 rx_id, dm_u32 tx_id) {
+    dm_u32 pos = DadaQmiBegin(buf, cap, DADA_QMI_REQUEST, txn_id, DADA_DPM_OPEN_PORT);
+    if (!pos) return 0u;
+    /* TLV 0x11: hw_data_port_list (count=1, ep_type, iface_id, rx_id, tx_id) */
+    dm_u8 hw[17];
+    hw[0] = 1u;
+    wr32(hw + 1u, ep_type);
+    wr32(hw + 5u, iface_id);
+    wr32(hw + 9u, rx_id);
+    wr32(hw + 13u, tx_id);
+    pos = DadaQmiAddTlv(buf, cap, pos, 0x11u, hw, sizeof(hw));
+    if (!pos) return 0u;
+    DadaQmiFinish(buf, pos);
+    return pos;
+}
+
 dm_u32 DadaWdaBuildSetDataFormat(dm_u8 *buf, dm_u32 cap, dm_u16 txn_id,
                                  dm_u32 aggr_proto, dm_u32 dl_max_size, dm_u32 iface_id) {
     dm_u32 pos = DadaQmiBegin(buf, cap, DADA_QMI_REQUEST, txn_id, DADA_WDA_SET_DATA_FORMAT);
     if (!pos) return 0u;
-    dm_u8 qos = 0u;
-    pos = DadaQmiAddTlv(buf, cap, pos, 0x10u, &qos, 1u);
     pos = add_tlv_u32(buf, cap, pos, 0x11u, DADA_WDA_LINK_RAW_IP);
     pos = add_tlv_u32(buf, cap, pos, 0x12u, aggr_proto);
     pos = add_tlv_u32(buf, cap, pos, 0x13u, aggr_proto);
-    pos = add_tlv_u32(buf, cap, pos, 0x15u, 16u);
+    pos = add_tlv_u32(buf, cap, pos, 0x15u, 32u);
     pos = add_tlv_u32(buf, cap, pos, 0x16u, dl_max_size);
     pos = add_tlv_pair32(buf, cap, pos, 0x17u, DADA_WDA_EP_TYPE_EMBEDDED, iface_id);
-    pos = add_tlv_u32(buf, cap, pos, 0x1Bu, 1u);
-    pos = add_tlv_u32(buf, cap, pos, 0x1Cu, 2048u);
     if (!pos) return 0u;
     DadaQmiFinish(buf, pos);
     return pos;
