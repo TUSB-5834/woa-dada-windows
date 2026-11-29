@@ -42,28 +42,55 @@ int main(void) {
         for (ULONG i = 1; i < SM_LEVEL_COUNT; i++)
             assert(SmFrequencyKhz[d][i] > SmFrequencyKhz[d][i - 1]);
         for (ULONG ceiling = 0; ceiling < SM_LEVEL_COUNT; ceiling++) {
-            for (ULONG level = 0; level < SM_LEVEL_COUNT; level++) {
-                assert(SmDemand(d, level, 0, ceiling) == 0);
-                for (ULONG busy = 1; busy <= 101; busy++)
-                    assert(SmDemand(d, level, busy, ceiling) <= ceiling);
+            for (ULONG desired = 0; desired < SM_LEVEL_COUNT; desired++) {
+                for (ULONG level = 0; level < SM_LEVEL_COUNT; level++) {
+                    assert(SmDemand(d, level, 0, desired, ceiling) == 0);
+                    assert(SmDemand(d, level, 2, desired, ceiling) == 0);
+                    for (ULONG busy = 3; busy <= 101; busy += 7)
+                        assert(SmDemand(d, level, busy, desired, ceiling) <= ceiling);
+                }
             }
         }
         assert(SmChooseLevel(d, 0, 0) == 0);
         assert(SmChooseLevel(d, UINT32_MAX, SmFrequencyKhz[d][15]) == 15);
         assert(SmChooseLevel(d, SmFrequencyKhz[d][10] + 1, SmFrequencyKhz[d][10]) == 10);
     }
+    /* Domain 0 moderate-burst cooperation (35-79% busy) is slew-limited to 2x khz per tick. */
+    assert(SmDemand(0, 0, 90, 0, 15) == 3);
+    assert(SmDemand(0, 0, 50, 12, 15) == 3);
+    assert(SmDemand(0, 3, 50, 12, 15) == 8);
+    assert(SmDemand(0, 8, 50, 12, 15) == 12);
+    assert(SmDemand(0, 8, 50, 12, 10) == 10);
+    /* Domain 1 never skips smooth 2x stepping even when OS desired is 15. */
+    assert(SmDemand(1, 0, 90, 15, 15) == 5);
+    assert(SmDemand(1, 0, 50, 15, 15) == 0);
     assert(SmFrequencyKhz[0][15] == 3532800 && SmFrequencyKhz[1][15] == 4320000);
     for (ULONG i = 0; i < 16; i++)
         assert(SmChooseState(i, 15, 0) == 15 - i);
     assert(SmChooseState(16, 15, 0) == UINT32_MAX);
     assert(SmChooseState(0, 16, 0) == UINT32_MAX);
     assert(SmChooseState(0, 0, 1) == UINT32_MAX);
+    /* Smooth 5-band thermal ladder (0..4) + standby screen-off ceiling. */
     assert(SmCoolingBand(0, 869) == 0);
     assert(SmCoolingBand(0, 870) == 1);
-    assert(SmCoolingBand(1, 800) == 1);
-    assert(SmCoolingBand(1, 780) == 0);
-    assert(SmCoolingBand(0, 990) == 2);
-    assert(SmCoolingBand(2, 820) == 2);
-    assert(SmCoolingBand(2, 810) == 1);
+    assert(SmCoolingBand(1, 830) == 1);
+    assert(SmCoolingBand(1, 820) == 0);
+    assert(SmCoolingBand(1, 920) == 2);
+    assert(SmCoolingBand(2, 880) == 2);
+    assert(SmCoolingBand(2, 870) == 1);
+    assert(SmCoolingBand(2, 960) == 3);
+    assert(SmCoolingBand(3, 920) == 3);
+    assert(SmCoolingBand(3, 910) == 2);
+    assert(SmCoolingBand(0, 990) == 4);
+    assert(SmCoolingBand(4, 860) == 4);
+    assert(SmCoolingBand(4, 850) == 3);
+    assert(SmCoolingCeiling(0, 0) == 15 && SmCoolingCeiling(0, 1) == 13 &&
+           SmCoolingCeiling(0, 2) == 11 && SmCoolingCeiling(0, 3) == 10 &&
+           SmCoolingCeiling(0, 4) == 0);
+    assert(SmCoolingCeiling(1, 0) == 15 && SmCoolingCeiling(1, 1) == 11 &&
+           SmCoolingCeiling(1, 2) == 9 && SmCoolingCeiling(1, 3) == 6 &&
+           SmCoolingCeiling(1, 4) == 0);
+    assert(SmStandbyCeiling(0, 1) == 15 && SmStandbyCeiling(1, 1) == 15);
+    assert(SmStandbyCeiling(0, 0) == 3 && SmStandbyCeiling(1, 0) == 0);
     return 0;
 }

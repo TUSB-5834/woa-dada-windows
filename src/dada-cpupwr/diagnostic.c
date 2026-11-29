@@ -3,32 +3,39 @@
 
 #define SNAPSHOT_WORDS 96u
 #define GET_CPU_POWER CTL_CODE(FILE_DEVICE_UNKNOWN, 0x830, METHOD_BUFFERED, FILE_READ_ACCESS)
+#define SET_CPU_RETENTION CTL_CODE(FILE_DEVICE_UNKNOWN, 0x831, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+#define GET_CPU_STANDBY CTL_CODE(FILE_DEVICE_UNKNOWN, 0x832, METHOD_BUFFERED, FILE_READ_ACCESS)
 static const GUID ControlGuid = {
     0xfca463e1, 0x4d56, 0x4a2c, {0xad, 0x6e, 0xa9, 0x43, 0x33, 0x08, 0x75, 0x01}};
 static UNICODE_STRING Parameters;
 static WCHAR ParameterBuffer[512];
+
+ULONG SmReadUlongParam(PCWSTR value_name, ULONG fallback) {
+    if (!Parameters.Length)
+        return fallback;
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &Parameters, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    HANDLE key;
+    if (!NT_SUCCESS(ZwOpenKey(&key, KEY_QUERY_VALUE, &oa)))
+        return fallback;
+    UCHAR buffer[64];
+    ULONG size;
+    UNICODE_STRING name;
+    RtlInitUnicodeString(&name, value_name);
+    NTSTATUS status = ZwQueryValueKey(key, &name, KeyValuePartialInformation, buffer, sizeof(buffer), &size);
+    ZwClose(key);
+    if (!NT_SUCCESS(status))
+        return fallback;
+    PKEY_VALUE_PARTIAL_INFORMATION value = (PKEY_VALUE_PARTIAL_INFORMATION)buffer;
+    return value->Type == REG_DWORD && value->DataLength == 4 ? *(PULONG)value->Data : fallback;
+}
 
 ULONG SmReadRuntimeMode(PUNICODE_STRING path) {
     RtlInitEmptyUnicodeString(&Parameters, ParameterBuffer, sizeof(ParameterBuffer));
     if (!NT_SUCCESS(RtlAppendUnicodeStringToString(&Parameters, path)) ||
         !NT_SUCCESS(RtlAppendUnicodeToString(&Parameters, L"\\Parameters")))
         return 0;
-    OBJECT_ATTRIBUTES oa;
-    InitializeObjectAttributes(&oa, &Parameters, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
-    HANDLE key;
-    NTSTATUS status = ZwOpenKey(&key, KEY_QUERY_VALUE, &oa);
-    if (!NT_SUCCESS(status))
-        return 0;
-    UCHAR buffer[64];
-    ULONG size;
-    UNICODE_STRING name;
-    RtlInitUnicodeString(&name, L"EnableRuntime");
-    status = ZwQueryValueKey(key, &name, KeyValuePartialInformation, buffer, sizeof(buffer), &size);
-    ZwClose(key);
-    if (!NT_SUCCESS(status))
-        return 0;
-    PKEY_VALUE_PARTIAL_INFORMATION value = (PKEY_VALUE_PARTIAL_INFORMATION)buffer;
-    return value->Type == REG_DWORD && value->DataLength == 4 ? *(PULONG)value->Data : 0;
+    return SmReadUlongParam(L"EnableRuntime", 0);
 }
 VOID SmInitRecord(NTSTATUS status) {
     Sm.InitStatus = status;
@@ -133,6 +140,33 @@ NTSTATUS SmControl(PDEVICE_OBJECT device, PIRP irp) {
             out[94] = Sm.Recovery.HealthySamples;
             out[95] = Sm.LastObservation ? (ULONG)min((KeQueryInterruptTime() - Sm.LastObservation) / 10000, MAXULONG) : MAXULONG;
             bytes = SNAPSHOT_WORDS * sizeof(ULONG);
+            status = STATUS_SUCCESS;
+        }
+    } else if (stack->Parameters.DeviceIoControl.IoControlCode == SET_CPU_RETENTION) {
+        if (stack->Parameters.DeviceIoControl.InputBufferLength < sizeof(ULONG))
+            status = STATUS_BUFFER_TOO_SMALL;
+        else {
+            ULONG req = *(const ULONG *)irp->AssociatedIrp.SystemBuffer;
+            if (!req) {
+                InterlockedExchange(&Sm.Retention, 0);
+                status = STATUS_SUCCESS;
+            } else if (SmPsci(0x8400000Au, SM_CPU_SUSPEND) >= 0) {
+                InterlockedExchange(&Sm.Retention, 1);
+                status = STATUS_SUCCESS;
+            } else {
+                status = STATUS_NOT_SUPPORTED;
+            }
+        }
+    } else if (stack->Parameters.DeviceIoControl.IoControlCode == GET_CPU_STANDBY) {
+        if (stack->Parameters.DeviceIoControl.OutputBufferLength < 4 * sizeof(ULONG))
+            status = STATUS_BUFFER_TOO_SMALL;
+        else {
+            ULONG *out = irp->AssociatedIrp.SystemBuffer;
+            out[0] = (ULONG)InterlockedCompareExchange(&Sm.Retention, 0, 0);
+            out[1] = (ULONG)InterlockedCompareExchange(&Sm.DisplayOn, 0, 0);
+            out[2] = (ULONG)InterlockedCompareExchange(&Sm.RetentionEntries, 0, 0);
+            out[3] = (ULONG)InterlockedCompareExchange(&Sm.RetentionRejects, 0, 0);
+            bytes = 4 * sizeof(ULONG);
             status = STATUS_SUCCESS;
         }
     }
