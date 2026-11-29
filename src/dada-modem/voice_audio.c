@@ -141,16 +141,39 @@ done:
     return packed_len;
 }
 
+static void enable_load_driver_privilege(void) {
+    /* LocalSystem services hold SeLoadDriverPrivilege (LUID {10, 0}) disabled by default;
+     * enable it so SeSinglePrivilegeCheck on \\.\DadaAudioDiag succeeds. */
+    HANDLE tok = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) {
+        return;
+    }
+    TOKEN_PRIVILEGES tp;
+    memset(&tp, 0, sizeof(tp));
+    tp.PrivilegeCount = 1u;
+    tp.Privileges[0].Luid.LowPart = 10u; /* SE_LOAD_DRIVER_PRIVILEGE */
+    tp.Privileges[0].Luid.HighPart = 0;
+    tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    (void)AdjustTokenPrivileges(tok, FALSE, &tp, 0u, NULL, NULL);
+    CloseHandle(tok);
+}
+
 static int send_audio_ioctl(DWORD code, const void *in_buf, DWORD in_len, DADA_AUDIO_VOICE_REPLY *rep) {
     memset(rep, 0, sizeof(*rep));
+    enable_load_driver_privilege();
     HANDLE h = CreateFileW(DADA_AUDIO_DIAG_PATH_W, GENERIC_READ | GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     if (h == INVALID_HANDLE_VALUE) {
-        rep->Status = (da_i32)0xC000000Eu; /* STATUS_NO_SUCH_DEVICE */
+        DWORD err = GetLastError();
+        rep->Status = (err == ERROR_ACCESS_DENIED) ? (da_i32)0xC0000022u : (da_i32)0xC000000Eu;
+        rep->FailStep = err;
         return 0;
     }
     DWORD got = 0u;
     BOOL ok = DeviceIoControl(h, code, (LPVOID)in_buf, in_len, rep, sizeof(*rep), &got, NULL);
+    if (!ok) {
+        rep->FailStep = GetLastError();
+    }
     CloseHandle(h);
     return (ok && got >= sizeof(*rep)) ? 1 : 0;
 }
@@ -176,6 +199,11 @@ static DWORD WINAPI voice_audio_thread_fn(LPVOID param) {
     HANDLE waits[2] = { va->StopEvent, va->WakeEvent };
 
     va_log(va->LogFn, "VOICE_AUDIO worker thread started");
+    {
+        DADA_AUDIO_VOICE_REPLY ready_rep;
+        int ready_ok = send_audio_ioctl(DADA_AUDIO_VOICE_STATUS_IOCTL, NULL, 0u, &ready_rep);
+        log_voice_reply(va->LogFn, "VOICE_AUDIO_READY", ready_ok, &ready_rep);
+    }
     while (WaitForMultipleObjects(2u, waits, FALSE, INFINITE) == WAIT_OBJECT_0 + 1u) {
         DADA_VOICE_ALL_CALLS calls;
         dm_u32 slot = 0u, route = 0u, mic_muted = 0u;
