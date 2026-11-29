@@ -35,6 +35,14 @@ static void test_abi_layouts(void) {
     assert(sizeof(DADA_HFI_PKT_CREATE_HANDLE) == 28u);
     assert(sizeof(DADA_HFI_PKT_CREATE_HANDLE_ACK) == 32u);
 
+    /* Verify Domain-0 ICP System HFI opcodes match CAMERA_ICP.elf & live ICP0/ICP1 hardware */
+    assert(DADA_HFI_CMD_SYS_INIT == 0x00010001u);
+    assert(DADA_HFI_CMD_SYS_PING == 0x00010005u);
+    assert(DADA_HFI_CMD_SYS_RESET == 0x00010006u);
+    assert(DADA_HFI_MSG_SYS_INIT_DONE == 0x00020001u);
+    assert(DADA_HFI_MSG_SYS_PING_ACK == 0x00020006u);
+    assert(DADA_HFI_MSG_SYS_RESET_ACK == 0x00020007u);
+
     /* Ensure all IOCTL codes are distinct */
     assert(DADA_ISP_SNAPSHOT_IOCTL != DADA_ISP_BOOT_ICP_IOCTL);
     assert(DADA_ISP_BOOT_ICP_IOCTL != DADA_ISP_HFI_PING_IOCTL);
@@ -67,7 +75,10 @@ static void test_hfi_region_and_rings(void) {
     assert(layout.fw_uncached_bytes == DADA_HFI_FW_UNCACHED_BYTES);
     assert(layout.shared_mem_iova == base_iova + DADA_HFI_SHARED_MEM_OFFSET);
     assert(layout.shared_mem_bytes == DADA_HFI_SHARED_MEM_BYTES);
-    assert(layout.fw_uncached_iova + layout.fw_uncached_bytes <= layout.shared_mem_iova);
+    assert(layout.fw_uncached_iova + layout.fw_uncached_bytes <= layout.sec_heap_iova);
+    assert(layout.sec_heap_iova + layout.sec_heap_bytes <= layout.shared_mem_iova);
+    assert(layout.shared_mem_iova + layout.shared_mem_bytes <= layout.qdss_iova);
+    assert(layout.qdss_iova + layout.qdss_bytes <= base_iova + layout.total_bytes);
 
     const DADA_HFI_QTBL_HDR *qtbl = (const DADA_HFI_QTBL_HDR *)mem;
     assert(qtbl->qtbl_version == DADA_HFI_QTBL_VERSION);

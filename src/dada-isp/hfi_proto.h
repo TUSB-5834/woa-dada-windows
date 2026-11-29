@@ -62,28 +62,31 @@
 #define DADA_HFI_SFR_BYTES            0x1000u  /* 4 KiB SFR buffer */
 #define DADA_HFI_SEC_HEAP_BYTES       0x100000u /* 1 MiB secondary heap (ICP_SEC_HEAP_SIZE_IN_BYTES) */
 
-/* ---- HFI Packet Types (verified against CAMERA_ICP.elf literal pools) ---- */
-#define DADA_HFI_CMD_SYS_INIT                 0x01000001u
-#define DADA_HFI_CMD_SYS_PC_PREP              0x01000002u
-#define DADA_HFI_CMD_SYS_SET_PROPERTY         0x01000003u
-#define DADA_HFI_CMD_SYS_GET_PROPERTY         0x01000004u
-#define DADA_HFI_CMD_SYS_PING                 0x01000005u
-#define DADA_HFI_CMD_SYS_RESET                0x01000006u
-#define DADA_HFI_CMD_SYS_IDLE                 0x01000007u
+/* ---- HFI Packet Types (verified against CAMERA_ICP.elf literal pools & live ICP0/ICP1) ---- */
+/* Domain 0 (ICP System): CMD = 0x00010000 + n, MSG = 0x00020000 + n */
+#define DADA_HFI_CMD_SYS_INIT                 0x00010001u
+#define DADA_HFI_CMD_SYS_PC_PREP              0x00010002u
+#define DADA_HFI_CMD_SYS_SET_PROPERTY         0x00010003u
+#define DADA_HFI_CMD_SYS_GET_PROPERTY         0x00010004u
+#define DADA_HFI_CMD_SYS_PING                 0x00010005u
+#define DADA_HFI_CMD_SYS_RESET                0x00010006u
+#define DADA_HFI_CMD_SYS_IDLE                 0x00010007u
 
+/* Domain 1 (IPE/BPS): CMD = 0x01010000 + n, MSG = 0x01020000 + n */
 #define DADA_HFI_CMD_IPEBPS_CREATE_HANDLE     0x01010008u
-#define DADA_HFI_CMD_IPEBPS_ASYNC_CMD_DIRECT  0x01020008u
+#define DADA_HFI_CMD_IPEBPS_ASYNC_CMD_DIRECT  0x0101000Au
 
-#define DADA_HFI_MSG_SYS_INIT_DONE            0x02000001u
-#define DADA_HFI_MSG_SYS_PC_PREP_DONE         0x02000002u
-#define DADA_HFI_MSG_SYS_PROPERTY_INFO        0x02000003u
-#define DADA_HFI_MSG_SYS_PING_ACK             0x02000004u
-#define DADA_HFI_MSG_SYS_RESET_ACK            0x02000005u
-#define DADA_HFI_MSG_SYS_EVENT_NOTIFY         0x02000006u
-#define DADA_HFI_MSG_SYS_DEBUG                0x02000007u
+#define DADA_HFI_MSG_SYS_INIT_DONE            0x00020001u
+#define DADA_HFI_MSG_SYS_PC_PREP_DONE         0x00020002u
+#define DADA_HFI_MSG_SYS_PROPERTY_INFO        0x00020003u
+#define DADA_HFI_MSG_SYS_IDLE                 0x00020004u
+#define DADA_HFI_MSG_SYS_EVENT_NOTIFY         0x00020005u
+#define DADA_HFI_MSG_SYS_PING_ACK             0x00020006u
+#define DADA_HFI_MSG_SYS_RESET_ACK            0x00020007u
+#define DADA_HFI_MSG_SYS_DEBUG                0x00020008u
 
-#define DADA_HFI_MSG_IPEBPS_CREATE_HANDLE_ACK 0x02010008u
-#define DADA_HFI_MSG_IPEBPS_ASYNC_CMD_ACK     0x02020008u
+#define DADA_HFI_MSG_IPEBPS_CREATE_HANDLE_ACK 0x01020008u
+#define DADA_HFI_MSG_IPEBPS_ASYNC_CMD_ACK     0x0102000Au
 
 #pragma pack(push, 1)
 
@@ -228,19 +231,24 @@ _Static_assert(sizeof(DADA_HFI_PKT_CREATE_HANDLE) == 0x1Cu, "CREATE_HANDLE size 
 _Static_assert(sizeof(DADA_HFI_PKT_CREATE_HANDLE_ACK) == 0x20u, "CREATE_HANDLE_ACK size mismatch");
 
 /* Shared HFI + Uncached region layout (2 MiB total, 4 KiB aligned, <4 GiB physical)
- *  [0x000000 .. 0x180000) : FWUNCACHED_REGION (1.5 MiB: QTBL + SFR + CMD/MSG/DBG rings + 1 MiB SecHeap)
- *  [0x180000 .. 0x200000) : SHARED_MEM_REGION (512 KiB: strictly non-overlapping for Xtensa LX7 MPU) */
+ * Strictly 4 non-overlapping MPU regions for Xtensa LX7 vSYS_MemMap / xthal_mpu_set_region_attribute:
+ *  [0x000000 .. 0x040000) : FWUNCACHED_REGION (256 KiB: QTBL + SFR + CMD/MSG/DBG rings)
+ *  [0x040000 .. 0x140000) : SEC_HEAP / UNCACHED_MEM (1 MiB: mapped by mMapICPHostUncachedHeap)
+ *  [0x140000 .. 0x1F0000) : SHARED_MEM_REGION (704 KiB: mapped by mMapICPHostSharedMemory)
+ *  [0x1F0000 .. 0x200000) : QDSS_REGION (64 KiB: mapped by ICPHalInitQDSS) */
 #define DADA_HFI_SHARED_TOTAL_BYTES   0x200000u
-#define DADA_HFI_FW_UNCACHED_BYTES    0x180000u
-#define DADA_HFI_SHARED_MEM_OFFSET    0x180000u
-#define DADA_HFI_SHARED_MEM_BYTES     0x080000u
+#define DADA_HFI_FW_UNCACHED_BYTES    0x040000u
+#define DADA_HFI_SEC_HEAP_OFFSET      0x040000u
+#define DADA_HFI_SHARED_MEM_OFFSET    0x140000u
+#define DADA_HFI_SHARED_MEM_BYTES     0x0B0000u
+#define DADA_HFI_QDSS_OFFSET          0x1F0000u
+#define DADA_HFI_QDSS_BYTES           0x010000u
 #define DADA_HFI_QTBL_OFFSET          0x000000u
 #define DADA_HFI_QHDR0_OFFSET         0x000018u /* Exact offsetof(struct hfi_qtbl, q_hdr) */
 #define DADA_HFI_SFR_OFFSET           0x001000u
 #define DADA_HFI_CMD_RING_OFFSET      0x002000u
 #define DADA_HFI_MSG_RING_OFFSET      0x006000u
 #define DADA_HFI_DBG_RING_OFFSET      0x00A000u
-#define DADA_HFI_SEC_HEAP_OFFSET      0x040000u
 
 typedef struct _DADA_HFI_REGION_LAYOUT {
     uint32_t base_iova;
@@ -256,6 +264,8 @@ typedef struct _DADA_HFI_REGION_LAYOUT {
     uint32_t fw_uncached_bytes;
     uint32_t shared_mem_iova;
     uint32_t shared_mem_bytes;
+    uint32_t qdss_iova;
+    uint32_t qdss_bytes;
 } DADA_HFI_REGION_LAYOUT;
 
 typedef struct _DADA_ICP_ELF_SUMMARY {

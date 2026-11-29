@@ -16,7 +16,7 @@ typedef int32_t  LONG;
 typedef uint64_t ULONGLONG;
 #endif
 
-#define DADA_ISP_ABI_VERSION          1u
+#define DADA_ISP_ABI_VERSION          3u
 #define DADA_ISP_DEVICE_PATH_NT       L"\\Device\\DadaIsp"
 #define DADA_ISP_DOS_NAME_NT          L"\\DosDevices\\DadaIsp"
 #define DADA_ISP_DOS_NAME_WIN32       L"\\\\.\\DadaIsp"
@@ -71,6 +71,7 @@ typedef struct _DADA_ISP_CORE_STATE {
     ULONG CarveoutReservedOk;
     ULONG LoadedSegments;
     ULONG LoadedBytes;
+    UCHAR SfrMessage[512];
 } DADA_ISP_CORE_STATE;
 
 typedef struct _DADA_ISP_SNAPSHOT {

@@ -68,6 +68,17 @@ static int WstrContains(const WCHAR *hay, const char *needle) {
     return 0;
 }
 
+static void PutJsonStr(const UCHAR *s, size_t max_len) {
+    for (size_t i = 0; i < max_len && s[i]; i++) {
+        char c = (char)s[i];
+        if (c == '"' || c == '\\') {
+            if (gPos + 2u < sizeof(gOut)) { gOut[gPos++] = '\\'; gOut[gPos++] = c; }
+        } else if ((unsigned char)c >= 0x20u && (unsigned char)c <= 0x7Eu) {
+            if (gPos + 1u < sizeof(gOut)) gOut[gPos++] = c;
+        }
+    }
+}
+
 static void EmitCoreJson(const char *name, const DADA_ISP_CORE_STATE *c, int comma) {
     PutStr("    \""); PutStr(name); PutStr("\": {\n");
     PutStr("      \"booted\": "); PutU32(c->Booted); PutStr(",\n");
@@ -87,7 +98,8 @@ static void EmitCoreJson(const char *name, const DADA_ISP_CORE_STATE *c, int com
     PutStr("      \"carveoutPhys\": \""); PutHex(c->CarveoutPhys, 8); PutStr("\",\n");
     PutStr("      \"carveoutReservedOk\": "); PutU32(c->CarveoutReservedOk); PutStr(",\n");
     PutStr("      \"loadedSegments\": "); PutU32(c->LoadedSegments); PutStr(",\n");
-    PutStr("      \"loadedBytes\": "); PutU32(c->LoadedBytes); PutStr("\n");
+    PutStr("      \"loadedBytes\": "); PutU32(c->LoadedBytes); PutStr(",\n");
+    PutStr("      \"sfrMessage\": \""); PutJsonStr(c->SfrMessage, sizeof(c->SfrMessage)); PutStr("\"\n");
     PutStr(comma ? "    },\n" : "    }\n");
 }
 
@@ -119,7 +131,7 @@ void mainCRTStartup(void) {
         EmitCoreJson("icp1", &rep.Core[1], 0);
         PutStr("  }\n}\n");
     } else if (WstrContains(cmd, "ping")) {
-        DADA_ISP_PING_REQ req = { sizeof(req), DADA_ISP_ABI_VERSION, 0u, 500u, 0x4441444149535031ULL };
+        DADA_ISP_PING_REQ req = { sizeof(req), DADA_ISP_ABI_VERSION, 0u, 1500u, 0x4441444149535031ULL };
         if (WstrContains(cmd, " 1")) req.CoreIndex = 1u;
         DADA_ISP_PING_REPLY rep = {0};
         if (!DeviceIoControl(h, DADA_ISP_HFI_PING_IOCTL, &req, sizeof(req), &rep, sizeof(rep), &ret, NULL)) {

@@ -937,22 +937,82 @@ static VOID FormatSegPath(WCHAR *dst, ULONG cap_chars, const WCHAR *prefix, ULON
     dst[pos] = L'\0';
 }
 
-/* ---- Snapshot (pure read-only) ---- */
+static VOID CaptureCoreDebugLog(ISP_CORE_RUNTIME *core) {
+    if (!core || !core->SharedVa) return;
+    DADA_ISP_CORE_STATE *st = &core->State;
+    ULONG out_pos = 0u;
+    DADA_HFI_Q_HDR *dbg_q = DadaHfiGetQueueHeader(core->SharedVa, DADA_HFI_Q_DBG_INDEX);
+    if (dbg_q && dbg_q->qhdr_write_idx > 0u) {
+        ULONG dbg_bytes = dbg_q->qhdr_write_idx * 4u;
+        if (dbg_bytes > DADA_HFI_DBG_Q_BYTES) dbg_bytes = DADA_HFI_DBG_Q_BYTES;
+        const UCHAR *dbg_ring = core->SharedVa + DADA_HFI_DBG_RING_OFFSET;
+        /* Collect the newest HFI_MSG_SYS_DEBUG packets that fit in SfrMessage[512] */
+        ULONG pkt_offs[64];
+        ULONG pkt_cnt = 0u;
+        ULONG off = 0u;
+        while (off + 8u <= dbg_bytes && pkt_cnt < RTL_NUMBER_OF(pkt_offs)) {
+            ULONG pkt_sz = *(const ULONG *)(dbg_ring + off);
+            if (pkt_sz < 8u || (pkt_sz & 3u) != 0u || off + pkt_sz > dbg_bytes) break;
+            pkt_offs[pkt_cnt++] = off;
+            off += pkt_sz;
+        }
+        /* Start from the last 4 packets so we always see the newest firmware log lines */
+        ULONG first = (pkt_cnt > 4u) ? (pkt_cnt - 4u) : 0u;
+        for (ULONG p = first; p < pkt_cnt && out_pos + 2u < sizeof(st->SfrMessage); p++) {
+            ULONG poff = pkt_offs[p];
+            ULONG pkt_sz = *(const ULONG *)(dbg_ring + poff);
+            ULONG start = (pkt_sz > 24u) ? (poff + 24u) : (poff + 8u);
+            if (out_pos > 0u && out_pos + 3u < sizeof(st->SfrMessage)) {
+                st->SfrMessage[out_pos++] = (UCHAR)' ';
+                st->SfrMessage[out_pos++] = (UCHAR)'|';
+                st->SfrMessage[out_pos++] = (UCHAR)' ';
+            }
+            for (ULONG i = start; i < poff + pkt_sz && out_pos + 1u < sizeof(st->SfrMessage); i++) {
+                UCHAR ch = dbg_ring[i];
+                if (ch == 0u) break;
+                if (ch >= 0x20u && ch <= 0x7Eu) st->SfrMessage[out_pos++] = ch;
+            }
+        }
+    }
+    if (out_pos == 0u) {
+        const UCHAR *sfr_msg = core->SharedVa + DADA_HFI_SFR_OFFSET + 4u;
+        for (ULONG i = 0u; i + 1u < sizeof(st->SfrMessage); i++) {
+            UCHAR ch = sfr_msg[i];
+            if (ch == 0u) break;
+            st->SfrMessage[out_pos++] = (ch >= 0x20u && ch <= 0x7Eu) ? ch : (UCHAR)' ';
+        }
+    }
+    st->SfrMessage[out_pos] = 0u;
+}
+
+/* ---- Snapshot (pure read-only, clock-gated safe) ---- */
 VOID DadaIspFillSnapshot(_Out_ DADA_ISP_SNAPSHOT *out) {
     RtlZeroMemory(out, sizeof(*out));
     out->Size = sizeof(*out);
     out->Abi = DADA_ISP_ABI_VERSION;
 
-    PUCHAR camcc = MapMmio(DADA_CAMCC_PHYS, DADA_CAMCC_SIZE, TRUE);
-    if (camcc) {
-        out->TitanTopGdsc = Rd32(camcc, DADA_CAMCC_TITAN_TOP_GDSC + 4u);
-        out->Ipe0Gdsc     = Rd32(camcc, DADA_CAMCC_IPE0_GDSC + 4u);
-        out->OfeGdsc      = Rd32(camcc, DADA_CAMCC_OFE_GDSC + 4u);
-        MmUnmapIoSpace(camcc, DADA_CAMCC_SIZE);
+    /* Never touch CAMCC (0x0ADE0000) unless GCC_CAMERA_AHB_CBCR (0x00126004) CLK_OFF (bit 31) is clear.
+     * Reading unclocked CAMCC on SM8750 stalls the AHB/NOC bus and hangs the SoC. */
+    BOOLEAN camcc_clocked = FALSE;
+    PUCHAR gcc = MapMmio(DADA_GCC_PHYS, DADA_GCC_SIZE, TRUE);
+    if (gcc) {
+        ULONG gcc_cam_ahb = Rd32(gcc, 0x26004u);
+        camcc_clocked = ((gcc_cam_ahb & 0x80000000u) == 0u);
+        MmUnmapIoSpace(gcc, DADA_GCC_SIZE);
     }
 
-    /* Only read camera core registers if titan_top_gdsc power-on status (bit 16) is active */
-    if (out->TitanTopGdsc & 0x10000u) {
+    if (camcc_clocked) {
+        PUCHAR camcc = MapMmio(DADA_CAMCC_PHYS, DADA_CAMCC_SIZE, TRUE);
+        if (camcc) {
+            out->TitanTopGdsc = Rd32(camcc, DADA_CAMCC_TITAN_TOP_GDSC + 4u);
+            out->Ipe0Gdsc     = Rd32(camcc, DADA_CAMCC_IPE0_GDSC + 4u);
+            out->OfeGdsc      = Rd32(camcc, DADA_CAMCC_OFE_GDSC + 4u);
+            MmUnmapIoSpace(camcc, DADA_CAMCC_SIZE);
+        }
+    }
+
+    /* Only read camera core registers when our driver actively holds TopPower & AHB branch clocks */
+    if (camcc_clocked && gTopPower.RefCount > 0u && (out->TitanTopGdsc & 0x10000u)) {
         PUCHAR cpas = MapMmio(DADA_CPAS_PHYS, DADA_CPAS_SIZE, TRUE);
         if (cpas) {
             out->CpasHwVersion   = Rd32(cpas, 0u);
@@ -974,24 +1034,29 @@ VOID DadaIspFillSnapshot(_Out_ DADA_ISP_SNAPSHOT *out) {
         if (tfe0) { out->Tfe0Version = Rd32(tfe0, 0u); MmUnmapIoSpace(tfe0, DADA_TFE0_SIZE); }
     }
 
-    /* Read-only Apps SMMU audit (never writes 0x15000000) */
-    PUCHAR smmu = MapMmio(DADA_APPS_SMMU_PHYS, DADA_APPS_SMMU_SIZE, TRUE);
-    if (smmu) {
-        out->SmmuId0 = Rd32(smmu, 0x20u);
-        out->SmmuId1 = Rd32(smmu, 0x24u);
-        ULONG slots = out->SmmuId0 & 0xFFu;
-        if (slots > 128u) slots = 128u;
-        for (ULONG i = 0; i < slots; i++) {
-            ULONG smr = Rd32(smmu, 0x800u + i * 4u);
-            if (!(smr & 0x80000000u)) continue;
-            ULONG sid = smr & 0x7FFFu, mask = (smr >> 16) & 0x7FFFu;
-            if (((sid ^ 0x1C00u) & ~mask) == 0u) out->SmmuIfeRouteFound = 1u;
-            if (((sid ^ 0x1820u) & ~mask) == 0u || ((sid ^ 0x1800u) & ~mask) == 0u) out->SmmuIcpRouteFound = 1u;
+    /* Read-only Apps SMMU audit (never writes 0x15000000, synchronized with shared platform lock) */
+    PLATFORM_LOCK_GUARD guard = {0};
+    if (NT_SUCCESS(PlatformLockAcquire(&guard, TRUE))) {
+        PUCHAR smmu = MapMmio(DADA_APPS_SMMU_PHYS, DADA_APPS_SMMU_SIZE, TRUE);
+        if (smmu) {
+            out->SmmuId0 = Rd32(smmu, 0x20u);
+            out->SmmuId1 = Rd32(smmu, 0x24u);
+            ULONG slots = out->SmmuId0 & 0xFFu;
+            if (slots > 128u) slots = 128u;
+            for (ULONG i = 0; i < slots; i++) {
+                ULONG smr = Rd32(smmu, 0x800u + i * 4u);
+                if (!(smr & 0x80000000u)) continue;
+                ULONG sid = smr & 0x7FFFu, mask = (smr >> 16) & 0x7FFFu;
+                if (((sid ^ 0x1C00u) & ~mask) == 0u) out->SmmuIfeRouteFound = 1u;
+                if (((sid ^ 0x1820u) & ~mask) == 0u || ((sid ^ 0x1800u) & ~mask) == 0u) out->SmmuIcpRouteFound = 1u;
+            }
+            MmUnmapIoSpace(smmu, DADA_APPS_SMMU_SIZE);
         }
-        MmUnmapIoSpace(smmu, DADA_APPS_SMMU_SIZE);
+        (VOID)PlatformLockRelease(&guard);
     }
 
     for (ULONG i = 0; i < 2u; i++) {
+        if (gCores[i].Booted && gCores[i].SharedVa) CaptureCoreDebugLog(&gCores[i]);
         out->Core[i] = gCores[i].State;
         out->Core[i].PasId = gCores[i].PasId;
         out->Core[i].CarveoutPhys = gCores[i].CarveoutPhys;
@@ -1167,8 +1232,8 @@ static NTSTATUS BootOneIcpCore(ISP_CORE_RUNTIME *core) {
     Wr32(csr, ICP_CSR_SHARED_MEM_SIZE,    core->HfiLayout.shared_mem_bytes);
     Wr32(csr, ICP_CSR_UNCACHED_MEM_ADDR,  core->HfiLayout.sec_heap_iova);
     Wr32(csr, ICP_CSR_UNCACHED_MEM_SIZE,  core->HfiLayout.sec_heap_bytes);
-    Wr32(csr, ICP_CSR_QDSS_ADDR,          0u);
-    Wr32(csr, ICP_CSR_QDSS_SIZE,          0u);
+    Wr32(csr, ICP_CSR_QDSS_ADDR,          core->HfiLayout.qdss_iova);
+    Wr32(csr, ICP_CSR_QDSS_SIZE,          core->HfiLayout.qdss_bytes);
     Wr32(csr, 0x054u,                     0u); /* IO_REGION_IOVA */
     Wr32(csr, 0x058u,                     0u); /* IO_REGION_SIZE */
     Wr32(csr, 0x05Cu,                     0u); /* IO2_REGION_IOVA */
@@ -1203,6 +1268,9 @@ static NTSTATUS BootOneIcpCore(ISP_CORE_RUNTIME *core) {
     st->QtblOffset    = Rd32(csr, ICP_CSR_QTBL_OFFSET);
     st->Reserved      = Rd32(csr, ICP_CSR_PFAULT_INFO);
     MmUnmapIoSpace(csr, DADA_ICP0_CSR_SIZE);
+
+    /* Capture Xtensa firmware DBG_Q logs (IcpDiagLogF) or SFR message */
+    CaptureCoreDebugLog(core);
 
     if (!NT_SUCCESS(status)) {
         /* Immediately shut down failed ICP core so its internal WDT0 can never fire later */
@@ -1294,12 +1362,15 @@ NTSTATUS DadaIspHfiPing(_In_ const DADA_ISP_PING_REQ *req, _Out_ DADA_ISP_PING_R
     }
     Wr32(csr, ICP_CSR_HOST2ICPINT, 1u);
 
-    /* 2. Poll HFI message queue for INIT_DONE and PING_ACK */
+    /* 2. Poll HFI message queue for INIT_DONE and PING_ACK (re-ring doorbell periodically if driverTask was still finishing init) */
     reply->Step = 2u;
-    ULONG timeout_ms = (in_req.TimeoutMs >= 50u && in_req.TimeoutMs <= 5000u) ? in_req.TimeoutMs : 500u;
+    ULONG timeout_ms = (in_req.TimeoutMs >= 50u && in_req.TimeoutMs <= 5000u) ? in_req.TimeoutMs : 1500u;
     const ULONGLONG deadline = KeQueryInterruptTime() + (ULONGLONG)timeout_ms * 10000ULL;
+    ULONGLONG next_ring = KeQueryInterruptTime() + 1000000ULL; /* 100ms */
     NTSTATUS status = STATUS_IO_TIMEOUT;
     UCHAR msg_buf[256];
+    DADA_HFI_Q_HDR *cmd_q = DadaHfiGetQueueHeader(core->SharedVa, DADA_HFI_Q_CMD_INDEX);
+    DADA_HFI_Q_HDR *msg_q = DadaHfiGetQueueHeader(core->SharedVa, DADA_HFI_Q_MSG_INDEX);
 
     while (KeQueryInterruptTime() < deadline) {
         ULONG ob_irq = Rd32(csr, ICP_CSR_OB_IRQ_STATUS);
@@ -1319,16 +1390,22 @@ NTSTATUS DadaIspHfiPing(_In_ const DADA_ISP_PING_REQ *req, _Out_ DADA_ISP_PING_R
                 reply->EchoClientData = ack->client_data;
                 status = (ack->client_data == in_req.ClientData) ? STATUS_SUCCESS : STATUS_DATA_ERROR;
                 break;
+            } else if (reply->PingReplyType == 0u) {
+                reply->PingReplyType = ptype;
             }
         } else {
+            ULONGLONG now = KeQueryInterruptTime();
+            if (now >= next_ring && cmd_q && cmd_q->qhdr_read_idx != cmd_q->qhdr_write_idx) {
+                Wr32(csr, ICP_CSR_HOST2ICPINT, 1u);
+                next_ring = now + 1000000ULL;
+            }
             SleepUs(200u);
         }
     }
 
-    DADA_HFI_Q_HDR *cmd_q = DadaHfiGetQueueHeader(core->SharedVa, DADA_HFI_Q_CMD_INDEX);
-    DADA_HFI_Q_HDR *msg_q = DadaHfiGetQueueHeader(core->SharedVa, DADA_HFI_Q_MSG_INDEX);
     if (cmd_q) { reply->CmdWriteIdx = cmd_q->qhdr_write_idx; reply->CmdReadIdx = cmd_q->qhdr_read_idx; }
     if (msg_q) { reply->MsgWriteIdx = msg_q->qhdr_write_idx; reply->MsgReadIdx = msg_q->qhdr_read_idx; }
+    CaptureCoreDebugLog(core);
 
     MmUnmapIoSpace(csr, DADA_ICP0_CSR_SIZE);
     reply->Step = 3u;
@@ -1429,6 +1506,10 @@ NTSTATUS DadaIspProbeSensor(_In_ const DADA_ISP_SENSOR_REQ *req, _Out_ DADA_ISP_
     if (NT_SUCCESS(status)) status = RpmhVoteRail(db, rsc, "bobb2", 3296u, FALSE, votes, &vote_cnt, RTL_NUMBER_OF(votes));
     if (NT_SUCCESS(status)) status = RpmhVoteRail(db, rsc, is_tele ? "ldom7" : "ldob2", is_tele ? 3104u : 3304u, FALSE, votes, &vote_cnt, RTL_NUMBER_OF(votes));
     if (NT_SUCCESS(status)) status = RpmhVoteRail(db, rsc, "ldob10", 1800u, FALSE, votes, &vote_cnt, RTL_NUMBER_OF(votes));
+    if (!is_tele && NT_SUCCESS(status)) {
+        /* pm_v8i_s7 (smpi7 1.224V) is the parent buck supplying pm_v8i_l1 (ldoi1 1.2V VDIG) */
+        status = RpmhVoteRail(db, rsc, "smpi7", 1224u, FALSE, votes, &vote_cnt, RTL_NUMBER_OF(votes));
+    }
     if (NT_SUCCESS(status)) status = RpmhVoteRail(db, rsc, is_tele ? "ldob11" : "ldoi1", is_tele ? 1000u : 1200u, FALSE, votes, &vote_cnt, RTL_NUMBER_OF(votes));
 
     /* Step 2: Configure MCLK1/MCLK3 (19.2 MHz XO) + AVDD/Reset GPIO + CCI pinmux */
@@ -1452,9 +1533,9 @@ NTSTATUS DadaIspProbeSensor(_In_ const DADA_ISP_SENSOR_REQ *req, _Out_ DADA_ISP_
         SaveWr32(saves, &save_cnt, RTL_NUMBER_OF(saves), tlmm, mclk_gpio * 0x1000u,
                  (Rd32(tlmm, mclk_gpio * 0x1000u) & ~0x3FFu) | 0x204u);
         SaveWr32(saves, &save_cnt, RTL_NUMBER_OF(saves), tlmm, sda_gpio * 0x1000u,
-                 (Rd32(tlmm, sda_gpio * 0x1000u) & ~0x3FFu) | 4u);
+                 (Rd32(tlmm, sda_gpio * 0x1000u) & ~0x3FFu) | 7u);
         SaveWr32(saves, &save_cnt, RTL_NUMBER_OF(saves), tlmm, scl_gpio * 0x1000u,
-                 (Rd32(tlmm, scl_gpio * 0x1000u) & ~0x3FFu) | 4u);
+                 (Rd32(tlmm, scl_gpio * 0x1000u) & ~0x3FFu) | 7u);
         SleepMs(3u);
         /* Release Reset HIGH */
         SaveWr32(saves, &save_cnt, RTL_NUMBER_OF(saves), tlmm, reset_gpio * 0x1000u, 0x203u);
@@ -1564,8 +1645,11 @@ NTSTATUS DadaIspProbeSensor(_In_ const DADA_ISP_SENSOR_REQ *req, _Out_ DADA_ISP_
 }
 
 VOID DadaIspCleanupAll(VOID) {
-    DADA_ISP_BOOT_REPLY dummy;
-    (VOID)DadaIspShutdownIcp(DADA_ISP_CORE_BOTH, &dummy);
+    gIcpBus.SmmuReady = FALSE;
+    if (gCores[0].Booted || gCores[1].Booted) {
+        DADA_ISP_BOOT_REPLY dummy;
+        (VOID)DadaIspShutdownIcp(DADA_ISP_CORE_BOTH, &dummy);
+    }
     for (ULONG i = 0; i < 2u; i++) {
         if (gCores[i].SharedVa) {
             MmFreeContiguousMemorySpecifyCache(gCores[i].SharedVa, DADA_HFI_SHARED_TOTAL_BYTES, MmNonCached);

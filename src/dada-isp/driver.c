@@ -129,8 +129,12 @@ static NTSTATUS IspDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init) {
     UNREFERENCED_PARAMETER(driver);
     DECLARE_CONST_UNICODE_STRING(dev_name, DADA_ISP_DEVICE_PATH_NT);
     DECLARE_CONST_UNICODE_STRING(sym_name, DADA_ISP_DOS_NAME_NT);
+    DECLARE_CONST_UNICODE_STRING(sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
 
+    WdfDeviceInitSetIoType(init, WdfDeviceIoBuffered);
     NTSTATUS st = WdfDeviceInitAssignName(init, &dev_name);
+    if (!NT_SUCCESS(st)) return st;
+    st = WdfDeviceInitAssignSDDLString(init, &sddl);
     if (!NT_SUCCESS(st)) return st;
 
     WDF_PNPPOWER_EVENT_CALLBACKS pnp;
@@ -142,6 +146,7 @@ static NTSTATUS IspDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init) {
     WDF_OBJECT_ATTRIBUTES attrs;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, ISP_DEVICE_CONTEXT);
     attrs.ExecutionLevel = WdfExecutionLevelPassive;
+    attrs.SynchronizationScope = WdfSynchronizationScopeNone;
     attrs.EvtCleanupCallback = IspCleanup;
 
     WDFDEVICE device = NULL;
@@ -166,7 +171,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path) {
     return WdfDriverCreate(driver, path, WDF_NO_OBJECT_ATTRIBUTES, &config, WDF_NO_HANDLE);
 }
 
-NTSTATUS DadaIspEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path) {
+__declspec(safebuffers) NTSTATUS DadaIspEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path) {
     __security_init_cookie();
     return FxDriverEntry(driver, path);
 }

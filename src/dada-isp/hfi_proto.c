@@ -97,6 +97,8 @@ int DadaHfiInitSharedRegion(uint8_t *shared_va, uint32_t shared_bytes, uint32_t 
         out_layout->fw_uncached_bytes = DADA_HFI_FW_UNCACHED_BYTES;
         out_layout->shared_mem_iova = base_iova + DADA_HFI_SHARED_MEM_OFFSET;
         out_layout->shared_mem_bytes = DADA_HFI_SHARED_MEM_BYTES;
+        out_layout->qdss_iova = base_iova + DADA_HFI_QDSS_OFFSET;
+        out_layout->qdss_bytes = DADA_HFI_QDSS_BYTES;
     }
     return 0;
 }
