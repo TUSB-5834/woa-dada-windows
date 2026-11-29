@@ -602,6 +602,7 @@ static DWORD WINAPI ListenerThread(PVOID param) {
     ULONG prev_ctx = 0;
     LONG last_res = -1;
     ds_u32 resp_len = 0;
+    ULONG log_budget = (ctx->Slot == 1u) ? 80u : 0u;
 
     while (WaitForSingleObject(gStopEvent, 0) != WAIT_OBJECT_0) {
         ULONG in_hdr[4] = { prev_ctx, (ULONG)last_res, resp_len, 0x4000u };
@@ -613,7 +614,10 @@ static DWORD WINAPI ListenerThread(PVOID param) {
             { req_buf, 0x4000u }
         };
         LONG err = RpcInvokeSlot(ctx->Device, ctx->PoolSlot, 7u, 0x06020200u, spans, 4);
-        if (err) return 1;
+        if (err) {
+            if (ctx->Slot == 1u) audiopd_log_kv("AUDIOPD listener_exit", err, (LONG)prev_ctx, 0);
+            return 1;
+        }
         prev_ctx = out_hdr[0];
         resp_len = 0;
         if (out_hdr[3] <= 0x4000u) {
@@ -622,9 +626,50 @@ static DWORD WINAPI ListenerThread(PVOID param) {
         } else {
             last_res = DADA_VFS_ERANGE;
         }
+        if (log_budget > 0u) {
+            log_budget--;
+            audiopd_log_kv("AUDIOPD rev_rpc", (LONG)out_hdr[1], (LONG)last_res, out_hdr[2]);
+            if (out_hdr[1] == 0u && out_hdr[3] >= 12u) {
+                /* Log module URI requested on handle 0 */
+                char tmp[160];
+                size_t k = 0;
+                const char *pfx = "AUDIOPD mod_req: ";
+                while (*pfx && k + 1 < sizeof(tmp)) tmp[k++] = *pfx++;
+                for (ULONG j = 0; j < out_hdr[3] && k + 1 < sizeof(tmp); j++) {
+                    UCHAR ch = req_buf[j];
+                    if (ch >= 0x20 && ch < 0x7F) tmp[k++] = (char)ch;
+                }
+                tmp[k] = '\0';
+                audiopd_log(tmp);
+            }
+        }
         if (last_res != 0) resp_len = 0;
     }
     return 0;
+}
+
+static int audiopd_open_traced(void *cookie, const char *dsp_path, const char *mode, ds_u32 *fd_out) {
+    int orig_rc = win_open(cookie, dsp_path, mode, fd_out);
+    static ULONG open_logs = 0u;
+    if (open_logs < 80u) {
+        open_logs++;
+        int rc = orig_rc;
+        char line[220];
+        size_t n = 0;
+        const char *pfx = "AUDIOPD open ";
+        while (*pfx && n + 1 < sizeof(line)) line[n++] = *pfx++;
+        for (size_t i = 0; dsp_path && dsp_path[i] && n + 20 < sizeof(line); i++) line[n++] = dsp_path[i];
+        const char *m = " rc=";
+        while (*m && n + 1 < sizeof(line)) line[n++] = *m++;
+        if (rc < 0 && n + 1 < sizeof(line)) { line[n++] = '-'; rc = -rc; }
+        char tmp[16]; int tn = 0; ULONG u = (ULONG)rc;
+        if (u == 0u) tmp[tn++] = '0';
+        else while (u > 0u) { tmp[tn++] = (char)('0' + (u % 10u)); u /= 10u; }
+        while (tn > 0 && n + 1 < sizeof(line)) line[n++] = tmp[--tn];
+        line[n] = '\0';
+        audiopd_log(line);
+    }
+    return orig_rc;
 }
 
 typedef struct {
@@ -642,7 +687,7 @@ static DWORD WINAPI AudiopdThread(PVOID param) {
     memcpy(avfs.RwRoot, a->RwRoot, sizeof(avfs.RwRoot));
 
     DADA_VFS_OPS aops = {
-        &avfs, win_open, win_close, win_flush, win_read, win_write,
+        &avfs, audiopd_open_traced, win_close, win_flush, win_read, win_write,
         win_seek, win_tell, win_size, win_stat, win_exists,
         win_remove, win_rename, win_mkdir, win_opendir, win_closedir, win_readdir
     };

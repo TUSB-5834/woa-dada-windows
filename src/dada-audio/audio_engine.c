@@ -1012,7 +1012,7 @@ static NTSTATUS StartVoiceSession(
     if (!NT_SUCCESS(st)) {
         /* Scan OOB APM parameter headers for first non-zero DSP per-param error_code */
         KeMemoryBarrier();
-        ULONG scan = 0u;
+        ULONG scan = 0u, pidx = 0u;
         while (scan + 16u <= req->OpenBytes) {
             ULONG pid = DadaMmioRead32(rt->Shm, DADA_AUDIO_VOICE_OOB_OFF + scan + 4u);
             ULONG psz = DadaMmioRead32(rt->Shm, DADA_AUDIO_VOICE_OOB_OFF + scan + 8u);
@@ -1020,11 +1020,13 @@ static NTSTATUS StartVoiceSession(
             if (perr != 0u) {
                 dev->LastGprOpcode = pid;
                 dev->LastGprStatus = perr;
+                if (spf_state_out) *spf_state_out = (pidx << 16) | (spf_state & 0xFFFFu);
                 break;
             }
             ULONG al = (psz + 7u) & ~7u;
             if (al < psz || scan + 16u + al > req->OpenBytes) break;
             scan += 16u + al;
+            pidx++;
         }
         fail_step = 0x5Au;
         goto fail;
@@ -1160,8 +1162,14 @@ static NTSTATUS StartVoiceSession(
     return STATUS_SUCCESS;
 
 fail:
-    if (fail_step_out) *fail_step_out = fail_step;
-    StopVoiceSession(dev, rt);
+    {
+        ULONG saved_op = dev->LastGprOpcode;
+        ULONG saved_st = dev->LastGprStatus;
+        if (fail_step_out) *fail_step_out = fail_step;
+        StopVoiceSession(dev, rt);
+        dev->LastGprOpcode = saved_op;
+        dev->LastGprStatus = saved_st;
+    }
     rt->VoiceMode = FALSE;
     return st;
 }

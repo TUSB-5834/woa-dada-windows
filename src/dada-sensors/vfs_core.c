@@ -71,6 +71,17 @@ int DadaVfsResolvePath(const char *dsp_path, int for_write, DADA_VFS_RESOLVED *o
 
     if (strncmp(clean, "sys/", 4) == 0 || strcmp(clean, "sys") == 0) {
         out->Domain = DADA_VFS_DOMAIN_SYS;
+    } else if (strncmp(clean, "vendor/lib/rfsa/adsp/", 21) == 0 ||
+               strncmp(clean, "dsp/adsp/", 9) == 0) {
+        /* Map Android RFSA/DSP paths onto our staged ro/vendor/dsp/adsp/ library tree. */
+        const char *tail = (clean[0] == 'v') ? (clean + 21) : (clean + 9);
+        const char *pfx = "vendor/dsp/adsp/";
+        size_t pl = strlen(pfx), tl = strlen(tail);
+        if (pl + tl >= sizeof(out->RelPath)) return DADA_VFS_ERANGE;
+        out->Domain = DADA_VFS_DOMAIN_RO;
+        memcpy(out->RelPath, pfx, pl);
+        memcpy(out->RelPath + pl, tail, tl + 1);
+        return DADA_VFS_OK;
     } else if (strncmp(clean, "odm/etc/sensors", 15) == 0 ||
                strncmp(clean, "vendor/etc/sensors", 18) == 0 ||
                strncmp(clean, "vendor/etc/acdbdata", 19) == 0 ||
