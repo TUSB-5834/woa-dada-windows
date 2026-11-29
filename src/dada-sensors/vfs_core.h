@@ -15,6 +15,7 @@ enum DadaVfsError {
     DADA_VFS_EBADF  = 9,
     DADA_VFS_EACCES = 13,
     DADA_VFS_EEXIST = 17,
+    DADA_VFS_EUNSUPPORTED = 20, /* AEE_EUNSUPPORTED: lets ADSP fall back from fopen_*_fd to fopen_with_env */
     DADA_VFS_EISDIR = 21,
     DADA_VFS_EINVAL = 22,
     DADA_VFS_EMFILE = 24,

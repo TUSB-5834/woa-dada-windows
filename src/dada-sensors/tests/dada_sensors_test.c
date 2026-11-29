@@ -393,6 +393,36 @@ static void test_vfs_confinement_and_rpc(void) {
     req_len = pack_rpc_req(req, ren_ins, ren_lens, 3, NULL, 0);
     assert(DadaVfsHandleReverseRpc(&ops, 1u, (31u << 24) | 0x00030000u, req, req_len, resp, sizeof(resp), &resp_len) == 0);
     assert(mem_find(&fs, "persist/sensors/registry/registry/cal") >= 0);
+
+    /* audiopd dynamic .so.1 loading: id=36 (fopen_with_env_fd) must return AEE_EUNSUPPORTED (20)
+     * so ADSP falls back to method 19 (fopen_with_env) with "./" prefix stripping and relative stat. */
+    fs.Files[1].Used = 1;
+    strcpy(fs.Files[1].Path, "vendor/dsp/adsp/smecns_v2_module_fvxiii.so.1");
+    memcpy(fs.Files[1].Data, "\x7f""ELF_VOICE_OK", 13);
+    fs.Files[1].Len = 13;
+
+    ds_u32 fd_hdr[5] = { 36u, sizeof(env_name), sizeof(delim), 30u, sizeof(rmode) };
+    const char rel_so[] = "./smecns_v2_module_fvxiii.so.1";
+    const void *fd_ins[5] = { fd_hdr, env_name, delim, rel_so, rmode };
+    const ds_u32 fd_in_lens[5] = { sizeof(fd_hdr), sizeof(env_name), sizeof(delim), sizeof(rel_so), sizeof(rmode) };
+    const ds_u32 fd_out_lens[1] = { 8 };
+    req_len = pack_rpc_req(req, fd_ins, fd_in_lens, 5, fd_out_lens, 1);
+    assert(DadaVfsHandleReverseRpc(&ops, 1u, (31u << 24) | 0x00050100u, req, req_len, resp, sizeof(resp), &resp_len) == DADA_VFS_EUNSUPPORTED);
+
+    const void *so_ins[5] = { env_hdr, env_name, delim, rel_so, rmode };
+    const ds_u32 so_in_lens[5] = { sizeof(env_hdr), sizeof(env_name), sizeof(delim), sizeof(rel_so), sizeof(rmode) };
+    req_len = pack_rpc_req(req, so_ins, so_in_lens, 5, open_out_lens, 1);
+    assert(DadaVfsHandleReverseRpc(&ops, 1u, (19u << 24) | 0x00050100u, req, req_len, resp, sizeof(resp), &resp_len) == 0);
+    ds_u32 so_fd = 0;
+    memcpy(&so_fd, resp + 8, 4);
+    assert(so_fd >= 1u);
+
+    const void *rstat_ins[2] = { &stat_id, rel_so };
+    const ds_u32 rstat_in_lens[2] = { 4, sizeof(rel_so) };
+    req_len = pack_rpc_req(req, rstat_ins, rstat_in_lens, 2, stat_out_lens, 1);
+    assert(DadaVfsHandleReverseRpc(&ops, 1u, (31u << 24) | 0x00020100u, req, req_len, resp, sizeof(resp), &resp_len) == 0);
+    memcpy(&reported_size, resp + 8 + 40, 8);
+    assert(reported_size == 13u);
 }
 
 static void test_als_boled_compensation(void) {

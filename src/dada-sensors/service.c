@@ -533,14 +533,16 @@ typedef struct {
 } RPC_SPAN;
 
 static LONG RpcInvokeSlot(HANDLE dev, ULONG pool_slot, ULONG handle, ULONG scalar, const RPC_SPAN *args, ULONG count) {
-    static UCHAR ScratchPool[4][0x10000];
-    UCHAR *buf = ScratchPool[pool_slot & 3u];
+    static UCHAR ScratchPoolSmall[3][0x10000];
+    static UCHAR ScratchPoolAudio[0x4C0000];
+    ULONG cap = (pool_slot == 3u) ? (ULONG)sizeof(ScratchPoolAudio) : 0x10000u;
+    UCHAR *buf = (pool_slot == 3u) ? ScratchPoolAudio : ScratchPoolSmall[pool_slot % 3u];
     ULONG in_cnt = (scalar >> 16) & 255u;
     ULONG base = FIELD_OFFSET(DADA_RPC_PACKET, Data);
     ULONG total = base;
     if (count > 16u) return DADA_VFS_EINVAL;
     for (ULONG i = 0; i < count; i++) {
-        if (args[i].Size > 0x10000u - total) return DADA_VFS_ERANGE;
+        if (args[i].Size > cap - total) return DADA_VFS_ERANGE;
         total += args[i].Size;
     }
     memset(buf, 0, base);
@@ -596,13 +598,15 @@ static DWORD WINAPI ListenerThread(PVOID param) {
     if (ctx->Error) return 1;
 
     static UCHAR ReqPool[2][0x4000];
-    static UCHAR RespPool[2][0x8000];
+    static UCHAR RespPoolSensors[0x10000];
+    static UCHAR RespPoolAudio[0x480000];
     UCHAR *req_buf = ReqPool[ctx->Slot & 1u];
-    UCHAR *resp_buf = RespPool[ctx->Slot & 1u];
+    UCHAR *resp_buf = (ctx->Slot == 1u) ? RespPoolAudio : RespPoolSensors;
+    ds_u32 resp_cap = (ctx->Slot == 1u) ? (ds_u32)sizeof(RespPoolAudio) : (ds_u32)sizeof(RespPoolSensors);
     ULONG prev_ctx = 0;
     LONG last_res = -1;
     ds_u32 resp_len = 0;
-    ULONG log_budget = (ctx->Slot == 1u) ? 80u : 0u;
+    ULONG log_budget = (ctx->Slot == 1u) ? 200u : 0u;
 
     while (WaitForSingleObject(gStopEvent, 0) != WAIT_OBJECT_0) {
         ULONG in_hdr[4] = { prev_ctx, (ULONG)last_res, resp_len, 0x4000u };
@@ -622,7 +626,7 @@ static DWORD WINAPI ListenerThread(PVOID param) {
         resp_len = 0;
         if (out_hdr[3] <= 0x4000u) {
             last_res = DadaVfsHandleReverseRpc(ctx->Ops, out_hdr[1], out_hdr[2], req_buf, out_hdr[3],
-                                               resp_buf, 0x8000u, &resp_len);
+                                               resp_buf, resp_cap, &resp_len);
         } else {
             last_res = DADA_VFS_ERANGE;
         }
@@ -638,6 +642,23 @@ static DWORD WINAPI ListenerThread(PVOID param) {
                 for (ULONG j = 0; j < out_hdr[3] && k + 1 < sizeof(tmp); j++) {
                     UCHAR ch = req_buf[j];
                     if (ch >= 0x20 && ch < 0x7F) tmp[k++] = (char)ch;
+                }
+                tmp[k] = '\0';
+                audiopd_log(tmp);
+            } else if (out_hdr[1] == 1u && last_res != 0 && out_hdr[3] >= 12u) {
+                ULONG in0_len = 0, sub_id = 0, sub_p1 = 0;
+                memcpy(&in0_len, req_buf, 4);
+                if (in0_len >= 4u && out_hdr[3] >= 12u) memcpy(&sub_id, req_buf + 8, 4);
+                if (in0_len >= 8u && out_hdr[3] >= 16u) memcpy(&sub_p1, req_buf + 12, 4);
+                audiopd_log_kv("AUDIOPD apps_std_fail", (LONG)in0_len, (LONG)sub_id, sub_p1);
+                char tmp[220];
+                size_t k = 0;
+                const char *pfx = "AUDIOPD apps_std_ascii: ";
+                while (*pfx && k + 1 < sizeof(tmp)) tmp[k++] = *pfx++;
+                for (ULONG j = 0; j < out_hdr[3] && k + 1 < sizeof(tmp); j++) {
+                    UCHAR ch = req_buf[j];
+                    if (ch >= 0x20 && ch < 0x7F) tmp[k++] = (char)ch;
+                    else if (k > 24 && tmp[k - 1] != '|') tmp[k++] = '|';
                 }
                 tmp[k] = '\0';
                 audiopd_log(tmp);

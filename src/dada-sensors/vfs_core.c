@@ -151,14 +151,15 @@ static int span_text(VFS_SPAN s, char *out, size_t cap) {
 }
 
 static int open_with_search(DADA_VFS_OPS *ops, const char *name, const char *mode, ds_u32 *fd_out) {
+    while (name[0] == '.' && name[1] == '/') name += 2;
     if (name[0] == '/') return ops->Open(ops->Cookie, name, mode, fd_out);
     static const char *const prefixes[] = {
+        "/vendor/dsp/adsp/",
+        "/vendor/lib/rfsa/adsp/",
         "/odm/etc/sensors/config/",
         "/odm/etc/sensors/",
         "/vendor/etc/sensors/config/",
-        "/vendor/etc/sensors/",
-        "/vendor/dsp/adsp/",
-        "/vendor/lib/rfsa/adsp/"
+        "/vendor/etc/sensors/"
     };
     for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
         char full[DADA_VFS_MAX_PATH];
@@ -341,7 +342,7 @@ static int handle_apps_std(DADA_VFS_OPS *ops, ds_u32 method, const VFS_SPAN *in,
         if (nin < 2) return DADA_VFS_EINVAL;
         if (span_text(in[1], path1, sizeof(path1))) return DADA_VFS_EINVAL;
         return ops->Mkdir(ops->Cookie, path1);
-    case 31: /* QAIC overflow dispatcher: id == 31 (stat), id == 33 (frename) */
+    case 31: /* QAIC overflow dispatcher: id == 31 (stat), id == 33 (frename); 34..36 (*_fd) -> AEE_EUNSUPPORTED */
         if (id == 33) {
             if (nin < 3) return DADA_VFS_EINVAL;
             if (span_text(in[1], path1, sizeof(path1)) || span_text(in[2], path2, sizeof(path2))) return DADA_VFS_EINVAL;
@@ -353,7 +354,20 @@ static int handle_apps_std(DADA_VFS_OPS *ops, ds_u32 method, const VFS_SPAN *in,
             ds_u32 fmode = 0;
             ds_u64 fsize = 0;
             ds_i64 mtime = 0;
-            int rc = ops->Stat(ops->Cookie, path1, &fmode, &fsize, &mtime);
+            const char *sp = path1;
+            while (sp[0] == '.' && sp[1] == '/') sp += 2;
+            int rc = DADA_VFS_ENOENT;
+            if (sp[0] == '/') {
+                rc = ops->Stat(ops->Cookie, sp, &fmode, &fsize, &mtime);
+            } else {
+                const char *pfx = "/vendor/dsp/adsp/";
+                size_t pl = strlen(pfx), sl = strlen(sp);
+                if (pl + sl < sizeof(path2)) {
+                    memcpy(path2, pfx, pl);
+                    memcpy(path2 + pl, sp, sl + 1);
+                    rc = ops->Stat(ops->Cookie, path2, &fmode, &fsize, &mtime);
+                }
+            }
             if (rc != DADA_VFS_OK) return rc;
             struct {
                 ds_u64 SizeOf, Device, Inode;
@@ -370,9 +384,9 @@ static int handle_apps_std(DADA_VFS_OPS *ops, ds_u32 method, const VFS_SPAN *in,
             if (out[0].Size < sizeof(st)) return DADA_VFS_ERANGE;
             return span_put(out[0], &st, sizeof(st), 0);
         }
-        return DADA_VFS_ENOSYS;
+        return DADA_VFS_EUNSUPPORTED;
     default:
-        return DADA_VFS_ENOSYS;
+        return DADA_VFS_EUNSUPPORTED;
     }
 }
 
@@ -414,7 +428,7 @@ ds_i32 DadaVfsHandleReverseRpc(
         at += 4;
         total += 4;
         if (lengths[i]) total = (total + 7u) & ~7u;
-        if (total > 0x8000u || total > resp_cap || lengths[i] > resp_cap - total) return DADA_VFS_EINVAL;
+        if (total > resp_cap || lengths[i] > resp_cap - total) return DADA_VFS_EINVAL;
         offsets[i] = total;
         total += lengths[i];
     }
@@ -429,7 +443,7 @@ ds_i32 DadaVfsHandleReverseRpc(
     }
 
     ds_u32 method = (scalar >> 24) & 31u;
-    int rc = DADA_VFS_ENOSYS;
+    int rc = DADA_VFS_EUNSUPPORTED;
     if (handle == 1u) {
         rc = handle_apps_std(ops, method, in, inputs, out, outputs);
     } else if (handle == 0u && method == 0u && inputs == 2u && outputs == 2u) {

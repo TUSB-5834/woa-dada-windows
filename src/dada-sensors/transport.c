@@ -25,6 +25,7 @@ typedef struct {
     WDFREQUEST Request;
     WDFFILEOBJECT File;
     PUCHAR Data;
+    ULONG DataSize;
     PHYSICAL_ADDRESS Physical;
     RPC_MESSAGE Message;
     ULONG Offset[16];
@@ -1018,8 +1019,9 @@ static NTSTATUS EnsureSmmuFastrpcConfigured(VOID) {
 }
 
 static VOID RpcQueueReleaseLocked(RPC_CALL *c) {
-    if (!c->Data || !c->Pid || c->Release) return;
-    PUCHAR data = c->Data + DADA_RPC_DATA;
+    if (!c->Data || c->DataSize < PAGE_SIZE || !c->Pid || c->Release) return;
+    ULONG rel_off = c->DataSize - PAGE_SIZE;
+    PUCHAR data = c->Data + rel_off;
     RtlZeroMemory(data, 516);
     RPC_ARGUMENT *a = (RPC_ARGUMENT *)data;
     RPC_BUFFER *b = (RPC_BUFFER *)(a + 1);
@@ -1028,7 +1030,7 @@ static VOID RpcQueueReleaseLocked(RPC_CALL *c) {
     a->Length = 4;
     b->Count = 1;
     b->Index = 0;
-    p->Address = DadaFastrpcEncodePageAddr((ds_u64)c->Physical.QuadPart, DADA_RPC_DATA);
+    p->Address = DadaFastrpcEncodePageAddr((ds_u64)c->Physical.QuadPart, rel_off);
     p->Size = PAGE_SIZE;
     RtlCopyMemory(data + 512, &c->Pid, 4);
     c->ReleaseSent = FALSE;
@@ -1088,7 +1090,7 @@ static VOID RpcPoll(VOID) {
         if (!c->Release || c->ReleaseSent) continue;
         RPC_MESSAGE m = {
             0, 0, c->Release, 1u, 0x01010000u,
-            DadaFastrpcEncodePageAddr((ds_u64)c->Physical.QuadPart, DADA_RPC_DATA), PAGE_SIZE
+            DadaFastrpcEncodePageAddr((ds_u64)c->Physical.QuadPart, c->DataSize - PAGE_SIZE), PAGE_SIZE
         };
         c->ReleaseSent = RpcSendMsg(&m);
     }
@@ -1478,7 +1480,7 @@ static VOID HandleRpcInvoke(WDFREQUEST request, size_t out_len, size_t in_len) {
             return;
         }
         used = (used + 127u) & ~127u;
-        if (a->Length > DADA_RPC_DATA - used) {
+        if (used >= DADA_RPC_MAX_DATA || a->Length > DADA_RPC_MAX_DATA - used) {
             WdfRequestComplete(request, STATUS_BUFFER_TOO_SMALL);
             return;
         }
@@ -1537,14 +1539,24 @@ static VOID HandleRpcInvoke(WDFREQUEST request, size_t out_len, size_t in_len) {
         WdfRequestComplete(request, STATUS_DEVICE_BUSY);
         return;
     }
-    if (!c->Data) {
+    ULONG need_size = (used + PAGE_SIZE + (PAGE_SIZE - 1u)) & ~(PAGE_SIZE - 1u);
+    if (need_size < DADA_RPC_SIZE) need_size = DADA_RPC_SIZE;
+    if (!c->Data || c->DataSize < need_size) {
+        ULONG alloc_size = DADA_RPC_SIZE;
+        while (alloc_size < need_size && alloc_size < DADA_RPC_MAX_SIZE) alloc_size <<= 1;
+        if (alloc_size > DADA_RPC_MAX_SIZE) alloc_size = DADA_RPC_MAX_SIZE;
         PHYSICAL_ADDRESS low = { .QuadPart = 0 }, high = { .QuadPart = 0xffffffffULL }, boundary = { .QuadPart = 0 };
-        c->Data = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(DADA_RPC_SIZE, low, high, boundary, MmNonCached);
-        if (!c->Data) {
+        PUCHAR new_buf = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(alloc_size, low, high, boundary, MmNonCached);
+        if (!new_buf) {
             WdfWaitLockRelease(gBus.Lock);
             WdfRequestComplete(request, STATUS_INSUFFICIENT_RESOURCES);
             return;
         }
+        if (c->Data && c->DataSize) {
+            MmFreeContiguousMemorySpecifyCache(c->Data, c->DataSize, MmNonCached);
+        }
+        c->Data = new_buf;
+        c->DataSize = alloc_size;
         c->Physical = MmGetPhysicalAddress(c->Data);
     }
 
@@ -1965,8 +1977,9 @@ VOID DadaTransportStop(VOID) {
                 c->Request = NULL;
             }
             if (!c->Sent && c->Data != NULL) {
-                MmFreeContiguousMemorySpecifyCache(c->Data, DADA_RPC_SIZE, MmNonCached);
+                MmFreeContiguousMemorySpecifyCache(c->Data, c->DataSize ? c->DataSize : DADA_RPC_SIZE, MmNonCached);
                 c->Data = NULL;
+                c->DataSize = 0;
             }
             c->State = 0;
             c->File = NULL;

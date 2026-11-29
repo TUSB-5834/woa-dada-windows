@@ -59,6 +59,8 @@
 #define DADA_RPC_CID             7u
 #define DADA_RPC_SIZE            0x10000u
 #define DADA_RPC_DATA            (DADA_RPC_SIZE - PAGE_SIZE)
+#define DADA_RPC_MAX_SIZE        0x500000u /* Up to 5 MiB contiguous DMA for audiopd dynamic .so.1 fread */
+#define DADA_RPC_MAX_DATA        (DADA_RPC_MAX_SIZE - PAGE_SIZE)
 
 NTSTATUS DadaTransportStart(WDFDEVICE filter_device, ULONG axis_sign_mask);
 VOID DadaTransportStop(VOID);
