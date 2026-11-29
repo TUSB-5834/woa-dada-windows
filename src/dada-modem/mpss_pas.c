@@ -134,7 +134,7 @@ typedef struct {
 static volatile LONG gMpssBusy = 0;
 static volatile LONG gMpssBooted = 0;
 static volatile LONG gDsmAssigned = 0;
-static ULONGLONG gWokenWqMask = 0;
+static volatile LONG64 gWokenWqMask = 0;
 
 /* Persistent 4 MiB RMTFS shared memory allocated once (<4GB, MmNonCached). */
 static PUCHAR gRmtfsBuf = NULL;
@@ -279,12 +279,13 @@ static VOID SmcDoQuirkLoop(
     }
 }
 
-static BOOLEAN PollWaitqReady(ULONG target_wq, dm_u32 *interrupted_count) {
-    const ULONGLONG bit = 1ULL << (target_wq & 63u);
-    for (ULONG poll = 0; poll < 3000u; poll++) {
-        if (gWokenWqMask & bit) {
-            gWokenWqMask &= ~bit;
-            return TRUE;
+static BOOLEAN PollWaitqReady(ULONG target_wq, ULONG max_polls, dm_u32 *interrupted_count) {
+    const LONG64 bit = (LONG64)(1ULL << (target_wq & 63u));
+    for (ULONG poll = 0; poll < max_polls; poll++) {
+        if ((InterlockedOr64(&gWokenWqMask, 0) & bit) != 0) {
+            if ((InterlockedAnd64(&gWokenWqMask, ~bit) & bit) != 0) {
+                return TRUE;
+            }
         }
         for (ULONG drain = 0; drain < 16u; drain++) {
             QCOM_SMC_RES wq_res;
@@ -293,16 +294,104 @@ static BOOLEAN PollWaitqReady(ULONG target_wq, dm_u32 *interrupted_count) {
             if ((LONG)wq_res.a0 != 0) break;
             ULONG woken_wq = (ULONG)wq_res.a1;
             ULONG more = (ULONG)wq_res.a3;
-            gWokenWqMask |= (1ULL << (woken_wq & 63u));
+            InterlockedOr64(&gWokenWqMask, (LONG64)(1ULL << (woken_wq & 63u)));
             if (!more) break;
         }
-        if (gWokenWqMask & bit) {
-            gWokenWqMask &= ~bit;
-            return TRUE;
+        if ((InterlockedOr64(&gWokenWqMask, 0) & bit) != 0) {
+            if ((InterlockedAnd64(&gWokenWqMask, ~bit) & bit) != 0) {
+                return TRUE;
+            }
         }
         PasSleepMs(1);
     }
     return FALSE;
+}
+
+NTSTATUS DadaScmCall4Ex(
+    ULONGLONG fn_id,
+    ULONGLONG arginfo,
+    ULONGLONG arg0,
+    ULONGLONG arg1,
+    ULONGLONG arg2,
+    ULONGLONG arg3,
+    ULONGLONG *res_a0,
+    ULONGLONG *res_a1,
+    ULONGLONG *res_a2,
+    ULONGLONG *res_a3,
+    ULONG *wq_sleeps_out,
+    ULONG *wq_timeouts_out,
+    ULONG *last_wq_ctx_out)
+{
+    ULONG wq_sleeps = 0;
+    ULONG wq_timeouts = 0;
+    ULONG last_wq_ctx = 0;
+
+    for (ULONG busy_try = 0; busy_try <= 20u; busy_try++) {
+        ULONGLONG cur_fn = fn_id;
+        ULONGLONG cur_info = arginfo;
+        ULONGLONG c0 = arg0, c1 = arg1, c2 = arg2, c3 = arg3;
+        QCOM_SMC_RES res;
+        RtlZeroMemory(&res, sizeof(res));
+
+        for (ULONG wq_try = 0; wq_try < 500u; wq_try++) {
+            SmcDoQuirkLoop(cur_fn, cur_info, c0, c1, c2, c3, &res, NULL);
+            if ((LONG)res.a0 != QCOM_SCM_WAITQ_SLEEP) break;
+
+            wq_sleeps++;
+            ULONG wq_ctx = (ULONG)res.a1;
+            ULONG smc_call_ctx = (ULONG)res.a2;
+            last_wq_ctx = wq_ctx;
+            if (!PollWaitqReady(wq_ctx, 500u, NULL)) {
+                wq_timeouts++;
+                PasSleepMs(2);
+            }
+            cur_fn = QCOM_SCM_FN_WAITQ_RESUME;
+            cur_info = 1ULL;
+            c0 = smc_call_ctx;
+            c1 = 0;
+            c2 = 0;
+            c3 = 0;
+            if (wq_timeouts >= 2u) break;
+        }
+
+        if (res_a0) *res_a0 = res.a0;
+        if (res_a1) *res_a1 = res.a1;
+        if (res_a2) *res_a2 = res.a2;
+        if (res_a3) *res_a3 = res.a3;
+        if (wq_sleeps_out) *wq_sleeps_out = wq_sleeps;
+        if (wq_timeouts_out) *wq_timeouts_out = wq_timeouts;
+        if (last_wq_ctx_out) *last_wq_ctx_out = last_wq_ctx;
+
+        if ((LONG)res.a0 == QCOM_SCM_V2_EBUSY) {
+            PasSleepMs(30);
+            continue;
+        }
+        if ((LONG)res.a0 != 0) {
+            return STATUS_UNSUCCESSFUL;
+        }
+        return STATUS_SUCCESS;
+    }
+    if (wq_sleeps_out) *wq_sleeps_out = wq_sleeps;
+    if (wq_timeouts_out) *wq_timeouts_out = wq_timeouts;
+    if (last_wq_ctx_out) *last_wq_ctx_out = last_wq_ctx;
+    return STATUS_DEVICE_BUSY;
+}
+
+NTSTATUS DadaScmCall4(
+    ULONGLONG fn_id,
+    ULONGLONG arginfo,
+    ULONGLONG arg0,
+    ULONGLONG arg1,
+    ULONGLONG arg2,
+    ULONGLONG arg3,
+    ULONGLONG *res_a0,
+    ULONGLONG *res_a1,
+    ULONGLONG *res_a2,
+    ULONGLONG *res_a3)
+{
+    return DadaScmCall4Ex(fn_id, arginfo, arg0, arg1, arg2, arg3,
+                          res_a0, res_a1, res_a2, res_a3,
+                          NULL, NULL, NULL);
 }
 
 static NTSTATUS QcomScmCall4(
@@ -329,7 +418,7 @@ static NTSTATUS QcomScmCall4(
             if (reply) reply->WaitqSleeps++;
             ULONG wq_ctx = (ULONG)res.a1;
             ULONG smc_call_ctx = (ULONG)res.a2;
-            if (!PollWaitqReady(wq_ctx, reply ? &reply->InterruptedRetries : NULL)) {
+            if (!PollWaitqReady(wq_ctx, 3000u, reply ? &reply->InterruptedRetries : NULL)) {
                 PasSleepMs(2);
             }
             cur_fn = QCOM_SCM_FN_WAITQ_RESUME;

@@ -44,9 +44,19 @@ typedef int64_t dm_i64;
 #define DADA_MODEM_IPA_STATUS_IOCTL     0x80022038u
 #define DADA_MODEM_IPA_TX_IOCTL         0x8002203Cu
 #define DADA_MODEM_IPA_RX_IOCTL         0x80022040u
+#define DADA_MODEM_QTEE_INIT_IOCTL      0x80022044u
+#define DADA_MODEM_QTEE_INVOKE_IOCTL    0x80022048u
+#define DADA_MODEM_QTEE_LISTENER_IOCTL  0x8002204Cu
+#define DADA_MODEM_QTEE_CB_WAIT_IOCTL   0x80022050u
+#define DADA_MODEM_QTEE_CB_REPLY_IOCTL  0x80022054u
+#define DADA_MODEM_QTEE_SHM_READ_IOCTL  0x80022058u
+#define DADA_MODEM_QTEE_SHM_WRITE_IOCTL 0x8002205Cu
 
 #define DADA_MODEM_MAX_IPA_TX           4096u
 #define DADA_MODEM_MAX_IPA_RX           8192u
+#define DADA_MODEM_QTEE_MAX_ARGS        4u
+#define DADA_MODEM_QTEE_MAX_DATA        4096u
+#define DADA_MODEM_QTEE_MAX_SHM_IO      65536u
 
 typedef struct {
     dm_u32 Service;
@@ -214,5 +224,93 @@ typedef struct {
     dm_u32 RxDropped;
     dm_u8 Data[DADA_MODEM_MAX_IPA_RX];
 } DADA_MODEM_IPA_RX_REP;
+
+typedef struct {
+    dm_u32 Size;
+    dm_u32 Ready;
+    dm_u32 ShmBridgeEnabled;
+    dm_i32 ShmBridgeEnableRet;
+    dm_i32 ShmBridgeCreateRet;
+    dm_u32 ClientEnvId;
+    dm_u32 QteeVersion;
+    dm_u32 LastStep;
+    dm_i32 LastNtStatus;
+    dm_i32 LastScmRet;
+    dm_i32 LastQteeResult;
+    dm_u32 Reserved;
+} DADA_MODEM_QTEE_INFO;
+
+typedef struct {
+    dm_u32 ObjId;
+    dm_u32 Op;
+    dm_u32 NumIb;
+    dm_u32 NumOb;
+    dm_u32 NumIo;
+    dm_u32 NumOo;
+    dm_u32 InObj[DADA_MODEM_QTEE_MAX_ARGS];
+    dm_u32 IbLen[DADA_MODEM_QTEE_MAX_ARGS];
+    dm_u32 ObMaxLen[DADA_MODEM_QTEE_MAX_ARGS];
+    dm_u8 Data[DADA_MODEM_QTEE_MAX_DATA];
+} DADA_MODEM_QTEE_INVOKE_REQ;
+
+typedef struct {
+    dm_i32 NtStatus;
+    dm_i32 ScmRet;
+    dm_i32 QteeResult;
+    dm_u32 ResponseType;
+    dm_u32 CbCount;
+    dm_u32 LastCbCxt;
+    dm_u32 LastCbOp;
+    dm_u32 LastCbCounts;
+    dm_i32 LastCbResult;
+    dm_u32 Reserved;
+    dm_u32 OutObj[DADA_MODEM_QTEE_MAX_ARGS];
+    dm_u32 ObLen[DADA_MODEM_QTEE_MAX_ARGS];
+    dm_u8 Data[DADA_MODEM_QTEE_MAX_DATA];
+} DADA_MODEM_QTEE_INVOKE_REP;
+
+typedef struct {
+    dm_u32 ListenerId;
+    dm_u32 ShmSize;
+} DADA_MODEM_QTEE_LISTENER_REQ;
+
+typedef struct {
+    dm_i32 NtStatus;
+    dm_u32 ShmSlot;
+    dm_u32 CboObjId;
+    dm_u32 MemObjId;
+    dm_u64 ShmPhys;
+    dm_u32 ShmSize;
+    dm_u32 Reserved;
+} DADA_MODEM_QTEE_LISTENER_REP;
+
+typedef struct {
+    dm_u32 CbId;
+    dm_u32 ListenerId;
+    dm_u32 ShmSlot;
+    dm_u32 Op;
+    dm_u32 ShmSize;
+    dm_u32 Reserved;
+} DADA_MODEM_QTEE_CB_EVENT;
+
+typedef struct {
+    dm_u32 CbId;
+    dm_i32 QteeResult;
+} DADA_MODEM_QTEE_CB_REPLY;
+
+typedef struct {
+    dm_u32 ShmSlot;
+    dm_u32 Offset;
+    dm_u32 Length;
+    dm_u32 Reserved;
+} DADA_MODEM_QTEE_SHM_READ_REQ;
+
+typedef struct {
+    dm_u32 ShmSlot;
+    dm_u32 Offset;
+    dm_u32 Length;
+    dm_u32 Reserved;
+    dm_u8 Data[1]; /* Followed by Length bytes total in input buffer. */
+} DADA_MODEM_QTEE_SHM_WRITE_REQ;
 
 #endif

@@ -35,13 +35,19 @@
 #define DADA_QMI_SVC_DPM                0x2Fu   /* 47 (Data Port Mapper) */
 #define DADA_QMI_SVC_IPA                0x31u   /* 49 */
 #define DADA_QMI_SVC_SERVREG_LOC        0x40u   /* 64 (pd-mapper SERVREG_LOC) */
+#define DADA_QRTR_SVC_QWESC             0x55u   /* 85 (QWES channel on MPSS) */
+#define DADA_QRTR_SVC_QTEELS            0x0423u /* 1059 (QTEE License Service) */
 #define DADA_QRTR_SVC_TQFTP             0x1000u /* 4096 */
+#define DADA_QRTR_SVC_MINK_MODEM        0x1395u /* 5013 (MINK Modem Opener) */
 
 #define DADA_MODEM_PORT_RMTFS           0x4010u
 #define DADA_MODEM_PORT_PDMAP           0x4011u
 #define DADA_MODEM_PORT_TQFTP           0x4012u
 #define DADA_MODEM_PORT_IPA             0x4013u
 #define DADA_MODEM_PORT_IPA_CLIENT      0x4014u
+#define DADA_MODEM_PORT_MINK            0x4015u
+#define DADA_MODEM_PORT_QTEELS          0x4016u
+#define DADA_MODEM_PORT_QWESC_CLI       0x4017u
 #define DADA_MODEM_PORT_QMI_CLIENT      0x4020u
 
 /* QMI message types */

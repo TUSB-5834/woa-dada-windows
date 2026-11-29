@@ -14,6 +14,7 @@
 #include <string.h>
 #include "abi.h"
 #include "proto.h"
+#include "qtee_svc.h"
 
 static HANDLE gStopEvent = NULL;
 static HANDLE gDev = INVALID_HANDLE_VALUE;
@@ -483,6 +484,179 @@ static void publish_local_services(HANDLE dev, dm_u32 mpss_node, int include_ipa
         n = DadaQrtrPackNewServer(pkt, sizeof(pkt), DADA_QMI_SVC_IPA, 0x0101u, DADA_QRTR_LOCAL_NODE, DADA_MODEM_PORT_IPA, mpss_node);
         send_qrtr(dev, pkt, n);
     }
+    /* QTEE / MINK modem services: 5013 (MINK Modem Opener) and 1059 (QTEELS) */
+    n = DadaQrtrPackNewServer(pkt, sizeof(pkt), DADA_QRTR_SVC_MINK_MODEM, 1u, DADA_QRTR_LOCAL_NODE, DADA_MODEM_PORT_MINK, mpss_node);
+    send_qrtr(dev, pkt, n);
+    n = DadaQrtrPackNewServer(pkt, sizeof(pkt), DADA_QRTR_SVC_QTEELS, 1u, DADA_QRTR_LOCAL_NODE, DADA_MODEM_PORT_QTEELS, mpss_node);
+    send_qrtr(dev, pkt, n);
+}
+
+#define MINK_MAX_HANDLES 32u
+typedef struct {
+    dm_u32 QteeObjId[MINK_MAX_HANDLES];
+} MINK_BRIDGE_STATE;
+
+static dm_u32 handle_mink_5013(DADA_QTEE_SVC *qtee, MINK_BRIDGE_STATE *mb,
+                               dm_u32 src_node, dm_u32 src_port,
+                               const dm_u8 *req_buf, dm_u32 req_len,
+                               dm_u8 *resp_buf, dm_u32 resp_cap) {
+    DADA_LXCOM_REQ lr;
+    LOG_BUF lb = { { 0 }, 0 };
+    lb_str(&lb, "MINK5013 src="); lb_u32(&lb, src_node); lb_str(&lb, ":"); lb_u32(&lb, src_port);
+    lb_str(&lb, " len="); lb_u32(&lb, req_len);
+    if (!DadaLxcomParseReq(req_buf, req_len, &lr)) {
+        lb_str(&lb, " parse=FAIL hex="); lb_hex(&lb, req_buf, req_len, 32u);
+        log_line(lb.Buf);
+        return 0u;
+    }
+    lb_str(&lb, " type="); lb_u32(&lb, lr.Type);
+    lb_str(&lb, " inv="); lb_u32(&lb, lr.InvokeId);
+    lb_str(&lb, " h="); lb_u32(&lb, (dm_u32)lr.Handle);
+    lb_str(&lb, " op="); lb_u32(&lb, (dm_u32)lr.Op);
+    lb_str(&lb, " cnt="); lb_u32(&lb, (dm_u32)lr.Counts);
+
+    if (lr.Type == DADA_LXCOM_CLOSE) {
+        if (lr.Handle > 0 && (dm_u32)lr.Handle < MINK_MAX_HANDLES && mb->QteeObjId[lr.Handle]) {
+            DadaQteeSvcReleaseObj(qtee, mb->QteeObjId[lr.Handle]);
+            mb->QteeObjId[lr.Handle] = 0u;
+        }
+        log_line(lb.Buf);
+        return 0u;
+    }
+    if (lr.Type != DADA_LXCOM_REQUEST) {
+        log_line(lb.Buf);
+        return 0u;
+    }
+
+    if (lr.Handle == 0 && lr.Op == 0 && lr.Ib0 && lr.Ib0Len == 4u) {
+        dm_u32 uid = (dm_u32)lr.Ib0[0] | ((dm_u32)lr.Ib0[1] << 8) |
+                     ((dm_u32)lr.Ib0[2] << 16) | ((dm_u32)lr.Ib0[3] << 24);
+        dm_u32 qobj = 0;
+        dm_i32 qres = -1;
+        int ok = DadaQteeSvcOpenUid(qtee, uid, &qobj, &qres);
+        lb_str(&lb, " MODEM_OPEN uid="); lb_u32(&lb, uid);
+        lb_str(&lb, " ok="); lb_u32(&lb, (dm_u32)ok);
+        lb_str(&lb, " obj="); lb_u32(&lb, qobj);
+        lb_str(&lb, " res="); lb_u32(&lb, (dm_u32)qres);
+        if (ok && qobj != 0) {
+            dm_u16 slot = 0;
+            for (dm_u16 i = 1; i < MINK_MAX_HANDLES; i++) {
+                if (mb->QteeObjId[i] == 0u) {
+                    mb->QteeObjId[i] = qobj;
+                    slot = i;
+                    break;
+                }
+            }
+            if (slot != 0) {
+                lb_str(&lb, " slot="); lb_u32(&lb, slot);
+                log_line(lb.Buf);
+                return DadaLxcomBuildSuccObj(resp_buf, resp_cap, lr.InvokeId, 0u, slot);
+            }
+            DadaQteeSvcReleaseObj(qtee, qobj);
+            log_line(lb.Buf);
+            return DadaLxcomBuildErr(resp_buf, resp_cap, lr.InvokeId, -93);
+        }
+        log_line(lb.Buf);
+        return DadaLxcomBuildErr(resp_buf, resp_cap, lr.InvokeId, qres ? qres : 1);
+    }
+
+    if (lr.Handle > 0 && (dm_u32)lr.Handle < MINK_MAX_HANDLES && mb->QteeObjId[lr.Handle]) {
+        dm_u32 qobj = mb->QteeObjId[lr.Handle];
+        dm_u32 op = (dm_u32)lr.Op & 0xFFFFu;
+        if (op == 0xFFFFu) {
+            DadaQteeSvcReleaseObj(qtee, qobj);
+            mb->QteeObjId[lr.Handle] = 0u;
+            lb_str(&lb, " RELEASE=0");
+            log_line(lb.Buf);
+            return DadaLxcomBuildSuccBuf(resp_buf, resp_cap, lr.InvokeId, NULL, 0u);
+        }
+        static dm_u8 out_tmp[4096];
+        dm_u32 out_cap = lr.Ob0Max <= sizeof(out_tmp) ? lr.Ob0Max : sizeof(out_tmp);
+        dm_u32 out_len = 0;
+        dm_i32 qres = -1;
+        int ok = DadaQteeSvcInvokeObj(qtee, qobj, op, lr.Ib0, lr.Ib0Len,
+                                      out_cap ? out_tmp : NULL, out_cap, &out_len, &qres);
+        lb_str(&lb, " FWD ok="); lb_u32(&lb, (dm_u32)ok);
+        lb_str(&lb, " res="); lb_u32(&lb, (dm_u32)qres);
+        lb_str(&lb, " out="); lb_u32(&lb, out_len);
+        log_line(lb.Buf);
+        if (ok && qres == 0) {
+            return DadaLxcomBuildSuccBuf(resp_buf, resp_cap, lr.InvokeId, out_cap ? out_tmp : NULL, out_len);
+        }
+        return DadaLxcomBuildErr(resp_buf, resp_cap, lr.InvokeId, qres ? qres : 1);
+    }
+
+    lb_str(&lb, " UNHANDLED hex="); lb_hex(&lb, req_buf, req_len, 32u);
+    log_line(lb.Buf);
+    return DadaLxcomBuildErr(resp_buf, resp_cap, lr.InvokeId, 2);
+}
+
+static void handle_qteels_1059(HANDLE dev, DADA_QTEE_SVC *qtee,
+                               dm_u32 src_node, dm_u32 src_port,
+                               const dm_u8 *req_buf, dm_u32 req_len) {
+    LOG_BUF lb = { { 0 }, 0 };
+    lb_str(&lb, "QTEELS_RX src="); lb_u32(&lb, src_node); lb_str(&lb, ":"); lb_u32(&lb, src_port);
+    lb_str(&lb, " len="); lb_u32(&lb, req_len);
+    lb_str(&lb, " hex="); lb_hex(&lb, req_buf, req_len, 48u);
+    log_line(lb.Buf);
+
+    DADA_QTEELS_REQ qr;
+    if (!DadaQteelsParseReq(req_buf, req_len, &qr)) {
+        log_line("QTEELS_RX not QMI");
+        return;
+    }
+
+    LOG_BUF tlb = { { 0 }, 0 };
+    lb_str(&tlb, "QTEELS_PARSED msg="); lb_u32(&tlb, qr.MsgId);
+    lb_str(&tlb, " qmiTxn="); lb_u32(&tlb, qr.QmiTxn);
+    lb_str(&tlb, " f0="); lb_u32(&tlb, qr.Field0);
+    lb_str(&tlb, " txn="); lb_u32(&tlb, qr.Transaction);
+    lb_str(&tlb, " sec="); lb_u32(&tlb, qr.Secure);
+    lb_str(&tlb, " tag="); lb_u32(&tlb, qr.BlobTag);
+    lb_str(&tlb, " inLen="); lb_u32(&tlb, qr.PayloadLen);
+    log_line(tlb.Buf);
+
+    /* Step 1: Send immediate QTEELS ACK response */
+    dm_u8 ack_qmi[64], qrtr_pkt[1400];
+    dm_u32 apos = DadaQmiBegin(ack_qmi, sizeof(ack_qmi), DADA_QMI_RESPONSE, qr.QmiTxn, qr.MsgId);
+    apos = DadaQmiAddResult(ack_qmi, sizeof(ack_qmi), apos, 0u, 0u);
+    DadaQmiFinish(ack_qmi, apos);
+    dm_u32 qlen = DadaQrtrPackV1(qrtr_pkt, sizeof(qrtr_pkt), DADA_QRTR_TYPE_DATA,
+                                 DADA_QRTR_LOCAL_NODE, DADA_MODEM_PORT_QTEELS,
+                                 src_node, src_port, ack_qmi, apos);
+    send_qrtr(dev, qrtr_pkt, qlen);
+
+    /* Step 2: Invoke IPFM uid=119 op=4 (secure) or op=7 (non-secure) */
+    if (qr.Payload && qr.PayloadLen > 0 && qtee->Started) {
+        static dm_u8 pfm_out[DADA_QTEELS_MAX_PAYLOAD];
+        dm_u32 pfm_out_len = 0;
+        dm_i32 pfm_res = -1;
+        dm_u32 pfm_op = qr.Secure ? 4u : 7u;
+        int ok = DadaQteeSvcInvokePfm(qtee, pfm_op, qr.Payload, qr.PayloadLen,
+                                      pfm_out, sizeof(pfm_out), &pfm_out_len, &pfm_res);
+
+        /* Step 3: Send symmetric 4-TLV QTEELS indication (t=1 status, t=2 txn, t=3 sec, t=4 len+payload) */
+        static dm_u8 ind_qmi[DADA_QTEELS_MAX_IND_LEN + 16u];
+        dm_u32 status_val = (ok && pfm_res == 0) ? 0u : 6u;
+        dm_u32 ipos = DadaQteelsBuildInd(ind_qmi, sizeof(ind_qmi), qr.QmiTxn, qr.MsgId,
+                                         status_val, qr.Transaction, qr.Secure,
+                                         (ok && pfm_res == 0) ? pfm_out : NULL,
+                                         (ok && pfm_res == 0) ? pfm_out_len : 0u);
+        LOG_BUF plb = { { 0 }, 0 };
+        lb_str(&plb, "QTEELS_PFM op="); lb_u32(&plb, pfm_op);
+        lb_str(&plb, " ok="); lb_u32(&plb, (dm_u32)ok);
+        lb_str(&plb, " res="); lb_u32(&plb, (dm_u32)pfm_res);
+        lb_str(&plb, " in="); lb_u32(&plb, qr.PayloadLen);
+        lb_str(&plb, " out="); lb_u32(&plb, pfm_out_len);
+        lb_str(&plb, " indLen="); lb_u32(&plb, ipos);
+        log_line(plb.Buf);
+        if (ipos > 0) {
+            qlen = DadaQrtrPackV1(qrtr_pkt, sizeof(qrtr_pkt), DADA_QRTR_TYPE_DATA,
+                                  DADA_QRTR_LOCAL_NODE, DADA_MODEM_PORT_QTEELS,
+                                  src_node, src_port, ind_qmi, ipos);
+            send_qrtr(dev, qrtr_pkt, qlen);
+        }
+    }
 }
 
 static void maybe_finish_ipa_handshake(HANDLE dev, DADA_IPA_QMI_SERVER *ipaqmi, int send_ind) {
@@ -532,11 +706,15 @@ static void run_modem_loop(int no_boot) {
     static DADA_PDMAP_DB pdmap;
     static DADA_TQFTP_SERVER tqftp;
     static DADA_IPA_QMI_SERVER ipaqmi;
+    static DADA_QTEE_SVC qtee_svc;
+    static MINK_BRIDGE_STATE mink_bridge;
     static DADA_MODEM_QRTR_RX_REP rx_rep;
     static dm_u8 resp_qmi[12288];
     static dm_u8 resp_qrtr[12384];
 
     memset(&ctx, 0, sizeof(ctx));
+    memset(&qtee_svc, 0, sizeof(qtee_svc));
+    memset(&mink_bridge, 0, sizeof(mink_bridge));
     const WCHAR *ro = L"C:\\ProgramData\\Dada\\Modem\\ro";
     const WCHAR *rw = L"C:\\ProgramData\\Dada\\Modem\\rw";
     memcpy(ctx.RoRoot, ro, (w_len(ro) + 1) * sizeof(WCHAR));
@@ -552,7 +730,7 @@ static void run_modem_loop(int no_boot) {
     DadaTqftpServerInit(&tqftp);
     DadaIpaQmiServerInit(&ipaqmi);
 
-    log_line("dada_modem_service starting (v13 IPA-first + QMI_IPA full ack + QRTR lookup trace)");
+    log_line("dada_modem_service starting (v24 QTEE-RO-RPMB/FS/GPFS + IPFM + 5013/1059-4TLV + IPA-first)");
 
     while (WaitForSingleObject(gStopEvent, 0) != WAIT_OBJECT_0) {
         gDev = CreateFileW(L"\\\\.\\DadaModem", GENERIC_READ | GENERIC_WRITE,
@@ -562,6 +740,11 @@ static void run_modem_loop(int no_boot) {
             continue;
         }
         ctx.Dev = gDev;
+
+        /* Start QTEE read-only listeners (8192 RPMB, 10 FS, 28672 GPFS) + IPFM warm-up BEFORE MPSS boot */
+        if (!qtee_svc.Started) {
+            (void)DadaQteeSvcStart(&qtee_svc, L"C:\\ProgramData\\Dada\\Modem\\ro\\pfm\\licenses", gStopEvent, log_line);
+        }
 
         int ipa_started = 0;
         dm_u32 ipa_mem_off = 0;
@@ -651,15 +834,27 @@ static void run_modem_loop(int no_boot) {
                 log_line("Published local QRTR services to MPSS");
                 if (pkt.Type == DADA_QRTR_TYPE_HELLO) continue;
             }
-            if (pkt.Type == DADA_QRTR_TYPE_NEW_SERVER && ipa_started && !ipaqmi.InitDriverSent && pkt.Size >= 20u) {
+            if (pkt.Type == DADA_QRTR_TYPE_NEW_SERVER && pkt.Size >= 20u) {
                 dm_u32 svc = (dm_u32)pkt.Payload[4] | ((dm_u32)pkt.Payload[5] << 8) |
                              ((dm_u32)pkt.Payload[6] << 16) | ((dm_u32)pkt.Payload[7] << 24);
                 dm_u32 node = (dm_u32)pkt.Payload[12] | ((dm_u32)pkt.Payload[13] << 8) |
                               ((dm_u32)pkt.Payload[14] << 16) | ((dm_u32)pkt.Payload[15] << 24);
                 dm_u32 port = (dm_u32)pkt.Payload[16] | ((dm_u32)pkt.Payload[17] << 8) |
                               ((dm_u32)pkt.Payload[18] << 16) | ((dm_u32)pkt.Payload[19] << 24);
-                if (svc == DADA_QMI_SVC_IPA && node != DADA_QRTR_LOCAL_NODE) {
+                if (svc == DADA_QMI_SVC_IPA && ipa_started && !ipaqmi.InitDriverSent && node != DADA_QRTR_LOCAL_NODE) {
                     maybe_send_ipa_init_driver(gDev, &ipaqmi, ipa_mem_off, node, port);
+                } else if (svc == DADA_QRTR_SVC_QWESC && node != DADA_QRTR_LOCAL_NODE) {
+                    dm_u32 obj102 = 0;
+                    dm_i32 res102 = -1;
+                    int ok102 = DadaQteeSvcOpenUid(&qtee_svc, DADA_QTEE_UID_QWESC_SVC102, &obj102, &res102);
+                    LOG_BUF qlb = { { 0 }, 0 };
+                    lb_str(&qlb, "QWESC_NEW_SERVER node="); lb_u32(&qlb, node);
+                    lb_str(&qlb, " port="); lb_u32(&qlb, port);
+                    lb_str(&qlb, " svc102_ok="); lb_u32(&qlb, (dm_u32)ok102);
+                    lb_str(&qlb, " obj102="); lb_u32(&qlb, obj102);
+                    lb_str(&qlb, " res102="); lb_u32(&qlb, (dm_u32)res102);
+                    log_line(qlb.Buf);
+                    if (ok102 && obj102) DadaQteeSvcReleaseObj(&qtee_svc, obj102);
                 }
                 continue;
             }
@@ -719,6 +914,11 @@ static void run_modem_loop(int no_boot) {
                     log_line(lb.Buf);
                     maybe_finish_ipa_handshake(gDev, &ipaqmi, send_ind);
                 }
+            } else if (pkt.DstPort == DADA_MODEM_PORT_MINK) {
+                rlen = handle_mink_5013(&qtee_svc, &mink_bridge, pkt.SrcNode, pkt.SrcPort,
+                                        pkt.Payload, pkt.Size, resp_qmi, sizeof(resp_qmi));
+            } else if (pkt.DstPort == DADA_MODEM_PORT_QTEELS) {
+                handle_qteels_1059(gDev, &qtee_svc, pkt.SrcNode, pkt.SrcPort, pkt.Payload, pkt.Size);
             } else {
                 LOG_BUF lb = { { 0 }, 0 };
                 lb_str(&lb, "QRTR_OTHER src="); lb_u32(&lb, pkt.SrcNode);
@@ -734,6 +934,7 @@ static void run_modem_loop(int no_boot) {
                 send_qrtr(gDev, resp_qrtr, qlen);
             }
         }
+        DadaQteeSvcStop(&qtee_svc);
         CloseHandle(gDev);
         gDev = INVALID_HANDLE_VALUE;
     }

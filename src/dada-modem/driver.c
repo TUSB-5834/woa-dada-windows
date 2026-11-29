@@ -226,6 +226,115 @@ static VOID ModemIoControl(WDFQUEUE queue, WDFREQUEST request, size_t out_len, s
         }
         break;
     }
+    case DADA_MODEM_QTEE_INIT_IOCTL: {
+        DADA_MODEM_QTEE_INFO *out_buf = NULL;
+        status = WdfRequestRetrieveOutputBuffer(request, sizeof(*out_buf), (PVOID *)&out_buf, NULL);
+        if (NT_SUCCESS(status)) {
+            (VOID)DadaQteeInit(out_buf);
+            info = sizeof(*out_buf);
+            status = STATUS_SUCCESS;
+        }
+        break;
+    }
+    case DADA_MODEM_QTEE_INVOKE_IOCTL: {
+        DADA_MODEM_QTEE_INVOKE_REQ *in_buf = NULL;
+        DADA_MODEM_QTEE_INVOKE_REP *out_buf = NULL;
+        status = WdfRequestRetrieveInputBuffer(request, sizeof(*in_buf), (PVOID *)&in_buf, NULL);
+        if (NT_SUCCESS(status)) {
+            DADA_MODEM_QTEE_INVOKE_REQ *req_copy = (DADA_MODEM_QTEE_INVOKE_REQ *)
+                ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*req_copy), 'eetQ');
+            if (!req_copy) {
+                status = STATUS_INSUFFICIENT_RESOURCES;
+                break;
+            }
+            RtlCopyMemory(req_copy, in_buf, sizeof(*req_copy));
+            status = WdfRequestRetrieveOutputBuffer(request, sizeof(*out_buf), (PVOID *)&out_buf, NULL);
+            if (NT_SUCCESS(status)) {
+                (VOID)DadaQteeInvoke(req_copy, out_buf);
+                info = sizeof(*out_buf);
+                status = STATUS_SUCCESS;
+            }
+            ExFreePoolWithTag(req_copy, 'eetQ');
+        }
+        break;
+    }
+    case DADA_MODEM_QTEE_LISTENER_IOCTL: {
+        DADA_MODEM_QTEE_LISTENER_REQ *in_buf = NULL;
+        DADA_MODEM_QTEE_LISTENER_REP *out_buf = NULL;
+        status = WdfRequestRetrieveInputBuffer(request, sizeof(*in_buf), (PVOID *)&in_buf, NULL);
+        if (NT_SUCCESS(status)) {
+            DADA_MODEM_QTEE_LISTENER_REQ req_copy = *in_buf;
+            status = WdfRequestRetrieveOutputBuffer(request, sizeof(*out_buf), (PVOID *)&out_buf, NULL);
+            if (NT_SUCCESS(status)) {
+                (VOID)DadaQteeListenerCreate(&req_copy, out_buf);
+                info = sizeof(*out_buf);
+                status = STATUS_SUCCESS;
+            }
+        }
+        break;
+    }
+    case DADA_MODEM_QTEE_CB_WAIT_IOCTL: {
+        DADA_MODEM_RX_REQ *req = NULL;
+        DADA_MODEM_QTEE_CB_EVENT *ev = NULL;
+        ULONG timeout_ms = 500u;
+        if (in_len >= sizeof(*req) && NT_SUCCESS(WdfRequestRetrieveInputBuffer(request, sizeof(*req), (PVOID *)&req, NULL))) {
+            timeout_ms = req->TimeoutMs;
+        }
+        status = WdfRequestRetrieveOutputBuffer(request, sizeof(*ev), (PVOID *)&ev, NULL);
+        if (NT_SUCCESS(status)) {
+            status = DadaQteeCbWait(timeout_ms, ev);
+            if (NT_SUCCESS(status)) info = sizeof(*ev);
+        }
+        break;
+    }
+    case DADA_MODEM_QTEE_CB_REPLY_IOCTL: {
+        DADA_MODEM_QTEE_CB_REPLY *in_buf = NULL;
+        status = WdfRequestRetrieveInputBuffer(request, sizeof(*in_buf), (PVOID *)&in_buf, NULL);
+        if (NT_SUCCESS(status)) {
+            status = DadaQteeCbReply(in_buf);
+            if (NT_SUCCESS(status)) info = sizeof(*in_buf);
+        }
+        break;
+    }
+    case DADA_MODEM_QTEE_SHM_READ_IOCTL: {
+        DADA_MODEM_QTEE_SHM_READ_REQ *req = NULL;
+        UCHAR *out_buf = NULL;
+        status = WdfRequestRetrieveInputBuffer(request, sizeof(*req), (PVOID *)&req, NULL);
+        if (NT_SUCCESS(status)) {
+            ULONG slot = req->ShmSlot;
+            ULONG off = req->Offset;
+            ULONG len = req->Length;
+            if (len == 0 || len > DADA_MODEM_QTEE_MAX_SHM_IO || out_len < len) {
+                status = STATUS_INVALID_PARAMETER;
+            } else {
+                status = WdfRequestRetrieveOutputBuffer(request, len, (PVOID *)&out_buf, NULL);
+                if (NT_SUCCESS(status)) {
+                    status = DadaQteeShmRead(slot, off, out_buf, len);
+                    if (NT_SUCCESS(status)) info = len;
+                }
+            }
+        }
+        break;
+    }
+    case DADA_MODEM_QTEE_SHM_WRITE_IOCTL: {
+        DADA_MODEM_QTEE_SHM_WRITE_REQ *req = NULL;
+        size_t hdr_off = FIELD_OFFSET(DADA_MODEM_QTEE_SHM_WRITE_REQ, Data);
+        if (in_len <= hdr_off) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        status = WdfRequestRetrieveInputBuffer(request, in_len, (PVOID *)&req, NULL);
+        if (NT_SUCCESS(status)) {
+            if (req->Length == 0 || req->Length > DADA_MODEM_QTEE_MAX_SHM_IO ||
+                in_len - hdr_off < req->Length) {
+                status = STATUS_INVALID_PARAMETER;
+            } else {
+                status = DadaQteeShmWrite(req->ShmSlot, req->Offset, req->Data, req->Length);
+                if (NT_SUCCESS(status)) info = req->Length;
+            }
+        }
+        break;
+    }
     default:
         status = STATUS_INVALID_DEVICE_REQUEST;
         break;
@@ -254,6 +363,7 @@ static NTSTATUS ModemD0Exit(WDFDEVICE device, WDF_POWER_DEVICE_STATE target) {
 
 static VOID ModemCleanup(WDFOBJECT object) {
     UNREFERENCED_PARAMETER(object);
+    DadaQteeCleanup();
     DadaIpaStop();
     DadaModemTransportStop();
     DadaMpssCleanup();

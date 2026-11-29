@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "../proto.h"
+#include "../qtee_proto.h"
 
 /* ---------------- Fake in-memory CoW EFS + 4 MiB RMTFS shmem ---------------- */
 typedef struct {
@@ -622,6 +623,179 @@ static void test_phase3_ipa_wds_qmap(void) {
     }
 }
 
+static int gMockRpmbCalls = 0;
+static int mock_rpmb_io(void *ctx, const dm_u8 *req_frame512, dm_u8 *resp_buf, dm_u32 resp_frames) {
+    (void)ctx;
+    assert(DadaRpmbFrameIsReadOnly(req_frame512) == 1);
+    gMockRpmbCalls++;
+    for (dm_u32 i = 0; i < resp_frames; i++) {
+        memset(resp_buf + i * 512u, (int)(0xA0u + i), 512u);
+        resp_buf[i * 512u + 510u] = 0x00;
+        resp_buf[i * 512u + 511u] = 0x04;
+    }
+    return 0;
+}
+
+static void test_qtee_proto(void) {
+    /* 1. RPMB frame validator: ONLY 0x0002/0x0004/0x0005 allowed; 0x0001/0x0003 MUST be rejected */
+    dm_u8 frame[512];
+    memset(frame, 0, sizeof(frame));
+    frame[510] = 0; frame[511] = 0x01; assert(DadaRpmbFrameIsReadOnly(frame) == 0);
+    frame[510] = 0; frame[511] = 0x02; assert(DadaRpmbFrameIsReadOnly(frame) == 1);
+    frame[510] = 0; frame[511] = 0x03; assert(DadaRpmbFrameIsReadOnly(frame) == 0);
+    frame[510] = 0; frame[511] = 0x04; assert(DadaRpmbFrameIsReadOnly(frame) == 1);
+    frame[510] = 0; frame[511] = 0x05; assert(DadaRpmbFrameIsReadOnly(frame) == 1);
+    frame[510] = 0; frame[511] = 0x99; assert(DadaRpmbFrameIsReadOnly(frame) == 0);
+
+    /* 2. RPMB dispatcher: INIT v2, READ (allowed), READ carrying AUTH_WRITE (rejected), WRITE cmd (rejected) */
+    static dm_u8 shm[DADA_QTEE_SHM_SIZE_RPMB];
+    DADA_RPMB_INFO rinfo = { 32768u, 32u, DADA_RPMB_DEV_TYPE_UFS };
+    DADA_RPMB_STATS rstats;
+    memset(&rstats, 0, sizeof(rstats));
+
+    memset(shm, 0, sizeof(shm));
+    *(dm_u32 *)(shm + 0) = DADA_RPMB_CMD_INIT;
+    *(dm_u32 *)(shm + 4) = 2u;
+    assert(DadaRpmbDispatch(shm, sizeof(shm), &rinfo, mock_rpmb_io, NULL, &rstats) == 0);
+    assert(*(dm_u32 *)(shm + 8) == 0u && *(dm_u32 *)(shm + 12) == 32768u &&
+           *(dm_u32 *)(shm + 16) == 32u && *(dm_u32 *)(shm + 20) == DADA_RPMB_DEV_TYPE_UFS);
+
+    /* READ 2 frames with AUTH_READ (0x0004) */
+    gMockRpmbCalls = 0;
+    memset(shm, 0, sizeof(shm));
+    *(dm_u32 *)(shm + 0) = DADA_RPMB_CMD_READ;
+    *(dm_u32 *)(shm + 4) = 2u;
+    *(dm_u32 *)(shm + 8) = 512u;
+    *(dm_u32 *)(shm + 12) = 24u;
+    *(dm_u32 *)(shm + 16) = 2u;
+    shm[24 + 510] = 0x00; shm[24 + 511] = 0x04;
+    assert(DadaRpmbDispatch(shm, sizeof(shm), &rinfo, mock_rpmb_io, NULL, &rstats) == 0);
+    assert(gMockRpmbCalls == 1 && *(dm_i32 *)(shm + 4) == 0 && *(dm_u32 *)(shm + 8) == 1024u && shm[20] == 0xA0 && shm[20 + 512] == 0xA1);
+
+    /* READ smuggling AUTH_WRITE (0x0003) MUST be rejected with ZERO IO calls */
+    gMockRpmbCalls = 0;
+    memset(shm, 0, sizeof(shm));
+    *(dm_u32 *)(shm + 0) = DADA_RPMB_CMD_READ;
+    *(dm_u32 *)(shm + 4) = 1u;
+    *(dm_u32 *)(shm + 8) = 512u;
+    *(dm_u32 *)(shm + 12) = 24u;
+    *(dm_u32 *)(shm + 16) = 2u;
+    shm[24 + 510] = 0x00; shm[24 + 511] = 0x03;
+    assert(DadaRpmbDispatch(shm, sizeof(shm), &rinfo, mock_rpmb_io, NULL, &rstats) == 0);
+    assert(gMockRpmbCalls == 0 && *(dm_i32 *)(shm + 4) == -1 && rstats.RejectedWrites == 1u);
+
+    /* Direct WRITE command (0x103) MUST be rejected */
+    memset(shm, 0, sizeof(shm));
+    *(dm_u32 *)(shm + 0) = DADA_RPMB_CMD_WRITE;
+    assert(DadaRpmbDispatch(shm, sizeof(shm), &rinfo, mock_rpmb_io, NULL, &rstats) == 0);
+    assert(*(dm_i32 *)(shm + 4) == -1 && rstats.RejectedWrites == 2u);
+
+    /* 3. Memory-only SecureFS (10) & GPFS (28672) */
+    DADA_MEMFS mfs;
+    DadaMemfsInit(&mfs);
+    static const dm_u8 store0_data[16] = "PFM_STORE0_TEST!";
+    assert(DadaMemfsAddFile(&mfs, "store_0", store0_data, 16u) == 0);
+    assert(DadaMemfsFindFile(&mfs, "/mnt/vendor/persist/data/pfm/licenses/store_0") == 0);
+    assert(DadaMemfsFindFile(&mfs, "/persist/data/../pfm/licenses/store_0") == -1); /* traversal blocked */
+    assert(DadaMemfsIsDirPath("/mnt/vendor/persist/data/pfm/licenses") == 1);
+
+    /* FS OPEN -> READ -> FSTAT -> CLOSE -> WRITE rejected */
+    memset(shm, 0, sizeof(shm));
+    *(dm_u32 *)(shm + 0) = 0x202u; /* OPEN */
+    strcpy((char *)(shm + 4), "/persist/data/pfm/licenses/store_0");
+    assert(DadaFsDispatch(&mfs, shm, sizeof(shm)) == 0);
+    dm_i32 fd = *(dm_i32 *)(shm + 4);
+    assert(fd >= 10);
+
+    memset(shm, 0, sizeof(shm));
+    *(dm_u32 *)(shm + 0) = 0x207u; /* READ */
+    *(dm_i32 *)(shm + 4) = fd;
+    *(dm_u32 *)(shm + 8) = 100u;
+    assert(DadaFsDispatch(&mfs, shm, sizeof(shm)) == 0);
+    assert(*(dm_i32 *)(shm + 4 + 20000) == 16 && memcmp(shm + 4, store0_data, 16u) == 0);
+
+    memset(shm, 0, sizeof(shm));
+    *(dm_u32 *)(shm + 0) = 0x208u; /* WRITE -> EROFS */
+    assert(DadaFsDispatch(&mfs, shm, sizeof(shm)) == 0);
+    assert(*(dm_i32 *)(shm + 4) == -1 && mfs.RejectedWrites == 1u);
+
+    memset(shm, 0, sizeof(shm));
+    *(dm_u32 *)(shm + 0) = 0x209u; /* CLOSE */
+    *(dm_i32 *)(shm + 4) = fd;
+    assert(DadaFsDispatch(&mfs, shm, sizeof(shm)) == 0 && *(dm_i32 *)(shm + 4) == 0);
+
+    /* GPFS VERSION + PERSIST_FILE_READ + WRITE rejected */
+    static dm_u8 gp_shm[DADA_QTEE_SHM_SIZE_GPFS];
+    memset(gp_shm, 0, 1024u);
+    *(dm_u32 *)(gp_shm + 0) = 0x0Cu; /* VERSION */
+    assert(DadaGpfsDispatch(&mfs, gp_shm, sizeof(gp_shm)) == 0);
+    assert(*(dm_u32 *)(gp_shm + 4) == 2u && *(dm_i32 *)(gp_shm + 8) == 0);
+
+    memset(gp_shm, 0, 1024u);
+    *(dm_u32 *)(gp_shm + 0) = 0x08u; /* PERSIST_FILE_READ */
+    strcpy((char *)(gp_shm + 4), "pfm/licenses/store_0");
+    *(dm_i32 *)(gp_shm + 4 + 256) = 4;
+    *(dm_u32 *)(gp_shm + 8 + 256) = 6u;
+    assert(DadaGpfsDispatch(&mfs, gp_shm, sizeof(gp_shm)) == 0);
+    assert(*(dm_i32 *)(gp_shm + 4) == 0 && *(dm_u32 *)(gp_shm + 8) == 6u && memcmp(gp_shm + 12, "STORE0", 6u) == 0);
+
+    /* 4. lxcom (MINK-over-QRTR 5013) */
+    dm_u8 lx_req[40];
+    memset(lx_req, 0, sizeof(lx_req));
+    *(dm_u32 *)(lx_req + 0) = 40u;
+    *(dm_u32 *)(lx_req + 4) = DADA_LXCOM_REQUEST;
+    *(dm_u32 *)(lx_req + 8) = 7u;   /* invoke_id */
+    *(dm_i32 *)(lx_req + 12) = 0;   /* handle */
+    *(dm_i32 *)(lx_req + 16) = 0;   /* op = OPEN */
+    *(dm_i32 *)(lx_req + 20) = 0x1001; /* 1 IB, 1 OO */
+    *(dm_u32 *)(lx_req + 24) = 4u;  /* ib0 len */
+    *(dm_u32 *)(lx_req + 32) = 124u; /* uid=124 */
+    DADA_LXCOM_REQ parsed;
+    assert(DadaLxcomParseReq(lx_req, sizeof(lx_req), &parsed) == 1);
+    assert(parsed.InvokeId == 7u && parsed.Op == 0 && parsed.NumIb == 1u && parsed.NumOo == 1u &&
+           parsed.Ib0Len == 4u && *(const dm_u32 *)parsed.Ib0 == 124u);
+    dm_u8 lx_rsp[32];
+    assert(DadaLxcomBuildSuccObj(lx_rsp, sizeof(lx_rsp), 7u, 2u, 1u) == 16u);
+
+    /* 5. QTEELS (1059) symmetric 4-TLV request decode & indication build (incl. 1052B max boundary) */
+    {
+        dm_u8 qteels_req[168];
+        memset(qteels_req, 0, sizeof(qteels_req));
+        /* Exact captured header from live Xiaomi 15 MPSS QTEELS request (len=168, msg=0x20, txn=1) */
+        static const dm_u8 hdr[] = {
+            0x00, 0x01, 0x00, 0x20, 0x00, 0xA1, 0x00,
+            0x01, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00,
+            0x02, 0x02, 0x00, 0x01, 0x00,
+            0x03, 0x01, 0x00, 0x01,
+            0x04, 0x8E, 0x00, 0x8C, 0x00,
+            0x01, 0x00, 0x05, 0x00, 0x01, 0x00, 0x02, 0x01
+        };
+        memcpy(qteels_req, hdr, sizeof(hdr));
+        DADA_QTEELS_REQ qr;
+        assert(DadaQteelsParseReq(qteels_req, sizeof(qteels_req), &qr) == 1);
+        assert(qr.QmiTxn == 1u && qr.MsgId == 0x20u && qr.Field0 == 1u);
+        assert(qr.HasTransaction == 1u && qr.Transaction == 1u);
+        assert(qr.HasSecure == 1u && qr.Secure == 1u);
+        assert(qr.BlobTag == 0x04u && qr.PayloadLen == 140u && qr.Payload[0] == 0x01u && qr.Payload[2] == 0x05u);
+
+        /* Non-secure request (t=3 == 0) */
+        qteels_req[22] = 0u;
+        assert(DadaQteelsParseReq(qteels_req, sizeof(qteels_req), &qr) == 1 && qr.Secure == 0u);
+
+        /* Indication encoding & round-trip check + exact 1052B (0x41c) max length */
+        static dm_u8 max_payload[DADA_QTEELS_MAX_PAYLOAD];
+        static dm_u8 ind_buf[DADA_QTEELS_MAX_IND_LEN + 16u];
+        memset(max_payload, 0xA5, sizeof(max_payload));
+        dm_u32 ilen = DadaQteelsBuildInd(ind_buf, sizeof(ind_buf), 1u, 0x20u, 0u, 1u, 1u, max_payload, DADA_QTEELS_MAX_PAYLOAD);
+        assert(ilen == DADA_QTEELS_MAX_IND_LEN); /* 1052 == 0x41c */
+        DADA_QTEELS_REQ ind_parsed;
+        assert(DadaQteelsParseReq(ind_buf, ilen, &ind_parsed) == 1);
+        assert(ind_parsed.Field0 == 0u && ind_parsed.Transaction == 1u && ind_parsed.Secure == 1u);
+        assert(ind_parsed.BlobTag == 0x04u && ind_parsed.PayloadLen == DADA_QTEELS_MAX_PAYLOAD && ind_parsed.Payload[0] == 0xA5u);
+        assert(DadaQteelsBuildInd(ind_buf, sizeof(ind_buf), 1u, 0x20u, 0u, 1u, 1u, max_payload, DADA_QTEELS_MAX_PAYLOAD + 1u) == 0u);
+    }
+}
+
 int main(void) {
     test_qrtr();
     test_rmtfs();
@@ -629,6 +803,7 @@ int main(void) {
     test_tqftp();
     test_qmi_clients();
     test_phase3_ipa_wds_qmap();
-    printf("dada_modem host tests passed (QRTR, RMTFS, PD-Mapper, TQFTP, DMS/UIM/NAS, IPA/WDA/WDS/QMAP)\n");
+    test_qtee_proto();
+    printf("dada_modem host tests passed (QRTR, RMTFS, PD-Mapper, TQFTP, DMS/UIM/NAS, IPA/WDA/WDS/QMAP, QTEE-RPMB/FS/GPFS/LXCOM/QTEELS)\n");
     return 0;
 }

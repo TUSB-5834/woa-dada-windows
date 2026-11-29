@@ -101,6 +101,31 @@ NTSTATUS DadaModemAtSend(const UCHAR *data, ULONG len);
 NTSTATUS DadaModemAtRecv(ULONG timeout_ms, DADA_MODEM_AT_RX_REP *rep);
 
 /* PASSIVE_LEVEL MPSS & IPA PAS / RPMh / QMP / RMTFS shared memory */
+NTSTATUS DadaScmCall4Ex(
+    ULONGLONG fn_id,
+    ULONGLONG arginfo,
+    ULONGLONG arg0,
+    ULONGLONG arg1,
+    ULONGLONG arg2,
+    ULONGLONG arg3,
+    ULONGLONG *res_a0,
+    ULONGLONG *res_a1,
+    ULONGLONG *res_a2,
+    ULONGLONG *res_a3,
+    ULONG *wq_sleeps_out,
+    ULONG *wq_timeouts_out,
+    ULONG *last_wq_ctx_out);
+NTSTATUS DadaScmCall4(
+    ULONGLONG fn_id,
+    ULONGLONG arginfo,
+    ULONGLONG arg0,
+    ULONGLONG arg1,
+    ULONGLONG arg2,
+    ULONGLONG arg3,
+    ULONGLONG *res_a0,
+    ULONGLONG *res_a1,
+    ULONGLONG *res_a2,
+    ULONGLONG *res_a3);
 NTSTATUS DadaMpssBootFromWindows(DADA_MODEM_BOOT_REPLY *reply);
 NTSTATUS DadaMpssShutdownFromWindows(DADA_MODEM_BOOT_REPLY *reply);
 NTSTATUS DadaPasVoteIpaPower(BOOLEAN enable, ULONG *ip0_vote_out);
@@ -111,6 +136,16 @@ BOOLEAN DadaMpssIsDsmAssigned(VOID);
 NTSTATUS DadaMpssRmtfsRead(ULONG offset, UCHAR *dst, ULONG len);
 NTSTATUS DadaMpssRmtfsWrite(ULONG offset, const UCHAR *src, ULONG len);
 VOID DadaMpssCleanup(VOID);
+
+/* Phase 4: QTEE EL1 SMCINVOKE + Listener CBO channel (lazy-started via IOCTL) */
+NTSTATUS DadaQteeInit(DADA_MODEM_QTEE_INFO *info_out);
+NTSTATUS DadaQteeInvoke(const DADA_MODEM_QTEE_INVOKE_REQ *req, DADA_MODEM_QTEE_INVOKE_REP *rep);
+NTSTATUS DadaQteeListenerCreate(const DADA_MODEM_QTEE_LISTENER_REQ *req, DADA_MODEM_QTEE_LISTENER_REP *rep);
+NTSTATUS DadaQteeCbWait(ULONG timeout_ms, DADA_MODEM_QTEE_CB_EVENT *ev_out);
+NTSTATUS DadaQteeCbReply(const DADA_MODEM_QTEE_CB_REPLY *rep);
+NTSTATUS DadaQteeShmRead(ULONG slot, ULONG offset, UCHAR *dst, ULONG len);
+NTSTATUS DadaQteeShmWrite(ULONG slot, ULONG offset, const UCHAR *src, ULONG len);
+VOID DadaQteeCleanup(VOID);
 
 /* Phase 3: SM8750 IPA v5.5 + GSI v5.5 data plane (lazy-started via IOCTL) */
 VOID DadaIpaSetDevice(WDFDEVICE device);

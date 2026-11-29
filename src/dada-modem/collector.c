@@ -14,6 +14,7 @@
 #include <string.h>
 #include "abi.h"
 #include "proto.h"
+#include "qtee_svc.h"
 #include "../dada-wwan/wwan_abi.h"
 
 static HANDLE gOut = NULL;
@@ -1270,6 +1271,44 @@ static void run_wda_scan(HANDLE dev, const DADA_MODEM_SNAPSHOT *snap) {
     puts_raw("\n}\n");
 }
 
+static void col_qtee_log(const char *s) {
+    puts_raw("  "); puts_raw(s); puts_raw("\n");
+}
+
+static void run_pfm_test(void) {
+    HANDLE stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    static DADA_QTEE_SVC qsvc;
+    puts_raw("=== PFM WARMUP TEST ===\n");
+    int ok = DadaQteeSvcStart(&qsvc, L"C:\\ProgramData\\Dada\\Modem\\ro\\pfm\\licenses", stop, col_qtee_log);
+    puts_raw("{\n  \"ok\": "); puts_raw(ok ? "true" : "false");
+    puts_raw(",\n  \"clientEnvId\": "); put_u64(qsvc.ClientEnvId);
+    puts_raw(",\n  \"pfmFiles\": "); put_u64(qsvc.MemFs.FileCount);
+    puts_raw(",\n  \"rpmbSectors\": "); put_u64(qsvc.RpmbInfo.NumSectors);
+    puts_raw(",\n  \"rpmbRelWr\": "); put_u64(qsvc.RpmbInfo.RelWrCount);
+    puts_raw(",\n  \"regRpmb\": "); put_u64(qsvc.RegRpmbRes);
+    puts_raw(",\n  \"regFs\": "); put_u64(qsvc.RegFsRes);
+    puts_raw(",\n  \"regGpfs\": "); put_u64(qsvc.RegGpfsRes);
+    puts_raw(",\n  \"op5Res\": "); put_i32(qsvc.WarmupOp5Res);
+    puts_raw(",\n  \"op5Bytes\": "); put_u64(qsvc.WarmupOp5Bytes);
+    puts_raw(",\n  \"op6Res\": "); put_i32(qsvc.WarmupOp6Res);
+    puts_raw(",\n  \"op6Bytes\": "); put_u64(qsvc.WarmupOp6Bytes);
+    puts_raw(",\n  \"op2Res\": "); put_i32(qsvc.WarmupOp2Res);
+    puts_raw(",\n  \"op2Bytes\": "); put_u64(qsvc.WarmupOp2Bytes);
+    puts_raw(",\n  \"cbTotal\": "); put_u64(qsvc.CbTotal);
+    puts_raw(",\n  \"rpmbInitCalls\": "); put_u64(qsvc.RpmbStats.InitCalls);
+    puts_raw(",\n  \"rpmbReadCalls\": "); put_u64(qsvc.RpmbStats.ReadCalls);
+    puts_raw(",\n  \"rpmbReadFrames\": "); put_u64(qsvc.RpmbStats.ReadFrames);
+    puts_raw(",\n  \"rpmbRejectedWrites\": "); put_u64(qsvc.RpmbStats.RejectedWrites);
+    puts_raw(",\n  \"fsCalls\": "); put_u64(qsvc.MemFs.FsCalls);
+    puts_raw(",\n  \"gpfsCalls\": "); put_u64(qsvc.MemFs.GpfsCalls);
+    puts_raw(",\n  \"fsReadBytes\": "); put_u64(qsvc.MemFs.ReadBytes);
+    puts_raw(",\n  \"fsRejectedWrites\": "); put_u64(qsvc.MemFs.RejectedWrites);
+    puts_raw("\n}\n");
+    SetEvent(stop);
+    DadaQteeSvcStop(&qsvc);
+    CloseHandle(stop);
+}
+
 void mainCRTStartup(void) {
     gOut = GetStdHandle(STD_OUTPUT_HANDLE);
     LPWSTR cmd = GetCommandLineW();
@@ -1319,7 +1358,9 @@ void mainCRTStartup(void) {
                         arg_str[k] = '\0';
                     } else if (cmd[i + 6] == L'd') mode = 17;
                     else mode = 18;
-                } else if (cmd[i + 2] == L'b') mode = 1;
+                } else if (cmd[i + 2] == L'q' && cmd[i + 3] == L't') mode = 19;
+                else if (cmd[i + 2] == L'p' && cmd[i + 3] == L'f' && cmd[i + 4] == L'm') mode = 20;
+                else if (cmd[i + 2] == L'b') mode = 1;
                 else if (cmd[i + 2] == L's' && cmd[i + 3] == L'h') mode = 2;
                 else if (cmd[i + 2] == L'p' && cmd[i + 3] == L'r' && cmd[i + 4] == L'o' && cmd[i + 5] == L'v') mode = 9;
                 else if (cmd[i + 2] == L'p') mode = 3;
@@ -1347,6 +1388,10 @@ void mainCRTStartup(void) {
     }
     if (mode == 18) {
         run_net_status();
+        ExitProcess(0);
+    }
+    if (mode == 20) {
+        run_pfm_test();
         ExitProcess(0);
     }
 
@@ -1436,6 +1481,26 @@ void mainCRTStartup(void) {
         memset(&snap, 0, sizeof(snap));
         DeviceIoControl(dev, DADA_MODEM_SNAPSHOT_IOCTL, NULL, 0, &snap, sizeof(snap), &ret, NULL);
         run_net_up(dev, &snap, arg_str[0] ? arg_str : "ctnet");
+    } else if (mode == 19) {
+        DADA_MODEM_QTEE_INFO qi;
+        memset(&qi, 0, sizeof(qi));
+        BOOL ok = DeviceIoControl(dev, DADA_MODEM_QTEE_INIT_IOCTL, NULL, 0, &qi, sizeof(qi), &ret, NULL);
+        puts_raw("{\n  \"ok\": "); puts_raw(ok ? "true" : "false");
+        puts_raw(",\n  \"ready\": "); put_u64(qi.Ready);
+        puts_raw(",\n  \"shmBridgeEnabled\": "); put_u64(qi.ShmBridgeEnabled);
+        puts_raw(",\n  \"shmBridgeEnableRet\": "); put_i32(qi.ShmBridgeEnableRet);
+        puts_raw(",\n  \"shmBridgeCreateRet\": "); put_i32(qi.ShmBridgeCreateRet);
+        puts_raw(",\n  \"clientEnvId\": "); put_u64(qi.ClientEnvId);
+        puts_raw(",\n  \"qteeVersion\": "); put_hex64(qi.QteeVersion);
+        puts_raw(",\n  \"qteeMajor\": "); put_u64((qi.QteeVersion >> 22) & 0xFFu);
+        puts_raw(",\n  \"qteeMinor\": "); put_u64((qi.QteeVersion >> 12) & 0xFFu);
+        puts_raw(",\n  \"qteePatch\": "); put_u64(qi.QteeVersion & 0xFFFu);
+        puts_raw(",\n  \"lastStep\": "); put_u64(qi.LastStep);
+        puts_raw(",\n  \"lastNtStatus\": "); put_hex64((dm_u32)qi.LastNtStatus);
+        puts_raw(",\n  \"lastScmRet\": "); put_i32(qi.LastScmRet);
+        puts_raw(",\n  \"lastQteeResult\": "); put_i32(qi.LastQteeResult);
+        puts_raw(",\n  \"dereg8192Diag\": "); put_hex64(qi.Reserved);
+        puts_raw("\n}\n");
     } else {
         static DADA_MODEM_SNAPSHOT snap;
         memset(&snap, 0, sizeof(snap));
