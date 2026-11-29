@@ -69,5 +69,7 @@ VOID DadaSensorsFillSnapshot(DADA_SENSORS_SNAPSHOT *snap, ULONG hid_active_mask)
 BOOLEAN DadaTransportIsAdspAlive(VOID);
 VOID DadaTransportWake(VOID);
 NTSTATUS DadaAdspBootFromWindows(DADA_ADSP_BOOT_REPLY *reply);
+NTSTATUS DadaAdspEnsureAudioRemoteHeap(ULONGLONG *phys_out, ULONGLONG *size_out, BOOLEAN *already_sent_out);
+VOID DadaAdspMarkAudioHeapSent(VOID);
 
 #endif

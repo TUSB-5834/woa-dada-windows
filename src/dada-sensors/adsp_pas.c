@@ -60,8 +60,17 @@
 #define QCOM_SCM_FN_PAS_INIT_IMAGE     QCOM_SCM_STD_FNID(0x02u, 0x01u) /* 0x42000201 */
 #define QCOM_SCM_FN_PAS_MEM_SETUP      QCOM_SCM_STD_FNID(0x02u, 0x02u) /* 0x42000202 */
 #define QCOM_SCM_FN_PAS_AUTH_AND_RESET QCOM_SCM_STD_FNID(0x02u, 0x05u) /* 0x42000205 */
+#define QCOM_SCM_FN_MP_ASSIGN          QCOM_SCM_STD_FNID(0x0Cu, 0x16u) /* 0x42000C16 */
 #define QCOM_SCM_FN_WAITQ_RESUME       QCOM_SCM_STD_FNID(0x24u, 0x02u) /* 0x42002402 */
 #define QCOM_SCM_FN_WAITQ_GET_WQ_CTX   QCOM_SCM_FAST_FNID(0x24u, 0x03u) /* 0xC2002403 */
+#define QCOM_SCM_MP_ASSIGN_ARGINFO     0x1117ULL
+#define QCOM_SCM_VMID_HLOS             0x03u
+#define QCOM_SCM_VMID_ADSP_HEAP_0      0x16u /* live.dtb qcom,fastrpc qcom,vmids = <0x16 0x25> */
+#define QCOM_SCM_VMID_ADSP_HEAP_1      0x25u
+#define QCOM_SCM_PERM_RWX              0x07u
+#define ADSP_REMOTE_HEAP_SIZE          0x00C00000ULL /* live.dtb adsp_heap_region size = 12 MiB */
+#define ADSP_REMOTE_HEAP_ALIGN         0x00400000ULL /* live.dtb adsp_heap_region alignment = 4 MiB */
+#define ADSP_REMOTE_HEAP_ALLOC_BYTES   0x01000000u   /* 16 MiB contiguous alloc to guarantee 4 MiB alignment */
 
 #define QCOM_SCM_INTERRUPTED   1
 #define QCOM_SCM_WAITQ_SLEEP   2
@@ -864,4 +873,222 @@ cleanup:
     reply->NtStatus = (ds_i32)st;
     InterlockedExchange(&gAdspBootBusy, 0);
     return st;
+}
+
+#pragma pack(push, 1)
+typedef struct {
+    ULONGLONG MemAddr;
+    ULONGLONG MemSize;
+} ADSP_SCM_MEM_MAP_INFO;
+
+typedef struct {
+    ULONG Vmid;
+    ULONG Perm;
+    ULONGLONG Ctx;
+    ULONG CtxSize;
+    ULONG Reserved;
+} ADSP_SCM_DST_VM_PERM;
+#pragma pack(pop)
+
+C_ASSERT(sizeof(ADSP_SCM_MEM_MAP_INFO) == 16);
+C_ASSERT(sizeof(ADSP_SCM_DST_VM_PERM) == 24);
+
+static ULONGLONG gAudioHeapPhys = 0ULL;
+static BOOLEAN gAudioHeapSent = FALSE;
+static volatile LONG gAudioHeapBusy = 0;
+
+static NTSTATUS OpenRuntimeHeapKey(HANDLE *key_out) {
+    *key_out = NULL;
+    DECLARE_CONST_UNICODE_STRING(path, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\dada_sensors\\RuntimeHeap");
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, (PUNICODE_STRING)&path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    ULONG disp = 0;
+    return ZwCreateKey(key_out, KEY_READ | KEY_WRITE, &oa, 0, NULL, REG_OPTION_VOLATILE, &disp);
+}
+
+static BOOLEAN QueryRegDword(HANDLE key, PCWSTR name, ULONG *val_out) {
+    UNICODE_STRING vn;
+    RtlInitUnicodeString(&vn, name);
+    UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + 16];
+    ULONG ret = 0;
+    NTSTATUS st = ZwQueryValueKey(key, &vn, KeyValuePartialInformation, buf, sizeof(buf), &ret);
+    if (!NT_SUCCESS(st)) return FALSE;
+    KEY_VALUE_PARTIAL_INFORMATION *pi = (KEY_VALUE_PARTIAL_INFORMATION *)buf;
+    if (pi->Type != REG_DWORD || pi->DataLength < sizeof(ULONG)) return FALSE;
+    RtlCopyMemory(val_out, pi->Data, sizeof(ULONG));
+    return TRUE;
+}
+
+static VOID SetRegDword(HANDLE key, PCWSTR name, ULONG val) {
+    UNICODE_STRING vn;
+    RtlInitUnicodeString(&vn, name);
+    (VOID)ZwSetValueKey(key, &vn, 0, REG_DWORD, &val, sizeof(val));
+}
+
+static VOID SmcDoQuirkLoop4(
+    ULONGLONG fn_id,
+    ULONGLONG arginfo,
+    ULONGLONG arg0,
+    ULONGLONG arg1,
+    ULONGLONG arg2,
+    ULONGLONG arg3,
+    QCOM_SMC_RES *res)
+{
+    ULONGLONG cur_fn = fn_id;
+    ULONGLONG a6 = 0;
+    for (ULONG iter = 0; iter < 500000u; iter++) {
+        SmcccSmcQuirk(cur_fn, arginfo, arg0, arg1, arg2, arg3, a6, res);
+        if ((LONG)res->a0 != QCOM_SCM_INTERRUPTED) return;
+        cur_fn = res->a0;
+        a6 = res->a6;
+    }
+}
+
+static NTSTATUS QcomScmAssignAudioHeap(ULONGLONG mem_phys, ULONGLONG mem_size) {
+    PHYSICAL_ADDRESS low = { .QuadPart = 0 }, high = { .QuadPart = 0xFFFFFFFFULL }, boundary = { .QuadPart = 0 };
+    PUCHAR page = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(PAGE_SIZE, low, high, boundary, MmNonCached);
+    if (!page) return STATUS_INSUFFICIENT_RESOURCES;
+    RtlZeroMemory(page, PAGE_SIZE);
+
+    ULONGLONG page_phys = (ULONGLONG)MmGetPhysicalAddress(page).QuadPart;
+    ULONG src_vm[1] = { QCOM_SCM_VMID_HLOS };
+    ADSP_SCM_DST_VM_PERM dst[2];
+    RtlZeroMemory(dst, sizeof(dst));
+    dst[0].Vmid = QCOM_SCM_VMID_ADSP_HEAP_0;
+    dst[0].Perm = QCOM_SCM_PERM_RWX;
+    dst[1].Vmid = QCOM_SCM_VMID_ADSP_HEAP_1;
+    dst[1].Perm = QCOM_SCM_PERM_RWX;
+
+    const ULONG off_src = 0x000u;
+    const ULONG off_map = 0x040u;
+    const ULONG off_dst = 0x080u;
+    const ULONG off_ext = 0x100u;
+
+    RtlCopyMemory(page + off_src, src_vm, sizeof(src_vm));
+    ADSP_SCM_MEM_MAP_INFO *mi = (ADSP_SCM_MEM_MAP_INFO *)(page + off_map);
+    mi->MemAddr = mem_phys;
+    mi->MemSize = mem_size;
+    RtlCopyMemory(page + off_dst, dst, sizeof(dst));
+
+    ULONGLONG *ext = (ULONGLONG *)(page + off_ext);
+    ext[0] = (ULONGLONG)sizeof(src_vm);
+    ext[1] = page_phys + off_dst;
+    ext[2] = (ULONGLONG)sizeof(dst);
+    ext[3] = 0ULL;
+    KeMemoryBarrier();
+
+    NTSTATUS st = STATUS_DEVICE_BUSY;
+    for (ULONG busy_try = 0; busy_try <= 20u; busy_try++) {
+        ULONGLONG cur_fn = QCOM_SCM_FN_MP_ASSIGN;
+        ULONGLONG cur_info = QCOM_SCM_MP_ASSIGN_ARGINFO;
+        ULONGLONG c0 = page_phys + off_map;
+        ULONGLONG c1 = (ULONGLONG)sizeof(ADSP_SCM_MEM_MAP_INFO);
+        ULONGLONG c2 = page_phys + off_src;
+        ULONGLONG c3 = page_phys + off_ext;
+        QCOM_SMC_RES res;
+        RtlZeroMemory(&res, sizeof(res));
+
+        for (ULONG wq_try = 0; wq_try < 500u; wq_try++) {
+            SmcDoQuirkLoop4(cur_fn, cur_info, c0, c1, c2, c3, &res);
+            if ((LONG)res.a0 != QCOM_SCM_WAITQ_SLEEP) break;
+            ULONG wq_ctx = (ULONG)res.a1;
+            ULONG smc_call_ctx = (ULONG)res.a2;
+            if (!PollWaitqReady(wq_ctx, NULL)) PasSleepMs(2);
+            cur_fn = QCOM_SCM_FN_WAITQ_RESUME;
+            cur_info = 1ULL;
+            c0 = smc_call_ctx;
+            c1 = c2 = c3 = 0ULL;
+        }
+        if ((LONG)res.a0 == QCOM_SCM_V2_EBUSY) {
+            PasSleepMs(30);
+            continue;
+        }
+        st = ((LONG)res.a0 == 0 && res.a1 == 0) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+        break;
+    }
+
+    MmFreeContiguousMemorySpecifyCache(page, PAGE_SIZE, MmNonCached);
+    return st;
+}
+
+NTSTATUS DadaAdspEnsureAudioRemoteHeap(ULONGLONG *phys_out, ULONGLONG *size_out, BOOLEAN *already_sent_out) {
+    if (!phys_out || !size_out || !already_sent_out) return STATUS_INVALID_PARAMETER;
+    *phys_out = 0ULL;
+    *size_out = 0ULL;
+    *already_sent_out = FALSE;
+
+    if (InterlockedCompareExchange(&gAudioHeapBusy, 1, 0) != 0) {
+        return STATUS_DEVICE_BUSY;
+    }
+
+    NTSTATUS st = STATUS_SUCCESS;
+    HANDLE reg_key = NULL;
+    if (gAudioHeapPhys == 0ULL && NT_SUCCESS(OpenRuntimeHeapKey(&reg_key))) {
+        ULONG lo = 0, hi = 0, sent = 0;
+        if (QueryRegDword(reg_key, L"PhysLow", &lo) && QueryRegDword(reg_key, L"PhysHigh", &hi)) {
+            ULONGLONG p = ((ULONGLONG)hi << 32) | (ULONGLONG)lo;
+            if (p != 0ULL) {
+                gAudioHeapPhys = p;
+                if (QueryRegDword(reg_key, L"Sent", &sent) && sent != 0u) {
+                    gAudioHeapSent = TRUE;
+                }
+            }
+        }
+        ZwClose(reg_key);
+        reg_key = NULL;
+    }
+
+    if (gAudioHeapPhys == 0ULL) {
+        PHYSICAL_ADDRESS low = { .QuadPart = 0 }, high = { .QuadPart = 0xFFFFFFFFULL }, boundary = { .QuadPart = 0 };
+        PUCHAR raw = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(
+            ADSP_REMOTE_HEAP_ALLOC_BYTES, low, high, boundary, MmNonCached);
+        if (!raw) {
+            st = STATUS_INSUFFICIENT_RESOURCES;
+            goto out;
+        }
+        RtlZeroMemory(raw, ADSP_REMOTE_HEAP_ALLOC_BYTES);
+        KeMemoryBarrier();
+
+        ULONGLONG raw_phys = (ULONGLONG)MmGetPhysicalAddress(raw).QuadPart;
+        ULONGLONG aligned_phys = (raw_phys + ADSP_REMOTE_HEAP_ALIGN - 1ULL) & ~(ADSP_REMOTE_HEAP_ALIGN - 1ULL);
+        if (aligned_phys + ADSP_REMOTE_HEAP_SIZE > raw_phys + ADSP_REMOTE_HEAP_ALLOC_BYTES ||
+            aligned_phys + ADSP_REMOTE_HEAP_SIZE > 0x100000000ULL) {
+            MmFreeContiguousMemorySpecifyCache(raw, ADSP_REMOTE_HEAP_ALLOC_BYTES, MmNonCached);
+            st = STATUS_CONFLICTING_ADDRESSES;
+            goto out;
+        }
+
+        /* Transfer XPU ownership of the 4 MiB-aligned 12 MiB slice to ADSP VMIDs {0x16, 0x25} (RWX).
+         * On success, retain the backing allocation permanently for this boot so HLOS never touches it. */
+        st = QcomScmAssignAudioHeap(aligned_phys, ADSP_REMOTE_HEAP_SIZE);
+        if (!NT_SUCCESS(st)) {
+            MmFreeContiguousMemorySpecifyCache(raw, ADSP_REMOTE_HEAP_ALLOC_BYTES, MmNonCached);
+            goto out;
+        }
+        gAudioHeapPhys = aligned_phys;
+        gAudioHeapSent = FALSE;
+        if (NT_SUCCESS(OpenRuntimeHeapKey(&reg_key))) {
+            SetRegDword(reg_key, L"PhysLow", (ULONG)aligned_phys);
+            SetRegDword(reg_key, L"PhysHigh", (ULONG)(aligned_phys >> 32));
+            SetRegDword(reg_key, L"Sent", 0u);
+            ZwClose(reg_key);
+        }
+    }
+
+    *phys_out = gAudioHeapPhys;
+    *size_out = ADSP_REMOTE_HEAP_SIZE;
+    *already_sent_out = gAudioHeapSent;
+
+out:
+    InterlockedExchange(&gAudioHeapBusy, 0);
+    return st;
+}
+
+VOID DadaAdspMarkAudioHeapSent(VOID) {
+    gAudioHeapSent = TRUE;
+    HANDLE reg_key = NULL;
+    if (NT_SUCCESS(OpenRuntimeHeapKey(&reg_key))) {
+        SetRegDword(reg_key, L"Sent", 1u);
+        ZwClose(reg_key);
+    }
 }

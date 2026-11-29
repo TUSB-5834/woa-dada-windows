@@ -33,9 +33,11 @@ typedef struct {
     ULONG ArgCount;
     ULONG InCount;
     ULONG Pid;
+    UCHAR Pd;
     LONG Result;
     BOOLEAN Sent;
     BOOLEAN ReleaseSent;
+    BOOLEAN IsAudioHeapInit;
     ULONGLONG Release;
 } RPC_CALL;
 
@@ -108,7 +110,10 @@ static struct {
     ULONG RpcResponses;
     LONG RpcLastResult;
     volatile LONG64 RpcFastUntil;
-    RPC_CALL Calls[2];
+    RPC_CALL Calls[4];
+    WDFFILEOBJECT RpcSessionFile[4];
+    ULONG RpcSessionPid[4];
+    UCHAR RpcSessionPd[4];
 
     /* QRTR/SEE channel ("IPCRTR", LCID 6) */
     BOOLEAN SeeOpening;
@@ -1028,7 +1033,8 @@ static VOID RpcQueueReleaseLocked(RPC_CALL *c) {
     RtlCopyMemory(data + 512, &c->Pid, 4);
     c->ReleaseSent = FALSE;
     KeMemoryBarrier();
-    c->Release = (++gBus.RpcSequence << 16) | ((ULONGLONG)(c - gBus.Calls + 3) << 8) | 2ULL;
+    UCHAR pd = c->Pd ? c->Pd : 2u;
+    c->Release = (++gBus.RpcSequence << 16) | ((ULONGLONG)(c - gBus.Calls + 3) << 8) | (ULONGLONG)pd;
 }
 
 static VOID RpcEvtRequestCancel(WDFREQUEST request) {
@@ -1175,6 +1181,7 @@ static BOOLEAN RpcHandleGlink(USHORT cmd, USHORT p1, ULONG p2, ULONG tail, const
 
             WDFREQUEST done_req = NULL;
             ULONG done_bytes = 0;
+            BOOLEAN mark_audio_heap_done = FALSE;
             WdfWaitLockAcquire(gBus.Lock, NULL);
             for (ULONG i = 0; i < RTL_NUMBER_OF(gBus.Calls); i++) {
                 RPC_CALL *c = &gBus.Calls[i];
@@ -1185,6 +1192,8 @@ static BOOLEAN RpcHandleGlink(USHORT cmd, USHORT p1, ULONG p2, ULONG tail, const
                 }
                 if (!c->Sent || (c->Message.Context >> 8) != (context >> 8)) continue;
                 c->Sent = FALSE;
+                if (c->IsAudioHeapInit && result == 0) mark_audio_heap_done = TRUE;
+                c->IsAudioHeapInit = FALSE;
                 gBus.RpcResponses++;
                 gBus.RpcLastResult = result;
                 InterlockedExchange64(&gBus.RpcFastUntil, (LONG64)(KeQueryInterruptTime() + 1000000ULL));
@@ -1211,6 +1220,9 @@ static BOOLEAN RpcHandleGlink(USHORT cmd, USHORT p1, ULONG p2, ULONG tail, const
                 c->State = 0;
             }
             WdfWaitLockRelease(gBus.Lock);
+            if (mark_audio_heap_done) {
+                DadaAdspMarkAudioHeapSent();
+            }
             if (done_req != NULL) {
                 WdfRequestCompleteWithInformation(done_req, STATUS_SUCCESS, done_bytes);
             }
@@ -1223,7 +1235,7 @@ static BOOLEAN RpcHandleGlink(USHORT cmd, USHORT p1, ULONG p2, ULONG tail, const
         gBus.RpcAcked = FALSE;
         gBus.RpcOpening = FALSE;
         gBus.RpcCount = 0;
-        WDFREQUEST cancel_reqs[2] = { NULL, NULL };
+        WDFREQUEST cancel_reqs[4] = { NULL, NULL, NULL, NULL };
         WdfWaitLockAcquire(gBus.Lock, NULL);
         for (ULONG i = 0; i < RTL_NUMBER_OF(gBus.Calls); i++) {
             RPC_CALL *c = &gBus.Calls[i];
@@ -1236,7 +1248,7 @@ static BOOLEAN RpcHandleGlink(USHORT cmd, USHORT p1, ULONG p2, ULONG tail, const
             c->State = 0;
         }
         WdfWaitLockRelease(gBus.Lock);
-        for (ULONG i = 0; i < 2; i++) {
+        for (ULONG i = 0; i < RTL_NUMBER_OF(cancel_reqs); i++) {
             if (cancel_reqs[i]) WdfRequestComplete(cancel_reqs[i], STATUS_DEVICE_NOT_CONNECTED);
         }
         return TRUE;
@@ -1473,6 +1485,18 @@ static VOID HandleRpcInvoke(WDFREQUEST request, size_t out_len, size_t in_len) {
         used += a->Length;
     }
 
+    BOOLEAN is_create_static = (q->Handle == 1u && q->Scalar == 0x08030000u && q->Count == 3u &&
+                                q->Arg[0].Length == 12u && q->Arg[2].Length == 16u);
+    ULONGLONG audio_heap_phys = 0ULL, audio_heap_size = 0ULL;
+    BOOLEAN audio_heap_sent = FALSE;
+    if (is_create_static) {
+        status = DadaAdspEnsureAudioRemoteHeap(&audio_heap_phys, &audio_heap_size, &audio_heap_sent);
+        if (!NT_SUCCESS(status)) {
+            WdfRequestComplete(request, status);
+            return;
+        }
+    }
+
     WdfWaitLockAcquire(gBus.Lock, NULL);
     if (!gBus.Running || gBus.Stopping || !gBus.VersionReady) {
         WdfWaitLockRelease(gBus.Lock);
@@ -1487,7 +1511,7 @@ static VOID HandleRpcInvoke(WDFREQUEST request, size_t out_len, size_t in_len) {
     }
     WDFFILEOBJECT file = WdfRequestGetFileObject(request);
     for (ULONG i = 0; i < RTL_NUMBER_OF(gBus.Calls); i++) {
-        if (gBus.Calls[i].Release) {
+        if (gBus.Calls[i].File == file && gBus.Calls[i].Release) {
             WdfWaitLockRelease(gBus.Lock);
             WdfRequestComplete(request, STATUS_DEVICE_BUSY);
             return;
@@ -1495,9 +1519,17 @@ static VOID HandleRpcInvoke(WDFREQUEST request, size_t out_len, size_t in_len) {
     }
     RPC_CALL *c = NULL;
     for (ULONG i = 0; i < RTL_NUMBER_OF(gBus.Calls); i++) {
-        if ((!gBus.Calls[i].File || gBus.Calls[i].File == file) && gBus.Calls[i].State == 0) {
+        if (gBus.Calls[i].File == file && gBus.Calls[i].State == 0) {
             c = &gBus.Calls[i];
             break;
+        }
+    }
+    if (!c) {
+        for (ULONG i = 0; i < RTL_NUMBER_OF(gBus.Calls); i++) {
+            if (!gBus.Calls[i].File && gBus.Calls[i].State == 0) {
+                c = &gBus.Calls[i];
+                break;
+            }
         }
     }
     if (!c) {
@@ -1538,15 +1570,60 @@ static VOID HandleRpcInvoke(WDFREQUEST request, size_t out_len, size_t in_len) {
         at += q->Arg[i].Length;
     }
 
+    c->IsAudioHeapInit = FALSE;
+    if (is_create_static) {
+        ULONG *inbuf_words = (ULONG *)(c->Data + c->Offset[0]);
+        ULONGLONG *page_pair = (ULONGLONG *)(c->Data + c->Offset[2]);
+        if (!audio_heap_sent && audio_heap_phys != 0ULL && audio_heap_size != 0ULL) {
+            inbuf_words[2] = 1u; /* inbuf.pageslen = 1 */
+            page_pair[0] = audio_heap_phys;
+            page_pair[1] = audio_heap_size;
+            c->IsAudioHeapInit = TRUE;
+        } else {
+            inbuf_words[2] = 0u; /* remote heap already sent this boot */
+            page_pair[0] = 0ULL;
+            page_pair[1] = 0ULL;
+        }
+    }
+
     ULONG req_pid = WdfRequestGetRequestorProcessId(request);
+    UCHAR req_pd = is_create_static ? 1u : 2u; /* 1 = USER_PD (audiopd), 2 = SENSORS_PD (sensorspd) */
+    /* Support multiple independent static PD sessions (e.g. sensorspd + audiopd) from one service
+     * process by binding the client_id carried in arg[0] of INIT_ATTACH / INIT_CREATE_STATIC and
+     * the PD type (USER_PD=1 vs SENSORS_PD=2) to each open WDFFILEOBJECT handle. */
+    if (q->Handle == 1u && in_cnt >= 1u && q->Arg[0].Length >= sizeof(ULONG)) {
+        ULONG init_pid = *(const ULONG UNALIGNED *)((const UCHAR *)q + q->Arg[0].Offset);
+        if (init_pid != 0u) {
+            req_pid = init_pid;
+            ULONG slot = RTL_NUMBER_OF(gBus.RpcSessionFile);
+            for (ULONG i = 0; i < RTL_NUMBER_OF(gBus.RpcSessionFile); i++) {
+                if (gBus.RpcSessionFile[i] == file) { slot = i; break; }
+                if (!gBus.RpcSessionFile[i] && slot == RTL_NUMBER_OF(gBus.RpcSessionFile)) slot = i;
+            }
+            if (slot < RTL_NUMBER_OF(gBus.RpcSessionFile)) {
+                gBus.RpcSessionFile[slot] = file;
+                gBus.RpcSessionPid[slot] = init_pid;
+                gBus.RpcSessionPd[slot] = req_pd;
+            }
+        }
+    } else {
+        for (ULONG i = 0; i < RTL_NUMBER_OF(gBus.RpcSessionFile); i++) {
+            if (gBus.RpcSessionFile[i] == file && gBus.RpcSessionPid[i] != 0u) {
+                req_pid = gBus.RpcSessionPid[i];
+                if (gBus.RpcSessionPd[i] != 0u) req_pd = gBus.RpcSessionPd[i];
+                break;
+            }
+        }
+    }
     c->ArgCount = q->Count;
     c->InCount = in_cnt;
     c->File = file;
     c->Pid = req_pid;
+    c->Pd = req_pd;
     c->Message = (RPC_MESSAGE){
         q->Handle == 1u ? 0u : req_pid,
         HandleToUlong(PsGetCurrentThreadId()),
-        (++gBus.RpcSequence << 16) | ((ULONGLONG)(c - gBus.Calls + 1) << 8) | 2ULL,
+        (++gBus.RpcSequence << 16) | ((ULONGLONG)(c - gBus.Calls + 1) << 8) | (ULONGLONG)req_pd,
         q->Handle,
         q->Scalar,
         DadaFastrpcEncodePageAddr((ds_u64)c->Physical.QuadPart, 0),
@@ -1572,8 +1649,16 @@ static VOID HandleRpcInvoke(WDFREQUEST request, size_t out_len, size_t in_len) {
 
 VOID DadaTransportFileCleanup(WDFFILEOBJECT file_object) {
     if (!gBus.Initialized) return;
-    WDFREQUEST cancel_reqs[2] = { NULL, NULL };
+    WDFREQUEST cancel_reqs[4] = { NULL, NULL, NULL, NULL };
     WdfWaitLockAcquire(gBus.Lock, NULL);
+    for (ULONG i = 0; i < RTL_NUMBER_OF(gBus.RpcSessionFile); i++) {
+        if (gBus.RpcSessionFile[i] == file_object) {
+            gBus.RpcSessionFile[i] = NULL;
+            gBus.RpcSessionPid[i] = 0u;
+            gBus.RpcSessionPd[i] = 0u;
+        }
+    }
+    BOOLEAN release_queued = FALSE;
     for (ULONG i = 0; i < RTL_NUMBER_OF(gBus.Calls); i++) {
         RPC_CALL *c = &gBus.Calls[i];
         if (c->File == file_object) {
@@ -1582,11 +1667,16 @@ VOID DadaTransportFileCleanup(WDFFILEOBJECT file_object) {
                 c->Request = NULL;
                 if (!c->Sent) c->State = 0;
             }
-            RpcQueueReleaseLocked(c);
+            if (!release_queued) {
+                RpcQueueReleaseLocked(c);
+                release_queued = TRUE;
+            } else {
+                c->File = NULL;
+            }
         }
     }
     WdfWaitLockRelease(gBus.Lock);
-    for (ULONG i = 0; i < 2; i++) {
+    for (ULONG i = 0; i < RTL_NUMBER_OF(cancel_reqs); i++) {
         if (cancel_reqs[i]) WdfRequestComplete(cancel_reqs[i], STATUS_CANCELLED);
     }
     if (gBus.Running) KeSetEvent(&gBus.WakeEvent, IO_NO_INCREMENT, FALSE);
@@ -1861,8 +1951,13 @@ VOID DadaTransportStop(VOID) {
     gBus.Running = FALSE;
 
     if (gBus.Initialized) {
-        WDFREQUEST cancel_reqs[2] = { NULL, NULL };
+        WDFREQUEST cancel_reqs[4] = { NULL, NULL, NULL, NULL };
         WdfWaitLockAcquire(gBus.Lock, NULL);
+        for (ULONG i = 0; i < RTL_NUMBER_OF(gBus.RpcSessionFile); i++) {
+            gBus.RpcSessionFile[i] = NULL;
+            gBus.RpcSessionPid[i] = 0u;
+            gBus.RpcSessionPd[i] = 0u;
+        }
         for (ULONG i = 0; i < RTL_NUMBER_OF(gBus.Calls); i++) {
             RPC_CALL *c = &gBus.Calls[i];
             if (c->Request != NULL && WdfRequestUnmarkCancelable(c->Request) != STATUS_CANCELLED) {
@@ -1878,7 +1973,7 @@ VOID DadaTransportStop(VOID) {
             c->Release = 0;
         }
         WdfWaitLockRelease(gBus.Lock);
-        for (ULONG i = 0; i < 2; i++) {
+        for (ULONG i = 0; i < RTL_NUMBER_OF(cancel_reqs); i++) {
             if (cancel_reqs[i]) WdfRequestComplete(cancel_reqs[i], STATUS_DEVICE_NOT_CONNECTED);
         }
     }

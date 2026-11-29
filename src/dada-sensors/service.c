@@ -36,8 +36,44 @@ typedef struct {
 
 static HANDLE gStopEvent = NULL;
 static HANDLE gDeviceHandle = INVALID_HANDLE_VALUE;
+static HANDLE gAudioDevHandle = INVALID_HANDLE_VALUE;
 static SERVICE_STATUS_HANDLE gSvcStatusHandle = NULL;
 static SERVICE_STATUS gSvcStatus = { SERVICE_WIN32_OWN_PROCESS, 0, 0, 0, 0, 0, 0 };
+
+static void audiopd_log(const char *msg) {
+    HANDLE h = CreateFileW(L"C:\\ProgramData\\Dada\\Sensors\\rw\\audiopd-log.txt",
+                           FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD wr = 0;
+        WriteFile(h, msg, (DWORD)strlen(msg), &wr, NULL);
+        WriteFile(h, "\r\n", 2, &wr, NULL);
+        CloseHandle(h);
+    }
+}
+
+static void audiopd_log_kv(const char *tag, LONG v0, LONG v1, ULONG v2) {
+    char buf[192];
+    size_t n = 0;
+    const char *p = tag;
+    while (*p && n + 1 < sizeof(buf)) buf[n++] = *p++;
+    const LONG vals[3] = { v0, v1, (LONG)v2 };
+    const char *labels[3] = { " v0=", " v1=", " v2=" };
+    for (int k = 0; k < 3; k++) {
+        p = labels[k];
+        while (*p && n + 1 < sizeof(buf)) buf[n++] = *p++;
+        LONG x = vals[k];
+        if (x < 0 && n + 1 < sizeof(buf)) { buf[n++] = '-'; x = -x; }
+        char tmp[16];
+        int tn = 0;
+        ULONG u = (ULONG)x;
+        if (u == 0u) tmp[tn++] = '0';
+        else while (u > 0u) { tmp[tn++] = (char)('0' + (u % 10u)); u /= 10u; }
+        while (tn > 0 && n + 1 < sizeof(buf)) buf[n++] = tmp[--tn];
+    }
+    buf[n] = '\0';
+    audiopd_log(buf);
+}
 
 static size_t c_strlen(const char *s) {
     size_t n = 0;
@@ -496,10 +532,9 @@ typedef struct {
     ULONG Size;
 } RPC_SPAN;
 
-static LONG RpcInvoke(HANDLE dev, ULONG handle, ULONG scalar, const RPC_SPAN *args, ULONG count) {
-    static UCHAR ScratchPool[2][0x10000];
-    ULONG slot = (handle == 7u && scalar == 0x06020200u) ? 1u : 0u;
-    UCHAR *buf = ScratchPool[slot];
+static LONG RpcInvokeSlot(HANDLE dev, ULONG pool_slot, ULONG handle, ULONG scalar, const RPC_SPAN *args, ULONG count) {
+    static UCHAR ScratchPool[4][0x10000];
+    UCHAR *buf = ScratchPool[pool_slot & 3u];
     ULONG in_cnt = (scalar >> 16) & 255u;
     ULONG base = FIELD_OFFSET(DADA_RPC_PACKET, Data);
     ULONG total = base;
@@ -540,46 +575,144 @@ static LONG RpcInvoke(HANDLE dev, ULONG handle, ULONG scalar, const RPC_SPAN *ar
     return res;
 }
 
+static LONG RpcInvoke(HANDLE dev, ULONG handle, ULONG scalar, const RPC_SPAN *args, ULONG count) {
+    ULONG slot = (handle == 7u && scalar == 0x06020200u) ? 1u : 0u;
+    return RpcInvokeSlot(dev, slot, handle, scalar, args, count);
+}
+
 typedef struct {
     HANDLE Device;
     HANDLE Ready;
     DADA_VFS_OPS *Ops;
     LONG Error;
+    ULONG Slot;     /* 0 = sensorspd, 1 = audiopd */
+    ULONG PoolSlot; /* 1 = sensorspd listener, 3 = audiopd listener */
 } LISTENER_CTX;
 
 static DWORD WINAPI ListenerThread(PVOID param) {
     LISTENER_CTX *ctx = (LISTENER_CTX *)param;
-    ctx->Error = RpcInvoke(ctx->Device, 7u, 0x05000000u, NULL, 0);
+    ctx->Error = RpcInvokeSlot(ctx->Device, ctx->PoolSlot, 7u, 0x05000000u, NULL, 0);
     SetEvent(ctx->Ready);
     if (ctx->Error) return 1;
 
-    static UCHAR ReqBuf[0x4000];
-    static UCHAR RespBuf[0x8000];
+    static UCHAR ReqPool[2][0x4000];
+    static UCHAR RespPool[2][0x8000];
+    UCHAR *req_buf = ReqPool[ctx->Slot & 1u];
+    UCHAR *resp_buf = RespPool[ctx->Slot & 1u];
     ULONG prev_ctx = 0;
     LONG last_res = -1;
     ds_u32 resp_len = 0;
 
     while (WaitForSingleObject(gStopEvent, 0) != WAIT_OBJECT_0) {
-        ULONG in_hdr[4] = { prev_ctx, (ULONG)last_res, resp_len, sizeof(ReqBuf) };
+        ULONG in_hdr[4] = { prev_ctx, (ULONG)last_res, resp_len, 0x4000u };
         ULONG out_hdr[4] = { 0, 0, 0, 0 };
         RPC_SPAN spans[4] = {
             { (UCHAR *)in_hdr, sizeof(in_hdr) },
-            { RespBuf, resp_len },
+            { resp_buf, resp_len },
             { (UCHAR *)out_hdr, sizeof(out_hdr) },
-            { ReqBuf, sizeof(ReqBuf) }
+            { req_buf, 0x4000u }
         };
-        LONG err = RpcInvoke(ctx->Device, 7u, 0x06020200u, spans, 4);
+        LONG err = RpcInvokeSlot(ctx->Device, ctx->PoolSlot, 7u, 0x06020200u, spans, 4);
         if (err) return 1;
         prev_ctx = out_hdr[0];
         resp_len = 0;
-        if (out_hdr[3] <= sizeof(ReqBuf)) {
-            last_res = DadaVfsHandleReverseRpc(ctx->Ops, out_hdr[1], out_hdr[2], ReqBuf, out_hdr[3],
-                                               RespBuf, sizeof(RespBuf), &resp_len);
+        if (out_hdr[3] <= 0x4000u) {
+            last_res = DadaVfsHandleReverseRpc(ctx->Ops, out_hdr[1], out_hdr[2], req_buf, out_hdr[3],
+                                               resp_buf, 0x8000u, &resp_len);
         } else {
             last_res = DADA_VFS_ERANGE;
         }
         if (last_res != 0) resp_len = 0;
     }
+    return 0;
+}
+
+typedef struct {
+    WCHAR RoRoot[MAX_PATH];
+    WCHAR RwRoot[MAX_PATH];
+} AUDIOPD_ARGS;
+
+static DWORD WINAPI AudiopdThread(PVOID param) {
+    const AUDIOPD_ARGS *a = (const AUDIOPD_ARGS *)param;
+    static WIN_VFS_STATE avfs;
+    memset(&avfs, 0, sizeof(avfs));
+    for (ds_u32 i = 0; i < DADA_VFS_MAX_FILES; i++) avfs.Files[i].Handle = INVALID_HANDLE_VALUE;
+    for (ds_u32 i = 0; i < DADA_VFS_MAX_DIRS; i++) avfs.Dirs[i].Find = INVALID_HANDLE_VALUE;
+    memcpy(avfs.RoRoot, a->RoRoot, sizeof(avfs.RoRoot));
+    memcpy(avfs.RwRoot, a->RwRoot, sizeof(avfs.RwRoot));
+
+    DADA_VFS_OPS aops = {
+        &avfs, win_open, win_close, win_flush, win_read, win_write,
+        win_seek, win_tell, win_size, win_stat, win_exists,
+        win_remove, win_rename, win_mkdir, win_opendir, win_closedir, win_readdir
+    };
+
+    HANDLE adev = CreateFileW(L"\\\\.\\DadaSensorsRpc", GENERIC_READ | GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                              FILE_FLAG_OVERLAPPED, NULL);
+    if (adev == INVALID_HANDLE_VALUE) {
+        audiopd_log_kv("AUDIOPD open_dev failed", (LONG)GetLastError(), 0, 0);
+        return 1;
+    }
+    gAudioDevHandle = adev;
+
+    /* Attach static audiopd PD via FASTRPC_RMID_INIT_CREATE_STATIC (rmid=8, 3 in, 0 out -> 0x08030000).
+     * Use an independent client_id (pid + 0x20000) so sensorspd & audiopd never collide on ADSP. */
+    static const char kAudioPdName[] = "audiopd";
+    ULONG apid = (GetCurrentProcessId() & 0xFFFFu) + 0x20000u;
+    ULONG init_hdr[3] = { apid, sizeof(kAudioPdName), 0u };
+    ULONGLONG pages_placeholder[2] = { 0ULL, 0ULL };
+    RPC_SPAN init_spans[3] = {
+        { (UCHAR *)init_hdr, sizeof(init_hdr) },
+        { (UCHAR *)kAudioPdName, sizeof(kAudioPdName) },
+        { (UCHAR *)pages_placeholder, sizeof(pages_placeholder) }
+    };
+    LONG err = RpcInvokeSlot(adev, 2u, 1u, 0x08030000u, init_spans, 3);
+    audiopd_log_kv("AUDIOPD init_create_static", err, (LONG)apid, sizeof(kAudioPdName));
+
+    LISTENER_CTX lctx = { adev, CreateEventW(NULL, TRUE, FALSE, NULL), &aops, 0, 1u, 3u };
+    HANDLE lthread = NULL;
+    if (!err && lctx.Ready) {
+        lthread = CreateThread(NULL, 0, ListenerThread, &lctx, 0, NULL);
+        if (lthread) {
+            HANDLE ready_waits[2] = { gStopEvent, lctx.Ready };
+            DWORD w = WaitForMultipleObjects(2, ready_waits, FALSE, 30000);
+            audiopd_log_kv("AUDIOPD listener_ready", (LONG)w, lctx.Error, 0);
+            if (w == WAIT_OBJECT_0 + 1 && !lctx.Error) {
+                static const char kMod[] =
+                    "file:///libadsp_default_listener1_skel.so?adsp_default_listener1_skel_handle_invoke&_modver=1.0";
+                ULONG in_mod[2] = { sizeof(kMod), 128 };
+                ULONG out_mod[2] = { 0, 0 };
+                UCHAR err_str[128] = { 0 };
+                RPC_SPAN open_spans[4] = {
+                    { (UCHAR *)in_mod, sizeof(in_mod) },
+                    { (UCHAR *)kMod, sizeof(kMod) },
+                    { (UCHAR *)out_mod, sizeof(out_mod) },
+                    { err_str, sizeof(err_str) }
+                };
+                err = RpcInvokeSlot(adev, 2u, 0u, 0x00020200u, open_spans, 4);
+                audiopd_log_kv("AUDIOPD open_listener", err, (LONG)out_mod[1], out_mod[0]);
+                if (!err && !out_mod[1]) {
+                    err = RpcInvokeSlot(adev, 2u, out_mod[0], 0x02000000u, NULL, 0);
+                    audiopd_log_kv("AUDIOPD register_listener", err, 0, out_mod[0]);
+                }
+                if (!err && !out_mod[1]) {
+                    HANDLE live_waits[2] = { gStopEvent, lthread };
+                    WaitForMultipleObjects(2, live_waits, FALSE, INFINITE);
+                }
+            }
+        }
+    }
+
+    CancelIoEx(adev, NULL);
+    if (lthread) {
+        WaitForSingleObject(lthread, 5000);
+        CloseHandle(lthread);
+    }
+    if (lctx.Ready) CloseHandle(lctx.Ready);
+    CloseHandle(adev);
+    gAudioDevHandle = INVALID_HANDLE_VALUE;
+    close_all_vfs(&avfs);
     return 0;
 }
 
@@ -728,7 +861,10 @@ static void RunDaemonLoop(void) {
         RPC_SPAN attach_span = { (UCHAR *)&pid, sizeof(pid) };
         LONG err = RpcInvoke(dev, 1u, 0x00010000u, &attach_span, 1);
 
-        LISTENER_CTX lctx = { dev, CreateEventW(NULL, TRUE, FALSE, NULL), &ops, 0 };
+        LISTENER_CTX lctx = { dev, CreateEventW(NULL, TRUE, FALSE, NULL), &ops, 0, 0u, 1u };
+        static AUDIOPD_ARGS audio_args;
+        static int audiopd_attempted = 0;
+        HANDLE audiopd_thread = NULL;
         HANDLE thread = NULL;
         if (!err && lctx.Ready) {
             thread = CreateThread(NULL, 0, ListenerThread, &lctx, 0, NULL);
@@ -752,6 +888,12 @@ static void RunDaemonLoop(void) {
                         err = RpcInvoke(dev, out_mod[0], 0x02000000u, NULL, 0);
                     }
                     if (!err && !out_mod[1]) {
+                        if (!audiopd_attempted) {
+                            audiopd_attempted = 1;
+                            memcpy(audio_args.RoRoot, vfs.RoRoot, sizeof(audio_args.RoRoot));
+                            memcpy(audio_args.RwRoot, vfs.RwRoot, sizeof(audio_args.RwRoot));
+                            audiopd_thread = CreateThread(NULL, 0, AudiopdThread, &audio_args, 0, NULL);
+                        }
                         HANDLE live_waits[2] = { gStopEvent, thread };
                         ds_u32 ticks = 0;
                         while (WaitForMultipleObjects(2, live_waits, FALSE, 100) == WAIT_TIMEOUT) {
@@ -761,6 +903,11 @@ static void RunDaemonLoop(void) {
                     }
                 }
             }
+        }
+        if (gAudioDevHandle != INVALID_HANDLE_VALUE) CancelIoEx(gAudioDevHandle, NULL);
+        if (audiopd_thread) {
+            WaitForSingleObject(audiopd_thread, 5000);
+            CloseHandle(audiopd_thread);
         }
         if (lcd != INVALID_HANDLE_VALUE) CloseHandle(lcd);
         CancelIoEx(dev, NULL);
@@ -788,6 +935,7 @@ static void WINAPI SvcCtrlHandler(DWORD ctrl) {
         SetSvcState(SERVICE_STOP_PENDING, 0);
         if (gStopEvent) SetEvent(gStopEvent);
         if (gDeviceHandle != INVALID_HANDLE_VALUE) CancelIoEx(gDeviceHandle, NULL);
+        if (gAudioDevHandle != INVALID_HANDLE_VALUE) CancelIoEx(gAudioDevHandle, NULL);
     }
 }
 
