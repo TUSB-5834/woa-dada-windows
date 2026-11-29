@@ -10,6 +10,7 @@ ARM64 KMDF 1.33 driver (`dada_isp.sys`, `Class=Camera`, hardware ID `ROOT\DADAIS
   - 4 strictly non-overlapping Xtensa LX7 MPU regions in 2 MiB `<4 GiB` `MmNonCached` memory (`256 KiB FWUNCACHED`, `1 MiB SEC_HEAP`, `704 KiB SHARED`, `64 KiB QDSS`).
   - CSR handshake (`+0x024` `HFI_VERSION=0x01000100`, `+0x044` `API_VERSION=0x03000016`, `+0x02C` `ICP_INIT_RESP=1`, `+0x200..+0x210` OB IRQ, `+0x300` `HOST2ICPINT` doorbell).
   - Domain-0 System HFI: `SYS_INIT` (`0x00010001` -> `0x00020001`) & `SYS_PING` (`0x00010005` -> `0x00020006` `PING_ACK`), verified live solo and concurrently on both ICP0 and ICP1.
+  - Domain-1 (`IPE0`) & Domain-4 (`OFE`) Engine Handles: `IPEBPS_CREATE_HANDLE` (`0x01010008` -> `0x01020008`) & `OFE_CREATE_HANDLE` (`0x04010008` -> `0x04020008`), verified live for both RT (`type=2`) and NRT (`type=3`) sessions.
 - **Xiaomi 15 Hardware Sensor Probes (Both Rear CCI Sensors Live-Verified)**:
   - **Wide (`OVX9100` / OV50H)** *(live verified `0x5650`)*: `CCI0 M1 (0x0AC7B000)`, 7-bit `0x10`, `idReg=0x300A`, `chipId=0x5650`, C-PHY 3L (`CSIPHY3 0x0ADAF000`).
   - **Tele 3x (`S5KJN5`)** *(live verified `0x38E5`)*: `CCI1 M0 (0x0AC7C000)`, 7-bit `0x2D`, `idReg=0x0000`, `chipId=0x38E5`, D-PHY 4L (`CSIPHY1 0x0ADAB000`).

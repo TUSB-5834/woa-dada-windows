@@ -42,12 +42,26 @@ static void test_abi_layouts(void) {
     assert(DADA_HFI_MSG_SYS_INIT_DONE == 0x00020001u);
     assert(DADA_HFI_MSG_SYS_PING_ACK == 0x00020006u);
     assert(DADA_HFI_MSG_SYS_RESET_ACK == 0x00020007u);
+    assert(DADA_HFI_CMD_IPEBPS_CREATE_HANDLE == 0x01010008u);
+    assert(DADA_HFI_MSG_IPEBPS_CREATE_HANDLE_ACK == 0x01020008u);
+    assert(DADA_HFI_CMD_OFE_CREATE_HANDLE == 0x04010008u);
+    assert(DADA_HFI_MSG_OFE_CREATE_HANDLE_ACK == 0x04020008u);
 
     /* Ensure all IOCTL codes are distinct */
     assert(DADA_ISP_SNAPSHOT_IOCTL != DADA_ISP_BOOT_ICP_IOCTL);
     assert(DADA_ISP_BOOT_ICP_IOCTL != DADA_ISP_HFI_PING_IOCTL);
     assert(DADA_ISP_HFI_PING_IOCTL != DADA_ISP_SHUTDOWN_ICP_IOCTL);
     assert(DADA_ISP_SHUTDOWN_ICP_IOCTL != DADA_ISP_PROBE_SENSOR_IOCTL);
+    assert(DADA_ISP_PROBE_SENSOR_IOCTL != DADA_ISP_CREATE_HANDLE_IOCTL);
+
+    /* Verify CREATE_HANDLE packet builder for IPE0 and OFE */
+    DADA_HFI_PKT_CREATE_HANDLE ch = {0};
+    DadaHfiBuildCreateHandle(&ch, DADA_HFI_CMD_OFE_CREATE_HANDLE, DADA_HFI_HANDLE_TYPE_RT, 0x1122334455667788ULL, 7ULL);
+    assert(ch.size == 28u);
+    assert(ch.packet_type == DADA_HFI_CMD_OFE_CREATE_HANDLE);
+    assert(ch.handle_type == DADA_HFI_HANDLE_TYPE_RT);
+    assert(ch.user_arg1 == 0x1122334455667788ULL);
+    assert(ch.user_arg2 == 7ULL);
 }
 
 static void test_hfi_region_and_rings(void) {

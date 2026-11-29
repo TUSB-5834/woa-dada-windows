@@ -197,6 +197,15 @@ void DadaHfiBuildSysReset(DADA_HFI_PKT_SYS_RESET *pkt, uint64_t client_data) {
     pkt->client_data = client_data;
 }
 
+void DadaHfiBuildCreateHandle(DADA_HFI_PKT_CREATE_HANDLE *pkt, uint32_t packet_type,
+                              uint32_t handle_type, uint64_t user_arg1, uint64_t user_arg2) {
+    pkt->size = (uint32_t)sizeof(*pkt);
+    pkt->packet_type = packet_type;
+    pkt->handle_type = handle_type;
+    pkt->user_arg1 = user_arg1;
+    pkt->user_arg2 = user_arg2;
+}
+
 int DadaIspValidateElfHeader(const uint8_t *mdt, uint32_t mdt_bytes,
                              uint32_t carveout_size, DADA_ICP_ELF_SUMMARY *out) {
     if (!mdt || mdt_bytes < sizeof(DADA_ICP_ELF32_EHDR) || !carveout_size) return -1;

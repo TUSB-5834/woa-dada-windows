@@ -179,6 +179,36 @@ void mainCRTStartup(void) {
         PutStr("\",\n  \"observedChipId\": \""); PutHex(rep.ObservedChipId, 4);
         PutStr("\",\n  \"matched\": "); PutU32(rep.ChipIdMatched);
         PutStr("\n}\n");
+    } else if (WstrContains(cmd, "create-handle")) {
+        DADA_ISP_HANDLE_REQ req = {
+            sizeof(req), DADA_ISP_ABI_VERSION, 0u, 2u, 1500u, 0u,
+            0x4441444149504530ULL, 1ULL
+        };
+        if (WstrContains(cmd, " 1")) {
+            req.CoreIndex = 1u;
+            req.UserArg1 = 0x444144414F464531ULL;
+        }
+        if (WstrContains(cmd, "nrt")) req.HandleType = 3u;
+        else if (WstrContains(cmd, "srt")) req.HandleType = 4u;
+        else if (WstrContains(cmd, "bps")) req.HandleType = 1u;
+        DADA_ISP_HANDLE_REPLY rep = {0};
+        if (!DeviceIoControl(h, DADA_ISP_CREATE_HANDLE_IOCTL, &req, sizeof(req), &rep, sizeof(rep), &ret, NULL)) {
+            PutStr("{\"error\":\"ioctl_failed\",\"win32\":"); PutU32(GetLastError()); PutStr("}\n");
+            FlushOut(); CloseHandle(h); ExitProcess(2u);
+        }
+        PutStr("{\n  \"op\": \"create-handle\",\n  \"core\": "); PutU32(rep.CoreIndex);
+        PutStr(",\n  \"step\": "); PutU32(rep.Step);
+        PutStr(",\n  \"ntStatus\": \""); PutHex((uint32_t)rep.NtStatus, 8);
+        PutStr("\",\n  \"replyPacketType\": \""); PutHex(rep.ReplyPacketType, 8);
+        PutStr("\",\n  \"errorType\": \""); PutHex(rep.ErrorType, 8);
+        PutStr("\",\n  \"handle\": \""); PutHex(rep.Handle, 8);
+        PutStr("\",\n  \"echoUserArg1\": \""); PutHex(rep.EchoUserArg1, 16);
+        PutStr("\",\n  \"echoUserArg2\": \""); PutHex(rep.EchoUserArg2, 16);
+        PutStr("\",\n  \"cmdWriteIdx\": "); PutU32(rep.CmdWriteIdx);
+        PutStr(",\n  \"cmdReadIdx\": "); PutU32(rep.CmdReadIdx);
+        PutStr(",\n  \"msgWriteIdx\": "); PutU32(rep.MsgWriteIdx);
+        PutStr(",\n  \"msgReadIdx\": "); PutU32(rep.MsgReadIdx);
+        PutStr("\n}\n");
     } else {
         DADA_ISP_SNAPSHOT snap = {0};
         if (!DeviceIoControl(h, DADA_ISP_SNAPSHOT_IOCTL, NULL, 0, &snap, sizeof(snap), &ret, NULL)) {

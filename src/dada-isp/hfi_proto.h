@@ -72,9 +72,21 @@
 #define DADA_HFI_CMD_SYS_RESET                0x00010006u
 #define DADA_HFI_CMD_SYS_IDLE                 0x00010007u
 
-/* Domain 1 (IPE/BPS): CMD = 0x01010000 + n, MSG = 0x01020000 + n */
+/* Domain 1 (IPE/BPS on ICP0): CMD = 0x01010000 + n, MSG = 0x01020000 + n */
 #define DADA_HFI_CMD_IPEBPS_CREATE_HANDLE     0x01010008u
 #define DADA_HFI_CMD_IPEBPS_ASYNC_CMD_DIRECT  0x0101000Au
+#define DADA_HFI_CMD_IPEBPS_ASYNC_CMD_INDIRECT 0x0101000Eu
+
+/* Domain 4 (OFE on ICP1): CMD = 0x04010000 + n, MSG = 0x04020000 + n */
+#define DADA_HFI_CMD_OFE_CREATE_HANDLE        0x04010008u
+#define DADA_HFI_CMD_OFE_ASYNC_CMD_DIRECT     0x0401000Au
+#define DADA_HFI_CMD_OFE_ASYNC_CMD_INDIRECT   0x0401000Eu
+
+/* Domain 1/4 Handle Types (verified against Qualcomm hfi_session_defs.h) */
+#define DADA_HFI_HANDLE_TYPE_BPS              0x00000001u
+#define DADA_HFI_HANDLE_TYPE_RT               0x00000002u /* IPE_RT / OFE_RT */
+#define DADA_HFI_HANDLE_TYPE_NRT              0x00000003u /* IPE_NON_RT / OFE_NON_RT */
+#define DADA_HFI_HANDLE_TYPE_SRT              0x00000004u /* IPE_SEMI_RT / OFE_SEMI_RT */
 
 #define DADA_HFI_MSG_SYS_INIT_DONE            0x00020001u
 #define DADA_HFI_MSG_SYS_PC_PREP_DONE         0x00020002u
@@ -87,6 +99,8 @@
 
 #define DADA_HFI_MSG_IPEBPS_CREATE_HANDLE_ACK 0x01020008u
 #define DADA_HFI_MSG_IPEBPS_ASYNC_CMD_ACK     0x0102000Au
+#define DADA_HFI_MSG_OFE_CREATE_HANDLE_ACK    0x04020008u
+#define DADA_HFI_MSG_OFE_ASYNC_CMD_ACK        0x0402000Au
 
 #pragma pack(push, 1)
 
@@ -288,6 +302,8 @@ int DadaHfiQueueRead(uint8_t *shared_va, uint32_t queue_index, void *out_buf, ui
 void DadaHfiBuildSysInit(DADA_HFI_PKT_SYS_INIT *pkt);
 void DadaHfiBuildSysPing(DADA_HFI_PKT_SYS_PING *pkt, uint64_t client_data);
 void DadaHfiBuildSysReset(DADA_HFI_PKT_SYS_RESET *pkt, uint64_t client_data);
+void DadaHfiBuildCreateHandle(DADA_HFI_PKT_CREATE_HANDLE *pkt, uint32_t packet_type,
+                              uint32_t handle_type, uint64_t user_arg1, uint64_t user_arg2);
 
 /* Portable ELF32/MDT validator for CAMERA_ICP (PAS 0x21) and CAMERA_ICP_1 (PAS 0x32) */
 int DadaIspValidateElfHeader(const uint8_t *mdt, uint32_t mdt_bytes,

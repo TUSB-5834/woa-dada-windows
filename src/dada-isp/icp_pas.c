@@ -1481,6 +1481,95 @@ NTSTATUS DadaIspHfiPing(_In_ const DADA_ISP_PING_REQ *req, _Out_ DADA_ISP_PING_R
     return status;
 }
 
+NTSTATUS DadaIspCreateHandle(_In_ const DADA_ISP_HANDLE_REQ *req, _Out_ DADA_ISP_HANDLE_REPLY *reply) {
+    /* Copy req before zeroing reply because METHOD_BUFFERED aliases input & output buffers */
+    const DADA_ISP_HANDLE_REQ in_req = *req;
+    RtlZeroMemory(reply, sizeof(*reply));
+    reply->Size = sizeof(*reply);
+    reply->Abi = DADA_ISP_ABI_VERSION;
+    if (in_req.CoreIndex > 1u) {
+        reply->NtStatus = STATUS_INVALID_PARAMETER;
+        return STATUS_INVALID_PARAMETER;
+    }
+    reply->CoreIndex = in_req.CoreIndex;
+
+    ISP_CORE_RUNTIME *core = &gCores[in_req.CoreIndex];
+    if (!core->Booted || !core->SharedVa) {
+        reply->NtStatus = STATUS_DEVICE_NOT_READY;
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    PUCHAR csr = MapMmio(core->CsrPhys, DADA_ICP0_CSR_SIZE, FALSE);
+    if (!csr) {
+        reply->NtStatus = STATUS_INSUFFICIENT_RESOURCES;
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    const ULONG cmd_type = (in_req.CoreIndex == 0u) ? DADA_HFI_CMD_IPEBPS_CREATE_HANDLE : DADA_HFI_CMD_OFE_CREATE_HANDLE;
+    const ULONG ack_type = (in_req.CoreIndex == 0u) ? DADA_HFI_MSG_IPEBPS_CREATE_HANDLE_ACK : DADA_HFI_MSG_OFE_CREATE_HANDLE_ACK;
+    const ULONG htype = in_req.HandleType ? in_req.HandleType : DADA_HFI_HANDLE_TYPE_RT;
+
+    reply->Step = 1u;
+    DADA_HFI_PKT_CREATE_HANDLE cmd;
+    DadaHfiBuildCreateHandle(&cmd, cmd_type, htype, in_req.UserArg1, in_req.UserArg2);
+    if (DadaHfiQueueWrite(core->SharedVa, DADA_HFI_Q_CMD_INDEX, &cmd, sizeof(cmd)) != 0) {
+        MmUnmapIoSpace(csr, DADA_ICP0_CSR_SIZE);
+        reply->NtStatus = STATUS_IO_DEVICE_ERROR;
+        return STATUS_IO_DEVICE_ERROR;
+    }
+    Wr32(csr, ICP_CSR_HOST2ICPINT, 1u);
+
+    reply->Step = 2u;
+    ULONG timeout_ms = (in_req.TimeoutMs >= 50u && in_req.TimeoutMs <= 5000u) ? in_req.TimeoutMs : 1500u;
+    const ULONGLONG deadline = KeQueryInterruptTime() + (ULONGLONG)timeout_ms * 10000ULL;
+    ULONGLONG next_ring = KeQueryInterruptTime() + 1000000ULL;
+    NTSTATUS status = STATUS_IO_TIMEOUT;
+    UCHAR msg_buf[256];
+    DADA_HFI_Q_HDR *cmd_q = DadaHfiGetQueueHeader(core->SharedVa, DADA_HFI_Q_CMD_INDEX);
+    DADA_HFI_Q_HDR *msg_q = DadaHfiGetQueueHeader(core->SharedVa, DADA_HFI_Q_MSG_INDEX);
+
+    while (KeQueryInterruptTime() < deadline) {
+        ULONG ob_irq = Rd32(csr, ICP_CSR_OB_IRQ_STATUS);
+        if (ob_irq) {
+            Wr32(csr, ICP_CSR_OB_IRQ_CLEAR, ob_irq);
+            Wr32(csr, ICP_CSR_OB_IRQ_CMD, ICP_V2_1_IRQ_CLEAR_CMD);
+        }
+        uint32_t got = 0;
+        int rc = DadaHfiQueueRead(core->SharedVa, DADA_HFI_Q_MSG_INDEX, msg_buf, sizeof(msg_buf), &got);
+        if (rc == 0 && got >= 8u) {
+            ULONG ptype = *(const ULONG *)(msg_buf + 4u);
+            if (ptype == ack_type && got >= sizeof(DADA_HFI_PKT_CREATE_HANDLE_ACK)) {
+                const DADA_HFI_PKT_CREATE_HANDLE_ACK *ack = (const DADA_HFI_PKT_CREATE_HANDLE_ACK *)msg_buf;
+                reply->ReplyPacketType = ack->packet_type;
+                reply->ErrorType = ack->error_type;
+                reply->Handle = ack->handle;
+                reply->EchoUserArg1 = ack->user_arg1;
+                reply->EchoUserArg2 = ack->user_arg2;
+                status = (ack->error_type == 0u && ack->handle != 0u) ? STATUS_SUCCESS : STATUS_DEVICE_HARDWARE_ERROR;
+                break;
+            } else if (reply->ReplyPacketType == 0u) {
+                reply->ReplyPacketType = ptype;
+            }
+        } else {
+            ULONGLONG now = KeQueryInterruptTime();
+            if (now >= next_ring && cmd_q && cmd_q->qhdr_read_idx != cmd_q->qhdr_write_idx) {
+                Wr32(csr, ICP_CSR_HOST2ICPINT, 1u);
+                next_ring = now + 1000000ULL;
+            }
+            SleepUs(200u);
+        }
+    }
+
+    if (cmd_q) { reply->CmdWriteIdx = cmd_q->qhdr_write_idx; reply->CmdReadIdx = cmd_q->qhdr_read_idx; }
+    if (msg_q) { reply->MsgWriteIdx = msg_q->qhdr_write_idx; reply->MsgReadIdx = msg_q->qhdr_read_idx; }
+    CaptureCoreDebugLog(core);
+
+    MmUnmapIoSpace(csr, DADA_ICP0_CSR_SIZE);
+    reply->Step = 3u;
+    reply->NtStatus = status;
+    return status;
+}
+
 NTSTATUS DadaIspShutdownIcp(_In_ ULONG core_mask, _Out_ DADA_ISP_BOOT_REPLY *reply) {
     RtlZeroMemory(reply, sizeof(*reply));
     reply->Size = sizeof(*reply);
