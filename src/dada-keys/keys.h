@@ -40,6 +40,8 @@ typedef struct {
     ULONGLONG audio_retry_after_ms;
     DK_SNAPSHOT hardware;
     PUCHAR map, cfg, observer[2];
+    volatile LONG display_on;
+    PVOID display_power;
 } DK_CONTEXT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DK_CONTEXT, DkContext)
 
