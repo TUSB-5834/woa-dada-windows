@@ -43,10 +43,6 @@ ServiceType=16
 StartType=2
 ErrorControl=1
 ServiceBinary=%13%\dada_modem_service.exe
-AddReg=ModemDaemonService_Reg
-
-[ModemDaemonService_Reg]
-HKR,,DelayedAutoStart,0x00010001,1
 
 [DadaModem.NT.Wdf]
 KmdfService=dada_modem,ModemWdf
