@@ -12,9 +12,12 @@
 #include "sc8585.h"
 #include "fastchg.h"
 #include "nu1652.h"
+#include "dp_wcd939x.h"
+#include "dp_phy_ctrl.h"
 
 #define TLMM_BASE_PHYS       0x0F100000ULL
 #define TLMM_PIN_PHYS(n)     (TLMM_BASE_PHYS + ((ULONGLONG)(n) * 0x1000ULL))
+#define QUP1_SE3_PHYS        0x00A8C000ULL
 #define QUP1_SE5_PHYS        0x00A94000ULL
 #define QUP2_SE3_PHYS        0x0088C000ULL
 #define DWC3_BASE_PHYS       0x0A600000ULL
@@ -38,10 +41,12 @@ typedef struct {
 
     DP_SPMI_CTX Spmi;
     BOOLEAN SpmiOk;
+    DP_I2C_BUS I2c3;
     DP_I2C_BUS I2c5;
     DP_I2C_BUS I2c11;
-    PUCHAR Gpio57, Gpio68, Gpio69, Gpio94, Gpio110, Gpio196;
+    PUCHAR Gpio57, Gpio68, Gpio69, Gpio94, Gpio110, Gpio152, Gpio196;
     PUCHAR Dwc3;
+    DP_HW_CTX DpHw;
 
     DP_PMIC_CLIENT Pmic;
     DP_TYPEC_HW Typec;
@@ -1022,12 +1027,49 @@ static VOID EvtIoDeviceControl(WDFQUEUE queue, WDFREQUEST request, size_t out_le
         return;
     }
 
+    if (code == DADA_POWER_DP_IOCTL) {
+        if (in_len < sizeof(DADA_POWER_DP_REQ) || out_len < sizeof(DADA_POWER_DP_REP)) {
+            WdfRequestComplete(request, STATUS_BUFFER_TOO_SMALL);
+            return;
+        }
+        DADA_POWER_DP_REQ *req = NULL;
+        DADA_POWER_DP_REP *rep = NULL;
+        NTSTATUS st = WdfRequestRetrieveInputBuffer(request, sizeof(*req), (PVOID *)&req, NULL);
+        if (!NT_SUCCESS(st)) { WdfRequestComplete(request, st); return; }
+        st = WdfRequestRetrieveOutputBuffer(request, sizeof(*rep), (PVOID *)&rep, NULL);
+        if (!NT_SUCCESS(st)) { WdfRequestComplete(request, st); return; }
+
+        WdfWaitLockAcquire(c->Lock, NULL);
+        if (req->Op == DADA_DP_OP_PROBE) {
+            DpHwProbe(&c->DpHw, &c->I2c3, c->Gpio152, rep);
+        } else if (req->Op == DADA_DP_OP_SELFTEST_PLL) {
+            DpHwSelfTestPll(&c->DpHw, &c->I2c3, c->Gpio152, rep);
+        } else if (req->Op == DADA_DP_OP_SELFTEST_SBU) {
+            DpHwSelfTestSbu(&c->DpHw, &c->I2c3, c->Gpio152, rep);
+        } else if (req->Op == DADA_DP_OP_ENABLE_TPG) {
+            DpHwEnableTpg(&c->DpHw, &c->I2c3, req->ReverseCc2 != 0u, req->Lanes ? req->Lanes : 2u, rep);
+        } else if (req->Op == DADA_DP_OP_DISABLE) {
+            DpHwDisable(&c->DpHw, &c->I2c3);
+            DpHwProbe(&c->DpHw, &c->I2c3, c->Gpio152, rep);
+            rep->Op = DADA_DP_OP_DISABLE;
+            rep->Ok = 1u;
+        } else {
+            RtlZeroMemory(rep, sizeof(*rep));
+        }
+        WdfWaitLockRelease(c->Lock);
+        WdfRequestCompleteWithInformation(request, STATUS_SUCCESS, sizeof(*rep));
+        return;
+    }
+
     WdfRequestComplete(request, STATUS_INVALID_DEVICE_REQUEST);
 }
 
 static NTSTATUS EvtD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE prev) {
     UNREFERENCED_PARAMETER(prev);
     DP_CONTEXT *c = DpContext(device);
+    c->I2c3.SdaBase  = map_io(TLMM_PIN_PHYS(44), 0x1000u, FALSE);
+    c->I2c3.SclBase  = map_io(TLMM_PIN_PHYS(45), 0x1000u, FALSE);
+    c->I2c3.SeBase   = map_io(QUP1_SE3_PHYS, 0x1000u, TRUE);
     c->I2c5.SdaBase  = map_io(TLMM_PIN_PHYS(52), 0x1000u, FALSE);
     c->I2c5.SclBase  = map_io(TLMM_PIN_PHYS(53), 0x1000u, FALSE);
     c->I2c5.SeBase   = map_io(QUP1_SE5_PHYS, 0x1000u, TRUE);
@@ -1039,12 +1081,14 @@ static NTSTATUS EvtD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE prev) {
     c->Gpio69  = map_io(TLMM_PIN_PHYS(69),  0x1000u, TRUE);
     c->Gpio94  = map_io(TLMM_PIN_PHYS(94),  0x1000u, FALSE);
     c->Gpio110 = map_io(TLMM_PIN_PHYS(110), 0x1000u, FALSE);
+    c->Gpio152 = map_io(TLMM_PIN_PHYS(152), 0x1000u, TRUE);
     c->Gpio196 = map_io(TLMM_PIN_PHYS(196), 0x1000u, TRUE);
     c->Dwc3    = map_io(DWC3_BASE_PHYS, DWC3_MAP_SIZE, TRUE);
     c->SpmiOk  = NT_SUCCESS(DpSpmiInit(&c->Spmi));
 
     DpPmicInit(&c->Pmic);
     (void)DpTypecInit(&c->Typec, &c->Spmi, c->SpmiOk);
+    (void)DpHwInit(&c->DpHw);
     DpBuckInitState(&c->BuckState);
     DpFastChgInit(&c->FastChg);
     c->PanOrient = 0xffu;
@@ -1081,10 +1125,13 @@ static NTSTATUS EvtD0Exit(WDFDEVICE device, WDF_POWER_DEVICE_STATE target) {
         c->WorkerThread = NULL;
     }
 
+    DpHwDisable(&c->DpHw, &c->I2c3);
+    DpHwUninit(&c->DpHw);
     DpTypecUninit(&c->Typec);
     if (c->SpmiOk) { DpSpmiUninit(&c->Spmi); c->SpmiOk = FALSE; }
     unmap_io(&c->Dwc3, DWC3_MAP_SIZE);
     unmap_io(&c->Gpio196, 0x1000u);
+    unmap_io(&c->Gpio152, 0x1000u);
     unmap_io(&c->Gpio110, 0x1000u);
     unmap_io(&c->Gpio94,  0x1000u);
     unmap_io(&c->Gpio69,  0x1000u);
@@ -1096,6 +1143,9 @@ static NTSTATUS EvtD0Exit(WDFDEVICE device, WDF_POWER_DEVICE_STATE target) {
     unmap_io(&c->I2c5.SeBase,   0x1000u);
     unmap_io(&c->I2c5.SclBase,  0x1000u);
     unmap_io(&c->I2c5.SdaBase,  0x1000u);
+    unmap_io(&c->I2c3.SeBase,   0x1000u);
+    unmap_io(&c->I2c3.SclBase,  0x1000u);
+    unmap_io(&c->I2c3.SdaBase,  0x1000u);
     return STATUS_SUCCESS;
 }
 

@@ -26,6 +26,75 @@ typedef uint64_t dp_u64;
 #define DADA_POWER_STATUS_IOCTL         0x80022008u
 #define DADA_POWER_CTRL_IOCTL           0x8002200Cu
 #define DADA_POWER_MCA_IOCTL            0x80022010u
+#define DADA_POWER_DP_IOCTL             0x80022014u
+
+enum {
+    DADA_DP_OP_PROBE        = 0,
+    DADA_DP_OP_SELFTEST_PLL = 1,
+    DADA_DP_OP_SELFTEST_SBU = 2,
+    DADA_DP_OP_ENABLE_TPG   = 3,
+    DADA_DP_OP_DISABLE      = 4
+};
+
+typedef struct {
+    dp_u32 Version;
+    dp_u32 Op;
+    dp_u32 ReverseCc2;
+    dp_u32 Lanes;
+} DADA_POWER_DP_REQ;
+
+typedef struct {
+    dp_u32 Size;
+    dp_u32 Version;
+    dp_u32 Op;
+    dp_u32 Ok;
+
+    /* WCD939x@0e SBU AUX switch (I2C3 / QUP1_SE3) */
+    dp_u32 WcdPresent;
+    dp_u32 WcdResetGpioHigh;
+    dp_u8  WcdSwEnable403;
+    dp_u8  WcdSwSelect404;
+    dp_u8  WcdUsbSsCntl419;
+    dp_u8  WcdDispAuxpCtl081;
+    dp_u32 SbuTestCc1;
+    dp_u32 SbuTestCc2;
+
+    /* Power domains & clocks */
+    dp_u32 DispDomainOn;
+    dp_u32 UsbPhyDomainOn;
+    dp_u32 GccUsb30Gdscr;
+    dp_u32 GccUsb3PhyGdscr;
+    dp_u32 DispccMdssGdscr;
+    dp_u32 DispccAhbCbcr;
+    dp_u32 DispccAuxCbcr;
+    dp_u32 DispccLinkCbcr;
+    dp_u32 DispccPixelCbcr;
+
+    /* MDSS DP Controller & QMP DP PHY */
+    dp_u32 DpHwVersion;
+    dp_u32 DpAuxStatus;
+    dp_u32 DpHpdIntStatus;
+    dp_u32 QmpComMode00;
+    dp_u32 QmpDpPhyRev;
+    dp_u32 QmpDpPhyStatus;
+
+    /* QMP DP PLL lock self-test (RBR=bit0, HBR=bit1, HBR2=bit2) */
+    dp_u32 PllLockMask;
+    dp_u32 PllCReady[3];
+    dp_u32 PllCmnStatus[3];
+    dp_u32 PllPhyStatus[3];
+
+    /* Sink DPCD / EDID / Link Training (populated during ENABLE_TPG with sink attached) */
+    dp_u32 DpcdValid;
+    dp_u32 DpcdMaxRateMbps;
+    dp_u32 DpcdMaxLanes;
+    dp_u32 EdidValid;
+    dp_u32 EdidWidth;
+    dp_u32 EdidHeight;
+    dp_u32 EdidPclkKhz;
+    dp_u32 LtCrDone;
+    dp_u32 LtEqDone;
+} DADA_POWER_DP_REP;
 
 typedef struct {
     dp_u32 Version;
