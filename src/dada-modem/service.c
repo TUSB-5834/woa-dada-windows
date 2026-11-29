@@ -734,7 +734,7 @@ static void run_modem_loop(int no_boot) {
     DadaTqftpServerInit(&tqftp);
     DadaIpaQmiServerInit(&ipaqmi);
 
-    log_line("dada_modem_service starting (v36 IMS-DCM + QMI_WMS/MBIM-SMS + MBBCx/MBIMEx2 + QTEE-RO + IPA-first)");
+    log_line("dada_modem_service starting (v38 VoNR/VoLTE VoiceAudio + QMI_VOICE + QMI_WMS/MBIM-SMS + DadaPhone IPC)");
 
     while (WaitForSingleObject(gStopEvent, 0) != WAIT_OBJECT_0) {
         gDev = CreateFileW(L"\\\\.\\DadaModem", GENERIC_READ | GENERIC_WRITE,
@@ -1001,14 +1001,20 @@ static void WINAPI svc_main(DWORD argc, LPWSTR *argv) {
 void mainCRTStartup(void) {
     gStopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     LPWSTR cmd = GetCommandLineW();
-    int console = 0, no_boot = 0;
+    int console = 0, no_boot = 0, probe_voice = 0, probe_be = 0;
     if (cmd) {
         for (size_t i = 0; cmd[i]; i++) {
             if (cmd[i] == L'-' && cmd[i + 1] == L'-') {
                 if (cmd[i + 2] == L'c') console = 1;
                 if (cmd[i + 2] == L'n') no_boot = 1;
+                if (cmd[i + 2] == L'p') probe_voice = 1;
+                if (cmd[i + 2] == L'b') probe_be = 1;
             }
         }
+    }
+    if (probe_voice) {
+        int ok = DadaVoiceAudioRunProbe(probe_be, log_line);
+        ExitProcess(ok ? 0u : 1u);
     }
     if (console) {
         run_modem_loop(no_boot);

@@ -38,7 +38,7 @@ extern "C" {
 
 /* Shared AudioION DMA pool (cb@1 SID=1 -> IOVA = Phys | (1ULL << 32)) */
 #define DADA_AUDIO_LPASS_SID            1ULL
-#define DADA_AUDIO_SHM_SIZE             0x20000u
+#define DADA_AUDIO_SHM_SIZE             0x40000u
 #define DADA_AUDIO_PCM_BUFFERS          4u
 #define DADA_AUDIO_PCM_STRIDE           0x2000u
 #define DADA_AUDIO_PLAY_BUF_OFF         0x00000u
@@ -46,6 +46,10 @@ extern "C" {
 #define DADA_AUDIO_CAP_BUF_OFF          0x10000u
 #define DADA_AUDIO_CAP_OOB_OFF          0x18000u
 #define DADA_AUDIO_OOB_MAX              0x02000u
+#define DADA_AUDIO_VOICE_OOB_OFF        0x20000u
+#define DADA_AUDIO_VOICE_OOB_MAX        0x04000u
+#define DADA_AUDIO_VOICE_PERSIST_OFF    0x24000u
+#define DADA_AUDIO_VOICE_PERSIST_MAX    0x1C000u
 
 /* Xiaomi 15 (dada / SM8750-AB) physical MMIO layout */
 #define DADA_GCC_PHYS                   0x00100000ULL
@@ -156,11 +160,25 @@ extern "C" {
 #define DADA_APM_CMD_GRAPH_STOP                 0x01001003u
 #define DADA_APM_CMD_GRAPH_CLOSE                0x01001004u
 #define DADA_APM_CMD_SET_CFG                    0x01001006u
+#define DADA_APM_CMD_REGISTER_SHARED_CFG        0x01001008u
+#define DADA_APM_CMD_DEREGISTER_SHARED_CFG      0x01001009u
 #define DADA_APM_CMD_SHARED_MEM_MAP_REGIONS     0x0100100Cu
 #define DADA_APM_CMD_SHARED_MEM_UNMAP_REGIONS   0x0100100Du
 #define DADA_APM_CMD_GET_SPF_STATE              0x01001021u
 #define DADA_APM_CMD_RSP_SHARED_MEM_MAP_REGIONS 0x02001001u
 #define DADA_APM_CMD_RSP_GET_SPF_STATE          0x02001007u
+
+/* VoNR/VoLTE voice graph constants (verified on Xiaomi 15 SM8750-AB) */
+#define DADA_VOICE_VSID_SIM1                    0x11C05000u
+#define DADA_VOICE_VSID_SIM2                    0x11DC5000u
+#define DADA_VOICE_MAX_SUBGRAPHS                16u
+#define DADA_VOICE_MAX_PERSIST_BLOCKS           8u
+#define DADA_VOICE_MAX_TX_VOL_IIDS              8u
+#define DADA_VOICE_DEFAULT_VOLUME_INDEX         3u
+#define DADA_VOICE_ROUTE_EARPIECE               0u
+#define DADA_VOICE_ROUTE_SPEAKER                1u
+#define DADA_VOICE_FLAG_PROBE_ONLY              0x00000001u
+#define DADA_VOICE_FLAG_PROBE_WITH_BE           0x00000002u
 
 #define DADA_PRM_CMD_REQUEST_HW_RSC             0x0100100Fu
 #define DADA_PRM_CMD_RELEASE_HW_RSC             0x01001010u
@@ -200,9 +218,61 @@ extern "C" {
 #define DADA_PLAY_SET_CFG_COUNT         10u
 #define DADA_CAP_SET_CFG_COUNT          8u
 
-/* Diagnostic IOCTL on \\.\DadaAudioDiag (\Device\DadaAudioDiag) */
+/* Diagnostic & voice-call IOCTLs on \\.\DadaAudioDiag (\Device\DadaAudioDiag) */
 #define DADA_AUDIO_SNAPSHOT_IOCTL       0x00222400u
 #define DADA_AUDIO_SNAPSHOT_VERSION     4u
+#define DADA_AUDIO_VOICE_START_IOCTL    0x00222404u
+#define DADA_AUDIO_VOICE_CONTROL_IOCTL  0x00222408u
+#define DADA_AUDIO_VOICE_STOP_IOCTL     0x0022240Cu
+#define DADA_AUDIO_VOICE_STATUS_IOCTL   0x00222410u
+#define DADA_AUDIO_VOICE_ABI_VERSION    1u
+
+typedef struct {
+    da_u32 Size;
+    da_u32 Version;
+    da_u32 Vsid;
+    da_u32 Flags;
+    da_u32 Route;
+    da_u32 MicMuted;
+    da_u32 RxMuted;
+    da_u32 VolumeIndex;
+    da_u32 SubgraphCount;
+    da_u32 Subgraphs[DADA_VOICE_MAX_SUBGRAPHS];
+    da_u32 TxVolCount;
+    da_u32 TxVolIids[DADA_VOICE_MAX_TX_VOL_IIDS];
+    da_u32 OpenBytes;
+    da_u32 CalBytes;
+    da_u32 PersistBlockCount;
+    da_u32 PersistBlockSizes[DADA_VOICE_MAX_PERSIST_BLOCKS];
+    da_u32 PersistTotalBytes;
+    da_u32 Reserved;
+    /* Variable-length payload immediately follows:
+     *   OpenBlob[OpenBytes] + CalBlob[CalBytes] + PersistBlock[0..PersistBlockCount-1] */
+} DADA_AUDIO_VOICE_START_REQ;
+
+typedef struct {
+    da_u32 Size;
+    da_u32 Version;
+    da_u32 Route;
+    da_u32 MicMuted;
+    da_u32 RxMuted;
+    da_u32 Reserved;
+} DADA_AUDIO_VOICE_CONTROL_REQ;
+
+typedef struct {
+    da_u32 Size;
+    da_u32 Version;
+    da_i32 Status;
+    da_u32 VoiceActive;
+    da_u32 FailStep;
+    da_u32 LastGprOpcode;
+    da_u32 LastGprStatus;
+    da_u32 Route;
+    da_u32 MicMuted;
+    da_u32 RxMuted;
+    da_u32 PersistRegistered;
+    da_u32 SpfState;
+} DADA_AUDIO_VOICE_REPLY;
 
 typedef struct {
     da_u32 Size;
@@ -336,8 +406,22 @@ da_u32 DadaArBuildGraphOpenPlaybackPayload(da_u8 *oob_buf, da_u32 cap);
 da_u32 DadaArBuildGraphOpenCapturePayload(da_u8 *oob_buf, da_u32 cap);
 da_u32 DadaArBuildGraphOpenPlayback(da_u8 *pkt, da_u32 cap, da_u32 token);
 da_u32 DadaArBuildGraphOpenCapture(da_u8 *pkt, da_u32 cap, da_u32 token);
+da_u32 DadaArBuildGraphOpenPlayBackendPayload(da_u8 *oob_buf, da_u32 cap);
+da_u32 DadaArBuildGraphOpenCapBackendPayload(da_u8 *oob_buf, da_u32 cap);
+da_u32 DadaArBuildGraphOpenPlayBackend(da_u8 *pkt, da_u32 cap, da_u32 token);
+da_u32 DadaArBuildGraphOpenCapBackend(da_u8 *pkt, da_u32 cap, da_u32 token);
 da_u32 DadaArBuildPlaybackSetCfg(da_u32 step, da_u32 token, da_u8 *pkt, da_u32 cap);
 da_u32 DadaArBuildCaptureSetCfg(da_u32 step, da_u32 token, da_u8 *pkt, da_u32 cap);
+da_u32 DadaArBuildVoiceVsidCfg(da_u8 *pkt, da_u32 cap, da_u32 token, da_u32 vsid);
+da_u32 DadaArBuildVoiceVcpmRuntimeCfg(da_u8 *pkt, da_u32 cap, da_u32 token, da_u32 vsid, da_u32 volume_index);
+da_u32 DadaArBuildVoiceMicMuteCfg(
+    da_u8 *pkt,
+    da_u32 cap,
+    da_u32 token,
+    const da_u32 *tx_vol_iids,
+    da_u32 count,
+    da_u32 muted
+);
 da_u32 DadaArBuildWriteBufferV2(
     da_u8 *pkt,
     da_u32 src_port,

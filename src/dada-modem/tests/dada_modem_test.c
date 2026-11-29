@@ -9,6 +9,7 @@
 #include "../wms.h"
 #include "../voice.h"
 #include "../phone_ipc_proto.h"
+#include "../voice_audio_proto.h"
 
 /* ---------------- Fake in-memory CoW EFS + 4 MiB RMTFS shmem ---------------- */
 typedef struct {
@@ -1281,6 +1282,130 @@ static void test_voice_and_phone_ipc(void) {
     assert(jn > 60u && strstr(jout, "\"id\":7") != NULL && strstr(jout, "\"China Telecom\"") != NULL);
 }
 
+static void put_le32(dm_u8 *p, dm_u32 v) {
+    p[0] = (dm_u8)(v & 0xFFu);
+    p[1] = (dm_u8)((v >> 8) & 0xFFu);
+    p[2] = (dm_u8)((v >> 16) & 0xFFu);
+    p[3] = (dm_u8)((v >> 24) & 0xFFu);
+}
+
+static void test_voice_audio_proto(void) {
+    /* 1. Build synthetic voice-rx / voice-tx graph blobs matching Xiaomi 15 format */
+    dm_u8 rx_spf[32];
+    memset(rx_spf, 0, sizeof(rx_spf));
+    put_le32(rx_spf + 0, 1u);
+    put_le32(rx_spf + 4, 0x08001001u);
+    put_le32(rx_spf + 8, 12u);
+    put_le32(rx_spf + 16, 1u);          /* count = 1 */
+    put_le32(rx_spf + 20, 0xB000016Au); /* sg_id */
+    put_le32(rx_spf + 24, 0u);          /* props = 0 */
+
+    dm_u8 tx_spf[80];
+    memset(tx_spf, 0, sizeof(tx_spf));
+    /* Param 1: SG_CFG (32B) */
+    put_le32(tx_spf + 0, 1u);
+    put_le32(tx_spf + 4, 0x08001001u);
+    put_le32(tx_spf + 8, 12u);
+    put_le32(tx_spf + 16, 1u);
+    put_le32(tx_spf + 20, 0xB000003Fu);
+    put_le32(tx_spf + 24, 0u);
+    /* Param 2: MODULES_LIST with 2 VOL_CTRL instances (48B) */
+    put_le32(tx_spf + 32, 1u);
+    put_le32(tx_spf + 36, 0x08001002u);
+    put_le32(tx_spf + 40, 32u);
+    put_le32(tx_spf + 48, 1u);          /* list count = 1 */
+    put_le32(tx_spf + 52, 0xB000003Fu); /* sg */
+    put_le32(tx_spf + 56, 0xC0000001u); /* container */
+    put_le32(tx_spf + 60, 2u);          /* 2 modules */
+    put_le32(tx_spf + 64, 0x0700101Bu); put_le32(tx_spf + 68, 0x41AAu);
+    put_le32(tx_spf + 72, 0x0700101Bu); put_le32(tx_spf + 76, 0x455Eu);
+
+    dm_u8 conn_param[24];
+    memset(conn_param, 0, sizeof(conn_param));
+    put_le32(conn_param + 0, 1u);
+    put_le32(conn_param + 4, 0x08001004u);
+    put_le32(conn_param + 8, 4u);
+
+    dm_u8 cal_param[24];
+    memset(cal_param, 0, sizeof(cal_param));
+    put_le32(cal_param + 0, 4u);
+    put_le32(cal_param + 4, 0x08001163u);
+    put_le32(cal_param + 8, 4u);
+
+    dm_u8 rx_persist[8 + 24];
+    memset(rx_persist, 0, sizeof(rx_persist));
+    put_le32(rx_persist + 0, 0xB000016Au);
+    put_le32(rx_persist + 4, 24u);
+    memcpy(rx_persist + 8, cal_param, 24u);
+
+    dm_u8 tx_persist[8 + 24];
+    memset(tx_persist, 0, sizeof(tx_persist));
+    put_le32(tx_persist + 0, 0xB000003Fu);
+    put_le32(tx_persist + 4, 24u);
+    memcpy(tx_persist + 8, cal_param, 24u);
+
+    DADA_VOICE_GRAPH_FILES files;
+    memset(&files, 0, sizeof(files));
+    files.RxSpf = rx_spf; files.RxSpfLen = sizeof(rx_spf);
+    files.RxConn = conn_param; files.RxConnLen = sizeof(conn_param);
+    files.RxCal = cal_param; files.RxCalLen = sizeof(cal_param);
+    files.RxPersist = rx_persist; files.RxPersistLen = sizeof(rx_persist);
+    files.TxSpf = tx_spf; files.TxSpfLen = sizeof(tx_spf);
+    files.TxConn = conn_param; files.TxConnLen = sizeof(conn_param);
+    files.TxCal = cal_param; files.TxCalLen = sizeof(cal_param);
+    files.TxPersist = tx_persist; files.TxPersistLen = sizeof(tx_persist);
+
+    dm_u8 packed[1024];
+    dm_u32 plen = DadaVoiceAudioPackStartReq(
+        &files, DADA_VOICE_VSID_SIM1, DADA_VOICE_FLAG_PROBE_ONLY,
+        DADA_VOICE_ROUTE_SPEAKER, 1u, 0u, 3u, packed, sizeof(packed)
+    );
+    assert(plen == sizeof(DADA_AUDIO_VOICE_START_REQ) + (32u + 80u + 24u + 24u) + (24u + 24u) + (24u + 24u));
+    DADA_AUDIO_VOICE_START_REQ req;
+    memcpy(&req, packed, sizeof(req));
+    assert(req.Size == sizeof(req) && req.Version == DADA_AUDIO_VOICE_ABI_VERSION);
+    assert(req.Vsid == DADA_VOICE_VSID_SIM1 && req.Flags == DADA_VOICE_FLAG_PROBE_ONLY);
+    assert(req.Route == DADA_VOICE_ROUTE_SPEAKER && req.MicMuted == 1u);
+    assert(req.SubgraphCount == 2u && req.Subgraphs[0] == 0xB000016Au && req.Subgraphs[1] == 0xB000003Fu);
+    assert(req.TxVolCount == 2u && req.TxVolIids[0] == 0x41AAu && req.TxVolIids[1] == 0x455Eu);
+    assert(req.PersistBlockCount == 2u && req.PersistBlockSizes[0] == 24u && req.PersistBlockSizes[1] == 24u);
+    assert(req.PersistTotalBytes == 48u);
+
+    /* Reject persist block referencing an unknown subgraph */
+    put_le32(tx_persist + 0, 0xB0009999u);
+    assert(DadaVoiceAudioPackStartReq(&files, DADA_VOICE_VSID_SIM1, 0u, 0u, 0u, 0u, 3u, packed, sizeof(packed)) == 0u);
+
+    /* 2. Connected-call state machine rules: ONLY start on CONVERSATION */
+    DADA_VOICE_ALL_CALLS calls;
+    memset(&calls, 0, sizeof(calls));
+    calls.Count = 1u;
+    calls.Calls[0].CallId = 1u;
+    dm_u32 vsid = 0u;
+    dm_u8 cid = 0u;
+
+    calls.Calls[0].State = DADA_VOICE_STATE_ORIGINATION;
+    assert(DadaVoiceAudioSelectAction(&calls, 0u, 0, 0u, &vsid, &cid) == DADA_VOICE_AUDIO_ACT_NONE);
+    calls.Calls[0].State = DADA_VOICE_STATE_ALERTING;
+    assert(DadaVoiceAudioSelectAction(&calls, 0u, 0, 0u, &vsid, &cid) == DADA_VOICE_AUDIO_ACT_NONE);
+    calls.Calls[0].State = DADA_VOICE_STATE_INCOMING;
+    assert(DadaVoiceAudioSelectAction(&calls, 0u, 0, 0u, &vsid, &cid) == DADA_VOICE_AUDIO_ACT_NONE);
+    calls.Calls[0].State = DADA_VOICE_STATE_HOLD;
+    assert(DadaVoiceAudioSelectAction(&calls, 0u, 0, 0u, &vsid, &cid) == DADA_VOICE_AUDIO_ACT_NONE);
+
+    calls.Calls[0].State = DADA_VOICE_STATE_CONVERSATION;
+    assert(DadaVoiceAudioSelectAction(&calls, 0u, 0, 0u, &vsid, &cid) == DADA_VOICE_AUDIO_ACT_START);
+    assert(vsid == DADA_VOICE_VSID_SIM1 && cid == 1u);
+    assert(DadaVoiceAudioSelectAction(&calls, 1u, 0, 0u, &vsid, &cid) == DADA_VOICE_AUDIO_ACT_START);
+    assert(vsid == DADA_VOICE_VSID_SIM2 && cid == 1u);
+    assert(DadaVoiceAudioSelectAction(&calls, 0u, 1, 1u, &vsid, &cid) == DADA_VOICE_AUDIO_ACT_NONE);
+
+    calls.Calls[0].State = DADA_VOICE_STATE_DISCONNECTING;
+    assert(DadaVoiceAudioSelectAction(&calls, 0u, 1, 1u, &vsid, &cid) == DADA_VOICE_AUDIO_ACT_STOP);
+    calls.Calls[0].State = DADA_VOICE_STATE_END;
+    assert(DadaVoiceAudioSelectAction(&calls, 0u, 1, 1u, &vsid, &cid) == DADA_VOICE_AUDIO_ACT_STOP);
+    assert(DadaVoiceAudioSelectAction(&calls, 0u, 0, 0u, &vsid, &cid) == DADA_VOICE_AUDIO_ACT_NONE);
+}
+
 int main(void) {
     test_qrtr();
     test_rmtfs();
@@ -1293,6 +1418,7 @@ int main(void) {
     test_ims_dcm();
     test_wms_and_mbim_sms();
     test_voice_and_phone_ipc();
-    printf("dada_modem host tests passed (QRTR, RMTFS, PD-Mapper, TQFTP, DMS/UIM/NAS, IPA/WDA/WDS/QMAP, QTEE, MBIMEx2, IMS-DCM, WMS/SMS, VOICE/PhoneIPC)\n");
+    test_voice_audio_proto();
+    printf("dada_modem host tests passed (QRTR, RMTFS, PD-Mapper, TQFTP, DMS/UIM/NAS, IPA/WDA/WDS/QMAP, QTEE, MBIMEx2, IMS-DCM, WMS/SMS, VOICE/PhoneIPC, VoiceAudio)\n");
     return 0;
 }

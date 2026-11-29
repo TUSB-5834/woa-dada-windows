@@ -104,6 +104,16 @@ typedef struct _DADA_AUDIO_DEV {
     volatile LONG64 CaptureBytesCompleted;
 
     DADA_PCM_STREAM Stream[2];
+
+    /* Synchronized voice-call engine request/status state (owned by AudioWorkerMain under ControlLock) */
+    KEVENT VoiceDoneEvent;
+    volatile LONG VoiceCmd; /* 0=none, 1=start/probe, 2=control, 3=stop */
+    volatile LONG VoiceActive;
+    DADA_AUDIO_VOICE_START_REQ VoiceStartReq;
+    const UCHAR *VoiceStartPayload;
+    ULONG VoiceStartPayloadBytes;
+    DADA_AUDIO_VOICE_CONTROL_REQ VoiceCtrlReq;
+    DADA_AUDIO_VOICE_REPLY VoiceReply;
 } DADA_AUDIO_DEV, *PDADA_AUDIO_DEV;
 
 static __forceinline ULONG DadaMmioRead32(PUCHAR base, ULONG offset) {
@@ -132,6 +142,7 @@ NTSTATUS DadaCs35l43StartStream(
     VOID (*service_cb)(PDADA_AUDIO_DEV, PVOID),
     PVOID service_ctx
 );
+NTSTATUS DadaCs35l43SetVoiceRoute(PDADA_AUDIO_DEV dev, BOOLEAN speaker, BOOLEAN rx_muted);
 VOID DadaCs35l43MuteStream(PDADA_AUDIO_DEV dev);
 VOID DadaMi2sPinsConfigure(PDADA_AUDIO_DEV dev, BOOLEAN enable);
 
@@ -151,6 +162,20 @@ VOID DadaAudioAdapterStop(PDADA_AUDIO_DEV dev);
 NTSTATUS DadaAudioStreamStart(PDADA_AUDIO_DEV dev, BOOLEAN capture);
 VOID DadaAudioStreamStop(PDADA_AUDIO_DEV dev, BOOLEAN capture);
 VOID DadaAudioFillSnapshot(PDADA_AUDIO_DEV dev, DADA_AUDIO_SNAPSHOT *snap);
+NTSTATUS DadaAudioVoiceStart(
+    PDADA_AUDIO_DEV dev,
+    const DADA_AUDIO_VOICE_START_REQ *req,
+    const UCHAR *payload,
+    ULONG payload_bytes,
+    DADA_AUDIO_VOICE_REPLY *reply_out
+);
+NTSTATUS DadaAudioVoiceControl(
+    PDADA_AUDIO_DEV dev,
+    const DADA_AUDIO_VOICE_CONTROL_REQ *req,
+    DADA_AUDIO_VOICE_REPLY *reply_out
+);
+NTSTATUS DadaAudioVoiceStop(PDADA_AUDIO_DEV dev, DADA_AUDIO_VOICE_REPLY *reply_out);
+VOID DadaAudioVoiceGetStatus(PDADA_AUDIO_DEV dev, DADA_AUDIO_VOICE_REPLY *reply_out);
 
 #ifdef __cplusplus
 }

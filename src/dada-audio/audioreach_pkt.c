@@ -506,6 +506,59 @@ da_u32 DadaArBuildGraphOpenCapture(da_u8 *pkt, da_u32 cap, da_u32 token) {
     return 40u + payload_size;
 }
 
+/* Backend-only subgraphs for voice-call mode (no media FE 0x4001/0x4003 attached):
+ *   - Play backend 0x4002: 0x6010 (DATA_LOGGING BE) -> 0x6011 (I2S_SINK Secondary MI2S SD1)
+ *     Receives voice-rx connection 0x4615:1 -> 0x6010:2.
+ *   - Capture backend 0x4009: 0x60C0 (CODEC_DMA_SOURCE TX3) -> 0x6091 (DATA_LOGGING BE)
+ *     Feeds voice-tx connection 0x6091:1 -> 0x43af:2. */
+da_u32 DadaArBuildGraphOpenPlayBackendPayload(da_u8 *oob_buf, da_u32 cap) {
+    static const AR_SG_CONT_SPEC kSgs[1] = {
+        { DADA_SG_PLAY_DEVICE, 2u, 1u, 1u, DADA_SG_PLAY_DEVICE, 0x0B001001u, 1u, 0x2000u, 2u }
+    };
+    static const AR_MOD_SPEC kMods[2] = {
+        { 0u, 0x0700101Au, DADA_IID_PLAY_LOG_BE,   1u, 1u },
+        { 0u, 0x0700100Au, DADA_IID_PLAY_I2S_SINK, 1u, 0u }
+    };
+    static const AR_CONN_SPEC kConns[1] = {
+        { DADA_IID_PLAY_LOG_BE, 1u, DADA_IID_PLAY_I2S_SINK, 2u }
+    };
+    return build_graph_open_payload(oob_buf, cap, kSgs, 1u, kMods, 2u, kConns, 1u);
+}
+
+da_u32 DadaArBuildGraphOpenCapBackendPayload(da_u8 *oob_buf, da_u32 cap) {
+    static const AR_SG_CONT_SPEC kSgs[1] = {
+        { DADA_SG_CAP_DEVICE, 2u, 1u, 2u, DADA_SG_CAP_DEVICE, 0x0B001001u, 4u, 0x2000u, 2u }
+    };
+    static const AR_MOD_SPEC kMods[2] = {
+        { 0u, 0x07001024u, DADA_IID_CAP_CDMA_SRC, 0u, 1u },
+        { 0u, 0x0700101Au, DADA_IID_CAP_LOG_BE,   1u, 1u }
+    };
+    static const AR_CONN_SPEC kConns[1] = {
+        { DADA_IID_CAP_CDMA_SRC, 1u, DADA_IID_CAP_LOG_BE, 2u }
+    };
+    return build_graph_open_payload(oob_buf, cap, kSgs, 1u, kMods, 2u, kConns, 1u);
+}
+
+da_u32 DadaArBuildGraphOpenPlayBackend(da_u8 *pkt, da_u32 cap, da_u32 token) {
+    if (!pkt || cap < 384u) return 0u;
+    da_u32 payload_size = DadaArBuildGraphOpenPlayBackendPayload(pkt + 40u, cap - 40u);
+    if (payload_size == 0u) return 0u;
+    da_zero(pkt, 40u);
+    DadaArBuildGprHeader(pkt, 40u + payload_size, DADA_GPR_PORT_PRIV_APM, DADA_GPR_PORT_APM, token, DADA_APM_CMD_GRAPH_OPEN);
+    wr_u32(pkt + 36u, payload_size);
+    return 40u + payload_size;
+}
+
+da_u32 DadaArBuildGraphOpenCapBackend(da_u8 *pkt, da_u32 cap, da_u32 token) {
+    if (!pkt || cap < 384u) return 0u;
+    da_u32 payload_size = DadaArBuildGraphOpenCapBackendPayload(pkt + 40u, cap - 40u);
+    if (payload_size == 0u) return 0u;
+    da_zero(pkt, 40u);
+    DadaArBuildGprHeader(pkt, 40u + payload_size, DADA_GPR_PORT_PRIV_APM, DADA_GPR_PORT_APM, token, DADA_APM_CMD_GRAPH_OPEN);
+    wr_u32(pkt + 36u, payload_size);
+    return 40u + payload_size;
+}
+
 static da_u32 build_module_enable_cfg(da_u8 *pkt, da_u32 token, da_u32 iid) {
     /* Exact match to audioreach_send_u32_param(PARAM_ID_MODULE_ENABLE, 1) in audioreach.c:778-803 */
     const da_u32 payload_size = 20u;
@@ -707,6 +760,74 @@ da_u32 DadaArBuildCaptureSetCfg(da_u32 step, da_u32 token, da_u8 *pkt, da_u32 ca
     default:
         return 0u;
     }
+}
+
+/* Voice-call VCPM & TX VOL_CTRL inline SET_CFG helpers (exact 8-byte aligned parameter blocks matching
+ * verified Xiaomi 15 voice-graph.py / voice-controls.py). */
+da_u32 DadaArBuildVoiceVsidCfg(da_u8 *pkt, da_u32 cap, da_u32 token, da_u32 vsid) {
+    const da_u32 payload_size = 24u; /* 16B param hdr + 4B vsid + 4B pad */
+    if (!pkt || cap < 40u + payload_size) return 0u;
+    build_inline_apm_cmd(pkt, payload_size, DADA_GPR_PORT_PRIV_APM, DADA_GPR_PORT_APM, token, DADA_APM_CMD_SET_CFG);
+    da_u8 *p = pkt + 40u;
+    wr_u32(p + 0u, 4u);           /* VCPM instance ID */
+    wr_u32(p + 4u, 0x080011BCu);  /* VCPM_PARAM_ID_VSID */
+    wr_u32(p + 8u, 4u);
+    wr_u32(p + 12u, 0u);
+    wr_u32(p + 16u, vsid);
+    return 40u + payload_size;
+}
+
+da_u32 DadaArBuildVoiceVcpmRuntimeCfg(da_u8 *pkt, da_u32 cap, da_u32 token, da_u32 vsid, da_u32 volume_index) {
+    /* Param 1: VCPM TX PP channel info (16 + 8 = 24B)
+     * Param 2: VCPM cal keys (16 + 32 = 48B) -> total payload = 72B */
+    const da_u32 payload_size = 72u;
+    if (!pkt || cap < 40u + payload_size) return 0u;
+    build_inline_apm_cmd(pkt, payload_size, DADA_GPR_PORT_PRIV_APM, DADA_GPR_PORT_APM, token, DADA_APM_CMD_SET_CFG);
+    da_u8 *p = pkt + 40u;
+    wr_u32(p + 0u, 4u);
+    wr_u32(p + 4u, 0x08001310u);  /* VCPM TX PP channel info */
+    wr_u32(p + 8u, 8u);
+    wr_u32(p + 12u, 0u);
+    wr_u32(p + 16u, vsid);
+    wr_u32(p + 20u, 1u);
+
+    p += 24u;
+    wr_u32(p + 0u, 4u);
+    wr_u32(p + 4u, 0x0800116Bu);  /* VCPM_PARAM_ID_CAL_KEYS */
+    wr_u32(p + 8u, 32u);
+    wr_u32(p + 12u, 0u);
+    wr_u32(p + 16u, vsid);
+    wr_u32(p + 20u, 3u);          /* num_keys = 3 */
+    wr_u32(p + 24u, 0x08001166u); /* VOLUME_INDEX */
+    wr_u32(p + 28u, volume_index);
+    wr_u32(p + 32u, 0x080011B6u);
+    wr_u32(p + 36u, 0u);
+    wr_u32(p + 40u, 0x08001167u);
+    wr_u32(p + 44u, 0u);
+    return 40u + payload_size;
+}
+
+da_u32 DadaArBuildVoiceMicMuteCfg(
+    da_u8 *pkt,
+    da_u32 cap,
+    da_u32 token,
+    const da_u32 *tx_vol_iids,
+    da_u32 count,
+    da_u32 muted
+) {
+    if (!pkt || !tx_vol_iids || count == 0u || count > DADA_VOICE_MAX_TX_VOL_IIDS) return 0u;
+    da_u32 payload_size = count * 24u;
+    if (cap < 40u + payload_size) return 0u;
+    build_inline_apm_cmd(pkt, payload_size, DADA_GPR_PORT_PRIV_APM, DADA_GPR_PORT_APM, token, DADA_APM_CMD_SET_CFG);
+    for (da_u32 i = 0; i < count; i++) {
+        da_u8 *p = pkt + 40u + i * 24u;
+        wr_u32(p + 0u, tx_vol_iids[i]);
+        wr_u32(p + 4u, 0x08001036u); /* PARAM_ID_VOL_CTRL_MASTER_MUTE */
+        wr_u32(p + 8u, 4u);
+        wr_u32(p + 12u, 0u);
+        wr_u32(p + 16u, muted ? 1u : 0u);
+    }
+    return 40u + payload_size;
 }
 
 da_u32 DadaArBuildWriteBufferV2(

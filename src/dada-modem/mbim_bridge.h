@@ -11,6 +11,7 @@
 #include "ims_dcm_svc.h"
 #include "voice.h"
 #include "phone_ipc.h"
+#include "voice_audio.h"
 
 typedef void (*DADA_MBIM_LOG_FN)(const char *line);
 
@@ -74,6 +75,7 @@ typedef struct {
     char AudioRoute[16];
     dm_u8 AudioMute;
     DADA_PHONE_IPC PhoneIpc;
+    DADA_VOICE_AUDIO VoiceAudio;
 
     dm_u16 NextQmiTxn;
     dm_u32 ActivePdh;

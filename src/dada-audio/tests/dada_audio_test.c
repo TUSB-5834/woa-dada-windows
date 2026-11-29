@@ -220,10 +220,101 @@ static void test_wcd9395_adc1_oscillation_guard_and_volume(void) {
     assert((int16_t)rd_u16(neg_pcm + 2) == -32768);
 }
 
+static void test_voice_graph_packets_and_abi(void) {
+    /* 1. Shared DMA layout invariants: media region [0..0x20000), voice OOB [0x20000..0x24000), persist [0x24000..0x40000) */
+    assert(DADA_AUDIO_SHM_SIZE == 0x40000u);
+    assert(DADA_AUDIO_VOICE_OOB_OFF == 0x20000u);
+    assert(DADA_AUDIO_VOICE_OOB_OFF + DADA_AUDIO_VOICE_OOB_MAX == DADA_AUDIO_VOICE_PERSIST_OFF);
+    assert(DADA_AUDIO_VOICE_PERSIST_OFF + DADA_AUDIO_VOICE_PERSIST_MAX == DADA_AUDIO_SHM_SIZE);
+    assert(DADA_AUDIO_VOICE_PERSIST_MAX >= 104360u + 64u);
+
+    /* 2. Distinct IOCTL codes */
+    const da_u32 ioctls[] = {
+        DADA_AUDIO_SNAPSHOT_IOCTL,
+        DADA_AUDIO_VOICE_START_IOCTL,
+        DADA_AUDIO_VOICE_CONTROL_IOCTL,
+        DADA_AUDIO_VOICE_STOP_IOCTL,
+        DADA_AUDIO_VOICE_STATUS_IOCTL
+    };
+    for (unsigned i = 0; i < sizeof(ioctls) / sizeof(ioctls[0]); i++) {
+        for (unsigned j = i + 1u; j < sizeof(ioctls) / sizeof(ioctls[0]); j++) {
+            assert(ioctls[i] != ioctls[j]);
+        }
+    }
+
+    /* 3. Backend-only GRAPH_OPEN packets (no media FE 0x4001/0x4003) */
+    da_u8 pkt[400];
+    da_u32 len = DadaArBuildGraphOpenPlayBackend(pkt, sizeof(pkt), 0x101u);
+    assert(len > 40u && len <= sizeof(pkt));
+    assert(rd_u32(pkt + 20) == DADA_APM_CMD_GRAPH_OPEN);
+    assert(rd_u32(pkt + 36) == len - 40u);
+    /* First parameter is SG_CFG (0x08001001) with num_sub_graphs = 1, sg_id = 0x4002 */
+    assert(rd_u32(pkt + 40) == 1u);
+    assert(rd_u32(pkt + 44) == 0x08001001u);
+    assert(rd_u32(pkt + 56) == 1u);
+    assert(rd_u32(pkt + 60) == DADA_SG_PLAY_DEVICE);
+
+    len = DadaArBuildGraphOpenCapBackend(pkt, sizeof(pkt), 0x102u);
+    assert(len > 40u && len <= sizeof(pkt));
+    assert(rd_u32(pkt + 20) == DADA_APM_CMD_GRAPH_OPEN);
+    assert(rd_u32(pkt + 56) == 1u);
+    assert(rd_u32(pkt + 60) == DADA_SG_CAP_DEVICE);
+
+    /* 4. VSID inline SET_CFG exact byte match to voice-graph.py parameter(4, 0x080011bc, pack('<I', vsid)) */
+    len = DadaArBuildVoiceVsidCfg(pkt, sizeof(pkt), 0x103u, DADA_VOICE_VSID_SIM1);
+    assert(len == 64u);
+    assert(rd_u32(pkt + 20) == DADA_APM_CMD_SET_CFG);
+    assert(rd_u32(pkt + 36) == 24u);
+    assert(rd_u32(pkt + 40) == 4u);
+    assert(rd_u32(pkt + 44) == 0x080011BCu);
+    assert(rd_u32(pkt + 48) == 4u);
+    assert(rd_u32(pkt + 56) == DADA_VOICE_VSID_SIM1);
+    assert(rd_u32(pkt + 60) == 0u);
+
+    /* 5. VCPM runtime SET_CFG exact byte match to voice-graph.py vcpm_runtime(0x11c05000, 3) */
+    len = DadaArBuildVoiceVcpmRuntimeCfg(pkt, sizeof(pkt), 0x104u, DADA_VOICE_VSID_SIM1, 3u);
+    assert(len == 112u);
+    assert(rd_u32(pkt + 36) == 72u);
+    assert(rd_u32(pkt + 40) == 4u && rd_u32(pkt + 44) == 0x08001310u && rd_u32(pkt + 48) == 8u);
+    assert(rd_u32(pkt + 56) == DADA_VOICE_VSID_SIM1 && rd_u32(pkt + 60) == 1u);
+    assert(rd_u32(pkt + 64) == 4u && rd_u32(pkt + 68) == 0x0800116Bu && rd_u32(pkt + 72) == 32u);
+    assert(rd_u32(pkt + 80) == DADA_VOICE_VSID_SIM1 && rd_u32(pkt + 84) == 3u);
+    assert(rd_u32(pkt + 88) == 0x08001166u && rd_u32(pkt + 92) == 3u);
+    assert(rd_u32(pkt + 96) == 0x080011B6u && rd_u32(pkt + 100) == 0u);
+    assert(rd_u32(pkt + 104) == 0x08001167u && rd_u32(pkt + 108) == 0u);
+
+    /* 6. TX VOL_CTRL MASTER_MUTE (3 instances: 0x41aa, 0x455e, 0x41a7) */
+    const da_u32 tx_vols[3] = { 0x41AAu, 0x455Eu, 0x41A7u };
+    len = DadaArBuildVoiceMicMuteCfg(pkt, sizeof(pkt), 0x105u, tx_vols, 3u, 1u);
+    assert(len == 40u + 72u);
+    assert(rd_u32(pkt + 36) == 72u);
+    for (da_u32 i = 0; i < 3u; i++) {
+        da_u32 off = 40u + i * 24u;
+        assert(rd_u32(pkt + off + 0u) == tx_vols[i]);
+        assert(rd_u32(pkt + off + 4u) == 0x08001036u);
+        assert(rd_u32(pkt + off + 8u) == 4u);
+        assert(rd_u32(pkt + off + 16u) == 1u);
+        assert(rd_u32(pkt + off + 20u) == 0u);
+    }
+
+    /* 7. OOB REGISTER_SHARED_CFG / DEREGISTER_SHARED_CFG packet layout */
+    len = DadaArBuildOobCmdPacket(
+        pkt, DADA_GPR_PORT_PRIV_APM, DADA_GPR_PORT_APM, 0x106u,
+        DADA_APM_CMD_REGISTER_SHARED_CFG, 0x180024000ULL, 0x20000001u, 85976u
+    );
+    assert(len == 40u);
+    assert(rd_u32(pkt + 20) == DADA_APM_CMD_REGISTER_SHARED_CFG);
+    assert(rd_u32(pkt + 24) == 0x80024000u);
+    assert(rd_u32(pkt + 28) == 0x00000001u);
+    assert(rd_u32(pkt + 32) == 0x20000001u);
+    assert(rd_u32(pkt + 36) == 85976u);
+}
+
 int main(void) {
     test_tlmm_egpio_and_cs35l43();
     test_audioreach_packets();
     test_wcd9395_adc1_oscillation_guard_and_volume();
-    puts("Dada audio host unit tests passed: eGPIO/CS35L43 safe gain, AudioReach packets, WCD9395 ADC1 guard, and PCM16 scaling");
+    test_voice_graph_packets_and_abi();
+    puts("Dada audio host unit tests passed: eGPIO/CS35L43 safe gain, AudioReach packets, WCD9395 ADC1 guard, PCM16 scaling, and Voice graph ABI");
     return 0;
 }

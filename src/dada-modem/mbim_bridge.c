@@ -788,6 +788,8 @@ static void handle_voice_indication_packet(DADA_MBIM_BRIDGE *b, const dm_u8 *dat
     }
     mb_log(b, lb.Buf);
 
+    DadaVoiceAudioSyncCalls(&b->VoiceAudio, &calls, slot);
+
     if (b->PhoneIpc.Started) {
         static char jbuf[2048];
         dm_u32 jlen = DadaPhoneFormatCallEvent(jbuf, sizeof(jbuf), slot, calls.Calls, calls.Count);
@@ -850,7 +852,9 @@ static void ensure_voice_initialized(DADA_MBIM_BRIDGE *b) {
         if (DadaVoiceDecodeAllCallStatus(resp, rlen, &calls) && calls.QmiResult == 0u) {
             EnterCriticalSection(&b->StateLock);
             b->CurrentCalls = calls;
+            dm_u32 slot = b->State.ActiveSlot < 2u ? b->State.ActiveSlot : 0u;
             LeaveCriticalSection(&b->StateLock);
+            DadaVoiceAudioSyncCalls(&b->VoiceAudio, &calls, slot);
         }
     }
 
@@ -1357,10 +1361,15 @@ static dm_u32 phone_ipc_on_req(void *ctx, const DADA_PHONE_REQ *req, char *resp_
     }
 
     if (req->Cmd == DADA_PHONE_CMD_SET_AUDIO) {
+        char route_copy[16];
+        dm_u8 mute_copy = 0u;
         EnterCriticalSection(&b->StateLock);
         if (req->Route[0]) mb_strcpy(b->AudioRoute, sizeof(b->AudioRoute), req->Route);
         if (req->HasMute) b->AudioMute = req->Mute ? 1u : 0u;
+        mb_strcpy(route_copy, sizeof(route_copy), b->AudioRoute);
+        mute_copy = b->AudioMute;
         LeaveCriticalSection(&b->StateLock);
+        DadaVoiceAudioSetControl(&b->VoiceAudio, route_copy, mute_copy);
         broadcast_phone_state(b);
         return DadaPhoneFormatResp(resp_out, resp_cap, req->Id, 1, NULL, 0u, 0u, 0u);
     }
@@ -1492,7 +1501,9 @@ static dm_u32 phone_ipc_on_req(void *ctx, const DADA_PHONE_REQ *req, char *resp_
             if (DadaVoiceDecodeAllCallStatus(qresp, rlen, &calls) && calls.QmiResult == 0u) {
                 EnterCriticalSection(&b->StateLock);
                 b->CurrentCalls = calls;
+                dm_u32 rslot = b->State.ActiveSlot < 2u ? b->State.ActiveSlot : 0u;
                 LeaveCriticalSection(&b->StateLock);
+                DadaVoiceAudioSyncCalls(&b->VoiceAudio, &calls, rslot);
                 ok = 1;
             }
         }
@@ -1765,6 +1776,7 @@ int DadaMbimBridgeStart(DADA_MBIM_BRIDGE *b, HANDLE modem_dev, HANDLE stop_event
     b->VoiceRxEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
     InitializeCriticalSection(&b->StateLock);
     b->Started = 1;
+    (void)DadaVoiceAudioStart(&b->VoiceAudio, stop_event, log_fn);
     (void)DadaPhoneIpcStart(&b->PhoneIpc, stop_event, phone_ipc_on_req, b, log_fn);
     b->Thread = CreateThread(NULL, 0, mbim_thread_fn, b, 0, NULL);
     return b->Thread != NULL ? 1 : 0;
@@ -1774,6 +1786,7 @@ void DadaMbimBridgeStop(DADA_MBIM_BRIDGE *b) {
     if (!b || !b->Started) return;
     b->Started = 0;
     DadaPhoneIpcStop(&b->PhoneIpc);
+    DadaVoiceAudioStop(&b->VoiceAudio);
     if (b->QrtrRxEvent) SetEvent(b->QrtrRxEvent);
     if (b->WmsRxEvent) SetEvent(b->WmsRxEvent);
     if (b->VoiceRxEvent) SetEvent(b->VoiceRxEvent);

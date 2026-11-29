@@ -673,6 +673,81 @@ static NTSTATUS DispatchDiagOrPortCls(PDEVICE_OBJECT dev_obj, PIRP irp) {
             info = sizeof(DADA_AUDIO_SNAPSHOT);
             st = STATUS_SUCCESS;
         }
+    } else if (sp->MajorFunction == IRP_MJ_DEVICE_CONTROL &&
+               sp->Parameters.DeviceIoControl.IoControlCode == DADA_AUDIO_VOICE_START_IOCTL) {
+        ULONG in_len = sp->Parameters.DeviceIoControl.InputBufferLength;
+        ULONG out_len = sp->Parameters.DeviceIoControl.OutputBufferLength;
+        if (out_len < sizeof(DADA_AUDIO_VOICE_REPLY)) {
+            st = STATUS_BUFFER_TOO_SMALL;
+        } else if (in_len <= sizeof(DADA_AUDIO_VOICE_START_REQ) || !irp->AssociatedIrp.SystemBuffer || !gActiveDev) {
+            st = STATUS_INVALID_PARAMETER;
+        } else {
+            const auto *req = static_cast<const DADA_AUDIO_VOICE_START_REQ *>(irp->AssociatedIrp.SystemBuffer);
+            const UCHAR *payload = static_cast<const UCHAR *>(irp->AssociatedIrp.SystemBuffer) + sizeof(*req);
+            DADA_AUDIO_VOICE_REPLY rep;
+            RtlZeroMemory(&rep, sizeof(rep));
+            NTSTATUS vst = DadaAudioVoiceStart(gActiveDev, req, payload, in_len - sizeof(*req), &rep);
+            if (rep.Size == 0u) {
+                rep.Size = sizeof(rep);
+                rep.Version = DADA_AUDIO_VOICE_ABI_VERSION;
+                rep.Status = static_cast<da_i32>(vst);
+            }
+            RtlCopyMemory(irp->AssociatedIrp.SystemBuffer, &rep, sizeof(rep));
+            info = sizeof(rep);
+            st = STATUS_SUCCESS;
+        }
+    } else if (sp->MajorFunction == IRP_MJ_DEVICE_CONTROL &&
+               sp->Parameters.DeviceIoControl.IoControlCode == DADA_AUDIO_VOICE_CONTROL_IOCTL) {
+        ULONG in_len = sp->Parameters.DeviceIoControl.InputBufferLength;
+        ULONG out_len = sp->Parameters.DeviceIoControl.OutputBufferLength;
+        if (out_len < sizeof(DADA_AUDIO_VOICE_REPLY)) {
+            st = STATUS_BUFFER_TOO_SMALL;
+        } else if (in_len < sizeof(DADA_AUDIO_VOICE_CONTROL_REQ) || !irp->AssociatedIrp.SystemBuffer || !gActiveDev) {
+            st = STATUS_INVALID_PARAMETER;
+        } else {
+            DADA_AUDIO_VOICE_CONTROL_REQ req =
+                *static_cast<const DADA_AUDIO_VOICE_CONTROL_REQ *>(irp->AssociatedIrp.SystemBuffer);
+            DADA_AUDIO_VOICE_REPLY rep;
+            RtlZeroMemory(&rep, sizeof(rep));
+            NTSTATUS vst = DadaAudioVoiceControl(gActiveDev, &req, &rep);
+            if (rep.Size == 0u) {
+                rep.Size = sizeof(rep);
+                rep.Version = DADA_AUDIO_VOICE_ABI_VERSION;
+                rep.Status = static_cast<da_i32>(vst);
+            }
+            RtlCopyMemory(irp->AssociatedIrp.SystemBuffer, &rep, sizeof(rep));
+            info = sizeof(rep);
+            st = STATUS_SUCCESS;
+        }
+    } else if (sp->MajorFunction == IRP_MJ_DEVICE_CONTROL &&
+               sp->Parameters.DeviceIoControl.IoControlCode == DADA_AUDIO_VOICE_STOP_IOCTL) {
+        ULONG out_len = sp->Parameters.DeviceIoControl.OutputBufferLength;
+        if (out_len < sizeof(DADA_AUDIO_VOICE_REPLY)) {
+            st = STATUS_BUFFER_TOO_SMALL;
+        } else if (!irp->AssociatedIrp.SystemBuffer || !gActiveDev) {
+            st = STATUS_INVALID_PARAMETER;
+        } else {
+            DADA_AUDIO_VOICE_REPLY rep;
+            RtlZeroMemory(&rep, sizeof(rep));
+            (VOID)DadaAudioVoiceStop(gActiveDev, &rep);
+            RtlCopyMemory(irp->AssociatedIrp.SystemBuffer, &rep, sizeof(rep));
+            info = sizeof(rep);
+            st = STATUS_SUCCESS;
+        }
+    } else if (sp->MajorFunction == IRP_MJ_DEVICE_CONTROL &&
+               sp->Parameters.DeviceIoControl.IoControlCode == DADA_AUDIO_VOICE_STATUS_IOCTL) {
+        ULONG out_len = sp->Parameters.DeviceIoControl.OutputBufferLength;
+        if (out_len < sizeof(DADA_AUDIO_VOICE_REPLY)) {
+            st = STATUS_BUFFER_TOO_SMALL;
+        } else if (!irp->AssociatedIrp.SystemBuffer) {
+            st = STATUS_INVALID_PARAMETER;
+        } else {
+            DADA_AUDIO_VOICE_REPLY rep;
+            DadaAudioVoiceGetStatus(gActiveDev, &rep);
+            RtlCopyMemory(irp->AssociatedIrp.SystemBuffer, &rep, sizeof(rep));
+            info = sizeof(rep);
+            st = STATUS_SUCCESS;
+        }
     }
     irp->IoStatus.Status = st;
     irp->IoStatus.Information = info;

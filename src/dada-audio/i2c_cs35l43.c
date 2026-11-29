@@ -647,6 +647,38 @@ fail:
     return status;
 }
 
+/* Live pop-free voice route switching while dual CS35L43 PLLs remain locked on MI2S BCLK:
+ *   - Earpiece (speaker=FALSE): Bottom (0x40) muted (0x400), Top (0x42) at -2.0 dB (-8 quarter-dB)
+ *   - Speaker  (speaker=TRUE):  Bottom (0x40) at 0.0 dB (0), Top (0x42) at -1.0 dB (-4 quarter-dB)
+ *   - RX muted (rx_muted=TRUE): both muted (0x400) */
+NTSTATUS DadaCs35l43SetVoiceRoute(PDADA_AUDIO_DEV dev, BOOLEAN speaker, BOOLEAN rx_muted) {
+    if (!dev) return STATUS_INVALID_PARAMETER;
+    KeWaitForSingleObject(&dev->I2cLock, Executive, KernelMode, FALSE, NULL);
+    if (!dev->AmpsActive || !dev->Se) {
+        KeReleaseMutex(&dev->I2cLock, FALSE);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    const da_i32 qdb[2] = {
+        (rx_muted || !speaker) ? -500 : 0,
+        rx_muted ? -500 : (speaker ? -4 : -8)
+    };
+    NTSTATUS status = STATUS_SUCCESS;
+    for (ULONG i = 0; i < 2u; i++) {
+        ULONG cur_ctrl = 0u;
+        NTSTATUS st = Cs35l43ReadLocked(dev, kAmpAddrs[i], CS35L43_REG_AMP_CTRL, &cur_ctrl);
+        if (!NT_SUCCESS(st)) {
+            status = st;
+            continue;
+        }
+        st = Cs35l43WriteLocked(dev, kAmpAddrs[i], CS35L43_REG_AMP_CTRL,
+                                DadaCs35l43EncodeAmpCtrl(cur_ctrl, qdb[i]));
+        if (!NT_SUCCESS(st)) status = st;
+    }
+    KeReleaseMutex(&dev->I2cLock, FALSE);
+    return status;
+}
+
 /* Mute CS35L43 BEFORE stopping AudioReach I2S graph or releasing BCLK to prevent pop/fault latch. */
 VOID DadaCs35l43MuteStream(PDADA_AUDIO_DEV dev) {
     KeWaitForSingleObject(&dev->I2cLock, Executive, KernelMode, FALSE, NULL);
