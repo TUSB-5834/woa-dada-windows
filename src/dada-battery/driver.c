@@ -66,6 +66,7 @@ static void sample(CTX *c)
     s.samples = old.samples + 1; c->sample = s; c->sampled = KeQueryInterruptTime() / 10000;
     KeReleaseSpinLock(&c->lock, irql);
     if (c->battery && (s.valid != old.valid || s.soc != old.soc || s.current_ma != old.current_ma ||
+                       s.voltage_mv != old.voltage_mv || s.remaining_mah != old.remaining_mah ||
                        s.flags != old.flags)) BatteryClassStatusNotify(c->battery);
 }
 static NTSTATUS tag(PVOID context, PULONG value)
@@ -79,34 +80,39 @@ static NTSTATUS query_status(PVOID context, ULONG value, PBATTERY_STATUS status)
     if ((s.flags & (1u << 5)) && !(status->PowerState & BATTERY_DISCHARGING))
         status->PowerState |= BATTERY_POWER_ON_LINE;
     if (s.soc <= 5) status->PowerState |= BATTERY_CRITICAL;
-    status->Capacity = s.remaining_mah > s.full_mah ? s.full_mah : s.remaining_mah;
+    uint32_t cap_mah = s.remaining_mah > s.full_mah ? s.full_mah : s.remaining_mah;
+    status->Capacity = DbMahToMwh(cap_mah);
     status->Voltage = s.voltage_mv;
-    /* Relative capacity is mAh; signed relative units/hour are mA. */
-    status->Rate = s.current_ma;
+    /* Report true mWh capacity and signed mW power rate per WDK BatteryClass contract. */
+    status->Rate = DbSignedRateMw(s.current_ma, s.voltage_mv);
     return STATUS_SUCCESS;
 }
 static NTSTATUS query_info(PVOID context, ULONG value, BATTERY_QUERY_INFORMATION_LEVEL level,
                           LONG rate, PVOID buffer, ULONG size, PULONG returned)
 {
-    DB_SAMPLE s; cached(context, &s); *returned = 0; UNREFERENCED_PARAMETER(rate);
+    DB_SAMPLE s; cached(context, &s); *returned = 0;
     if (value != 1 || !s.valid) return STATUS_NO_SUCH_DEVICE;
     if (level == BatteryInformation) {
         if (size < sizeof(BATTERY_INFORMATION)) return STATUS_BUFFER_TOO_SMALL;
         PBATTERY_INFORMATION b = buffer; RtlZeroMemory(b, sizeof(*b));
-        b->Capabilities = BATTERY_SYSTEM_BATTERY | BATTERY_CAPACITY_RELATIVE;
+        b->Capabilities = BATTERY_SYSTEM_BATTERY;
         b->Technology = 1; RtlCopyMemory(b->Chemistry, "LION", 4);
-        b->DesignedCapacity = s.design_mah; b->FullChargedCapacity = s.full_mah;
-        b->DefaultAlert1 = s.full_mah / 10; b->DefaultAlert2 = s.full_mah / 20;
+        b->DesignedCapacity = DbMahToMwh(s.design_mah);
+        b->FullChargedCapacity = DbMahToMwh(s.full_mah);
+        b->DefaultAlert1 = b->FullChargedCapacity / 10;
+        b->DefaultAlert2 = b->FullChargedCapacity / 20;
         b->CycleCount = s.cycles; *returned = sizeof(*b); return STATUS_SUCCESS;
     }
     if (level == BatteryTemperature || level == BatteryEstimatedTime) {
         if (size < sizeof(ULONG)) return STATUS_BUFFER_TOO_SMALL;
-        *(PULONG)buffer = level == BatteryTemperature ? s.temp_dk : BATTERY_UNKNOWN_TIME;
+        uint32_t cap_mah = s.remaining_mah > s.full_mah ? s.full_mah : s.remaining_mah;
+        uint32_t est = DbEstimatedSeconds(DbMahToMwh(cap_mah), DbSignedRateMw(s.current_ma, s.voltage_mv), rate);
+        *(PULONG)buffer = level == BatteryTemperature ? s.temp_dk : est;
         *returned = sizeof(ULONG); return STATUS_SUCCESS;
     }
     if (level == BatteryGranularityInformation) {
         if (size < sizeof(BATTERY_REPORTING_SCALE)) return STATUS_BUFFER_TOO_SMALL;
-        PBATTERY_REPORTING_SCALE scale = buffer; scale->Granularity = 1; scale->Capacity = s.full_mah;
+        PBATTERY_REPORTING_SCALE scale = buffer; scale->Granularity = 1; scale->Capacity = DbMahToMwh(s.full_mah);
         *returned = sizeof(*scale); return STATUS_SUCCESS;
     }
     PCWSTR text = level == BatteryDeviceName ? L"Xiaomi 15 Battery" :
@@ -234,11 +240,11 @@ NTSTATUS Release(WDFDEVICE device, WDFCMRESLIST list)
 }
 NTSTATUS Start(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
 { UNREFERENCED_PARAMETER(previous); CTX *c = Context(device); c->active = TRUE; sample(c);
-  WdfTimerStart(c->timer, WDF_REL_TIMEOUT_IN_MS(5000)); return STATUS_SUCCESS; }
+  WdfTimerStart(c->timer, WDF_REL_TIMEOUT_IN_MS(DB_POLL_MS)); return STATUS_SUCCESS; }
 NTSTATUS Stop(WDFDEVICE device, WDF_POWER_DEVICE_STATE next)
 { UNREFERENCED_PARAMETER(next); CTX *c = Context(device); c->active = FALSE; WdfTimerStop(c->timer, TRUE); return STATUS_SUCCESS; }
 VOID Poll(WDFTIMER timer)
-{ CTX *c = Context(WdfTimerGetParentObject(timer)); sample(c); if (c->active) WdfTimerStart(timer, WDF_REL_TIMEOUT_IN_MS(5000)); }
+{ CTX *c = Context(WdfTimerGetParentObject(timer)); sample(c); if (c->active) WdfTimerStart(timer, WDF_REL_TIMEOUT_IN_MS(DB_POLL_MS)); }
 VOID CleanupDevice(WDFOBJECT object)
 {
     CTX *c = Context(object);

@@ -12,6 +12,28 @@
 #define DB_SE_SIZE 0x4000u
 #define DB_ADDRESS 0x55u
 #define DB_IOCTL 0x00226040u
+#define DB_NOMINAL_MV 3870u
+#define DB_POLL_MS 2000u
+#define DB_UNKNOWN_TIME 0xffffffffu
+
+static inline uint32_t DbMahToMwh(uint32_t mah)
+{
+    return (uint32_t)(((uint64_t)mah * DB_NOMINAL_MV + 500u) / 1000u);
+}
+
+static inline int32_t DbSignedRateMw(int32_t current_ma, uint32_t voltage_mv)
+{
+    int64_t uv_ma = (int64_t)current_ma * (int64_t)voltage_mv;
+    return (int32_t)(uv_ma >= 0 ? (uv_ma + 500) / 1000 : (uv_ma - 500) / 1000);
+}
+
+static inline uint32_t DbEstimatedSeconds(uint32_t remaining_mwh, int32_t rate_mw, int32_t at_rate_mw)
+{
+    int32_t drain = at_rate_mw < 0 ? -at_rate_mw : (at_rate_mw == 0 && rate_mw < -50 ? -rate_mw : 0);
+    if (drain <= 0) return DB_UNKNOWN_TIME;
+    uint64_t secs = (uint64_t)remaining_mwh * 3600ull / (uint32_t)drain;
+    return secs >= DB_UNKNOWN_TIME ? DB_UNKNOWN_TIME : (uint32_t)secs;
+}
 
 typedef struct {
     void *cookie;
