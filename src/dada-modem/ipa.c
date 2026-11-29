@@ -849,21 +849,21 @@ static ULONG IpaPollChannelRx(IPA_GSI_CHAN *c, PUCHAR pool_virt, ULONGLONG pool_
 
 static ULONG IpaPollModemTxCompletions(VOID) {
     IPA_GSI_CHAN *c = &gIpa.ChModemTx;
-    ULONG rp = IpaRd32(gIpa.Gsi, GSI_REG_EV_CNTXT_4(c->EvId));
-    ULONG hw_idx = (rp - (ULONG)c->EvPhys) / IPA_RING_ELEM_SIZE;
-    if (hw_idx >= IPA_RING_COUNT || hw_idx == (c->EvIdx % IPA_RING_COUNT)) return 0u;
-
     ULONG done = 0u;
     KIRQL irql;
     KeAcquireSpinLock(&gIpa.TxLock, &irql);
+    ULONG rp = IpaRd32(gIpa.Gsi, GSI_REG_EV_CNTXT_4(c->EvId));
+    ULONG hw_idx = (rp - (ULONG)c->EvPhys) / IPA_RING_ELEM_SIZE;
     ULONG idx = c->EvIdx % IPA_RING_COUNT;
-    while (idx != hw_idx) {
-        gIpa.TxCompleted++;
-        if (gIpa.ModemTxInFlight > 0u) gIpa.ModemTxInFlight--;
-        done++;
-        idx = (idx + 1u) % IPA_RING_COUNT;
+    if (hw_idx < IPA_RING_COUNT && hw_idx != idx) {
+        while (idx != hw_idx) {
+            gIpa.TxCompleted++;
+            if (gIpa.ModemTxInFlight > 0u) gIpa.ModemTxInFlight--;
+            done++;
+            idx = (idx + 1u) % IPA_RING_COUNT;
+        }
+        GsiEvDoorbell(c, hw_idx);
     }
-    GsiEvDoorbell(c, hw_idx);
     KeReleaseSpinLock(&gIpa.TxLock, irql);
     return done;
 }

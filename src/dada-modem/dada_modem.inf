@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=11/29/2026,26.11.29.30
+DriverVer=11/29/2026,26.11.29.31
 CatalogFile=dada_modem.cat
 PnpLockdown=1
 
@@ -40,9 +40,13 @@ ServiceBinary=%13%\dada_modem.sys
 [ModemDaemonService]
 DisplayName=%DaemonServiceName%
 ServiceType=16
-StartType=3
+StartType=2
 ErrorControl=1
 ServiceBinary=%13%\dada_modem_service.exe
+AddReg=ModemDaemonService_Reg
+
+[ModemDaemonService_Reg]
+HKR,,DelayedAutoStart,0x00010001,1
 
 [DadaModem.NT.Wdf]
 KmdfService=dada_modem,ModemWdf
