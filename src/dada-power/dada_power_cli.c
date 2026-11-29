@@ -133,7 +133,7 @@ static void print_status(HANDLE hp) {
     ps(" eUSB2_host="); pu32(s.Eusb2HostApplied);
     ps(" e8=0x"); px8((uint8_t)s.Eusb2ForceEnE8); ps(" ed=0x"); px8((uint8_t)s.Eusb2ForceValED); ps("\n");
     ps("  QMP: ok="); pu32(s.QmpAccessible); ps(" mode00="); px32(s.QmpModeCtrl00);
-    ps(" rst10="); px32(s.QmpResetOvrd10); ps(" typec1C="); px32(s.QmpTypecCtrl1C);
+    ps(" rst1C="); px32(s.QmpResetOvrd10); ps(" typec10="); px32(s.QmpTypecCtrl1C);
     ps(" pcs="); px32(s.QmpPcsStatus); ps(" actOrient="); pu32(s.ActiveOrient); ps("\n");
     ps("  PORTSC1="); px32(s.XhciPortSc1); ps(" PORTSC2="); px32(s.XhciPortSc2); ps("\n");
 
@@ -218,6 +218,52 @@ static void run_scanpd(HANDLE hp) {
     }
 }
 
+static void run_dp_op(HANDLE hp, uint32_t op, uint32_t rev_cc2, uint32_t lanes) {
+    DADA_POWER_DP_REQ req = { DADA_POWER_ABI_VERSION, op, rev_cc2, lanes };
+    DADA_POWER_DP_REP rep;
+    DWORD got = 0;
+    memset(&rep, 0, sizeof(rep));
+    if (!DeviceIoControl(hp, DADA_POWER_DP_IOCTL, &req, sizeof(req), &rep, sizeof(rep), &got, NULL)) {
+        ps("ERROR: DADA_POWER_DP_IOCTL failed, err="); pu32(GetLastError()); ps("\n");
+        return;
+    }
+    ps("\n=== DISPLAYPORT STAGE 1 (op="); pu32(rep.Op); ps(" ok="); pu32(rep.Ok); ps(") ===\n");
+    ps("  WCD939x@0e(I2C3): present="); pu32(rep.WcdPresent);
+    ps(" rstGpio152="); pu32(rep.WcdResetGpioHigh);
+    ps(" swEn403=0x"); px8(rep.WcdSwEnable403);
+    ps(" swSel404=0x"); px8(rep.WcdSwSelect404);
+    ps(" cntl419=0x"); px8(rep.WcdUsbSsCntl419);
+    ps(" auxCtl081=0x"); px8(rep.WcdDispAuxpCtl081); ps("\n");
+    if (rep.Op == DADA_DP_OP_SELFTEST_SBU) {
+        ps("  SBU_SELFTEST: cc1(403:404)="); px32(rep.SbuTestCc1);
+        ps(" cc2(403:404)="); px32(rep.SbuTestCc2); ps("\n");
+    }
+    ps("  DOMAINS: disp="); pu32(rep.DispDomainOn); ps(" usbPhy="); pu32(rep.UsbPhyDomainOn);
+    ps(" gccU30="); px32(rep.GccUsb30Gdscr); ps(" gccPhy="); px32(rep.GccUsb3PhyGdscr);
+    ps(" mdssGdsc="); px32(rep.DispccMdssGdscr); ps("\n");
+    ps("  DISPCC: ahb="); px32(rep.DispccAhbCbcr); ps(" aux="); px32(rep.DispccAuxCbcr);
+    ps(" link="); px32(rep.DispccLinkCbcr); ps(" pix0="); px32(rep.DispccPixelCbcr); ps("\n");
+    ps("  MDSS_DP: hwVer="); px32(rep.DpHwVersion);
+    ps(" auxSt="); px32(rep.DpAuxStatus); ps(" hpdSt="); px32(rep.DpHpdIntStatus); ps("\n");
+    ps("  QMP_DP: comMode="); px32(rep.QmpComMode00);
+    ps(" phyRev="); px32(rep.QmpDpPhyRev); ps(" phySt="); px32(rep.QmpDpPhyStatus); ps("\n");
+    if (rep.Op == DADA_DP_OP_SELFTEST_PLL || rep.Op == DADA_DP_OP_ENABLE_TPG) {
+        ps("  PLL_LOCK: mask="); px32(rep.PllLockMask);
+        ps(" RBR(cr="); px32(rep.PllCReady[0]); ps(",cmn="); px32(rep.PllCmnStatus[0]); ps(",phy="); px32(rep.PllPhyStatus[0]); ps(")");
+        if (rep.Op == DADA_DP_OP_SELFTEST_PLL) {
+            ps("\n            HBR(cr="); px32(rep.PllCReady[1]); ps(",cmn="); px32(rep.PllCmnStatus[1]); ps(",phy="); px32(rep.PllPhyStatus[1]); ps(")");
+            ps("\n            HBR2(cr="); px32(rep.PllCReady[2]); ps(",cmn="); px32(rep.PllCmnStatus[2]); ps(",phy="); px32(rep.PllPhyStatus[2]); ps(")");
+        }
+        ps("\n");
+    }
+    if (rep.Op == DADA_DP_OP_ENABLE_TPG) {
+        ps("  SINK: dpcd="); pu32(rep.DpcdValid); ps(" maxRate="); pu32(rep.DpcdMaxRateMbps);
+        ps(" maxLanes="); pu32(rep.DpcdMaxLanes);
+        ps(" edid="); pu32(rep.EdidValid); ps(" "); pu32(rep.EdidWidth); ps("x"); pu32(rep.EdidHeight);
+        ps(" pclk="); pu32(rep.EdidPclkKhz); ps("kHz LT(cr="); pu32(rep.LtCrDone); ps(",eq="); pu32(rep.LtEqDone); ps(")\n");
+    }
+}
+
 static void send_ctrl(HANDLE hp, uint32_t cmd, uint32_t val, const char *msg) {
     DADA_POWER_CTRL_REQ req = { DADA_POWER_ABI_VERSION, cmd, val, 0u };
     DWORD got = 0;
@@ -251,7 +297,17 @@ void mainCRTStartup(void) {
 
     print_status(hp);
 
-    if (cmd_contains("probe")) {
+    if (cmd_contains("dpprobe")) {
+        run_dp_op(hp, DADA_DP_OP_PROBE, 0u, 2u);
+    } else if (cmd_contains("dppll")) {
+        run_dp_op(hp, DADA_DP_OP_SELFTEST_PLL, 0u, 2u);
+    } else if (cmd_contains("dpsbu")) {
+        run_dp_op(hp, DADA_DP_OP_SELFTEST_SBU, 0u, 2u);
+    } else if (cmd_contains("dptpg")) {
+        run_dp_op(hp, DADA_DP_OP_ENABLE_TPG, cmd_contains("cc2") ? 1u : 0u, cmd_contains("4lane") ? 4u : 2u);
+    } else if (cmd_contains("dpoff")) {
+        run_dp_op(hp, DADA_DP_OP_DISABLE, 0u, 2u);
+    } else if (cmd_contains("probe")) {
         print_probe(hp, cmd_contains("wake") ? DADA_PROBE_FLAG_WAKE_SC8585 : 0u);
     }
     if (cmd_contains("scanpd")) {

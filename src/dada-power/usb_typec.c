@@ -35,11 +35,11 @@
 #define SW_SESSVLD_SEL          (1u << 28)
 #define LANE0_PWR_PRESENT       (1u << 24)
 
-/* QMP USB3/DP Combo PHY DP_COM & PCS offsets (live.dts L26074) */
+/* QMP USB3/DP Combo PHY DP_COM & PCS offsets (phy-qcom-qmp-dp-com-v3.h + live.dts L26074) */
 #define QMP_DP_COM_PHY_MODE_CTRL    0x0000u
 #define QMP_DP_COM_POWER_DOWN_CTRL  0x0008u
-#define QMP_DP_COM_RESET_OVRD_CTRL  0x0010u
-#define QMP_DP_COM_TYPEC_CTRL       0x001Cu
+#define QMP_DP_COM_TYPEC_CTRL       0x0010u
+#define QMP_DP_COM_RESET_OVRD_CTRL  0x001Cu
 #define QMP_PCS_SW_RESET            0x1E00u
 #define QMP_PCS_POWER_DOWN_CTRL     0x1E14u
 #define QMP_PCS_START_CTRL          0x1E40u
@@ -214,13 +214,13 @@ static VOID apply_qmp_orientation(DP_TYPEC_HW *hw, dp_u32 orient) {
     }
 
     /* Follow phy-qcom-qmp-combo.c orientation switch sequence safely:
-     * hold USB3 PCS reset via RESET_OVRD_CTRL, flip TYPEC_CTRL, ensure USB3_MODE, release reset. */
-    dp_u32 ovrd = rd32(hw->Qmp, QMP_DP_COM_RESET_OVRD_CTRL);
+     * hold USB3 PCS reset via RESET_OVRD_CTRL (0x1C), flip TYPEC_CTRL (0x10), ensure USB3_MODE, release reset. */
+    dp_u32 ovrd = rd32(hw->Qmp, QMP_DP_COM_RESET_OVRD_CTRL) & 0xFFu;
     wr32(hw->Qmp, QMP_DP_COM_RESET_OVRD_CTRL, ovrd | QMP_SW_USB3PHY_RESET_MUX | QMP_SW_USB3PHY_RESET);
     wr32(hw->Qmp, QMP_DP_COM_POWER_DOWN_CTRL, 0x01u);
-    wr32(hw->Qmp, QMP_DP_COM_TYPEC_CTRL, (cur_ctrl & ~0x03u) | target_ctrl);
+    wr32(hw->Qmp, QMP_DP_COM_TYPEC_CTRL, ((cur_ctrl & 0xFFu) & ~0x03u) | target_ctrl);
     if ((cur_mode & QMP_MODE_USB3) == 0u) {
-        wr32(hw->Qmp, QMP_DP_COM_PHY_MODE_CTRL, cur_mode | QMP_MODE_USB3);
+        wr32(hw->Qmp, QMP_DP_COM_PHY_MODE_CTRL, (cur_mode & 0xFFu) | QMP_MODE_USB3);
     }
     KeStallExecutionProcessor(50u);
     wr32(hw->Qmp, QMP_DP_COM_RESET_OVRD_CTRL, ovrd & ~(QMP_SW_USB3PHY_RESET_MUX | QMP_SW_USB3PHY_RESET));
