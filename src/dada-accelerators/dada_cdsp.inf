@@ -1,0 +1,51 @@
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider=%Provider%
+DriverVer=11/29/2026,26.11.29.6
+CatalogFile=dada_cdsp.cat
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Dada,NTARM64.10.0...26100
+
+[Dada.NTARM64.10.0...26100]
+%Device%=Cdsp,ACPI\DADN8750
+%Device%=Cdsp,ROOT\DADACDSP
+
+[Cdsp.NT]
+CopyFiles=DriverFiles
+
+[Cdsp.NT.Services]
+AddService=dada_cdsp,0x00000002,CdspService
+
+[CdspService]
+DisplayName=%Device%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\dada_cdsp.sys
+
+[Cdsp.NT.Wdf]
+KmdfService=dada_cdsp,WdfSection
+
+[WdfSection]
+KmdfLibraryVersion=1.33
+
+[DestinationDirs]
+DriverFiles=13
+
+[DriverFiles]
+dada_cdsp.sys
+
+[SourceDisksNames]
+1=%Disk%,,,
+
+[SourceDisksFiles]
+dada_cdsp.sys=1
+
+[Strings]
+Provider="Dada WoA"
+Device="Xiaomi 15 Qualcomm CDSP FastRPC transport"
+Disk="Xiaomi 15 ARM64 CDSP driver"

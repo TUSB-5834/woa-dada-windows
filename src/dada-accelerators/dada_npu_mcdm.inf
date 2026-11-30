@@ -1,0 +1,43 @@
+[Version]
+Signature="$WINDOWS NT$"
+Class=ComputeAccelerator
+ClassGuid={F01A9D53-3FF6-48D2-9F97-C8A7004BE10C}
+Provider=%Provider%
+DriverVer=11/29/2026,26.11.29.6
+CatalogFile=dada_npu_mcdm.cat
+PnpLockdown=1
+[DestinationDirs]
+DriverCopy=13
+[SourceDisksNames]
+1=%Description%,,,
+[SourceDisksFiles]
+dada_npu_mcdm.sys=1
+[Manufacturer]
+%Provider%=Devices,NTarm64.10.0...26100
+[Devices.NTarm64.10.0...26100]
+%Description%=Install,ACPI\DADANPU
+%Description%=Install,ROOT\DADANPU
+[Install.NT]
+CopyFiles=DriverCopy
+AddReg=AdapterReg
+[DriverCopy]
+dada_npu_mcdm.sys
+[Install.NT.HW]
+AddReg=AdapterReg
+[AdapterReg]
+HKR,,DXCoreAttributes,0x00010000,"{D46140C4-ADD7-451B-9E56-06FE8C3B58ED}"
+HKR,,HardwareInformation.AdapterString,0x00000000,%Description%
+HKR,,HardwareInformation.ChipType,0x00000000,"Qualcomm Hexagon V79"
+HKR,,HardwareInformation.DacType,0x00000000,"Compute"
+[Install.NT.Services]
+AddService=dada_npu_mcdm,0x00000002,Service
+[Service]
+DisplayName=%Description%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\dada_npu_mcdm.sys
+Dependencies=dada_cdsp
+[Strings]
+Provider="Dada WoA"
+Description="Qualcomm Hexagon NPU (Xiaomi 15)"
