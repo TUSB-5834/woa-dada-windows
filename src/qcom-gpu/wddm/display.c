@@ -304,12 +304,17 @@ static NTSTATUS APIENTRY Commit(HANDLE adapter,const DXGKARG_COMMITVIDPN *p) {
     if(!hz)return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET_MODE;
     BOOLEAN traceFirst=InterlockedCompareExchange(&a->LoggedCommit,1,0)==0;
     if(traceFirst)DadaRenderRecord(DadaRenderCommitVidPn,(NTSTATUS)(0x00010000u|(hz&0xffffu)));
-    status=A830SetRate(a,hz);
+    if(a->PanelOn) {
+        status=A830SetRate(a,hz);
+    } else {
+        a->RefreshRate=hz;a->RefreshSynced=FALSE;status=STATUS_SUCCESS;
+    }
     if(traceFirst)DadaRenderRecord(DadaRenderCommitVidPn,status);
     if(NT_SUCCESS(status)) {
         a->ScanoutFormat=committedFormat;
         a->ScanoutPitch=committedStride;
         a->Visible=TRUE;
+        A830WakeDisplay(a);
     }
 #endif
     return status;
@@ -680,9 +685,10 @@ VOID A830DisplayDdi(DRIVER_INITIALIZATION_DATA *d) {
     d->DxgkDdiQueryVidPnHWCapability=HardwareCaps;d->DxgkDdiStopDeviceAndReleasePostDisplayOwnership=StopOwnership;
     d->DxgkDdiSystemDisplayEnable=SystemEnable;d->DxgkDdiSystemDisplayWrite=SystemWrite;
 #ifdef DADA_UNIFIED_GPU
-    d->DxgkDdiDisplayDetectControl=DisplayDetectControl;
-    d->DxgkDdiQueryConnectionChange=QueryConnectionChange;
-    d->DxgkDdiSetTimingsFromVidPn=SetTimingsFromVidPn;
+    /* Keep WDDM 2.9 (0xE003) on CommitVidPn + QueryChildStatus: registering the
+       partial WDDM 2.2 SetTimingsFromVidPn/DisplayDetectControl/QueryConnectionChange
+       subset without companion SetTargetGamma/GetPostCompositionCaps DDIs causes
+       Windows 11 26300 dxgkrnl to reject the target path (QDC_ALL_PATHS = 0). */
     d->DxgkDdiSetTargetAdjustedColorimetry2=AdjustedColorimetry2;
 #endif
 }
