@@ -60,8 +60,10 @@
 #define DP_PROP_BUS_CURR            0x20004u
 #define DP_PROP_USB_REAL_TYPE       0x2000cu
 
-/* MCA ADSP PD & Type-C property IDs (owner = 0x800a) — live-verified on Xiaomi 15 (dada) SM8750 ADSP!
- * Note: dada HyperOS ADSP shifts 0x2100c..0x21010 by +1 and 0x21011..0x21028 by +3 vs older Linux header. */
+/* MCA ADSP PD & Type-C property IDs (owner = 0x800a):
+ * Xiaomi 15 (dada) HyperOS ADSP exists in two layouts:
+ *   - Unshifted (stock Linux mca_adsp_glink enum): 0x2100c..0x21023 (PDOS=0x21011)
+ *   - Shifted (+1 on 0x2100c..0x21010, +3 on 0x21011..0x21028): PDOS=0x21014 */
 #define DP_PROP_PD_DATA_ROLE        0x2100du
 #define DP_PROP_PD_CURRENT_STATE    0x2100eu
 #define DP_PROP_PD_PDOS             0x21014u
@@ -75,6 +77,36 @@
 #define DP_PROP_PD_OTG_PLUGIN       0x21023u
 #define DP_PROP_PD_SNK_SRC_MODE     0x21025u
 #define DP_PROP_PD_CC_STATUS        0x21026u
+
+#define DP_PROP_PD_DATA_ROLE_U      0x2100cu
+#define DP_PROP_PD_CURRENT_STATE_U  0x2100du
+#define DP_PROP_PD_PDOS_U           0x21011u
+#define DP_PROP_PD_PPS_MAX_CUR_U    0x21013u
+#define DP_PROP_PD_TYPEC_MODE_U     0x21015u
+#define DP_PROP_PD_TYPEC_CC_ORIENT_U 0x21016u
+#define DP_PROP_PD_SELECT_PPS_PDO_U 0x21017u
+#define DP_PROP_PD_FIXED_PD_VOLT_U  0x21018u
+#define DP_PROP_PD_PPS_STATUS_U     0x21019u
+#define DP_PROP_PD_PPS_MAX_POWER_U  0x2101bu
+#define DP_PROP_PD_OTG_PLUGIN_U     0x21020u
+#define DP_PROP_PD_SNK_SRC_MODE_U   0x21022u
+#define DP_PROP_PD_CC_STATUS_U      0x21023u
+
+typedef struct {
+    dp_u32 DataRole;
+    dp_u32 CurrentState;
+    dp_u32 Pdos;
+    dp_u32 PpsMaxCur;
+    dp_u32 TypecMode;
+    dp_u32 TypecCcOrient;
+    dp_u32 SelectPpsPdo;
+    dp_u32 FixedPdVolt;
+    dp_u32 PpsStatus;
+    dp_u32 PpsMaxPower;
+    dp_u32 OtgPlugin;
+    dp_u32 SnkSrcMode;
+    dp_u32 CcStatus;
+} DP_PD_PROP_MAP;
 
 /* Async MCA notifications (owner = 0x800a, type = 2) */
 #define DP_NOTIFY_USB_TYPE          0u

@@ -79,6 +79,8 @@ typedef struct {
     BOOLEAN SyncDone;
     BOOLEAN PanEnSent;
     BOOLEAN UcsiInitDone;
+    BOOLEAN PdPropsDetected;
+    BOOLEAN PdPropsUnshifted;
     ULONG SyncErrors;
     ULONG AsyncRxCount;
     ULONG LastNotifyType;
@@ -111,6 +113,64 @@ void __security_init_cookie(void);
 __declspec(safebuffers) NTSTATUS DadaPowerEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path) {
     __security_init_cookie();
     return FxDriverEntry(driver, path);
+}
+
+static const DP_PD_PROP_MAP kPdMapShifted = {
+    DP_PROP_PD_DATA_ROLE,
+    DP_PROP_PD_CURRENT_STATE,
+    DP_PROP_PD_PDOS,
+    DP_PROP_PD_PPS_MAX_CUR,
+    DP_PROP_PD_TYPEC_MODE,
+    DP_PROP_PD_TYPEC_CC_ORIENT,
+    DP_PROP_PD_SELECT_PPS_PDO,
+    DP_PROP_PD_FIXED_PD_VOLT,
+    DP_PROP_PD_PPS_STATUS,
+    DP_PROP_PD_PPS_MAX_POWER,
+    DP_PROP_PD_OTG_PLUGIN,
+    DP_PROP_PD_SNK_SRC_MODE,
+    DP_PROP_PD_CC_STATUS
+};
+
+static const DP_PD_PROP_MAP kPdMapUnshifted = {
+    DP_PROP_PD_DATA_ROLE_U,
+    DP_PROP_PD_CURRENT_STATE_U,
+    DP_PROP_PD_PDOS_U,
+    DP_PROP_PD_PPS_MAX_CUR_U,
+    DP_PROP_PD_TYPEC_MODE_U,
+    DP_PROP_PD_TYPEC_CC_ORIENT_U,
+    DP_PROP_PD_SELECT_PPS_PDO_U,
+    DP_PROP_PD_FIXED_PD_VOLT_U,
+    DP_PROP_PD_PPS_STATUS_U,
+    DP_PROP_PD_PPS_MAX_POWER_U,
+    DP_PROP_PD_OTG_PLUGIN_U,
+    DP_PROP_PD_SNK_SRC_MODE_U,
+    DP_PROP_PD_CC_STATUS_U
+};
+
+static const DP_PD_PROP_MAP *get_pd_map(const DP_CONTEXT *c) {
+    return c->PdPropsUnshifted ? &kPdMapUnshifted : &kPdMapShifted;
+}
+
+static BOOLEAN parse_pdo_buf(const dp_u8 pdo_raw[DADA_PD_MAX_PDOS * 12u], DADA_PD_PDO out[DADA_PD_MAX_PDOS]) {
+    DADA_PD_PDO tmp[DADA_PD_MAX_PDOS];
+    BOOLEAN any_valid = FALSE;
+    RtlZeroMemory(tmp, sizeof(tmp));
+    for (unsigned i = 0; i < DADA_PD_MAX_PDOS; i++) {
+        const dp_u8 *p = pdo_raw + i * 12u;
+        dp_i32 mn = (dp_i32)((dp_u32)p[0] | ((dp_u32)p[1] << 8) | ((dp_u32)p[2] << 16) | ((dp_u32)p[3] << 24));
+        dp_i32 mx = (dp_i32)((dp_u32)p[4] | ((dp_u32)p[5] << 8) | ((dp_u32)p[6] << 16) | ((dp_u32)p[7] << 24));
+        dp_i32 ma = (dp_i32)((dp_u32)p[8] | ((dp_u32)p[9] << 8) | ((dp_u32)p[10] << 16) | ((dp_u32)p[11] << 24));
+        tmp[i].MinVoltMv = mn;
+        tmp[i].MaxVoltMv = mx;
+        tmp[i].MaxCurrMa = ma;
+        if (mx >= 5000 && mx <= 28000 && ma >= 500 && ma <= 10000 && mn >= 0 && mn <= mx) {
+            any_valid = TRUE;
+        }
+    }
+    if (any_valid) {
+        RtlCopyMemory(out, tmp, sizeof(tmp));
+    }
+    return any_valid;
 }
 
 static PUCHAR map_io(ULONGLONG phys, SIZE_T bytes, BOOLEAN ro) {
@@ -493,30 +553,49 @@ static VOID worker_tick(DP_CONTEXT *c, ULONG tick_no) {
             (void)DpPmicMcaReadI32(&c->Pmic, DP_PROP_OTG_GATE_EN_STAT, &s.OtgGateEnStat, on_pmic_notify, c);
             (void)DpPmicMcaReadI32(&c->Pmic, DP_PROP_WLS_CURR, &s.WlsCurrMa, on_pmic_notify, c);
 
-            (void)DpPmicMcaReadI32(&c->Pmic, DP_PROP_PD_DATA_ROLE, &s.PdDataRole, on_pmic_notify, c);
-            (void)DpPmicMcaReadI32(&c->Pmic, DP_PROP_PD_CURRENT_STATE, &s.PdCurrentState, on_pmic_notify, c);
-            (void)DpPmicMcaReadI32(&c->Pmic, DP_PROP_PD_TYPEC_MODE, &s.TypecMode, on_pmic_notify, c);
-            (void)DpPmicMcaReadI32(&c->Pmic, DP_PROP_PD_TYPEC_CC_ORIENT, &s.TypecCcOrient, on_pmic_notify, c);
-            (void)DpPmicMcaReadI32(&c->Pmic, DP_PROP_PD_OTG_PLUGIN, &s.OtgPlugin, on_pmic_notify, c);
-            (void)DpPmicMcaReadI32(&c->Pmic, DP_PROP_PD_SNK_SRC_MODE, &s.SnkSrcMode, on_pmic_notify, c);
-            (void)DpPmicMcaReadI32(&c->Pmic, DP_PROP_PD_CC_STATUS, &s.CcStatus, on_pmic_notify, c);
-            (void)DpPmicMcaReadI32(&c->Pmic, DP_PROP_PD_PPS_MAX_POWER, &s.PpsMaxPowerW, on_pmic_notify, c);
-
             dp_u8 pdo_raw[DADA_PD_MAX_PDOS * 12u];
             BOOLEAN any_pdo = FALSE;
-            if (DpPmicMcaReadBuf(&c->Pmic, DP_PROP_PD_PDOS, pdo_raw, sizeof(pdo_raw), NULL, on_pmic_notify, c)) {
-                for (unsigned i = 0; i < DADA_PD_MAX_PDOS; i++) {
-                    const dp_u8 *p = pdo_raw + i * 12u;
-                    s.Pdos[i].MinVoltMv = (dp_i32)((dp_u32)p[0] | ((dp_u32)p[1] << 8) | ((dp_u32)p[2] << 16) | ((dp_u32)p[3] << 24));
-                    s.Pdos[i].MaxVoltMv = (dp_i32)((dp_u32)p[4] | ((dp_u32)p[5] << 8) | ((dp_u32)p[6] << 16) | ((dp_u32)p[7] << 24));
-                    s.Pdos[i].MaxCurrMa = (dp_i32)((dp_u32)p[8] | ((dp_u32)p[9] << 8) | ((dp_u32)p[10] << 16) | ((dp_u32)p[11] << 24));
-                    if (s.Pdos[i].MaxVoltMv > 0 && s.Pdos[i].MaxCurrMa > 0) any_pdo = TRUE;
+            const DP_PD_PROP_MAP *pd_map = get_pd_map(c);
+            if (DpPmicMcaReadBuf(&c->Pmic, pd_map->Pdos, pdo_raw, sizeof(pdo_raw), NULL, on_pmic_notify, c) &&
+                parse_pdo_buf(pdo_raw, s.Pdos)) {
+                any_pdo = TRUE;
+                c->PdPropsDetected = TRUE;
+                s.PdoValid = 1u;
+            } else if (!c->PdPropsDetected) {
+                const DP_PD_PROP_MAP *alt_map = c->PdPropsUnshifted ? &kPdMapShifted : &kPdMapUnshifted;
+                if (DpPmicMcaReadBuf(&c->Pmic, alt_map->Pdos, pdo_raw, sizeof(pdo_raw), NULL, on_pmic_notify, c) &&
+                    parse_pdo_buf(pdo_raw, s.Pdos)) {
+                    c->PdPropsUnshifted = !c->PdPropsUnshifted;
+                    c->PdPropsDetected = TRUE;
+                    pd_map = alt_map;
+                    any_pdo = TRUE;
+                    s.PdoValid = 1u;
                 }
-                if (any_pdo) s.PdoValid = 1u;
             }
             if (!any_pdo && s.UsbOnline && c->UcsiInitDone && c->UcsiValid && c->UcsiSt.Rdo != 0u) {
                 if (DpPmicUcsiGetSourcePdos(&c->Pmic, 1u, s.Pdos, on_pmic_notify, c)) {
                     s.PdoValid = 1u;
+                }
+            }
+
+            (void)DpPmicMcaReadI32(&c->Pmic, pd_map->DataRole, &s.PdDataRole, on_pmic_notify, c);
+            (void)DpPmicMcaReadI32(&c->Pmic, pd_map->CurrentState, &s.PdCurrentState, on_pmic_notify, c);
+            (void)DpPmicMcaReadI32(&c->Pmic, pd_map->TypecMode, &s.TypecMode, on_pmic_notify, c);
+            (void)DpPmicMcaReadI32(&c->Pmic, pd_map->TypecCcOrient, &s.TypecCcOrient, on_pmic_notify, c);
+            (void)DpPmicMcaReadI32(&c->Pmic, pd_map->OtgPlugin, &s.OtgPlugin, on_pmic_notify, c);
+            (void)DpPmicMcaReadI32(&c->Pmic, pd_map->SnkSrcMode, &s.SnkSrcMode, on_pmic_notify, c);
+            (void)DpPmicMcaReadI32(&c->Pmic, pd_map->CcStatus, &s.CcStatus, on_pmic_notify, c);
+            (void)DpPmicMcaReadI32(&c->Pmic, pd_map->PpsMaxPower, &s.PpsMaxPowerW, on_pmic_notify, c);
+            if (!c->PdPropsDetected && !c->PdPropsUnshifted && s.TypecMode == 0 && s.SnkSrcMode == 0) {
+                dp_i32 u_tc = 0, u_orient = 0, u_snk = 0;
+                (void)DpPmicMcaReadI32(&c->Pmic, kPdMapUnshifted.TypecMode, &u_tc, on_pmic_notify, c);
+                (void)DpPmicMcaReadI32(&c->Pmic, kPdMapUnshifted.TypecCcOrient, &u_orient, on_pmic_notify, c);
+                (void)DpPmicMcaReadI32(&c->Pmic, kPdMapUnshifted.SnkSrcMode, &u_snk, on_pmic_notify, c);
+                if (u_tc > 0 || u_orient > 0 || u_snk > 0) {
+                    c->PdPropsUnshifted = TRUE;
+                    s.TypecMode = u_tc;
+                    s.TypecCcOrient = u_orient;
+                    s.SnkSrcMode = u_snk;
                 }
             }
         }
@@ -704,15 +783,15 @@ static VOID worker_tick(DP_CONTEXT *c, ULONG tick_no) {
             c->CpPrepared = DpSc8585Prepare(&c->I2c5, fcact.PrepareCpRatio, 5000u);
             WdfWaitLockRelease(c->Lock);
         }
-        if (fcact.RequestFixedPdMv > 0u) {
-            (void)DpPmicMcaWriteI32(&c->Pmic, DP_PROP_PD_FIXED_PD_VOLT, (dp_i32)fcact.RequestFixedPdMv, on_pmic_notify, c);
+        if (fcact.RequestFixedPdMv > 0u && c->PdPropsDetected) {
+            (void)DpPmicMcaWriteI32(&c->Pmic, get_pd_map(c)->FixedPdVolt, (dp_i32)fcact.RequestFixedPdMv, on_pmic_notify, c);
         }
         if (fcact.RequestQcMv > 0u) {
             (void)DpPmicMcaWriteI32(&c->Pmic, DP_PROP_QC_VOLT, (dp_i32)fcact.RequestQcMv, on_pmic_notify, c);
         }
-        if (fcact.RequestPpsMv > 0u && fcact.RequestPpsMa > 0u) {
+        if (fcact.RequestPpsMv > 0u && fcact.RequestPpsMa > 0u && c->PdPropsDetected) {
             dp_u32 packed = (fcact.RequestPpsMa / 50u) | ((fcact.RequestPpsMv / 20u) << 16);
-            (void)DpPmicMcaWriteI32(&c->Pmic, DP_PROP_PD_SELECT_PPS_PDO, (dp_i32)packed, on_pmic_notify, c);
+            (void)DpPmicMcaWriteI32(&c->Pmic, get_pd_map(c)->SelectPpsPdo, (dp_i32)packed, on_pmic_notify, c);
         }
 
         /* Enable SC8585 CP ONLY AFTER buck ICL has been lowered to 100mA */
@@ -803,8 +882,8 @@ static VOID DpWorkerThread(PVOID ctx) {
         (void)DpSc8585EnableCharge(&c->I2c5, FALSE);
         WdfWaitLockRelease(c->Lock);
     }
-    if (c->Pmic.SensorsHandle && c->FastChg.State != DP_FC_IDLE) {
-        (void)DpPmicMcaWriteI32(&c->Pmic, DP_PROP_PD_FIXED_PD_VOLT, 5000, NULL, NULL);
+    if (c->Pmic.SensorsHandle && c->FastChg.State != DP_FC_IDLE && c->PdPropsDetected) {
+        (void)DpPmicMcaWriteI32(&c->Pmic, get_pd_map(c)->FixedPdVolt, 5000, NULL, NULL);
     }
     DpPmicClose(&c->Pmic);
     PsTerminateSystemThread(STATUS_SUCCESS);
