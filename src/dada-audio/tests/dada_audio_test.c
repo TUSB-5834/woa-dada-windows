@@ -234,7 +234,10 @@ static void test_voice_graph_packets_and_abi(void) {
         DADA_AUDIO_VOICE_START_IOCTL,
         DADA_AUDIO_VOICE_CONTROL_IOCTL,
         DADA_AUDIO_VOICE_STOP_IOCTL,
-        DADA_AUDIO_VOICE_STATUS_IOCTL
+        DADA_AUDIO_VOICE_STATUS_IOCTL,
+        DADA_AUDIO_VOICE_RX_READ_IOCTL,
+        DADA_AUDIO_BTH_HFP_PROBE_IOCTL,
+        DADA_AUDIO_VOICE_TX_WRITE_IOCTL
     };
     for (unsigned i = 0; i < sizeof(ioctls) / sizeof(ioctls[0]); i++) {
         for (unsigned j = i + 1u; j < sizeof(ioctls) / sizeof(ioctls[0]); j++) {
@@ -259,6 +262,17 @@ static void test_voice_graph_packets_and_abi(void) {
     assert(rd_u32(pkt + 20) == DADA_APM_CMD_GRAPH_OPEN);
     assert(rd_u32(pkt + 56) == 1u);
     assert(rd_u32(pkt + 60) == DADA_SG_CAP_DEVICE);
+
+    da_u8 big_pkt[1024];
+    len = DadaArBuildGraphOpenCapBackendWithHostTx(big_pkt, sizeof(big_pkt), 0x109u);
+    assert(len > 40u && len <= sizeof(big_pkt));
+    assert(rd_u32(big_pkt + 20) == DADA_APM_CMD_GRAPH_OPEN);
+    assert(rd_u32(big_pkt + 56) == 2u);
+    assert(rd_u32(big_pkt + 60) == DADA_SG_CAP_DEVICE);
+    len = DadaArBuildSalSetCfg(0u, 0x10Au, pkt, sizeof(pkt));
+    assert(len == 60u && rd_u32(pkt + 40) == DADA_IID_CAP_SAL && rd_u32(pkt + 44) == 0x08001016u && rd_u32(pkt + 56) == 16u);
+    len = DadaArBuildSalSetCfg(1u, 0x10Bu, pkt, sizeof(pkt));
+    assert(len == 60u && rd_u32(pkt + 40) == DADA_IID_CAP_SAL && rd_u32(pkt + 44) == 0x0800101Eu && rd_u32(pkt + 56) == 1u);
 
     /* 4. VSID inline SET_CFG exact byte match to voice-graph.py parameter(4, 0x080011bc, pack('<I', vsid)) */
     len = DadaArBuildVoiceVsidCfg(pkt, sizeof(pkt), 0x103u, DADA_VOICE_VSID_SIM1);

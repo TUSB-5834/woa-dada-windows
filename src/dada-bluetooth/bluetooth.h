@@ -3,6 +3,14 @@
 #include <ntifs.h>
 #include <wdf.h>
 #include <bthxddi.h>
+#ifndef BOOL
+typedef int BOOL;
+#endif
+#ifndef DWORD
+typedef unsigned long DWORD;
+#endif
+#include <bthhfpddi.h>
+#include "sco.h"
 #define QBT_TAG 'tBaD'
 #define QBT_PACKET_MAX 4096u
 #define QBT_RING_SIZE 65536u
@@ -16,6 +24,7 @@ typedef struct _QBT_PACKET {
 typedef struct {
     PUCHAR Bytes;
     ULONG Length;
+    ULONG OrigLength;
 } QBT_REQUEST;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(QBT_REQUEST, QbtRequest)
 typedef struct _QBT {
@@ -45,6 +54,28 @@ typedef struct _QBT {
     UCHAR Frame[QBT_PACKET_MAX + 1];
     ULONG FrameHave, PacketCount;
     LIST_ENTRY Packets[2];
+    /* SCO over H4 UART (type == 0x03) broker state */
+    WDFSPINLOCK ScoLock;
+    ULONG ScoConfigFlags;
+    BOOLEAN ScoActive;
+    USHORT ScoHandle;
+    UCHAR ScoLinkType;
+    UCHAR ScoAirMode;
+    USHORT ScoRxPacketLen;
+    USHORT ScoTxPacketLen;
+    BOOLEAN Upgraded0428Pending;
+    ULONG ScoRxPackets, ScoRxGoodPackets, ScoRxBadPackets, ScoRxBytes, ScoRxDroppedBytes;
+    ULONG ScoTxPackets, ScoTxBytes, ScoTxDroppedPackets, ScoTxCompleted;
+    ULONG LastScoCmdOpcode, LastScoCmdLen, PatchedScoCmdCount;
+    UCHAR LastScoCmdBytes[64];
+    ULONG ScoCompleteEvents, ScoDisconnectEvents;
+    UCHAR LastScoEvent[20];
+    UCHAR ScoRxRing[DADA_BT_SCO_RING_SIZE];
+    ULONG ScoRxRead, ScoRxWrite;
+    UCHAR ScoTxSlots[DADA_BT_SCO_TX_SLOTS][4u + DADA_BT_SCO_MAX_PAYLOAD];
+    USHORT ScoTxSlotLen[DADA_BT_SCO_TX_SLOTS];
+    ULONG ScoTxRead, ScoTxWrite, ScoTxCount;
+    UCHAR ScoTxWire[4u + DADA_BT_SCO_MAX_PAYLOAD];
 } QBT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(QBT, QbtDevice)
 static __forceinline ULONG QbtRead(PUCHAR p, ULONG o) {

@@ -5,9 +5,83 @@ static EVT_WDF_DEVICE_PREPARE_HARDWARE QbtPrepare;
 static EVT_WDF_DEVICE_RELEASE_HARDWARE QbtRelease;
 static EVT_WDF_DEVICE_D0_ENTRY QbtD0Entry;
 static EVT_WDF_DEVICE_D0_EXIT QbtD0Exit;
-static EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL QbtIo, QbtChildIo;
+static EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL QbtIo, QbtChildIo, QbtScoIo;
 static EVT_WDF_DPC QbtDpc;
 static EVT_WDF_TIMER QbtWatchdog;
+static EVT_WDF_DRIVER_UNLOAD QbtUnload;
+
+static KSPIN_LOCK gScoGlobalLock;
+static QBT *gScoActiveQbt = NULL;
+static WDFDEVICE gScoControlDevice = NULL;
+static KMUTEX gProbeHfpMutex;
+static PFILE_OBJECT gProbeHfpFile = NULL;
+static PDEVICE_OBJECT gProbeHfpDev = NULL;
+
+static QBT *ScoAcquireQbt(VOID) {
+    KIRQL irql;
+    KeAcquireSpinLock(&gScoGlobalLock, &irql);
+    QBT *c = gScoActiveQbt;
+    if (c)
+        WdfObjectReference(c->Device);
+    KeReleaseSpinLock(&gScoGlobalLock, irql);
+    return c;
+}
+
+static VOID ScoReleaseQbt(QBT *c) {
+    if (c)
+        WdfObjectDereference(c->Device);
+}
+
+static VOID ScoResetState(QBT *c) {
+    WdfSpinLockAcquire(c->ScoLock);
+    c->ScoActive = FALSE;
+    c->ScoHandle = 0;
+    c->ScoLinkType = 0;
+    c->ScoAirMode = 0;
+    c->ScoRxPacketLen = 0;
+    c->ScoTxPacketLen = 0;
+    c->Upgraded0428Pending = FALSE;
+    c->ScoRxRead = c->ScoRxWrite = 0;
+    c->ScoTxRead = c->ScoTxWrite = c->ScoTxCount = 0;
+    WdfSpinLockRelease(c->ScoLock);
+}
+
+static VOID ProbeHfpCloseLocked(VOID) {
+    if (gProbeHfpFile) {
+        ObDereferenceObject(gProbeHfpFile);
+        gProbeHfpFile = NULL;
+        gProbeHfpDev = NULL;
+    }
+}
+
+static NTSTATUS ProbeSendHfpIoctl(PDEVICE_OBJECT dev, PFILE_OBJECT file, ULONG code,
+                                  PVOID inBuf, ULONG inLen, PVOID outBuf, ULONG outLen,
+                                  PULONG_PTR outInfo) {
+    KEVENT ev;
+    IO_STATUS_BLOCK iosb;
+    KeInitializeEvent(&ev, NotificationEvent, FALSE);
+    RtlZeroMemory(&iosb, sizeof(iosb));
+    PIRP irp = IoBuildDeviceIoControlRequest(code, dev, inBuf, inLen, outBuf, outLen, FALSE, &ev, &iosb);
+    if (!irp)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    PIO_STACK_LOCATION sp = IoGetNextIrpStackLocation(irp);
+    sp->FileObject = file;
+    NTSTATUS st = IoCallDriver(dev, irp);
+    if (st == STATUS_PENDING) {
+        LARGE_INTEGER to;
+        to.QuadPart = -150000000LL; /* 15s timeout */
+        NTSTATUS w = KeWaitForSingleObject(&ev, Executive, KernelMode, FALSE, &to);
+        if (w == STATUS_TIMEOUT) {
+            IoCancelIrp(irp);
+            KeWaitForSingleObject(&ev, Executive, KernelMode, FALSE, NULL);
+            return STATUS_IO_TIMEOUT;
+        }
+        st = iosb.Status;
+    }
+    if (outInfo)
+        *outInfo = iosb.Information;
+    return st;
+}
 static NTSTATUS Queue(WDFDEVICE device, WDFQUEUE *q) {
     WDF_IO_QUEUE_CONFIG config;
     WDF_IO_QUEUE_CONFIG_INIT(&config, WdfIoQueueDispatchManual);
@@ -28,7 +102,7 @@ static VOID CompleteWrite(WDFREQUEST request, NTSTATUS status) {
         PULONG out;
         status = WdfRequestRetrieveOutputBuffer(request, sizeof(ULONG), (PVOID *)&out, NULL);
         if (NT_SUCCESS(status)) {
-            *out = QbtRequest(request)->Length - 1;
+            *out = QbtRequest(request)->OrigLength;
             info = sizeof(ULONG);
         }
     }
@@ -71,6 +145,78 @@ static VOID Deliver(QBT *c) {
                 WdfRequestComplete(request, status);
         }
 }
+static VOID ScoHandleRx(QBT *c, const UCHAR *frame, ULONG total) {
+    if (total < 4u)
+        return;
+    UCHAR psf = (frame[2] >> 4) & 3u;
+    ULONG payloadLen = frame[3];
+    if (4u + payloadLen != total)
+        return;
+    WdfSpinLockAcquire(c->ScoLock);
+    c->ScoRxPackets++;
+    if (psf == 0u)
+        c->ScoRxGoodPackets++;
+    else
+        c->ScoRxBadPackets++;
+    c->ScoRxBytes += payloadLen;
+    for (ULONG i = 0; i < payloadLen; i++) {
+        ULONG next = (c->ScoRxWrite + 1u) & (DADA_BT_SCO_RING_SIZE - 1u);
+        if (next == c->ScoRxRead) {
+            c->ScoRxRead = (c->ScoRxRead + 1u) & (DADA_BT_SCO_RING_SIZE - 1u);
+            c->ScoRxDroppedBytes++;
+        }
+        c->ScoRxRing[c->ScoRxWrite] = frame[4u + i];
+        c->ScoRxWrite = next;
+    }
+    WdfSpinLockRelease(c->ScoLock);
+}
+
+static BOOLEAN ScoObserveEvent(QBT *c, UCHAR *evt, ULONG *io_len) {
+    ULONG len = *io_len;
+    if (len < 2u)
+        return TRUE;
+    UCHAR code = evt[0];
+    BOOLEAN forward = TRUE;
+    WdfSpinLockAcquire(c->ScoLock);
+    if (code == 0x0fu && len >= 6u && evt[4] == 0x3du && evt[5] == 0x04u && c->Upgraded0428Pending) {
+        c->Upgraded0428Pending = FALSE;
+        evt[4] = 0x28u;
+        evt[5] = 0x04u;
+    } else if (code == 0x2cu && len >= 19u) {
+        c->ScoCompleteEvents++;
+        ULONG copy = len < sizeof(c->LastScoEvent) ? len : (ULONG)sizeof(c->LastScoEvent);
+        RtlZeroMemory(c->LastScoEvent, sizeof(c->LastScoEvent));
+        RtlCopyMemory(c->LastScoEvent, evt, copy);
+        if (evt[2] == 0u) {
+            c->ScoActive = TRUE;
+            c->ScoHandle = (USHORT)(((ULONG)evt[3] | ((ULONG)evt[4] << 8)) & 0x0fffu);
+            c->ScoLinkType = evt[11];
+            c->ScoRxPacketLen = (USHORT)((ULONG)evt[14] | ((ULONG)evt[15] << 8));
+            c->ScoTxPacketLen = (USHORT)((ULONG)evt[16] | ((ULONG)evt[17] << 8));
+            c->ScoAirMode = evt[18];
+            c->ScoRxRead = c->ScoRxWrite = 0;
+            c->ScoTxRead = c->ScoTxWrite = c->ScoTxCount = 0;
+        }
+    } else if (code == 0x05u && len >= 6u) {
+        USHORT handle = (USHORT)(((ULONG)evt[3] | ((ULONG)evt[4] << 8)) & 0x0fffu);
+        if (c->ScoActive && handle == c->ScoHandle) {
+            c->ScoActive = FALSE;
+            c->ScoDisconnectEvents++;
+            c->ScoTxRead = c->ScoTxWrite = c->ScoTxCount = 0;
+        }
+    } else if (code == 0x13u && c->ScoActive) {
+        unsigned int curLen = (unsigned int)len;
+        unsigned int completed = 0;
+        if (!QbtScoFilterCompletedPackets(evt, &curLen, c->ScoHandle, &completed))
+            forward = FALSE;
+        else
+            *io_len = (ULONG)curLen;
+        c->ScoTxCompleted += completed;
+    }
+    WdfSpinLockRelease(c->ScoLock);
+    return forward;
+}
+
 static VOID Parse(QBT *c) {
     while (c->PacketCount < QBT_RX_LIMIT && !c->Fault) {
         ULONG need = QbtWireLength(c->Frame, c->FrameHave);
@@ -88,20 +234,27 @@ static VOID Parse(QBT *c) {
         if (type == 0xfd)
             c->AckPending = TRUE;
         QbtIbsReceived(&c->Ibs, type, KeQueryInterruptTime());
-        if (type == 4 || type == 2) {
+        if (type == 3) {
+            ScoHandleRx(c, c->Frame, need);
+        } else if (type == 4 || type == 2) {
             /* 0x2edc is the controller's diagnostic ACL handle, not a connection. */
             if (type != 2 || c->Frame[1] != 0xdc || c->Frame[2] != 0x2e) {
                 ULONG length = need - 1;
-                QBT_PACKET *p =
-                    ExAllocatePool2(POOL_FLAG_NON_PAGED, FIELD_OFFSET(QBT_PACKET, Data) + length, QBT_TAG);
-                if (!p) {
-                    InterlockedCompareExchange(&c->Fault, STATUS_INSUFFICIENT_RESOURCES, 0);
-                    break;
+                BOOLEAN forward = TRUE;
+                if (type == 4)
+                    forward = ScoObserveEvent(c, c->Frame + 1, &length);
+                if (forward) {
+                    QBT_PACKET *p =
+                        ExAllocatePool2(POOL_FLAG_NON_PAGED, FIELD_OFFSET(QBT_PACKET, Data) + length, QBT_TAG);
+                    if (!p) {
+                        InterlockedCompareExchange(&c->Fault, STATUS_INSUFFICIENT_RESOURCES, 0);
+                        break;
+                    }
+                    p->Length = length;
+                    RtlCopyMemory(p->Data, c->Frame + 1, length);
+                    InsertTailList(c->Packets + (type == 2), &p->Link);
+                    c->PacketCount++;
                 }
-                p->Length = length;
-                RtlCopyMemory(p->Data, c->Frame + 1, length);
-                InsertTailList(c->Packets + (type == 2), &p->Link);
-                c->PacketCount++;
             }
         }
         c->FrameHave = 0;
@@ -172,25 +325,44 @@ static VOID QbtDpc(WDFDPC dpc) {
     if (idle) {
         if (!c->PendingWrite)
             WdfIoQueueRetrieveNextRequest(c->Writes, &c->PendingWrite);
+        WdfSpinLockAcquire(c->ScoLock);
+        BOOLEAN hasScoTx = c->ScoActive && c->ScoTxCount > 0;
+        WdfSpinLockRelease(c->ScoLock);
         UCHAR control = 0;
         if (c->AckPending) {
             c->AckPending = FALSE;
             control = 0xfc;
         } else
-            control = QbtIbsAction(&c->Ibs, KeQueryInterruptTime(), c->PendingWrite != NULL);
+            control = QbtIbsAction(&c->Ibs, KeQueryInterruptTime(), c->PendingWrite != NULL || hasScoTx);
         if (control == 0xff) {
             InterlockedCompareExchange(&c->Fault, STATUS_IO_TIMEOUT, 0);
             WdfDpcEnqueue(c->Dpc);
-        } else if (control || (c->PendingWrite && c->Ibs.State == 0)) {
+        } else if (control || ((c->PendingWrite || hasScoTx) && c->Ibs.State == 0)) {
+            ULONG scoWireLen = 0;
+            if (!control && !c->PendingWrite && hasScoTx) {
+                WdfSpinLockAcquire(c->ScoLock);
+                if (c->ScoActive && c->ScoTxCount > 0) {
+                    scoWireLen = c->ScoTxSlotLen[c->ScoTxRead];
+                    RtlCopyMemory(c->ScoTxWire, c->ScoTxSlots[c->ScoTxRead], scoWireLen);
+                    c->ScoTxRead = (c->ScoTxRead + 1u) % DADA_BT_SCO_TX_SLOTS;
+                    c->ScoTxCount--;
+                    c->ScoTxPackets++;
+                    if (scoWireLen >= 4u)
+                        c->ScoTxBytes += scoWireLen - 4u;
+                }
+                WdfSpinLockRelease(c->ScoLock);
+            }
             WdfInterruptAcquireLock(c->Interrupt);
             if (c->Online) {
                 if (control) {
                     c->AckByte = control;
                     StartWire(c, &c->AckByte, 1, NULL);
-                } else {
+                } else if (c->PendingWrite) {
                     QBT_REQUEST *r = QbtRequest(c->PendingWrite);
                     StartWire(c, r->Bytes, r->Length, c->PendingWrite);
                     c->PendingWrite = NULL;
+                } else if (scoWireLen > 0) {
+                    StartWire(c, c->ScoTxWire, scoWireLen, NULL);
                 }
             }
             WdfInterruptReleaseLock(c->Interrupt);
@@ -303,12 +475,34 @@ static VOID QbtIo(WDFQUEUE queue, WDFREQUEST request, size_t outLength, size_t i
         attrs.ParentObject = request;
         WDFMEMORY memory;
         QBT_REQUEST *r = QbtRequest(request);
-        status = WdfMemoryCreate(&attrs, NonPagedPoolNx, QBT_TAG, n + 1, &memory, (PVOID *)&r->Bytes);
+        ULONG opcode = (h->Type == HciPacketCommand && n >= 3) ? ((ULONG)h->Data[0] | ((ULONG)h->Data[1] << 8)) : 0u;
+        ULONG allocLen = (h->Type == HciPacketCommand && opcode == 0x0428u && n == 20u) ? 63u : (n + 1u);
+        status = WdfMemoryCreate(&attrs, NonPagedPoolNx, QBT_TAG, allocLen, &memory, (PVOID *)&r->Bytes);
         if (!NT_SUCCESS(status))
             goto done;
+        r->OrigLength = n;
         r->Length = n + 1;
         r->Bytes[0] = h->Type;
         RtlCopyMemory(r->Bytes + 1, h->Data, n);
+        if (h->Type == HciPacketCommand &&
+            (opcode == 0x043du || opcode == 0x043eu || opcode == 0x0428u || opcode == 0x0429u || opcode == 0x0026u)) {
+            unsigned int outLen = n;
+            WdfSpinLockAcquire(c->ScoLock);
+            c->LastScoCmdOpcode = opcode;
+            c->LastScoCmdLen = n;
+            ULONG copy = n < sizeof(c->LastScoCmdBytes) ? n : (ULONG)sizeof(c->LastScoCmdBytes);
+            RtlZeroMemory(c->LastScoCmdBytes, sizeof(c->LastScoCmdBytes));
+            RtlCopyMemory(c->LastScoCmdBytes, h->Data, copy);
+            ULONG flags = c->ScoConfigFlags;
+            int patched = QbtScoPatchCommand(r->Bytes + 1, n, allocLen - 1u, flags, &outLen);
+            if (patched > 0) {
+                c->PatchedScoCmdCount++;
+                r->Length = (ULONG)outLen + 1u;
+                if (patched == 2)
+                    c->Upgraded0428Pending = TRUE;
+            }
+            WdfSpinLockRelease(c->ScoLock);
+        }
         status = WdfRequestForwardToIoQueue(request, c->Writes);
         if (NT_SUCCESS(status)) {
             WdfDpcEnqueue(c->Dpc);
@@ -448,9 +642,261 @@ static NTSTATUS QbtPrepare(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST tran
         QbtUnmap(c);
     return status;
 }
+static VOID QbtScoIo(WDFQUEUE queue, WDFREQUEST request, size_t outLength, size_t inLength, ULONG code) {
+    UNREFERENCED_PARAMETER(queue);
+    KPROCESSOR_MODE mode = WdfRequestGetRequestorMode(request);
+    if (mode != KernelMode && !SeSinglePrivilegeCheck(RtlConvertLongToLuid(SE_LOAD_DRIVER_PRIVILEGE), mode)) {
+        WdfRequestComplete(request, STATUS_ACCESS_DENIED);
+        return;
+    }
+    PVOID in = NULL, out = NULL;
+    NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
+    ULONG_PTR info = 0;
+    if (inLength) {
+        status = WdfRequestRetrieveInputBuffer(request, inLength, &in, NULL);
+        if (!NT_SUCCESS(status)) {
+            WdfRequestComplete(request, status);
+            return;
+        }
+    }
+    if (outLength) {
+        status = WdfRequestRetrieveOutputBuffer(request, outLength, &out, NULL);
+        if (!NT_SUCCESS(status)) {
+            WdfRequestComplete(request, status);
+            return;
+        }
+    }
+
+    if (code == IOCTL_DADA_BT_SCO_PROBE_HFP) {
+        if (!in || inLength < sizeof(DADA_BT_SCO_HFP_PROBE_REQ) || !out ||
+            outLength < sizeof(DADA_BT_SCO_HFP_PROBE_RESP)) {
+            WdfRequestComplete(request, STATUS_INVALID_PARAMETER);
+            return;
+        }
+        DADA_BT_SCO_HFP_PROBE_REQ reqCopy = *(const DADA_BT_SCO_HFP_PROBE_REQ *)in;
+        const DADA_BT_SCO_HFP_PROBE_REQ *req = &reqCopy;
+        DADA_BT_SCO_HFP_PROBE_RESP *resp = (DADA_BT_SCO_HFP_PROBE_RESP *)out;
+        RtlZeroMemory(resp, sizeof(*resp));
+        KeWaitForSingleObject(&gProbeHfpMutex, Executive, KernelMode, FALSE, NULL);
+        if (req->Action == 3u) {
+            if (gProbeHfpFile && gProbeHfpDev) {
+                resp->ActionStatus = (int)ProbeSendHfpIoctl(gProbeHfpDev, gProbeHfpFile,
+                                                            IOCTL_BTHHFP_STREAM_CLOSE, NULL, 0, NULL, 0, NULL);
+                ProbeHfpCloseLocked();
+            } else {
+                resp->ActionStatus = (int)STATUS_DEVICE_NOT_CONNECTED;
+            }
+            KeReleaseMutex(&gProbeHfpMutex, FALSE);
+            WdfRequestCompleteWithInformation(request, STATUS_SUCCESS, sizeof(*resp));
+            return;
+        }
+        if (req->SymLinkChars == 0 || req->SymLinkChars >= 256u) {
+            KeReleaseMutex(&gProbeHfpMutex, FALSE);
+            WdfRequestComplete(request, STATUS_INVALID_PARAMETER);
+            return;
+        }
+        if (!gProbeHfpFile) {
+            UNICODE_STRING sym;
+            WCHAR linkBuf[256];
+            RtlZeroMemory(linkBuf, sizeof(linkBuf));
+            RtlCopyMemory(linkBuf, req->SymLink, req->SymLinkChars * sizeof(WCHAR));
+            sym.Buffer = linkBuf;
+            sym.Length = (USHORT)(req->SymLinkChars * sizeof(WCHAR));
+            sym.MaximumLength = sizeof(linkBuf);
+            NTSTATUS ost = IoGetDeviceObjectPointer(&sym, STANDARD_RIGHTS_ALL, &gProbeHfpFile, &gProbeHfpDev);
+            resp->OpenStatus = (int)ost;
+            if (!NT_SUCCESS(ost)) {
+                gProbeHfpFile = NULL;
+                gProbeHfpDev = NULL;
+                KeReleaseMutex(&gProbeHfpMutex, FALSE);
+                WdfRequestCompleteWithInformation(request, STATUS_SUCCESS, sizeof(*resp));
+                return;
+            }
+        }
+        BTHHFP_AUDIO_DEVICE_CAPABILTIES caps;
+        BTHHFP_AUDIO_DEVICE_CAPABILTIES_INIT(&caps);
+        caps.Supports16kHzSampling = req->Supports16kHz ? TRUE : FALSE;
+        resp->CapsStatus = (int)ProbeSendHfpIoctl(gProbeHfpDev, gProbeHfpFile,
+                                                  IOCTL_BTHHFP_DEVICE_INDICATE_AUDIO_DEVICE_CAPABILITIES,
+                                                  &caps, sizeof(caps), NULL, 0, NULL);
+        ULONG_PTR descNeed = 0;
+        NTSTATUS dst = ProbeSendHfpIoctl(gProbeHfpDev, gProbeHfpFile, IOCTL_BTHHFP_DEVICE_GET_DESCRIPTOR2,
+                                         NULL, 0, NULL, 0, &descNeed);
+        if (dst == STATUS_BUFFER_TOO_SMALL && descNeed >= sizeof(BTHHFP_DESCRIPTOR2) && descNeed <= 4096u) {
+            PBTHHFP_DESCRIPTOR2 desc = (PBTHHFP_DESCRIPTOR2)ExAllocatePool2(POOL_FLAG_NON_PAGED, descNeed, QBT_TAG);
+            if (desc) {
+                dst = ProbeSendHfpIoctl(gProbeHfpDev, gProbeHfpFile, IOCTL_BTHHFP_DEVICE_GET_DESCRIPTOR2,
+                                        NULL, 0, desc, (ULONG)descNeed, NULL);
+                if (NT_SUCCESS(dst)) {
+                    resp->SupportsVolume = desc->SupportsVolume ? 1u : 0u;
+                    resp->SupportsNrec = desc->SupportsNREC ? 1u : 0u;
+                    if (desc->FriendlyName.Buffer && desc->FriendlyName.Length > 0) {
+                        ULONG chars = desc->FriendlyName.Length / sizeof(WCHAR);
+                        if (chars > 63u)
+                            chars = 63u;
+                        RtlCopyMemory(resp->FriendlyName, desc->FriendlyName.Buffer, chars * sizeof(WCHAR));
+                        resp->FriendlyNameChars = chars;
+                    }
+                }
+                ExFreePoolWithTag(desc, QBT_TAG);
+            } else {
+                dst = STATUS_INSUFFICIENT_RESOURCES;
+            }
+        }
+        resp->DescStatus = (int)dst;
+        BOOL connVal = TRUE;
+        resp->ConnStatusIoctl = (int)ProbeSendHfpIoctl(gProbeHfpDev, gProbeHfpFile,
+                                                       IOCTL_BTHHFP_DEVICE_GET_CONNECTION_STATUS_UPDATE,
+                                                       &connVal, sizeof(connVal), &connVal, sizeof(connVal), NULL);
+        resp->Connected = connVal ? 1u : 0u;
+        HFP_BYPASS_CODEC_ID_VERSION cver = REQ_HFP_BYPASS_CODEC_ID_V1;
+        HFP_BYPASS_CODEC_ID_V1 cid;
+        cid.CodecId = 0;
+        resp->CodecStatus = (int)ProbeSendHfpIoctl(gProbeHfpDev, gProbeHfpFile, IOCTL_BTHHFP_DEVICE_GET_CODEC_ID,
+                                                   &cver, sizeof(cver), &cid, sizeof(cid), NULL);
+        resp->CodecId = cid.CodecId;
+        if (req->Action == 2u) {
+            resp->ActionStatus = (int)ProbeSendHfpIoctl(gProbeHfpDev, gProbeHfpFile,
+                                                        IOCTL_BTHHFP_STREAM_OPEN, NULL, 0, NULL, 0, NULL);
+        } else {
+            ProbeHfpCloseLocked();
+        }
+        KeReleaseMutex(&gProbeHfpMutex, FALSE);
+        WdfRequestCompleteWithInformation(request, STATUS_SUCCESS, sizeof(*resp));
+        return;
+    }
+
+    QBT *c = ScoAcquireQbt();
+    if (!c) {
+        WdfRequestComplete(request, STATUS_DEVICE_NOT_CONNECTED);
+        return;
+    }
+
+    if (code == IOCTL_DADA_BT_SCO_GET_STATUS) {
+        if (!out || outLength < sizeof(DADA_BT_SCO_STATUS)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            DADA_BT_SCO_STATUS *st = (DADA_BT_SCO_STATUS *)out;
+            RtlZeroMemory(st, sizeof(*st));
+            st->Version = DADA_BT_SCO_VERSION;
+            st->Online = c->Online ? 1u : 0u;
+            WdfSpinLockAcquire(c->ScoLock);
+            st->Active = c->ScoActive ? 1u : 0u;
+            st->Handle = c->ScoHandle;
+            st->LinkType = c->ScoLinkType;
+            st->AirMode = c->ScoAirMode;
+            st->RxPacketLen = c->ScoRxPacketLen;
+            st->TxPacketLen = c->ScoTxPacketLen;
+            st->ConfigFlags = c->ScoConfigFlags;
+            st->RxPackets = c->ScoRxPackets;
+            st->RxGoodPackets = c->ScoRxGoodPackets;
+            st->RxBadPackets = c->ScoRxBadPackets;
+            st->RxBytes = c->ScoRxBytes;
+            st->RxDroppedBytes = c->ScoRxDroppedBytes;
+            st->RxRingBuffered = (c->ScoRxWrite - c->ScoRxRead) & (DADA_BT_SCO_RING_SIZE - 1u);
+            st->TxPackets = c->ScoTxPackets;
+            st->TxBytes = c->ScoTxBytes;
+            st->TxDroppedPackets = c->ScoTxDroppedPackets;
+            st->TxQueued = c->ScoTxCount;
+            st->TxCompleted = c->ScoTxCompleted;
+            st->LastCmdOpcode = c->LastScoCmdOpcode;
+            st->LastCmdLen = c->LastScoCmdLen;
+            RtlCopyMemory(st->LastCmdBytes, c->LastScoCmdBytes, sizeof(st->LastCmdBytes));
+            st->PatchedCmdCount = c->PatchedScoCmdCount;
+            st->ScoCompleteEvents = c->ScoCompleteEvents;
+            st->ScoDisconnectEvents = c->ScoDisconnectEvents;
+            RtlCopyMemory(st->LastScoEvent, c->LastScoEvent, sizeof(st->LastScoEvent));
+            WdfSpinLockRelease(c->ScoLock);
+            status = STATUS_SUCCESS;
+            info = sizeof(*st);
+        }
+    } else if (code == IOCTL_DADA_BT_SCO_READ_RX) {
+        if (!out || outLength == 0) {
+            status = STATUS_INVALID_PARAMETER;
+        } else {
+            PUCHAR dst = (PUCHAR)out;
+            ULONG want = outLength > DADA_BT_SCO_RING_SIZE ? DADA_BT_SCO_RING_SIZE : (ULONG)outLength;
+            ULONG got = 0;
+            WdfSpinLockAcquire(c->ScoLock);
+            while (got < want && c->ScoRxRead != c->ScoRxWrite) {
+                dst[got++] = c->ScoRxRing[c->ScoRxRead];
+                c->ScoRxRead = (c->ScoRxRead + 1u) & (DADA_BT_SCO_RING_SIZE - 1u);
+            }
+            WdfSpinLockRelease(c->ScoLock);
+            status = STATUS_SUCCESS;
+            info = got;
+        }
+    } else if (code == IOCTL_DADA_BT_SCO_WRITE_TX) {
+        if (!in || inLength == 0 || inLength > 4096u) {
+            status = STATUS_INVALID_PARAMETER;
+        } else if (!c->Online) {
+            status = STATUS_DEVICE_POWERED_OFF;
+        } else {
+            const UCHAR *src = (const UCHAR *)in;
+            ULONG total = (ULONG)inLength;
+            ULONG queuedBytes = 0;
+            BOOLEAN enqueueDpc = FALSE;
+            WdfSpinLockAcquire(c->ScoLock);
+            if (!c->ScoActive) {
+                status = STATUS_DEVICE_NOT_CONNECTED;
+            } else {
+                ULONG chunkMax = c->ScoTxPacketLen;
+                if (chunkMax == 0 || chunkMax > DADA_BT_SCO_MAX_PAYLOAD)
+                    chunkMax = 60u;
+                USHORT handle = c->ScoHandle;
+                while (queuedBytes < total) {
+                    if (c->ScoTxCount >= DADA_BT_SCO_TX_SLOTS) {
+                        c->ScoTxDroppedPackets++;
+                        break;
+                    }
+                    ULONG chunk = total - queuedBytes;
+                    if (chunk > chunkMax)
+                        chunk = chunkMax;
+                    UCHAR *slot = c->ScoTxSlots[c->ScoTxWrite];
+                    slot[0] = 0x03u;
+                    slot[1] = (UCHAR)(handle & 0xffu);
+                    slot[2] = (UCHAR)((handle >> 8) & 0x0fu);
+                    slot[3] = (UCHAR)chunk;
+                    RtlCopyMemory(slot + 4u, src + queuedBytes, chunk);
+                    c->ScoTxSlotLen[c->ScoTxWrite] = (USHORT)(4u + chunk);
+                    c->ScoTxWrite = (c->ScoTxWrite + 1u) % DADA_BT_SCO_TX_SLOTS;
+                    c->ScoTxCount++;
+                    queuedBytes += chunk;
+                    enqueueDpc = TRUE;
+                }
+                status = STATUS_SUCCESS;
+                info = queuedBytes;
+            }
+            WdfSpinLockRelease(c->ScoLock);
+            if (enqueueDpc)
+                WdfDpcEnqueue(c->Dpc);
+        }
+    } else if (code == IOCTL_DADA_BT_SCO_SET_CONFIG) {
+        if (!in || inLength < sizeof(DADA_BT_SCO_CONFIG)) {
+            status = STATUS_INVALID_PARAMETER;
+        } else {
+            const DADA_BT_SCO_CONFIG *cfg = (const DADA_BT_SCO_CONFIG *)in;
+            WdfSpinLockAcquire(c->ScoLock);
+            c->ScoConfigFlags = cfg->ConfigFlags;
+            WdfSpinLockRelease(c->ScoLock);
+            status = STATUS_SUCCESS;
+            info = 0;
+        }
+    }
+
+    ScoReleaseQbt(c);
+    WdfRequestCompleteWithInformation(request, status, info);
+}
+
 static NTSTATUS QbtRelease(WDFDEVICE device, WDFCMRESLIST resources) {
     UNREFERENCED_PARAMETER(resources);
-    QbtUnmap(QbtDevice(device));
+    QBT *c = QbtDevice(device);
+    KIRQL irql;
+    KeAcquireSpinLock(&gScoGlobalLock, &irql);
+    if (gScoActiveQbt == c)
+        gScoActiveQbt = NULL;
+    KeReleaseSpinLock(&gScoGlobalLock, irql);
+    QbtUnmap(c);
     return STATUS_SUCCESS;
 }
 static NTSTATUS QbtD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
@@ -463,6 +909,7 @@ static NTSTATUS QbtD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
     c->AckPending = FALSE;
     c->TxDone = FALSE;
     c->Ibs.State = 0;
+    ScoResetState(c);
     NTSTATUS probe = QbtProbe(c);
     if (!NT_SUCCESS(probe) || !c->Enabled)
         return probe;
@@ -475,6 +922,10 @@ static NTSTATUS QbtD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
         QbtStop(c);
         return status;
     }
+    KIRQL irql;
+    KeAcquireSpinLock(&gScoGlobalLock, &irql);
+    gScoActiveQbt = c;
+    KeReleaseSpinLock(&gScoGlobalLock, irql);
     c->Ibs.ChangedAt = KeQueryInterruptTime();
     WdfTimerStart(c->Timer, WDF_REL_TIMEOUT_IN_MS(100));
     return STATUS_SUCCESS;
@@ -482,7 +933,16 @@ static NTSTATUS QbtD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
 static NTSTATUS QbtD0Exit(WDFDEVICE device, WDF_POWER_DEVICE_STATE target) {
     UNREFERENCED_PARAMETER(target);
     QBT *c = QbtDevice(device);
+    KeWaitForSingleObject(&gProbeHfpMutex, Executive, KernelMode, FALSE, NULL);
+    ProbeHfpCloseLocked();
+    KeReleaseMutex(&gProbeHfpMutex, FALSE);
+    KIRQL irql;
+    KeAcquireSpinLock(&gScoGlobalLock, &irql);
+    if (gScoActiveQbt == c)
+        gScoActiveQbt = NULL;
+    KeReleaseSpinLock(&gScoGlobalLock, irql);
     InterlockedExchange(&c->Online, 0);
+    ScoResetState(c);
     WdfTimerStop(c->Timer, TRUE);
     WdfDpcCancel(c->Dpc, TRUE);
     if (c->TxRequest) {
@@ -519,6 +979,7 @@ static NTSTATUS QbtAdd(WDFDRIVER driver, PWDFDEVICE_INIT init) {
         return status;
     QBT *c = QbtDevice(device);
     c->Device = device;
+    c->ScoConfigFlags = DADA_BT_SCO_FLAG_PATCH_ENHANCED | DADA_BT_SCO_FLAG_UPGRADE_LEGACY;
     WDFKEY key;
     ULONG enabled = 0;
     if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_QUERY_VALUE,
@@ -533,6 +994,9 @@ static NTSTATUS QbtAdd(WDFDRIVER driver, PWDFDEVICE_INIT init) {
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
     attrs.ParentObject = device;
     status = WdfSpinLockCreate(&attrs, &c->WorkLock);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = WdfSpinLockCreate(&attrs, &c->ScoLock);
     if (!NT_SUCCESS(status))
         return status;
     WDF_IO_QUEUE_CONFIG queue;
@@ -574,6 +1038,13 @@ static NTSTATUS QbtAdd(WDFDRIVER driver, PWDFDEVICE_INIT init) {
     }
     return c->Enabled ? Child(device) : STATUS_SUCCESS;
 }
+static VOID QbtUnload(WDFDRIVER driver) {
+    UNREFERENCED_PARAMETER(driver);
+    KeWaitForSingleObject(&gProbeHfpMutex, Executive, KernelMode, FALSE, NULL);
+    ProbeHfpCloseLocked();
+    KeReleaseMutex(&gProbeHfpMutex, FALSE);
+    gScoControlDevice = NULL;
+}
 DRIVER_INITIALIZE DriverEntry;
 DRIVER_INITIALIZE DadaBluetoothEntry;
 DRIVER_INITIALIZE FxDriverEntry;
@@ -583,7 +1054,41 @@ __declspec(safebuffers) NTSTATUS DadaBluetoothEntry(PDRIVER_OBJECT object, PUNIC
     return FxDriverEntry(object, registry);
 }
 NTSTATUS DriverEntry(PDRIVER_OBJECT object, PUNICODE_STRING registry) {
+    KeInitializeSpinLock(&gScoGlobalLock);
+    KeInitializeMutex(&gProbeHfpMutex, 0);
     WDF_DRIVER_CONFIG config;
     WDF_DRIVER_CONFIG_INIT(&config, QbtAdd);
-    return WdfDriverCreate(object, registry, WDF_NO_OBJECT_ATTRIBUTES, &config, WDF_NO_HANDLE);
+    config.EvtDriverUnload = QbtUnload;
+    WDFDRIVER driver = NULL;
+    NTSTATUS status = WdfDriverCreate(object, registry, WDF_NO_OBJECT_ATTRIBUTES, &config, &driver);
+    if (!NT_SUCCESS(status))
+        return status;
+    DECLARE_CONST_UNICODE_STRING(sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+    PWDFDEVICE_INIT cinit = WdfControlDeviceInitAllocate(driver, &sddl);
+    if (cinit) {
+        DECLARE_CONST_UNICODE_STRING(devName, DADA_BT_SCO_DEVICE_NAME);
+        DECLARE_CONST_UNICODE_STRING(symName, DADA_BT_SCO_SYMLINK_NAME);
+        WdfDeviceInitSetDeviceType(cinit, FILE_DEVICE_BLUETOOTH);
+        WdfDeviceInitSetIoType(cinit, WdfDeviceIoBuffered);
+        if (NT_SUCCESS(WdfDeviceInitAssignName(cinit, &devName))) {
+            WDFDEVICE cdev = NULL;
+            if (NT_SUCCESS(WdfDeviceCreate(&cinit, WDF_NO_OBJECT_ATTRIBUTES, &cdev))) {
+                WDF_IO_QUEUE_CONFIG cq;
+                WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&cq, WdfIoQueueDispatchParallel);
+                cq.PowerManaged = WdfFalse;
+                cq.EvtIoDeviceControl = QbtScoIo;
+                cq.EvtIoInternalDeviceControl = QbtScoIo;
+                if (NT_SUCCESS(WdfIoQueueCreate(cdev, &cq, WDF_NO_OBJECT_ATTRIBUTES, NULL)) &&
+                    NT_SUCCESS(WdfDeviceCreateSymbolicLink(cdev, &symName))) {
+                    WdfControlFinishInitializing(cdev);
+                    gScoControlDevice = cdev;
+                } else {
+                    WdfObjectDelete(cdev);
+                }
+            }
+        }
+        if (cinit)
+            WdfDeviceInitFree(cinit);
+    }
+    return STATUS_SUCCESS;
 }

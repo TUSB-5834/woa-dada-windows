@@ -18,6 +18,7 @@ void operator delete(void *ptr, size_t) noexcept {
 }
 
 static PDEVICE_OBJECT gDiagDevice = nullptr;
+static PDEVICE_OBJECT gPdo = nullptr;
 static PDADA_AUDIO_DEV gActiveDev = nullptr;
 
 static NTSTATUS QueryInterfaceHelper(PUNKNOWN obj, REFIID req, REFIID type, REFIID base, PVOID *out) {
@@ -628,12 +629,15 @@ static NTSTATUS StartDevice(PDEVICE_OBJECT dev_obj, PIRP irp, PRESOURCELIST res)
 
     if (!NT_SUCCESS(st)) {
         DadaAudioAdapterStop(dev);
+    } else {
+        DadaBthHfpAdapterStart(dev_obj, gPdo);
     }
     return st;
 }
 
 static NTSTATUS AddDevice(PDRIVER_OBJECT driver, PDEVICE_OBJECT pdo) {
-    return PcAddAdapterDevice(driver, pdo, StartDevice, 4, sizeof(DadaDeviceExtension));
+    gPdo = pdo;
+    return PcAddAdapterDevice(driver, pdo, StartDevice, 16, sizeof(DadaDeviceExtension));
 }
 
 static NTSTATUS DispatchDiagOrPortCls(PDEVICE_OBJECT dev_obj, PIRP irp) {
@@ -768,6 +772,36 @@ static NTSTATUS DispatchDiagOrPortCls(PDEVICE_OBJECT dev_obj, PIRP irp) {
             );
             info = NT_SUCCESS(st) ? bytes_got : 0u;
         }
+    } else if (sp->MajorFunction == IRP_MJ_DEVICE_CONTROL &&
+               sp->Parameters.DeviceIoControl.IoControlCode == DADA_AUDIO_BTH_HFP_PROBE_IOCTL) {
+        ULONG in_len = sp->Parameters.DeviceIoControl.InputBufferLength;
+        ULONG out_len = sp->Parameters.DeviceIoControl.OutputBufferLength;
+        if (in_len < sizeof(DADA_BT_SCO_HFP_PROBE_REQ) || out_len < sizeof(DADA_BT_SCO_HFP_PROBE_RESP) ||
+            !irp->AssociatedIrp.SystemBuffer) {
+            st = STATUS_INVALID_PARAMETER;
+        } else {
+            DADA_BT_SCO_HFP_PROBE_REQ req =
+                *static_cast<const DADA_BT_SCO_HFP_PROBE_REQ *>(irp->AssociatedIrp.SystemBuffer);
+            DADA_BT_SCO_HFP_PROBE_RESP resp;
+            st = DadaBthHfpHandleProbeIoctl(&req, &resp);
+            if (NT_SUCCESS(st)) {
+                RtlCopyMemory(irp->AssociatedIrp.SystemBuffer, &resp, sizeof(resp));
+                info = sizeof(resp);
+            }
+        }
+    } else if (sp->MajorFunction == IRP_MJ_DEVICE_CONTROL &&
+               sp->Parameters.DeviceIoControl.IoControlCode == DADA_AUDIO_VOICE_TX_WRITE_IOCTL) {
+        ULONG in_len = sp->Parameters.DeviceIoControl.InputBufferLength;
+        if (in_len < DADA_AUDIO_FRAME_BYTES || !irp->AssociatedIrp.SystemBuffer || !gActiveDev) {
+            st = STATUS_INVALID_PARAMETER;
+        } else {
+            ULONG written = 0u;
+            st = DadaAudioVoiceWriteTxPcm(
+                gActiveDev, static_cast<const UCHAR *>(irp->AssociatedIrp.SystemBuffer),
+                in_len, &written
+            );
+            info = NT_SUCCESS(st) ? written : 0u;
+        }
     }
     irp->IoStatus.Status = st;
     irp->IoStatus.Information = info;
@@ -786,6 +820,7 @@ static NTSTATUS DispatchPnp(PDEVICE_OBJECT dev_obj, PIRP irp) {
     if (sp->MinorFunction == IRP_MN_STOP_DEVICE ||
         sp->MinorFunction == IRP_MN_REMOVE_DEVICE ||
         sp->MinorFunction == IRP_MN_SURPRISE_REMOVAL) {
+        DadaBthHfpAdapterStop(dev_obj);
         PDADA_AUDIO_DEV dev = GetDev(dev_obj);
         DadaAudioAdapterStop(dev);
         if (sp->MinorFunction == IRP_MN_REMOVE_DEVICE) {
@@ -799,11 +834,13 @@ static NTSTATUS DispatchPnp(PDEVICE_OBJECT dev_obj, PIRP irp) {
 static VOID (*gPortClsUnload)(PDRIVER_OBJECT) = nullptr;
 
 static VOID DadaAudioUnload(PDRIVER_OBJECT driver) {
+    DadaBthHfpGlobalShutdown();
     DestroyDiagDevice();
     if (gPortClsUnload) gPortClsUnload(driver);
 }
 
 extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING reg_path) {
+    DadaBthHfpGlobalInit();
     NTSTATUS st = PcInitializeAdapterDriver(driver, reg_path, AddDevice);
     if (NT_SUCCESS(st)) {
         driver->MajorFunction[IRP_MJ_PNP] = DispatchPnp;

@@ -598,6 +598,67 @@ da_u32 DadaArBuildGraphOpenCapBackend(da_u8 *pkt, da_u32 cap, da_u32 token) {
     return 40u + payload_size;
 }
 
+/* Voice Capture Backend (0x4009) with SAL mixer (0x6092) mixing phone mic (0x60C0, keeps VFR/CTRL
+ * links alive) and Host-TX stream SG 0x4001 (WR_SH_MEM_EP 0x6001..0x6006) into 0x6091 -> voice-tx. */
+da_u32 DadaArBuildGraphOpenCapBackendWithHostTxPayload(da_u8 *oob_buf, da_u32 cap) {
+    static const AR_SG_CONT_SPEC kSgs[2] = {
+        { DADA_SG_CAP_DEVICE,  2u, 1u, 2u, DADA_SG_CAP_DEVICE,  0x0B001001u, 4u, 0x2000u, 2u },
+        { DADA_SG_PLAY_STREAM, 2u, 2u, 1u, DADA_SG_PLAY_STREAM, 0x0B001001u, 1u, 0x2000u, 2u }
+    };
+    static const AR_MOD_SPEC kMods[9] = {
+        { 0u, 0x07001024u, DADA_IID_CAP_CDMA_SRC,  0u, 1u }, /* CODEC_DMA_SOURCE (0x60C0) */
+        { 0u, 0x07001010u, DADA_IID_CAP_SAL,       2u, 1u }, /* MODULE_ID_SAL (0x6092): in=2,4 out=1 */
+        { 0u, 0x0700101Au, DADA_IID_CAP_LOG_BE,    1u, 1u }, /* DATA_LOGGING BE (0x6091) */
+        { 1u, 0x07001000u, DADA_IID_PLAY_WR_EP,    0u, 1u }, /* WR_SHARED_MEM_EP (0x6001) */
+        { 1u, 0x07001005u, DADA_IID_PLAY_PCM_DEC,  1u, 1u }, /* PCM_DEC (0x6002) */
+        { 1u, 0x07001003u, DADA_IID_PLAY_PCM_CNV,  1u, 1u }, /* PCM_CNV (0x6003) */
+        { 1u, 0x0700101Bu, DADA_IID_PLAY_VOL_CTRL, 1u, 1u }, /* VOL_CTRL (0x6004) */
+        { 1u, 0x07001015u, DADA_IID_PLAY_MFC,      1u, 1u }, /* MFC (0x6005) */
+        { 1u, 0x0700101Au, DADA_IID_PLAY_LOG_FE,   1u, 1u }  /* DATA_LOGGING FE (0x6006) */
+    };
+    static const AR_CONN_SPEC kConns[8] = {
+        { DADA_IID_CAP_CDMA_SRC,  1u, DADA_IID_CAP_SAL,       2u },
+        { DADA_IID_PLAY_LOG_FE,   1u, DADA_IID_CAP_SAL,       4u },
+        { DADA_IID_CAP_SAL,       1u, DADA_IID_CAP_LOG_BE,    2u },
+        { DADA_IID_PLAY_WR_EP,    1u, DADA_IID_PLAY_PCM_DEC,  2u },
+        { DADA_IID_PLAY_PCM_DEC,  1u, DADA_IID_PLAY_PCM_CNV,  2u },
+        { DADA_IID_PLAY_PCM_CNV,  1u, DADA_IID_PLAY_VOL_CTRL, 2u },
+        { DADA_IID_PLAY_VOL_CTRL, 1u, DADA_IID_PLAY_MFC,      2u },
+        { DADA_IID_PLAY_MFC,      1u, DADA_IID_PLAY_LOG_FE,   2u }
+    };
+    return build_graph_open_payload(oob_buf, cap, kSgs, 2u, kMods, 9u, kConns, 8u);
+}
+
+da_u32 DadaArBuildGraphOpenCapBackendWithHostTx(da_u8 *pkt, da_u32 cap, da_u32 token) {
+    if (!pkt || cap < 960u) return 0u;
+    da_u32 payload_size = DadaArBuildGraphOpenCapBackendWithHostTxPayload(pkt + 40u, cap - 40u);
+    if (payload_size == 0u) return 0u;
+    da_zero(pkt, 40u);
+    DadaArBuildGprHeader(pkt, 40u + payload_size, DADA_GPR_PORT_PRIV_APM, DADA_GPR_PORT_APM, token, DADA_APM_CMD_GRAPH_OPEN);
+    wr_u32(pkt + 36u, payload_size);
+    return 40u + payload_size;
+}
+
+da_u32 DadaArBuildSalSetCfg(da_u32 step, da_u32 token, da_u8 *pkt, da_u32 cap) {
+    if (!pkt || cap < 64u) return 0u;
+    const da_u32 payload_size = 20u;
+    build_inline_apm_cmd(pkt, payload_size, DADA_GPR_PORT_PRIV_APM, DADA_GPR_PORT_APM, token, DADA_APM_CMD_SET_CFG);
+    da_u8 *p = pkt + 40u;
+    wr_u32(p + 0u, DADA_IID_CAP_SAL);
+    if (step == 0u) {
+        wr_u32(p + 4u, 0x08001016u); /* PARAM_ID_SAL_OUTPUT_CFG */
+        wr_u32(p + 8u, 4u);
+        wr_u32(p + 16u, DADA_AUDIO_BITS);
+        return 40u + payload_size;
+    } else if (step == 1u) {
+        wr_u32(p + 4u, 0x0800101Eu); /* PARAM_ID_SAL_LIMITER_ENABLE */
+        wr_u32(p + 8u, 4u);
+        wr_u32(p + 16u, 1u);
+        return 40u + payload_size;
+    }
+    return 0u;
+}
+
 static da_u32 build_module_enable_cfg(da_u8 *pkt, da_u32 token, da_u32 iid) {
     /* Exact match to audioreach_send_u32_param(PARAM_ID_MODULE_ENABLE, 1) in audioreach.c:778-803 */
     const da_u32 payload_size = 20u;

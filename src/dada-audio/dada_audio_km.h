@@ -7,6 +7,7 @@
 #include "../dada-smmu/abi.h"
 #include "../dada-sensors/abi.h"
 #include "../dada-haptics/abi.h"
+#include "../dada-bluetooth/sco.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -124,6 +125,14 @@ typedef struct _DADA_AUDIO_DEV {
     ULONG VoiceRxTail;
     ULONG VoiceRxCount;
     volatile LONG VoiceHostRxActive;
+
+    /* Kernel ring buffer for Host-TX voice PCM injection (48 kHz stereo 16-bit LE) */
+    KSPIN_LOCK VoiceTxLock;
+    PUCHAR VoiceTxRing;
+    ULONG VoiceTxHead;
+    ULONG VoiceTxTail;
+    ULONG VoiceTxCount;
+    volatile LONG VoiceHostTxActive;
 } DADA_AUDIO_DEV, *PDADA_AUDIO_DEV;
 
 static __forceinline ULONG DadaMmioRead32(PUCHAR base, ULONG offset) {
@@ -164,6 +173,7 @@ NTSTATUS DadaMicStart(
     PVOID service_ctx
 );
 VOID DadaMicStop(PDADA_AUDIO_DEV dev, PDADA_MIC_CTX mic);
+VOID DadaMicSetMute(PDADA_MIC_CTX mic, BOOLEAN mute);
 VOID DadaMicPoll(PDADA_MIC_CTX mic);
 
 /* audio_engine.c */
@@ -192,6 +202,22 @@ NTSTATUS DadaAudioVoiceReadRxPcm(
     UCHAR *out_buf,
     ULONG out_cap,
     ULONG *bytes_out
+);
+NTSTATUS DadaAudioVoiceWriteTxPcm(
+    PDADA_AUDIO_DEV dev,
+    const UCHAR *in_buf,
+    ULONG in_bytes,
+    ULONG *written_out
+);
+
+/* bth_hfp.cpp */
+VOID DadaBthHfpGlobalInit(VOID);
+VOID DadaBthHfpGlobalShutdown(VOID);
+VOID DadaBthHfpAdapterStart(PDEVICE_OBJECT fdo, PDEVICE_OBJECT pdo);
+VOID DadaBthHfpAdapterStop(PDEVICE_OBJECT fdo);
+NTSTATUS DadaBthHfpHandleProbeIoctl(
+    const DADA_BT_SCO_HFP_PROBE_REQ *req,
+    DADA_BT_SCO_HFP_PROBE_RESP *resp
 );
 
 #ifdef __cplusplus

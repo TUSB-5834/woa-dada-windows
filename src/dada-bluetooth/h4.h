@@ -12,6 +12,9 @@ static unsigned QbtWireLength(const unsigned char *p, unsigned have) {
     case 4:
         header = 3;
         break;
+    case 3:
+        header = 4;
+        break;
     case 2:
         header = 5;
         break;

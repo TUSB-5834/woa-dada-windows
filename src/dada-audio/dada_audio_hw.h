@@ -177,10 +177,12 @@ extern "C" {
 #define DADA_VOICE_DEFAULT_VOLUME_INDEX         3u
 #define DADA_VOICE_ROUTE_EARPIECE               0u
 #define DADA_VOICE_ROUTE_SPEAKER                1u
-#define DADA_VOICE_ROUTE_HOST_PCM               2u /* Bluetooth / USB / default Windows render via Host-RX tap */
+#define DADA_VOICE_ROUTE_HOST_PCM               2u /* Bluetooth A2DP / USB render via Host-RX tap */
+#define DADA_VOICE_ROUTE_HOST_DUPLEX            3u /* Bluetooth HFP full-duplex (Host-RX + Host-TX via SAL) */
 #define DADA_VOICE_FLAG_PROBE_ONLY              0x00000001u
 #define DADA_VOICE_FLAG_PROBE_WITH_BE           0x00000002u
 #define DADA_VOICE_FLAG_HOST_RX                 0x00000004u /* Tap voice-rx via SPLITTER (0x6012) -> RD_SH_MEM_EP (0x6024) */
+#define DADA_VOICE_FLAG_HOST_TX                 0x00000008u /* Mix Host-TX WR_SH_MEM_EP (0x6001..0x6006) into voice-tx via SAL (0x6092) */
 
 #define DADA_PRM_CMD_REQUEST_HW_RSC             0x0100100Fu
 #define DADA_PRM_CMD_RELEASE_HW_RSC             0x01001010u
@@ -211,6 +213,7 @@ extern "C" {
 #define DADA_SG_CAP_DEVICE              0x4009u
 #define DADA_SG_CAP_STREAM              0x4003u
 #define DADA_IID_CAP_CDMA_SRC           0x60C0u
+#define DADA_IID_CAP_SAL                0x6092u
 #define DADA_IID_CAP_LOG_BE             0x6091u
 #define DADA_IID_CAP_LOG_FE             0x6020u
 #define DADA_IID_CAP_MFC                0x6021u
@@ -229,6 +232,8 @@ extern "C" {
 #define DADA_AUDIO_VOICE_STOP_IOCTL     0x0022240Cu
 #define DADA_AUDIO_VOICE_STATUS_IOCTL   0x00222410u
 #define DADA_AUDIO_VOICE_RX_READ_IOCTL  0x00222414u
+#define DADA_AUDIO_BTH_HFP_PROBE_IOCTL  0x00222418u
+#define DADA_AUDIO_VOICE_TX_WRITE_IOCTL 0x0022241Cu
 #define DADA_AUDIO_VOICE_ABI_VERSION    1u
 
 typedef struct {
@@ -421,6 +426,9 @@ da_u32 DadaArBuildGraphOpenPlayBackend(da_u8 *pkt, da_u32 cap, da_u32 token);
 da_u32 DadaArBuildGraphOpenPlayBackendWithTapPayload(da_u8 *oob_buf, da_u32 cap);
 da_u32 DadaArBuildGraphOpenPlayBackendWithTap(da_u8 *pkt, da_u32 cap, da_u32 token);
 da_u32 DadaArBuildGraphOpenCapBackend(da_u8 *pkt, da_u32 cap, da_u32 token);
+da_u32 DadaArBuildGraphOpenCapBackendWithHostTxPayload(da_u8 *oob_buf, da_u32 cap);
+da_u32 DadaArBuildGraphOpenCapBackendWithHostTx(da_u8 *pkt, da_u32 cap, da_u32 token);
+da_u32 DadaArBuildSalSetCfg(da_u32 step, da_u32 token, da_u8 *pkt, da_u32 cap);
 da_u32 DadaArBuildPlaybackSetCfg(da_u32 step, da_u32 token, da_u8 *pkt, da_u32 cap);
 da_u32 DadaArBuildCaptureSetCfg(da_u32 step, da_u32 token, da_u8 *pkt, da_u32 cap);
 da_u32 DadaArBuildVoiceVsidCfg(da_u8 *pkt, da_u32 cap, da_u32 token, da_u32 vsid);

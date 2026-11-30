@@ -25,6 +25,7 @@ struct _DADA_MIC_CTX {
     ULONG CmdId;
     ULONGLONG SettleAt;
     BOOLEAN ResetClaimed;
+    BOOLEAN Muted;
 };
 
 static const ULONG kLpiPinNums[4] = { 0u, 1u, 2u, 14u };
@@ -312,12 +313,25 @@ VOID DadaMicStop(PDADA_AUDIO_DEV dev, PDADA_MIC_CTX mic) {
     ExFreePoolWithTag(mic, DADA_AUDIO_TAG);
 }
 
+VOID DadaMicSetMute(PDADA_MIC_CTX mic, BOOLEAN mute) {
+    if (!mic || !mic->Tx) return;
+    mic->Muted = mute;
+    ULONG ctl = mute ? 0x34u : 0x24u;
+    DadaMmioWrite32(mic->Tx, 0x0400u, ctl);
+    DadaMmioWrite32(mic->Tx, 0x0480u, ctl);
+    KeMemoryBarrier();
+}
+
 VOID DadaMicPoll(PDADA_MIC_CTX mic) {
     if (!mic || !mic->SettleAt || KeQueryInterruptTime() < mic->SettleAt) return;
     da_u32 cnt = 0;
     const DADA_MIC_REG_OP *seq = DadaMicGetSettledSequence(&cnt);
     for (ULONG i = 0; i < cnt; i++) {
-        DadaMmioWrite32(mic->Tx, seq[i].Reg, seq[i].Value);
+        ULONG val = seq[i].Value;
+        if (mic->Muted && (seq[i].Reg == 0x0400u || seq[i].Reg == 0x0480u)) {
+            val |= 0x10u; /* preserve hardware mute bit */
+        }
+        DadaMmioWrite32(mic->Tx, seq[i].Reg, val);
     }
     mic->SettleAt = 0;
 }
