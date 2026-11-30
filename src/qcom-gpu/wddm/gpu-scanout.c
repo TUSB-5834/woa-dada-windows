@@ -352,7 +352,7 @@ BOOLEAN QcomGpuScanoutPump(PVOID context) {
     A830_ADAPTER *a=context;GPU_SCANOUT *s=a->GpuScanout;if(!s)return FALSE;
     if(s->Pending) {
         NTSTATUS retired=QcomGpuScanoutRetire(a);
-        if(retired==STATUS_PENDING)return TRUE;
+        if(retired==STATUS_PENDING)return FALSE;
         if(!NT_SUCCESS(retired)){InterlockedExchange(&a->Failed,retired);return TRUE;}
         DropRequest(&s->Active);
     }
@@ -366,12 +366,12 @@ BOOLEAN QcomGpuScanoutPump(PVOID context) {
         NTSTATUS status=QcomGpuScanoutIssue(a,s->Active.Source,s->Active.Size,s->Active.Pitch,s->Active.Address,&s->Fence);
         if(status==STATUS_DEVICE_BUSY)return TRUE;
         if(!NT_SUCCESS(status)){InterlockedExchange(&a->Failed,status);return TRUE;}
-        return TRUE;
+        return FALSE;
     }
     REQUEST_ACCESS access={0};access.Adapter=a;access.Release=TRUE;
     NTSTATUS status=SynchronizeRequest(&access);
     if(!NT_SUCCESS(status)){InterlockedExchange(&a->Failed,status);return TRUE;}
-    return InterlockedCompareExchange(&s->Barrier,0,0)!=0;
+    return FALSE;
 }
 NTSTATUS QcomGpuScanoutStop(PVOID context) {
     A830_ADAPTER *a=context;GPU_SCANOUT *s=a->GpuScanout;if(!s)return STATUS_SUCCESS;

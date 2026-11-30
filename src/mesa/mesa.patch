@@ -2265,6 +2265,17 @@ diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
     WSI_CB(WaitSemaphores);
  #undef WSI_CB
  
+diff --git a/src/vulkan/wsi/wsi_common_private.h b/src/vulkan/wsi/wsi_common_private.h
+--- a/src/vulkan/wsi/wsi_common_private.h
++++ b/src/vulkan/wsi/wsi_common_private.h
+@@ -238,6 +238,7 @@
+     */
+    VkSemaphore present_id_timeline;
+    bool present_wait_enabled;
++   bool async_sw_present;
+ 
+    int signal_dma_buf_from_semaphore;
+    /**
 diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
 --- a/src/vulkan/wsi/wsi_common.c
 +++ b/src/vulkan/wsi/wsi_common.c
@@ -2276,6 +2287,15 @@ diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
     if (wsi->has_present_wait)
        WSI_GET_CB(WaitSemaphores);
  #undef WSI_GET_CB
+@@ -2886,7 +2887,7 @@
+ #endif
+       }
+ 
+-      if (wsi->sw) {
++      if (wsi->sw && !swapchain->async_sw_present) {
+          wsi->WaitForFences(vk_device_to_handle(dev),
+                             1, &swapchain->fences[image_index], true, ~0ull);
+       }
 @@ -3084,8 +3085,29 @@
  {
     VkMemoryPropertyFlags req_props = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
@@ -2310,10 +2330,147 @@ diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
 diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win32.cpp
 --- a/src/vulkan/wsi/wsi_common_win32.cpp
 +++ b/src/vulkan/wsi/wsi_common_win32.cpp
-@@ -820,15 +820,33 @@
-    if (chain->dxgi)
-       return wsi_win32_queue_present_dxgi(chain, image, damage);
+@@ -36,7 +36,9 @@
+ #include "wsi_common_entrypoints.h"
+ #include "wsi_common_private.h"
  
++#include <d3d11.h>
+ #include <dxgi1_4.h>
++#include <dxgi1_5.h>
+ #include <directx/d3d12.h>
+ #include <dxguids/dxguids.h>
+ 
+@@ -109,6 +111,26 @@
+    VkExtent2D                 extent;
+    HWND wnd;
+    HDC chain_dc;
++   struct {
++      HMODULE d3d11_mod;
++      ID3D11Device *device;
++      ID3D11DeviceContext *context;
++      IDXGISwapChain1 *swapchain;
++      bool allow_tearing;
++      DXGI_FORMAT format;
++   } d3d11;
++   struct {
++      HANDLE thread;
++      mtx_t mutex;
++      struct u_cnd_monotonic cond;
++      uint32_t *queue;
++      uint32_t head;
++      uint32_t tail;
++      uint32_t count;
++      uint32_t cap;
++      bool stop;
++      bool initialized;
++   } async;
+    struct wsi_win32_image     images[0];
+ };
+ 
+@@ -192,8 +214,8 @@
+        */
+       caps->surfaceCapabilities.minImageCount = caps->surfaceCapabilities.maxImageCount = 2;
+    } else {
+-      caps->surfaceCapabilities.minImageCount = 1;
+-      /* Software callbacke, there is no real maximum */
++      caps->surfaceCapabilities.minImageCount = 3;
++      /* Software callback, there is no real maximum */
+       caps->surfaceCapabilities.maxImageCount = 0;
+    }
+ 
+@@ -383,6 +405,8 @@
+ }
+ 
+ static const VkPresentModeKHR present_modes_gdi[] = {
++   VK_PRESENT_MODE_IMMEDIATE_KHR,
++   VK_PRESENT_MODE_MAILBOX_KHR,
+    VK_PRESENT_MODE_FIFO_KHR,
+ };
+ static const VkPresentModeKHR present_modes_dxgi[] = {
+@@ -556,10 +580,11 @@
+    chain->wnd = win32_surface->hwnd;
+    image->chain = chain;
+ 
+-   if (chain->dxgi)
++   if (chain->dxgi || chain->d3d11.swapchain)
+       return VK_SUCCESS;
+ 
+-   chain->chain_dc = GetDC(chain->wnd);
++   if (!chain->chain_dc)
++      chain->chain_dc = GetDC(chain->wnd);
+    image->sw.dc = CreateCompatibleDC(chain->chain_dc);
+    HBITMAP bmp = NULL;
+ 
+@@ -600,6 +625,27 @@
+    wsi_destroy_image(&chain->base, &image->base);
+ }
+ 
++static void
++wsi_win32_d3d11_finish(struct wsi_win32_swapchain *chain)
++{
++   if (chain->d3d11.swapchain) {
++      chain->d3d11.swapchain->Release();
++      chain->d3d11.swapchain = NULL;
++   }
++   if (chain->d3d11.context) {
++      chain->d3d11.context->Release();
++      chain->d3d11.context = NULL;
++   }
++   if (chain->d3d11.device) {
++      chain->d3d11.device->Release();
++      chain->d3d11.device = NULL;
++   }
++   if (chain->d3d11.d3d11_mod) {
++      FreeLibrary(chain->d3d11.d3d11_mod);
++      chain->d3d11.d3d11_mod = NULL;
++   }
++}
++
+ static VkResult
+ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
+                             const VkAllocationCallbacks *allocator)
+@@ -607,10 +653,32 @@
+    struct wsi_win32_swapchain *chain =
+       (struct wsi_win32_swapchain *) drv_chain;
+ 
++   if (chain->async.thread) {
++      mtx_lock(&chain->async.mutex);
++      chain->async.stop = true;
++      u_cnd_monotonic_broadcast(&chain->async.cond);
++      mtx_unlock(&chain->async.mutex);
++      WaitForSingleObject(chain->async.thread, INFINITE);
++      CloseHandle(chain->async.thread);
++      chain->async.thread = NULL;
++   }
++   if (chain->async.initialized) {
++      u_cnd_monotonic_destroy(&chain->async.cond);
++      mtx_destroy(&chain->async.mutex);
++      chain->async.initialized = false;
++   }
++   if (chain->async.queue) {
++      vk_free(allocator, chain->async.queue);
++      chain->async.queue = NULL;
++   }
++
++   wsi_win32_d3d11_finish(chain);
++
+    for (uint32_t i = 0; i < chain->base.image_count; i++)
+       wsi_win32_image_finish(chain, allocator, &chain->images[i]);
+ 
+-   DeleteDC(chain->chain_dc);
++   if (chain->chain_dc)
++      ReleaseDC(chain->wnd, chain->chain_dc);
+ 
+    if (chain->surface->current_swapchain == chain)
+       chain->surface->current_swapchain = NULL;
+@@ -805,6 +873,86 @@
+    return VK_SUCCESS;
+ }
+ 
++static void
++wsi_win32_present_image_cpu(struct wsi_win32_swapchain *chain,
++                            struct wsi_win32_image *image)
++{
 +   VkDeviceMemory cpu_mem = chain->base.blit.type != WSI_SWAPCHAIN_NO_BLIT ?
 +      image->base.blit.memory : image->base.memory;
 +   if (cpu_mem != VK_NULL_HANDLE && chain->base.wsi->InvalidateMappedMemoryRanges) {
@@ -2327,13 +2484,26 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
 +      chain->base.wsi->InvalidateMappedMemoryRanges(chain->base.device, 1, &range);
 +   }
 +
-    char *ptr = (char *)image->base.cpu_map;
-    char *dptr = (char *)image->sw.ppvBits;
- 
--   for (unsigned h = 0; h < chain->extent.height; h++) {
--      memcpy(dptr, ptr, chain->extent.width * 4);
--      dptr += image->sw.bmp_row_pitch;
--      ptr += image->base.row_pitches[0];
++   if (chain->d3d11.swapchain) {
++      ID3D11Texture2D *backbuf = nullptr;
++      HRESULT hr = chain->d3d11.swapchain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void **)&backbuf);
++      if (SUCCEEDED(hr) && backbuf) {
++         chain->d3d11.context->UpdateSubresource(backbuf, 0, nullptr,
++                                                 image->base.cpu_map,
++                                                 image->base.row_pitches[0], 0);
++         backbuf->Release();
++         UINT sync = (chain->base.present_mode == VK_PRESENT_MODE_FIFO_KHR) ? 1 : 0;
++         UINT flags = (sync == 0 && chain->d3d11.allow_tearing) ? DXGI_PRESENT_ALLOW_TEARING : 0;
++         hr = chain->d3d11.swapchain->Present(sync, flags);
++         if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
++            chain->status = VK_ERROR_DEVICE_LOST;
++      }
++      return;
++   }
++
++   char *ptr = (char *)image->base.cpu_map;
++   char *dptr = (char *)image->sw.ppvBits;
++
 +   if (image->sw.bmp_row_pitch == (int)image->base.row_pitches[0] &&
 +       image->sw.bmp_row_pitch == (int)(chain->extent.width * 4)) {
 +      memcpy(dptr, ptr, (size_t)image->sw.bmp_row_pitch * chain->extent.height);
@@ -2343,9 +2513,248 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
 +         dptr += image->sw.bmp_row_pitch;
 +         ptr += image->base.row_pitches[0];
 +      }
++   }
++   if (!BitBlt(chain->chain_dc, 0, 0, chain->extent.width, chain->extent.height, image->sw.dc, 0, 0, SRCCOPY))
++      chain->status = VK_ERROR_MEMORY_MAP_FAILED;
++}
++
++static DWORD WINAPI
++wsi_win32_present_thread(LPVOID param)
++{
++   struct wsi_win32_swapchain *chain = (struct wsi_win32_swapchain *)param;
++   for (;;) {
++      mtx_lock(&chain->async.mutex);
++      while (chain->async.count == 0 && !chain->async.stop)
++         u_cnd_monotonic_wait(&chain->async.cond, &chain->async.mutex);
++      if (chain->async.count == 0 && chain->async.stop) {
++         mtx_unlock(&chain->async.mutex);
++         break;
++      }
++      uint32_t image_index = chain->async.queue[chain->async.head];
++      chain->async.head = (chain->async.head + 1) % chain->async.cap;
++      chain->async.count--;
++      mtx_unlock(&chain->async.mutex);
++
++      struct wsi_win32_image *image = &chain->images[image_index];
++      if (chain->base.fences[image_index] != VK_NULL_HANDLE) {
++         chain->base.wsi->WaitForFences(chain->base.device, 1,
++                                        &chain->base.fences[image_index],
++                                        VK_TRUE, UINT64_MAX);
++      }
++      wsi_win32_present_image_cpu(chain, image);
++      wsi_win32_set_image_idle(chain, image);
++   }
++   return 0;
++}
++
+ static VkResult
+ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
+                         uint32_t image_index,
+@@ -820,17 +968,18 @@
+    if (chain->dxgi)
+       return wsi_win32_queue_present_dxgi(chain, image, damage);
+ 
+-   char *ptr = (char *)image->base.cpu_map;
+-   char *dptr = (char *)image->sw.ppvBits;
+-
+-   for (unsigned h = 0; h < chain->extent.height; h++) {
+-      memcpy(dptr, ptr, chain->extent.width * 4);
+-      dptr += image->sw.bmp_row_pitch;
+-      ptr += image->base.row_pitches[0];
++   if (chain->async.thread) {
++      mtx_lock(&chain->async.mutex);
++      image->state = WSI_IMAGE_QUEUED;
++      chain->async.queue[chain->async.tail] = image_index;
++      chain->async.tail = (chain->async.tail + 1) % chain->async.cap;
++      chain->async.count++;
++      u_cnd_monotonic_signal(&chain->async.cond);
++      mtx_unlock(&chain->async.mutex);
++      return chain->status;
     }
 -   if (!StretchBlt(chain->chain_dc, 0, 0, chain->extent.width, chain->extent.height, image->sw.dc, 0, 0, chain->extent.width, chain->extent.height, SRCCOPY))
-+   if (!BitBlt(chain->chain_dc, 0, 0, chain->extent.width, chain->extent.height, image->sw.dc, 0, 0, SRCCOPY))
-       chain->status = VK_ERROR_MEMORY_MAP_FAILED;
+-      chain->status = VK_ERROR_MEMORY_MAP_FAILED;
  
++   wsi_win32_present_image_cpu(chain, image);
     wsi_win32_set_image_idle(chain, image);
+ 
+    return chain->status;
+@@ -910,6 +1059,160 @@
+    return VK_SUCCESS;
+ }
+ 
++static void
++wsi_win32_try_init_d3d11_dxgi(wsi_win32_surface *surface,
++                              const VkSwapchainCreateInfoKHR *create_info,
++                              struct wsi_win32_swapchain *chain)
++{
++   DXGI_FORMAT dxgi_fmt = DXGI_FORMAT_UNKNOWN;
++   switch (create_info->imageFormat) {
++   case VK_FORMAT_B8G8R8A8_UNORM:
++   case VK_FORMAT_B8G8R8A8_SRGB:
++      dxgi_fmt = DXGI_FORMAT_B8G8R8A8_UNORM;
++      break;
++   case VK_FORMAT_R8G8B8A8_UNORM:
++   case VK_FORMAT_R8G8B8A8_SRGB:
++      dxgi_fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
++      break;
++   default:
++      return;
++   }
++
++   HMODULE d3d11_mod = LoadLibraryW(L"d3d11.dll");
++   if (!d3d11_mod)
++      return;
++   PFN_D3D11_CREATE_DEVICE create_fn =
++      (PFN_D3D11_CREATE_DEVICE)GetProcAddress(d3d11_mod, "D3D11CreateDevice");
++   if (!create_fn) {
++      FreeLibrary(d3d11_mod);
++      return;
++   }
++
++   static const D3D_FEATURE_LEVEL levels[] = {
++      D3D_FEATURE_LEVEL_11_0,
++      D3D_FEATURE_LEVEL_10_1,
++      D3D_FEATURE_LEVEL_10_0,
++   };
++   static const D3D_DRIVER_TYPE drivers[] = {
++      D3D_DRIVER_TYPE_HARDWARE,
++      D3D_DRIVER_TYPE_WARP,
++   };
++
++   ID3D11Device *dev = nullptr;
++   ID3D11DeviceContext *ctx = nullptr;
++   for (unsigned i = 0; i < ARRAY_SIZE(drivers); i++) {
++      HRESULT hr = create_fn(nullptr, drivers[i], nullptr,
++                             D3D11_CREATE_DEVICE_BGRA_SUPPORT,
++                             levels, ARRAY_SIZE(levels), D3D11_SDK_VERSION,
++                             &dev, nullptr, &ctx);
++      if (SUCCEEDED(hr) && dev && ctx)
++         break;
++      if (ctx) { ctx->Release(); ctx = nullptr; }
++      if (dev) { dev->Release(); dev = nullptr; }
++   }
++   if (!dev || !ctx) {
++      FreeLibrary(d3d11_mod);
++      return;
++   }
++
++   IDXGIDevice *dxgi_dev = nullptr;
++   IDXGIAdapter *adapter = nullptr;
++   IDXGIFactory2 *factory2 = nullptr;
++   IDXGIFactory5 *factory5 = nullptr;
++   IDXGISwapChain1 *sc = nullptr;
++   BOOL allow_tearing = FALSE;
++
++   if (SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice), (void **)&dxgi_dev)) &&
++       SUCCEEDED(dxgi_dev->GetAdapter(&adapter)) &&
++       SUCCEEDED(adapter->GetParent(__uuidof(IDXGIFactory2), (void **)&factory2))) {
++      if (SUCCEEDED(factory2->QueryInterface(__uuidof(IDXGIFactory5), (void **)&factory5))) {
++         factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING,
++                                       &allow_tearing, sizeof(allow_tearing));
++         factory5->Release();
++      }
++      DXGI_SWAP_CHAIN_DESC1 desc = {};
++      desc.Width = create_info->imageExtent.width;
++      desc.Height = create_info->imageExtent.height;
++      desc.Format = dxgi_fmt;
++      desc.SampleDesc.Count = 1;
++      desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
++      desc.BufferCount = 3;
++      desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
++      desc.Scaling = DXGI_SCALING_STRETCH;
++      desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
++      desc.Flags = allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
++
++      HRESULT hr = factory2->CreateSwapChainForHwnd(dev, surface->base.hwnd, &desc,
++                                                    nullptr, nullptr, &sc);
++      if (FAILED(hr) && allow_tearing) {
++         allow_tearing = FALSE;
++         desc.Flags = 0;
++         hr = factory2->CreateSwapChainForHwnd(dev, surface->base.hwnd, &desc,
++                                               nullptr, nullptr, &sc);
++      }
++      if (SUCCEEDED(hr) && sc)
++         factory2->MakeWindowAssociation(surface->base.hwnd, DXGI_MWA_NO_ALT_ENTER);
++      else if (sc) {
++         sc->Release();
++         sc = nullptr;
++      }
++   }
++
++   if (factory2) factory2->Release();
++   if (adapter) adapter->Release();
++   if (dxgi_dev) dxgi_dev->Release();
++
++   if (sc) {
++      chain->d3d11.d3d11_mod = d3d11_mod;
++      chain->d3d11.device = dev;
++      chain->d3d11.context = ctx;
++      chain->d3d11.swapchain = sc;
++      chain->d3d11.allow_tearing = allow_tearing != FALSE;
++      chain->d3d11.format = dxgi_fmt;
++   } else {
++      ctx->Release();
++      dev->Release();
++      FreeLibrary(d3d11_mod);
++   }
++}
++
++static void
++wsi_win32_start_async_presenter(struct wsi_win32_swapchain *chain,
++                                const VkAllocationCallbacks *allocator,
++                                unsigned num_images)
++{
++   if (num_images < 2)
++      return;
++   uint32_t cap = num_images + 2;
++   chain->async.queue = (uint32_t *)vk_zalloc(allocator, cap * sizeof(uint32_t),
++                                              8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   if (!chain->async.queue)
++      return;
++   if (mtx_init(&chain->async.mutex, mtx_plain) != thrd_success) {
++      vk_free(allocator, chain->async.queue);
++      chain->async.queue = NULL;
++      return;
++   }
++   if (u_cnd_monotonic_init(&chain->async.cond) != thrd_success) {
++      mtx_destroy(&chain->async.mutex);
++      vk_free(allocator, chain->async.queue);
++      chain->async.queue = NULL;
++      return;
++   }
++   chain->async.cap = cap;
++   chain->async.initialized = true;
++   chain->async.thread = CreateThread(nullptr, 0, wsi_win32_present_thread, chain, 0, nullptr);
++   if (chain->async.thread) {
++      chain->base.async_sw_present = true;
++   } else {
++      u_cnd_monotonic_destroy(&chain->async.cond);
++      mtx_destroy(&chain->async.mutex);
++      vk_free(allocator, chain->async.queue);
++      chain->async.queue = NULL;
++      chain->async.initialized = false;
++   }
++}
++
+ static VkResult
+ wsi_win32_surface_create_swapchain(
+    VkIcdSurfaceBase *icd_surface,
+@@ -992,6 +1295,8 @@
+       result = wsi_win32_surface_create_swapchain_dxgi(surface, device, wsi, create_info, chain);
+       if (result != VK_SUCCESS)
+          goto fail;
++   } else {
++      wsi_win32_try_init_d3d11_dxgi(surface, create_info, chain);
+    }
+ 
+    for (uint32_t image = 0; image < num_images; image++) {
+@@ -1004,6 +1309,9 @@
+       chain->base.image_count++;
+    }
+ 
++   if (!chain->dxgi)
++      wsi_win32_start_async_presenter(chain, allocator, num_images);
++
+    *swapchain_out = &chain->base;
+ 
+    return VK_SUCCESS;

@@ -524,7 +524,6 @@ VOID A830Worker(PVOID context) {
 #ifndef DADA_RENDER_ONLY
         now=KeQueryInterruptTime();BOOLEAN tick=!dpu && a->VsyncEnabled && now>=nextVsync;
         if(tick)nextVsync=now+vsyncPeriod;
-        if(QcomGpuScanoutEnabled(a))QcomGpuScanoutPump(a);
         if(!dpu && !QcomGpuScanoutEnabled(a) && (tick || !a->VsyncEnabled) && InterlockedExchange(&a->FlipPending,0) && a->Framebuffer && ExAcquireRundownProtection(&a->ScanoutAccess)) {
             ULONGLONG offset=a->ScanoutOffset;ULONG pitch=a->ScanoutPitch;
             PUCHAR source=a->ScanoutCpu?a->ScanoutCpu:a->Memory.Segment.Cpu+(SIZE_T)offset;
@@ -545,6 +544,7 @@ VOID A830Worker(PVOID context) {
         }
 #endif
         InterlockedExchange(&a->WorkerBusy,1);
+        { KIRQL qOld; KeAcquireSpinLock(&a->QueueLock,&qOld); KeReleaseSpinLock(&a->QueueLock,qOld); }
         for(;;) {
             if(a->Failed || a->Stopping)break;
 #ifndef DADA_RENDER_ONLY
@@ -563,7 +563,11 @@ VOID A830Worker(PVOID context) {
             if(a->Failed || a->Stopping){ExInterlockedInsertHeadList(&a->Pending,entry,&a->QueueLock);break;}
             /* CPU paging/Blt jobs form a global ordering barrier. Never run
                them before earlier GPU work, and never issue later work across one. */
-            if(!IsListEmpty(&a->Inflight) && job->Dma.Operation!=5) {
+            BOOLEAN gpuBusy=!IsListEmpty(&a->Inflight);
+#ifndef DADA_RENDER_ONLY
+            if(QcomGpuScanoutBusy(a))gpuBusy=TRUE;
+#endif
+            if(gpuBusy && !HardwareJob(&job->Dma)) {
                 ExInterlockedInsertHeadList(&a->Pending,entry,&a->QueueLock);break;
             }
             if((job->Dma.Operation==5 && job->Dma.Prepared) || job->Dma.Operation==7) {
