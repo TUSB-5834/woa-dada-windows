@@ -54,6 +54,7 @@ typedef struct {
     ULONG VoiceRoute;
     ULONG VoiceMicMuted;
     ULONG VoiceRxMuted;
+    LONGLONG VoiceSilentLastMs;
     ENGINE_FLOW Flow[2];
     DADA_AUDIO_GPR_RX_REP RxBuf;
     UCHAR GraphOpenPkt[800];
@@ -895,7 +896,8 @@ static NTSTATUS StartVoiceSession(
     if (fail_step_out) *fail_step_out = 0u;
     if (spf_state_out) *spf_state_out = 0u;
 
-    /* Cleanly stop any prior voice session or media streams first. */
+    /* Cleanly suspend any active media streams while keeping dev->RunningMask intact
+     * so Windows WaveRT streams resume automatically as soon as the voice call ends. */
     if (rt->VoiceActive || rt->VoiceOpen || rt->VoicePersistCount > 0u) {
         StopVoiceSession(dev, rt);
     }
@@ -904,12 +906,12 @@ static NTSTATUS StartVoiceSession(
             if (rt->Flow[dir].GraphOpen || rt->Flow[dir].Streaming) {
                 StopFlow(dev, rt, dir);
             }
-            if (InterlockedCompareExchange(&dev->RunningMask, 0, 0) & (1L << dir)) {
-                InterlockedAnd(&dev->RunningMask, ~(1L << dir));
-                dev->Stream[dir].Status = STATUS_DEVICE_BUSY;
-                KeSetEvent(&dev->Stream[dir].IdleEvent, IO_NO_INCREMENT, FALSE);
+            if (dir == 1u && dev->Stream[dir].Pcm && dev->Stream[dir].PcmSize) {
+                RtlZeroMemory(dev->Stream[dir].Pcm, dev->Stream[dir].PcmSize);
             }
+            KeSetEvent(&dev->Stream[dir].IdleEvent, IO_NO_INCREMENT, FALSE);
         }
+        rt->VoiceSilentLastMs = NowMs();
     }
 
     rt->VoiceMode = TRUE;
@@ -1224,6 +1226,22 @@ static NTSTATUS ApplyVoiceControl(
     return st;
 }
 
+static VOID AdvanceSilentStream(PDADA_PCM_STREAM pcm, ULONG dt_ms) {
+    ULONG pcm_size = pcm->PcmSize;
+    if (!pcm_size || !dt_ms) return;
+    if (dt_ms > 25u) dt_ms = 25u;
+    ULONG bytes = dt_ms * 192u; /* 48 kHz * 2 ch * 2 B = 192 B/ms */
+    KIRQL irql;
+    ULONGLONG before = (ULONGLONG)InterlockedExchangeAdd64(&pcm->TransferredBytes, bytes);
+    InterlockedExchange(&pcm->Offset, (LONG)((before + bytes) % pcm_size));
+    KeAcquireSpinLock(&pcm->NotifyLock, &irql);
+    if (pcm->NotifyEvent && pcm->NotifyBytes &&
+        (before / pcm->NotifyBytes) != ((before + bytes) / pcm->NotifyBytes)) {
+        KeSetEvent(pcm->NotifyEvent, IO_SOUND_INCREMENT, FALSE);
+    }
+    KeReleaseSpinLock(&pcm->NotifyLock, irql);
+}
+
 static VOID HandlePendingVoiceCmd(PDADA_AUDIO_DEV dev, AUDIO_RUNTIME *rt) {
     LONG cmd = InterlockedExchange(&dev->VoiceCmd, DADA_VOICE_CMD_NONE);
     if (cmd == DADA_VOICE_CMD_NONE) return;
@@ -1307,6 +1325,11 @@ static VOID AudioWorkerMain(PVOID ctx) {
                 rt->CurrentDir = dir;
 
                 if ((mask & (1L << dir)) && !flow->GraphOpen && !flow->Streaming) {
+                    if (pcm->PcmSize) {
+                        ULONGLONG done = (ULONGLONG)InterlockedCompareExchange64(&pcm->TransferredBytes, 0, 0);
+                        InterlockedExchange(&pcm->Offset, (LONG)(done % pcm->PcmSize));
+                    }
+                    KeClearEvent(&pcm->IdleEvent);
                     NTSTATUS st = dir ? OpenAndStartCaptureFlow(dev, rt) : OpenAndStartPlaybackFlow(dev, rt);
                     pcm->Status = st;
                     if (!NT_SUCCESS(st)) {
@@ -1326,6 +1349,22 @@ static VOID AudioWorkerMain(PVOID ctx) {
                     StopFlow(dev, rt, dir);
                     InterlockedAnd(&dev->RunningMask, ~(1L << dir));
                     KeSetEvent(&pcm->IdleEvent, IO_NO_INCREMENT, FALSE);
+                }
+            }
+        } else if (mask != 0) {
+            /* Keep active Windows media streams silently pacing during a voice call so players
+             * neither stall nor drop KSSTATE_RUN, and auto-resume hardware audio on hangup. */
+            LONGLONG now_ms = NowMs();
+            if (rt->VoiceSilentLastMs <= 0 || now_ms < rt->VoiceSilentLastMs) {
+                rt->VoiceSilentLastMs = now_ms;
+            }
+            LONGLONG dt = now_ms - rt->VoiceSilentLastMs;
+            if (dt > 0) {
+                rt->VoiceSilentLastMs = now_ms;
+                for (ULONG dir = 0; dir < 2u; dir++) {
+                    if (mask & (1L << dir)) {
+                        AdvanceSilentStream(&dev->Stream[dir], (ULONG)dt);
+                    }
                 }
             }
         }
@@ -1418,8 +1457,14 @@ NTSTATUS DadaAudioStreamStart(PDADA_AUDIO_DEV dev, BOOLEAN capture) {
         return STATUS_INVALID_DEVICE_STATE;
     }
     if (InterlockedCompareExchange(&dev->VoiceActive, 0, 0) != 0) {
+        /* Accept new media streams while in a voice call in silent-pacing mode so they
+         * automatically emit sound once the call ends instead of failing with STATUS_DEVICE_BUSY. */
+        pcm->Status = STATUS_SUCCESS;
+        InterlockedOr(&dev->RunningMask, 1L << dir);
+        KeSetEvent(&pcm->IdleEvent, IO_NO_INCREMENT, FALSE);
+        KeSetEvent(&pcm->ReadyEvent, IO_NO_INCREMENT, FALSE);
         KeReleaseMutex(&dev->ControlLock, FALSE);
-        return STATUS_DEVICE_BUSY;
+        return STATUS_SUCCESS;
     }
     if (InterlockedCompareExchange(&dev->RunningMask, 0, 0) & (1L << dir)) {
         KeReleaseMutex(&dev->ControlLock, FALSE);
