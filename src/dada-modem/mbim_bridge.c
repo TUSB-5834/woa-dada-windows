@@ -1400,6 +1400,12 @@ static dm_u32 phone_ipc_on_req(void *ctx, const DADA_PHONE_REQ *req, char *resp_
         mb_strcpy(route_copy, sizeof(route_copy), b->AudioRoute);
         mute_copy = b->AudioMute;
         LeaveCriticalSection(&b->StateLock);
+        {
+            MBLOG lb = { { 0 }, 0 };
+            ml_str(&lb, "PHONE_SET_AUDIO route="); ml_str(&lb, route_copy);
+            ml_str(&lb, " mute="); ml_u32(&lb, mute_copy);
+            mb_log(b, lb.Buf);
+        }
         DadaVoiceAudioSetControl(&b->VoiceAudio, route_copy, mute_copy);
         broadcast_phone_state(b);
         return DadaPhoneFormatResp(resp_out, resp_cap, req->Id, 1, NULL, 0u, 0u, 0u);

@@ -150,7 +150,10 @@ dm_u32 DadaVoiceAudioPackStartReq(
     req.Version = DADA_AUDIO_VOICE_ABI_VERSION;
     req.Vsid = vsid;
     req.Flags = flags;
-    req.Route = (route == DADA_VOICE_ROUTE_SPEAKER) ? DADA_VOICE_ROUTE_SPEAKER : DADA_VOICE_ROUTE_EARPIECE;
+    req.Route = (route == DADA_VOICE_ROUTE_HOST_DUPLEX) ? DADA_VOICE_ROUTE_HOST_DUPLEX
+              : (route == DADA_VOICE_ROUTE_HOST_PCM)    ? DADA_VOICE_ROUTE_HOST_PCM
+              : (route == DADA_VOICE_ROUTE_SPEAKER)     ? DADA_VOICE_ROUTE_SPEAKER
+                                                        : DADA_VOICE_ROUTE_EARPIECE;
     req.MicMuted = mic_muted ? 1u : 0u;
     req.RxMuted = rx_muted ? 1u : 0u;
     req.VolumeIndex = volume_index ? volume_index : DADA_VOICE_DEFAULT_VOLUME_INDEX;

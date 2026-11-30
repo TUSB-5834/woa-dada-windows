@@ -149,6 +149,13 @@ int main(void) {
     assert(QbtBoardId(board, sizeof(board)) == -1);
     test_frames();
     test_sco();
+    assert(QbtScoChooseTxChunk(120u, 0u, 60u) == 120u);
+    assert(QbtScoChooseTxChunk(120u, 240u, 60u) == 120u);
+    assert(QbtScoChooseTxChunk(120u, 120u, 60u) == 120u);
+    assert(QbtScoChooseTxChunk(120u, 60u, 60u) == 60u);
+    assert(QbtScoChooseTxChunk(120u, 48u, 60u) == 48u);
+    assert(QbtScoChooseTxChunk(60u, 60u, 60u) == 60u);
+    assert(QbtScoChooseTxChunk(0u, 60u, 60u) == 60u);
     test_ibs();
     test_nvm();
     return 0;

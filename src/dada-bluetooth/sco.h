@@ -223,3 +223,26 @@ static inline int QbtScoFilterCompletedPackets(unsigned char *evt, unsigned int 
     *io_len = 3u + keep * 4u;
     return 1;
 }
+
+/*
+ * Choose a fixed, uniform HCI SCO TX payload length (never odd/tiny fragments)
+ * that fits both the negotiated per-interval byte budget (e.g. 120 B for 16-bit
+ * linear PCM CVSD @ 7.5 ms) and the controller's HC_Synchronous_Data_Packet_Length.
+ */
+static inline unsigned int QbtScoChooseTxChunk(unsigned int rx_payload_len,
+                                               unsigned int hc_sco_pkt_len,
+                                               unsigned int air_tx_len) {
+    unsigned int budget = rx_payload_len;
+    if (budget == 0u)
+        budget = air_tx_len ? air_tx_len : 60u;
+    if (budget > DADA_BT_SCO_MAX_PAYLOAD)
+        budget = DADA_BT_SCO_MAX_PAYLOAD;
+    if (hc_sco_pkt_len == 0u || hc_sco_pkt_len >= budget)
+        return budget;
+    if ((budget % hc_sco_pkt_len) == 0u)
+        return hc_sco_pkt_len;
+    if (hc_sco_pkt_len >= 60u && (budget % 60u) == 0u)
+        return 60u;
+    unsigned int aligned = hc_sco_pkt_len & ~1u;
+    return aligned >= 2u ? aligned : budget;
+}

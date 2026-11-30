@@ -42,6 +42,7 @@ typedef struct _QBT {
     UCHAR OldReset;
     ULONGLONG BootDeadline;
     volatile LONG Online, Fault;
+    ULONG FaultWhere, FaultM, FaultS, FaultInfo;
     BOOLEAN Paused, AckPending, TxDone;
     PUCHAR TxBytes;
     ULONG TxLength, TxAt;
@@ -63,6 +64,8 @@ typedef struct _QBT {
     UCHAR ScoAirMode;
     USHORT ScoRxPacketLen;
     USHORT ScoTxPacketLen;
+    ULONG HcScoPktLen;
+    ULONG HcScoMaxPkts;
     BOOLEAN Upgraded0428Pending;
     ULONG ScoRxPackets, ScoRxGoodPackets, ScoRxBadPackets, ScoRxBytes, ScoRxDroppedBytes;
     ULONG ScoTxPackets, ScoTxBytes, ScoTxDroppedPackets, ScoTxCompleted;
@@ -72,6 +75,8 @@ typedef struct _QBT {
     UCHAR LastScoEvent[20];
     UCHAR ScoRxRing[DADA_BT_SCO_RING_SIZE];
     ULONG ScoRxRead, ScoRxWrite;
+    UCHAR ScoTxRing[DADA_BT_SCO_RING_SIZE];
+    ULONG ScoTxRingRead, ScoTxRingWrite, ScoTxRingCount;
     UCHAR ScoTxSlots[DADA_BT_SCO_TX_SLOTS][4u + DADA_BT_SCO_MAX_PAYLOAD];
     USHORT ScoTxSlotLen[DADA_BT_SCO_TX_SLOTS];
     ULONG ScoTxRead, ScoTxWrite, ScoTxCount;
@@ -101,3 +106,11 @@ EVT_WDF_INTERRUPT_DISABLE QbtInterruptDisable;
 
 VOID QbtRecord(QBT *, ULONG, NTSTATUS);
 NTSTATUS QbtProbe(QBT *);
+static __forceinline VOID QbtSetFault(QBT *c, NTSTATUS st, ULONG where, ULONG m, ULONG s, ULONG info) {
+    if (InterlockedCompareExchange(&c->Fault, st, 0) == 0) {
+        c->FaultWhere = where;
+        c->FaultM = m;
+        c->FaultS = s;
+        c->FaultInfo = info;
+    }
+}

@@ -1371,6 +1371,21 @@ static void test_voice_audio_proto(void) {
     assert(req.PersistBlockCount == 2u && req.PersistBlockSizes[0] == 24u && req.PersistBlockSizes[1] == 24u);
     assert(req.PersistTotalBytes == 48u);
 
+    /* Preserve Bluetooth Host-PCM and Host-Duplex routes in packed start request */
+    assert(DadaVoiceAudioPackStartReq(
+        &files, DADA_VOICE_VSID_SIM1, DADA_VOICE_FLAG_HOST_RX,
+        DADA_VOICE_ROUTE_HOST_PCM, 0u, 0u, 3u, packed, sizeof(packed)
+    ) == plen);
+    memcpy(&req, packed, sizeof(req));
+    assert(req.Route == DADA_VOICE_ROUTE_HOST_PCM);
+
+    assert(DadaVoiceAudioPackStartReq(
+        &files, DADA_VOICE_VSID_SIM1, DADA_VOICE_FLAG_HOST_RX | DADA_VOICE_FLAG_HOST_TX,
+        DADA_VOICE_ROUTE_HOST_DUPLEX, 0u, 0u, 3u, packed, sizeof(packed)
+    ) == plen);
+    memcpy(&req, packed, sizeof(req));
+    assert(req.Route == DADA_VOICE_ROUTE_HOST_DUPLEX);
+
     /* Reject persist block referencing an unknown subgraph */
     put_le32(tx_persist + 0, 0xB0009999u);
     assert(DadaVoiceAudioPackStartReq(&files, DADA_VOICE_VSID_SIM1, 0u, 0u, 0u, 0u, 3u, packed, sizeof(packed)) == 0u);

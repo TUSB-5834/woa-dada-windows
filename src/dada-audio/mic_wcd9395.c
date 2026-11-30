@@ -316,9 +316,23 @@ VOID DadaMicStop(PDADA_AUDIO_DEV dev, PDADA_MIC_CTX mic) {
 VOID DadaMicSetMute(PDADA_MIC_CTX mic, BOOLEAN mute) {
     if (!mic || !mic->Tx) return;
     mic->Muted = mute;
-    ULONG ctl = mute ? 0x34u : 0x24u;
-    DadaMmioWrite32(mic->Tx, 0x0400u, ctl);
-    DadaMmioWrite32(mic->Tx, 0x0480u, ctl);
+    if (mute) {
+        /* Hard-disconnect SMIC muxes + mute PGAs + drop DEC gain to -84 dB so zero phone mic
+         * audio can leak into CODEC_DMA_SOURCE while SoundWire/TX clocks & VFR stay alive. */
+        DadaMmioWrite32(mic->Tx, 0x0100u, 0x00u);
+        DadaMmioWrite32(mic->Tx, 0x0108u, 0x00u);
+        DadaMmioWrite32(mic->Tx, 0x040Cu, 0xACu);
+        DadaMmioWrite32(mic->Tx, 0x048Cu, 0xACu);
+        DadaMmioWrite32(mic->Tx, 0x0400u, 0x34u);
+        DadaMmioWrite32(mic->Tx, 0x0480u, 0x34u);
+    } else {
+        DadaMmioWrite32(mic->Tx, 0x0100u, 0x02u);
+        DadaMmioWrite32(mic->Tx, 0x0108u, 0x02u);
+        DadaMmioWrite32(mic->Tx, 0x040Cu, 0x04u);
+        DadaMmioWrite32(mic->Tx, 0x048Cu, 0x04u);
+        DadaMmioWrite32(mic->Tx, 0x0400u, 0x24u);
+        DadaMmioWrite32(mic->Tx, 0x0480u, 0x24u);
+    }
     KeMemoryBarrier();
 }
 

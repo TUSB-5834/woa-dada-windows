@@ -546,6 +546,7 @@ static DWORD WINAPI voice_host_tx_bridge_thread(LPVOID param) {
     (void)waveInStart(hwi);
 
     dm_u32 frames_sent = 0u;
+    dm_u32 tx_peak = 0u;
     int prev_sample = 0;
     while (WaitForSingleObject(va->BridgeStopEvent, 0u) != WAIT_OBJECT_0 &&
            WaitForSingleObject(va->StopEvent, 0u) != WAIT_OBJECT_0) {
@@ -559,6 +560,8 @@ static DWORD WINAPI voice_host_tx_bridge_thread(LPVOID param) {
                 const short *src = (const short *)(in_pool + i * DADA_HOST_TX_IN_BYTES);
                 for (dm_u32 s = 0; s < n_samples; s++) {
                     int cur = src[s];
+                    dm_u32 av = (dm_u32)(cur < 0 ? -cur : cur);
+                    if (av > tx_peak) tx_peak = av;
                     int diff = cur - prev_sample;
                     for (dm_u32 k = 0; k < 6u; k++) {
                         int v = prev_sample + (diff * (int)(k + 1u)) / 6;
@@ -599,6 +602,7 @@ static DWORD WINAPI voice_host_tx_bridge_thread(LPVOID param) {
 
     VALOG lb = { { 0 }, 0 };
     vl_str(&lb, "VOICE_HOST_TX bridge stopped frames="); vl_u32(&lb, frames_sent);
+    vl_str(&lb, " peak="); vl_u32(&lb, tx_peak);
     va_log(va->LogFn, lb.Buf);
     return 0u;
 }

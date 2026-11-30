@@ -536,7 +536,7 @@ static VOID HfpScoPumpThreadMain(PVOID ctx) {
     PFILE_OBJECT sco_file = nullptr;
     PDEVICE_OBJECT sco_dev = nullptr;
     UCHAR rx_buf[360];
-    UCHAR tx_buf[240];
+    UCHAR tx_buf[360];
     BOOLEAN rx_seen = FALSE;
     ULONG rx_empty_ticks = 0u;
     ULONGLONG tx_last_qpc = 0ULL;
@@ -568,26 +568,34 @@ static VOID HfpScoPumpThreadMain(PVOID ctx) {
             }
         }
 
-        /* Capture (Bluetooth HFP Microphone -> Windows WaveRT)
-         * Lock 1:1 to WCN7861's hardware SCO RX packets (120 bytes / 7.5 ms @ 8 kHz 16-bit PCM).
-         * Only inject silence during initial eSCO handshake or >30 ms dropout to avoid clicks/drift. */
+        /* Always drain WCN7861 SCO RX (120 B every 7.5 ms) whenever any HFP stream is active.
+         * This both prevents RX ring overflow in render-only mode and provides an exact 7.5 ms
+         * hardware crystal clock to lock both Capture and Render 1:1 with zero drift or overrun. */
+        ULONG rx_hw_bytes = 0u;
+        if (sco_dev && sco_file) {
+            ULONG_PTR got = 0;
+            if (NT_SUCCESS(SendIoctlSync(
+                    sco_dev, sco_file, IOCTL_DADA_BT_SCO_READ_RX,
+                    nullptr, 0, rx_buf, sizeof(rx_buf), 20u, &got))) {
+                rx_hw_bytes = static_cast<ULONG>(got) & ~1u;
+                if (rx_hw_bytes > sizeof(rx_buf)) rx_hw_bytes = sizeof(rx_buf);
+            }
+        }
+        if (rx_hw_bytes > 0u) {
+            rx_seen = TRUE;
+            rx_empty_ticks = 0u;
+        } else {
+            rx_empty_ticks++;
+        }
+
+        /* Capture (Bluetooth HFP Microphone -> Windows WaveRT) */
         if (mask & 2) {
             HfpPcmStream *cap = &slot->Stream[1];
             if (InterlockedCompareExchange(&cap->Running, 0, 0) && cap->Pcm && cap->PcmSize >= HFP_PERIOD_BYTES) {
-                ULONG_PTR got = 0;
-                if (sco_dev && sco_file) {
-                    (VOID)SendIoctlSync(
-                        sco_dev, sco_file, IOCTL_DADA_BT_SCO_READ_RX,
-                        nullptr, 0, rx_buf, sizeof(rx_buf), 20u, &got
-                    );
-                }
-                ULONG n = static_cast<ULONG>(got) & ~1u;
-                if (n > sizeof(rx_buf)) n = sizeof(rx_buf);
+                ULONG n = rx_hw_bytes;
                 if (n > 0u) {
-                    rx_seen = TRUE;
-                    rx_empty_ticks = 0u;
                     slot->ScoRxBytesTotal += n;
-                } else if (!rx_seen || ++rx_empty_ticks >= 6u) {
+                } else if (!rx_seen || rx_empty_ticks >= 6u) {
                     RtlZeroMemory(rx_buf, HFP_PERIOD_BYTES);
                     n = HFP_PERIOD_BYTES;
                 }
@@ -604,31 +612,38 @@ static VOID HfpScoPumpThreadMain(PVOID ctx) {
                     AdvanceWaveNotify(cap, prev, off, n);
                 }
             }
-        } else {
-            rx_seen = FALSE;
-            rx_empty_ticks = 0u;
         }
 
         /* Render (Windows WaveRT -> Bluetooth HFP Speaker)
-         * Elapsed-time paced at exact 16,000 B/s (8000 Hz mono 16-bit PCM). */
+         * Wait until first SCO RX packet confirms eSCO is live, then lock TX 1:1 to exact
+         * 60-byte aligned hardware RX ticks (typically 120 B / 7.5 ms = 2 x 60 B packets). */
         if (mask & 1) {
             HfpPcmStream *ren = &slot->Stream[0];
             if (InterlockedCompareExchange(&ren->Running, 0, 0) && ren->Pcm && ren->PcmSize >= HFP_PERIOD_BYTES) {
-                ULONGLONG now = KeQueryInterruptTime();
                 ULONG n = 0u;
-                if (tx_last_qpc == 0ULL) {
-                    tx_last_qpc = now;
-                    n = HFP_PERIOD_BYTES;
-                } else if (now > tx_last_qpc) {
-                    ULONGLONG delta = now - tx_last_qpc;
-                    tx_last_qpc = now;
-                    if (delta > 300000ULL) delta = 300000ULL; /* cap at 30 ms */
-                    ULONGLONG total_100ns = delta + tx_frac_100ns;
-                    /* 1 sample (2 bytes) = 1250 units of 100ns (8000 Hz) */
-                    ULONGLONG samples = total_100ns / 1250ULL;
-                    tx_frac_100ns = static_cast<ULONG>(total_100ns - samples * 1250ULL);
-                    n = static_cast<ULONG>(samples * 2ULL);
-                    if (n > sizeof(tx_buf)) n = sizeof(tx_buf);
+                BOOLEAN send_sco = FALSE;
+                if (rx_hw_bytes >= 60u) {
+                    n = (rx_hw_bytes / 60u) * 60u;
+                    if (n > sizeof(tx_buf)) n = (sizeof(tx_buf) / 60u) * 60u;
+                    send_sco = TRUE;
+                    tx_last_qpc = KeQueryInterruptTime();
+                    tx_frac_100ns = 0u;
+                } else if (!rx_seen || rx_empty_ticks >= 6u) {
+                    /* Advance WaveRT smoothly during initial eSCO handshake or dropout without flooding SCO TX. */
+                    ULONGLONG now = KeQueryInterruptTime();
+                    if (tx_last_qpc == 0ULL) {
+                        tx_last_qpc = now;
+                        n = HFP_PERIOD_BYTES;
+                    } else if (now > tx_last_qpc) {
+                        ULONGLONG delta = now - tx_last_qpc;
+                        tx_last_qpc = now;
+                        if (delta > 300000ULL) delta = 300000ULL;
+                        ULONGLONG total_100ns = delta + tx_frac_100ns;
+                        ULONGLONG samples = total_100ns / 1250ULL;
+                        tx_frac_100ns = static_cast<ULONG>(total_100ns - samples * 1250ULL);
+                        n = static_cast<ULONG>(samples * 2ULL);
+                        if (n > sizeof(tx_buf)) n = sizeof(tx_buf);
+                    }
                 }
                 if (n >= 2u) {
                     ULONG sz = ren->PcmSize;
@@ -641,7 +656,7 @@ static VOID HfpScoPumpThreadMain(PVOID ctx) {
                     InterlockedExchange(&ren->Offset, static_cast<LONG>(off));
                     InterlockedExchangeAdd64(&ren->TransferredBytes, static_cast<LONG64>(n));
                     AdvanceWaveNotify(ren, prev, off, n);
-                    if (sco_dev && sco_file) {
+                    if (send_sco && sco_dev && sco_file) {
                         ULONG_PTR sent = 0;
                         if (NT_SUCCESS(SendIoctlSync(
                                 sco_dev, sco_file, IOCTL_DADA_BT_SCO_WRITE_TX,

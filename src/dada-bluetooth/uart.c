@@ -293,7 +293,7 @@ VOID QbtRuntimeFill(QBT *c) {
 static VOID DrainRx(QBT *c) {
     ULONG status = QbtRead(c->U, 0x804), words = status & 0x1ffffff;
     if (words > 48)
-        InterlockedCompareExchange(&c->Fault, STATUS_DEVICE_DATA_ERROR, 0);
+        QbtSetFault(c, STATUS_DEVICE_DATA_ERROR, 1u, 0u, 0u, status);
     else
         for (ULONG i = 0; i < words; i++) {
             ULONG value = QbtRead(c->U, 0x780), valid = 4;
@@ -305,7 +305,7 @@ static VOID DrainRx(QBT *c) {
             for (ULONG k = 0; k < valid; k++) {
                 ULONG next = (c->RingWrite + 1) & (QBT_RING_SIZE - 1);
                 if (next == c->RingRead) {
-                    InterlockedCompareExchange(&c->Fault, STATUS_BUFFER_OVERFLOW, 0);
+                    QbtSetFault(c, STATUS_BUFFER_OVERFLOW, 2u, 0u, 0u, status);
                     break;
                 }
                 c->Ring[c->RingWrite] = (UCHAR)(value >> (k * 8));
@@ -331,7 +331,7 @@ BOOLEAN QbtIsr(WDFINTERRUPT interrupt, ULONG message) {
     QbtWrite(c->U, 0x648, rawS);
     DrainRx(c);
     if ((s & 0x0300060c) || (m & 0x3300003c))
-        InterlockedCompareExchange(&c->Fault, STATUS_DEVICE_DATA_ERROR, 0);
+        QbtSetFault(c, STATUS_DEVICE_DATA_ERROR, 3u, m, s, QbtRead(c->U, 0x804));
     if (c->TxBytes) {
         if (m & 1) {
             c->TxDone = TRUE;

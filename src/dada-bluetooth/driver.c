@@ -12,10 +12,43 @@ static EVT_WDF_DRIVER_UNLOAD QbtUnload;
 
 static KSPIN_LOCK gScoGlobalLock;
 static QBT *gScoActiveQbt = NULL;
+static DADA_BT_SCO_STATUS gLastScoStatus;
+static BOOLEAN gHasLastScoStatus = FALSE;
 static WDFDEVICE gScoControlDevice = NULL;
 static KMUTEX gProbeHfpMutex;
 static PFILE_OBJECT gProbeHfpFile = NULL;
 static PDEVICE_OBJECT gProbeHfpDev = NULL;
+
+static VOID FillScoStatusLocked(QBT *c, DADA_BT_SCO_STATUS *st) {
+    RtlZeroMemory(st, sizeof(*st));
+    st->Version = DADA_BT_SCO_VERSION;
+    st->Online = c->Online ? 1u : 0u;
+    st->Active = c->ScoActive ? 1u : 0u;
+    st->Handle = c->ScoHandle;
+    st->LinkType = c->ScoLinkType;
+    st->AirMode = c->ScoAirMode;
+    st->RxPacketLen = c->ScoRxPacketLen;
+    st->TxPacketLen = c->ScoTxPacketLen;
+    st->ConfigFlags = c->ScoConfigFlags;
+    st->RxPackets = c->ScoRxPackets;
+    st->RxGoodPackets = c->ScoRxGoodPackets;
+    st->RxBadPackets = c->ScoRxBadPackets;
+    st->RxBytes = c->ScoRxBytes;
+    st->RxDroppedBytes = c->ScoRxDroppedBytes;
+    st->RxRingBuffered = (c->ScoRxWrite - c->ScoRxRead) & (DADA_BT_SCO_RING_SIZE - 1u);
+    st->TxPackets = c->ScoTxPackets;
+    st->TxBytes = c->ScoTxBytes;
+    st->TxDroppedPackets = c->ScoTxDroppedPackets;
+    st->TxQueued = c->ScoTxCount;
+    st->TxCompleted = c->ScoTxCompleted;
+    st->LastCmdOpcode = c->LastScoCmdOpcode;
+    st->LastCmdLen = c->LastScoCmdLen;
+    RtlCopyMemory(st->LastCmdBytes, c->LastScoCmdBytes, sizeof(st->LastCmdBytes));
+    st->PatchedCmdCount = c->PatchedScoCmdCount;
+    st->ScoCompleteEvents = c->ScoCompleteEvents;
+    st->ScoDisconnectEvents = c->ScoDisconnectEvents;
+    RtlCopyMemory(st->LastScoEvent, c->LastScoEvent, sizeof(st->LastScoEvent));
+}
 
 static QBT *ScoAcquireQbt(VOID) {
     KIRQL irql;
@@ -42,6 +75,7 @@ static VOID ScoResetState(QBT *c) {
     c->ScoTxPacketLen = 0;
     c->Upgraded0428Pending = FALSE;
     c->ScoRxRead = c->ScoRxWrite = 0;
+    c->ScoTxRingRead = c->ScoTxRingWrite = c->ScoTxRingCount = 0;
     c->ScoTxRead = c->ScoTxWrite = c->ScoTxCount = 0;
     WdfSpinLockRelease(c->ScoLock);
 }
@@ -168,6 +202,35 @@ static VOID ScoHandleRx(QBT *c, const UCHAR *frame, ULONG total) {
         c->ScoRxRing[c->ScoRxWrite] = frame[4u + i];
         c->ScoRxWrite = next;
     }
+    /* Pace SCO TX 1:1 with WCN7861's hardware 7.5 ms eSCO RX cadence using uniform
+     * fixed-size packets so the controller never receives fragmented or overrun TX. */
+    if (c->ScoActive && c->ScoTxRingCount > 0u && c->ScoTxCount < 8u) {
+        ULONG budget = payloadLen;
+        if (budget == 0u) {
+            budget = (c->ScoAirMode == 2u) ? (ULONG)c->ScoTxPacketLen * 2u : (ULONG)c->ScoTxPacketLen;
+            if (budget == 0u)
+                budget = 120u;
+        }
+        ULONG chunkLen = QbtScoChooseTxChunk(budget, c->HcScoPktLen, c->ScoTxPacketLen);
+        ULONG emitted = 0u;
+        USHORT handle = c->ScoHandle;
+        while (chunkLen > 0u && emitted + chunkLen <= budget && c->ScoTxRingCount >= chunkLen && c->ScoTxCount < 8u) {
+            UCHAR *slot = c->ScoTxSlots[c->ScoTxWrite];
+            slot[0] = 0x03u;
+            slot[1] = (UCHAR)(handle & 0xffu);
+            slot[2] = (UCHAR)((handle >> 8) & 0x0fu);
+            slot[3] = (UCHAR)chunkLen;
+            for (ULONG i = 0; i < chunkLen; i++) {
+                slot[4u + i] = c->ScoTxRing[c->ScoTxRingRead];
+                c->ScoTxRingRead = (c->ScoTxRingRead + 1u) & (DADA_BT_SCO_RING_SIZE - 1u);
+            }
+            c->ScoTxRingCount -= chunkLen;
+            c->ScoTxSlotLen[c->ScoTxWrite] = (USHORT)(4u + chunkLen);
+            c->ScoTxWrite = (c->ScoTxWrite + 1u) % DADA_BT_SCO_TX_SLOTS;
+            c->ScoTxCount++;
+            emitted += chunkLen;
+        }
+    }
     WdfSpinLockRelease(c->ScoLock);
 }
 
@@ -178,7 +241,11 @@ static BOOLEAN ScoObserveEvent(QBT *c, UCHAR *evt, ULONG *io_len) {
     UCHAR code = evt[0];
     BOOLEAN forward = TRUE;
     WdfSpinLockAcquire(c->ScoLock);
-    if (code == 0x0fu && len >= 6u && evt[4] == 0x3du && evt[5] == 0x04u && c->Upgraded0428Pending) {
+    if (code == 0x0eu && len >= 13u && evt[3] == 0x05u && evt[4] == 0x10u && evt[5] == 0x00u) {
+        /* HCI_Read_Buffer_Size Command Complete */
+        c->HcScoPktLen = evt[8];
+        c->HcScoMaxPkts = (ULONG)evt[11] | ((ULONG)evt[12] << 8);
+    } else if (code == 0x0fu && len >= 6u && evt[4] == 0x3du && evt[5] == 0x04u && c->Upgraded0428Pending) {
         c->Upgraded0428Pending = FALSE;
         evt[4] = 0x28u;
         evt[5] = 0x04u;
@@ -195,6 +262,7 @@ static BOOLEAN ScoObserveEvent(QBT *c, UCHAR *evt, ULONG *io_len) {
             c->ScoTxPacketLen = (USHORT)((ULONG)evt[16] | ((ULONG)evt[17] << 8));
             c->ScoAirMode = evt[18];
             c->ScoRxRead = c->ScoRxWrite = 0;
+            c->ScoTxRingRead = c->ScoTxRingWrite = c->ScoTxRingCount = 0;
             c->ScoTxRead = c->ScoTxWrite = c->ScoTxCount = 0;
         }
     } else if (code == 0x05u && len >= 6u) {
@@ -202,6 +270,7 @@ static BOOLEAN ScoObserveEvent(QBT *c, UCHAR *evt, ULONG *io_len) {
         if (c->ScoActive && handle == c->ScoHandle) {
             c->ScoActive = FALSE;
             c->ScoDisconnectEvents++;
+            c->ScoTxRingRead = c->ScoTxRingWrite = c->ScoTxRingCount = 0;
             c->ScoTxRead = c->ScoTxWrite = c->ScoTxCount = 0;
         }
     } else if (code == 0x13u && c->ScoActive) {
@@ -221,7 +290,11 @@ static VOID Parse(QBT *c) {
     while (c->PacketCount < QBT_RX_LIMIT && !c->Fault) {
         ULONG need = QbtWireLength(c->Frame, c->FrameHave);
         if (!need) {
-            InterlockedCompareExchange(&c->Fault, STATUS_DEVICE_PROTOCOL_ERROR, 0);
+            ULONG fhead = (ULONG)c->Frame[0] |
+                          ((c->FrameHave > 1u ? (ULONG)c->Frame[1] : 0u) << 8) |
+                          ((c->FrameHave > 2u ? (ULONG)c->Frame[2] : 0u) << 16) |
+                          ((c->FrameHave > 3u ? (ULONG)c->Frame[3] : 0u) << 24);
+            QbtSetFault(c, STATUS_DEVICE_PROTOCOL_ERROR, 4u, c->FrameHave, 0u, fhead);
             break;
         }
         ULONG n = Take(c, c->Frame + c->FrameHave, need - c->FrameHave);
@@ -247,7 +320,7 @@ static VOID Parse(QBT *c) {
                     QBT_PACKET *p =
                         ExAllocatePool2(POOL_FLAG_NON_PAGED, FIELD_OFFSET(QBT_PACKET, Data) + length, QBT_TAG);
                     if (!p) {
-                        InterlockedCompareExchange(&c->Fault, STATUS_INSUFFICIENT_RESOURCES, 0);
+                        QbtSetFault(c, STATUS_INSUFFICIENT_RESOURCES, 7u, length, 0u, 0u);
                         break;
                     }
                     p->Length = length;
@@ -298,6 +371,17 @@ static VOID QbtDpc(WDFDPC dpc) {
     }
     if (c->Fault) {
         InterlockedExchange(&c->Online, 0);
+        {
+            DADA_BT_SCO_STATUS snap;
+            WdfSpinLockAcquire(c->ScoLock);
+            FillScoStatusLocked(c, &snap);
+            WdfSpinLockRelease(c->ScoLock);
+            KIRQL girql;
+            KeAcquireSpinLock(&gScoGlobalLock, &girql);
+            gLastScoStatus = snap;
+            gHasLastScoStatus = TRUE;
+            KeReleaseSpinLock(&gScoGlobalLock, girql);
+        }
         WdfInterruptAcquireLock(c->Interrupt);
         QbtIrqOff(c);
         if (c->TxBytes)
@@ -326,16 +410,18 @@ static VOID QbtDpc(WDFDPC dpc) {
         if (!c->PendingWrite)
             WdfIoQueueRetrieveNextRequest(c->Writes, &c->PendingWrite);
         WdfSpinLockAcquire(c->ScoLock);
-        BOOLEAN hasScoTx = c->ScoActive && c->ScoTxCount > 0;
+        BOOLEAN scoActive = c->ScoActive;
+        BOOLEAN hasScoTx = scoActive && c->ScoTxCount > 0;
         WdfSpinLockRelease(c->ScoLock);
         UCHAR control = 0;
         if (c->AckPending) {
             c->AckPending = FALSE;
             control = 0xfc;
         } else
-            control = QbtIbsAction(&c->Ibs, KeQueryInterruptTime(), c->PendingWrite != NULL || hasScoTx);
+            control = QbtIbsAction(&c->Ibs, KeQueryInterruptTime(),
+                                   c->PendingWrite != NULL || hasScoTx || scoActive);
         if (control == 0xff) {
-            InterlockedCompareExchange(&c->Fault, STATUS_IO_TIMEOUT, 0);
+            QbtSetFault(c, STATUS_IO_TIMEOUT, 5u, c->Ibs.State, 0u, 0u);
             WdfDpcEnqueue(c->Dpc);
         } else if (control || ((c->PendingWrite || hasScoTx) && c->Ibs.State == 0)) {
             ULONG scoWireLen = 0;
@@ -379,9 +465,10 @@ static VOID QbtWatchdog(WDFTIMER timer) {
     WdfInterruptAcquireLock(c->Interrupt);
     BOOLEAN expired = c->TxBytes && now >= c->TxDeadline;
     BOOLEAN idle = c->TxBytes == NULL;
+    ULONG txLen = c->TxLength, txAt = c->TxAt;
     WdfInterruptReleaseLock(c->Interrupt);
     if (expired)
-        InterlockedCompareExchange(&c->Fault, STATUS_IO_TIMEOUT, 0);
+        QbtSetFault(c, STATUS_IO_TIMEOUT, 6u, QbtRead(c->U, 0x610), QbtRead(c->U, 0x800), (txLen << 16) | (txAt & 0xffffu));
     BOOLEAN service =
         expired ||
         (idle && (c->Ibs.State == 2 || (c->Ibs.State == 0 && now - c->Ibs.ChangedAt >= QBT_IBS_IDLE_TICKS)));
@@ -768,6 +855,23 @@ static VOID QbtScoIo(WDFQUEUE queue, WDFREQUEST request, size_t outLength, size_
 
     QBT *c = ScoAcquireQbt();
     if (!c) {
+        if (code == IOCTL_DADA_BT_SCO_GET_STATUS && out && outLength >= sizeof(DADA_BT_SCO_STATUS)) {
+            KIRQL girql;
+            BOOLEAN have = FALSE;
+            DADA_BT_SCO_STATUS snap;
+            KeAcquireSpinLock(&gScoGlobalLock, &girql);
+            if (gHasLastScoStatus) {
+                snap = gLastScoStatus;
+                have = TRUE;
+            }
+            KeReleaseSpinLock(&gScoGlobalLock, girql);
+            if (have) {
+                snap.Online = 0u;
+                *(DADA_BT_SCO_STATUS *)out = snap;
+                WdfRequestCompleteWithInformation(request, STATUS_SUCCESS, sizeof(snap));
+                return;
+            }
+        }
         WdfRequestComplete(request, STATUS_DEVICE_NOT_CONNECTED);
         return;
     }
@@ -777,35 +881,8 @@ static VOID QbtScoIo(WDFQUEUE queue, WDFREQUEST request, size_t outLength, size_
             status = STATUS_BUFFER_TOO_SMALL;
         } else {
             DADA_BT_SCO_STATUS *st = (DADA_BT_SCO_STATUS *)out;
-            RtlZeroMemory(st, sizeof(*st));
-            st->Version = DADA_BT_SCO_VERSION;
-            st->Online = c->Online ? 1u : 0u;
             WdfSpinLockAcquire(c->ScoLock);
-            st->Active = c->ScoActive ? 1u : 0u;
-            st->Handle = c->ScoHandle;
-            st->LinkType = c->ScoLinkType;
-            st->AirMode = c->ScoAirMode;
-            st->RxPacketLen = c->ScoRxPacketLen;
-            st->TxPacketLen = c->ScoTxPacketLen;
-            st->ConfigFlags = c->ScoConfigFlags;
-            st->RxPackets = c->ScoRxPackets;
-            st->RxGoodPackets = c->ScoRxGoodPackets;
-            st->RxBadPackets = c->ScoRxBadPackets;
-            st->RxBytes = c->ScoRxBytes;
-            st->RxDroppedBytes = c->ScoRxDroppedBytes;
-            st->RxRingBuffered = (c->ScoRxWrite - c->ScoRxRead) & (DADA_BT_SCO_RING_SIZE - 1u);
-            st->TxPackets = c->ScoTxPackets;
-            st->TxBytes = c->ScoTxBytes;
-            st->TxDroppedPackets = c->ScoTxDroppedPackets;
-            st->TxQueued = c->ScoTxCount;
-            st->TxCompleted = c->ScoTxCompleted;
-            st->LastCmdOpcode = c->LastScoCmdOpcode;
-            st->LastCmdLen = c->LastScoCmdLen;
-            RtlCopyMemory(st->LastCmdBytes, c->LastScoCmdBytes, sizeof(st->LastCmdBytes));
-            st->PatchedCmdCount = c->PatchedScoCmdCount;
-            st->ScoCompleteEvents = c->ScoCompleteEvents;
-            st->ScoDisconnectEvents = c->ScoDisconnectEvents;
-            RtlCopyMemory(st->LastScoEvent, c->LastScoEvent, sizeof(st->LastScoEvent));
+            FillScoStatusLocked(c, st);
             WdfSpinLockRelease(c->ScoLock);
             status = STATUS_SUCCESS;
             info = sizeof(*st);
@@ -834,42 +911,30 @@ static VOID QbtScoIo(WDFQUEUE queue, WDFREQUEST request, size_t outLength, size_
         } else {
             const UCHAR *src = (const UCHAR *)in;
             ULONG total = (ULONG)inLength;
-            ULONG queuedBytes = 0;
-            BOOLEAN enqueueDpc = FALSE;
             WdfSpinLockAcquire(c->ScoLock);
             if (!c->ScoActive) {
                 status = STATUS_DEVICE_NOT_CONNECTED;
             } else {
-                ULONG chunkMax = c->ScoTxPacketLen;
-                if (chunkMax == 0 || chunkMax > DADA_BT_SCO_MAX_PAYLOAD)
-                    chunkMax = 60u;
-                USHORT handle = c->ScoHandle;
-                while (queuedBytes < total) {
-                    if (c->ScoTxCount >= DADA_BT_SCO_TX_SLOTS) {
-                        c->ScoTxDroppedPackets++;
-                        break;
+                for (ULONG i = 0; i < total; i++) {
+                    if (c->ScoTxRingCount >= DADA_BT_SCO_RING_SIZE) {
+                        c->ScoTxRingRead = (c->ScoTxRingRead + 1u) & (DADA_BT_SCO_RING_SIZE - 1u);
+                        c->ScoTxRingCount--;
                     }
-                    ULONG chunk = total - queuedBytes;
-                    if (chunk > chunkMax)
-                        chunk = chunkMax;
-                    UCHAR *slot = c->ScoTxSlots[c->ScoTxWrite];
-                    slot[0] = 0x03u;
-                    slot[1] = (UCHAR)(handle & 0xffu);
-                    slot[2] = (UCHAR)((handle >> 8) & 0x0fu);
-                    slot[3] = (UCHAR)chunk;
-                    RtlCopyMemory(slot + 4u, src + queuedBytes, chunk);
-                    c->ScoTxSlotLen[c->ScoTxWrite] = (USHORT)(4u + chunk);
-                    c->ScoTxWrite = (c->ScoTxWrite + 1u) % DADA_BT_SCO_TX_SLOTS;
-                    c->ScoTxCount++;
-                    queuedBytes += chunk;
-                    enqueueDpc = TRUE;
+                    c->ScoTxRing[c->ScoTxRingWrite] = src[i];
+                    c->ScoTxRingWrite = (c->ScoTxRingWrite + 1u) & (DADA_BT_SCO_RING_SIZE - 1u);
+                    c->ScoTxRingCount++;
+                }
+                /* Keep TX queue latency bounded (~30 ms) if host clock drifts ahead of eSCO clock. */
+                if (c->ScoTxRingCount > 960u) {
+                    ULONG drop = (c->ScoTxRingCount - 480u) & ~1u;
+                    c->ScoTxRingRead = (c->ScoTxRingRead + drop) & (DADA_BT_SCO_RING_SIZE - 1u);
+                    c->ScoTxRingCount -= drop;
+                    c->ScoTxDroppedPackets++;
                 }
                 status = STATUS_SUCCESS;
-                info = queuedBytes;
+                info = total;
             }
             WdfSpinLockRelease(c->ScoLock);
-            if (enqueueDpc)
-                WdfDpcEnqueue(c->Dpc);
         }
     } else if (code == IOCTL_DADA_BT_SCO_SET_CONFIG) {
         if (!in || inLength < sizeof(DADA_BT_SCO_CONFIG)) {
@@ -903,6 +968,7 @@ static NTSTATUS QbtD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
     UNREFERENCED_PARAMETER(previous);
     QBT *c = QbtDevice(device);
     c->Fault = 0;
+    c->FaultWhere = c->FaultM = c->FaultS = c->FaultInfo = 0;
     c->RingRead = c->RingWrite = 0;
     c->FrameHave = 0;
     c->Paused = FALSE;
@@ -933,6 +999,27 @@ static NTSTATUS QbtD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
 static NTSTATUS QbtD0Exit(WDFDEVICE device, WDF_POWER_DEVICE_STATE target) {
     UNREFERENCED_PARAMETER(target);
     QBT *c = QbtDevice(device);
+    {
+        WDFKEY key;
+        if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_SET_VALUE,
+                                                           WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+            DECLARE_CONST_UNICODE_STRING(nFault, L"DadaBtFault");
+            DECLARE_CONST_UNICODE_STRING(nWhere, L"DadaBtFaultWhere");
+            DECLARE_CONST_UNICODE_STRING(nM, L"DadaBtFaultM");
+            DECLARE_CONST_UNICODE_STRING(nS, L"DadaBtFaultS");
+            DECLARE_CONST_UNICODE_STRING(nInfo, L"DadaBtFaultInfo");
+            DECLARE_CONST_UNICODE_STRING(nPkt, L"DadaBtHcScoPktLen");
+            DECLARE_CONST_UNICODE_STRING(nMax, L"DadaBtHcScoMaxPkts");
+            WdfRegistryAssignULong(key, &nFault, (ULONG)c->Fault);
+            WdfRegistryAssignULong(key, &nWhere, c->FaultWhere);
+            WdfRegistryAssignULong(key, &nM, c->FaultM);
+            WdfRegistryAssignULong(key, &nS, c->FaultS);
+            WdfRegistryAssignULong(key, &nInfo, c->FaultInfo);
+            WdfRegistryAssignULong(key, &nPkt, c->HcScoPktLen);
+            WdfRegistryAssignULong(key, &nMax, c->HcScoMaxPkts);
+            WdfRegistryClose(key);
+        }
+    }
     KeWaitForSingleObject(&gProbeHfpMutex, Executive, KernelMode, FALSE, NULL);
     ProbeHfpCloseLocked();
     KeReleaseMutex(&gProbeHfpMutex, FALSE);

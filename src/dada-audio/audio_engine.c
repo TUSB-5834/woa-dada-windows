@@ -226,6 +226,18 @@ static NTSTATUS SubmitDataBuffer(PDADA_AUDIO_DEV dev, AUDIO_RUNTIME *rt, ULONG d
                     dev->VoiceTxCount -= take;
                 }
                 KeReleaseSpinLock(&dev->VoiceTxLock, irql);
+                if (take > 0u) {
+                    const SHORT *sp = (const SHORT *)rt->ScratchPcm;
+                    ULONG pk = 0u;
+                    for (ULONG k = 0; k < take / 2u; k++) {
+                        LONG v = sp[k];
+                        ULONG av = (ULONG)(v < 0 ? -v : v);
+                        if (av > pk) pk = av;
+                    }
+                    if ((LONG)pk > InterlockedCompareExchange(&dev->PlayRawPeak, 0, 0)) {
+                        InterlockedExchange(&dev->PlayRawPeak, (LONG)pk);
+                    }
+                }
             }
         } else if (pcm->Pcm && pcm->PcmSize >= DADA_AUDIO_PERIOD_BYTES) {
             ULONG off = (ULONG)InterlockedCompareExchange(&pcm->Offset, 0, 0);
