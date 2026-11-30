@@ -31,6 +31,13 @@ typedef struct {
     dm_u8 FailedCallId;
     int Started;
     DADA_VOICE_AUDIO_LOG_FN LogFn;
+
+    /* Host-RX PCM bridge to default Windows external audio endpoint (Bluetooth / USB headset) */
+    HANDLE BridgeThread;
+    HANDLE BridgeStopEvent;
+    UINT BridgeDevId;
+    volatile LONG BridgeMuted;
+    int HostRxSession;
 } DADA_VOICE_AUDIO;
 
 int DadaVoiceAudioStart(DADA_VOICE_AUDIO *va, HANDLE stop_event, DADA_VOICE_AUDIO_LOG_FN log_fn);
@@ -40,6 +47,6 @@ void DadaVoiceAudioStop(DADA_VOICE_AUDIO *va);
 
 /* Offline non-calling probe: loads voice-rx/tx assets and runs DADA_VOICE_FLAG_PROBE_ONLY
  * through \\.\DadaAudioDiag without touching Modem or placing any call. Returns 1 on success. */
-int DadaVoiceAudioRunProbe(int with_backends, DADA_VOICE_AUDIO_LOG_FN log_fn);
+int DadaVoiceAudioRunProbe(int with_backends, int with_host_rx, DADA_VOICE_AUDIO_LOG_FN log_fn);
 
 #endif

@@ -1001,7 +1001,7 @@ static void WINAPI svc_main(DWORD argc, LPWSTR *argv) {
 void mainCRTStartup(void) {
     gStopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     LPWSTR cmd = GetCommandLineW();
-    int console = 0, no_boot = 0, probe_voice = 0, probe_be = 0;
+    int console = 0, no_boot = 0, probe_voice = 0, probe_be = 0, probe_host_rx = 0;
     if (cmd) {
         for (size_t i = 0; cmd[i]; i++) {
             if (cmd[i] == L'-' && cmd[i + 1] == L'-') {
@@ -1009,11 +1009,12 @@ void mainCRTStartup(void) {
                 if (cmd[i + 2] == L'n') no_boot = 1;
                 if (cmd[i + 2] == L'p') probe_voice = 1;
                 if (cmd[i + 2] == L'b') probe_be = 1;
+                if (cmd[i + 2] == L'h') probe_host_rx = 1;
             }
         }
     }
     if (probe_voice) {
-        int ok = DadaVoiceAudioRunProbe(probe_be, log_line);
+        int ok = DadaVoiceAudioRunProbe(probe_be, probe_host_rx, log_line);
         ExitProcess(ok ? 0u : 1u);
     }
     if (console) {
