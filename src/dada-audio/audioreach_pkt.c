@@ -549,6 +549,45 @@ da_u32 DadaArBuildGraphOpenPlayBackend(da_u8 *pkt, da_u32 cap, da_u32 token) {
     return 40u + payload_size;
 }
 
+/* Voice Play Backend (0x4002) with SPLITTER (0x6012) tapping 48 kHz stereo voice-rx to
+ * SG 0x4003 (RD_SH_MEM_EP 0x6024) while keeping I2S_SINK (0x6011) alive as VFR/CTRL timing master. */
+da_u32 DadaArBuildGraphOpenPlayBackendWithTapPayload(da_u8 *oob_buf, da_u32 cap) {
+    static const AR_SG_CONT_SPEC kSgs[2] = {
+        { DADA_SG_PLAY_DEVICE, 2u, 1u, 1u, DADA_SG_PLAY_DEVICE, 0x0B001001u, 1u, 0x2000u, 2u },
+        { DADA_SG_CAP_STREAM,  2u, 1u, 2u, DADA_SG_CAP_STREAM,  0x0B001001u, 4u, 0x2000u, 2u }
+    };
+    static const AR_MOD_SPEC kMods[8] = {
+        { 0u, 0x0700101Au, DADA_IID_PLAY_LOG_BE,   1u, 1u }, /* DATA_LOGGING BE (0x6010) */
+        { 0u, 0x07001011u, DADA_IID_PLAY_SPLITTER, 1u, 2u }, /* SPLITTER (0x6012): in=2, out1=1, out2=3 */
+        { 0u, 0x0700100Au, DADA_IID_PLAY_I2S_SINK, 1u, 0u }, /* I2S_SINK (0x6011) */
+        { 1u, 0x0700101Au, DADA_IID_CAP_LOG_FE,    1u, 1u }, /* DATA_LOGGING FE (0x6020) */
+        { 1u, 0x07001015u, DADA_IID_CAP_MFC,       1u, 1u }, /* MFC (0x6021) */
+        { 1u, 0x07001003u, DADA_IID_CAP_PCM_CNV,   1u, 1u }, /* PCM_CNV (0x6022) */
+        { 1u, 0x07001004u, DADA_IID_CAP_PCM_ENC,   1u, 1u }, /* PCM_ENC (0x6023) */
+        { 1u, 0x07001001u, DADA_IID_CAP_RD_EP,     1u, 0u }  /* RD_SHARED_MEM_EP (0x6024) */
+    };
+    static const AR_CONN_SPEC kConns[7] = {
+        { DADA_IID_PLAY_LOG_BE,   1u, DADA_IID_PLAY_SPLITTER, 2u },
+        { DADA_IID_PLAY_SPLITTER, 1u, DADA_IID_PLAY_I2S_SINK, 2u },
+        { DADA_IID_PLAY_SPLITTER, 3u, DADA_IID_CAP_LOG_FE,    2u },
+        { DADA_IID_CAP_LOG_FE,    1u, DADA_IID_CAP_MFC,       2u },
+        { DADA_IID_CAP_MFC,       1u, DADA_IID_CAP_PCM_CNV,   2u },
+        { DADA_IID_CAP_PCM_CNV,   1u, DADA_IID_CAP_PCM_ENC,   2u },
+        { DADA_IID_CAP_PCM_ENC,   1u, DADA_IID_CAP_RD_EP,     2u }
+    };
+    return build_graph_open_payload(oob_buf, cap, kSgs, 2u, kMods, 8u, kConns, 7u);
+}
+
+da_u32 DadaArBuildGraphOpenPlayBackendWithTap(da_u8 *pkt, da_u32 cap, da_u32 token) {
+    if (!pkt || cap < 800u) return 0u;
+    da_u32 payload_size = DadaArBuildGraphOpenPlayBackendWithTapPayload(pkt + 40u, cap - 40u);
+    if (payload_size == 0u) return 0u;
+    da_zero(pkt, 40u);
+    DadaArBuildGprHeader(pkt, 40u + payload_size, DADA_GPR_PORT_PRIV_APM, DADA_GPR_PORT_APM, token, DADA_APM_CMD_GRAPH_OPEN);
+    wr_u32(pkt + 36u, payload_size);
+    return 40u + payload_size;
+}
+
 da_u32 DadaArBuildGraphOpenCapBackend(da_u8 *pkt, da_u32 cap, da_u32 token) {
     if (!pkt || cap < 384u) return 0u;
     da_u32 payload_size = DadaArBuildGraphOpenCapBackendPayload(pkt + 40u, cap - 40u);

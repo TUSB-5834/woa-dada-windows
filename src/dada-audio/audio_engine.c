@@ -42,6 +42,8 @@ typedef struct {
     BOOLEAN VoiceStarted;
     BOOLEAN VoicePlayBeOpen;
     BOOLEAN VoiceCapBeOpen;
+    BOOLEAN VoiceHostRxOpen;
+    BOOLEAN VoiceHostRxStreaming;
     BOOLEAN VoiceBeStarted;
     BOOLEAN VoiceDeregFailed;
     ULONG VoiceSgCount;
@@ -281,10 +283,11 @@ static VOID DispatchGprPacket(PDADA_AUDIO_DEV dev, AUDIO_RUNTIME *rt, GPR_WAIT *
         ULONG exp_dst = dir ? DADA_GPR_PORT_CAP_STREAM : DADA_GPR_PORT_PLAY_STREAM;
         ENGINE_FLOW *flow = &rt->Flow[dir];
         PDADA_PCM_STREAM pcm = &dev->Stream[dir];
+        BOOLEAN voice_rx_tap = (dir == 1u && rt->VoiceHostRxStreaming);
         if (token >= DADA_AUDIO_PCM_BUFFERS || !flow->Busy[token] || src_port != exp_src || dst_port != exp_dst) {
             return;
         }
-        if (!flow->Streaming) {
+        if (!flow->Streaming && !voice_rx_tap) {
             flow->Busy[token] = FALSE;
             return;
         }
@@ -308,7 +311,36 @@ static VOID DispatchGprPacket(PDADA_AUDIO_DEV dev, AUDIO_RUNTIME *rt, GPR_WAIT *
             if (!dsp_st && (bytes == 0u || bytes > DADA_AUDIO_PERIOD_BYTES || (bytes % DADA_AUDIO_FRAME_BYTES) != 0u)) {
                 dsp_st = 1u;
             }
-            if (!dsp_st && pcm->Pcm && pcm->PcmSize >= DADA_AUDIO_PERIOD_BYTES &&
+            if (!dsp_st && voice_rx_tap && dev->VoiceRxRing) {
+                KeMemoryBarrier();
+                ULONG shm_off = DADA_AUDIO_CAP_BUF_OFF + token * DADA_AUDIO_PCM_STRIDE;
+                for (ULONG i = 0; i < bytes; i += 4u) {
+                    ULONG word = DadaMmioRead32(rt->Shm, shm_off + i);
+                    *(ULONG *)(rt->ScratchPcm + i) = word;
+                }
+                KIRQL irql;
+                KeAcquireSpinLock(&dev->VoiceRxLock, &irql);
+                if (bytes >= DADA_VOICE_RX_RING_BYTES) {
+                    dev->VoiceRxHead = dev->VoiceRxTail = dev->VoiceRxCount = 0u;
+                } else {
+                    if (dev->VoiceRxCount + bytes > DADA_VOICE_RX_RING_BYTES) {
+                        ULONG drop = (dev->VoiceRxCount + bytes) - DADA_VOICE_RX_RING_BYTES;
+                        drop = (drop + 3u) & ~3u;
+                        if (drop > dev->VoiceRxCount) drop = dev->VoiceRxCount;
+                        dev->VoiceRxTail = (dev->VoiceRxTail + drop) % DADA_VOICE_RX_RING_BYTES;
+                        dev->VoiceRxCount -= drop;
+                    }
+                    ULONG first = min(bytes, DADA_VOICE_RX_RING_BYTES - dev->VoiceRxHead);
+                    RtlCopyMemory(dev->VoiceRxRing + dev->VoiceRxHead, rt->ScratchPcm, first);
+                    if (first < bytes) {
+                        RtlCopyMemory(dev->VoiceRxRing, rt->ScratchPcm + first, bytes - first);
+                    }
+                    dev->VoiceRxHead = (dev->VoiceRxHead + bytes) % DADA_VOICE_RX_RING_BYTES;
+                    dev->VoiceRxCount += bytes;
+                }
+                KeReleaseSpinLock(&dev->VoiceRxLock, irql);
+                KeSetEvent(&dev->VoiceRxEvent, IO_SOUND_INCREMENT, FALSE);
+            } else if (!dsp_st && pcm->Pcm && pcm->PcmSize >= DADA_AUDIO_PERIOD_BYTES &&
                 flow->Streaming && (InterlockedCompareExchange(&dev->RunningMask, 0, 0) & 2)) {
                 KeMemoryBarrier();
                 ULONG wr_off = (ULONG)InterlockedCompareExchange(&pcm->Offset, 0, 0);
@@ -389,10 +421,12 @@ static VOID PumpEngine(PDADA_AUDIO_DEV dev, AUDIO_RUNTIME *rt, GPR_WAIT *wait, U
     LONG running = InterlockedCompareExchange(&dev->RunningMask, 0, 0);
     for (ULONG dir = 0; dir < 2u; dir++) {
         ENGINE_FLOW *flow = &rt->Flow[dir];
-        if (!flow->Streaming || flow->Failed || !(running & (1L << dir)) || dev->Stopping) continue;
+        BOOLEAN voice_rx_tap = (dir == 1u && rt->VoiceHostRxStreaming);
+        if (dev->Stopping) continue;
+        if (!voice_rx_tap && (!flow->Streaming || flow->Failed || !(running & (1L << dir)))) continue;
         for (ULONG i = 0; i < DADA_AUDIO_PCM_BUFFERS; i++) {
             if (!flow->Busy[i] && !NT_SUCCESS(SubmitDataBuffer(dev, rt, dir, i))) {
-                flow->Failed = TRUE;
+                if (!voice_rx_tap) flow->Failed = TRUE;
             }
         }
     }
@@ -792,6 +826,15 @@ static VOID StopVoiceSession(PDADA_AUDIO_DEV dev, AUDIO_RUNTIME *rt) {
     UCHAR pkt[160];
     ULONG dsp_st = 0u;
 
+    if (rt->VoiceHostRxStreaming) {
+        rt->VoiceHostRxStreaming = FALSE;
+        InterlockedExchange(&dev->VoiceHostRxActive, 0);
+        KeSetEvent(&dev->VoiceRxEvent, IO_NO_INCREMENT, FALSE);
+        for (ULONG i = 0; i < DADA_AUDIO_PCM_BUFFERS; i++) {
+            rt->Flow[1].Busy[i] = FALSE;
+        }
+    }
+
     if (rt->VoiceStarted && rt->VoiceSgCount > 0u) {
         ULONG len = DadaArBuildGraphMgmt(
             pkt, DADA_GPR_PORT_PRIV_APM, ++rt->NextToken,
@@ -802,13 +845,26 @@ static VOID StopVoiceSession(PDADA_AUDIO_DEV dev, AUDIO_RUNTIME *rt) {
     }
 
     if (rt->VoiceBeStarted) {
-        static const da_u32 kBeStop[2] = { DADA_SG_CAP_DEVICE, DADA_SG_PLAY_DEVICE };
+        static const da_u32 kBeStop2[2] = { DADA_SG_CAP_DEVICE, DADA_SG_PLAY_DEVICE };
+        static const da_u32 kBeStop3[3] = { DADA_SG_CAP_STREAM, DADA_SG_CAP_DEVICE, DADA_SG_PLAY_DEVICE };
         ULONG len = DadaArBuildGraphMgmt(
             pkt, DADA_GPR_PORT_PRIV_APM, ++rt->NextToken,
-            DADA_APM_CMD_GRAPH_STOP, kBeStop, 2u
+            DADA_APM_CMD_GRAPH_STOP,
+            rt->VoiceHostRxOpen ? kBeStop3 : kBeStop2,
+            rt->VoiceHostRxOpen ? 3u : 2u
         );
         (VOID)TransactGpr(dev, rt, pkt, len, 0u, 2500u, &dsp_st, NULL);
         rt->VoiceBeStarted = FALSE;
+    }
+
+    if (rt->VoiceHostRxOpen) {
+        const da_u32 sg = DADA_SG_CAP_STREAM;
+        ULONG len = DadaArBuildGraphMgmt(
+            pkt, DADA_GPR_PORT_PRIV_APM, ++rt->NextToken,
+            DADA_APM_CMD_GRAPH_CLOSE, &sg, 1u
+        );
+        (VOID)TransactGpr(dev, rt, pkt, len, 0u, 2500u, &dsp_st, NULL);
+        rt->VoiceHostRxOpen = FALSE;
     }
 
     if (rt->VoiceCapBeOpen) {
@@ -887,6 +943,7 @@ static NTSTATUS StartVoiceSession(
 ) {
     BOOLEAN probe_only = (req->Flags & DADA_VOICE_FLAG_PROBE_ONLY) != 0u;
     BOOLEAN open_backends = !probe_only || ((req->Flags & DADA_VOICE_FLAG_PROBE_WITH_BE) != 0u);
+    BOOLEAN host_rx = open_backends && (((req->Flags & DADA_VOICE_FLAG_HOST_RX) != 0u) || (req->Route == DADA_VOICE_ROUTE_HOST_PCM));
     ULONG fail_step = 0u;
     ULONG spf_state = 0u;
     NTSTATUS st = STATUS_SUCCESS;
@@ -963,10 +1020,16 @@ static NTSTATUS StartVoiceSession(
         if (!NT_SUCCESS(st)) { fail_step = 0x54u; goto fail; }
 
         rt->CurrentStep = 0x55u;
-        len = DadaArBuildGraphOpenPlayBackend(pkt, sizeof(pkt), ++rt->NextToken);
-        st = TransactGpr(dev, rt, pkt, len, 0u, 3000u, &dsp_st, NULL);
+        if (host_rx) {
+            len = DadaArBuildGraphOpenPlayBackendWithTap(rt->GraphOpenPkt, sizeof(rt->GraphOpenPkt), ++rt->NextToken);
+            st = TransactGpr(dev, rt, rt->GraphOpenPkt, len, 0u, 3000u, &dsp_st, NULL);
+        } else {
+            len = DadaArBuildGraphOpenPlayBackend(pkt, sizeof(pkt), ++rt->NextToken);
+            st = TransactGpr(dev, rt, pkt, len, 0u, 3000u, &dsp_st, NULL);
+        }
         if (!NT_SUCCESS(st)) { fail_step = 0x55u; goto fail; }
         rt->VoicePlayBeOpen = TRUE;
+        if (host_rx) rt->VoiceHostRxOpen = TRUE;
         InterlockedExchange(&dev->PlayGraphOpen, 1);
 
         for (ULONG s = 0; s < 3u; s++) {
@@ -974,6 +1037,14 @@ static NTSTATUS StartVoiceSession(
             len = DadaArBuildPlaybackSetCfg(s, ++rt->NextToken, pkt, sizeof(pkt));
             st = TransactGpr(dev, rt, pkt, len, 0u, 2000u, &dsp_st, NULL);
             if (!NT_SUCCESS(st)) { fail_step = 0x56u; goto fail; }
+        }
+        if (host_rx) {
+            for (ULONG s = 3u; s < DADA_CAP_SET_CFG_COUNT; s++) {
+                rt->CurrentStep = 0x56u;
+                len = DadaArBuildCaptureSetCfg(s, ++rt->NextToken, pkt, sizeof(pkt));
+                st = TransactGpr(dev, rt, pkt, len, 0u, 2000u, &dsp_st, NULL);
+                if (!NT_SUCCESS(st)) { fail_step = 0x56u; goto fail; }
+            }
         }
 
         rt->CurrentStep = 0x57u;
@@ -990,9 +1061,13 @@ static NTSTATUS StartVoiceSession(
             if (!NT_SUCCESS(st)) { fail_step = 0x58u; goto fail; }
         }
 
-        static const da_u32 kBePrep[2] = { DADA_SG_PLAY_DEVICE, DADA_SG_CAP_DEVICE };
+        static const da_u32 kBePrep2[2] = { DADA_SG_PLAY_DEVICE, DADA_SG_CAP_DEVICE };
+        static const da_u32 kBePrep3[3] = { DADA_SG_PLAY_DEVICE, DADA_SG_CAP_DEVICE, DADA_SG_CAP_STREAM };
         rt->CurrentStep = 0x59u;
-        len = DadaArBuildGraphMgmt(pkt, DADA_GPR_PORT_PRIV_APM, ++rt->NextToken, DADA_APM_CMD_GRAPH_PREPARE, kBePrep, 2u);
+        len = DadaArBuildGraphMgmt(
+            pkt, DADA_GPR_PORT_PRIV_APM, ++rt->NextToken, DADA_APM_CMD_GRAPH_PREPARE,
+            host_rx ? kBePrep3 : kBePrep2, host_rx ? 3u : 2u
+        );
         st = TransactGpr(dev, rt, pkt, len, 0u, 2500u, &dsp_st, NULL);
         if (!NT_SUCCESS(st)) { fail_step = 0x59u; goto fail; }
     }
@@ -1128,16 +1203,35 @@ static NTSTATUS StartVoiceSession(
     if (!NT_SUCCESS(st)) { fail_step = 0x60u; goto fail; }
     rt->VoiceStarted = TRUE;
 
-    /* Step 0x61: Hardware backends GRAPH_START (0x4002 + 0x4009) */
-    static const da_u32 kBeStart[2] = { DADA_SG_PLAY_DEVICE, DADA_SG_CAP_DEVICE };
+    /* Step 0x61: Hardware backends GRAPH_START (0x4002 + 0x4009 [+ 0x4003 for Host-RX tap]) */
+    static const da_u32 kBeStart2[2] = { DADA_SG_PLAY_DEVICE, DADA_SG_CAP_DEVICE };
+    static const da_u32 kBeStart3[3] = { DADA_SG_PLAY_DEVICE, DADA_SG_CAP_DEVICE, DADA_SG_CAP_STREAM };
     rt->CurrentStep = 0x61u;
     len = DadaArBuildGraphMgmt(
         pkt, DADA_GPR_PORT_PRIV_APM, ++rt->NextToken,
-        DADA_APM_CMD_GRAPH_START, kBeStart, 2u
+        DADA_APM_CMD_GRAPH_START,
+        host_rx ? kBeStart3 : kBeStart2,
+        host_rx ? 3u : 2u
     );
     st = TransactGpr(dev, rt, pkt, len, 0u, 2500u, &dsp_st, NULL);
     if (!NT_SUCCESS(st)) { fail_step = 0x61u; goto fail; }
     rt->VoiceBeStarted = TRUE;
+
+    if (host_rx) {
+        KIRQL irql;
+        KeAcquireSpinLock(&dev->VoiceRxLock, &irql);
+        dev->VoiceRxHead = dev->VoiceRxTail = dev->VoiceRxCount = 0u;
+        KeReleaseSpinLock(&dev->VoiceRxLock, irql);
+        KeClearEvent(&dev->VoiceRxEvent);
+        for (ULONG i = 0; i < DADA_AUDIO_PCM_BUFFERS; i++) {
+            rt->Flow[1].Busy[i] = FALSE;
+        }
+        rt->VoiceHostRxStreaming = TRUE;
+        InterlockedExchange(&dev->VoiceHostRxActive, 1);
+        for (ULONG i = 0; i < DADA_AUDIO_PCM_BUFFERS; i++) {
+            (VOID)SubmitDataBuffer(dev, rt, 1u, i);
+        }
+    }
 
     /* Step 0x62: Wait 5 ms for I2S_SINK BCLK/WS, lock CS35L43 PLLs, then apply initial route & mic mute */
     DadaSleepMs(5);
@@ -1146,7 +1240,10 @@ static NTSTATUS StartVoiceSession(
     st = DadaCs35l43StartStream(dev, MicPumpCallback, rt);
     if (!NT_SUCCESS(st)) { fail_step = 0x62u; goto fail; }
 
-    (VOID)DadaCs35l43SetVoiceRoute(dev, rt->VoiceRoute == DADA_VOICE_ROUTE_SPEAKER, rt->VoiceRxMuted != 0u);
+    {
+        BOOLEAN hw_rx_mute = (rt->VoiceRxMuted != 0u) || (rt->VoiceRoute == DADA_VOICE_ROUTE_HOST_PCM);
+        (VOID)DadaCs35l43SetVoiceRoute(dev, rt->VoiceRoute == DADA_VOICE_ROUTE_SPEAKER, hw_rx_mute);
+    }
 
     if (rt->VoiceMicMuted && rt->VoiceTxVolCount > 0u) {
         rt->CurrentStep = 0x63u;
@@ -1192,15 +1289,19 @@ static NTSTATUS ApplyVoiceControl(
     NTSTATUS st = STATUS_SUCCESS;
 
     BOOLEAN speaker = (req->Route == DADA_VOICE_ROUTE_SPEAKER);
+    BOOLEAN host_pcm = (req->Route == DADA_VOICE_ROUTE_HOST_PCM);
     BOOLEAN rx_muted = (req->RxMuted != 0u);
+    BOOLEAN hw_rx_muted = rx_muted || host_pcm;
     ULONG new_mic_muted = req->MicMuted ? 1u : 0u;
 
-    NTSTATUS amp_st = DadaCs35l43SetVoiceRoute(dev, speaker, rx_muted);
+    NTSTATUS amp_st = DadaCs35l43SetVoiceRoute(dev, speaker, hw_rx_muted);
     if (!NT_SUCCESS(amp_st)) {
         st = amp_st;
         if (fail_step_out) *fail_step_out = 0x68u;
     } else {
-        rt->VoiceRoute = speaker ? DADA_VOICE_ROUTE_SPEAKER : DADA_VOICE_ROUTE_EARPIECE;
+        rt->VoiceRoute = host_pcm ? DADA_VOICE_ROUTE_HOST_PCM
+                       : speaker  ? DADA_VOICE_ROUTE_SPEAKER
+                                  : DADA_VOICE_ROUTE_EARPIECE;
         rt->VoiceRxMuted = rx_muted ? 1u : 0u;
     }
 
@@ -1533,6 +1634,9 @@ NTSTATUS DadaAudioAdapterStart(PDADA_AUDIO_DEV dev, PDEVICE_OBJECT fdo) {
     KeInitializeMutex(&dev->ControlLock, 0);
     KeInitializeEvent(&dev->WakeEvent, SynchronizationEvent, FALSE);
     KeInitializeEvent(&dev->VoiceDoneEvent, NotificationEvent, TRUE);
+    KeInitializeSpinLock(&dev->VoiceRxLock);
+    KeInitializeEvent(&dev->VoiceRxEvent, SynchronizationEvent, FALSE);
+    dev->VoiceRxRing = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, DADA_VOICE_RX_RING_BYTES, DADA_AUDIO_TAG);
 
     da_i32 init_db = -12 * 65536; /* -12.0 dB default software volume */
     da_i32 init_gain = DadaAudioDbToGainQ30(init_db);
@@ -1590,6 +1694,10 @@ VOID DadaAudioAdapterStop(PDADA_AUDIO_DEV dev) {
         DadaI2cAndAmpsTeardown(dev);
     }
 
+    if (dev->VoiceRxRing) {
+        ExFreePoolWithTag(dev->VoiceRxRing, DADA_AUDIO_TAG);
+        dev->VoiceRxRing = NULL;
+    }
     if (dev->Tlmm) { MmUnmapIoSpace(dev->Tlmm, DADA_TLMM_SIZE); dev->Tlmm = NULL; }
     if (dev->Se) { MmUnmapIoSpace(dev->Se, DADA_I2CHUB0_SE0_SIZE); dev->Se = NULL; }
     if (dev->Gcc) { MmUnmapIoSpace(dev->Gcc, DADA_GCC_SIZE); dev->Gcc = NULL; }
@@ -1793,4 +1901,54 @@ VOID DadaAudioVoiceGetStatus(PDADA_AUDIO_DEV dev, DADA_AUDIO_VOICE_REPLY *reply_
     reply_out->Version = DADA_AUDIO_VOICE_ABI_VERSION;
     reply_out->VoiceActive = InterlockedCompareExchange(&dev->VoiceActive, 0, 0) ? 1u : 0u;
     KeReleaseMutex(&dev->ControlLock, FALSE);
+}
+
+NTSTATUS DadaAudioVoiceReadRxPcm(
+    PDADA_AUDIO_DEV dev,
+    ULONG timeout_ms,
+    UCHAR *out_buf,
+    ULONG out_cap,
+    ULONG *bytes_out
+) {
+    if (bytes_out) *bytes_out = 0u;
+    if (!dev || !out_buf || out_cap < DADA_AUDIO_FRAME_BYTES || !bytes_out) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (!dev->VoiceRxRing) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if (timeout_ms > 200u) timeout_ms = 200u;
+    ULONG max_aligned = out_cap & ~(DADA_AUDIO_FRAME_BYTES - 1u);
+
+    for (ULONG attempt = 0; attempt < 2u; attempt++) {
+        KIRQL irql;
+        KeAcquireSpinLock(&dev->VoiceRxLock, &irql);
+        ULONG avail = dev->VoiceRxCount & ~(DADA_AUDIO_FRAME_BYTES - 1u);
+        if (avail > 0u) {
+            ULONG take = min(avail, max_aligned);
+            ULONG first = min(take, DADA_VOICE_RX_RING_BYTES - dev->VoiceRxTail);
+            RtlCopyMemory(out_buf, dev->VoiceRxRing + dev->VoiceRxTail, first);
+            if (first < take) {
+                RtlCopyMemory(out_buf + first, dev->VoiceRxRing, take - first);
+            }
+            dev->VoiceRxTail = (dev->VoiceRxTail + take) % DADA_VOICE_RX_RING_BYTES;
+            dev->VoiceRxCount -= take;
+            KeReleaseSpinLock(&dev->VoiceRxLock, irql);
+            *bytes_out = take;
+            return STATUS_SUCCESS;
+        }
+        KeReleaseSpinLock(&dev->VoiceRxLock, irql);
+
+        if (InterlockedCompareExchange(&dev->VoiceHostRxActive, 0, 0) == 0 ||
+            InterlockedCompareExchange(&dev->Stopping, 0, 0) != 0) {
+            return STATUS_END_OF_FILE;
+        }
+        if (attempt > 0u || timeout_ms == 0u) {
+            return STATUS_SUCCESS;
+        }
+        LARGE_INTEGER wait_time;
+        wait_time.QuadPart = -(LONGLONG)timeout_ms * 10000LL;
+        (VOID)KeWaitForSingleObject(&dev->VoiceRxEvent, Executive, KernelMode, FALSE, &wait_time);
+    }
+    return STATUS_SUCCESS;
 }

@@ -13,6 +13,7 @@ extern "C" {
 #endif
 
 #define DADA_AUDIO_TAG 'uDaD'
+#define DADA_VOICE_RX_RING_BYTES (64u * 1024u)
 
 typedef struct _DADA_MIC_CTX DADA_MIC_CTX, *PDADA_MIC_CTX;
 
@@ -114,6 +115,15 @@ typedef struct _DADA_AUDIO_DEV {
     ULONG VoiceStartPayloadBytes;
     DADA_AUDIO_VOICE_CONTROL_REQ VoiceCtrlReq;
     DADA_AUDIO_VOICE_REPLY VoiceReply;
+
+    /* Kernel ring buffer for Host-RX voice PCM tap (48 kHz stereo 16-bit LE) */
+    KSPIN_LOCK VoiceRxLock;
+    KEVENT VoiceRxEvent;
+    PUCHAR VoiceRxRing;
+    ULONG VoiceRxHead;
+    ULONG VoiceRxTail;
+    ULONG VoiceRxCount;
+    volatile LONG VoiceHostRxActive;
 } DADA_AUDIO_DEV, *PDADA_AUDIO_DEV;
 
 static __forceinline ULONG DadaMmioRead32(PUCHAR base, ULONG offset) {
@@ -176,6 +186,13 @@ NTSTATUS DadaAudioVoiceControl(
 );
 NTSTATUS DadaAudioVoiceStop(PDADA_AUDIO_DEV dev, DADA_AUDIO_VOICE_REPLY *reply_out);
 VOID DadaAudioVoiceGetStatus(PDADA_AUDIO_DEV dev, DADA_AUDIO_VOICE_REPLY *reply_out);
+NTSTATUS DadaAudioVoiceReadRxPcm(
+    PDADA_AUDIO_DEV dev,
+    ULONG timeout_ms,
+    UCHAR *out_buf,
+    ULONG out_cap,
+    ULONG *bytes_out
+);
 
 #ifdef __cplusplus
 }

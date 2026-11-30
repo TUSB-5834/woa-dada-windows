@@ -177,8 +177,10 @@ extern "C" {
 #define DADA_VOICE_DEFAULT_VOLUME_INDEX         3u
 #define DADA_VOICE_ROUTE_EARPIECE               0u
 #define DADA_VOICE_ROUTE_SPEAKER                1u
+#define DADA_VOICE_ROUTE_HOST_PCM               2u /* Bluetooth / USB / default Windows render via Host-RX tap */
 #define DADA_VOICE_FLAG_PROBE_ONLY              0x00000001u
 #define DADA_VOICE_FLAG_PROBE_WITH_BE           0x00000002u
+#define DADA_VOICE_FLAG_HOST_RX                 0x00000004u /* Tap voice-rx via SPLITTER (0x6012) -> RD_SH_MEM_EP (0x6024) */
 
 #define DADA_PRM_CMD_REQUEST_HW_RSC             0x0100100Fu
 #define DADA_PRM_CMD_RELEASE_HW_RSC             0x01001010u
@@ -203,6 +205,7 @@ extern "C" {
 #define DADA_IID_PLAY_LOG_FE            0x6006u
 #define DADA_IID_PLAY_LOG_BE            0x6010u
 #define DADA_IID_PLAY_I2S_SINK          0x6011u
+#define DADA_IID_PLAY_SPLITTER          0x6012u /* MODULE_ID_SPLITTER (0x07001011) for voice Host-RX tap */
 
 /* Xiaomi-dada-tplg.bin Capture Subgraphs (TX_CODEC_DMA_TX_3 device120 0x4009 + stream1 0x4003) */
 #define DADA_SG_CAP_DEVICE              0x4009u
@@ -225,7 +228,13 @@ extern "C" {
 #define DADA_AUDIO_VOICE_CONTROL_IOCTL  0x00222408u
 #define DADA_AUDIO_VOICE_STOP_IOCTL     0x0022240Cu
 #define DADA_AUDIO_VOICE_STATUS_IOCTL   0x00222410u
+#define DADA_AUDIO_VOICE_RX_READ_IOCTL  0x00222414u
 #define DADA_AUDIO_VOICE_ABI_VERSION    1u
+
+typedef struct {
+    da_u32 TimeoutMs;
+    da_u32 Reserved;
+} DADA_AUDIO_VOICE_RX_READ_REQ;
 
 typedef struct {
     da_u32 Size;
@@ -409,6 +418,8 @@ da_u32 DadaArBuildGraphOpenCapture(da_u8 *pkt, da_u32 cap, da_u32 token);
 da_u32 DadaArBuildGraphOpenPlayBackendPayload(da_u8 *oob_buf, da_u32 cap);
 da_u32 DadaArBuildGraphOpenCapBackendPayload(da_u8 *oob_buf, da_u32 cap);
 da_u32 DadaArBuildGraphOpenPlayBackend(da_u8 *pkt, da_u32 cap, da_u32 token);
+da_u32 DadaArBuildGraphOpenPlayBackendWithTapPayload(da_u8 *oob_buf, da_u32 cap);
+da_u32 DadaArBuildGraphOpenPlayBackendWithTap(da_u8 *pkt, da_u32 cap, da_u32 token);
 da_u32 DadaArBuildGraphOpenCapBackend(da_u8 *pkt, da_u32 cap, da_u32 token);
 da_u32 DadaArBuildPlaybackSetCfg(da_u32 step, da_u32 token, da_u8 *pkt, da_u32 cap);
 da_u32 DadaArBuildCaptureSetCfg(da_u32 step, da_u32 token, da_u8 *pkt, da_u32 cap);

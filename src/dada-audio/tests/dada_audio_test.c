@@ -308,6 +308,14 @@ static void test_voice_graph_packets_and_abi(void) {
     assert(rd_u32(pkt + 28) == 0x00000001u);
     assert(rd_u32(pkt + 32) == 0x20000001u);
     assert(rd_u32(pkt + 36) == 85976u);
+
+    /* 8. PlayBackendWithTap (SPLITTER 0x6012 -> I2S_SINK 0x6011 + SG 0x4003 RD_EP 0x6024) */
+    da_u8 tap_pkt[800];
+    len = DadaArBuildGraphOpenPlayBackendWithTap(tap_pkt, sizeof(tap_pkt), 0x107u);
+    assert(len > 40u && len <= sizeof(tap_pkt) && (len % 8u) == 0u);
+    assert(rd_u32(tap_pkt + 20) == DADA_APM_CMD_GRAPH_OPEN);
+    assert(rd_u32(tap_pkt + 36) == len - 40u);
+    assert(DADA_AUDIO_VOICE_RX_READ_IOCTL == 0x00222414u);
 }
 
 int main(void) {

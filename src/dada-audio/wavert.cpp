@@ -748,6 +748,26 @@ static NTSTATUS DispatchDiagOrPortCls(PDEVICE_OBJECT dev_obj, PIRP irp) {
             info = sizeof(rep);
             st = STATUS_SUCCESS;
         }
+    } else if (sp->MajorFunction == IRP_MJ_DEVICE_CONTROL &&
+               sp->Parameters.DeviceIoControl.IoControlCode == DADA_AUDIO_VOICE_RX_READ_IOCTL) {
+        ULONG in_len = sp->Parameters.DeviceIoControl.InputBufferLength;
+        ULONG out_len = sp->Parameters.DeviceIoControl.OutputBufferLength;
+        if (out_len < DADA_AUDIO_FRAME_BYTES) {
+            st = STATUS_BUFFER_TOO_SMALL;
+        } else if (!irp->AssociatedIrp.SystemBuffer || !gActiveDev) {
+            st = STATUS_INVALID_PARAMETER;
+        } else {
+            ULONG timeout_ms = 25u;
+            if (in_len >= sizeof(DADA_AUDIO_VOICE_RX_READ_REQ)) {
+                timeout_ms = static_cast<const DADA_AUDIO_VOICE_RX_READ_REQ *>(irp->AssociatedIrp.SystemBuffer)->TimeoutMs;
+            }
+            ULONG bytes_got = 0u;
+            st = DadaAudioVoiceReadRxPcm(
+                gActiveDev, timeout_ms, static_cast<UCHAR *>(irp->AssociatedIrp.SystemBuffer),
+                out_len, &bytes_got
+            );
+            info = NT_SUCCESS(st) ? bytes_got : 0u;
+        }
     }
     irp->IoStatus.Status = st;
     irp->IoStatus.Information = info;
