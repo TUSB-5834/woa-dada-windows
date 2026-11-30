@@ -191,7 +191,11 @@ VOID A830SharedDestroy(A830_ALLOCATION *allocation) {
     KeReleaseMutex(&Bridge.Lock,FALSE);
 }
 static VOID LoadPowerPolicy(GPU *gpu) {
+#ifdef DADA_UNIFIED_GPU
+    UNICODE_STRING path;RtlInitUnicodeString(&path,L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\dada_adreno\\Parameters");
+#else
     UNICODE_STRING path;RtlInitUnicodeString(&path,L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\qcom_gpu\\Parameters");
+#endif
     OBJECT_ATTRIBUTES attributes;InitializeObjectAttributes(&attributes,&path,OBJ_KERNEL_HANDLE|OBJ_CASE_INSENSITIVE,NULL,NULL);
     HANDLE key;if(!NT_SUCCESS(ZwOpenKey(&key,KEY_QUERY_VALUE,&attributes)))return;
     PCWSTR names[]={L"FixedGpuKhz",L"MaxGpuKhz"};PULONG values[]={&gpu->FixedKhz,&gpu->MaxKhz};

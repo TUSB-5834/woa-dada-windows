@@ -2254,3 +2254,98 @@ diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipel
        /* VK_EXT_rasterization_order_attachment_access:
         *
         * This extension allow access to framebuffer attachments when used as
+diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -247,6 +247,7 @@
+    WSI_CB(WaitForFences);
+    WSI_CB(MapMemory);
+    WSI_CB(UnmapMemory);
++   WSI_CB(InvalidateMappedMemoryRanges);
+    WSI_CB(WaitSemaphores);
+ #undef WSI_CB
+ 
+diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -235,6 +235,7 @@
+    WSI_GET_CB(WaitForFences);
+    WSI_GET_CB(MapMemory);
+    WSI_GET_CB(UnmapMemory);
++   WSI_GET_CB(InvalidateMappedMemoryRanges);
+    if (wsi->has_present_wait)
+       WSI_GET_CB(WaitSemaphores);
+ #undef WSI_GET_CB
+@@ -3084,8 +3085,29 @@
+ {
+    VkMemoryPropertyFlags req_props = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+ 
+-   if (wsi->sw)
++   if (wsi->sw) {
++      /* Prefer HOST_CACHED|HOST_COHERENT, then HOST_CACHED (non-coherent,
++       * explicitly invalidated before CPU readback) over uncached WC memory. */
++      u_foreach_bit(t, type_bits) {
++         const VkMemoryType type = wsi->memory_props.memoryTypes[t];
++         if ((type.propertyFlags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++                                    VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
++                                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
++             (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++              VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
++              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
++            return t;
++      }
++      u_foreach_bit(t, type_bits) {
++         const VkMemoryType type = wsi->memory_props.memoryTypes[t];
++         if ((type.propertyFlags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++                                    VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) ==
++             (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++              VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
++            return t;
++      }
+       req_props |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
++   }
+ 
+    return wsi_select_memory_type(wsi, req_props, 0 /* deny_props */, type_bits);
+ }
+diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win32.cpp
+--- a/src/vulkan/wsi/wsi_common_win32.cpp
++++ b/src/vulkan/wsi/wsi_common_win32.cpp
+@@ -820,15 +820,33 @@
+    if (chain->dxgi)
+       return wsi_win32_queue_present_dxgi(chain, image, damage);
+ 
++   VkDeviceMemory cpu_mem = chain->base.blit.type != WSI_SWAPCHAIN_NO_BLIT ?
++      image->base.blit.memory : image->base.memory;
++   if (cpu_mem != VK_NULL_HANDLE && chain->base.wsi->InvalidateMappedMemoryRanges) {
++      VkMappedMemoryRange range = {
++         VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
++         nullptr,
++         cpu_mem,
++         0,
++         VK_WHOLE_SIZE,
++      };
++      chain->base.wsi->InvalidateMappedMemoryRanges(chain->base.device, 1, &range);
++   }
++
+    char *ptr = (char *)image->base.cpu_map;
+    char *dptr = (char *)image->sw.ppvBits;
+ 
+-   for (unsigned h = 0; h < chain->extent.height; h++) {
+-      memcpy(dptr, ptr, chain->extent.width * 4);
+-      dptr += image->sw.bmp_row_pitch;
+-      ptr += image->base.row_pitches[0];
++   if (image->sw.bmp_row_pitch == (int)image->base.row_pitches[0] &&
++       image->sw.bmp_row_pitch == (int)(chain->extent.width * 4)) {
++      memcpy(dptr, ptr, (size_t)image->sw.bmp_row_pitch * chain->extent.height);
++   } else {
++      for (unsigned h = 0; h < chain->extent.height; h++) {
++         memcpy(dptr, ptr, chain->extent.width * 4);
++         dptr += image->sw.bmp_row_pitch;
++         ptr += image->base.row_pitches[0];
++      }
+    }
+-   if (!StretchBlt(chain->chain_dc, 0, 0, chain->extent.width, chain->extent.height, image->sw.dc, 0, 0, chain->extent.width, chain->extent.height, SRCCOPY))
++   if (!BitBlt(chain->chain_dc, 0, 0, chain->extent.width, chain->extent.height, image->sw.dc, 0, 0, SRCCOPY))
+       chain->status = VK_ERROR_MEMORY_MAP_FAILED;
+ 
+    wsi_win32_set_image_idle(chain, image);

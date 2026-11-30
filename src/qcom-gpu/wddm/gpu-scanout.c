@@ -288,11 +288,13 @@ NTSTATUS QcomGpuScanoutIssue(PVOID context,ULONGLONG source,ULONG sourceBytes,UL
     if(a->Hardware.Fault)return (NTSTATUS)a->Hardware.Fault;
     if(s->Pending)return STATUS_DEVICE_BUSY;
     if(KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_DEVICE_STATE;
-    /* This is a display barrier, so the source has been rendered and cleaned.
-       Reject a misuse rather than add a blocking wait to the hot path. */
-    if(a->Hardware.Submitted>(ULONGLONG)*(volatile ULONG *)a->Hardware.Memory.Cpu)return STATUS_DEVICE_BUSY;
-    if(s->Active.Valid && s->Active.Source==source &&
-       s->Active.Format!=D3DDDIFMT_A8R8G8B8 && s->Active.Format!=D3DDDIFMT_X8R8G8B8 && s->Active.Format!=0) {
+    BOOLEAN needsConvert=s->Active.Valid && s->Active.Source==source &&
+       s->Active.Format!=D3DDDIFMT_A8R8G8B8 && s->Active.Format!=D3DDDIFMT_X8R8G8B8 && s->Active.Format!=0;
+    /* Only CPU-side HDR conversion requires earlier GPU renders to drain first;
+       direct GPU-to-framebuffer copy executes in-order on the GPU ring after
+       each batch's CACHE_CLEAN and A830BuildGpuCopy's GPU-side WFI (0x26). */
+    if(needsConvert && a->Hardware.Submitted>(ULONGLONG)*(volatile ULONG *)a->Hardware.Memory.Cpu)return STATUS_DEVICE_BUSY;
+    if(needsConvert) {
         ULONG bpp=A830PixelBytes(s->Active.Format);
         ULONG hdrPitch=(a->DisplayInfo.Width*4+255)&~255u;
         if(!bpp || !s->Active.Cpu || !s->HdrConvert.Cpu || !s->HdrConvert.Address ||
