@@ -13,7 +13,7 @@ typedef struct {
     WDFDEVICE device; WDFTIMER timer;
     PUCHAR gpio, se; PVOID battery;
     BATTERY_MINIPORT_INFO_V1_1 info;
-    WMILIB_CONTEXT wmi; BOOLEAN registered; volatile BOOLEAN active;
+    WMILIB_CONTEXT wmi; BOOLEAN registered; volatile BOOLEAN active; BOOLEAN has_hw_func;
     KSPIN_LOCK lock; DB_SAMPLE sample; ULONGLONG sampled;
 } CTX;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(CTX, Context)
@@ -61,12 +61,55 @@ static void sample(CTX *c)
 {
     DB_SAMPLE s = {0}, old; DB_IO io = {c, read_reg, write_reg, delay};
     if (!c->active) return;
-    DbReadGauge(&io, &s); KIRQL irql;
-    KeAcquireSpinLock(&c->lock, &irql); old = c->sample;
-    s.samples = old.samples + 1; c->sample = s; c->sampled = KeQueryInterruptTime() / 10000;
+    for (unsigned attempt = 0; attempt < 4; ++attempt) {
+        if (c->has_hw_func && c->gpio) {
+            ULONG c0 = READ_REGISTER_ULONG((volatile ULONG *)(c->gpio + 0));
+            ULONG c1 = READ_REGISTER_ULONG((volatile ULONG *)(c->gpio + 0x1000));
+            if (c0 == 0xffffffffu || c1 == 0xffffffffu ||
+                (c0 & (15u << 2)) == 0u || (c1 & (15u << 2)) == 0u) {
+                RtlZeroMemory(&s, sizeof(s));
+                s.size = sizeof(s); s.version = 1; s.result = DB_BUSY;
+                if (attempt + 1 < 4) {
+                    LARGE_INTEGER dt; dt.QuadPart = -250000LL; /* 25 ms yield for I2C5 peer */
+                    (void)KeDelayExecutionThread(KernelMode, FALSE, &dt);
+                }
+                continue;
+            }
+        }
+        RtlZeroMemory(&s, sizeof(s));
+        DbReadGauge(&io, &s);
+        if (s.valid) {
+            if ((s.original_ctl[0] & (15u << 2)) && (s.original_ctl[1] & (15u << 2))) {
+                c->has_hw_func = TRUE;
+            }
+            break;
+        }
+        if (attempt + 1 < 4) {
+            LARGE_INTEGER dt; dt.QuadPart = -250000LL; /* 25 ms retry backoff */
+            (void)KeDelayExecutionThread(KernelMode, FALSE, &dt);
+        }
+    }
+    KIRQL irql;
+    ULONGLONG now_ms = KeQueryInterruptTime() / 10000;
+    BOOLEAN notify = FALSE;
+    KeAcquireSpinLock(&c->lock, &irql);
+    old = c->sample;
+    if (s.valid) {
+        s.samples = old.samples + 1;
+        c->sample = s;
+        c->sampled = now_ms;
+        notify = (s.valid != old.valid || s.soc != old.soc || s.current_ma != old.current_ma ||
+                  s.voltage_mv != old.voltage_mv || s.remaining_mah != old.remaining_mah ||
+                  s.flags != old.flags);
+    } else if (!old.valid || (now_ms - c->sampled > 20000)) {
+        /* Keep last valid sample across brief I2C5 contention; expire only after 20s. */
+        s.samples = old.samples + 1;
+        c->sample = s;
+        c->sampled = now_ms;
+        notify = (old.valid != 0);
+    }
     KeReleaseSpinLock(&c->lock, irql);
-    if (c->battery && (s.valid != old.valid || s.soc != old.soc || s.current_ma != old.current_ma ||
-                       s.flags != old.flags)) BatteryClassStatusNotify(c->battery);
+    if (c->battery && notify) BatteryClassStatusNotify(c->battery);
 }
 static NTSTATUS tag(PVOID context, PULONG value)
 { DB_SAMPLE s; cached(context, &s); *value = s.valid ? 1 : 0; return s.valid ? STATUS_SUCCESS : STATUS_NO_SUCH_DEVICE; }
