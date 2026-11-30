@@ -925,11 +925,41 @@ static void ensure_wms_initialized(DADA_MBIM_BRIDGE *b) {
     broadcast_phone_state(b);
 }
 
+static void refresh_wms_smsc_if_empty(DADA_MBIM_BRIDGE *b) {
+    if (!b->WmsInitialized || b->State.SmsScAddress[0]) return;
+    EnterCriticalSection(&b->WmsOpLock);
+    int updated = 0;
+    if (!b->State.SmsScAddress[0]) {
+        static dm_u8 req[64], resp[256];
+        dm_u32 rlen = 0;
+        dm_u16 txn = ++b->NextWmsTxn;
+        dm_u32 n = DadaQmiBuildEmptyReq(req, sizeof(req), txn, DADA_WMS_GET_SMSC_ADDRESS);
+        if (wms_qmi_transact_to(b, DADA_QMI_SVC_WMS, DADA_WMS_GET_SMSC_ADDRESS, req, n, txn, resp, sizeof(resp), &rlen, 1500u)) {
+            DADA_WMS_SMSC_RESP sc;
+            if (DadaWmsDecodeSmsc(resp, rlen, &sc) && sc.QmiResult == 0u && sc.Digits[0]) {
+                mb_strcpy(b->State.SmsScAddress, sizeof(b->State.SmsScAddress), sc.Digits);
+                updated = 1;
+            }
+        }
+    }
+    LeaveCriticalSection(&b->WmsOpLock);
+    if (updated) {
+        static dm_u8 cfg_ind[256];
+        dm_u32 ilen = DadaMbimBuildIndSmsConfig(&b->State, cfg_ind, sizeof(cfg_ind));
+        if (ilen) wwan_send_mbim(b, cfg_ind, ilen);
+        MBLOG lb = { { 0 }, 0 };
+        ml_str(&lb, "WMS_SMSC_REFRESHED smsc="); ml_str(&lb, b->State.SmsScAddress);
+        mb_log(b, lb.Buf);
+        broadcast_phone_state(b);
+    }
+}
+
 static void poll_imsa_status(DADA_MBIM_BRIDGE *b) {
     if (b->State.RegisterState != DADA_MBIM_REG_HOME &&
         b->State.RegisterState != DADA_MBIM_REG_ROAMING) {
         return;
     }
+    refresh_wms_smsc_if_empty(b);
     EnterCriticalSection(&b->WmsOpLock);
     static dm_u8 req[64], resp[512];
     dm_u32 rlen = 0;
@@ -1268,6 +1298,7 @@ static int mbim_op_sms_send(void *ctx, const dm_u8 *pdu, dm_u16 pdu_len, dm_u32 
     DADA_MBIM_BRIDGE *b = (DADA_MBIM_BRIDGE *)ctx;
     (void)st;
     ensure_wms_initialized(b);
+    refresh_wms_smsc_if_empty(b);
     EnterCriticalSection(&b->WmsOpLock);
     static dm_u8 req[256], resp[256];
     dm_u32 rlen = 0;

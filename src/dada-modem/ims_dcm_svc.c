@@ -313,7 +313,9 @@ static void im_handle_dcm_msg(DADA_IMSDCM_SVC *s, const DADA_IMSDCM_QRTR_ITEM *i
 
     if (m.MsgId == DADA_IMSDCM_RAT_PREF ||
         m.MsgId == DADA_IMSDCM_LINK_LOCAL ||
-        m.MsgId == DADA_IMSDCM_MODEM_LINK_ADD) {
+        m.MsgId == DADA_IMSDCM_MODEM_LINK_ADD ||
+        m.MsgId == DADA_IMSDCM_WIFI_DISCONNECT) {
+        /* WIFI_DISCONNECT (0x33) is for IWLAN/VoWiFi only; never tear down our active cellular IMS PDN. */
         rlen = DadaImsDcmBuildSimpleResp(rsp, sizeof(rsp), m.TxnId, m.MsgId, 0u);
         if (rlen) im_send_dcm_reply(s, item->SrcNode, item->SrcPort, rsp, rlen);
         return;
@@ -355,7 +357,7 @@ static void im_handle_dcm_msg(DADA_IMSDCM_SVC *s, const DADA_IMSDCM_QRTR_ITEM *i
         return;
     }
 
-    if (m.MsgId == DADA_IMSDCM_PDP_DEACTIVATE || m.MsgId == DADA_IMSDCM_WIFI_DISCONNECT) {
+    if (m.MsgId == DADA_IMSDCM_PDP_DEACTIVATE) {
         const dm_u8 *opt10 = NULL;
         dm_u16 opt10_len = 0u;
         dm_u32 cur = 0u;
