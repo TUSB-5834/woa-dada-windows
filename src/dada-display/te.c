@@ -46,5 +46,6 @@ NTSTATUS DadaMeasureTe(PULONG out) {
         out[9] = (ULONG)(periods[count - 1] * 10000000 / (ULONGLONG)frequency.QuadPart);
     }
     MmUnmapIoSpace(gpio, 0x1000);
-    return count >= 10 ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
+    // A 0.5 s window sees 10-11 intervals at 24 Hz; require at least 8 to avoid edge-phase flake.
+    return count >= 8 ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
 }

@@ -91,6 +91,44 @@ static windows_context *a830_context_new(HANDLE handle, const A830_HOST *host) {
             ctx->adapter=adapters[i].hAdapter;
          else {D3DKMT_CLOSEADAPTER close={adapters[i].hAdapter};ctx->CloseAdapter(&close);}
       }
+      if(!ctx->adapter) {
+         __typeof__(&D3DKMTOpenAdapterFromGdiDisplayName) open_gdi=(__typeof__(&D3DKMTOpenAdapterFromGdiDisplayName))GetProcAddress(ctx->gdi,"D3DKMTOpenAdapterFromGdiDisplayName");
+         for(UINT i=1;open_gdi && !ctx->adapter && i<=4;i++) {
+            D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME gdi_open={{L'\\',L'\\',L'.',L'\\',L'D',L'I',L'S',L'P',L'L',L'A',L'Y',(WCHAR)(L'0'+i),0}};
+            if(open_gdi(&gdi_open)>=0) {
+               A830_ADAPTER_INFO info={0};D3DKMT_QUERYADAPTERINFO query={gdi_open.hAdapter,KMTQAITYPE_UMDRIVERPRIVATE,&info,sizeof(info)};
+               if(ctx->QueryAdapterInfo(&query)>=0 && info.Version==A830_ABI_VERSION && info.Chip==0x44050001 && (info.Flags&1) && !info.Status)
+                  ctx->adapter=gdi_open.hAdapter;
+               else {D3DKMT_CLOSEADAPTER close={gdi_open.hAdapter};ctx->CloseAdapter(&close);}
+            }
+         }
+      }
+      if(!ctx->adapter) {
+         __typeof__(&D3DKMTOpenAdapterFromDeviceName) open_dev=(__typeof__(&D3DKMTOpenAdapterFromDeviceName))GetProcAddress(ctx->gdi,"D3DKMTOpenAdapterFromDeviceName");
+         HMODULE cfg=open_dev?LoadLibraryExW(L"cfgmgr32.dll",NULL,LOAD_LIBRARY_SEARCH_SYSTEM32):NULL;
+         typedef DWORD (WINAPI *PFN_CM_Size)(PULONG,LPGUID,LPCWSTR,ULONG);
+         typedef DWORD (WINAPI *PFN_CM_List)(LPGUID,LPCWSTR,PZZWSTR,ULONG,ULONG);
+         PFN_CM_Size cm_size=cfg?(PFN_CM_Size)GetProcAddress(cfg,"CM_Get_Device_Interface_List_SizeW"):NULL;
+         PFN_CM_List cm_list=cfg?(PFN_CM_List)GetProcAddress(cfg,"CM_Get_Device_Interface_ListW"):NULL;
+         GUID disp_guid={0x1ca05180,0xa699,0x450a,{0x9a,0x0c,0xde,0x4f,0xbe,0x3d,0xdd,0x89}};
+         ULONG cch=0;
+         if(cm_size && cm_list && cm_size(&cch,&disp_guid,NULL,0)==0 && cch>1) {
+            WCHAR *buf=(WCHAR *)calloc(cch,sizeof(WCHAR));
+            if(buf && cm_list(&disp_guid,NULL,buf,cch,0)==0) {
+               for(WCHAR *p=buf;*p && !ctx->adapter;p+=wcslen(p)+1) {
+                  D3DKMT_OPENADAPTERFROMDEVICENAME dn={p};
+                  if(open_dev(&dn)>=0) {
+                     A830_ADAPTER_INFO info={0};D3DKMT_QUERYADAPTERINFO query={dn.hAdapter,KMTQAITYPE_UMDRIVERPRIVATE,&info,sizeof(info)};
+                     if(ctx->QueryAdapterInfo(&query)>=0 && info.Version==A830_ABI_VERSION && info.Chip==0x44050001 && (info.Flags&1) && !info.Status)
+                        ctx->adapter=dn.hAdapter;
+                     else {D3DKMT_CLOSEADAPTER close={dn.hAdapter};ctx->CloseAdapter(&close);}
+                  }
+               }
+            }
+            free(buf);
+         }
+         if(cfg)FreeLibrary(cfg);
+      }
       if(!ctx->adapter || !a830_ioctl(handle,GPU_IOCTL_CLIENT_LEASE,NULL,0,&ctx->lease,sizeof(ctx->lease)))goto fail;
       D3DKMT_CREATEDEVICE device={0};device.hAdapter=ctx->adapter;
       if(ctx->CreateDevice(&device)<0)goto fail;

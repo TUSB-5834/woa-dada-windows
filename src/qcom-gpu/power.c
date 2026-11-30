@@ -98,6 +98,16 @@ static NTSTATUS Rcg(PUCHAR cc,ULONG command,ULONG cfg) {
     GpuWrite(cc,command+4,cfg);GpuWrite(cc,command,GpuRead(cc,command)|1);
     return GpuPoll(cc,command,1,0,10000);
 }
+static NTSTATUS WaitBranchClock(PUCHAR base,ULONG offset,ULONG timeoutUs) {
+    ULONGLONG end=KeQueryInterruptTime()+(ULONGLONG)timeoutUs*10;
+    do {
+        ULONG v=GpuRead(base,offset);
+        if(v==MAXULONG)return STATUS_IO_DEVICE_ERROR;
+        if((v&1) && ((v&2) || !(v&0x80000000u) || ((v>>28)&7u)==2))return STATUS_SUCCESS;
+        KeStallExecutionProcessor(10);
+    } while(KeQueryInterruptTime()<end);
+    return STATUS_IO_TIMEOUT;
+}
 NTSTATUS GpuPower(GPU *g,BOOLEAN enable) {
     PUCHAR cc=g->Registers+0x90000;
     if(!enable) {
@@ -119,6 +129,9 @@ NTSTATUS GpuPower(GPU *g,BOOLEAN enable) {
     if(!(GpuRead(g->Gcc,0x71010)&1))g->ClockMask|=1u<<18;
     GpuWrite(g->Gcc,0x71150,GpuRead(g->Gcc,0x71150)|1);
     GpuWrite(g->Gcc,0x71010,GpuRead(g->Gcc,0x71010)|1);
+    KeMemoryBarrier();
+    status=WaitBranchClock(g->Gcc,0x71010,10000);
+    if(!NT_SUCCESS(status))return status;
     g->Gdscr=GpuRead(cc,0x9080);
     g->ClockMask|=1u<<16;
     GpuWrite(cc,0x9080,(g->Gdscr&~0xFFFFF001u)|0x228800);
@@ -142,7 +155,8 @@ NTSTATUS GpuPower(GPU *g,BOOLEAN enable) {
         ULONG v=GpuRead(cc,Clocks[i]);if(!(v&1))g->ClockMask|=1u<<i;
         GpuWrite(cc,Clocks[i],v|1);
     }
-    KeStallExecutionProcessor(20);
+    KeMemoryBarrier();
+    KeStallExecutionProcessor(100);
     ULONGLONG registers[8]={0xC2002801,1,9};
     GpuSmc(registers);
     return registers[0] || registers[1]?STATUS_DEVICE_HARDWARE_ERROR:STATUS_SUCCESS;

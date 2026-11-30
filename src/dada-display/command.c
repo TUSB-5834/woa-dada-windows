@@ -140,8 +140,20 @@ static NTSTATUS Rate(PUCHAR base, ULONG hz, PULONG completed, PULONG irq) {
     return STATUS_SUCCESS;
 }
 
+NTSTATUS DadaPanelSetRateFast(ULONG hz, PULONG completed, PULONG irq) {
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !DadaRateSupported(hz) || !completed || !irq)
+        return STATUS_INVALID_PARAMETER;
+    PHYSICAL_ADDRESS p;
+    p.QuadPart = 0xae94000;
+    PUCHAR base = MmMapIoSpaceEx(p, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
+    if (!base) return STATUS_INSUFFICIENT_RESOURCES;
+    NTSTATUS status = Rate(base, hz, completed, irq);
+    MmUnmapIoSpace(base, 0x1000);
+    return status;
+}
+
 NTSTATUS DadaPanelRefresh(ULONG hz, PULONG out) {
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL || (hz != 60 && hz != 90 && hz != 120))
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !DadaRateSupported(hz))
         return STATUS_INVALID_PARAMETER;
     NTSTATUS status = DadaMeasureTe(out + 8);
     if (!NT_SUCCESS(status)) return status;

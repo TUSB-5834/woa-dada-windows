@@ -32,20 +32,35 @@ int main(void) {
     assert(!DadaPacketBuild(&p, 5, 0, 1));
     assert(!DadaPacketBuild(0, 5, read, 1));
     DADA_MODE_COMMAND commands[7];
-    const uint32_t rates[] = {60, 90, 120};
-    for (uint32_t i = 0; i < 3; i++) {
-        uint32_t n = DadaRateCommands(rates[i], commands);
-        assert(n == (rates[i] == 120 ? 5u : 7u));
+    const uint32_t rates[DADA_RATE_COUNT] = {24, 30, 40, 60, 90, 120};
+    const uint8_t expectedSkip[DADA_RATE_COUNT] = {4, 3, 2, 1, 0, 0};
+    for (uint32_t i = 0; i < DADA_RATE_COUNT; i++) {
+        uint32_t hz = rates[i];
+        assert(DadaRateSupported(hz));
+        uint32_t n = DadaRateCommands(hz, commands);
+        assert(n == (hz == 120 ? 5u : 7u));
         for (uint32_t j = 0; j < n; j++)
             assert(DadaPacketBuild(&p, commands[j].Type, commands[j].Data, commands[j].Length));
-        assert(commands[3].Data[1] == (rates[i] == 90 ? 3 : 2));
-        assert(commands[4].Data[1] == (rates[i] == 60 ? 1 : 0));
-        assert(DadaRateFromPeriod(10000000 / rates[i]) == rates[i]);
+        assert(commands[3].Data[0] == 0x6c && commands[3].Data[1] == (hz == 90 ? 3 : 2));
+        if (expectedSkip[i]) {
+            assert(commands[4].Type == 0x39 && commands[4].Length == 4);
+            assert(commands[4].Data[0] == 0x71 && commands[4].Data[1] == 0x01 &&
+                   commands[4].Data[2] == expectedSkip[i] && commands[4].Data[3] == 0x00);
+        } else {
+            assert(commands[4].Type == 0x15 && commands[4].Length == 2);
+            assert(commands[4].Data[0] == 0x71 && commands[4].Data[1] == 0x00);
+        }
+        assert(DadaRateFromPeriod(10000000 / hz) == hz);
+        // Hardware TE on dada runs ~1.6% fast; verify all 6 modes match cleanly.
+        assert(DadaRateFromPeriod((uint32_t)((10000000ull * 1000ull) / (hz * 1016ull))) == hz);
     }
+    assert(!DadaRateSupported(144));
+    assert(!DadaRateSupported(48));
     assert(!DadaRateCommands(144, commands));
     assert(!DadaRateCommands(60, 0));
     assert(!DadaRateFromPeriod(0));
     assert(!DadaRateFromPeriod(500000));
+    assert(!DadaRateFromPeriod(370000));
     assert(DadaRateFromPeriod(82105) == 120);
     return 0;
 }

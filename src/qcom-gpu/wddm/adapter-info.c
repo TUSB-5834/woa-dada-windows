@@ -1,5 +1,22 @@
 #include "adapter.h"
 
+#ifdef DADA_UNIFIED_GPU
+ULONG A830RefreshRate(const A830_ADAPTER *a) {return DadaRateSupported(a->RefreshRate)?a->RefreshRate:120u;}
+D3DKMDT_VIDEO_SIGNAL_INFO A830SignalForRate(const A830_ADAPTER *a,ULONG hz) {
+    UNREFERENCED_PARAMETER(a);
+    if(!DadaRateSupported(hz))hz=120u;
+    D3DKMDT_VIDEO_SIGNAL_INFO s={0};s.VideoStandard=D3DKMDT_VSS_OTHER;
+    s.ActiveSize.cx=1200;s.ActiveSize.cy=2670;s.TotalSize.cx=1264;s.TotalSize.cy=2760;
+    s.PixelRate=(UINT64)1264*2760*hz;s.VSyncFreq.Numerator=hz;s.VSyncFreq.Denominator=1;
+    s.HSyncFreq.Numerator=2760*hz;s.HSyncFreq.Denominator=1;
+    s.ScanLineOrdering=D3DDDI_VSSLO_PROGRESSIVE;
+    s.AdditionalSignalInfo.VSyncFreqDivider=0;
+    return s;
+}
+D3DKMDT_VIDEO_SIGNAL_INFO A830Signal(const A830_ADAPTER *a) {
+    return A830SignalForRate(a,A830RefreshRate(a));
+}
+#else
 ULONG A830RefreshRate(const A830_ADAPTER *a) {return a->RefreshRate==120?120u:60u;}
 D3DKMDT_VIDEO_SIGNAL_INFO A830Signal(const A830_ADAPTER *a) {
     D3DKMDT_VIDEO_SIGNAL_INFO s={0};s.VideoStandard=D3DKMDT_VSS_OTHER;
@@ -10,6 +27,7 @@ D3DKMDT_VIDEO_SIGNAL_INFO A830Signal(const A830_ADAPTER *a) {
 
     return s;
 }
+#endif
 
 BOOLEAN A830RotationSupported(D3DKMDT_VIDPN_PRESENT_PATH_ROTATION rotation) {
     if(rotation==D3DKMDT_VPPR_IDENTITY)return TRUE;
@@ -38,6 +56,42 @@ NTSTATUS A830DisplayLayout(const DXGK_DISPLAY_INFORMATION *d,SIZE_T *bytes) {
 NTSTATUS APIENTRY A830Query(HANDLE adapter,const DXGKARG_QUERYADAPTERINFO *q) {
     A830_ADAPTER *a=adapter;
     if(!q->pOutputData)return STATUS_INVALID_PARAMETER;
+    if(q->Type==DXGKQAITYPE_64BITONLYCAPS) {
+        if(q->OutputDataSize<sizeof(DXGK_64_BIT_ONLY_CAPS))return STATUS_BUFFER_TOO_SMALL;
+        DXGK_64_BIT_ONLY_CAPS *c=q->pOutputData;RtlZeroMemory(c,sizeof(*c));c->SupportsOnly64Bit=1;return STATUS_SUCCESS;
+    }
+#ifndef DADA_RENDER_ONLY
+    if(q->Type==DXGKQAITYPE_DISPLAY_DRIVERCAPS_EXTENSION) {
+        if(q->OutputDataSize<sizeof(DXGK_DISPLAY_DRIVERCAPS_EXTENSION))return STATUS_BUFFER_TOO_SMALL;
+        DXGK_DISPLAY_DRIVERCAPS_EXTENSION *ext=q->pOutputData;
+        RtlZeroMemory(ext,q->OutputDataSize);
+#ifdef DADA_UNIFIED_GPU
+        ext->VirtualModeSupport=1;
+        ext->HdrFP16ScanoutSupport=1;
+        ext->VirtualRefreshRateSupport=1;
+#endif
+        return STATUS_SUCCESS;
+    }
+#ifdef DADA_UNIFIED_GPU
+    if(q->Type==DXGKQAITYPE_QUERYCOLORIMETRYOVERRIDES) {
+        if(q->OutputDataSize<sizeof(DXGK_COLORIMETRY))return STATUS_BUFFER_TOO_SMALL;
+        DXGK_COLORIMETRY *cm=q->pOutputData;
+        RtlZeroMemory(cm,sizeof(*cm));
+        cm->RedPoint.cx=696;cm->RedPoint.cy=328;
+        cm->GreenPoint.cx=271;cm->GreenPoint.cy=707;
+        cm->BluePoint.cx=154;cm->BluePoint.cy=61;
+        cm->WhitePoint.cx=320;cm->WhitePoint.cy=337;
+        cm->MinLuminance=500;
+        cm->MaxLuminance=16000000;
+        cm->MaxFullFrameLuminance=10000000;
+        cm->FormatBitDepths.Rgb=0x06;
+        cm->StandardColorimetryFlags.BT2020YCC=1;
+        cm->StandardColorimetryFlags.BT2020RGB=1;
+        cm->StandardColorimetryFlags.ST2084=1;
+        return STATUS_SUCCESS;
+    }
+#endif
+#endif
     if(q->Type==DXGKQAITYPE_DRIVERCAPS) {
         if(q->OutputDataSize<sizeof(DXGK_DRIVERCAPS))return STATUS_BUFFER_TOO_SMALL;
         DXGK_DRIVERCAPS *c=q->pOutputData;RtlZeroMemory(c,sizeof(*c));
@@ -45,14 +99,30 @@ NTSTATUS APIENTRY A830Query(HANDLE adapter,const DXGKARG_QUERYADAPTERINFO *q) {
         c->HighestAcceptableAddress.QuadPart=0xFFFFFFFFFFF;
         c->MemoryManagementCaps.VirtualAddressingSupported=1;c->MemoryManagementCaps.GpuMmuSupported=1;
         c->MemoryManagementCaps.NonCpuVisiblePrimary=1;
+        // WDDM 2.x also checks the MMIO flip model on a render-only GPU.
         c->FlipCaps.FlipOnVSyncMmIo=1;
+#ifdef DADA_UNIFIED_GPU
+        c->FlipCaps.FlipInterval=1;
+        c->FlipCaps.FlipImmediateMmIo=1;
+        c->FlipCaps.FlipIndependent=1;
+#endif
+#ifndef DADA_RENDER_ONLY
         c->MaxQueuedFlipOnVSync=1;
+#endif
         c->MaxAllocationListSlotId=127;c->SchedulingCaps.MultiEngineAware=1;
         c->SchedulingCaps.PreemptionAware=1;c->SchedulingCaps.CancelCommandAware=1;
+#ifdef DADA_UNIFIED_GPU
+        c->GpuEngineTopology.NbAsymetricProcessingNodes=A830_NODE_COUNT;c->WDDMVersion=DXGKDDI_WDDMv2_9;
+#else
         c->GpuEngineTopology.NbAsymetricProcessingNodes=A830_NODE_COUNT;c->WDDMVersion=DXGKDDI_WDDMv2_4;
+#endif
         c->PreemptionCaps.GraphicsPreemptionGranularity=D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
         c->PreemptionCaps.ComputePreemptionGranularity=D3DKMDT_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY;
-        c->SupportNonVGA=TRUE;c->SupportPerEngineTDR=TRUE;c->SupportSmoothRotation=TRUE;return STATUS_SUCCESS;
+        c->SupportNonVGA=TRUE;c->SupportPerEngineTDR=TRUE;
+#ifndef DADA_RENDER_ONLY
+        c->SupportSmoothRotation=TRUE;
+#endif
+        return STATUS_SUCCESS;
     }
     if(q->Type==DXGKQAITYPE_GPUMMUCAPS) {
         if(q->InputDataSize!=sizeof(DXGK_QUERYGPUMMUCAPSIN) || !q->pInputData || ((DXGK_QUERYGPUMMUCAPSIN *)q->pInputData)->PhysicalAdapterIndex ||
@@ -69,7 +139,32 @@ NTSTATUS APIENTRY A830Query(HANDLE adapter,const DXGKARG_QUERYADAPTERINFO *q) {
     }
     if(q->Type==DXGKQAITYPE_WDDMDEVICECAPS) {
         if(q->OutputDataSize<sizeof(DXGK_WDDMDEVICECAPS))return STATUS_BUFFER_TOO_SMALL;
-        DXGK_WDDMDEVICECAPS *c=q->pOutputData;RtlZeroMemory(c,sizeof(*c));c->WDDMVersion=DXGKDDI_WDDMv2_4;return STATUS_SUCCESS;
+        DXGK_WDDMDEVICECAPS *c=q->pOutputData;RtlZeroMemory(c,sizeof(*c));
+#ifdef DADA_UNIFIED_GPU
+        c->WDDMVersion=DXGKDDI_WDDMv2_9;
+#else
+        c->WDDMVersion=DXGKDDI_WDDMv2_4;
+#endif
+        return STATUS_SUCCESS;
+    }
+    if(q->Type==DXGKQAITYPE_NODEPERFDATA) {
+        if(q->InputDataSize!=sizeof(UINT) || !q->pInputData)return STATUS_INVALID_PARAMETER;
+        UINT packed=*(const UINT *)q->pInputData,node=packed&0xffffu,phys=packed>>16;
+        if(phys || node>=A830_NODE_COUNT)return STATUS_INVALID_PARAMETER;
+        const ULONG baseSize=(ULONG)FIELD_OFFSET(DXGK_NODE_PERFDATA,MaxTransitionLatency);
+        if(q->OutputDataSize<baseSize)return STATUS_BUFFER_TOO_SMALL;
+        ULONG count=a->Hardware.PerfCount,idx=a->Hardware.PerfIndex;
+        ULONG curKhz=(count>1 && idx && idx<count)?a->Hardware.PerfKhz[idx]:(count>1?a->Hardware.PerfKhz[1]:0);
+        ULONG maxKhz=count>1?a->Hardware.PerfKhz[count-1]:curKhz;
+        if(a->Hardware.MaxKhz && a->Hardware.MaxKhz<maxKhz)maxKhz=a->Hardware.MaxKhz;
+        DXGK_NODE_PERFDATA perf={0};
+        perf.Frequency=(ULONGLONG)curKhz*1000ULL;
+        perf.MaxFrequency=(ULONGLONG)maxKhz*1000ULL;
+        perf.MaxFrequencyOC=perf.MaxFrequency;
+        perf.MaxTransitionLatency=1000;
+        RtlZeroMemory(q->pOutputData,q->OutputDataSize);
+        RtlCopyMemory(q->pOutputData,&perf,min(q->OutputDataSize,(UINT)sizeof(perf)));
+        return STATUS_SUCCESS;
     }
     if(q->Type==DXGKQAITYPE_ADAPTERPERFDATA_CAPS || q->Type==DXGKQAITYPE_ADAPTERPERFDATA) {
         if(q->InputDataSize!=sizeof(UINT) || !q->pInputData || *(UINT *)q->pInputData)return STATUS_INVALID_PARAMETER;
@@ -78,10 +173,12 @@ NTSTATUS APIENTRY A830Query(HANDLE adapter,const DXGKARG_QUERYADAPTERINFO *q) {
             DXGK_ADAPTER_PERFDATACAPS *c=q->pOutputData;RtlZeroMemory(c,sizeof(*c));c->TemperatureMax=1250;c->TemperatureWarning=870;return STATUS_SUCCESS;
         }
         if(q->OutputDataSize<sizeof(DXGK_ADAPTER_PERFDATA))return STATUS_BUFFER_TOO_SMALL;
-        if(!a->Hardware.Thermal)return STATUS_DEVICE_NOT_READY;
-        LONG temperature=GpuTemperature(&a->Hardware);
-        if(temperature==MINLONG)return STATUS_DEVICE_NOT_READY;
-        DXGK_ADAPTER_PERFDATA *d=q->pOutputData;RtlZeroMemory(d,sizeof(*d));d->Temperature=(ULONG)max(temperature,0);return STATUS_SUCCESS;
+        LONG temperature=a->Hardware.Thermal?GpuTemperature(&a->Hardware):MINLONG;
+        if(temperature!=MINLONG)InterlockedExchange(&a->LastTemperature,temperature);
+        else temperature=InterlockedCompareExchange(&a->LastTemperature,0,0);
+        DXGK_ADAPTER_PERFDATA *d=q->pOutputData;RtlZeroMemory(d,q->OutputDataSize);
+        d->Temperature=(ULONG)max(temperature,0);
+        return STATUS_SUCCESS;
     }
     if(q->Type==DXGKQAITYPE_PHYSICALADAPTERCAPS) {
         if(q->OutputDataSize<sizeof(DXGK_PHYSICALADAPTERCAPS))return STATUS_BUFFER_TOO_SMALL;
@@ -146,14 +243,22 @@ NTSTATUS APIENTRY A830StandardAllocation(HANDLE adapter,DXGKARG_GETSTANDARDALLOC
     } else return STATUS_NOT_SUPPORTED;
     if(adapter &&
         p->StandardAllocationType!=D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE)r.Flags=1;
+#ifdef DADA_UNIFIED_GPU
+    if(!A830DisplayFormatSupported((D3DDDIFORMAT)r.Format))return STATUS_NOT_SUPPORTED;
+#else
     if(r.Format!=D3DDDIFMT_X8R8G8B8 && r.Format!=D3DDDIFMT_A8R8G8B8)return STATUS_NOT_SUPPORTED;
+#endif
+    ULONG bpp=A830PixelBytes(r.Format);
+    if(!bpp)return STATUS_NOT_SUPPORTED;
     ULONGLONG limit=(r.Flags&1)?GPU_BUFFER_LIMIT:A830_SEGMENT_BYTES;
     if(adapter && (r.Flags&1) && ((A830_ADAPTER *)adapter)->Memory.Shared.Bytes<limit)
         limit=((A830_ADAPTER *)adapter)->Memory.Shared.Bytes;
-    if(!r.Width || !r.Height || r.Width>limit/4)return STATUS_INVALID_PARAMETER;
-    r.Pitch=(r.Width*4+255)&~255u;
+    if(!r.Width || !r.Height || r.Width>limit/bpp)return STATUS_INVALID_PARAMETER;
+    r.Pitch=(r.Width*bpp+255)&~255u;
     if(r.Height>limit/r.Pitch)return STATUS_INVALID_PARAMETER;
-    r.Size=r.Pitch*r.Height;
+    ULONGLONG alignedSize=(((ULONGLONG)r.Pitch*r.Height)+PAGE_SIZE-1)&~(ULONGLONG)(PAGE_SIZE-1);
+    if(alignedSize>limit)return STATUS_INVALID_PARAMETER;
+    r.Size=(ULONG)alignedSize;
 
     if(p->pAllocationPrivateDriverData && p->AllocationPrivateDriverDataSize<sizeof(r))return STATUS_BUFFER_TOO_SMALL;
     p->AllocationPrivateDriverDataSize=sizeof(r);p->ResourcePrivateDriverDataSize=0;

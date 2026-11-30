@@ -78,8 +78,12 @@ NTSTATUS A830SharedCreate(A830_ALLOCATION *allocation) {
         ULONG rows=(height+63)&~63u;
         if(!pitch || rows>GPU_BUFFER_LIMIT/pitch){status=STATUS_INVALID_PARAMETER;goto done;}
         ULONG size=pitch*rows;
+#ifdef DADA_RENDER_ONLY
+        status=GpuAllocate(&allocation->Buffer,size);
+#else
         status=(allocation->Resource.Flags&A830_RESOURCE_PRIMARY)?A830ScanoutAllocate(Bridge.Adapter,&allocation->Buffer,size):STATUS_NOT_SUPPORTED;
         if(!NT_SUCCESS(status))status=GpuAllocate(&allocation->Buffer,size);
+#endif
         if(!NT_SUCCESS(status))goto done;
         /* A pool slot may be larger than the requested primary. Reserve the
            complete mapped BO extent, never only the resource's visible bytes. */
@@ -119,10 +123,16 @@ static VOID SharedRelease(A830_ALLOCATION *allocation) {
     if(!allocation->ReleasePending){allocation->ReleaseFence=Bridge.Hardware?Bridge.Hardware->Submitted:0;allocation->ReleasePending=TRUE;}
     if(!FenceComplete(Bridge.Hardware,allocation->ReleaseFence))return;
     if(InterlockedCompareExchange(&allocation->ScanoutReferences,0,0))return;
+#ifndef DADA_RENDER_ONLY
     if(Bridge.Adapter && A830DpuReferences(Bridge.Adapter,allocation->Buffer.Physical))return;
+#endif
     if(allocation->Buffer.Mdl) {
         A830_ADAPTER *adapter=Bridge.Adapter;
+#ifdef DADA_RENDER_ONLY
+        BOOLEAN scanout=FALSE;
+#else
         BOOLEAN scanout=(allocation->Resource.Flags&A830_RESOURCE_PRIMARY) && adapter;
+#endif
         if(scanout) {
             ExWaitForRundownProtectionRelease(&adapter->ScanoutAccess);
             if(adapter->ScanoutCpu==allocation->Buffer.Cpu){adapter->ScanoutCpu=NULL;adapter->ScanoutPitch=0;InterlockedExchange(&adapter->FlipPending,0);}

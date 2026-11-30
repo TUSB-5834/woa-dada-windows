@@ -1,7 +1,11 @@
 #pragma once
 #include "../uapi.h"
 
+#ifdef DADA_UNIFIED_GPU
+#define A830_SEGMENT_BYTES (192u*1024*1024)
+#else
 #define A830_SEGMENT_BYTES (64u*1024*1024)
+#endif
 #define A830_COMMAND_BYTES 0x10000u
 #define A830_SHARED_ADDRESS GPU_CLIENT_VA_END
 

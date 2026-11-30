@@ -1,14 +1,16 @@
 #include "adapter.h"
 
 static NTSTATUS Surface(A830_ADAPTER *a,const DXGK_ALLOCATIONLIST *info,const RECT *rect,
-    PVOID *map,ULONG *pitch,A830_ALLOCATION **owned,PULONGLONG sharedAddress,SIZE_T *bytes,BOOLEAN *sharedMap) {
+    PVOID *map,ULONG *pitch,ULONG *bppOut,A830_ALLOCATION **owned,PULONGLONG sharedAddress,SIZE_T *bytes,BOOLEAN *sharedMap) {
     A830_ALLOCATION *allocation=info->hDeviceSpecificAllocation;
+    ULONG bpp=allocation?A830PixelBytes(allocation->Resource.Format):0;
+    if(!bpp)bpp=4;
     if(!allocation || rect->left<0 || rect->top<0 || rect->right<=rect->left || rect->bottom<=rect->top ||
         (ULONG)rect->right>allocation->Resource.Width || (ULONG)rect->bottom>allocation->Resource.Height ||
-        allocation->Resource.Pitch<allocation->Resource.Width*4 ||
+        allocation->Resource.Pitch<allocation->Resource.Width*bpp ||
         (SIZE_T)allocation->Resource.Pitch*allocation->Resource.Height>allocation->Resource.Size)return STATUS_INVALID_PARAMETER;
     ULONGLONG offset=info->PhysicalAddress.QuadPart;
-    *owned=NULL;*sharedMap=FALSE;*bytes=allocation->Resource.Size;*pitch=allocation->Resource.Pitch;
+    *owned=NULL;*sharedMap=FALSE;*bytes=allocation->Resource.Size;*pitch=allocation->Resource.Pitch;*bppOut=bpp;
     if(allocation->Buffer.Mdl){*map=allocation->Buffer.Cpu;*owned=allocation;return STATUS_SUCCESS;}
     if(info->SegmentId==1) {
         if(offset>=A830_SEGMENT_ADDRESS)offset-=A830_SEGMENT_ADDRESS;
@@ -44,13 +46,15 @@ NTSTATUS APIENTRY A830Present(HANDLE context,DXGKARG_PRESENT *p) {
         rect.left-=p->DstRect.left;rect.right-=p->DstRect.left;
         rect.top-=p->DstRect.top;rect.bottom-=p->DstRect.top;dma->Payload.Rects[i]=rect;
     }
-    NTSTATUS status=Surface(a,p->pAllocationList+DXGK_PRESENT_SOURCE_INDEX,&p->SrcRect,&dma->Source,&dma->SourcePitch,&dma->SourceAllocation,&dma->SourceShared,&dma->SourceBytes,&dma->SourceSharedMap);
+    ULONG srcBpp=4,dstBpp=4;
+    NTSTATUS status=Surface(a,p->pAllocationList+DXGK_PRESENT_SOURCE_INDEX,&p->SrcRect,&dma->Source,&dma->SourcePitch,&srcBpp,&dma->SourceAllocation,&dma->SourceShared,&dma->SourceBytes,&dma->SourceSharedMap);
     if(!NT_SUCCESS(status))return status;
-    status=Surface(a,p->pAllocationList+DXGK_PRESENT_DESTINATION_INDEX,&p->DstRect,&dma->Destination,&dma->DestinationPitch,&dma->DestinationAllocation,&dma->DestinationShared,&dma->DestinationBytes,&dma->DestinationSharedMap);
+    status=Surface(a,p->pAllocationList+DXGK_PRESENT_DESTINATION_INDEX,&p->DstRect,&dma->Destination,&dma->DestinationPitch,&dstBpp,&dma->DestinationAllocation,&dma->DestinationShared,&dma->DestinationBytes,&dma->DestinationSharedMap);
     if(!NT_SUCCESS(status))return status;
-    dma->Operation=6;dma->Width=p->SrcRect.right-p->SrcRect.left;dma->Height=p->SrcRect.bottom-p->SrcRect.top;
-    dma->Offset=(ULONG)((SIZE_T)p->SrcRect.top*dma->SourcePitch+p->SrcRect.left*4);
-    dma->Value=(ULONG)((SIZE_T)p->DstRect.top*dma->DestinationPitch+p->DstRect.left*4);
+    if(srcBpp!=dstBpp)return STATUS_NOT_SUPPORTED;
+    dma->Operation=6;dma->Bytes=srcBpp;dma->Width=p->SrcRect.right-p->SrcRect.left;dma->Height=p->SrcRect.bottom-p->SrcRect.top;
+    dma->Offset=(ULONG)((SIZE_T)p->SrcRect.top*dma->SourcePitch+(SIZE_T)p->SrcRect.left*srcBpp);
+    dma->Value=(ULONG)((SIZE_T)p->DstRect.top*dma->DestinationPitch+(SIZE_T)p->DstRect.left*dstBpp);
     *(PULONG)p->pDmaBuffer=0;p->pDmaBuffer=(PUCHAR)p->pDmaBuffer+sizeof(ULONG);
     p->pDmaBufferPrivateData=(PUCHAR)p->pDmaBufferPrivateData+sizeof(*dma);
     if(p->SubRectCnt && start+dma->Count<p->SubRectCnt) {
@@ -86,21 +90,22 @@ NTSTATUS A830MapPresent(A830_ADAPTER *a,A830_DMA *dma) {
     return status;
 }
 static NTSTATUS CopyPresent(const A830_DMA *dma,PUCHAR destination,ULONG pitch,SIZE_T offset) {
+    ULONG bpp=dma->Bytes?dma->Bytes:4u;
     if(!dma->Source || !dma->Destination || !dma->Count || dma->Count>RTL_NUMBER_OF(dma->Payload.Rects))return STATUS_INVALID_PARAMETER;
     for(ULONG i=0;i<dma->Count;i++) {
         const RECT *rect=dma->Payload.Rects+i;
         if(rect->left<0 || rect->top<0 || rect->right<=rect->left || rect->bottom<=rect->top ||
             (ULONG)rect->right>dma->Width || (ULONG)rect->bottom>dma->Height)return STATUS_INVALID_PARAMETER;
-        SIZE_T rowBytes=(SIZE_T)(rect->right-rect->left)*4;
-        SIZE_T sourceLast=(SIZE_T)dma->Offset+(SIZE_T)(rect->bottom-1)*dma->SourcePitch+(SIZE_T)rect->left*4;
+        SIZE_T rowBytes=(SIZE_T)(rect->right-rect->left)*bpp;
+        SIZE_T sourceLast=(SIZE_T)dma->Offset+(SIZE_T)(rect->bottom-1)*dma->SourcePitch+(SIZE_T)rect->left*bpp;
         if(dma->SourceBytes && (sourceLast>dma->SourceBytes || rowBytes>dma->SourceBytes-sourceLast))return STATUS_INVALID_PARAMETER;
         if(destination==dma->Destination && dma->DestinationBytes) {
-            SIZE_T last=offset+(SIZE_T)(rect->bottom-1)*pitch+(SIZE_T)rect->left*4;
+            SIZE_T last=offset+(SIZE_T)(rect->bottom-1)*pitch+(SIZE_T)rect->left*bpp;
             if(last>dma->DestinationBytes || rowBytes>dma->DestinationBytes-last)return STATUS_INVALID_PARAMETER;
         }
         if(destination==dma->Source && offset==dma->Offset && pitch==dma->SourcePitch)continue;
-        PUCHAR source=(PUCHAR)dma->Source+dma->Offset+(SIZE_T)rect->top*dma->SourcePitch+(SIZE_T)rect->left*4;
-        PUCHAR target=destination+offset+(SIZE_T)rect->top*pitch+(SIZE_T)rect->left*4;
+        PUCHAR source=(PUCHAR)dma->Source+dma->Offset+(SIZE_T)rect->top*dma->SourcePitch+(SIZE_T)rect->left*bpp;
+        PUCHAR target=destination+offset+(SIZE_T)rect->top*pitch+(SIZE_T)rect->left*bpp;
         if(rowBytes==pitch && rowBytes==dma->SourcePitch)RtlMoveMemory(target,source,rowBytes*(rect->bottom-rect->top));
         else for(LONG y=rect->top;y<rect->bottom;y++,target+=pitch,source+=dma->SourcePitch)RtlMoveMemory(target,source,rowBytes);
     }
@@ -110,6 +115,8 @@ NTSTATUS A830CopyPresent(const A830_DMA *dma) {
     return CopyPresent(dma,dma->Destination,dma->DestinationPitch,dma->Value);
 }
 NTSTATUS A830CopyPresentToFrame(const A830_DMA *dma,PUCHAR destination,ULONG pitch,ULONG width,ULONG height) {
+    ULONG bpp=dma->Bytes?dma->Bytes:4u;
+    if(bpp!=4u)return STATUS_SUCCESS;
     if(!destination || !dma->DestinationPitch || pitch<width*4 || (dma->Value&3))return STATUS_INVALID_PARAMETER;
     ULONG x=(dma->Value%dma->DestinationPitch)/4,y=dma->Value/dma->DestinationPitch;
     if(x>width || y>height || dma->Width>width-x || dma->Height>height-y)return STATUS_INVALID_PARAMETER;

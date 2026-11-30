@@ -1,5 +1,6 @@
 #include <ntifs.h>
 #include <wdmsec.h>
+#include "rates.h"
 
 #define SNAPSHOT_WORDS 192u
 #define READ_STATE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x841, METHOD_BUFFERED, FILE_READ_ACCESS)
@@ -87,7 +88,7 @@ static NTSTATUS Control(PDEVICE_OBJECT device, PIRP irp) {
             return Complete(irp, STATUS_DEVICE_NOT_READY, 0);
         PULONG out = irp->AssociatedIrp.SystemBuffer;
         ULONG hz = out[0];
-        if (hz != 60 && hz != 90 && hz != 120) return Complete(irp, STATUS_INVALID_PARAMETER, 0);
+        if (!DadaRateSupported(hz)) return Complete(irp, STATUS_INVALID_PARAMETER, 0);
         RtlZeroMemory(out, 192); out[0] = 192; out[1] = 1; out[2] = hz;
         KeWaitForSingleObject(&Lock, Executive, KernelMode, FALSE, NULL);
         if (Read(Mdss, 0) != 0xc0000000 || Read(Mdp, 0x4000) != ((2670u << 16) | 600u) ||

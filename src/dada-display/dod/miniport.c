@@ -1,11 +1,92 @@
 #include "adapter.h"
 #include "../rates.h"
 #include "contract.h"
+#include "ltpo.h"
 
 static ULONG Read(PUCHAR base, ULONG off) { return READ_REGISTER_ULONG((PULONG)(base + off)); }
 static BOOLEAN ControlsEnabled;
+static VOID DadaLtpoRecord(DADA_ADAPTER *a) {
+    ULONGLONG snapshot[] = {a->LtpoEnabled, a->LtpoActive, a->TargetRefresh, a->Refresh,
+        a->LtpoIdleHz, a->LtpoIdleDelayMs,
+        (ULONG)InterlockedCompareExchange(&a->LtpoTransitions, 0, 0),
+        (ULONG)InterlockedCompareExchange(&a->LtpoLastStatus, 0, 0)};
+    DadaDisplayTraceData(L"LtpoSnapshot", snapshot, sizeof(snapshot));
+}
+static VOID LtpoWorker(PDEVICE_OBJECT device, PVOID context) {
+    UNREFERENCED_PARAMETER(device);
+    DADA_ADAPTER *a = context;
+    KeWaitForSingleObject(&a->Lock, Executive, KernelMode, FALSE, NULL);
+    if (a->Started && a->PanelOn && a->ControlsEnabled && a->LtpoEnabled &&
+        !a->LtpoStopping && a->RefreshSynced) {
+        ULONGLONG now = KeQueryInterruptTime();
+        ULONGLONG last = (ULONGLONG)InterlockedCompareExchange64(&a->LastPresentTick, 0, 0);
+        ULONG desired = DadaLtpoDesiredRate(a->TargetRefresh, a->LtpoIdleHz, now, last,
+                                            a->LtpoIdleDelayMs, a->LtpoEnabled, a->PanelOn);
+        if (desired && desired != a->Refresh) {
+            NTSTATUS status = DadaPanelReady(a);
+            ULONG completed = 0, irq = 0;
+            if (NT_SUCCESS(status)) status = DadaPanelSetRateFast(desired, &completed, &irq);
+            InterlockedExchange(&a->LtpoLastStatus, status);
+            if (NT_SUCCESS(status)) {
+                a->Refresh = desired;
+                a->LtpoActive = desired != a->TargetRefresh;
+                InterlockedIncrement(&a->LtpoTransitions);
+            }
+            DadaLtpoRecord(a);
+        }
+    }
+    KeReleaseMutex(&a->Lock, FALSE);
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&a->LtpoSpin, &oldIrql);
+    a->LtpoWorkQueued = FALSE;
+    KeSetEvent(&a->LtpoIdleEvent, IO_NO_INCREMENT, FALSE);
+    KeReleaseSpinLock(&a->LtpoSpin, oldIrql);
+}
+static VOID DadaLtpoQueue(DADA_ADAPTER *a) {
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&a->LtpoSpin, &oldIrql);
+    BOOLEAN queue = !a->LtpoStopping && !a->LtpoWorkQueued && a->LtpoWork != NULL;
+    if (queue) {
+        a->LtpoWorkQueued = TRUE;
+        KeClearEvent(&a->LtpoIdleEvent);
+    }
+    KeReleaseSpinLock(&a->LtpoSpin, oldIrql);
+    if (queue) IoQueueWorkItem(a->LtpoWork, LtpoWorker, DelayedWorkQueue, a);
+}
+static VOID LtpoTick(PEX_TIMER timer, PVOID context) {
+    UNREFERENCED_PARAMETER(timer);
+    DADA_ADAPTER *a = context;
+    if (!a->LtpoEnabled || a->LtpoStopping || !a->Started || !a->PanelOn || !a->RefreshSynced) return;
+    ULONGLONG now = KeQueryInterruptTime();
+    ULONGLONG last = (ULONGLONG)InterlockedCompareExchange64(&a->LastPresentTick, 0, 0);
+    ULONG desired = DadaLtpoDesiredRate(a->TargetRefresh, a->LtpoIdleHz, now, last,
+                                        a->LtpoIdleDelayMs, a->LtpoEnabled, a->PanelOn);
+    if (desired && desired != a->Refresh) DadaLtpoQueue(a);
+}
+static VOID DadaLtpoArm(DADA_ADAPTER *a) {
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&a->LtpoSpin, &oldIrql);
+    if (a->LtpoEnabled && !a->LtpoStopping && a->LtpoTimer && !a->LtpoTimerStarted) {
+        a->LtpoTimerStarted = TRUE;
+        ExSetTimer(a->LtpoTimer, -2500000, 2500000, NULL);
+    }
+    KeReleaseSpinLock(&a->LtpoSpin, oldIrql);
+}
+static VOID DadaLtpoStop(DADA_ADAPTER *a) {
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&a->LtpoSpin, &oldIrql);
+    a->LtpoStopping = TRUE;
+    a->LtpoTimerStarted = FALSE;
+    KeReleaseSpinLock(&a->LtpoSpin, oldIrql);
+    PEX_TIMER timer = (PEX_TIMER)InterlockedExchangePointer((PVOID *)&a->LtpoTimer, NULL);
+    if (timer) ExDeleteTimer(timer, TRUE, TRUE, NULL);
+    KeWaitForSingleObject(&a->LtpoIdleEvent, Executive, KernelMode, FALSE, NULL);
+}
+VOID DadaLtpoOnPresent(DADA_ADAPTER *a) {
+    InterlockedExchange64(&a->LastPresentTick, (LONG64)KeQueryInterruptTime());
+    if (a->LtpoEnabled && a->LtpoActive && !a->LtpoStopping) DadaLtpoQueue(a);
+}
 static NTSTATUS Add(PDEVICE_OBJECT pdo, PVOID *context) {
-    UNREFERENCED_PARAMETER(pdo);
     DadaDisplayTrace(19, STATUS_SUCCESS, NULL);
     ULONG midr = (ULONG)_ReadStatusReg(ARM64_SYSREG(3, 0, 0, 0, 0));
     if ((midr != 0x513f0014 && midr != 0x514f0014) || KeQueryActiveProcessorCountEx(0) != 8) {
@@ -14,7 +95,11 @@ static NTSTATUS Add(PDEVICE_OBJECT pdo, PVOID *context) {
     }
     DADA_ADAPTER *a = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*a), DADA_TAG);
     if (!a) return STATUS_INSUFFICIENT_RESOURCES;
+    a->LtpoWork = IoAllocateWorkItem(pdo);
+    if (!a->LtpoWork) { ExFreePoolWithTag(a, DADA_TAG); return STATUS_INSUFFICIENT_RESOURCES; }
     KeInitializeMutex(&a->Lock, 0);
+    KeInitializeSpinLock(&a->LtpoSpin);
+    KeInitializeEvent(&a->LtpoIdleEvent, NotificationEvent, TRUE);
     a->ControlsEnabled = ControlsEnabled;
     DadaDisplayTrace(20, STATUS_SUCCESS, NULL);
     *context = a;
@@ -40,8 +125,12 @@ static NTSTATUS ClockStart(DADA_ADAPTER *a) {
 }
 NTSTATUS DadaAdapterStop(PVOID context) {
     DADA_ADAPTER *a = context;
+    // Drain the LTPO timer and passive worker before taking a->Lock to avoid deadlock.
+    DadaLtpoStop(a);
     KeWaitForSingleObject(&a->Lock, Executive, KernelMode, FALSE, NULL);
     a->Started = FALSE;
+    a->LtpoActive = FALSE;
+    a->RefreshSynced = FALSE;
     DadaVsyncStop(a);
     DadaDisplayTrace(90, STATUS_SUCCESS, &a->Display);
     // Stop/shutdown returns ownership without panel transactions or waits.
@@ -98,14 +187,34 @@ static NTSTATUS Start(PVOID context, PDXGK_START_INFO start, PDXGKRNL_INTERFACE 
     if (!a->Framebuffer) { status = STATUS_INSUFFICIENT_RESOURCES; goto fail; }
     // The accepted firmware initializes 120 Hz/DBV307. Panel I/O is deferred
     // until a normal control request after the desktop has started.
-    a->Refresh = 120; a->Dbv = 307; a->Brightness = 10;
+    DADA_LTPO_CONFIG ltpo = DadaLtpoNormalizeConfig(
+        a->ControlsEnabled,
+        DadaDisplayQueryDword(L"EnableLtpoIdle", 0) == 1,
+        DadaDisplayQueryDword(L"LtpoIdleHz", DADA_LTPO_DEFAULT_IDLE_HZ),
+        DadaDisplayQueryDword(L"LtpoIdleDelayMs", DADA_LTPO_DEFAULT_DELAY_MS));
+    a->LtpoEnabled = ltpo.Enabled != 0;
+    a->LtpoIdleHz = ltpo.IdleHz;
+    a->LtpoIdleDelayMs = ltpo.IdleDelayMs;
+    a->LtpoActive = FALSE;
+    a->LtpoStopping = FALSE;
+    a->LtpoTimerStarted = FALSE;
+    a->RefreshSynced = FALSE;
+    a->Refresh = 120; a->TargetRefresh = 120; a->Dbv = 307; a->Brightness = 10;
+    InterlockedExchange64(&a->LastPresentTick, (LONG64)KeQueryInterruptTime());
+    InterlockedExchange(&a->LtpoTransitions, 0);
+    InterlockedExchange(&a->LtpoLastStatus, STATUS_SUCCESS);
     status = ClockStart(a);
     if (NT_SUCCESS(status)) status = DadaVsyncInit(a);
+    if (NT_SUCCESS(status) && a->LtpoEnabled) {
+        a->LtpoTimer = ExAllocateTimer(LtpoTick, a, 0);
+        if (!a->LtpoTimer) status = STATUS_INSUFFICIENT_RESOURCES;
+    }
     DadaDisplayTrace(55, status, NULL);
     if (!NT_SUCCESS(status)) goto fail;
     a->FirstPresent = 0;
     a->Rotation = D3DKMDT_VPPR_IDENTITY;
     a->Started = a->Visible = a->PanelOn = a->MonitorOn = a->AdapterOn = TRUE;
+    DadaLtpoRecord(a);
     *sources = *children = 1;
     DadaDisplayTrace(60, STATUS_SUCCESS, &a->Display);
     return STATUS_SUCCESS;
@@ -117,7 +226,9 @@ fail:
 static NTSTATUS Remove(PVOID context) {
     DADA_ADAPTER *a = context;
     DadaDisplayTrace(91, STATUS_SUCCESS, &a->Display);
-    DadaAdapterStop(a); ExFreePoolWithTag(a, DADA_TAG);
+    DadaAdapterStop(a);
+    if (a->LtpoWork) IoFreeWorkItem(a->LtpoWork);
+    ExFreePoolWithTag(a, DADA_TAG);
     return STATUS_SUCCESS;
 }
 static NTSTATUS ChildrenInfo(PVOID context, PDXGK_CHILD_DESCRIPTOR descriptors, ULONG bytes) {
@@ -184,14 +295,38 @@ static NTSTATUS APIENTRY Query(HANDLE context, const DXGKARG_QUERYADAPTERINFO *q
 }
 NTSTATUS DadaSetRate(DADA_ADAPTER *a, ULONG hz) {
     if (!a->Started || !a->PanelOn) return STATUS_DEVICE_NOT_READY;
-    if (a->Refresh == hz) return STATUS_SUCCESS;
-    if (!a->ControlsEnabled) return STATUS_NOT_SUPPORTED;
+    if (!DadaRateSupported(hz)) return STATUS_INVALID_PARAMETER;
+    a->TargetRefresh = hz;
+    InterlockedExchange64(&a->LastPresentTick, (LONG64)KeQueryInterruptTime());
+    if (!a->ControlsEnabled) return hz == 120 ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
+    ULONG measured = 0;
+    if (!a->RefreshSynced) {
+        ULONG te[16] = {0};
+        if (NT_SUCCESS(DadaMeasureTe(te))) measured = DadaRateFromPeriod(te[7]);
+    }
+    DADA_RATE_SYNC_ACTION action = DadaRateSyncAction(a->ControlsEnabled, a->RefreshSynced,
+                                                      a->Refresh, measured, hz);
+    if (action == DadaRateActionReject) return STATUS_NOT_SUPPORTED;
+    if (action == DadaRateActionNoop || action == DadaRateActionSyncOnly) {
+        a->Refresh = hz;
+        a->RefreshSynced = TRUE;
+        a->LtpoActive = FALSE;
+        DadaLtpoArm(a);
+        DadaLtpoRecord(a);
+        return STATUS_SUCCESS;
+    }
     NTSTATUS ready = DadaPanelReady(a);
     if (!NT_SUCCESS(ready)) return ready;
     ULONG result[48] = {0};
     NTSTATUS status = DadaPanelRefresh(hz, result);
     DadaDisplayTraceData(L"LastRefreshResult", result, sizeof(result));
-    if (NT_SUCCESS(status)) a->Refresh = hz;
+    if (NT_SUCCESS(status)) {
+        a->Refresh = hz;
+        a->RefreshSynced = TRUE;
+        a->LtpoActive = FALSE;
+        DadaLtpoArm(a);
+    }
+    DadaLtpoRecord(a);
     return status;
 }
 NTSTATUS DadaPanelReady(DADA_ADAPTER *a) {
@@ -218,8 +353,22 @@ static NTSTATUS Power(PVOID context, ULONG uid, DEVICE_POWER_STATE state, POWER_
     BOOLEAN on = a->AdapterOn && a->MonitorOn;
     NTSTATUS status = STATUS_SUCCESS;
     if (a->PanelReady && on != a->PanelOn) {
+        if (!on) a->LtpoActive = FALSE;
         status = DadaPanelPower(on);
-        if (NT_SUCCESS(status)) a->PanelOn = on;
+        if (NT_SUCCESS(status)) {
+            a->PanelOn = on;
+            if (on) {
+                InterlockedExchange64(&a->LastPresentTick, (LONG64)KeQueryInterruptTime());
+                if (a->ControlsEnabled && a->RefreshSynced && a->Refresh != a->TargetRefresh) {
+                    ULONG completed = 0, irq = 0;
+                    if (NT_SUCCESS(DadaPanelSetRateFast(a->TargetRefresh, &completed, &irq))) {
+                        a->Refresh = a->TargetRefresh;
+                        a->LtpoActive = FALSE;
+                        DadaLtpoRecord(a);
+                    }
+                }
+            }
+        }
     }
     KeReleaseMutex(&a->Lock, FALSE);
     return status;

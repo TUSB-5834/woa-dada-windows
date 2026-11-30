@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=Display
 ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=11/24/2026,26.11.24.20
+DriverVer=11/28/2026,26.11.28.1
 CatalogFile=dada_display.cat
 PnpLockdown=1
 [DestinationDirs]
@@ -33,6 +33,9 @@ ServiceBinary=%13%\dada_display.sys
 AddReg=DisplayParameters
 [DisplayParameters]
 HKR,Parameters,EnablePanelControl,0x00010001,0
+HKR,Parameters,EnableLtpoIdle,0x00010001,0
+HKR,Parameters,LtpoIdleHz,0x00010001,24
+HKR,Parameters,LtpoIdleDelayMs,0x00010001,1500
 [Strings]
 Provider="Dada WoA"
 Disk="Xiaomi 15 display-only driver"
