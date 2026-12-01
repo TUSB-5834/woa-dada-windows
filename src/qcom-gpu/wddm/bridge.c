@@ -254,31 +254,39 @@ VOID A830BridgeStopHardware(A830_ADAPTER *a) {
     GpuStop(&a->Hardware);
     KeReleaseMutex(&Bridge.Lock,FALSE);
 }
-VOID A830BridgeQuiesceBegin(A830_ADAPTER *a) {
+VOID A830BridgeQuiesceBegin(A830_ADAPTER *a,ULONG mode) {
     KeWaitForSingleObject(&Bridge.Lock,Executive,KernelMode,FALSE,NULL);
     InterlockedExchange(&Bridge.Quiescing,1);
     KeClearEvent(&Bridge.QuiesceDone);
     if(Bridge.Adapter==a && Bridge.Hardware==&a->Hardware) {
         PauseClock(&Bridge);
         if(a->Hardware.Online)GpuWait(&a->Hardware,a->Hardware.Submitted,10000000);
-        for(PLIST_ENTRY e=Bridge.Clients.Flink;e!=&Bridge.Clients;e=e->Flink)
-            CONTAINING_RECORD(e,A830_CLIENT,Entry)->Deferred.Fence=0;
-        for(PLIST_ENTRY e=Bridge.Shared.Flink;e!=&Bridge.Shared;e=e->Flink)
-            CONTAINING_RECORD(e,A830_ALLOCATION,Entry)->ReleaseFence=0;
+        if(mode!=1u) {
+            for(PLIST_ENTRY e=Bridge.Clients.Flink;e!=&Bridge.Clients;e=e->Flink)
+                CONTAINING_RECORD(e,A830_CLIENT,Entry)->Deferred.Fence=0;
+            for(PLIST_ENTRY e=Bridge.Shared.Flink;e!=&Bridge.Shared;e=e->Flink)
+                CONTAINING_RECORD(e,A830_ALLOCATION,Entry)->ReleaseFence=0;
+        }
     }
-    GpuSuspend(&a->Hardware);
+    if(mode==0u)GpuSuspend(&a->Hardware);
+    else if(mode==2u)GpuSuspendKeepPower(&a->Hardware);
+    else if(mode==3u)GpuSuspendSlumberOnly(&a->Hardware);
     KeReleaseMutex(&Bridge.Lock,FALSE);
 }
-NTSTATUS A830BridgeQuiesceEnd(A830_ADAPTER *a) {
+NTSTATUS A830BridgeQuiesceEnd(A830_ADAPTER *a,ULONG mode) {
     KeWaitForSingleObject(&Bridge.Lock,Executive,KernelMode,FALSE,NULL);
     NTSTATUS status=STATUS_DEVICE_NOT_READY;
     if(Bridge.Adapter==a && Bridge.Hardware==&a->Hardware) {
-        status=GpuResume(&a->Hardware);
-        if(NT_SUCCESS(status)) {
-            LoadPowerPolicy(&a->Hardware);
+        if(mode==1u || mode==4u) {
+            status=STATUS_SUCCESS;
+        } else {
+            status=GpuResume(&a->Hardware);
+            if(NT_SUCCESS(status)) {
+                LoadPowerPolicy(&a->Hardware);
 #ifndef DADA_RENDER_ONLY
-            QcomGpuScanoutAfterQuiesce(a);
+                QcomGpuScanoutAfterQuiesce(a);
 #endif
+            }
         }
         ResumeClock(&Bridge);
     }

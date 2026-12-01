@@ -112,6 +112,12 @@ NTSTATUS A830AdapterMpssQuiesce(A830_ADAPTER *a,BOOLEAN quiesce,PULONG ackOut) {
             KeSetEvent(&a->QuiesceLock,IO_NO_INCREMENT,FALSE);
             return STATUS_INVALID_DEVICE_STATE;
         }
+        ULONG mode=a->QuiesceMode;
+        if(mode==4u) {
+            if(ackOut)*ackOut=0x14u;
+            KeSetEvent(&a->QuiesceLock,IO_NO_INCREMENT,FALSE);
+            return STATUS_SUCCESS;
+        }
         if(ackOut)*ackOut=1u;
         KeClearEvent(&a->QuiescedEvent);KeClearEvent(&a->ResumeEvent);
         InterlockedExchange(&a->Quiescing,1);
@@ -127,16 +133,20 @@ NTSTATUS A830AdapterMpssQuiesce(A830_ADAPTER *a,BOOLEAN quiesce,PULONG ackOut) {
             return STATUS_IO_TIMEOUT;
         }
         if(ackOut)*ackOut=2u;
-        if(a->BridgeAttached)A830BridgeQuiesceBegin(a);
-        else GpuSuspend(&a->Hardware);
+        if(a->BridgeAttached)A830BridgeQuiesceBegin(a,mode);
+        else if(mode==0u)GpuSuspend(&a->Hardware);
+        else if(mode==2u)GpuSuspendKeepPower(&a->Hardware);
+        else if(mode==3u)GpuSuspendSlumberOnly(&a->Hardware);
         a->QuiesceActive=TRUE;
-        if(ackOut)*ackOut=3u;
+        if(ackOut)*ackOut=mode?(0x10u|mode):3u;
         return STATUS_SUCCESS;
     }
+    if(a->QuiesceMode==4u){if(ackOut)*ackOut=0x24u;return STATUS_SUCCESS;}
     if(!a->QuiesceActive){if(ackOut)*ackOut=0xE5u;return STATUS_SUCCESS;}
-    NTSTATUS st=a->BridgeAttached?A830BridgeQuiesceEnd(a):GpuResume(&a->Hardware);
+    ULONG mode=a->QuiesceMode;
+    NTSTATUS st=a->BridgeAttached?A830BridgeQuiesceEnd(a,mode):((mode==1u || mode==4u)?STATUS_SUCCESS:GpuResume(&a->Hardware));
 #ifndef DADA_RENDER_ONLY
-    if(!a->BridgeAttached && NT_SUCCESS(st))QcomGpuScanoutAfterQuiesce(a);
+    if(!a->BridgeAttached && mode!=1u && NT_SUCCESS(st))QcomGpuScanoutAfterQuiesce(a);
 #endif
     if(!NT_SUCCESS(st))InterlockedExchange(&a->Failed,st);
     a->QuiesceActive=FALSE;
@@ -144,7 +154,7 @@ NTSTATUS A830AdapterMpssQuiesce(A830_ADAPTER *a,BOOLEAN quiesce,PULONG ackOut) {
     KeSetEvent(&a->ResumeEvent,IO_NO_INCREMENT,FALSE);
     KeSetEvent(&a->Wake,IO_NO_INCREMENT,FALSE);
     KeSetEvent(&a->QuiesceLock,IO_NO_INCREMENT,FALSE);
-    if(ackOut)*ackOut=NT_SUCCESS(st)?4u:0xE3u;
+    if(ackOut)*ackOut=NT_SUCCESS(st)?(mode?(0x20u|mode):4u):0xE3u;
     return st;
 }
 static VOID EnableMpssQuiesce(A830_ADAPTER *a) {

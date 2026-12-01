@@ -109,6 +109,7 @@ typedef struct {
     KEVENT Wake;
     KEVENT QuiesceLock,QuiescedEvent,ResumeEvent;
     volatile LONG Quiescing;
+    ULONG QuiesceMode;
     BOOLEAN QuiesceDisabled,QuiesceActive;
     KDPC DisplayWake;
     KSPIN_LOCK QueueLock;
@@ -218,8 +219,8 @@ NTSTATUS A830BridgeMap(GPU_BO *buffer,ULONGLONG address);
 NTSTATUS A830BridgeUnmap(GPU_BO *buffer);
 NTSTATUS A830BridgeReset(VOID);
 VOID A830BridgeStopHardware(A830_ADAPTER *adapter);
-VOID A830BridgeQuiesceBegin(A830_ADAPTER *adapter);
-NTSTATUS A830BridgeQuiesceEnd(A830_ADAPTER *adapter);
+VOID A830BridgeQuiesceBegin(A830_ADAPTER *adapter,ULONG mode);
+NTSTATUS A830BridgeQuiesceEnd(A830_ADAPTER *adapter,ULONG mode);
 VOID A830BridgeWaitActive(VOID);
 NTSTATUS A830AdapterMpssQuiesce(A830_ADAPTER *adapter,BOOLEAN quiesce,PULONG ackOut);
 NTSTATUS A830BridgeTimestamp(PULONGLONG counter);

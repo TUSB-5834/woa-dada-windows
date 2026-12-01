@@ -120,7 +120,7 @@ static NTSTATUS Bandwidth(GPU *g,PULONG bw) {
         for(ULONG j=1;j<bw[1];j++) {
             ULONG bandwidth=g->PerfCount?g->PerfBw[j]:2136718;
             if(i==2) {
-                ULONG acvVote=bandwidth>=10687500u?4u:0u;
+                ULONG acvVote=(g->AcvAlwaysPerfMode || bandwidth>=10687500u)?4u:0u;
                 bw[32+j*8+i]=commit|0x20000000|acvVote;
             } else {
                 ULONGLONG peak=(ULONGLONG)bandwidth*widths[i]*1000/((i?4:16)*units[i]);
@@ -320,7 +320,7 @@ NTSTATUS GpuGmuStart(GPU *g) {
     if(NT_SUCCESS(status))g->Stage=5;
     return status;
 }
-VOID GpuGmuStop(GPU *g) {
+VOID GpuGmuStopEx(GPU *g,BOOLEAN keepRscc) {
     if(g->Stage>=4) {
         ULONG slumber[]={0,0,0};Send(g,33,slumber,3);
         Gw(g,REG_A6XX_GMU_AHB_FENCE_STATUS_CLR,7);Gw(g,REG_A6XX_GMU_AO_AHB_FENCE_CTRL,0);
@@ -330,9 +330,14 @@ VOID GpuGmuStop(GPU *g) {
         Gw(g,REG_A6XX_GMU_GMU2HOST_INTR_MASK,0xFFFFFFFF);
         Gw(g,REG_A6XX_GMU_AO_HOST_INTERRUPT_MASK,0xFFFFFFFF);
         Gw(g,REG_A6XX_GMU_CM3_SYSRESET,1);
-        Gw(g,REG_A6XX_GMU_RSCC_CONTROL_REQ,1);
-        GpuPoll(g->Registers,0x50010,1u<<16,1u<<16,10000);
-        Gw(g,REG_A6XX_GMU_RSCC_CONTROL_REQ,0);
+        if(!keepRscc) {
+            Gw(g,REG_A6XX_GMU_RSCC_CONTROL_REQ,1);
+            GpuPoll(g->Registers,0x50010,1u<<16,1u<<16,10000);
+            Gw(g,REG_A6XX_GMU_RSCC_CONTROL_REQ,0);
+        }
     }
     g->GmuResetReleased=FALSE;
+}
+VOID GpuGmuStop(GPU *g) {
+    GpuGmuStopEx(g,FALSE);
 }
