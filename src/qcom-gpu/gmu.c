@@ -2,6 +2,7 @@
 #include "regs.h"
 #include "perf-table.h"
 #include "policy.h"
+#include "../platform/lock.h"
 
 typedef struct { ULONG Status,Address,Type,Size,MessageSize,Dropped,RxWatermark,TxWatermark,RxRequest,TxRequest,Read,Write; } HFI_QUEUE;
 typedef struct { ULONG Version,Size,Offset,Stride,Count,Active; HFI_QUEUE Queue[3]; } HFI_TABLE;
@@ -118,9 +119,14 @@ static NTSTATUS Bandwidth(GPU *g,PULONG bw) {
         bw[32+i]=commit;if(commit)bw[5]|=1u<<i;
         for(ULONG j=1;j<bw[1];j++) {
             ULONG bandwidth=g->PerfCount?g->PerfBw[j]:2136718;
-            ULONGLONG peak=i==2?0:((ULONGLONG)bandwidth*widths[i]*1000/((i?4:16)*units[i]));
-            ULONG vote=i==2?0:(ULONG)min(max(peak,1),0x3FFF);
-            bw[32+j*8+i]=commit|0x20000000|(vote<<14)|vote;
+            if(i==2) {
+                ULONG acvVote=bandwidth>=10687500u?4u:0u;
+                bw[32+j*8+i]=commit|0x20000000|acvVote;
+            } else {
+                ULONGLONG peak=(ULONGLONG)bandwidth*widths[i]*1000/((i?4:16)*units[i]);
+                ULONG vote=(ULONG)min(max(peak,1),0x3FFF);
+                bw[32+j*8+i]=commit|0x20000000|(vote<<14)|vote;
+            }
         }
     }
     return STATUS_SUCCESS;
@@ -131,22 +137,31 @@ static NTSTATUS AcdPower(VOID) {
     address.QuadPart=0x00406000;
     PUCHAR ipcc=MmMapIoSpaceEx(address,4096,PAGE_READWRITE|PAGE_NOCACHE);
     NTSTATUS status=STATUS_INSUFFICIENT_RESOURCES;
+    PLATFORM_LOCK_GUARD guard={0};
+    BOOLEAN locked=FALSE;
     if(!qmp || !ipcc)goto done;
+    status=PlatformLockAcquire(&guard,FALSE);
+    if(!NT_SUCCESS(status))goto done;
+    locked=TRUE;
     status=STATUS_DEVICE_CONFIGURATION_ERROR;
     ULONG mailbox=GpuRead(qmp,0x38);
     if(GpuRead(qmp,0)!=0x4D41494C || GpuRead(qmp,4)!=1 || GpuRead(qmp,0x34)<68 || mailbox>0x400-68)goto done;
-    GpuWrite(qmp,0x10,GpuRead(qmp,0x0C));GpuWrite(qmp,0x24,0xFFFF);GpuWrite(ipcc,0x0C,0);
-    status=GpuPoll(qmp,0x28,MAXULONG,0xFFFF,1000000);if(!NT_SUCCESS(status))goto done;
-    GpuWrite(qmp,0x2C,0xFFFF);GpuWrite(ipcc,0x0C,0);
-    status=GpuPoll(qmp,0x14,MAXULONG,0xFFFF,1000000);if(!NT_SUCCESS(status))goto done;
-    GpuWrite(qmp,0x18,0xFFFF);GpuWrite(ipcc,0x0C,0);
-    status=GpuPoll(qmp,0x30,MAXULONG,0xFFFF,1000000);if(!NT_SUCCESS(status))goto done;
+    if(!(GpuRead(qmp,0x24)==0xFFFF && GpuRead(qmp,0x28)==0xFFFF && GpuRead(qmp,0x2C)==0xFFFF &&
+         GpuRead(qmp,0x14)==0xFFFF && GpuRead(qmp,0x18)==0xFFFF && GpuRead(qmp,0x30)==0xFFFF)) {
+        GpuWrite(qmp,0x10,GpuRead(qmp,0x0C));GpuWrite(qmp,0x24,0xFFFF);GpuWrite(ipcc,0x0C,0);
+        status=GpuPoll(qmp,0x28,MAXULONG,0xFFFF,1000000);if(!NT_SUCCESS(status))goto done;
+        GpuWrite(qmp,0x2C,0xFFFF);GpuWrite(ipcc,0x0C,0);
+        status=GpuPoll(qmp,0x14,MAXULONG,0xFFFF,1000000);if(!NT_SUCCESS(status))goto done;
+        GpuWrite(qmp,0x18,0xFFFF);GpuWrite(ipcc,0x0C,0);
+        status=GpuPoll(qmp,0x30,MAXULONG,0xFFFF,1000000);if(!NT_SUCCESS(status))goto done;
+    }
     status=GpuPoll(qmp,mailbox,MAXULONG,0,1000000);if(!NT_SUCCESS(status))goto done;
     const CHAR message[64]="{class: gpu, res: acd, val: 1}";
     for(ULONG i=0;i<sizeof(message)/4;i++){ULONG word;RtlCopyMemory(&word,message+i*4,4);GpuWrite(qmp,mailbox+4+i*4,word);}
     GpuWrite(qmp,mailbox,sizeof(message));GpuRead(qmp,mailbox);GpuWrite(ipcc,0x0C,0);
     status=GpuPoll(qmp,mailbox,MAXULONG,0,1000000);
 done:
+    if(locked)PlatformLockRelease(&guard);
     if(ipcc)MmUnmapIoSpace(ipcc,4096);
     if(qmp)MmUnmapIoSpace(qmp,0x400);
     return status;
@@ -272,7 +287,7 @@ NTSTATUS GpuGmuStart(GPU *g) {
     Queues(g);status=Load(g);if(!NT_SUCCESS(status))return status;
     ULONG bw[160];status=Bandwidth(g,bw);if(!NT_SUCCESS(status))return status;
     status=GpuRscWrite(g,bw[6],bw[18]);
-    for(ULONG i=0;i<3 && NT_SUCCESS(status);i++)status=GpuRscWrite(g,bw[24+i],bw[40+i]);
+    for(ULONG i=0;i<2 && NT_SUCCESS(status);i++)status=GpuRscWrite(g,bw[24+i],bw[40+i]);
     if(!NT_SUCCESS(status))return status;
     Gw(g,REG_A8XX_GPU_GMU_CX_GMU_CX_FALNEXT_INTF,1);
     Gw(g,REG_A8XX_GPU_GMU_CX_GMU_CX_FAL_INTF,1);

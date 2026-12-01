@@ -61,6 +61,7 @@
 #define QCOM_SCM_FN_PAS_MEM_SETUP      QCOM_SCM_STD_FNID(0x02u, 0x02u) /* 0x42000202 */
 #define QCOM_SCM_FN_PAS_AUTH_AND_RESET QCOM_SCM_STD_FNID(0x02u, 0x05u) /* 0x42000205 */
 #define QCOM_SCM_FN_MP_ASSIGN          QCOM_SCM_STD_FNID(0x0Cu, 0x16u) /* 0x42000C16 */
+#define QCOM_SCM_FN_WAITQ_ACK          QCOM_SCM_STD_FNID(0x24u, 0x01u) /* 0x42002401 */
 #define QCOM_SCM_FN_WAITQ_RESUME       QCOM_SCM_STD_FNID(0x24u, 0x02u) /* 0x42002402 */
 #define QCOM_SCM_FN_WAITQ_GET_WQ_CTX   QCOM_SCM_FAST_FNID(0x24u, 0x03u) /* 0xC2002403 */
 #define QCOM_SCM_MP_ASSIGN_ARGINFO     0x1117ULL
@@ -74,6 +75,7 @@
 
 #define QCOM_SCM_INTERRUPTED   1
 #define QCOM_SCM_WAITQ_SLEEP   2
+#define QCOM_SCM_WAITQ_WAKE    3
 #define QCOM_SCM_V2_EBUSY      (-12)
 
 #pragma pack(push, 1)
@@ -290,6 +292,12 @@ static NTSTATUS QcomScmCall(
     ULONGLONG arg2,
     DADA_ADSP_BOOT_REPLY *reply)
 {
+    PLATFORM_LOCK_GUARD pil_guard;
+    RtlZeroMemory(&pil_guard, sizeof(pil_guard));
+    NTSTATUS lock_st = PlatformPilLockAcquire(&pil_guard);
+    if (!NT_SUCCESS(lock_st)) return lock_st;
+
+    NTSTATUS final_st = STATUS_DEVICE_BUSY;
     for (ULONG busy_try = 0; busy_try <= 20u; busy_try++) {
         ULONGLONG cur_fn = fn_id;
         ULONGLONG cur_info = arginfo;
@@ -299,16 +307,19 @@ static NTSTATUS QcomScmCall(
 
         for (ULONG wq_try = 0; wq_try < 500u; wq_try++) {
             SmcDoQuirkLoop(cur_fn, cur_info, c0, c1, c2, &res, &reply->InterruptedRetries);
-            if ((LONG)res.a0 != QCOM_SCM_WAITQ_SLEEP) break;
+            if ((LONG)res.a0 != QCOM_SCM_WAITQ_SLEEP && (LONG)res.a0 != QCOM_SCM_WAITQ_WAKE) break;
 
-            reply->WaitqSleeps++;
+            BOOLEAN is_wake = ((LONG)res.a0 == QCOM_SCM_WAITQ_WAKE);
             ULONG wq_ctx = (ULONG)res.a1;
             ULONG smc_call_ctx = (ULONG)res.a2;
-            if (!PollWaitqReady(wq_ctx, &reply->InterruptedRetries)) {
-                /* Even if GET_WQ_CTX was not queued, attempt one resume before failing. */
-                PasSleepMs(2);
+            if (!is_wake) {
+                reply->WaitqSleeps++;
+                if (!PollWaitqReady(wq_ctx, &reply->InterruptedRetries)) {
+                    /* Even if GET_WQ_CTX was not queued, attempt one resume before failing. */
+                    PasSleepMs(2);
+                }
             }
-            cur_fn = QCOM_SCM_FN_WAITQ_RESUME;
+            cur_fn = is_wake ? QCOM_SCM_FN_WAITQ_ACK : QCOM_SCM_FN_WAITQ_RESUME;
             cur_info = 1ULL;
             c0 = smc_call_ctx;
             c1 = 0;
@@ -324,12 +335,12 @@ static NTSTATUS QcomScmCall(
             PasSleepMs(30);
             continue;
         }
-        if ((LONG)res.a0 != 0) {
-            return STATUS_UNSUCCESSFUL;
-        }
-        return STATUS_SUCCESS;
+        final_st = ((LONG)res.a0 != 0) ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS;
+        PlatformLockRelease(&pil_guard);
+        return final_st;
     }
-    return STATUS_DEVICE_BUSY;
+    PlatformLockRelease(&pil_guard);
+    return final_st;
 }
 
 /* Cmd-DB / RPMh / QMP power & interconnect helpers */
@@ -466,12 +477,20 @@ static BOOLEAN QmpWait32(PUCHAR qmp, ULONG off, ULONG val) {
 }
 
 static NTSTATUS QmpOpenAndSendLoadState(ADSP_HW_MAP *hw) {
+    PLATFORM_LOCK_GUARD guard;
+    RtlZeroMemory(&guard, sizeof(guard));
+    NTSTATUS lock_st = PlatformLockAcquire(&guard, FALSE);
+    if (!NT_SUCCESS(lock_st)) return lock_st;
+
+    NTSTATUS st = STATUS_SUCCESS;
     if (MmioRd32(hw->Qmp, 0) != QMP_MAGIC || MmioRd32(hw->Qmp, 4u) != 1u) {
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
+        st = STATUS_DEVICE_CONFIGURATION_ERROR;
+        goto out;
     }
     if (MmioRd32(hw->Qmp, 0x34u) < sizeof(ULONG) + QMP_MSG_LEN ||
         MmioRd32(hw->Qmp, 0x38u) > QMP_SIZE - sizeof(ULONG) - QMP_MSG_LEN) {
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
+        st = STATUS_DEVICE_CONFIGURATION_ERROR;
+        goto out;
     }
     if (!(MmioRd32(hw->Qmp, 0x24u) == QMP_STATE_UP &&
           MmioRd32(hw->Qmp, 0x28u) == QMP_STATE_UP &&
@@ -482,13 +501,13 @@ static NTSTATUS QmpOpenAndSendLoadState(ADSP_HW_MAP *hw) {
         MmioWr32(hw->Qmp, 0x10u, MmioRd32(hw->Qmp, 0x0Cu));
         MmioWr32(hw->Qmp, 0x24u, QMP_STATE_UP);
         MmioWr32(hw->Ipcc, DADA_IPCC_SEND_ID, 0);
-        if (!QmpWait32(hw->Qmp, 0x28u, QMP_STATE_UP)) return STATUS_IO_TIMEOUT;
+        if (!QmpWait32(hw->Qmp, 0x28u, QMP_STATE_UP)) { st = STATUS_IO_TIMEOUT; goto out; }
         MmioWr32(hw->Qmp, 0x2Cu, QMP_STATE_UP);
         MmioWr32(hw->Ipcc, DADA_IPCC_SEND_ID, 0);
-        if (!QmpWait32(hw->Qmp, 0x14u, QMP_STATE_UP)) return STATUS_IO_TIMEOUT;
+        if (!QmpWait32(hw->Qmp, 0x14u, QMP_STATE_UP)) { st = STATUS_IO_TIMEOUT; goto out; }
         MmioWr32(hw->Qmp, 0x18u, QMP_STATE_UP);
         MmioWr32(hw->Ipcc, DADA_IPCC_SEND_ID, 0);
-        if (!QmpWait32(hw->Qmp, 0x30u, QMP_STATE_UP)) return STATUS_IO_TIMEOUT;
+        if (!QmpWait32(hw->Qmp, 0x30u, QMP_STATE_UP)) { st = STATUS_IO_TIMEOUT; goto out; }
     }
 
     static const CHAR msg[] = "{class: image, res: load_state, name: adsp, val: on}";
@@ -504,9 +523,13 @@ static NTSTATUS QmpOpenAndSendLoadState(ADSP_HW_MAP *hw) {
     MmioWr32(hw->Ipcc, DADA_IPCC_SEND_ID, 0);
     if (!QmpWait32(hw->Qmp, mbox, 0)) {
         MmioWr32(hw->Qmp, mbox, 0);
-        return STATUS_IO_TIMEOUT;
+        st = STATUS_IO_TIMEOUT;
+        goto out;
     }
-    return STATUS_SUCCESS;
+
+out:
+    PlatformLockRelease(&guard);
+    return st;
 }
 
 static NTSTATUS OpenFirmwareFile(const WCHAR *dir_prefix, const WCHAR *leaf, HANDLE *out_handle, ULONGLONG *out_size) {

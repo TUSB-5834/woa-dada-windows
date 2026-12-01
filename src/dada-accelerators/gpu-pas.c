@@ -5,6 +5,7 @@
  */
 #include "gpu-pas.h"
 #include "stock-zap.h"
+#include "../platform/lock.h"
 
 #define ZAP_BASE 0x9b09a000ULL
 #define ZAP_LENGTH 0x2000u
@@ -49,15 +50,22 @@ static NTSTATUS Invoke(const ULONGLONG request[8], ULONGLONG reg[8], DADA_ZAP_RE
 
 static NTSTATUS Pas(ULONG fn, ULONG types, ULONGLONG a, ULONGLONG b, DADA_ZAP_RESULT *r)
 {
+    PLATFORM_LOCK_GUARD pilGuard = {0};
+    NTSTATUS lockStatus = PlatformPilLockAcquire(&pilGuard);
+    if (!NT_SUCCESS(lockStatus)) return lockStatus;
+
     const ULONGLONG original[8] = { fn, types, 13, a, b };
     ULONGLONG req[8], reg[8];
+    NTSTATUS result = STATUS_DEVICE_BUSY;
     RtlCopyMemory(req, original, sizeof(req));
     for (ULONG step = 0; step < 16; step++) {
         NTSTATUS status = Invoke(req, reg, r);
-        if (!NT_SUCCESS(status)) { r->Incomplete = TRUE; return status; }
+        if (!NT_SUCCESS(status)) { r->Incomplete = TRUE; result = status; goto out; }
         if ((LONG)reg[0] == -12 && req[0] == fn) { SleepMs(30); continue; }
-        if (reg[0] != 2 && reg[0] != 3)
-            return reg[0] == 0 && reg[1] == 0 ? STATUS_SUCCESS : STATUS_DEVICE_HARDWARE_ERROR;
+        if (reg[0] != 2 && reg[0] != 3) {
+            result = reg[0] == 0 && reg[1] == 0 ? STATUS_SUCCESS : STATUS_DEVICE_HARDWARE_ERROR;
+            goto out;
+        }
         const ULONGLONG queue = reg[1], context = reg[2];
         BOOLEAN wake = reg[0] == 3;
         if (!wake) {
@@ -71,7 +79,7 @@ static NTSTATUS Pas(ULONG fn, ULONG types, ULONGLONG a, ULONGLONG b, DADA_ZAP_RE
                 if (reg[0] == 0 && reg[1] == queue && (reg[2] == 1 || reg[2] == 2)) { ready=TRUE; break; }
                 SleepMs(1);
             } while (KeQueryInterruptTime() < end);
-            if (!ready) { r->Incomplete=TRUE; return STATUS_IO_TIMEOUT; }
+            if (!ready) { r->Incomplete=TRUE; result = STATUS_IO_TIMEOUT; goto out; }
         }
         RtlZeroMemory(req, sizeof(req));
         req[0] = wake ? WQ_ACK : WQ_RESUME;
@@ -79,7 +87,9 @@ static NTSTATUS Pas(ULONG fn, ULONG types, ULONGLONG a, ULONGLONG b, DADA_ZAP_RE
         req[2] = context;
     }
     r->Incomplete = req[0] != fn;
-    return STATUS_DEVICE_BUSY;
+out:
+    PlatformLockRelease(&pilGuard);
+    return result;
 }
 
 static BOOLEAN ReservedCarveout(void)
