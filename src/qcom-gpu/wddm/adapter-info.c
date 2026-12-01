@@ -81,7 +81,7 @@ NTSTATUS APIENTRY A830Query(HANDLE adapter,const DXGKARG_QUERYADAPTERINFO *q) {
         cm->GreenPoint.cx=271;cm->GreenPoint.cy=707;
         cm->BluePoint.cx=154;cm->BluePoint.cy=61;
         cm->WhitePoint.cx=320;cm->WhitePoint.cy=337;
-        cm->MinLuminance=500;
+        cm->MinLuminance=50;
         cm->MaxLuminance=16000000;
         cm->MaxFullFrameLuminance=10000000;
         cm->FormatBitDepths.Rgb=0x06;

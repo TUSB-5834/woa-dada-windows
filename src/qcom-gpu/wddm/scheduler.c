@@ -261,7 +261,12 @@ static PLARGE_INTEGER WorkerTimeout(A830_ADAPTER *a,BOOLEAN dpu,ULONGLONG now,UL
         if(pending && timeout->QuadPart<-100000)timeout->QuadPart=-100000;
         return timeout;
     }
-    if(!pending)return NULL;
+    if(!pending) {
+#ifdef DADA_UNIFIED_GPU
+        if(a->ColorConfig){timeout->QuadPart=-5000000;return timeout;}
+#endif
+        return NULL;
+    }
     timeout->QuadPart=-100000;return timeout;
 }
 /* Caller holds QueueLock. Ring records are single-producer, ISR consumes only
@@ -509,6 +514,9 @@ VOID A830Worker(PVOID context) {
         A830Retire(a);
 #ifndef DADA_RENDER_ONLY
         A830DpuWork(a);
+#endif
+#ifdef DADA_UNIFIED_GPU
+        A830ColorPoll(a,FALSE);
 #endif
         A830BridgeCollectShared();
         if(a->Stopping)break;

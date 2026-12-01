@@ -20,10 +20,13 @@
 #include "../../dada-display/dod/contract.h"
 #include "../../dada-display/dod/target-mode.h"
 #include "../../dada-display/dod/ltpo.h"
+#include "color-config.h"
 static __inline ULONG DadaBacklightDbv(UCHAR brightness) {return 25u+(2706u*(ULONG)brightness+50u)/100u;}
 NTSTATUS DadaPanelPower(BOOLEAN on);
 NTSTATUS DadaPanelRead(UCHAR command,PULONG response,PULONG irq);
 NTSTATUS DadaPanelBrightness(ULONG dbv,PULONG response,PULONG irq,PULONG previous);
+NTSTATUS DadaPanelBrightnessEx(ULONG dbv,BOOLEAN allowHbm,PULONG response,PULONG irq,PULONG previous);
+NTSTATUS DadaPanelSetDcDimming(BOOLEAN enable,PULONG irq);
 NTSTATUS DadaPanelSetRateFast(ULONG hz,PULONG completed,PULONG irq);
 NTSTATUS DadaPanelRefresh(ULONG hz,PULONG out);
 NTSTATUS DadaMeasureTe(PULONG out);
@@ -78,7 +81,13 @@ typedef struct {
 #ifdef DADA_UNIFIED_GPU
     PUCHAR DisplayClocks,DisplayGcc;
     BOOLEAN AddedDisplayAhb,AddedGccDispAhb,PanelReady,ControlsEnabled,RefreshSynced,EnableDpuDirectScanout;
-    ULONG Dbv,SdrWhiteLevel,ScanoutFormat;
+    BOOLEAN HdrActive,HbmActive,DcDimmingActive,DisableGpuColorCompute,ComputeActive,LastColorStatusValid;
+    ULONG Dbv,SdrWhiteLevel,ScanoutFormat,EffectivePeakNits,ComputeFaults;
+    DADA_COLOR_CONFIG *ColorConfig;
+    DADA_COLOR_STATUS LastColorStatus;
+    ULONG ColorAppliedGeneration;
+    ULONGLONG LastColorPollTime;
+    volatile LONG PanelSyncPending,ColorDirty;
     volatile LONG64 ConnectionChangeId;
     volatile LONG ConnectionPending,ConnectionReported;
     volatile LONG LoggedCommit,LoggedSetRate,LoggedBrightness;
@@ -222,4 +231,9 @@ D3DKMDT_VIDEO_SIGNAL_INFO A830SignalForRate(const A830_ADAPTER *adapter,ULONG hz
 NTSTATUS A830PanelStartClocks(A830_ADAPTER *adapter);
 VOID A830PanelStop(A830_ADAPTER *adapter);
 NTSTATUS A830SetRate(A830_ADAPTER *adapter,ULONG hz);
+VOID A830SyncPanelBrightness(A830_ADAPTER *adapter);
+VOID A830ColorInit(A830_ADAPTER *adapter);
+VOID A830ColorPoll(A830_ADAPTER *adapter,BOOLEAN force);
+VOID A830ColorStop(A830_ADAPTER *adapter);
+VOID QcomGpuScanoutNotifyColor(PVOID context);
 #endif

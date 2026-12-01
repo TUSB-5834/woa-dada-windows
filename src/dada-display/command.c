@@ -102,9 +102,23 @@ NTSTATUS DadaPanelRead(UCHAR command, PULONG response, PULONG irq) {
     return status;
 }
 
-NTSTATUS DadaPanelBrightness(ULONG dbv, PULONG response, PULONG irq, PULONG previous) {
-    // Board factory limit (2731), not Ace's curve nor the panel's HBM ceiling.
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL || dbv < 25 || dbv > 2731) return STATUS_INVALID_PARAMETER;
+static NTSTATUS ApplyHbmMode(PUCHAR base, BOOLEAN enable, PULONG irq) {
+    /* Xiaomi 15 DT (mdss_dsi_o3_42_0d_0a_dsc_cmd):
+       HBM ON:  39 f0 aa 10 -> 15 65 01 -> 15 d0 05
+       HBM OFF: 39 f0 aa 10 -> 15 65 01 -> 15 d0 04 */
+    static const UCHAR page[] = {0xf0, 0xaa, 0x10};
+    static const UCHAR step1[] = {0x65, 0x01};
+    UCHAR step2[] = {0xd0, enable ? (UCHAR)0x05 : (UCHAR)0x04};
+    NTSTATUS status = Transfer(base, 0x39, page, sizeof(page), FALSE, irq);
+    if (NT_SUCCESS(status)) status = Transfer(base, 0x15, step1, sizeof(step1), FALSE, irq);
+    if (NT_SUCCESS(status)) status = Transfer(base, 0x15, step2, sizeof(step2), FALSE, irq);
+    return status;
+}
+
+NTSTATUS DadaPanelBrightnessEx(ULONG dbv, BOOLEAN allowHbm, PULONG response, PULONG irq, PULONG previous) {
+    /* Factory manual limit is 2731 (~600 nits). Safe HBM ceiling from DT hbm-on-command is 6143 (0x17ff, ~1600-1800 nits). */
+    ULONG ceiling = allowHbm ? 6143u : 2731u;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || dbv < 25 || dbv > ceiling) return STATUS_INVALID_PARAMETER;
     PHYSICAL_ADDRESS p;
     p.QuadPart = 0xae94000;
     PUCHAR base = MmMapIoSpaceEx(p, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
@@ -113,16 +127,37 @@ NTSTATUS DadaPanelBrightness(ULONG dbv, PULONG response, PULONG irq, PULONG prev
     if (NT_SUCCESS(status) && (response[0] >> 24) != 0x22) status = STATUS_IO_DEVICE_ERROR;
     if (NT_SUCCESS(status)) {
         *previous = (response[0] >> 8) & 0xffffu; // DCS 16-bit big-endian DBV.
+        BOOLEAN wasHbm = (*previous > 2731u);
+        BOOLEAN wantHbm = (dbv > 2731u);
+        if (wantHbm != wasHbm) status = ApplyHbmMode(base, wantHbm, irq);
         UCHAR data[] = {0x51, (UCHAR)(dbv >> 8), (UCHAR)dbv};
-        status = Transfer(base, 0x39, data, sizeof(data), FALSE, irq); // DT bl-dsc-cmd-state=HS.
+        if (NT_SUCCESS(status)) status = Transfer(base, 0x39, data, sizeof(data), FALSE, irq); // DT bl-dsc-cmd-state=HS.
         if (NT_SUCCESS(status)) status = ReadPanel(base, 0x52, response, irq);
         if (NT_SUCCESS(status) && ((response[0] >> 24) != 0x22 || ((response[0] >> 8) & 0xffffu) != dbv))
             status = STATUS_IO_DEVICE_ERROR;
-        if (!NT_SUCCESS(status) && *previous >= 25 && *previous <= 2731) {
+        if (!NT_SUCCESS(status) && *previous >= 25 && *previous <= 6143u) {
+            if (wantHbm != wasHbm) (void)ApplyHbmMode(base, wasHbm, irq);
             data[1] = (UCHAR)(*previous >> 8); data[2] = (UCHAR)*previous;
             (void)Transfer(base, 0x39, data, sizeof(data), FALSE, irq);
         }
     }
+    MmUnmapIoSpace(base, 0x1000);
+    return status;
+}
+
+NTSTATUS DadaPanelBrightness(ULONG dbv, PULONG response, PULONG irq, PULONG previous) {
+    return DadaPanelBrightnessEx(dbv, FALSE, response, irq, previous);
+}
+
+NTSTATUS DadaPanelSetDcDimming(BOOLEAN enable, PULONG irq) {
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !irq) return STATUS_INVALID_PARAMETER;
+    PHYSICAL_ADDRESS p;
+    p.QuadPart = 0xae94000;
+    PUCHAR base = MmMapIoSpaceEx(p, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
+    if (!base) return STATUS_INSUFFICIENT_RESOURCES;
+    /* Xiaomi 15 DT: mi,mdss-dsi-dc-on-command = 15 6c 02; dc-off = 15 6c 00 */
+    UCHAR cmd[] = {0x6c, enable ? (UCHAR)0x02 : (UCHAR)0x00};
+    NTSTATUS status = Transfer(base, 0x15, cmd, sizeof(cmd), FALSE, irq);
     MmUnmapIoSpace(base, 0x1000);
     return status;
 }

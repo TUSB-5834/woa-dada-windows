@@ -46,8 +46,11 @@ NTSTATUS A830DisplayStart(A830_ADAPTER *a) {
 #ifdef DADA_UNIFIED_GPU
     a->ControlsEnabled=QueryDadaDword(L"EnablePanelControl",0)==1;
     a->EnableDpuDirectScanout=QueryDadaDword(L"EnableDpuDirectScanout",0)==1;
+    a->DisableGpuColorCompute=QueryDadaDword(L"DisableGpuColorCompute",0)==1;
     a->RefreshRate=120u;a->RefreshSynced=FALSE;a->PanelReady=FALSE;
     a->Dbv=307u;a->Brightness=10u;a->SdrWhiteLevel=200u;a->ScanoutFormat=D3DDDIFMT_A8R8G8B8;
+    a->HdrActive=FALSE;a->HbmActive=FALSE;a->DcDimmingActive=FALSE;a->EffectivePeakNits=600u;
+    A830ColorInit(a);
     InterlockedExchange(&a->ConnectionReported,0);
     InterlockedExchange(&a->ConnectionPending,1);
     a->DisplayInfo.TargetId=D3DDDI_ID_UNINITIALIZED;
@@ -93,6 +96,7 @@ VOID A830DisplayStop(A830_ADAPTER *a) {
     if(a->Framebuffer)MmUnmapIoSpace(a->Framebuffer,a->FramebufferSize);
     a->Framebuffer=NULL;a->FramebufferSize=0;
 #ifdef DADA_UNIFIED_GPU
+    A830ColorStop(a);
     A830PanelStop(a);
 #endif
 }
@@ -314,6 +318,11 @@ static NTSTATUS APIENTRY Commit(HANDLE adapter,const DXGKARG_COMMITVIDPN *p) {
         a->ScanoutFormat=committedFormat;
         a->ScanoutPitch=committedStride;
         a->Visible=TRUE;
+        BOOLEAN wantHdr=(committedFormat==D3DDDIFMT_A16B16G16R16F);
+        if(wantHdr!=a->HdrActive) {
+            a->HdrActive=wantHdr;
+            InterlockedExchange(&a->PanelSyncPending,1);
+        }
         A830WakeDisplay(a);
     }
 #endif
@@ -345,6 +354,8 @@ static NTSTATUS APIENTRY Address(HANDLE adapter,const DXGKARG_SETVIDPNSOURCEADDR
     BOOLEAN needsConvert=(allocation?allocation->Resource.Format:a->ScanoutFormat)!=D3DDDIFMT_A8R8G8B8 &&
         (allocation?allocation->Resource.Format:a->ScanoutFormat)!=D3DDDIFMT_X8R8G8B8 &&
         (allocation?allocation->Resource.Format:a->ScanoutFormat)!=0;
+    if(a->ColorConfig && (a->ColorConfig->Flags&(DADA_COLOR_FLAG_LUT3D|DADA_COLOR_FLAG_IGC|DADA_COLOR_FLAG_MATRIX)))
+        needsConvert=TRUE;
 #else
     ULONG pitch=allocation?allocation->Resource.Pitch:(a->DisplayInfo.Width*4+255)&~255u;
     BOOLEAN needsConvert=FALSE;

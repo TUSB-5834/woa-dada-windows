@@ -8,6 +8,13 @@
 #define HDR_CONVERT_ADDRESS 0xb4000000ULL
 #define COPY_ADDRESS 0xb8000000ULL
 #define COPY_BYTES 0x20000u
+#ifdef DADA_UNIFIED_GPU
+#define COLOR_SHADER_ADDRESS 0xb9000000ULL
+#define COLOR_SHADER_BYTES 0x1000u
+#define COLOR_LUT_ADDRESS 0xb9010000ULL
+#define COLOR_LUT_BYTES 0x6000u
+#define COLOR_IGC_OFFSET 0x5000u
+#endif
 #define STAGING_ADDRESS 0xc0000000ULL
 #define STAGING_STEP 0x04000000ULL
 typedef struct {
@@ -19,6 +26,10 @@ typedef struct {
 } COPY_REQUEST;
 typedef struct {
     GPU_BO Frame,HdrConvert,Commands,Staging[2];
+#ifdef DADA_UNIFIED_GPU
+    GPU_BO ColorShader,ColorLut;
+    ULONG ColorLutGeneration;
+#endif
     UCHAR *Fp16Lut;
     ULONG CachedWhiteLevel;
     ULONG StagingIndex;BOOLEAN StagingMapped;
@@ -221,6 +232,14 @@ BOOLEAN QcomGpuScanoutBusy(PVOID context) {
     return s && InterlockedCompareExchange(&s->Barrier,0,0)!=0;
 }
 BOOLEAN QcomGpuScanoutEnabled(PVOID context) {return ((A830_ADAPTER *)context)->GpuScanout!=NULL;}
+#ifdef DADA_UNIFIED_GPU
+VOID QcomGpuScanoutNotifyColor(PVOID context) {
+    A830_ADAPTER *a=context;
+    if(!a)return;
+    InterlockedExchange(&a->ColorDirty,1);
+    A830WakeDisplay(a);
+}
+#endif
 NTSTATUS QcomGpuScanoutRemap(PVOID context) {
     A830_ADAPTER *a=context;GPU_SCANOUT *s=a->GpuScanout;
     if(!s)return STATUS_DEVICE_NOT_READY;
@@ -231,6 +250,10 @@ NTSTATUS QcomGpuScanoutRemap(PVOID context) {
     NTSTATUS status=GpuMap(&a->Hardware,0,&s->Frame,FRAME_ADDRESS);
     if(NT_SUCCESS(status) && s->HdrConvert.Mdl)status=GpuMap(&a->Hardware,0,&s->HdrConvert,HDR_CONVERT_ADDRESS);
     if(NT_SUCCESS(status))status=GpuMap(&a->Hardware,0,&s->Commands,COPY_ADDRESS);
+#ifdef DADA_UNIFIED_GPU
+    if(NT_SUCCESS(status) && s->ColorShader.Mdl)status=GpuMap(&a->Hardware,0,&s->ColorShader,COLOR_SHADER_ADDRESS);
+    if(NT_SUCCESS(status) && s->ColorLut.Mdl)status=GpuMap(&a->Hardware,0,&s->ColorLut,COLOR_LUT_ADDRESS);
+#endif
     if(s->StagingMapped)for(ULONG i=0;NT_SUCCESS(status) && i<2;i++)status=GpuMap(&a->Hardware,0,s->Staging+i,STAGING_ADDRESS+STAGING_STEP*i);
     return status;
 }
@@ -242,6 +265,9 @@ NTSTATUS QcomGpuScanoutAfterReset(PVOID context) {
     access.Take=FALSE;access.Release=TRUE;
     status=SynchronizeRequest(&access);if(!NT_SUCCESS(status))return status;
     s->Frame.Address=0;s->HdrConvert.Address=0;s->Commands.Address=0;
+#ifdef DADA_UNIFIED_GPU
+    s->ColorShader.Address=0;s->ColorLut.Address=0;
+#endif
     for(ULONG i=0;i<2;i++)s->Staging[i].Address=0;
     return QcomGpuScanoutRemap(a);
 }
@@ -277,6 +303,28 @@ NTSTATUS QcomGpuScanoutStart(PVOID context) {
     a->GpuScanout=s;
     NTSTATUS status=GpuAllocate(&s->HdrConvert,hdrBytes);
     if(NT_SUCCESS(status))status=GpuAllocate(&s->Commands,COPY_BYTES);
+#ifdef DADA_UNIFIED_GPU
+    if(NT_SUCCESS(status)) {
+        status=GpuAllocate(&s->ColorShader,COLOR_SHADER_BYTES);
+        if(NT_SUCCESS(status) && s->ColorShader.Cpu) {
+            RtlZeroMemory(s->ColorShader.Cpu,COLOR_SHADER_BYTES);
+            RtlCopyMemory(s->ColorShader.Cpu,A830ColorShaderBin,sizeof(A830ColorShaderBin));
+            KeMemoryBarrier();
+        }
+    }
+    if(NT_SUCCESS(status)) {
+        status=GpuAllocate(&s->ColorLut,COLOR_LUT_BYTES);
+        if(NT_SUCCESS(status) && s->ColorLut.Cpu) {
+            RtlZeroMemory(s->ColorLut.Cpu,COLOR_LUT_BYTES);
+            if(a->ColorConfig) {
+                RtlCopyMemory(s->ColorLut.Cpu,a->ColorConfig->Lut3D,sizeof(a->ColorConfig->Lut3D));
+                RtlCopyMemory(s->ColorLut.Cpu+COLOR_IGC_OFFSET,a->ColorConfig->IgcLut,sizeof(a->ColorConfig->IgcLut));
+                s->ColorLutGeneration=a->ColorAppliedGeneration;
+            }
+            KeMemoryBarrier();
+        }
+    }
+#endif
     if(NT_SUCCESS(status))status=QcomGpuScanoutRemap(a);
     if(!NT_SUCCESS(status)){QcomGpuScanoutStop(a);return status;}
     return STATUS_SUCCESS;
@@ -288,26 +336,24 @@ NTSTATUS QcomGpuScanoutIssue(PVOID context,ULONGLONG source,ULONG sourceBytes,UL
     if(a->Hardware.Fault)return (NTSTATUS)a->Hardware.Fault;
     if(s->Pending)return STATUS_DEVICE_BUSY;
     if(KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_DEVICE_STATE;
-    BOOLEAN needsConvert=s->Active.Valid && s->Active.Source==source &&
-       s->Active.Format!=D3DDDIFMT_A8R8G8B8 && s->Active.Format!=D3DDDIFMT_X8R8G8B8 && s->Active.Format!=0;
-    /* Only CPU-side HDR conversion requires earlier GPU renders to drain first;
-       direct GPU-to-framebuffer copy executes in-order on the GPU ring after
-       each batch's CACHE_CLEAN and A830BuildGpuCopy's GPU-side WFI (0x26). */
-    if(needsConvert && a->Hardware.Submitted>(ULONGLONG)*(volatile ULONG *)a->Hardware.Memory.Cpu)return STATUS_DEVICE_BUSY;
-    if(needsConvert) {
-        ULONG bpp=A830PixelBytes(s->Active.Format);
-        ULONG hdrPitch=(a->DisplayInfo.Width*4+255)&~255u;
-        if(!bpp || !s->Active.Cpu || !s->HdrConvert.Cpu || !s->HdrConvert.Address ||
-           pitch<a->DisplayInfo.Width*bpp ||
-           (SIZE_T)pitch*(a->DisplayInfo.Height-1)+(SIZE_T)a->DisplayInfo.Width*bpp>sourceBytes)
-            return STATUS_INVALID_PARAMETER;
-        ConvertScanoutSurface(a,s,s->Active.Cpu,pitch,s->Active.Format,
-                              a->DisplayInfo.Width,a->DisplayInfo.Height,hdrPitch);
-        KeMemoryBarrier();
-        source=s->HdrConvert.Address;
-        sourceBytes=s->HdrConvert.Size;
-        pitch=hdrPitch;
+    ULONG activeFormat=(s->Active.Valid && s->Active.Source==source)?s->Active.Format:D3DDDIFMT_A8R8G8B8;
+#ifdef DADA_UNIFIED_GPU
+    if(!activeFormat)activeFormat=a->ScanoutFormat?a->ScanoutFormat:D3DDDIFMT_A8R8G8B8;
+    BOOLEAN wantHdr=(activeFormat==D3DDDIFMT_A16B16G16R16F);
+    if(wantHdr!=a->HdrActive) {
+        a->HdrActive=wantHdr;
+        InterlockedExchange(&a->PanelSyncPending,1);
     }
+    DADA_COLOR_CONFIG *cfg=a->ColorConfig;
+    ULONG userColorFlags=cfg?(cfg->Flags&(DADA_COLOR_FLAG_LUT3D|DADA_COLOR_FLAG_IGC|DADA_COLOR_FLAG_MATRIX)):0u;
+    if(cfg && s->ColorLut.Cpu && (InterlockedExchange(&a->ColorDirty,0) || s->ColorLutGeneration!=a->ColorAppliedGeneration)) {
+        RtlCopyMemory(s->ColorLut.Cpu,cfg->Lut3D,sizeof(cfg->Lut3D));
+        RtlCopyMemory(s->ColorLut.Cpu+COLOR_IGC_OFFSET,cfg->IgcLut,sizeof(cfg->IgcLut));
+        KeMemoryBarrier();
+        s->ColorLutGeneration=a->ColorAppliedGeneration;
+    }
+#endif
+    BOOLEAN needsConvert=activeFormat!=D3DDDIFMT_A8R8G8B8 && activeFormat!=D3DDDIFMT_X8R8G8B8 && activeFormat!=0;
     ULONGLONG destination=s->Frame.Address+s->ByteOffset;SIZE_T destinationBytes=a->FramebufferSize;ULONG destinationPitch=a->DisplayInfo.Pitch;
     if(A830DpuEnabled(a)) {
         if(!s->StagingMapped)return STATUS_DEVICE_NOT_READY;
@@ -315,6 +361,83 @@ NTSTATUS QcomGpuScanoutIssue(PVOID context,ULONGLONG source,ULONG sourceBytes,UL
         if(index==2)return STATUS_DEVICE_BUSY; /* TE completion wakes the worker. */
         s->StagingIndex=index;destination=s->Staging[index].Address;
         destinationBytes=s->Staging[index].Size;destinationPitch=(a->DisplayInfo.Width*4+255)&~255u;
+    }
+#ifdef DADA_UNIFIED_GPU
+    BOOLEAN useCompute=!a->DisableGpuColorCompute && s->ColorShader.Address && s->ColorLut.Address &&
+        (needsConvert || userColorFlags!=0);
+    if(useCompute) {
+        ULONG bpp=A830PixelBytes(activeFormat);if(!bpp)bpp=4u;
+        if(pitch<a->DisplayInfo.Width*bpp ||
+           (SIZE_T)pitch*(a->DisplayInfo.Height-1)+(SIZE_T)a->DisplayInfo.Width*bpp>sourceBytes ||
+           destinationPitch<a->DisplayInfo.Width*4u ||
+           (SIZE_T)destinationPitch*(a->DisplayInfo.Height-1)+(SIZE_T)a->DisplayInfo.Width*4u>destinationBytes)
+            return STATUS_INVALID_PARAMETER;
+        A830_COLOR_PASS pass;
+        RtlZeroMemory(&pass,sizeof(pass));
+        pass.ShaderAddress=s->ColorShader.Address;
+        pass.SrcAddress=source;
+        pass.DstAddress=destination;
+        pass.LutAddress=s->ColorLut.Address;
+        pass.IgcAddress=s->ColorLut.Address+COLOR_IGC_OFFSET;
+        pass.Width=a->DisplayInfo.Width;
+        pass.Height=a->DisplayInfo.Height;
+        pass.SrcPitchBytes=pitch;
+        pass.DstPitchBytes=destinationPitch;
+        if(activeFormat==D3DDDIFMT_A16B16G16R16F)pass.Format=1u;
+        else if(activeFormat==D3DDDIFMT_A2B10G10R10)pass.Format=2u;
+        else if(activeFormat==D3DDDIFMT_A2R10G10B10)pass.Format=3u;
+        else if(activeFormat==D3DDDIFMT_A8B8G8R8)pass.Format=4u;
+        else pass.Format=0u;
+        if(pass.Format==1u) {
+            /* Native Windows HDR: exact scRGB -> Xiaomi 15 native panel D65 + peak tonemap + Bayer dither */
+            ULONG effPeak=a->EffectivePeakNits?a->EffectivePeakNits:1000u;
+            ULONG minHeadroom=(a->SdrWhiteLevel?a->SdrWhiteLevel:200u)+120u;
+            if(effPeak<minHeadroom)effPeak=minHeadroom;
+            if(effPeak<400u)effPeak=400u;
+            pass.InvPeakBits=DadaRationalToFloatBits(80u,effPeak);
+            pass.KneeBits=(cfg && cfg->HdrMatrix[7])?cfg->HdrMatrix[7]:0x3f3851ecu; /* 0.72f */
+            pass.Flags=cfg?(cfg->Flags&DADA_COLOR_FLAG_DITHER):DADA_COLOR_FLAG_DITHER;
+            if(cfg)RtlCopyMemory(pass.Matrix,cfg->HdrMatrix,sizeof(pass.Matrix));
+            else {
+                DADA_COLOR_CONFIG defCfg;DadaColorInitDefault(&defCfg);
+                RtlCopyMemory(pass.Matrix,defCfg.HdrMatrix,sizeof(pass.Matrix));
+            }
+        } else {
+            /* SDR Display Color Style & Video Toolbox pipeline */
+            pass.InvPeakBits=0x3f800000u;
+            pass.KneeBits=0x3f800000u;
+            pass.Flags=cfg?(cfg->Flags&(DADA_COLOR_FLAG_LUT3D|DADA_COLOR_FLAG_IGC|DADA_COLOR_FLAG_MATRIX|DADA_COLOR_FLAG_DITHER)):0u;
+            if(cfg)RtlCopyMemory(pass.Matrix,cfg->SdrMatrix,sizeof(pass.Matrix));
+            else { pass.Matrix[0]=0x3f800000u;pass.Matrix[5]=0x3f800000u;pass.Matrix[10]=0x3f800000u; }
+        }
+        ULONG count=A830BuildGpuColorPass((unsigned *)s->Commands.Cpu,s->Commands.Size/4,&pass);
+        if(!count)return STATUS_INVALID_PARAMETER;
+        KeMemoryBarrier();
+        NTSTATUS status=GpuSubmit(&a->Hardware,&s->Commands,0,count);
+        if(!NT_SUCCESS(status)){a->ComputeFaults++;return status;}
+        a->ComputeActive=TRUE;
+        s->Fence=a->Hardware.Submitted;s->Address=address;s->Pending=TRUE;*fence=s->Fence;
+        return STATUS_SUCCESS;
+    }
+    a->ComputeActive=FALSE;
+#endif
+    /* Only CPU-side HDR conversion requires earlier GPU renders to drain first;
+       direct GPU-to-framebuffer copy executes in-order on the GPU ring after
+       each batch's CACHE_CLEAN and A830BuildGpuCopy's GPU-side WFI (0x26). */
+    if(needsConvert && a->Hardware.Submitted>(ULONGLONG)*(volatile ULONG *)a->Hardware.Memory.Cpu)return STATUS_DEVICE_BUSY;
+    if(needsConvert) {
+        ULONG bpp=A830PixelBytes(activeFormat);
+        ULONG hdrPitch=(a->DisplayInfo.Width*4+255)&~255u;
+        if(!bpp || !s->Active.Cpu || !s->HdrConvert.Cpu || !s->HdrConvert.Address ||
+           pitch<a->DisplayInfo.Width*bpp ||
+           (SIZE_T)pitch*(a->DisplayInfo.Height-1)+(SIZE_T)a->DisplayInfo.Width*bpp>sourceBytes)
+            return STATUS_INVALID_PARAMETER;
+        ConvertScanoutSurface(a,s,s->Active.Cpu,pitch,activeFormat,
+                              a->DisplayInfo.Width,a->DisplayInfo.Height,hdrPitch);
+        KeMemoryBarrier();
+        source=s->HdrConvert.Address;
+        sourceBytes=s->HdrConvert.Size;
+        pitch=hdrPitch;
     }
     ULONG count=A830BuildGpuCopy((unsigned *)s->Commands.Cpu,s->Commands.Size/4,
         source,sourceBytes,pitch,destination,destinationBytes,destinationPitch,
@@ -381,6 +504,10 @@ NTSTATUS QcomGpuScanoutStop(PVOID context) {
         if(!NT_SUCCESS(status))return status; /* keep borrowed mapping alive */
         if(s->Commands.Address)GpuUnmap(&a->Hardware,0,&s->Commands);
         if(s->HdrConvert.Address)GpuUnmap(&a->Hardware,0,&s->HdrConvert);
+#ifdef DADA_UNIFIED_GPU
+        if(s->ColorShader.Address)GpuUnmap(&a->Hardware,0,&s->ColorShader);
+        if(s->ColorLut.Address)GpuUnmap(&a->Hardware,0,&s->ColorLut);
+#endif
         if(s->Frame.Address)GpuUnmap(&a->Hardware,0,&s->Frame);
         for(ULONG i=0;i<2;i++)if(s->Staging[i].Address)GpuUnmap(&a->Hardware,0,s->Staging+i);
     }
@@ -392,6 +519,10 @@ NTSTATUS QcomGpuScanoutStop(PVOID context) {
     synchronized=SynchronizeRequest(&access);if(!NT_SUCCESS(synchronized))return synchronized;
     GpuFree(&s->Commands);
     GpuFree(&s->HdrConvert);
+#ifdef DADA_UNIFIED_GPU
+    GpuFree(&s->ColorShader);
+    GpuFree(&s->ColorLut);
+#endif
     if(s->Frame.Mdl)IoFreeMdl(s->Frame.Mdl);
     if(s->Fp16Lut)ExFreePoolWithTag(s->Fp16Lut,GPU_TAG);
     KIRQL old;KeAcquireSpinLock(&a->QueueLock,&old);a->GpuScanout=NULL;KeReleaseSpinLock(&a->QueueLock,old);
