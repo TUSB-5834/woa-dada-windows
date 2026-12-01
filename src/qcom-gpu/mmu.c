@@ -25,7 +25,11 @@ VOID GpuFree(GPU_BO *bo) {
 }
 static NTSTATUS Tables(GPU_VM *vm) {
     GPU_BO *b=&vm->Tables;
-    PHYSICAL_ADDRESS low={0},high,skip={0};high.QuadPart=0xFFFFFFFF;
+    /* Keep the 66 MiB of GPU page tables out of the scarce <4 GB pool.
+     * The A8xx SMMU TTBR and CP_SMMU_TABLE_UPDATE take 44-bit roots; holding
+     * this block below 4 GB pushes MPSS PAS/RMTFS buffers into a range where
+     * the modem fails to start at cold boot. */
+    PHYSICAL_ADDRESS low={0},high,skip={0};high.QuadPart=0xFFFFFFFFFFFULL;
     /* The 3-level 4K tables cover the supported VA below 16 GB.
      * Sixteen L2 pages plus 8192 L3 pages fit even after mapping churn.
      */
