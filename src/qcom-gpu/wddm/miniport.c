@@ -192,6 +192,12 @@ static NTSTATUS Start(PVOID context,PDXGK_START_INFO start,PDXGKRNL_INTERFACE dx
 #endif
         return status;
     }
+    if (a->Hardware.BisectMaxStage == 1u) {
+#ifndef DADA_RENDER_ONLY
+        A830DisplayStop(a);
+#endif
+        return STATUS_DEVICE_NOT_READY;
+    }
     DadaRenderRecord(DadaRenderBind, STATUS_PENDING);
 #endif
     a->GpuRegisters=registers;a->GpuRegisterSize=length;

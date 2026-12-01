@@ -29,6 +29,7 @@ typedef struct {
     ULONG PerfKhz[GPU_PERF_LEVELS],PerfBw[GPU_PERF_LEVELS];
     ULONGLONG PerfLast,BusyLast;
     ULONG CoolingBand,DownSamples;
+    ULONG BisectMaxStage;
     BOOLEAN LastContextValid;
     ULONGLONG LastContextCookie;
     ULONGLONG LastRoot;

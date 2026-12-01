@@ -209,17 +209,22 @@ static NTSTATUS StartLocked(GPU *g) {
     NTSTATUS status=GpuPower(g,TRUE);
     if(NT_SUCCESS(status)){
         g->Powered=TRUE;g->Stage=2;
+        if(g->BisectMaxStage==2u)status=STATUS_DEVICE_NOT_READY;
+    }
+    if(NT_SUCCESS(status)){
         START_STAGE(DadaRenderMmu);
         status=GpuMmuStart(g);
     }
     if(NT_SUCCESS(status)){
         START_STAGE(DadaRenderBuffers);
         status=Buffers(g);
+        if(NT_SUCCESS(status) && g->BisectMaxStage==3u)status=STATUS_DEVICE_NOT_READY;
     }
     if(NT_SUCCESS(status)){
         g->Stage=3;
         START_STAGE(DadaRenderGmu);
         status=GpuGmuStart(g);
+        if(NT_SUCCESS(status) && (g->BisectMaxStage==4u || g->BisectMaxStage==5u))status=STATUS_DEVICE_NOT_READY;
     }
     if(NT_SUCCESS(status)){
         START_STAGE(DadaRenderCore);

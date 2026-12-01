@@ -47,6 +47,7 @@ NTSTATUS A830DisplayStart(A830_ADAPTER *a) {
     a->ControlsEnabled=QueryDadaDword(L"EnablePanelControl",0)==1;
     a->EnableDpuDirectScanout=QueryDadaDword(L"EnableDpuDirectScanout",0)==1;
     a->DisableGpuColorCompute=QueryDadaDword(L"DisableGpuColorCompute",0)==1;
+    a->Hardware.BisectMaxStage=QueryDadaDword(L"BisectMaxStage",0);
     a->RefreshRate=120u;a->RefreshSynced=FALSE;a->PanelReady=FALSE;
     a->Dbv=307u;a->Brightness=10u;a->ScanoutFormat=D3DDDIFMT_A8R8G8B8;
     a->HbmActive=FALSE;a->DcDimmingActive=FALSE;a->EffectivePeakNits=600u;
