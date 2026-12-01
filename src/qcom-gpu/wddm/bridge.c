@@ -1,6 +1,7 @@
 #include "adapter.h"
 #include "../uapi.h"
 #include "../regs.h"
+#include "../../platform/lock.h"
 #include <wdmsec.h>
 #include "../deferred-free.h"
 
@@ -570,7 +571,29 @@ static NTSTATUS Dispatch(PDEVICE_OBJECT device,PIRP request) {
     if(device!=Bridge.Device)return Bridge.Previous[stack->MajorFunction](device,request);
     NTSTATUS status=STATUS_INVALID_DEVICE_REQUEST;request->IoStatus.Information=0;
     if(KeGetCurrentIrql()!=PASSIVE_LEVEL)status=STATUS_INVALID_DEVICE_STATE;
-    else {
+    else if(stack->MajorFunction==IRP_MJ_CREATE && request->RequestorMode==KernelMode) {
+        if(!Bridge.Adapter)status=STATUS_DEVICE_NOT_READY;
+        else {stack->FileObject->FsContext=(PVOID)(ULONG_PTR)1;status=STATUS_SUCCESS;}
+    } else if((stack->MajorFunction==IRP_MJ_CLEANUP || stack->MajorFunction==IRP_MJ_CLOSE) &&
+              stack->FileObject && stack->FileObject->FsContext==(PVOID)(ULONG_PTR)1) {
+        status=STATUS_SUCCESS;
+    } else if(stack->MajorFunction==IRP_MJ_DEVICE_CONTROL &&
+            request->RequestorMode==KernelMode &&
+            stack->FileObject && stack->FileObject->FsContext==(PVOID)(ULONG_PTR)1 &&
+            stack->Parameters.DeviceIoControl.IoControlCode==DADA_GPU_IOCTL_MPSS_QUIESCE) {
+        if(stack->Parameters.DeviceIoControl.InputBufferLength<sizeof(ULONG) ||
+           stack->Parameters.DeviceIoControl.OutputBufferLength<sizeof(ULONG) ||
+           !request->AssociatedIrp.SystemBuffer) {
+            status=STATUS_INVALID_PARAMETER;
+        } else {
+            ULONG req=*(PULONG)request->AssociatedIrp.SystemBuffer;
+            ULONG ack=0;
+            A830_ADAPTER *adapter=Bridge.Adapter;
+            status=A830AdapterMpssQuiesce(adapter,req!=0,&ack);
+            *(PULONG)request->AssociatedIrp.SystemBuffer=ack;
+            request->IoStatus.Information=sizeof(ULONG);
+        }
+    } else {
         BridgeLock();
         switch(stack->MajorFunction) {
         case IRP_MJ_CREATE:

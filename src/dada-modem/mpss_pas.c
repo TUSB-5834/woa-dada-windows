@@ -1084,16 +1084,45 @@ out:
     return st;
 }
 
-static VOID DadaNotifyGpuQuiesce(BOOLEAN quiesce) {
-    UNICODE_STRING name;
-    RtlInitUnicodeString(&name, DADA_GPU_MPSS_QUIESCE_CALLBACK);
-    OBJECT_ATTRIBUTES oa;
-    InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE, NULL, NULL);
-    PCALLBACK_OBJECT cb = NULL;
-    if (NT_SUCCESS(ExCreateCallback(&cb, &oa, TRUE, TRUE)) && cb) {
-        ExNotifyCallback(cb, (PVOID)(ULONG_PTR)(quiesce ? 1u : 0u), NULL);
-        ObDereferenceObject(cb);
+static NTSTATUS DadaNotifyGpuQuiesce(BOOLEAN quiesce, ULONG *ack_out) {
+    if (ack_out) *ack_out = 0u;
+    UNICODE_STRING dev_name;
+    RtlInitUnicodeString(&dev_name, DADA_GPU_MPSS_QUIESCE_DEVICE);
+    PFILE_OBJECT file_obj = NULL;
+    PDEVICE_OBJECT dev_obj = NULL;
+    NTSTATUS st = IoGetDeviceObjectPointer(&dev_name, FILE_READ_DATA | FILE_WRITE_DATA, &file_obj, &dev_obj);
+    if (!NT_SUCCESS(st)) return st;
+
+    ULONG in_val = quiesce ? 1u : 0u;
+    ULONG out_val = 0u;
+    KEVENT ev;
+    KeInitializeEvent(&ev, NotificationEvent, FALSE);
+    IO_STATUS_BLOCK iosb;
+    RtlZeroMemory(&iosb, sizeof(iosb));
+    PIRP irp = IoBuildDeviceIoControlRequest(
+        DADA_GPU_IOCTL_MPSS_QUIESCE,
+        dev_obj,
+        &in_val,
+        sizeof(in_val),
+        &out_val,
+        sizeof(out_val),
+        FALSE,
+        &ev,
+        &iosb);
+    if (!irp) {
+        ObDereferenceObject(file_obj);
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
+    PIO_STACK_LOCATION sp = IoGetNextIrpStackLocation(irp);
+    sp->FileObject = file_obj;
+    st = IoCallDriver(dev_obj, irp);
+    if (st == STATUS_PENDING) {
+        KeWaitForSingleObject(&ev, Executive, KernelMode, FALSE, NULL);
+        st = iosb.Status;
+    }
+    if (ack_out) *ack_out = out_val;
+    ObDereferenceObject(file_obj);
+    return st;
 }
 
 NTSTATUS DadaMpssBootFromWindows(DADA_MODEM_BOOT_REPLY *reply) {
@@ -1182,8 +1211,9 @@ NTSTATUS DadaMpssBootFromWindows(DADA_MODEM_BOOT_REPLY *reply) {
 
     /* Serialize with GPU startup and temporarily suspend Adreno GMU/GX during MPSS cold boot. */
     NTSTATUS gpu_lock_st = PlatformGpuMpssBootLockAcquire(&gpu_boot_guard);
-    TraceStep("GPU_QUIESCE_BEGIN", 4u, 0, 0, (LONG)gpu_lock_st);
-    DadaNotifyGpuQuiesce(TRUE);
+    ULONG gpu_ack = 0u;
+    NTSTATUS gpu_q_st = DadaNotifyGpuQuiesce(TRUE, &gpu_ack);
+    TraceStep("GPU_QUIESCE_BEGIN", 4u, gpu_ack, (ULONGLONG)(ULONG)gpu_lock_st, (LONG)gpu_q_st);
     gpu_quiesced = TRUE;
 
     /* 1. Ensure 4 MiB RMTFS shared memory is allocated & assigned before MPSS boots */
@@ -1297,8 +1327,9 @@ NTSTATUS DadaMpssBootFromWindows(DADA_MODEM_BOOT_REPLY *reply) {
 
 cleanup:
     if (gpu_quiesced) {
-        DadaNotifyGpuQuiesce(FALSE);
-        TraceStep("GPU_QUIESCE_END", 43u, 0, 0, (LONG)st);
+        ULONG gpu_end_ack = 0u;
+        NTSTATUS gpu_end_st = DadaNotifyGpuQuiesce(FALSE, &gpu_end_ack);
+        TraceStep("GPU_QUIESCE_END", 43u, gpu_end_ack, (ULONGLONG)(ULONG)gpu_end_st, (LONG)st);
         PlatformLockRelease(&gpu_boot_guard);
     }
     if (modem_meta) MmFreeContiguousMemorySpecifyCache(modem_meta, modem_meta_sz, MmNonCached);

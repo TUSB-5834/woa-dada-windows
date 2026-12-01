@@ -3,7 +3,8 @@
 #include <ntddk.h>
 #endif
 
-#define DADA_GPU_MPSS_QUIESCE_CALLBACK L"\\Callback\\DadaWoa.GpuMpssQuiesce.v1"
+#define DADA_GPU_MPSS_QUIESCE_DEVICE L"\\Device\\QcomGpu"
+#define DADA_GPU_IOCTL_MPSS_QUIESCE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x8F0, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 typedef struct {
     HANDLE Handle;

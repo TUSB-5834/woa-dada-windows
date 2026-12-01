@@ -107,8 +107,6 @@ typedef struct {
     ULONG RefreshRate;
     HANDLE Thread;
     KEVENT Wake;
-    PCALLBACK_OBJECT QuiesceCallback;
-    PVOID QuiesceRegistration;
     KEVENT QuiesceLock,QuiescedEvent,ResumeEvent;
     volatile LONG Quiescing;
     BOOLEAN QuiesceDisabled,QuiesceActive;
@@ -223,6 +221,7 @@ VOID A830BridgeStopHardware(A830_ADAPTER *adapter);
 VOID A830BridgeQuiesceBegin(A830_ADAPTER *adapter);
 NTSTATUS A830BridgeQuiesceEnd(A830_ADAPTER *adapter);
 VOID A830BridgeWaitActive(VOID);
+NTSTATUS A830AdapterMpssQuiesce(A830_ADAPTER *adapter,BOOLEAN quiesce,PULONG ackOut);
 NTSTATUS A830BridgeTimestamp(PULONGLONG counter);
 
 #include "dpu.h"
