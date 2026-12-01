@@ -81,8 +81,8 @@ typedef struct {
 #ifdef DADA_UNIFIED_GPU
     PUCHAR DisplayClocks,DisplayGcc;
     BOOLEAN AddedDisplayAhb,AddedGccDispAhb,PanelReady,ControlsEnabled,RefreshSynced,EnableDpuDirectScanout;
-    BOOLEAN HdrActive,HbmActive,DcDimmingActive,DisableGpuColorCompute,ComputeActive,LastColorStatusValid;
-    ULONG Dbv,SdrWhiteLevel,ScanoutFormat,EffectivePeakNits,ComputeFaults;
+    BOOLEAN HbmActive,DcDimmingActive,DisableGpuColorCompute,ComputeActive,LastColorStatusValid;
+    ULONG Dbv,ScanoutFormat,EffectivePeakNits,ComputeFaults;
     DADA_COLOR_CONFIG *ColorConfig;
     DADA_COLOR_STATUS LastColorStatus;
     ULONG ColorAppliedGeneration;
@@ -130,7 +130,6 @@ static __forceinline BOOLEAN A830DisplayFormatSupported(D3DDDIFORMAT format) {
     case D3DDDIFMT_A8B8G8R8:
     case D3DDDIFMT_A2R10G10B10:
     case D3DDDIFMT_A2B10G10R10:
-    case D3DDDIFMT_A16B16G16R16F:
         return TRUE;
     default:
         return FALSE;

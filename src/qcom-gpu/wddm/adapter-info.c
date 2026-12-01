@@ -67,30 +67,10 @@ NTSTATUS APIENTRY A830Query(HANDLE adapter,const DXGKARG_QUERYADAPTERINFO *q) {
         RtlZeroMemory(ext,q->OutputDataSize);
 #ifdef DADA_UNIFIED_GPU
         ext->VirtualModeSupport=1;
-        ext->HdrFP16ScanoutSupport=1;
         ext->VirtualRefreshRateSupport=1;
 #endif
         return STATUS_SUCCESS;
     }
-#ifdef DADA_UNIFIED_GPU
-    if(q->Type==DXGKQAITYPE_QUERYCOLORIMETRYOVERRIDES) {
-        if(q->OutputDataSize<sizeof(DXGK_COLORIMETRY))return STATUS_BUFFER_TOO_SMALL;
-        DXGK_COLORIMETRY *cm=q->pOutputData;
-        RtlZeroMemory(cm,sizeof(*cm));
-        cm->RedPoint.cx=696;cm->RedPoint.cy=328;
-        cm->GreenPoint.cx=271;cm->GreenPoint.cy=707;
-        cm->BluePoint.cx=154;cm->BluePoint.cy=61;
-        cm->WhitePoint.cx=320;cm->WhitePoint.cy=337;
-        cm->MinLuminance=50;
-        cm->MaxLuminance=16000000;
-        cm->MaxFullFrameLuminance=10000000;
-        cm->FormatBitDepths.Rgb=0x06;
-        cm->StandardColorimetryFlags.BT2020YCC=1;
-        cm->StandardColorimetryFlags.BT2020RGB=1;
-        cm->StandardColorimetryFlags.ST2084=1;
-        return STATUS_SUCCESS;
-    }
-#endif
 #endif
     if(q->Type==DXGKQAITYPE_DRIVERCAPS) {
         if(q->OutputDataSize<sizeof(DXGK_DRIVERCAPS))return STATUS_BUFFER_TOO_SMALL;

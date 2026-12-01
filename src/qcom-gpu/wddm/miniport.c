@@ -55,7 +55,7 @@ static NTSTATUS Add(PDEVICE_OBJECT device,PVOID *context) {
     for(ULONG i=0;i<A830_QUEUE_DEPTH;i++)InsertTailList(&a->Free,&a->Jobs[i].Entry);
 #ifdef DADA_UNIFIED_GPU
     a->Brightness=10;a->Dbv=307;a->PanelBrightness=307;
-    a->SdrWhiteLevel=200u;a->ScanoutFormat=D3DDDIFMT_A8R8G8B8;
+    a->ScanoutFormat=D3DDDIFMT_A8R8G8B8;
     *context=a;
 #else
     a->Brightness=47;a->PanelBrightness=A830BacklightLevel(a->Brightness);*context=a;

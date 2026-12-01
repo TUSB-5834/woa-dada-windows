@@ -30,8 +30,6 @@ typedef struct {
     GPU_BO ColorShader,ColorLut;
     ULONG ColorLutGeneration;
 #endif
-    UCHAR *Fp16Lut;
-    ULONG CachedWhiteLevel;
     ULONG StagingIndex;BOOLEAN StagingMapped;
     ULONG ByteOffset;
     ULONGLONG Fence,Address;
@@ -40,96 +38,9 @@ typedef struct {
     COPY_REQUEST Queued,Active;
 } GPU_SCANOUT;
 
-static const USHORT SrgbThreshQ16[255]={
-    10,30,50,70,90,109,129,149,169,189,209,230,252,276,300,
-    326,353,382,411,442,475,508,543,580,618,657,697,739,783,828,
-    874,922,971,1022,1075,1129,1184,1241,1300,1360,1422,1485,1550,1617,1685,
-    1755,1827,1900,1975,2051,2130,2210,2292,2375,2460,2548,2636,2727,2819,2914,
-    3010,3107,3207,3309,3412,3517,3624,3733,3844,3957,4071,4188,4306,4427,4549,
-    4674,4800,4928,5058,5190,5325,5461,5599,5739,5882,6026,6172,6321,6471,6623,
-    6778,6935,7094,7254,7417,7582,7750,7919,8090,8264,8440,8618,8798,8980,9165,
-    9351,9540,9731,9925,10120,10318,10518,10720,10925,11131,11340,11552,11765,11981,12199,
-    12420,12642,12867,13095,13324,13556,13791,14027,14266,14508,14752,14998,15246,15497,15751,
-    16006,16264,16525,16788,17053,17321,17591,17864,18139,18417,18697,18979,19264,19552,19842,
-    20134,20429,20727,21027,21329,21634,21942,22252,22564,22879,23197,23517,23840,24166,24494,
-    24824,25157,25493,25832,26173,26516,26862,27211,27563,27917,28273,28633,28995,29359,29727,
-    30097,30469,30845,31223,31603,31987,32373,32762,33153,33548,33944,34344,34747,35152,35560,
-    35970,36384,36800,37219,37640,38065,38492,38922,39355,39791,40229,40670,41114,41561,42011,
-    42463,42919,43377,43838,44302,44768,45238,45710,46185,46664,47145,47628,48115,48605,49097,
-    49593,50091,50593,51097,51604,52114,52627,53143,53662,54183,54708,55236,55766,56300,56837,
-    57376,57919,58464,59013,59564,60118,60676,61236,61800,62366,62936,63508,64084,64662,65244
-};
-
-static UCHAR LinearQ16ToSrgb(ULONG yQ16) {
-    if(yQ16>=65244u)return 255u;
-    ULONG lo=0,hi=255u;
-    while(lo<hi) {
-        ULONG mid=(lo+hi)>>1;
-        if(yQ16<(ULONG)SrgbThreshQ16[mid])hi=mid;
-        else lo=mid+1u;
-    }
-    return (UCHAR)lo;
-}
-
-static VOID BuildFp16ToSrgbLut(UCHAR *lut,ULONG whiteNits) {
-    if(whiteNits<80u)whiteNits=80u;
-    if(whiteNits>480u)whiteNits=480u;
-    ULONG denomNits=80u+((whiteNits-80u)*3u)/4u;
-    for(ULONG h=0;h<32768u;h++) {
-        ULONG exp=(h>>10)&31u,mant=h&1023u;
-        if(exp==31u){lut[h]=mant?0u:255u;continue;}
-        ULONGLONG linQ16=0;
-        if(!exp)linQ16=mant>>8;
-        else if(exp>=25u)linQ16=0xFFFFFFFFULL;
-        else if(exp>=9u)linQ16=((ULONGLONG)(1024u+mant))<<(exp-9u);
-        else linQ16=((1024u+mant)+(1u<<(8u-exp)))>>(9u-exp);
-        ULONGLONG xQ16=(linQ16*80ULL)/denomNits;
-        ULONG yQ16;
-        if(xQ16<=49152ULL)yQ16=(ULONG)xQ16;
-        else {
-            ULONGLONG d=xQ16-49152ULL;
-            yQ16=49152u+(ULONG)((16384ULL*d)/(d+24576ULL));
-        }
-        lut[h]=LinearQ16ToSrgb(yQ16);
-    }
-}
-
-static VOID ConvertScanoutSurface(A830_ADAPTER *a,GPU_SCANOUT *s,const PUCHAR srcBase,ULONG srcPitch,
+static VOID ConvertScanoutSurface(GPU_SCANOUT *s,const PUCHAR srcBase,ULONG srcPitch,
                                   ULONG format,ULONG width,ULONG height,ULONG dstPitch) {
     PUCHAR dstBase=s->HdrConvert.Cpu;
-    if(format==D3DDDIFMT_A16B16G16R16F) {
-        ULONG white=200u;
-#ifdef DADA_UNIFIED_GPU
-        if(a->SdrWhiteLevel)white=a->SdrWhiteLevel;
-#endif
-        if(s->CachedWhiteLevel!=white){BuildFp16ToSrgbLut(s->Fp16Lut,white);s->CachedWhiteLevel=white;}
-        const UCHAR *lut=s->Fp16Lut;
-        for(ULONG y=0;y<height;y++) {
-            const ULONGLONG *src64=(const ULONGLONG *)(srcBase+(SIZE_T)y*srcPitch);
-            ULONGLONG *dst64=(ULONGLONG *)(dstBase+(SIZE_T)y*dstPitch);
-            ULONG pairs=width>>1;
-            for(ULONG x=0;x<pairs;x++) {
-                ULONGLONG p0=src64[x*2],p1=src64[x*2+1];
-                USHORT r0=(USHORT)p0,g0=(USHORT)(p0>>16),b0=(USHORT)(p0>>32);
-                USHORT r1=(USHORT)p1,g1=(USHORT)(p1>>16),b1=(USHORT)(p1>>32);
-                ULONG c0=(ULONG)((b0&0x8000u)?0u:lut[b0])|
-                         ((ULONG)((g0&0x8000u)?0u:lut[g0])<<8)|
-                         ((ULONG)((r0&0x8000u)?0u:lut[r0])<<16)|0xFF000000u;
-                ULONG c1=(ULONG)((b1&0x8000u)?0u:lut[b1])|
-                         ((ULONG)((g1&0x8000u)?0u:lut[g1])<<8)|
-                         ((ULONG)((r1&0x8000u)?0u:lut[r1])<<16)|0xFF000000u;
-                dst64[x]=(ULONGLONG)c0|((ULONGLONG)c1<<32);
-            }
-            if(width&1u) {
-                ULONGLONG p0=src64[pairs*2];
-                USHORT r0=(USHORT)p0,g0=(USHORT)(p0>>16),b0=(USHORT)(p0>>32);
-                ((PULONG)dst64)[width-1]=(ULONG)((b0&0x8000u)?0u:lut[b0])|
-                    ((ULONG)((g0&0x8000u)?0u:lut[g0])<<8)|
-                    ((ULONG)((r0&0x8000u)?0u:lut[r0])<<16)|0xFF000000u;
-            }
-        }
-        return;
-    }
     for(ULONG y=0;y<height;y++) {
         const ULONG *src32=(const ULONG *)(srcBase+(SIZE_T)y*srcPitch);
         PULONG dst32=(PULONG)(dstBase+(SIZE_T)y*dstPitch);
@@ -284,19 +195,17 @@ NTSTATUS QcomGpuScanoutStart(PVOID context) {
     ULONG hdrBytes=(ULONG)(((SIZE_T)hdrPitch*a->DisplayInfo.Height+PAGE_SIZE-1)&~(SIZE_T)(PAGE_SIZE-1));
     GPU_SCANOUT *s=ExAllocatePool2(POOL_FLAG_NON_PAGED,sizeof(*s),GPU_TAG);
     if(!s)return STATUS_INSUFFICIENT_RESOURCES;
-    s->Fp16Lut=ExAllocatePool2(POOL_FLAG_NON_PAGED,32768u,GPU_TAG);
-    if(!s->Fp16Lut){ExFreePoolWithTag(s,GPU_TAG);return STATUS_INSUFFICIENT_RESOURCES;}
     s->ByteOffset=offset;s->Frame.Size=bytes;s->Frame.Physical=physical-offset;
     /* Construct only a PFN descriptor. These firmware pages are borrowed:
        never map them a second time and never pass this BO to GpuFree. */
     s->Frame.Mdl=IoAllocateMdl(NULL,bytes,FALSE,FALSE,NULL);
-    if(!s->Frame.Mdl){ExFreePoolWithTag(s->Fp16Lut,GPU_TAG);ExFreePoolWithTag(s,GPU_TAG);return STATUS_INSUFFICIENT_RESOURCES;}
+    if(!s->Frame.Mdl){ExFreePoolWithTag(s,GPU_TAG);return STATUS_INSUFFICIENT_RESOURCES;}
     s->Frame.Mdl->MdlFlags|=MDL_PAGES_LOCKED;
     PPFN_NUMBER pages=MmGetMdlPfnArray(s->Frame.Mdl);
     for(ULONG i=0;i<bytes/PAGE_SIZE;i++)pages[i]=(PFN_NUMBER)((physical-offset)/PAGE_SIZE+i);
     if(A830ScanoutStagingReady(a)) {
         if(!NT_SUCCESS(A830ScanoutStaging(a,0,s->Staging)) || !NT_SUCCESS(A830ScanoutStaging(a,1,s->Staging+1))) {
-            IoFreeMdl(s->Frame.Mdl);ExFreePoolWithTag(s->Fp16Lut,GPU_TAG);ExFreePoolWithTag(s,GPU_TAG);return STATUS_DEVICE_NOT_READY;
+            IoFreeMdl(s->Frame.Mdl);ExFreePoolWithTag(s,GPU_TAG);return STATUS_DEVICE_NOT_READY;
         }
         s->StagingMapped=TRUE;
     }
@@ -339,11 +248,6 @@ NTSTATUS QcomGpuScanoutIssue(PVOID context,ULONGLONG source,ULONG sourceBytes,UL
     ULONG activeFormat=(s->Active.Valid && s->Active.Source==source)?s->Active.Format:D3DDDIFMT_A8R8G8B8;
 #ifdef DADA_UNIFIED_GPU
     if(!activeFormat)activeFormat=a->ScanoutFormat?a->ScanoutFormat:D3DDDIFMT_A8R8G8B8;
-    BOOLEAN wantHdr=(activeFormat==D3DDDIFMT_A16B16G16R16F);
-    if(wantHdr!=a->HdrActive) {
-        a->HdrActive=wantHdr;
-        InterlockedExchange(&a->PanelSyncPending,1);
-    }
     DADA_COLOR_CONFIG *cfg=a->ColorConfig;
     ULONG userColorFlags=cfg?(cfg->Flags&(DADA_COLOR_FLAG_LUT3D|DADA_COLOR_FLAG_IGC|DADA_COLOR_FLAG_MATRIX)):0u;
     if(cfg && s->ColorLut.Cpu && (InterlockedExchange(&a->ColorDirty,0) || s->ColorLutGeneration!=a->ColorAppliedGeneration)) {
@@ -383,33 +287,16 @@ NTSTATUS QcomGpuScanoutIssue(PVOID context,ULONGLONG source,ULONG sourceBytes,UL
         pass.Height=a->DisplayInfo.Height;
         pass.SrcPitchBytes=pitch;
         pass.DstPitchBytes=destinationPitch;
-        if(activeFormat==D3DDDIFMT_A16B16G16R16F)pass.Format=1u;
-        else if(activeFormat==D3DDDIFMT_A2B10G10R10)pass.Format=2u;
+        if(activeFormat==D3DDDIFMT_A2B10G10R10)pass.Format=2u;
         else if(activeFormat==D3DDDIFMT_A2R10G10B10)pass.Format=3u;
         else if(activeFormat==D3DDDIFMT_A8B8G8R8)pass.Format=4u;
         else pass.Format=0u;
-        if(pass.Format==1u) {
-            /* Native Windows HDR: exact scRGB -> Xiaomi 15 native panel D65 + peak tonemap + Bayer dither */
-            ULONG effPeak=a->EffectivePeakNits?a->EffectivePeakNits:1000u;
-            ULONG minHeadroom=(a->SdrWhiteLevel?a->SdrWhiteLevel:200u)+120u;
-            if(effPeak<minHeadroom)effPeak=minHeadroom;
-            if(effPeak<400u)effPeak=400u;
-            pass.InvPeakBits=DadaRationalToFloatBits(80u,effPeak);
-            pass.KneeBits=(cfg && cfg->HdrMatrix[7])?cfg->HdrMatrix[7]:0x3f3851ecu; /* 0.72f */
-            pass.Flags=cfg?(cfg->Flags&DADA_COLOR_FLAG_DITHER):DADA_COLOR_FLAG_DITHER;
-            if(cfg)RtlCopyMemory(pass.Matrix,cfg->HdrMatrix,sizeof(pass.Matrix));
-            else {
-                DADA_COLOR_CONFIG defCfg;DadaColorInitDefault(&defCfg);
-                RtlCopyMemory(pass.Matrix,defCfg.HdrMatrix,sizeof(pass.Matrix));
-            }
-        } else {
-            /* SDR Display Color Style & Video Toolbox pipeline */
-            pass.InvPeakBits=0x3f800000u;
-            pass.KneeBits=0x3f800000u;
-            pass.Flags=cfg?(cfg->Flags&(DADA_COLOR_FLAG_LUT3D|DADA_COLOR_FLAG_IGC|DADA_COLOR_FLAG_MATRIX|DADA_COLOR_FLAG_DITHER)):0u;
-            if(cfg)RtlCopyMemory(pass.Matrix,cfg->SdrMatrix,sizeof(pass.Matrix));
-            else { pass.Matrix[0]=0x3f800000u;pass.Matrix[5]=0x3f800000u;pass.Matrix[10]=0x3f800000u; }
-        }
+        /* SDR Display Color Style & Video Toolbox pipeline */
+        pass.InvPeakBits=0x3f800000u;
+        pass.KneeBits=0x3f800000u;
+        pass.Flags=cfg?(cfg->Flags&(DADA_COLOR_FLAG_LUT3D|DADA_COLOR_FLAG_IGC|DADA_COLOR_FLAG_MATRIX|DADA_COLOR_FLAG_DITHER)):0u;
+        if(cfg)RtlCopyMemory(pass.Matrix,cfg->SdrMatrix,sizeof(pass.Matrix));
+        else { pass.Matrix[0]=0x3f800000u;pass.Matrix[5]=0x3f800000u;pass.Matrix[10]=0x3f800000u; }
         ULONG count=A830BuildGpuColorPass((unsigned *)s->Commands.Cpu,s->Commands.Size/4,&pass);
         if(!count)return STATUS_INVALID_PARAMETER;
         KeMemoryBarrier();
@@ -432,7 +319,7 @@ NTSTATUS QcomGpuScanoutIssue(PVOID context,ULONGLONG source,ULONG sourceBytes,UL
            pitch<a->DisplayInfo.Width*bpp ||
            (SIZE_T)pitch*(a->DisplayInfo.Height-1)+(SIZE_T)a->DisplayInfo.Width*bpp>sourceBytes)
             return STATUS_INVALID_PARAMETER;
-        ConvertScanoutSurface(a,s,s->Active.Cpu,pitch,activeFormat,
+        ConvertScanoutSurface(s,s->Active.Cpu,pitch,activeFormat,
                               a->DisplayInfo.Width,a->DisplayInfo.Height,hdrPitch);
         KeMemoryBarrier();
         source=s->HdrConvert.Address;
@@ -524,7 +411,6 @@ NTSTATUS QcomGpuScanoutStop(PVOID context) {
     GpuFree(&s->ColorLut);
 #endif
     if(s->Frame.Mdl)IoFreeMdl(s->Frame.Mdl);
-    if(s->Fp16Lut)ExFreePoolWithTag(s->Fp16Lut,GPU_TAG);
     KIRQL old;KeAcquireSpinLock(&a->QueueLock,&old);a->GpuScanout=NULL;KeReleaseSpinLock(&a->QueueLock,old);
     ExFreePoolWithTag(s,GPU_TAG);return STATUS_SUCCESS;
 }

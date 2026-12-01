@@ -48,8 +48,8 @@ NTSTATUS A830DisplayStart(A830_ADAPTER *a) {
     a->EnableDpuDirectScanout=QueryDadaDword(L"EnableDpuDirectScanout",0)==1;
     a->DisableGpuColorCompute=QueryDadaDword(L"DisableGpuColorCompute",0)==1;
     a->RefreshRate=120u;a->RefreshSynced=FALSE;a->PanelReady=FALSE;
-    a->Dbv=307u;a->Brightness=10u;a->SdrWhiteLevel=200u;a->ScanoutFormat=D3DDDIFMT_A8R8G8B8;
-    a->HdrActive=FALSE;a->HbmActive=FALSE;a->DcDimmingActive=FALSE;a->EffectivePeakNits=600u;
+    a->Dbv=307u;a->Brightness=10u;a->ScanoutFormat=D3DDDIFMT_A8R8G8B8;
+    a->HbmActive=FALSE;a->DcDimmingActive=FALSE;a->EffectivePeakNits=600u;
     A830ColorInit(a);
     InterlockedExchange(&a->ConnectionReported,0);
     InterlockedExchange(&a->ConnectionPending,1);
@@ -132,7 +132,6 @@ static NTSTATUS SourceModes(A830_ADAPTER *a,D3DKMDT_HVIDPN h,const DXGK_VIDPN_IN
     static const D3DDDIFORMAT formats[]={
         D3DDDIFMT_A8R8G8B8,
         D3DDDIFMT_X8R8G8B8,
-        D3DDDIFMT_A16B16G16R16F,
         D3DDDIFMT_A2B10G10R10,
         D3DDDIFMT_A8B8G8R8
     };
@@ -318,11 +317,6 @@ static NTSTATUS APIENTRY Commit(HANDLE adapter,const DXGKARG_COMMITVIDPN *p) {
         a->ScanoutFormat=committedFormat;
         a->ScanoutPitch=committedStride;
         a->Visible=TRUE;
-        BOOLEAN wantHdr=(committedFormat==D3DDDIFMT_A16B16G16R16F);
-        if(wantHdr!=a->HdrActive) {
-            a->HdrActive=wantHdr;
-            InterlockedExchange(&a->PanelSyncPending,1);
-        }
         A830WakeDisplay(a);
     }
 #endif
@@ -605,16 +599,6 @@ static NTSTATUS APIENTRY SetTimingsFromVidPn(HANDLE adapter,DXGKARG_SETTIMINGSFR
     A830WakeDisplay(a);
     return STATUS_SUCCESS;
 }
-static NTSTATUS APIENTRY AdjustedColorimetry2(HANDLE adapter,PDXGKARG_SETTARGETADJUSTEDCOLORIMETRY2 p) {
-    A830_ADAPTER *a=adapter;
-    if(!p || p->TargetId)return STATUS_INVALID_PARAMETER;
-    ULONG white=p->SdrWhiteLevel?p->SdrWhiteLevel:200u;
-    if(white<80u)white=80u;
-    if(white>480u)white=480u;
-    InterlockedExchange((volatile LONG *)&a->SdrWhiteLevel,(LONG)white);
-    A830WakeDisplay(a);
-    return STATUS_SUCCESS;
-}
 #ifndef STATUS_ALREADY_COMPLETE
 #define STATUS_ALREADY_COMPLETE ((NTSTATUS)0x000000FFL)
 #endif
@@ -695,11 +679,4 @@ VOID A830DisplayDdi(DRIVER_INITIALIZATION_DATA *d) {
     d->DxgkDdiUpdateActiveVidPnPresentPath=Update;d->DxgkDdiRecommendMonitorModes=MonitorModes;
     d->DxgkDdiQueryVidPnHWCapability=HardwareCaps;d->DxgkDdiStopDeviceAndReleasePostDisplayOwnership=StopOwnership;
     d->DxgkDdiSystemDisplayEnable=SystemEnable;d->DxgkDdiSystemDisplayWrite=SystemWrite;
-#ifdef DADA_UNIFIED_GPU
-    /* Keep WDDM 2.9 (0xE003) on CommitVidPn + QueryChildStatus: registering the
-       partial WDDM 2.2 SetTimingsFromVidPn/DisplayDetectControl/QueryConnectionChange
-       subset without companion SetTargetGamma/GetPostCompositionCaps DDIs causes
-       Windows 11 26300 dxgkrnl to reject the target path (QDC_ALL_PATHS = 0). */
-    d->DxgkDdiSetTargetAdjustedColorimetry2=AdjustedColorimetry2;
-#endif
 }

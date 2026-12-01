@@ -128,30 +128,9 @@ static NTSTATUS Get(PVOID context,PUCHAR brightness) {
 }
 static ULONG A830ComputeTargetDbv(const A830_ADAPTER *a,UCHAR brightness,BOOLEAN *allowHbm,ULONG *peakNitsOut) {
     ULONG sdrDbv=DadaBacklightDbv(brightness);
-    ULONG flags=a->ColorConfig?a->ColorConfig->Flags:(DADA_COLOR_FLAG_DITHER|DADA_COLOR_FLAG_HDR_HBM);
+    ULONG flags=a->ColorConfig?a->ColorConfig->Flags:DADA_COLOR_FLAG_DITHER;
     *allowHbm=FALSE;
-    if(a->HdrActive && (flags&DADA_COLOR_FLAG_HDR_HBM)) {
-        ULONG maxNits=a->ColorConfig?a->ColorConfig->HdrMaxNits:1600u;
-        if(maxNits<600u)maxNits=600u;
-        if(maxNits>1600u)maxNits=1600u;
-        ULONG ceilingDbv=2731u+((6143u-2731u)*(maxNits-600u)+500u)/1000u;
-        ULONG dbv;
-        if(brightness<25u) {
-            dbv=(sdrDbv*ceilingDbv+1365u)/2731u;
-            if(dbv<sdrDbv)dbv=sdrDbv;
-        } else {
-            dbv=2731u+((ceilingDbv-2731u)*(ULONG)brightness+50u)/100u;
-        }
-        if(dbv>6143u)dbv=6143u;
-        if(dbv<25u)dbv=25u;
-        *allowHbm=(dbv>2731u);
-        if(peakNitsOut) {
-            if(dbv<=2731u)*peakNitsOut=max(100u,(600u*dbv)/2731u);
-            else *peakNitsOut=600u+((dbv-2731u)*1000u+(6143u-2731u)/2u)/(6143u-2731u);
-        }
-        return dbv;
-    }
-    if(!a->HdrActive && (flags&DADA_COLOR_FLAG_VIDEO_HBM) && a->ColorConfig && a->ColorConfig->VideoBoostPct) {
+    if((flags&DADA_COLOR_FLAG_VIDEO_HBM) && a->ColorConfig && a->ColorConfig->VideoBoostPct) {
         ULONG pct=min(a->ColorConfig->VideoBoostPct,100u);
         ULONG extra=((5200u-2731u)*pct+50u)/100u;
         ULONG dbv=sdrDbv+extra;
@@ -242,9 +221,9 @@ static VOID WriteColorStatusFile(A830_ADAPTER *a) {
     st.Magic=DADA_STATUS_MAGIC;
     st.Version=DADA_COLOR_VERSION;
     st.AppliedGeneration=a->ColorAppliedGeneration;
-    st.HdrActive=a->HdrActive?1u:0u;
+    st.Reserved0=0u;
     st.ScanoutFormat=a->ScanoutFormat;
-    st.SdrWhiteLevel=a->SdrWhiteLevel;
+    st.Reserved1=80u;
     st.BrightnessPct=a->Brightness;
     st.PanelDbv=a->Dbv;
     st.HbmActive=a->HbmActive?1u:0u;
@@ -317,8 +296,6 @@ VOID A830ColorPoll(A830_ADAPTER *a,BOOLEAN force) {
                 status=ZwReadFile(file,NULL,NULL,NULL,&iosb,tmp,sizeof(*tmp),&off,NULL);
                 if(NT_SUCCESS(status) && iosb.Information==sizeof(*tmp) &&
                    tmp->Magic==DADA_COLOR_MAGIC && tmp->Version==DADA_COLOR_VERSION) {
-                    if(tmp->HdrMaxNits<600u)tmp->HdrMaxNits=600u;
-                    if(tmp->HdrMaxNits>1600u)tmp->HdrMaxNits=1600u;
                     if(tmp->VideoBoostPct>100u)tmp->VideoBoostPct=100u;
                     RtlCopyMemory(a->ColorConfig,tmp,sizeof(*tmp));
                     KeMemoryBarrier();
