@@ -119,9 +119,14 @@ NTSTATUS A830AdapterMpssQuiesce(A830_ADAPTER *a,BOOLEAN quiesce,PULONG ackOut) {
             return STATUS_SUCCESS;
         }
         if(ackOut)*ackOut=1u;
-        if(mode!=5u && mode!=7u) {
-            KeClearEvent(&a->QuiescedEvent);KeClearEvent(&a->ResumeEvent);
-            InterlockedExchange(&a->Quiescing,1);
+        if(mode==10u) {
+            InterlockedExchange(&a->Quiescing,10);
+            KeSetEvent(&a->Wake,IO_NO_INCREMENT,FALSE);
+        } else if(mode!=5u && mode!=7u) {
+            LONG workerMode=(mode==8u || mode==9u || mode==11u)?(LONG)mode:1;
+            KeClearEvent(&a->QuiescedEvent);
+            if(workerMode==1)KeClearEvent(&a->ResumeEvent);
+            InterlockedExchange(&a->Quiescing,workerMode);
             { KIRQL old; KeAcquireSpinLock(&a->QueueLock,&old); KeReleaseSpinLock(&a->QueueLock,old); }
             KeSetEvent(&a->Wake,IO_NO_INCREMENT,FALSE);
             LARGE_INTEGER timeout;timeout.QuadPart=-50000000LL;
@@ -135,10 +140,10 @@ NTSTATUS A830AdapterMpssQuiesce(A830_ADAPTER *a,BOOLEAN quiesce,PULONG ackOut) {
             }
         }
         if(ackOut)*ackOut=2u;
-        if(a->BridgeAttached)A830BridgeQuiesceBegin(a,mode);
-        else if(mode==0u)GpuSuspend(&a->Hardware);
-        else if(mode==2u)GpuSuspendKeepPower(&a->Hardware);
-        else if(mode==3u)GpuSuspendSlumberOnly(&a->Hardware);
+        if(a->BridgeAttached && (mode<=7u || mode==11u))A830BridgeQuiesceBegin(a,mode);
+        else if(!a->BridgeAttached && mode==0u)GpuSuspend(&a->Hardware);
+        else if(!a->BridgeAttached && mode==2u)GpuSuspendKeepPower(&a->Hardware);
+        else if(!a->BridgeAttached && mode==3u)GpuSuspendSlumberOnly(&a->Hardware);
         a->QuiesceActive=TRUE;
         if(ackOut)*ackOut=mode?(0x10u|mode):3u;
         return STATUS_SUCCESS;
@@ -147,7 +152,7 @@ NTSTATUS A830AdapterMpssQuiesce(A830_ADAPTER *a,BOOLEAN quiesce,PULONG ackOut) {
     if(!a->QuiesceActive){if(ackOut)*ackOut=0xE5u;return STATUS_SUCCESS;}
     ULONG mode=a->QuiesceMode;
     BOOLEAN hwStopped=(mode==0u || mode==2u || mode==3u);
-    NTSTATUS st=a->BridgeAttached?A830BridgeQuiesceEnd(a,mode):(hwStopped?GpuResume(&a->Hardware):STATUS_SUCCESS);
+    NTSTATUS st=(a->BridgeAttached && (mode<=7u || mode==11u))?A830BridgeQuiesceEnd(a,mode):(hwStopped?GpuResume(&a->Hardware):STATUS_SUCCESS);
 #ifndef DADA_RENDER_ONLY
     if(!a->BridgeAttached && hwStopped && NT_SUCCESS(st))QcomGpuScanoutAfterQuiesce(a);
 #endif

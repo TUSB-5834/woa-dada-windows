@@ -256,12 +256,12 @@ VOID A830BridgeStopHardware(A830_ADAPTER *a) {
 }
 VOID A830BridgeQuiesceBegin(A830_ADAPTER *a,ULONG mode) {
     KeWaitForSingleObject(&Bridge.Lock,Executive,KernelMode,FALSE,NULL);
-    if(mode!=5u && mode!=6u) {
+    if(mode!=5u && mode!=6u && mode!=11u) {
         InterlockedExchange(&Bridge.Quiescing,1);
         KeClearEvent(&Bridge.QuiesceDone);
     }
     if(Bridge.Adapter==a && Bridge.Hardware==&a->Hardware) {
-        if(mode!=6u && mode!=7u)PauseClock(&Bridge);
+        if(mode!=6u && mode!=7u && mode!=11u)PauseClock(&Bridge);
         if(mode!=5u && mode!=7u && a->Hardware.Online)GpuWait(&a->Hardware,a->Hardware.Submitted,10000000);
         if(mode==0u || mode==2u || mode==3u) {
             for(PLIST_ENTRY e=Bridge.Clients.Flink;e!=&Bridge.Clients;e=e->Flink)
@@ -290,9 +290,9 @@ NTSTATUS A830BridgeQuiesceEnd(A830_ADAPTER *a,ULONG mode) {
         } else {
             status=STATUS_SUCCESS;
         }
-        if(mode!=6u && mode!=7u)ResumeClock(&Bridge);
+        if(mode!=6u && mode!=7u && mode!=11u)ResumeClock(&Bridge);
     }
-    if(mode!=5u && mode!=6u) {
+    if(mode!=5u && mode!=6u && mode!=11u) {
         InterlockedExchange(&Bridge.Quiescing,0);
         KeSetEvent(&Bridge.QuiesceDone,IO_NO_INCREMENT,FALSE);
     }

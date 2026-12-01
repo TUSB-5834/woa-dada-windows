@@ -256,7 +256,7 @@ static PLARGE_INTEGER WorkerTimeout(A830_ADAPTER *a,BOOLEAN dpu,ULONGLONG now,UL
         pending=a->IrqRead!=a->IrqWrite || !IsListEmpty(&a->Pending) || !IsListEmpty(&a->Inflight) || a->PreemptPending || a->CpuBarriers;
         KeReleaseSpinLock(&a->QueueLock,old);
     }
-    if(a->Quiescing) {
+    if(a->Quiescing==1) {
         timeout->QuadPart=-10000;return timeout;
     }
     if(a->VsyncEnabled && !dpu) {
@@ -339,7 +339,9 @@ NTSTATUS APIENTRY A830Submit(HANDLE adapter,const DXGKARG_SUBMITCOMMAND *p) {
     if(!HardwareJob(&job->Dma))InterlockedIncrement(&a->CpuBarriers);
     KIRQL old;KeAcquireSpinLock(&a->QueueLock,&old);
     NTSTATUS issued=STATUS_DEVICE_BUSY;
-    if(!a->Stopping && !a->Failed && !a->Quiescing && (job->Dma.Prepared || job->Dma.Operation==7) && !a->CpuBarriers && !a->WorkerBusy && IsListEmpty(&a->Pending))
+    LONG qMode=a->Quiescing;
+    BOOLEAN blockSubmit=(qMode!=0 && qMode!=8 && qMode!=10);
+    if(!a->Stopping && !a->Failed && !blockSubmit && (job->Dma.Prepared || job->Dma.Operation==7) && !a->CpuBarriers && !a->WorkerBusy && IsListEmpty(&a->Pending))
         issued=IssueJob(a,job);
     if(NT_SUCCESS(issued))InsertTailList(&a->Inflight,&job->Entry);
     else InsertTailList(&a->Pending,&job->Entry);
@@ -515,7 +517,8 @@ VOID A830Worker(PVOID context) {
 #endif
         PollCompletion(a);
         A830Retire(a);
-        if(a->Quiescing && !a->Stopping && !a->Failed) {
+        LONG q=a->Quiescing;
+        if(q==1 && !a->Stopping && !a->Failed) {
             BOOLEAN busy=!IsListEmpty(&a->Inflight) || (a->IrqRead!=a->IrqWrite);
 #ifndef DADA_RENDER_ONLY
             if(QcomGpuScanoutRetirePending(a))busy=TRUE;
@@ -526,13 +529,21 @@ VOID A830Worker(PVOID context) {
             }
             continue;
         }
+        if((q==8 || q==9 || q==11) && !a->Stopping && !a->Failed) {
+            BOOLEAN busy=FALSE;
+            if((q==9 || q==11) && (!IsListEmpty(&a->Inflight) || (a->IrqRead!=a->IrqWrite)))busy=TRUE;
+#ifndef DADA_RENDER_ONLY
+            if((q==8 || q==11) && QcomGpuScanoutRetirePending(a))busy=TRUE;
+#endif
+            if(!busy)KeSetEvent(&a->QuiescedEvent,IO_NO_INCREMENT,FALSE);
+        }
 #ifndef DADA_RENDER_ONLY
         A830DpuWork(a);
 #endif
 #ifdef DADA_UNIFIED_GPU
-        A830ColorPoll(a,FALSE);
+        if(q!=10)A830ColorPoll(a,FALSE);
 #endif
-        A830BridgeCollectShared();
+        if(q!=10)A830BridgeCollectShared();
         if(a->Stopping)break;
         LONG64 fault=InterlockedExchange64(&a->FaultFence,0);
         if(fault) {
@@ -559,7 +570,7 @@ VOID A830Worker(PVOID context) {
 
 
         }
-        if(tick && a->ScanoutPitch) {
+        if(q!=10 && tick && a->ScanoutPitch) {
             BOOLEAN result=FALSE;
             NTSTATUS status=a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle,NotifyVsync,a,0,&result);
             if(!NT_SUCCESS(status))InterlockedExchange(&a->Failed,status);
@@ -569,9 +580,12 @@ VOID A830Worker(PVOID context) {
         { KIRQL qOld; KeAcquireSpinLock(&a->QueueLock,&qOld); KeReleaseSpinLock(&a->QueueLock,qOld); }
         for(;;) {
             if(a->Failed || a->Stopping)break;
+            q=a->Quiescing;
+            if(q==1)break;
 #ifndef DADA_RENDER_ONLY
-            if(QcomGpuScanoutEnabled(a) && QcomGpuScanoutPump(a))break;
+            if(q!=8 && q!=11 && QcomGpuScanoutEnabled(a) && QcomGpuScanoutPump(a))break;
 #endif
+            if(q==9)break;
             if(a->PreemptPending && !IsListEmpty(&a->Inflight))break;
             ULONG node,preemption;
             while(TakePreemption(a,&node,&preemption)) {
@@ -583,6 +597,7 @@ VOID A830Worker(PVOID context) {
             A830_JOB *job=A830TakePending(a);if(!job)break;
             PLIST_ENTRY entry=&job->Entry;
             if(a->Failed || a->Stopping){ExInterlockedInsertHeadList(&a->Pending,entry,&a->QueueLock);break;}
+            if(q==11 && HardwareJob(&job->Dma)){ExInterlockedInsertHeadList(&a->Pending,entry,&a->QueueLock);break;}
             /* CPU paging/Blt jobs form a global ordering barrier. Never run
                them before earlier GPU work, and never issue later work across one. */
             BOOLEAN gpuBusy=!IsListEmpty(&a->Inflight);
