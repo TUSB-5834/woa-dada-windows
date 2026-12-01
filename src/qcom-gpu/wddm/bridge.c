@@ -256,12 +256,14 @@ VOID A830BridgeStopHardware(A830_ADAPTER *a) {
 }
 VOID A830BridgeQuiesceBegin(A830_ADAPTER *a,ULONG mode) {
     KeWaitForSingleObject(&Bridge.Lock,Executive,KernelMode,FALSE,NULL);
-    InterlockedExchange(&Bridge.Quiescing,1);
-    KeClearEvent(&Bridge.QuiesceDone);
+    if(mode!=5u && mode!=6u) {
+        InterlockedExchange(&Bridge.Quiescing,1);
+        KeClearEvent(&Bridge.QuiesceDone);
+    }
     if(Bridge.Adapter==a && Bridge.Hardware==&a->Hardware) {
-        PauseClock(&Bridge);
-        if(a->Hardware.Online)GpuWait(&a->Hardware,a->Hardware.Submitted,10000000);
-        if(mode!=1u) {
+        if(mode!=6u && mode!=7u)PauseClock(&Bridge);
+        if(mode!=5u && mode!=7u && a->Hardware.Online)GpuWait(&a->Hardware,a->Hardware.Submitted,10000000);
+        if(mode==0u || mode==2u || mode==3u) {
             for(PLIST_ENTRY e=Bridge.Clients.Flink;e!=&Bridge.Clients;e=e->Flink)
                 CONTAINING_RECORD(e,A830_CLIENT,Entry)->Deferred.Fence=0;
             for(PLIST_ENTRY e=Bridge.Shared.Flink;e!=&Bridge.Shared;e=e->Flink)
@@ -277,9 +279,7 @@ NTSTATUS A830BridgeQuiesceEnd(A830_ADAPTER *a,ULONG mode) {
     KeWaitForSingleObject(&Bridge.Lock,Executive,KernelMode,FALSE,NULL);
     NTSTATUS status=STATUS_DEVICE_NOT_READY;
     if(Bridge.Adapter==a && Bridge.Hardware==&a->Hardware) {
-        if(mode==1u || mode==4u) {
-            status=STATUS_SUCCESS;
-        } else {
+        if(mode==0u || mode==2u || mode==3u) {
             status=GpuResume(&a->Hardware);
             if(NT_SUCCESS(status)) {
                 LoadPowerPolicy(&a->Hardware);
@@ -287,11 +287,15 @@ NTSTATUS A830BridgeQuiesceEnd(A830_ADAPTER *a,ULONG mode) {
                 QcomGpuScanoutAfterQuiesce(a);
 #endif
             }
+        } else {
+            status=STATUS_SUCCESS;
         }
-        ResumeClock(&Bridge);
+        if(mode!=6u && mode!=7u)ResumeClock(&Bridge);
     }
-    InterlockedExchange(&Bridge.Quiescing,0);
-    KeSetEvent(&Bridge.QuiesceDone,IO_NO_INCREMENT,FALSE);
+    if(mode!=5u && mode!=6u) {
+        InterlockedExchange(&Bridge.Quiescing,0);
+        KeSetEvent(&Bridge.QuiesceDone,IO_NO_INCREMENT,FALSE);
+    }
     KeReleaseMutex(&Bridge.Lock,FALSE);
     return status;
 }

@@ -119,18 +119,20 @@ NTSTATUS A830AdapterMpssQuiesce(A830_ADAPTER *a,BOOLEAN quiesce,PULONG ackOut) {
             return STATUS_SUCCESS;
         }
         if(ackOut)*ackOut=1u;
-        KeClearEvent(&a->QuiescedEvent);KeClearEvent(&a->ResumeEvent);
-        InterlockedExchange(&a->Quiescing,1);
-        { KIRQL old; KeAcquireSpinLock(&a->QueueLock,&old); KeReleaseSpinLock(&a->QueueLock,old); }
-        KeSetEvent(&a->Wake,IO_NO_INCREMENT,FALSE);
-        LARGE_INTEGER timeout;timeout.QuadPart=-50000000LL;
-        if(KeWaitForSingleObject(&a->QuiescedEvent,Executive,KernelMode,FALSE,&timeout)!=STATUS_SUCCESS) {
-            InterlockedExchange(&a->Quiescing,0);
-            KeSetEvent(&a->ResumeEvent,IO_NO_INCREMENT,FALSE);
+        if(mode!=5u && mode!=7u) {
+            KeClearEvent(&a->QuiescedEvent);KeClearEvent(&a->ResumeEvent);
+            InterlockedExchange(&a->Quiescing,1);
+            { KIRQL old; KeAcquireSpinLock(&a->QueueLock,&old); KeReleaseSpinLock(&a->QueueLock,old); }
             KeSetEvent(&a->Wake,IO_NO_INCREMENT,FALSE);
-            KeSetEvent(&a->QuiesceLock,IO_NO_INCREMENT,FALSE);
-            if(ackOut)*ackOut=0xE2u;
-            return STATUS_IO_TIMEOUT;
+            LARGE_INTEGER timeout;timeout.QuadPart=-50000000LL;
+            if(KeWaitForSingleObject(&a->QuiescedEvent,Executive,KernelMode,FALSE,&timeout)!=STATUS_SUCCESS) {
+                InterlockedExchange(&a->Quiescing,0);
+                KeSetEvent(&a->ResumeEvent,IO_NO_INCREMENT,FALSE);
+                KeSetEvent(&a->Wake,IO_NO_INCREMENT,FALSE);
+                KeSetEvent(&a->QuiesceLock,IO_NO_INCREMENT,FALSE);
+                if(ackOut)*ackOut=0xE2u;
+                return STATUS_IO_TIMEOUT;
+            }
         }
         if(ackOut)*ackOut=2u;
         if(a->BridgeAttached)A830BridgeQuiesceBegin(a,mode);
@@ -144,15 +146,18 @@ NTSTATUS A830AdapterMpssQuiesce(A830_ADAPTER *a,BOOLEAN quiesce,PULONG ackOut) {
     if(a->QuiesceMode==4u){if(ackOut)*ackOut=0x24u;return STATUS_SUCCESS;}
     if(!a->QuiesceActive){if(ackOut)*ackOut=0xE5u;return STATUS_SUCCESS;}
     ULONG mode=a->QuiesceMode;
-    NTSTATUS st=a->BridgeAttached?A830BridgeQuiesceEnd(a,mode):((mode==1u || mode==4u)?STATUS_SUCCESS:GpuResume(&a->Hardware));
+    BOOLEAN hwStopped=(mode==0u || mode==2u || mode==3u);
+    NTSTATUS st=a->BridgeAttached?A830BridgeQuiesceEnd(a,mode):(hwStopped?GpuResume(&a->Hardware):STATUS_SUCCESS);
 #ifndef DADA_RENDER_ONLY
-    if(!a->BridgeAttached && mode!=1u && NT_SUCCESS(st))QcomGpuScanoutAfterQuiesce(a);
+    if(!a->BridgeAttached && hwStopped && NT_SUCCESS(st))QcomGpuScanoutAfterQuiesce(a);
 #endif
     if(!NT_SUCCESS(st))InterlockedExchange(&a->Failed,st);
     a->QuiesceActive=FALSE;
-    InterlockedExchange(&a->Quiescing,0);
-    KeSetEvent(&a->ResumeEvent,IO_NO_INCREMENT,FALSE);
-    KeSetEvent(&a->Wake,IO_NO_INCREMENT,FALSE);
+    if(mode!=5u && mode!=7u) {
+        InterlockedExchange(&a->Quiescing,0);
+        KeSetEvent(&a->ResumeEvent,IO_NO_INCREMENT,FALSE);
+        KeSetEvent(&a->Wake,IO_NO_INCREMENT,FALSE);
+    }
     KeSetEvent(&a->QuiesceLock,IO_NO_INCREMENT,FALSE);
     if(ackOut)*ackOut=NT_SUCCESS(st)?(mode?(0x20u|mode):4u):0xE3u;
     return st;
