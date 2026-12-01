@@ -157,7 +157,6 @@ NTSTATUS GpuPower(GPU *g,BOOLEAN enable) {
     }
     KeMemoryBarrier();
     KeStallExecutionProcessor(100);
-    if(g->BisectMaxStage==7u)return STATUS_SUCCESS;
     ULONGLONG registers[8]={0xC2002801,1,9};
     GpuSmc(registers);
     return registers[0] || registers[1]?STATUS_DEVICE_HARDWARE_ERROR:STATUS_SUCCESS;

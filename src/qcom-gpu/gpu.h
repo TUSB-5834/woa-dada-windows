@@ -29,7 +29,6 @@ typedef struct {
     ULONG PerfKhz[GPU_PERF_LEVELS],PerfBw[GPU_PERF_LEVELS];
     ULONGLONG PerfLast,BusyLast;
     ULONG CoolingBand,DownSamples;
-    ULONG BisectMaxStage;
     BOOLEAN LastContextValid;
     ULONGLONG LastContextCookie;
     ULONGLONG LastRoot;
@@ -53,6 +52,7 @@ NTSTATUS GpuMapRange(GPU *gpu,ULONG vm,ULONGLONG address,ULONGLONG size,GPU_BO *
 NTSTATUS GpuFlushMappings(GPU *gpu,ULONG vm);
 NTSTATUS GpuMmuStart(GPU *gpu);
 VOID GpuMmuStop(GPU *gpu);
+VOID GpuMmuStopEx(GPU *gpu,BOOLEAN keepTables);
 NTSTATUS GpuPower(GPU *gpu,BOOLEAN enable);
 NTSTATUS GpuDb(GPU *gpu,PCSTR name,PULONG address,PULONG auxiliary,PULONG length);
 NTSTATUS GpuArc(GPU *gpu,PCSTR primary,PCSTR secondary,ULONG level,PULONG vote);
@@ -66,6 +66,8 @@ extern PDRIVER_OBJECT DadaGpuDriverObject;
 NTSTATUS GpuFirmware(PCWSTR name,PUCHAR *data,PULONG size);
 NTSTATUS GpuStart(GPU *gpu);
 VOID GpuStop(GPU *gpu);
+VOID GpuSuspend(GPU *gpu);
+NTSTATUS GpuResume(GPU *gpu);
 NTSTATUS GpuSubmit(GPU *gpu,GPU_BO *bo,ULONG offset,ULONG words);
 NTSTATUS GpuSubmitBatch(GPU *gpu,const GPU_COMMAND *entries,ULONG count);
 NTSTATUS GpuSubmitContextBatch(GPU *gpu,const GPU_COMMAND *entries,ULONG count,ULONGLONG cookie);

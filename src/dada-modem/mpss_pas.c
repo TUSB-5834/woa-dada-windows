@@ -1084,6 +1084,18 @@ out:
     return st;
 }
 
+static VOID DadaNotifyGpuQuiesce(BOOLEAN quiesce) {
+    UNICODE_STRING name;
+    RtlInitUnicodeString(&name, DADA_GPU_MPSS_QUIESCE_CALLBACK);
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    PCALLBACK_OBJECT cb = NULL;
+    if (NT_SUCCESS(ExCreateCallback(&cb, &oa, TRUE, TRUE)) && cb) {
+        ExNotifyCallback(cb, (PVOID)(ULONG_PTR)(quiesce ? 1u : 0u), NULL);
+        ObDereferenceObject(cb);
+    }
+}
+
 NTSTATUS DadaMpssBootFromWindows(DADA_MODEM_BOOT_REPLY *reply) {
     RtlZeroMemory(reply, sizeof(*reply));
     reply->Size = sizeof(*reply);
@@ -1135,6 +1147,9 @@ NTSTATUS DadaMpssBootFromWindows(DADA_MODEM_BOOT_REPLY *reply) {
 
     PUCHAR dtb_meta = NULL, modem_meta = NULL;
     ULONG dtb_meta_sz = 0, modem_meta_sz = 0;
+    PLATFORM_LOCK_GUARD gpu_boot_guard;
+    RtlZeroMemory(&gpu_boot_guard, sizeof(gpu_boot_guard));
+    BOOLEAN gpu_quiesced = FALSE;
 
     MPSS_HW_MAP hw;
     RtlZeroMemory(&hw, sizeof(hw));
@@ -1164,6 +1179,12 @@ NTSTATUS DadaMpssBootFromWindows(DADA_MODEM_BOOT_REPLY *reply) {
         TraceStep("reinit_PAS_SHUTDOWN", 4u, (ULONG)shut_rep.ScmRet, shut_rep.ScmRes0, (LONG)sst);
         InterlockedExchange(&gMpssBooted, 0);
     }
+
+    /* Serialize with GPU startup and temporarily suspend Adreno GMU/GX during MPSS cold boot. */
+    NTSTATUS gpu_lock_st = PlatformGpuMpssBootLockAcquire(&gpu_boot_guard);
+    TraceStep("GPU_QUIESCE_BEGIN", 4u, 0, 0, (LONG)gpu_lock_st);
+    DadaNotifyGpuQuiesce(TRUE);
+    gpu_quiesced = TRUE;
 
     /* 1. Ensure 4 MiB RMTFS shared memory is allocated & assigned before MPSS boots */
     reply->Step = 5u;
@@ -1275,6 +1296,11 @@ NTSTATUS DadaMpssBootFromWindows(DADA_MODEM_BOOT_REPLY *reply) {
     }
 
 cleanup:
+    if (gpu_quiesced) {
+        DadaNotifyGpuQuiesce(FALSE);
+        TraceStep("GPU_QUIESCE_END", 43u, 0, 0, (LONG)st);
+        PlatformLockRelease(&gpu_boot_guard);
+    }
     if (modem_meta) MmFreeContiguousMemorySpecifyCache(modem_meta, modem_meta_sz, MmNonCached);
     if (dtb_meta) MmFreeContiguousMemorySpecifyCache(dtb_meta, dtb_meta_sz, MmNonCached);
     if (hw.Ipcc) MmUnmapIoSpace(hw.Ipcc, PAGE_SIZE);

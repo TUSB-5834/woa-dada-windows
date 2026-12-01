@@ -196,7 +196,7 @@ static NTSTATUS Configure(GPU *g) {
     status=Send(g,15,perf,at);if(!NT_SUCCESS(status))return status;
     ULONG bw[160];status=Bandwidth(g,bw);if(!NT_SUCCESS(status))return status;
     status=Send(g,3,bw,RTL_NUMBER_OF(bw));if(!NT_SUCCESS(status))return status;
-    if(acd[2] && g->BisectMaxStage!=4u && g->BisectMaxStage!=6u) {
+    if(acd[2]) {
         status=AcdPower();if(!NT_SUCCESS(status))return status;
         ULONG feature[]={0,12,1,0};status=Send(g,11,feature,RTL_NUMBER_OF(feature));if(!NT_SUCCESS(status))return status;
         status=Send(g,7,acd,RTL_NUMBER_OF(acd));if(!NT_SUCCESS(status))return status;

@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=Display
 ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=12/02/2026,26.11.28.31
+DriverVer=12/02/2026,26.11.28.32
 CatalogFile=dada_adreno.cat
 PnpLockdown=1
 

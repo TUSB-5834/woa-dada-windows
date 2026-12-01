@@ -1,5 +1,6 @@
 #include "adapter.h"
 #include "../regs.h"
+#include "../../platform/lock.h"
 #if defined(DADA_RENDER_ONLY) || defined(DADA_UNIFIED_GPU)
 #include "../../dada-accelerators/gpu-render.h"
 #endif
@@ -49,7 +50,11 @@ static NTSTATUS Add(PDEVICE_OBJECT device,PVOID *context) {
     RegisterHardwareInfo(device);
 
     GpuInitialize(&a->Hardware,Synchronize,a);KeInitializeSpinLock(&a->QueueLock);KeInitializeMutex(&a->DisplayPowerLock,0);
-    KeInitializeEvent(&a->Wake,SynchronizationEvent,FALSE);InitializeListHead(&a->Pending);InitializeListHead(&a->Free);InitializeListHead(&a->Inflight);InitializeListHead(&a->Contexts);KeInitializeSpinLock(&a->ContextLock);
+    KeInitializeEvent(&a->Wake,SynchronizationEvent,FALSE);
+    KeInitializeEvent(&a->QuiesceLock,SynchronizationEvent,TRUE);
+    KeInitializeEvent(&a->QuiescedEvent,NotificationEvent,FALSE);
+    KeInitializeEvent(&a->ResumeEvent,NotificationEvent,TRUE);
+    InitializeListHead(&a->Pending);InitializeListHead(&a->Free);InitializeListHead(&a->Inflight);InitializeListHead(&a->Contexts);KeInitializeSpinLock(&a->ContextLock);
     KeInitializeDpc(&a->DisplayWake,DisplayWake,a);
     ExInitializeRundownProtection(&a->ScanoutAccess);
     for(ULONG i=0;i<A830_QUEUE_DEPTH;i++)InsertTailList(&a->Free,&a->Jobs[i].Entry);
@@ -96,9 +101,69 @@ static NTSTATUS StartWorker(A830_ADAPTER *a) {
     InterlockedExchange(&a->Stopping,0);
     return PsCreateSystemThread(&a->Thread,SYNCHRONIZE,&attributes,NULL,NULL,A830Worker,a);
 }
+static VOID MpssQuiesceCallback(PVOID context,PVOID arg1,PVOID arg2) {
+    UNREFERENCED_PARAMETER(arg2);
+    A830_ADAPTER *a=context;
+    if(!a || KeGetCurrentIrql()!=PASSIVE_LEVEL)return;
+    if(arg1==(PVOID)1) {
+        KeWaitForSingleObject(&a->QuiesceLock,Executive,KernelMode,FALSE,NULL);
+        if(a->QuiesceDisabled || a->Stopping || a->Failed || a->QuiesceActive || !a->Thread) {
+            KeSetEvent(&a->QuiesceLock,IO_NO_INCREMENT,FALSE);return;
+        }
+        KeClearEvent(&a->QuiescedEvent);KeClearEvent(&a->ResumeEvent);
+        InterlockedExchange(&a->Quiescing,1);
+        { KIRQL old; KeAcquireSpinLock(&a->QueueLock,&old); KeReleaseSpinLock(&a->QueueLock,old); }
+        KeSetEvent(&a->Wake,IO_NO_INCREMENT,FALSE);
+        LARGE_INTEGER timeout;timeout.QuadPart=-50000000LL;
+        if(KeWaitForSingleObject(&a->QuiescedEvent,Executive,KernelMode,FALSE,&timeout)!=STATUS_SUCCESS) {
+            InterlockedExchange(&a->Quiescing,0);
+            KeSetEvent(&a->ResumeEvent,IO_NO_INCREMENT,FALSE);
+            KeSetEvent(&a->Wake,IO_NO_INCREMENT,FALSE);
+            KeSetEvent(&a->QuiesceLock,IO_NO_INCREMENT,FALSE);
+            return;
+        }
+        if(a->BridgeAttached)A830BridgeQuiesceBegin(a);
+        else GpuSuspend(&a->Hardware);
+        a->QuiesceActive=TRUE;
+        return;
+    }
+    if(arg1==(PVOID)0 && a->QuiesceActive) {
+        NTSTATUS st=a->BridgeAttached?A830BridgeQuiesceEnd(a):GpuResume(&a->Hardware);
+#ifndef DADA_RENDER_ONLY
+        if(!a->BridgeAttached && NT_SUCCESS(st))QcomGpuScanoutAfterQuiesce(a);
+#endif
+        if(!NT_SUCCESS(st))InterlockedExchange(&a->Failed,st);
+        a->QuiesceActive=FALSE;
+        InterlockedExchange(&a->Quiescing,0);
+        KeSetEvent(&a->ResumeEvent,IO_NO_INCREMENT,FALSE);
+        KeSetEvent(&a->Wake,IO_NO_INCREMENT,FALSE);
+        KeSetEvent(&a->QuiesceLock,IO_NO_INCREMENT,FALSE);
+    }
+}
+static VOID RegisterQuiesceCallback(A830_ADAPTER *a) {
+    if(a->QuiesceRegistration)return;
+    a->QuiesceDisabled=FALSE;a->QuiesceActive=FALSE;
+    UNICODE_STRING name;RtlInitUnicodeString(&name,DADA_GPU_MPSS_QUIESCE_CALLBACK);
+    OBJECT_ATTRIBUTES oa;InitializeObjectAttributes(&oa,&name,OBJ_CASE_INSENSITIVE,NULL,NULL);
+    PCALLBACK_OBJECT cb=NULL;
+    if(NT_SUCCESS(ExCreateCallback(&cb,&oa,TRUE,TRUE)) && cb) {
+        PVOID reg=ExRegisterCallback(cb,MpssQuiesceCallback,a);
+        if(reg){a->QuiesceCallback=cb;a->QuiesceRegistration=reg;}
+        else ObDereferenceObject(cb);
+    }
+}
+static VOID UnregisterQuiesceCallback(A830_ADAPTER *a) {
+    if(!a->QuiesceRegistration)return;
+    KeWaitForSingleObject(&a->QuiesceLock,Executive,KernelMode,FALSE,NULL);
+    a->QuiesceDisabled=TRUE;
+    KeSetEvent(&a->QuiesceLock,IO_NO_INCREMENT,FALSE);
+    ExUnregisterCallback(a->QuiesceRegistration);a->QuiesceRegistration=NULL;
+    if(a->QuiesceCallback){ObDereferenceObject(a->QuiesceCallback);a->QuiesceCallback=NULL;}
+}
 NTSTATUS A830AdapterStop(PVOID context) {
     A830_ADAPTER *a=context;
 
+    UnregisterQuiesceCallback(a);
     StopWorker(a);
 #ifndef DADA_RENDER_ONLY
     NTSTATUS display=A830DpuStop(a);
@@ -192,20 +257,16 @@ static NTSTATUS Start(PVOID context,PDXGK_START_INFO start,PDXGKRNL_INTERFACE dx
 #endif
         return status;
     }
-    if (a->Hardware.BisectMaxStage == 1u) {
-#ifndef DADA_RENDER_ONLY
-        A830DisplayStop(a);
-#endif
-        return STATUS_DEVICE_NOT_READY;
-    }
     DadaRenderRecord(DadaRenderBind, STATUS_PENDING);
 #endif
     a->GpuRegisters=registers;a->GpuRegisterSize=length;
 
+    PLATFORM_LOCK_GUARD gpuBootGuard={0};
+    (VOID)PlatformGpuMpssBootLockAcquire(&gpuBootGuard);
+
     status=GpuBind(&a->Hardware,registers,length);
 
     if(NT_SUCCESS(status))status=GpuStart(&a->Hardware);
-    if(NT_SUCCESS(status) && a->Hardware.BisectMaxStage==8u)status=STATUS_DEVICE_NOT_READY;
 
 #if defined(DADA_RENDER_ONLY) || defined(DADA_UNIFIED_GPU)
     if (NT_SUCCESS(status)) DadaRenderRecord(DadaRenderMemory, STATUS_PENDING);
@@ -231,6 +292,8 @@ static NTSTATUS Start(PVOID context,PDXGK_START_INFO start,PDXGKRNL_INTERFACE dx
     if(NT_SUCCESS(status))status=StartWorker(a);
 
     if(NT_SUCCESS(status))A830BridgeAttach(a);
+    if(NT_SUCCESS(status))RegisterQuiesceCallback(a);
+    PlatformLockRelease(&gpuBootGuard);
 #ifdef DADA_UNIFIED_GPU
     if(NT_SUCCESS(status))DadaRenderRecord(DadaRenderBridgeAttach, STATUS_SUCCESS);
 #endif

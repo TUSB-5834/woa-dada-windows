@@ -539,10 +539,10 @@ NTSTATUS WcnSmmuSetup(PWCN_DEVICE Dev)
     WDF_IO_TARGET_OPEN_PARAMS open;
     WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(&open, &name, GENERIC_READ | GENERIC_WRITE);
     open.ShareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE;
-    for (ULONG attempt = 0u; attempt < 20u; attempt++) {
+    for (ULONG attempt = 0u; attempt < 100u; attempt++) {
         status = WdfIoTargetOpen(target, &open);
         if (NT_SUCCESS(status)) break;
-        if (status != STATUS_OBJECT_NAME_NOT_FOUND && status != STATUS_NO_SUCH_DEVICE) break;
+        if (status != STATUS_OBJECT_NAME_NOT_FOUND && status != STATUS_NO_SUCH_DEVICE && status != STATUS_DEVICE_NOT_READY) break;
         LARGE_INTEGER delay;
         delay.QuadPart = -1000000LL;
         KeDelayExecutionThread(KernelMode, FALSE, &delay);

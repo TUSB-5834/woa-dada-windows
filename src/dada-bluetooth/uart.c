@@ -1,4 +1,5 @@
 #include "bluetooth.h"
+#include "../platform/lock.h"
 static const ULONG UartOffsets[] = {0x20,  0x24,  0x28,  0x48,  0x4c,  0x7c,  0x22c, 0x254, 0x258, 0x25c,
                                     0x260, 0x264, 0x268, 0x26c, 0x280, 0x284, 0x288, 0x28c, 0x294, 0x2a4,
                                     0x2a8, 0x2ac, 0x614, 0x644, 0x80c, 0x810, 0x814, 0xe18, 0xe1c, 0xe30};
@@ -138,10 +139,21 @@ NTSTATUS QbtHardwareStart(QBT *c) {
     if (!(QbtRead(c->G, 0x1e76c) & 0x80000000))
         return STATUS_DEVICE_BUSY;
     c->BootDeadline = KeQueryInterruptTime() + 200000000;
-    c->AddedVotes = 0x400 & ~QbtRead(c->G, 0x52010);
-    QbtWrite(c->G, 0x52010, QbtRead(c->G, 0x52010) | 0x40f);
+    {
+        PLATFORM_LOCK_GUARD guard = {0};
+        (VOID)PlatformLockAcquire(&guard, FALSE);
+        ULONG prev = QbtRead(c->G, 0x52010);
+        c->AddedVotes = 0x40f & ~prev;
+        for (ULONG tries = 0; tries < 5u; tries++) {
+            QbtWrite(c->G, 0x52010, QbtRead(c->G, 0x52010) | 0x40f);
+            if ((QbtRead(c->G, 0x52010) & 0x40f) == 0x40f)
+                break;
+            KeStallExecutionProcessor(10);
+        }
+        PlatformLockRelease(&guard);
+    }
     c->Voted = TRUE;
-    if (!Poll(c, c->G, 0x1e76c, 0x80000000, 0, 1000))
+    if (!Poll(c, c->G, 0x1e76c, 0x80000000, 0, 5000))
         return STATUS_DEVICE_POWER_FAILURE;
     if (((QbtRead(c->U, 0x68) >> 8) & 0xff) != 2 || (QbtRead(c->U, 0x40) & 0x1001))
         return STATUS_DEVICE_BUSY;
@@ -272,7 +284,10 @@ VOID QbtStop(QBT *c) {
         c->PinsSaved = FALSE;
     }
     if (c->Voted) {
+        PLATFORM_LOCK_GUARD guard = {0};
+        (VOID)PlatformLockAcquire(&guard, FALSE);
         QbtWrite(c->G, 0x52010, QbtRead(c->G, 0x52010) & ~c->AddedVotes);
+        PlatformLockRelease(&guard);
         c->Voted = FALSE;
     }
 }

@@ -256,6 +256,9 @@ static PLARGE_INTEGER WorkerTimeout(A830_ADAPTER *a,BOOLEAN dpu,ULONGLONG now,UL
         pending=a->IrqRead!=a->IrqWrite || !IsListEmpty(&a->Pending) || !IsListEmpty(&a->Inflight) || a->PreemptPending || a->CpuBarriers;
         KeReleaseSpinLock(&a->QueueLock,old);
     }
+    if(a->Quiescing) {
+        timeout->QuadPart=-10000;return timeout;
+    }
     if(a->VsyncEnabled && !dpu) {
         timeout->QuadPart=nextVsync>now?-(LONGLONG)(nextVsync-now):0;
         if(pending && timeout->QuadPart<-100000)timeout->QuadPart=-100000;
@@ -336,7 +339,7 @@ NTSTATUS APIENTRY A830Submit(HANDLE adapter,const DXGKARG_SUBMITCOMMAND *p) {
     if(!HardwareJob(&job->Dma))InterlockedIncrement(&a->CpuBarriers);
     KIRQL old;KeAcquireSpinLock(&a->QueueLock,&old);
     NTSTATUS issued=STATUS_DEVICE_BUSY;
-    if(!a->Stopping && !a->Failed && (job->Dma.Prepared || job->Dma.Operation==7) && !a->CpuBarriers && !a->WorkerBusy && IsListEmpty(&a->Pending))
+    if(!a->Stopping && !a->Failed && !a->Quiescing && (job->Dma.Prepared || job->Dma.Operation==7) && !a->CpuBarriers && !a->WorkerBusy && IsListEmpty(&a->Pending))
         issued=IssueJob(a,job);
     if(NT_SUCCESS(issued))InsertTailList(&a->Inflight,&job->Entry);
     else InsertTailList(&a->Pending,&job->Entry);
@@ -512,6 +515,17 @@ VOID A830Worker(PVOID context) {
 #endif
         PollCompletion(a);
         A830Retire(a);
+        if(a->Quiescing && !a->Stopping && !a->Failed) {
+            BOOLEAN busy=!IsListEmpty(&a->Inflight) || (a->IrqRead!=a->IrqWrite);
+#ifndef DADA_RENDER_ONLY
+            if(QcomGpuScanoutRetirePending(a))busy=TRUE;
+#endif
+            if(!busy) {
+                KeSetEvent(&a->QuiescedEvent,IO_NO_INCREMENT,FALSE);
+                KeWaitForSingleObject(&a->ResumeEvent,Executive,KernelMode,FALSE,NULL);
+            }
+            continue;
+        }
 #ifndef DADA_RENDER_ONLY
         A830DpuWork(a);
 #endif

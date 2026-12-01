@@ -1,5 +1,6 @@
 #include "bluetooth.h"
 #include "h4.h"
+#include "../platform/lock.h"
 static EVT_WDF_DRIVER_DEVICE_ADD QbtAdd;
 static EVT_WDF_DEVICE_PREPARE_HARDWARE QbtPrepare;
 static EVT_WDF_DEVICE_RELEASE_HARDWARE QbtRelease;
@@ -982,10 +983,23 @@ static NTSTATUS QbtD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
     WdfIoQueueStart(c->Writes);
     WdfIoQueueStart(c->Reads[0]);
     WdfIoQueueStart(c->Reads[1]);
-    NTSTATUS status = QbtStart(c);
+    PLATFORM_LOCK_GUARD wcnGuard = {0};
+    (VOID)PlatformWcnRadioLockAcquire(&wcnGuard);
+    NTSTATUS status = STATUS_UNSUCCESSFUL;
+    for (ULONG attempt = 0; attempt < 2u; attempt++) {
+        status = QbtStart(c);
+        if (NT_SUCCESS(status))
+            break;
+        QbtStop(c);
+        if (attempt + 1u < 2u) {
+            LARGE_INTEGER retryDelay;
+            retryDelay.QuadPart = -2500000LL;
+            KeDelayExecutionThread(KernelMode, FALSE, &retryDelay);
+        }
+    }
+    PlatformLockRelease(&wcnGuard);
     QbtRecord(c, 90, status);
     if (!NT_SUCCESS(status)) {
-        QbtStop(c);
         return status;
     }
     KIRQL irql;

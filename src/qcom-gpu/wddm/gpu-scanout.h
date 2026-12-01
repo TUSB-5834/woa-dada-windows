@@ -19,4 +19,6 @@ BOOLEAN QcomGpuScanoutPump(PVOID adapter);
 
 BOOLEAN QcomGpuScanoutStagingReady(PVOID adapter);
 BOOLEAN QcomGpuScanoutBusy(PVOID adapter);
+BOOLEAN QcomGpuScanoutRetirePending(PVOID adapter);
+VOID QcomGpuScanoutAfterQuiesce(PVOID adapter);
 NTSTATUS QcomGpuScanoutReserveStaging(PVOID adapter);

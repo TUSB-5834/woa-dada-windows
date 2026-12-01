@@ -107,7 +107,11 @@ static NTSTATUS MmuStartLocked(GPU *g) {
     if(!(id&(1u<<30)) || !(id2&0x1000) || (id1&255)<2 || (id1&0x80000000))return STATUS_NOT_SUPPORTED;
     for(ULONG i=0;i<2;i++) {
         GPU_VM *vm=g->Vm+i;vm->Bank=i;
-        NTSTATUS status=Tables(vm);if(!NT_SUCCESS(status))return status;
+        if(!vm->Tables.Mdl) {
+            NTSTATUS status=Tables(vm);if(!NT_SUCCESS(status))return status;
+        } else if(i==1) {
+            RtlZeroMemory(vm->Tables.Cpu,vm->Tables.Size);vm->Used=1;
+        }
         PUCHAR cb=m+g->CbBase+i*4096;
         GpuWrite(cb,0,0);
         GpuWrite(m,0x1000+i*4,0x1F300);
@@ -121,6 +125,11 @@ static NTSTATUS MmuStartLocked(GPU *g) {
         GpuWrite(cb,0x58,0xFFFFFFFF);
         GpuWrite(cb,0,0x1167);
     }
+    if(g->Prr.Mdl) {
+        GpuWrite(m,0x6008,(ULONG)g->Prr.Physical);GpuWrite(m,0x600C,(ULONG)(g->Prr.Physical>>32));
+        PUCHAR cb0=m+g->CbBase;
+        GpuWrite(cb0,4,GpuRead(cb0,4)|32);
+    }
     g->LastRoot=0;
     static const ULONG streams[]={0,1,5};
     for(ULONG i=0;i<RTL_NUMBER_OF(streams);i++) {
@@ -132,13 +141,15 @@ static NTSTATUS MmuStartLocked(GPU *g) {
     GpuWrite(m,0x0,GpuRead(m,0x0)&~0x403u);
     return GpuPoll(m,0x74,1,0,10000);
 }
-static VOID MmuStopLocked(GPU *g) {
+static VOID MmuStopLocked(GPU *g,BOOLEAN keepTables) {
     if(!g->Vm[0].Tables.Mdl)return;
     PUCHAR m=g->Registers+0xA0000;
     GpuWrite(m,0x800,0);GpuWrite(m,0x804,0);GpuWrite(m,0x814,0);
     GpuWrite(m,g->CbBase,0);GpuWrite(m,g->CbBase+4096,0);
-    for(ULONG i=0;i<2;i++)GpuFree(&g->Vm[i].Tables);
-    GpuFree(&g->Prr);
+    if(!keepTables) {
+        for(ULONG i=0;i<2;i++)GpuFree(&g->Vm[i].Tables);
+        GpuFree(&g->Prr);
+    }
 }
 
 /* MappingLock is a recursive dispatcher mutex. GPU start/stop hold it for
@@ -174,7 +185,10 @@ NTSTATUS GpuMmuStart(GPU *g) {
     KeWaitForSingleObject(&g->MappingLock,Executive,KernelMode,FALSE,NULL);
     NTSTATUS status=MmuStartLocked(g);KeReleaseMutex(&g->MappingLock,FALSE);return status;
 }
-VOID GpuMmuStop(GPU *g) {
+VOID GpuMmuStopEx(GPU *g,BOOLEAN keepTables) {
     KeWaitForSingleObject(&g->MappingLock,Executive,KernelMode,FALSE,NULL);
-    MmuStopLocked(g);KeReleaseMutex(&g->MappingLock,FALSE);
+    MmuStopLocked(g,keepTables);KeReleaseMutex(&g->MappingLock,FALSE);
+}
+VOID GpuMmuStop(GPU *g) {
+    GpuMmuStopEx(g,FALSE);
 }
