@@ -205,6 +205,7 @@ static NTSTATUS Start(PVOID context,PDXGK_START_INFO start,PDXGKRNL_INTERFACE dx
     status=GpuBind(&a->Hardware,registers,length);
 
     if(NT_SUCCESS(status))status=GpuStart(&a->Hardware);
+    if(NT_SUCCESS(status) && a->Hardware.BisectMaxStage==8u)status=STATUS_DEVICE_NOT_READY;
 
 #if defined(DADA_RENDER_ONLY) || defined(DADA_UNIFIED_GPU)
     if (NT_SUCCESS(status)) DadaRenderRecord(DadaRenderMemory, STATUS_PENDING);
