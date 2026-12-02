@@ -137,13 +137,16 @@ static VOID Worker(PVOID context) {
                 SafeLevels();
                 SmObserve();
                 down[0] = down[1] = 0;
+            } else {
+                SmDdrUpdate();
             }
         }
         InterlockedExchange(&Sm.Fault, SmRecoverySample(&Sm.Recovery, healthy));
         if (Sm.Fault) {
             timeout.QuadPart = -1000000;
         } else if (Sm.Busy[0] > 2 || Sm.Busy[1] > 2 || Sm.Applied[0] > 0 || Sm.Applied[1] > 0 ||
-                   Sm.CoolingBand[0] || Sm.CoolingBand[1]) {
+                   Sm.CoolingBand[0] || Sm.CoolingBand[1] || Sm.Ddr.CurrentTier > 0 ||
+                   InterlockedCompareExchange(&Sm.Ddr.ForceRefresh, 0, 0) != 0) {
             timeout.QuadPart = -200000;
         } else {
             /* Coalesce idle worker wakeups: 400 ms screen-on (within 500 ms feedback window),
@@ -188,6 +191,7 @@ static VOID Unload(PDRIVER_OBJECT driver) {
     SmDeleteControlDevice(driver);
     SmScmiClose();
     SmThermalClose();
+    SmDdrClose();
 }
 DRIVER_INITIALIZE DriverEntry;
 DRIVER_INITIALIZE DadaCpuPowerEntry;
@@ -212,6 +216,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path) {
     driver->MajorFunction[IRP_MJ_CLOSE] = SmCreateClose;
     driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = SmControl;
     SmThermalInitialize();
+    SmDdrInitialize();
     Sm.DisplayOn = 1;
     if (SmReadUlongParam(L"EnableRetention", 1) != 0)
         Sm.Retention = SmPsci(0x8400000Au, SM_CPU_SUSPEND) >= 0 ? 1 : 0;

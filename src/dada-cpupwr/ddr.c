@@ -1,0 +1,437 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/*
+ * Dynamic LPDDR5X (MC0) + LLCC/System-Hub (SH0) RPMh BCM bandwidth scaling
+ * for Xiaomi 15 (SM8750 / dada).
+ *
+ * Uses Cmd-DB (0x81C60000) aux metadata (unit/width) and APPS RSC (0x16520000)
+ * serialized under the shared Xiaomi 15 lock hierarchy:
+ *   outer: \Device\DadaWoa.GpuMpssBoot.Serialization.v1 (non-blocking try-lock)
+ *   inner: \Device\AnyLaySys.AppsRsc.Drv2.Serialization.v1 (10 ms bounded wait)
+ *
+ * Because both locks are non-blocking / bounded, DDR scaling can never stall
+ * the 20 ms CPU frequency/thermal control loop or collide with MPSS/GPU boot.
+ */
+#include "cpupower.h"
+
+#define DDR_CMD_DB_PHYS         0x81C60000ULL
+#define DDR_CMD_DB_SIZE         0x00020000u
+#define DDR_CMD_DB_MAGIC        0x0C0330DBu
+
+#define DDR_RSC_PHYS            0x16520000ULL
+#define DDR_RSC_SIZE            0x00003000u
+#define DDR_RSC_TCS_OFF         0x0D00u
+#define DDR_RSC_TCS_STRIDE      0x02A0u
+#define DDR_RSC_ACTIVE_TCS      3u
+#define DDR_RSC_IRQ_ENABLE      0x00u
+#define DDR_RSC_IRQ_STATUS      0x04u
+#define DDR_RSC_IRQ_CLEAR       0x08u
+#define DDR_RSC_AMC_ENABLE      (1u << 16)
+#define DDR_RSC_AMC_TRIGGER     (1u << 24)
+#define DDR_RSC_MSGID_WRITE_ACK (8u | (1u << 8) | (1u << 16))
+#define DDR_RSC_CMD_DONE        ((1u << 8) | (1u << 16))
+
+#define DDR_BCM_TCS_CMD(x, y)   ((1u << 30) | (1u << 29) | (((x) & 0x3FFFu) << 14) | ((y) & 0x3FFFu))
+#define DDR_FLOOR_VOTE          0x80u
+#define DDR_BOOT_SETTLE_100NS   150000000ULL  /* 15 s after boot */
+#define DDR_DOWN_HOLD_100NS     6000000ULL    /* 600 ms hysteresis before stepping down */
+#define DDR_REFRESH_100NS       30000000ULL   /* 3 s periodic refresh while boosted */
+
+typedef struct {
+    ULONG Wait, Control, Status, Enable, MsgId, CmdStride;
+} DDR_RSC_LAYOUT;
+
+static const DDR_RSC_LAYOUT kDdrRscV2 = { 0x10u, 0x14u, 0x18u, 0x1Cu, 0x30u, 20u };
+static const DDR_RSC_LAYOUT kDdrRscV3 = { 0x20u, 0x24u, 0x28u, 0x2Cu, 0x34u, 24u };
+
+/* Peak bandwidth per DDR tier (kB/s), matching sm8750.dtsi cpu_bwmon_opp_table:
+ *  Tier 0: floor 0x80 (idle / screen-off / emergency thermal)
+ *  Tier 1: opp-5  8,371,200 kB/s -> 2092.8 MHz (4185 MT/s) / LLCC 533 MHz
+ *  Tier 2: opp-7 12,748,800 kB/s -> 3187.2 MHz (6374 MT/s) / LLCC 806 MHz
+ *  Tier 3: opp-9 16,896,000 kB/s -> 4224.0 MHz (8533 MT/s) / LLCC 1066 MHz
+ *  Tier 4: opp-10 19,046,400 kB/s -> max enabled DDR OPP (8533 MT/s on dada) / LLCC 1211 MHz
+ */
+static const ULONG kDdrTierPeakKbps[5] = {
+    0u,
+    8371200u,
+    12748800u,
+    16896000u,
+    19046400u
+};
+
+typedef struct {
+    HANDLE Handle;
+    PKEVENT Event;
+    BOOLEAN Owned;
+} DDR_LOCK_GUARD;
+
+static __inline ULONG DdrRd32(PUCHAR base, ULONG off) {
+    return READ_REGISTER_ULONG((PULONG)(base + off));
+}
+
+static __inline USHORT DdrRd16(PUCHAR base, ULONG off) {
+    ULONG v = READ_REGISTER_ULONG((PULONG)(base + (off & ~3u)));
+    return (USHORT)(v >> (8u * (off & 3u)));
+}
+
+static __inline VOID DdrWr32(PUCHAR base, ULONG off, ULONG val) {
+    WRITE_REGISTER_ULONG((PULONG)(base + off), val);
+}
+
+static BOOLEAN DdrLockTryAcquire(DDR_LOCK_GUARD *g, PCWSTR event_name, LONGLONG timeout_100ns) {
+    if (!g || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return FALSE;
+    g->Handle = NULL;
+    g->Event = NULL;
+    g->Owned = FALSE;
+
+    UNICODE_STRING name;
+    RtlInitUnicodeString(&name, event_name);
+    KeEnterCriticalRegion();
+    g->Event = IoCreateSynchronizationEvent(&name, &g->Handle);
+    if (!g->Event) {
+        g->Handle = NULL;
+        KeLeaveCriticalRegion();
+        return FALSE;
+    }
+    LARGE_INTEGER timeout;
+    timeout.QuadPart = timeout_100ns;
+    NTSTATUS st = KeWaitForSingleObject(g->Event, Executive, KernelMode, FALSE, &timeout);
+    if (st != STATUS_SUCCESS) {
+        ZwClose(g->Handle);
+        g->Handle = NULL;
+        g->Event = NULL;
+        KeLeaveCriticalRegion();
+        return FALSE;
+    }
+    g->Owned = TRUE;
+    return TRUE;
+}
+
+static VOID DdrLockRelease(DDR_LOCK_GUARD *g) {
+    if (!g || !g->Owned)
+        return;
+    KeSetEvent(g->Event, IO_NO_INCREMENT, FALSE);
+    ZwClose(g->Handle);
+    g->Handle = NULL;
+    g->Event = NULL;
+    g->Owned = FALSE;
+    KeLeaveCriticalRegion();
+}
+
+static BOOLEAN DdrCmdDbFindBcm(PUCHAR db, const CHAR *name, ULONG *addr_out, ULONG *unit_out, ULONG *width_out) {
+    if (DdrRd32(db, 4u) != DDR_CMD_DB_MAGIC)
+        return FALSE;
+    ULONG id[2] = { 0u, 0u };
+    for (ULONG i = 0; i < 8u && name[i]; i++)
+        id[i / 4u] |= (ULONG)(UCHAR)name[i] << (8u * (i % 4u));
+    for (ULONG s = 0; s < 8u; s++) {
+        ULONG sh = 8u + s * 16u;
+        ULONG slv = DdrRd16(db, sh);
+        if (!slv)
+            break;
+        ULONG entry = 144u + DdrRd16(db, sh + 2u);
+        ULONG data = 144u + DdrRd16(db, sh + 4u);
+        ULONG count = DdrRd16(db, sh + 6u);
+        if (count > 2048u || entry + count * 24u > DDR_CMD_DB_SIZE)
+            continue;
+        for (ULONG i = 0; i < count; i++) {
+            ULONG e = entry + i * 24u;
+            if (DdrRd32(db, e) != id[0] || DdrRd32(db, e + 4u) != id[1])
+                continue;
+            ULONG addr = DdrRd32(db, e + 16u);
+            ULONG len = DdrRd16(db, e + 20u);
+            ULONG aux = data + DdrRd16(db, e + 22u);
+            if (!addr || len < 8u || (aux & 3u) || aux + len > DDR_CMD_DB_SIZE)
+                return FALSE;
+            *addr_out = addr;
+            if (unit_out)
+                *unit_out = DdrRd32(db, aux);
+            if (width_out)
+                *width_out = DdrRd16(db, aux + 4u);
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static BOOLEAN DdrRscWriteSync(PUCHAR rsc, ULONG off, ULONG val) {
+    DdrWr32(rsc, off, val);
+    for (ULONG i = 0; i < 1000u; i++) {
+        if (DdrRd32(rsc, off) == val)
+            return TRUE;
+        KeStallExecutionProcessor(1);
+    }
+    return FALSE;
+}
+
+static NTSTATUS DdrRpmhWriteSingleLocked(PUCHAR rsc, ULONG rsc_major, ULONG address, ULONG value) {
+    const DDR_RSC_LAYOUT *layout = (rsc_major >= 3u) ? &kDdrRscV3 : &kDdrRscV2;
+    ULONG commands = (DdrRd32(rsc, 0x0Cu) >> 27) & 31u;
+    if (commands > 16u)
+        commands = 16u;
+
+    /* Refuse to touch a resource if another active TCS already has it in flight. */
+    for (ULONG tcs = 0; tcs < DDR_RSC_ACTIVE_TCS; tcs++) {
+        ULONG b = DDR_RSC_TCS_OFF + tcs * DDR_RSC_TCS_STRIDE;
+        ULONG en = DdrRd32(rsc, b + layout->Enable);
+        for (ULONG j = 0; j < commands; j++) {
+            if (en & (1u << j)) {
+                ULONG pending = DdrRd32(rsc, b + layout->MsgId + 4u + j * layout->CmdStride);
+                if ((pending & ~0xFFu) == (address & ~0xFFu))
+                    return STATUS_DEVICE_BUSY;
+            }
+        }
+    }
+
+    ULONG chosen = DDR_RSC_ACTIVE_TCS;
+    ULONG base = 0u;
+    for (ULONG tcs = 0; tcs < DDR_RSC_ACTIVE_TCS; tcs++) {
+        ULONG b = DDR_RSC_TCS_OFF + tcs * DDR_RSC_TCS_STRIDE;
+        ULONG st = DdrRd32(rsc, b + layout->Status);
+        if (st != 0u && st != MAXULONG &&
+            DdrRd32(rsc, b + layout->Control) == 0u &&
+            DdrRd32(rsc, b + layout->Enable) == 0u &&
+            DdrRd32(rsc, b + layout->Wait) == 0u &&
+            (DdrRd32(rsc, DDR_RSC_TCS_OFF + DDR_RSC_IRQ_STATUS) & (1u << tcs)) == 0u) {
+            chosen = tcs;
+            base = b;
+            break;
+        }
+    }
+    if (chosen == DDR_RSC_ACTIVE_TCS)
+        return STATUS_DEVICE_BUSY;
+
+    ULONG irq_en = DdrRd32(rsc, DDR_RSC_TCS_OFF + DDR_RSC_IRQ_ENABLE);
+    BOOLEAN ok = DdrRscWriteSync(rsc, DDR_RSC_TCS_OFF + DDR_RSC_IRQ_ENABLE, irq_en & ~(1u << chosen));
+    DdrWr32(rsc, DDR_RSC_TCS_OFF + DDR_RSC_IRQ_CLEAR, 1u << chosen);
+    DdrWr32(rsc, base + layout->Control, DdrRd32(rsc, base + layout->Control) & ~DDR_RSC_AMC_TRIGGER);
+    ok = ok && DdrRscWriteSync(rsc, base + layout->Control, 0u);
+    ok = ok && DdrRscWriteSync(rsc, base + layout->Enable, 0u);
+    ok = ok && DdrRscWriteSync(rsc, base + layout->MsgId, DDR_RSC_MSGID_WRITE_ACK);
+    ok = ok && DdrRscWriteSync(rsc, base + layout->MsgId + 4u, address);
+    ok = ok && DdrRscWriteSync(rsc, base + layout->MsgId + 8u, value);
+    ok = ok && DdrRscWriteSync(rsc, base + layout->Wait, 1u);
+    ok = ok && DdrRscWriteSync(rsc, base + layout->Enable, 1u);
+    ok = ok && DdrRscWriteSync(rsc, base + layout->Control, DDR_RSC_AMC_ENABLE);
+
+    BOOLEAN done = FALSE;
+    if (ok) {
+        DdrWr32(rsc, base + layout->Control, DDR_RSC_AMC_ENABLE | DDR_RSC_AMC_TRIGGER);
+        for (ULONG retry = 0; retry < 200u && !done; retry++) {
+            KeStallExecutionProcessor(100);
+            done = (DdrRd32(rsc, base + layout->Status) != 0u) &&
+                   ((DdrRd32(rsc, base + layout->MsgId + 12u) & DDR_RSC_CMD_DONE) == DDR_RSC_CMD_DONE);
+        }
+    }
+
+    DdrRscWriteSync(rsc, base + layout->Control, DDR_RSC_AMC_ENABLE);
+    DdrRscWriteSync(rsc, base + layout->Control, 0u);
+    DdrRscWriteSync(rsc, base + layout->Enable, 0u);
+    DdrRscWriteSync(rsc, base + layout->Wait, 0u);
+    DdrWr32(rsc, DDR_RSC_TCS_OFF + DDR_RSC_IRQ_CLEAR, 1u << chosen);
+    DdrRscWriteSync(rsc, DDR_RSC_TCS_OFF + DDR_RSC_IRQ_ENABLE, irq_en);
+    return (ok && done) ? STATUS_SUCCESS : STATUS_IO_TIMEOUT;
+}
+
+static ULONG DdrComputeVote(ULONG peak_kbps, ULONG buswidth, ULONG width, ULONG unit) {
+    if (!peak_kbps || !unit || !width || !buswidth)
+        return DDR_FLOOR_VOTE;
+    ULONGLONG num = (ULONGLONG)peak_kbps * (ULONGLONG)width * 1000ULL;
+    ULONGLONG den = (ULONGLONG)buswidth * (ULONGLONG)unit;
+    ULONGLONG v = (num + den - 1ULL) / den;
+    if (v < DDR_FLOOR_VOTE)
+        v = DDR_FLOOR_VOTE;
+    if (v > 0x3FFFu)
+        v = 0x3FFFu;
+    return (ULONG)v;
+}
+
+static VOID DdrEnsureMapped(VOID) {
+    if (Sm.Ddr.InitTried)
+        return;
+    if (KeQueryInterruptTime() < DDR_BOOT_SETTLE_100NS)
+        return;
+    Sm.Ddr.InitTried = 1u;
+
+    PHYSICAL_ADDRESS pa;
+    pa.QuadPart = DDR_CMD_DB_PHYS;
+    Sm.Ddr.CmdDb = (PUCHAR)MmMapIoSpaceEx(pa, DDR_CMD_DB_SIZE, PAGE_READONLY | PAGE_NOCACHE);
+    pa.QuadPart = DDR_RSC_PHYS;
+    Sm.Ddr.Rsc = (PUCHAR)MmMapIoSpaceEx(pa, DDR_RSC_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+    if (!Sm.Ddr.CmdDb || !Sm.Ddr.Rsc) {
+        Sm.Ddr.LastStatus = STATUS_INSUFFICIENT_RESOURCES;
+        return;
+    }
+
+    ULONG major = (DdrRd32(Sm.Ddr.Rsc, 0u) >> 16) & 0xFFu;
+    Sm.Ddr.RscMajor = major;
+    if (major != 2u && major != 3u) {
+        Sm.Ddr.LastStatus = STATUS_REVISION_MISMATCH;
+        return;
+    }
+
+    BOOLEAN ok_sh0 = DdrCmdDbFindBcm(Sm.Ddr.CmdDb, "SH0", &Sm.Ddr.Sh0Addr, &Sm.Ddr.Sh0Unit, &Sm.Ddr.Sh0Width);
+    BOOLEAN ok_mc0 = DdrCmdDbFindBcm(Sm.Ddr.CmdDb, "MC0", &Sm.Ddr.Mc0Addr, &Sm.Ddr.Mc0Unit, &Sm.Ddr.Mc0Width);
+    (VOID)DdrCmdDbFindBcm(Sm.Ddr.CmdDb, "ACV", &Sm.Ddr.AcvAddr, NULL, NULL);
+
+    if (!ok_sh0 || !ok_mc0 || !Sm.Ddr.Sh0Unit || !Sm.Ddr.Sh0Width || !Sm.Ddr.Mc0Unit || !Sm.Ddr.Mc0Width) {
+        Sm.Ddr.LastStatus = STATUS_NOT_FOUND;
+        return;
+    }
+
+    Sm.Ddr.Available = 1u;
+    Sm.Ddr.LastStatus = STATUS_SUCCESS;
+    InterlockedExchange(&Sm.Ddr.ForceRefresh, 1);
+}
+
+static ULONG DdrSelectTargetTier(VOID) {
+    LONG mode = InterlockedCompareExchange(&Sm.Ddr.Mode, 0, 0);
+    if (mode <= 0)
+        return 0u;
+    if (Sm.Fault ||
+        (ULONG)Sm.CoolingBand[0] >= SM_COOLING_BAND_EMERGENCY ||
+        (ULONG)Sm.CoolingBand[1] >= SM_COOLING_BAND_EMERGENCY)
+        return 0u;
+    if (InterlockedCompareExchange(&Sm.DisplayOn, 0, 0) == 0)
+        return 0u;
+    if (mode >= 2)
+        return 4u;
+
+    ULONG b0 = Sm.Busy[0], b1 = Sm.Busy[1];
+    ULONG a0 = Sm.Applied[0] > 0 ? (ULONG)Sm.Applied[0] : 0u;
+    ULONG a1 = Sm.Applied[1] > 0 ? (ULONG)Sm.Applied[1] : 0u;
+
+    if (a1 >= 14u && b1 >= 80u)
+        return 4u;
+    if (a0 >= 12u || a1 >= 10u || b0 >= 65u || b1 >= 65u)
+        return 3u;
+    if (a0 >= 10u || a1 >= 7u || b0 >= 40u || b1 >= 40u)
+        return 2u;
+    if (b0 > 10u || b1 > 10u || a0 >= 6u || a1 >= 4u)
+        return 1u;
+    return 0u;
+}
+
+VOID SmDdrInitialize(VOID) {
+    ULONG mode = SmReadUlongParam(L"EnableDdrScaling", 1u);
+    if (mode > 2u)
+        mode = 1u;
+    InterlockedExchange(&Sm.Ddr.Mode, (LONG)mode);
+    Sm.Ddr.CurrentTier = 0u;
+    Sm.Ddr.TargetTier = 0u;
+    Sm.Ddr.Sh0Vote = DDR_FLOOR_VOTE;
+    Sm.Ddr.Mc0Vote = DDR_FLOOR_VOTE;
+}
+
+VOID SmDdrSetMode(ULONG mode) {
+    if (mode > 2u)
+        mode = 1u;
+    InterlockedExchange(&Sm.Ddr.Mode, (LONG)mode);
+    InterlockedExchange(&Sm.Ddr.ForceRefresh, 1);
+    SmWake();
+}
+
+VOID SmDdrUpdate(VOID) {
+    DdrEnsureMapped();
+    if (!Sm.Ddr.Available)
+        return;
+
+    ULONGLONG now = KeQueryInterruptTime();
+    ULONG raw_target = DdrSelectTargetTier();
+    Sm.Ddr.TargetTier = raw_target;
+
+    ULONG desired_tier = Sm.Ddr.CurrentTier;
+    BOOLEAN force = (InterlockedExchange(&Sm.Ddr.ForceRefresh, 0) != 0);
+
+    if (raw_target > Sm.Ddr.CurrentTier) {
+        /* Ramp up immediately on workload burst. */
+        desired_tier = raw_target;
+        Sm.Ddr.DownSince = 0ULL;
+    } else if (raw_target < Sm.Ddr.CurrentTier) {
+        if (force || InterlockedCompareExchange(&Sm.DisplayOn, 0, 0) == 0 ||
+            InterlockedCompareExchange(&Sm.Ddr.Mode, 0, 0) == 0) {
+            desired_tier = raw_target;
+            Sm.Ddr.DownSince = 0ULL;
+        } else {
+            if (!Sm.Ddr.DownSince)
+                Sm.Ddr.DownSince = now;
+            if (now - Sm.Ddr.DownSince >= DDR_DOWN_HOLD_100NS) {
+                desired_tier = raw_target;
+                Sm.Ddr.DownSince = 0ULL;
+            }
+        }
+    } else {
+        Sm.Ddr.DownSince = 0ULL;
+    }
+
+    BOOLEAN periodic_refresh = (desired_tier > 0u) &&
+                               (Sm.Ddr.LastVoteTime == 0ULL || (now - Sm.Ddr.LastVoteTime) >= DDR_REFRESH_100NS);
+    if (!force && desired_tier == Sm.Ddr.CurrentTier && !periodic_refresh)
+        return;
+
+    ULONG peak_kbps = kDdrTierPeakKbps[desired_tier < 5u ? desired_tier : 4u];
+    ULONG sh0_vote = DdrComputeVote(peak_kbps, 16u, Sm.Ddr.Sh0Width, Sm.Ddr.Sh0Unit);
+    ULONG mc0_vote = DdrComputeVote(peak_kbps, 4u, Sm.Ddr.Mc0Width, Sm.Ddr.Mc0Unit);
+
+    /* Outer lock: non-blocking check so we never interfere with MPSS/GPU cold boot. */
+    DDR_LOCK_GUARD boot_guard;
+    if (!DdrLockTryAcquire(&boot_guard, L"\\Device\\DadaWoa.GpuMpssBoot.Serialization.v1", 0LL)) {
+        Sm.Ddr.SkipsBusy++;
+        if (force)
+            InterlockedExchange(&Sm.Ddr.ForceRefresh, 1);
+        return;
+    }
+
+    /* Inner lock: bounded 10 ms wait on APPS RSC serialization event. */
+    DDR_LOCK_GUARD rsc_guard;
+    if (!DdrLockTryAcquire(&rsc_guard, L"\\Device\\AnyLaySys.AppsRsc.Drv2.Serialization.v1", -100000LL)) {
+        DdrLockRelease(&boot_guard);
+        Sm.Ddr.SkipsBusy++;
+        if (force)
+            InterlockedExchange(&Sm.Ddr.ForceRefresh, 1);
+        return;
+    }
+
+    NTSTATUS st = DdrRpmhWriteSingleLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, Sm.Ddr.Sh0Addr,
+                                           DDR_BCM_TCS_CMD(sh0_vote, sh0_vote));
+    if (NT_SUCCESS(st)) {
+        st = DdrRpmhWriteSingleLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, Sm.Ddr.Mc0Addr,
+                                      DDR_BCM_TCS_CMD(mc0_vote, mc0_vote));
+    }
+    if (NT_SUCCESS(st) && desired_tier >= 2u && Sm.Ddr.AcvAddr && !Sm.Ddr.AcvVote) {
+        if (NT_SUCCESS(DdrRpmhWriteSingleLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, Sm.Ddr.AcvAddr,
+                                                DDR_BCM_TCS_CMD(0u, 1u)))) {
+            Sm.Ddr.AcvVote = 1u;
+        }
+    }
+
+    DdrLockRelease(&rsc_guard);
+    DdrLockRelease(&boot_guard);
+
+    Sm.Ddr.LastStatus = st;
+    if (NT_SUCCESS(st)) {
+        Sm.Ddr.CurrentTier = desired_tier;
+        Sm.Ddr.Sh0Vote = sh0_vote;
+        Sm.Ddr.Mc0Vote = mc0_vote;
+        Sm.Ddr.VotesOk++;
+        Sm.Ddr.LastVoteTime = now;
+    } else if (st == STATUS_DEVICE_BUSY) {
+        Sm.Ddr.SkipsBusy++;
+        if (force)
+            InterlockedExchange(&Sm.Ddr.ForceRefresh, 1);
+    } else {
+        Sm.Ddr.VotesFail++;
+    }
+}
+
+VOID SmDdrClose(VOID) {
+    if (Sm.Ddr.Rsc) {
+        MmUnmapIoSpace(Sm.Ddr.Rsc, DDR_RSC_SIZE);
+        Sm.Ddr.Rsc = NULL;
+    }
+    if (Sm.Ddr.CmdDb) {
+        MmUnmapIoSpace(Sm.Ddr.CmdDb, DDR_CMD_DB_SIZE);
+        Sm.Ddr.CmdDb = NULL;
+    }
+    Sm.Ddr.Available = 0u;
+}

@@ -22,6 +22,24 @@ C_ASSERT(sizeof(SM_CPU_TIME) == 48);
 NTSYSAPI NTSTATUS NTAPI ZwQuerySystemInformation(ULONG information, PVOID buffer, ULONG length,
                                                  PULONG returned);
 typedef struct {
+    PUCHAR CmdDb, Rsc;
+    ULONG RscMajor;
+    ULONG Sh0Addr, Sh0Unit, Sh0Width;
+    ULONG Mc0Addr, Mc0Unit, Mc0Width;
+    ULONG AcvAddr;
+    volatile LONG Mode;
+    volatile LONG ForceRefresh;
+    ULONG Available;
+    ULONG InitTried;
+    ULONG CurrentTier;
+    ULONG TargetTier;
+    ULONG Sh0Vote, Mc0Vote, AcvVote;
+    ULONG VotesOk, VotesFail, SkipsBusy;
+    NTSTATUS LastStatus;
+    ULONGLONG DownSince;
+    ULONGLONG LastVoteTime;
+} SM_DDR;
+typedef struct {
     PUCHAR Mailbox, Doorbell;
     ULONG Token;
     SM_CORE Core[8];
@@ -54,6 +72,7 @@ typedef struct {
     ULONG Errors, ErrorCommand, ErrorDomain, ErrorIndex;
     NTSTATUS ErrorResult;
     ULONGLONG LastObservation;
+    SM_DDR Ddr;
 } SM_CONTEXT;
 extern SM_CONTEXT Sm;
 
@@ -68,6 +87,10 @@ VOID SmThermalInitialize(VOID);
 VOID SmThermalClose(VOID);
 VOID SmThermalUpdate(VOID);
 ULONG SmEffectiveCeiling(ULONG domain);
+VOID SmDdrInitialize(VOID);
+VOID SmDdrUpdate(VOID);
+VOID SmDdrClose(VOID);
+VOID SmDdrSetMode(ULONG mode);
 NTSTATUS SmObserve(VOID);
 VOID SmRecordError(ULONG command, ULONG domain, ULONG index, NTSTATUS result, LONG firmware);
 ULONG SmReadRuntimeMode(PUNICODE_STRING);
