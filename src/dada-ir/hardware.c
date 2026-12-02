@@ -333,7 +333,7 @@ static VOID ClocksOff(PDADA_IR_DEV dev) {
     }
 }
 
-static NTSTATUS EnsureSmmuConfigured(PDADA_IR_DEV dev) {
+static NTSTATUS EnsureSmmuConfigured(PDADA_IR_DEV dev, BOOLEAN allow_wait) {
     if (dev->Snap.SmmuStatus == (int32_t)STATUS_SUCCESS && dev->Snap.SmmuRouteReason == DSB_OK &&
         dev->Snap.SmmuSlot0 < 128u && dev->Snap.SmmuSlot1 < 128u) {
         return STATUS_SUCCESS;
@@ -352,11 +352,12 @@ static NTSTATUS EnsureSmmuConfigured(PDADA_IR_DEV dev) {
                                                 GENERIC_READ | GENERIC_WRITE);
     open_params.ShareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE;
 
-    for (ULONG attempt = 0u; attempt < 100u; attempt++) {
+    ULONG max_attempts = allow_wait ? 100u : 1u;
+    for (ULONG attempt = 0u; attempt < max_attempts; attempt++) {
         status = WdfIoTargetOpen(target, &open_params);
         if (NT_SUCCESS(status)) break;
         if (status != STATUS_OBJECT_NAME_NOT_FOUND && status != STATUS_NO_SUCH_DEVICE) break;
-        SleepUs(100000u);
+        if (attempt + 1u < max_attempts) SleepUs(100000u);
     }
     if (NT_SUCCESS(status)) {
         DADA_SMMU_MAP_REQ req;
@@ -565,7 +566,7 @@ fail:
     return status;
 }
 
-static NTSTATUS EnsureReadyLocked(PDADA_IR_DEV dev) {
+static NTSTATUS EnsureReadyLocked(PDADA_IR_DEV dev, BOOLEAN allow_wait) {
     if (dev->Ready) return STATUS_SUCCESS;
     if (dev->Pinned) return STATUS_DEVICE_BUSY;
     if (!dev->Gcc || !dev->Se || !dev->GpiMap || !dev->Pin || !dev->RingVirt || !dev->DataVirt) {
@@ -578,7 +579,7 @@ static NTSTATUS EnsureReadyLocked(PDADA_IR_DEV dev) {
         return status;
     }
 
-    status = EnsureSmmuConfigured(dev);
+    status = EnsureSmmuConfigured(dev, allow_wait);
     if (!NT_SUCCESS(status)) {
         dev->Snap.HardwareStatus = (int32_t)status;
         return status;
@@ -706,9 +707,9 @@ NTSTATUS DadaIrHwPrepare(PDADA_IR_DEV dev) {
 NTSTATUS DadaIrHwEnterD0(PDADA_IR_DEV dev) {
     WdfWaitLockAcquire(dev->Lock, NULL);
     PinIdleLow(dev);
-    /* Best-effort bring-up in D0Entry; if dada_touch is not ready yet at early boot,
-     * lazy retry in EnsureReadyLocked will complete setup on first IOCTL/transmit. */
-    (VOID)EnsureReadyLocked(dev);
+    /* Best-effort non-blocking bring-up in D0Entry; never sleep inside PnP StartDevice
+     * waiting for sibling ROOT\DEVGEN\DADASMMU. Lazy retry completes on first IOCTL/transmit. */
+    (VOID)EnsureReadyLocked(dev, FALSE);
     WdfWaitLockRelease(dev->Lock);
     return STATUS_SUCCESS;
 }
@@ -757,7 +758,7 @@ static NTSTATUS TransmitRawLocked(
         return STATUS_INVALID_PARAMETER;
     }
 
-    NTSTATUS status = EnsureReadyLocked(dev);
+    NTSTATUS status = EnsureReadyLocked(dev, TRUE);
     if (!NT_SUCCESS(status)) {
         dev->Snap.ErrorCount++;
         dev->Snap.LastError = (int32_t)status;
@@ -886,7 +887,7 @@ NTSTATUS DadaIrHwTransmitPattern(
 
     WdfWaitLockAcquire(dev->Lock, NULL);
 
-    NTSTATUS status = EnsureReadyLocked(dev);
+    NTSTATUS status = EnsureReadyLocked(dev, TRUE);
     if (!NT_SUCCESS(status)) {
         dev->Snap.ErrorCount++;
         dev->Snap.LastError = (int32_t)status;
@@ -930,7 +931,7 @@ NTSTATUS DadaIrHwTransmitPattern(
 VOID DadaIrHwGetSnapshot(PDADA_IR_DEV dev, DADA_IR_SNAPSHOT *out) {
     WdfWaitLockAcquire(dev->Lock, NULL);
     if (!dev->Ready && !dev->Pinned) {
-        (VOID)EnsureReadyLocked(dev);
+        (VOID)EnsureReadyLocked(dev, TRUE);
     }
     if (dev->Pin) {
         dev->Snap.Gpio29IdleCtl = Rd(dev->Pin, 0x00u);
