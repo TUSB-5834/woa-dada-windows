@@ -206,9 +206,9 @@ static NTSTATUS StartLocked(GPU *g) {
     g->LastSubmitTime=g->PendingSince=g->RaisedAt=0;
     g->Stage=1;
     START_STAGE(DadaRenderPower);
-    NTSTATUS status=g->ClockMask?STATUS_SUCCESS:GpuPower(g,TRUE);
-    if(NT_SUCCESS(status)){g->Powered=TRUE;g->Stage=2;}
+    NTSTATUS status=GpuPower(g,TRUE);
     if(NT_SUCCESS(status)){
+        g->Powered=TRUE;g->Stage=2;
         START_STAGE(DadaRenderMmu);
         status=GpuMmuStart(g);
     }
@@ -229,7 +229,7 @@ static NTSTATUS StartLocked(GPU *g) {
     else {g->Fault=(ULONG)status;GpuStop(g);}
     return status;
 }
-static VOID StopLocked(GPU *g,BOOLEAN keepTables,BOOLEAN keepPower,BOOLEAN keepRscc) {
+static VOID StopLocked(GPU *g) {
     /* Serialize the Online gate with the ring producer before any ring or
        completion storage can be freed. Submit rechecks it inside RingLock. */
     KIRQL old;KeAcquireSpinLock(&g->RingLock,&old);g->Online=FALSE;KeReleaseSpinLock(&g->RingLock,old);
@@ -240,24 +240,13 @@ static VOID StopLocked(GPU *g,BOOLEAN keepTables,BOOLEAN keepPower,BOOLEAN keepR
         }
         Gw(g,REG_A6XX_GBIF_HALT,0);
     }
-    if(g->Powered && g->Stage>=3)GpuGmuStopEx(g,keepRscc);
+    if(g->Powered && g->Stage>=3)GpuGmuStop(g);
     BOOLEAN powered=g->Powered;g->Powered=FALSE;KeMemoryBarrier();
     if(g->Synchronize)g->Synchronize(g->Host);
-    if(powered) {
-        if(keepTables) {
-            GPU_BO *vm0Internal[]={&g->Sqe,&g->Aqe,&g->Ring,&g->Memory};
-            for(ULONG i=0;i<RTL_NUMBER_OF(vm0Internal);i++) {
-                if(vm0Internal[i]->Address) {
-                    (VOID)GpuMapRange(g,0,vm0Internal[i]->Address,vm0Internal[i]->Size,NULL,0,FALSE,FALSE);
-                    vm0Internal[i]->Address=0;
-                }
-            }
-        }
-        if(!keepPower)GpuMmuStopEx(g,keepTables);
-    }
+    if(powered)GpuMmuStop(g);
     GPU_BO *internal[]={&g->Cache,&g->Dummy,&g->Debug,&g->Log,&g->Hfi,&g->Sqe,&g->Aqe,&g->Ring,&g->Memory};
     for(ULONG i=0;i<RTL_NUMBER_OF(internal);i++)GpuFree(internal[i]);
-    if(!keepPower && g->ClockMask)GpuPower(g,FALSE);
+    if(g->ClockMask)GpuPower(g,FALSE);
 }
 
 NTSTATUS GpuStart(GPU *g) {
@@ -268,23 +257,5 @@ NTSTATUS GpuStart(GPU *g) {
 VOID GpuStop(GPU *g) {
     KeWaitForSingleObject(&g->MappingLock,Executive,KernelMode,FALSE,NULL);
     KeWaitForSingleObject(&g->PowerLock,Executive,KernelMode,FALSE,NULL);
-    StopLocked(g,FALSE,FALSE,FALSE);KeReleaseMutex(&g->PowerLock,FALSE);KeReleaseMutex(&g->MappingLock,FALSE);
-}
-VOID GpuSuspend(GPU *g) {
-    KeWaitForSingleObject(&g->MappingLock,Executive,KernelMode,FALSE,NULL);
-    KeWaitForSingleObject(&g->PowerLock,Executive,KernelMode,FALSE,NULL);
-    StopLocked(g,TRUE,FALSE,FALSE);KeReleaseMutex(&g->PowerLock,FALSE);KeReleaseMutex(&g->MappingLock,FALSE);
-}
-VOID GpuSuspendKeepPower(GPU *g) {
-    KeWaitForSingleObject(&g->MappingLock,Executive,KernelMode,FALSE,NULL);
-    KeWaitForSingleObject(&g->PowerLock,Executive,KernelMode,FALSE,NULL);
-    StopLocked(g,TRUE,TRUE,FALSE);KeReleaseMutex(&g->PowerLock,FALSE);KeReleaseMutex(&g->MappingLock,FALSE);
-}
-VOID GpuSuspendSlumberOnly(GPU *g) {
-    KeWaitForSingleObject(&g->MappingLock,Executive,KernelMode,FALSE,NULL);
-    KeWaitForSingleObject(&g->PowerLock,Executive,KernelMode,FALSE,NULL);
-    StopLocked(g,TRUE,TRUE,TRUE);KeReleaseMutex(&g->PowerLock,FALSE);KeReleaseMutex(&g->MappingLock,FALSE);
-}
-NTSTATUS GpuResume(GPU *g) {
-    return GpuStart(g);
+    StopLocked(g);KeReleaseMutex(&g->PowerLock,FALSE);KeReleaseMutex(&g->MappingLock,FALSE);
 }

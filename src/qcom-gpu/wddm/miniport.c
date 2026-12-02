@@ -50,11 +50,7 @@ static NTSTATUS Add(PDEVICE_OBJECT device,PVOID *context) {
     RegisterHardwareInfo(device);
 
     GpuInitialize(&a->Hardware,Synchronize,a);KeInitializeSpinLock(&a->QueueLock);KeInitializeMutex(&a->DisplayPowerLock,0);
-    KeInitializeEvent(&a->Wake,SynchronizationEvent,FALSE);
-    KeInitializeEvent(&a->QuiesceLock,SynchronizationEvent,TRUE);
-    KeInitializeEvent(&a->QuiescedEvent,NotificationEvent,FALSE);
-    KeInitializeEvent(&a->ResumeEvent,NotificationEvent,TRUE);
-    InitializeListHead(&a->Pending);InitializeListHead(&a->Free);InitializeListHead(&a->Inflight);InitializeListHead(&a->Contexts);KeInitializeSpinLock(&a->ContextLock);
+    KeInitializeEvent(&a->Wake,SynchronizationEvent,FALSE);InitializeListHead(&a->Pending);InitializeListHead(&a->Free);InitializeListHead(&a->Inflight);InitializeListHead(&a->Contexts);KeInitializeSpinLock(&a->ContextLock);
     KeInitializeDpc(&a->DisplayWake,DisplayWake,a);
     ExInitializeRundownProtection(&a->ScanoutAccess);
     for(ULONG i=0;i<A830_QUEUE_DEPTH;i++)InsertTailList(&a->Free,&a->Jobs[i].Entry);
@@ -101,84 +97,9 @@ static NTSTATUS StartWorker(A830_ADAPTER *a) {
     InterlockedExchange(&a->Stopping,0);
     return PsCreateSystemThread(&a->Thread,SYNCHRONIZE,&attributes,NULL,NULL,A830Worker,a);
 }
-NTSTATUS A830AdapterMpssQuiesce(A830_ADAPTER *a,BOOLEAN quiesce,PULONG ackOut) {
-    if(ackOut)*ackOut=0;
-    if(!a){if(ackOut)*ackOut=0xE0u;return STATUS_DEVICE_NOT_READY;}
-    if(KeGetCurrentIrql()!=PASSIVE_LEVEL){if(ackOut)*ackOut=0xE4u;return STATUS_INVALID_DEVICE_STATE;}
-    if(quiesce) {
-        KeWaitForSingleObject(&a->QuiesceLock,Executive,KernelMode,FALSE,NULL);
-        if(a->QuiesceDisabled || a->Stopping || a->Failed || a->QuiesceActive || !a->Thread) {
-            if(ackOut)*ackOut=0xE1u;
-            KeSetEvent(&a->QuiesceLock,IO_NO_INCREMENT,FALSE);
-            return STATUS_INVALID_DEVICE_STATE;
-        }
-        ULONG mode=a->QuiesceMode;
-        if(mode==4u) {
-            if(ackOut)*ackOut=0x14u;
-            KeSetEvent(&a->QuiesceLock,IO_NO_INCREMENT,FALSE);
-            return STATUS_SUCCESS;
-        }
-        if(ackOut)*ackOut=1u;
-        if(mode==10u) {
-            InterlockedExchange(&a->Quiescing,10);
-            KeSetEvent(&a->Wake,IO_NO_INCREMENT,FALSE);
-        } else if(mode!=5u && mode!=7u) {
-            LONG workerMode=(mode==8u || mode==9u || mode==11u)?(LONG)mode:1;
-            KeClearEvent(&a->QuiescedEvent);
-            if(workerMode==1)KeClearEvent(&a->ResumeEvent);
-            InterlockedExchange(&a->Quiescing,workerMode);
-            { KIRQL old; KeAcquireSpinLock(&a->QueueLock,&old); KeReleaseSpinLock(&a->QueueLock,old); }
-            KeSetEvent(&a->Wake,IO_NO_INCREMENT,FALSE);
-            LARGE_INTEGER timeout;timeout.QuadPart=-50000000LL;
-            if(KeWaitForSingleObject(&a->QuiescedEvent,Executive,KernelMode,FALSE,&timeout)!=STATUS_SUCCESS) {
-                InterlockedExchange(&a->Quiescing,0);
-                KeSetEvent(&a->ResumeEvent,IO_NO_INCREMENT,FALSE);
-                KeSetEvent(&a->Wake,IO_NO_INCREMENT,FALSE);
-                KeSetEvent(&a->QuiesceLock,IO_NO_INCREMENT,FALSE);
-                if(ackOut)*ackOut=0xE2u;
-                return STATUS_IO_TIMEOUT;
-            }
-        }
-        if(ackOut)*ackOut=2u;
-        if(a->BridgeAttached && (mode<=7u || mode==11u))A830BridgeQuiesceBegin(a,mode);
-        else if(!a->BridgeAttached && mode==0u)GpuSuspend(&a->Hardware);
-        else if(!a->BridgeAttached && mode==2u)GpuSuspendKeepPower(&a->Hardware);
-        else if(!a->BridgeAttached && mode==3u)GpuSuspendSlumberOnly(&a->Hardware);
-        a->QuiesceActive=TRUE;
-        if(ackOut)*ackOut=mode?(0x10u|mode):3u;
-        return STATUS_SUCCESS;
-    }
-    if(a->QuiesceMode==4u){if(ackOut)*ackOut=0x24u;return STATUS_SUCCESS;}
-    if(!a->QuiesceActive){if(ackOut)*ackOut=0xE5u;return STATUS_SUCCESS;}
-    ULONG mode=a->QuiesceMode;
-    BOOLEAN hwStopped=(mode==0u || mode==2u || mode==3u);
-    NTSTATUS st=(a->BridgeAttached && (mode<=7u || mode==11u))?A830BridgeQuiesceEnd(a,mode):(hwStopped?GpuResume(&a->Hardware):STATUS_SUCCESS);
-#ifndef DADA_RENDER_ONLY
-    if(!a->BridgeAttached && hwStopped && NT_SUCCESS(st))QcomGpuScanoutAfterQuiesce(a);
-#endif
-    if(!NT_SUCCESS(st))InterlockedExchange(&a->Failed,st);
-    a->QuiesceActive=FALSE;
-    if(mode!=5u && mode!=7u) {
-        InterlockedExchange(&a->Quiescing,0);
-        KeSetEvent(&a->ResumeEvent,IO_NO_INCREMENT,FALSE);
-        KeSetEvent(&a->Wake,IO_NO_INCREMENT,FALSE);
-    }
-    KeSetEvent(&a->QuiesceLock,IO_NO_INCREMENT,FALSE);
-    if(ackOut)*ackOut=NT_SUCCESS(st)?(mode?(0x20u|mode):4u):0xE3u;
-    return st;
-}
-static VOID EnableMpssQuiesce(A830_ADAPTER *a) {
-    a->QuiesceDisabled=FALSE;a->QuiesceActive=FALSE;
-}
-static VOID DisableMpssQuiesce(A830_ADAPTER *a) {
-    KeWaitForSingleObject(&a->QuiesceLock,Executive,KernelMode,FALSE,NULL);
-    a->QuiesceDisabled=TRUE;
-    KeSetEvent(&a->QuiesceLock,IO_NO_INCREMENT,FALSE);
-}
 NTSTATUS A830AdapterStop(PVOID context) {
     A830_ADAPTER *a=context;
 
-    DisableMpssQuiesce(a);
     StopWorker(a);
 #ifndef DADA_RENDER_ONLY
     NTSTATUS display=A830DpuStop(a);
@@ -306,7 +227,6 @@ static NTSTATUS Start(PVOID context,PDXGK_START_INFO start,PDXGKRNL_INTERFACE dx
 #endif
     if(NT_SUCCESS(status))status=StartWorker(a);
 
-    if(NT_SUCCESS(status))EnableMpssQuiesce(a);
     if(NT_SUCCESS(status))A830BridgeAttach(a);
     PlatformLockRelease(&gpuBootGuard);
 #ifdef DADA_UNIFIED_GPU

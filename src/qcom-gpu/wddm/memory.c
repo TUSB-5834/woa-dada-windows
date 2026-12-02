@@ -211,7 +211,6 @@ NTSTATUS APIENTRY A830Paging(HANDLE adapter,DXGKARG_BUILDPAGINGBUFFER *p) {
     } else if(p->Operation==DXGK_OPERATION_FLUSH_TLB) {
         const D3DGPU_PHYSICAL_ADDRESS *root=&p->FlushTlb.RootPageTableAddress;
         if(root->SegmentId>1 || (root->SegmentId==1 && ((root->SegmentOffset&4095) || root->SegmentOffset>A830_SEGMENT_BYTES-PAGE_SIZE)))return STATUS_INVALID_PARAMETER;
-        if(a->BridgeAttached)A830BridgeWaitActive();
         NTSTATUS status=GpuFlushMappings(&a->Hardware,0);if(!NT_SUCCESS(status))return status;
     } else if(p->Operation==DXGK_OPERATION_MAP_APERTURE_SEGMENT) {
         if(p->MapApertureSegment.SegmentId!=2)return STATUS_INVALID_PARAMETER;

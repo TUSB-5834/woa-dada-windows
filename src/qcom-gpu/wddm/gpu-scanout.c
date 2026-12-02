@@ -142,20 +142,6 @@ BOOLEAN QcomGpuScanoutBusy(PVOID context) {
     GPU_SCANOUT *s=((A830_ADAPTER *)context)->GpuScanout;
     return s && InterlockedCompareExchange(&s->Barrier,0,0)!=0;
 }
-BOOLEAN QcomGpuScanoutRetirePending(PVOID context) {
-    A830_ADAPTER *a=context;GPU_SCANOUT *s=a->GpuScanout;
-    if(!s || !s->Pending)return FALSE;
-    NTSTATUS retired=QcomGpuScanoutRetire(a);
-    if(retired==STATUS_PENDING)return TRUE;
-    if(!NT_SUCCESS(retired)){InterlockedExchange(&a->Failed,retired);return FALSE;}
-    DropRequest(&s->Active);
-    return FALSE;
-}
-VOID QcomGpuScanoutAfterQuiesce(PVOID context) {
-    GPU_SCANOUT *s=((A830_ADAPTER *)context)->GpuScanout;
-    if(!s)return;
-    s->Pending=FALSE;s->Fence=0;
-}
 BOOLEAN QcomGpuScanoutEnabled(PVOID context) {return ((A830_ADAPTER *)context)->GpuScanout!=NULL;}
 #ifdef DADA_UNIFIED_GPU
 VOID QcomGpuScanoutNotifyColor(PVOID context) {
