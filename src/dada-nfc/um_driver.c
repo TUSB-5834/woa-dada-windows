@@ -17,6 +17,7 @@ typedef struct {
     HANDLE RxHandle;
     HANDLE StopEvent;
     HANDLE RxEvent;
+    HANDLE RxReadyEvent;
     HANDLE RxThread;
     volatile LONG Online;
     UCHAR RxBuffer[DADA_NFC_MAX_FRAME_BYTES];
@@ -48,6 +49,9 @@ static DWORD WINAPI RxReaderThread(LPVOID param) {
     DN_UM_CONTEXT *c = (DN_UM_CONTEXT *)param;
     HANDLE waits[2] = { c->StopEvent, c->RxEvent };
     ULONG consecutive_errors = 0u;
+
+    if (c->RxReadyEvent)
+        SetEvent(c->RxReadyEvent);
 
     while (InterlockedCompareExchange(&c->Online, 0, 0) != 0) {
         OVERLAPPED ovl;
@@ -143,6 +147,10 @@ static VOID CloseTransportHandles(DN_UM_CONTEXT *c) {
         CloseHandle(c->RxEvent);
         c->RxEvent = NULL;
     }
+    if (c->RxReadyEvent) {
+        CloseHandle(c->RxReadyEvent);
+        c->RxReadyEvent = NULL;
+    }
     if (c->StopEvent) {
         CloseHandle(c->StopEvent);
         c->StopEvent = NULL;
@@ -179,7 +187,8 @@ static NTSTATUS DnUmD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
 
     c->StopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     c->RxEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (!c->StopEvent || !c->RxEvent) {
+    c->RxReadyEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!c->StopEvent || !c->RxEvent || !c->RxReadyEvent) {
         CloseTransportHandles(c);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -225,6 +234,11 @@ static NTSTATUS DnUmD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
         CloseTransportHandles(c);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+    SetThreadPriority(c->RxThread, THREAD_PRIORITY_ABOVE_NORMAL);
+    /* Wait until RxReaderThread is running and has posted its first READ_FRAME IOCTL
+     * before DnUmPostStart triggers NfcCx's CORE_RESET / CORE_INIT sequence. */
+    WaitForSingleObject(c->RxReadyEvent, 1000u);
+    Sleep(15u);
     return STATUS_SUCCESS;
 }
 

@@ -537,6 +537,14 @@ static int arm_st54l_rf_mode(DN_CORE *c) {
     return DN_OK;
 }
 
+int dn_arm_rf_mode(DN_CORE *c) {
+    if (!c || !c->running)
+        return DN_ERR_STATE;
+    if (c->rf_mode_armed)
+        return DN_OK;
+    return arm_st54l_rf_mode(c);
+}
+
 static void apply_ce_set_config(const DN_CORE *c, uint8_t *buf, size_t len) {
     if (!c->ce_cfg.enabled || len < 4u || buf[0] != 0x20u || buf[1] != 0x02u)
         return;

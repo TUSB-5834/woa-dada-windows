@@ -321,13 +321,18 @@ static NTSTATUS ClocksOn(PDADA_IR_DEV dev) {
 
 static VOID ClocksOff(PDADA_IR_DEV dev) {
     if (dev->ClocksSaved && dev->Gcc) {
-        PLATFORM_LOCK_GUARD guard = { 0 };
-        BOOLEAN locked = NT_SUCCESS(PlatformGccVoteLockAcquire(&guard));
-        ULONG cur = Rd(dev->Gcc, DADA_IR_GCC_VOTE_REG);
-        if (cur != MAXULONG) {
-            Wr(dev->Gcc, DADA_IR_GCC_VOTE_REG, cur & ~dev->ChangedVote);
+        /* Only clear IR's private SE7 clock bit; never clear QUPv3 wrap 1 shared
+         * wrapper bits (0x00f) which dada_bluetooth (SE2) may still rely on! */
+        ULONG private_vote = dev->ChangedVote & DADA_IR_GCC_VOTE_S7;
+        if (private_vote) {
+            PLATFORM_LOCK_GUARD guard = { 0 };
+            BOOLEAN locked = NT_SUCCESS(PlatformGccVoteLockAcquire(&guard));
+            ULONG cur = Rd(dev->Gcc, DADA_IR_GCC_VOTE_REG);
+            if (cur != MAXULONG) {
+                Wr(dev->Gcc, DADA_IR_GCC_VOTE_REG, cur & ~private_vote);
+            }
+            if (locked) PlatformLockRelease(&guard);
         }
-        if (locked) PlatformLockRelease(&guard);
         dev->ClocksSaved = FALSE;
         dev->ChangedVote = 0u;
     }
