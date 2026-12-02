@@ -348,15 +348,25 @@ NTSTATUS HspClocksOn(PHSP_CTX Ctx)
     Ctx->ClockRate = (ULONG)rate;
     Ctx->ClockDivider = (ULONG)((rate + 15000000 - 1) / 15000000);
     if (!Ctx->ClockDivider || Ctx->ClockDivider > 4095) return STATUS_DEVICE_CONFIGURATION_ERROR;
-    ULONG old = HspRd(Ctx->Gcc, 0x52008), old2 = HspRd(Ctx->Gcc, 0x52010);
-    if (old == MAXULONG || old2 == MAXULONG) return STATUS_IO_DEVICE_ERROR;
-    Ctx->ChangedVotes[0] = HSP_VOTE_ALL & ~old;
-    Ctx->ChangedVotes[1] = (1u << 29) & ~old2;
-    Ctx->ClocksSaved = TRUE;
-    HspWr(Ctx->Gcc, 0x52008, old | HSP_VOTE_ALL);
-    HspWr(Ctx->Gcc, 0x52010, old2 | (1u << 29));
-    if ((HspRd(Ctx->Gcc, 0x52008) & HSP_VOTE_ALL) != HSP_VOTE_ALL ||
-        !(HspRd(Ctx->Gcc, 0x52010) & (1u << 29))) return STATUS_IO_DEVICE_ERROR;
+    {
+        PLATFORM_LOCK_GUARD guard = {0};
+        NTSTATUS lockStatus = PlatformGccVoteLockAcquire(&guard);
+        if (!NT_SUCCESS(lockStatus)) return lockStatus;
+        ULONG old = HspRd(Ctx->Gcc, 0x52008), old2 = HspRd(Ctx->Gcc, 0x52010);
+        if (old == MAXULONG || old2 == MAXULONG) {
+            PlatformLockRelease(&guard);
+            return STATUS_IO_DEVICE_ERROR;
+        }
+        Ctx->ChangedVotes[0] = HSP_VOTE_ALL & ~old;
+        Ctx->ChangedVotes[1] = (1u << 29) & ~old2;
+        Ctx->ClocksSaved = TRUE;
+        HspWr(Ctx->Gcc, 0x52008, old | HSP_VOTE_ALL);
+        HspWr(Ctx->Gcc, 0x52010, old2 | (1u << 29));
+        BOOLEAN ok = ((HspRd(Ctx->Gcc, 0x52008) & HSP_VOTE_ALL) == HSP_VOTE_ALL) &&
+                     ((HspRd(Ctx->Gcc, 0x52010) & (1u << 29)) != 0);
+        PlatformLockRelease(&guard);
+        if (!ok) return STATUS_IO_DEVICE_ERROR;
+    }
     const ULONG halt[] = {0x2315C, 0x23148, 0x23140, 0x23144, 0x1827C, 0x188BC};
     for (ULONG h = 0; h < RTL_NUMBER_OF(halt); h++) {
         ULONG retry;
@@ -401,8 +411,11 @@ VOID HspRestoreBoard(PHSP_CTX Ctx)
         Ctx->PinsSaved = FALSE;
     }
     if (Ctx->ClocksSaved) {
+        PLATFORM_LOCK_GUARD guard = {0};
+        BOOLEAN locked = NT_SUCCESS(PlatformGccVoteLockAcquire(&guard));
         HspWr(Ctx->Gcc, 0x52008, HspRd(Ctx->Gcc, 0x52008) & ~Ctx->ChangedVotes[0]);
         HspWr(Ctx->Gcc, 0x52010, HspRd(Ctx->Gcc, 0x52010) & ~Ctx->ChangedVotes[1]);
+        if (locked) PlatformLockRelease(&guard);
         Ctx->ClocksSaved = FALSE;
     }
 }

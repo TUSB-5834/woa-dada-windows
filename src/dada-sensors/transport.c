@@ -982,7 +982,7 @@ static NTSTATUS EnsureSmmuFastrpcConfigured(VOID) {
     WDF_IO_TARGET_OPEN_PARAMS open_params;
     WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(&open_params, (PUNICODE_STRING)&name, GENERIC_READ | GENERIC_WRITE);
     open_params.ShareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE;
-    for (ULONG attempt = 0u; attempt < 10u; attempt++) {
+    for (ULONG attempt = 0u; attempt < 100u; attempt++) {
         status = WdfIoTargetOpen(target, &open_params);
         if (NT_SUCCESS(status)) break;
         if (status != STATUS_OBJECT_NAME_NOT_FOUND && status != STATUS_NO_SUCH_DEVICE) break;
