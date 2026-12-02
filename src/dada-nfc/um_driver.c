@@ -110,9 +110,17 @@ static DWORD WINAPI RxReaderThread(LPVOID param) {
             break;
 
         if (got >= 3u && got <= sizeof(c->RxBuffer)) {
-            NTSTATUS st = WdfMemoryAssignBuffer(c->RxMemory, c->RxBuffer, got);
-            if (NT_SUCCESS(st))
-                st = NfcCxNciReadNotification(c->Device, c->RxMemory);
+            WDF_OBJECT_ATTRIBUTES mattrs;
+            WDF_OBJECT_ATTRIBUTES_INIT(&mattrs);
+            mattrs.ParentObject = c->Device;
+            WDFMEMORY mem = NULL;
+            PVOID buf = NULL;
+            NTSTATUS st = WdfMemoryCreate(&mattrs, NonPagedPoolNx, 0u, got, &mem, &buf);
+            if (NT_SUCCESS(st)) {
+                RtlCopyMemory(buf, c->RxBuffer, got);
+                st = NfcCxNciReadNotification(c->Device, mem);
+                WdfObjectDelete(mem);
+            }
             if (!NT_SUCCESS(st)) {
                 SignalFault(c);
                 break;
@@ -242,9 +250,18 @@ static NTSTATUS DnUmD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
 }
 
 static NTSTATUS DnUmPostStart(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
-    UNREFERENCED_PARAMETER(previous);
     NFC_CX_HARDWARE_EVENT ev = { STATUS_SUCCESS, HostActionStart };
-    return NfcCxHardwareEvent(device, &ev);
+    NTSTATUS st = NfcCxHardwareEvent(device, &ev);
+    if (!NT_SUCCESS(st)) {
+        DN_UM_CONTEXT *c = DnUmContext(device);
+        CloseTransportHandles(c);
+        Sleep(250u);
+        if (NT_SUCCESS(DnUmD0Entry(device, previous))) {
+            NFC_CX_HARDWARE_EVENT ev2 = { STATUS_SUCCESS, HostActionStart };
+            st = NfcCxHardwareEvent(device, &ev2);
+        }
+    }
+    return st;
 }
 
 static NTSTATUS DnUmPreStop(WDFDEVICE device, WDF_POWER_DEVICE_STATE next) {
