@@ -155,14 +155,14 @@ BOOLEAN SmProcessorNotification(PEPHANDLE handle, ULONG notification, PVOID data
     }
     case PEP_NOTIFY_PPM_QUERY_FEEDBACK_COUNTERS: {
         PPEP_PPM_QUERY_FEEDBACK_COUNTERS counters = data;
+        ULONG peak_khz = SmFrequencyKhz[domain][SM_LEVEL_COUNT - 1];
         if (counters->Count != 2)
             return FALSE;
         RtlZeroMemory(counters->Counters, 2 * sizeof(counters->Counters[0]));
         for (i = 0; i < 2; i++) {
             counters->Counters[i].Type = PROCESSOR_FEEDBACK_TYPE_INSTANTANEOUS;
             counters->Counters[i].Counter = i;
-            counters->Counters[i].NominalRate =
-                i ? Sm.NominalKhz[domain] : (Sm.NominalKhz[domain] + 500) / 1000;
+            counters->Counters[i].NominalRate = i ? peak_khz : (peak_khz + 500) / 1000;
         }
         return TRUE;
     }
@@ -181,8 +181,9 @@ BOOLEAN SmProcessorNotification(PEPHANDLE handle, ULONG notification, PVOID data
     }
     case PEP_NOTIFY_PPM_QUERY_PERF_CAPABILITIES: {
         PPEP_PPM_QUERY_PERF_CAPABILITIES capabilities = data;
-        capabilities->HighestPerformance = SmFrequencyKhz[domain][SM_LEVEL_COUNT - 1];
-        capabilities->NominalPerformance = Sm.NominalKhz[domain];
+        ULONG peak_khz = SmFrequencyKhz[domain][SM_LEVEL_COUNT - 1];
+        capabilities->HighestPerformance = peak_khz;
+        capabilities->NominalPerformance = peak_khz;
         capabilities->LowestNonlinearPerformance = SmFrequencyKhz[domain][0];
         capabilities->LowestPerformance = capabilities->LowestNonlinearPerformance;
         capabilities->DomainId = domain;
