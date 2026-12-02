@@ -141,7 +141,7 @@ NTSTATUS QbtHardwareStart(QBT *c) {
     c->BootDeadline = KeQueryInterruptTime() + 200000000;
     {
         PLATFORM_LOCK_GUARD guard = {0};
-        (VOID)PlatformLockAcquire(&guard, FALSE);
+        (VOID)PlatformGccVoteLockAcquire(&guard);
         ULONG prev = QbtRead(c->G, 0x52010);
         c->AddedVotes = 0x40f & ~prev;
         for (ULONG tries = 0; tries < 5u; tries++) {
@@ -285,7 +285,7 @@ VOID QbtStop(QBT *c) {
     }
     if (c->Voted) {
         PLATFORM_LOCK_GUARD guard = {0};
-        (VOID)PlatformLockAcquire(&guard, FALSE);
+        (VOID)PlatformGccVoteLockAcquire(&guard);
         QbtWrite(c->G, 0x52010, QbtRead(c->G, 0x52010) & ~c->AddedVotes);
         PlatformLockRelease(&guard);
         c->Voted = FALSE;

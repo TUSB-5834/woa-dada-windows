@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "ir.h"
 #include "../dada-smmu/abi.h"
+#include "../platform/lock.h"
 
 /* GENI SE registers */
 #define SE_FORCE_DEFAULT        0x020u
@@ -238,8 +239,15 @@ static NTSTATUS StopGpi(PDADA_IR_DEV dev) {
 static NTSTATUS ClocksOn(PDADA_IR_DEV dev) {
     if (!dev->Gcc) return STATUS_INVALID_DEVICE_STATE;
     if (!dev->ClocksSaved) {
+        PLATFORM_LOCK_GUARD guard = { 0 };
+        NTSTATUS lock_st = PlatformGccVoteLockAcquire(&guard);
+        if (!NT_SUCCESS(lock_st)) {
+            dev->Snap.ClockStatus = (int32_t)lock_st;
+            return lock_st;
+        }
         ULONG old = Rd(dev->Gcc, DADA_IR_GCC_VOTE_REG);
         if (old == MAXULONG) {
+            PlatformLockRelease(&guard);
             dev->Snap.ClockStatus = (int32_t)STATUS_IO_DEVICE_ERROR;
             return STATUS_IO_DEVICE_ERROR;
         }
@@ -247,7 +255,9 @@ static NTSTATUS ClocksOn(PDADA_IR_DEV dev) {
         dev->ChangedVote = DADA_IR_GCC_VOTE_ALL & ~old;
         dev->ClocksSaved = TRUE;
         Wr(dev->Gcc, DADA_IR_GCC_VOTE_REG, old | DADA_IR_GCC_VOTE_ALL);
-        if ((Rd(dev->Gcc, DADA_IR_GCC_VOTE_REG) & DADA_IR_GCC_VOTE_ALL) != DADA_IR_GCC_VOTE_ALL) {
+        BOOLEAN ok = (Rd(dev->Gcc, DADA_IR_GCC_VOTE_REG) & DADA_IR_GCC_VOTE_ALL) == DADA_IR_GCC_VOTE_ALL;
+        PlatformLockRelease(&guard);
+        if (!ok) {
             dev->Snap.ClockStatus = (int32_t)STATUS_IO_DEVICE_ERROR;
             return STATUS_IO_DEVICE_ERROR;
         }
@@ -311,10 +321,13 @@ static NTSTATUS ClocksOn(PDADA_IR_DEV dev) {
 
 static VOID ClocksOff(PDADA_IR_DEV dev) {
     if (dev->ClocksSaved && dev->Gcc) {
+        PLATFORM_LOCK_GUARD guard = { 0 };
+        BOOLEAN locked = NT_SUCCESS(PlatformGccVoteLockAcquire(&guard));
         ULONG cur = Rd(dev->Gcc, DADA_IR_GCC_VOTE_REG);
         if (cur != MAXULONG) {
             Wr(dev->Gcc, DADA_IR_GCC_VOTE_REG, cur & ~dev->ChangedVote);
         }
+        if (locked) PlatformLockRelease(&guard);
         dev->ClocksSaved = FALSE;
         dev->ChangedVote = 0u;
     }
@@ -339,7 +352,7 @@ static NTSTATUS EnsureSmmuConfigured(PDADA_IR_DEV dev) {
                                                 GENERIC_READ | GENERIC_WRITE);
     open_params.ShareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE;
 
-    for (ULONG attempt = 0u; attempt < 10u; attempt++) {
+    for (ULONG attempt = 0u; attempt < 100u; attempt++) {
         status = WdfIoTargetOpen(target, &open_params);
         if (NT_SUCCESS(status)) break;
         if (status != STATUS_OBJECT_NAME_NOT_FOUND && status != STATUS_NO_SUCH_DEVICE) break;

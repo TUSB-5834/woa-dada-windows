@@ -251,7 +251,7 @@ static NTSTATUS VoteI2cHubClocks(PDADA_AUDIO_DEV dev) {
     }
 
     PLATFORM_LOCK_GUARD guard = { 0 };
-    NTSTATUS lock_st = PlatformLockAcquire(&guard, TRUE);
+    NTSTATUS lock_st = PlatformGccVoteLockAcquire(&guard);
     if (!NT_SUCCESS(lock_st)) return lock_st;
 
     ULONG cur = DadaMmioRead32(dev->Gcc, DADA_GCC_APCS_CLK_BR_ENA_VOTE);
@@ -282,7 +282,7 @@ static VOID RestoreI2cHubClocks(PDADA_AUDIO_DEV dev) {
     if (!dev->ClocksVoted || !dev->Gcc) return;
     if (dev->SavedGccVoteBits != 0) {
         PLATFORM_LOCK_GUARD guard = { 0 };
-        if (NT_SUCCESS(PlatformLockAcquire(&guard, TRUE))) {
+        if (NT_SUCCESS(PlatformGccVoteLockAcquire(&guard))) {
             ULONG cur = DadaMmioRead32(dev->Gcc, DADA_GCC_APCS_CLK_BR_ENA_VOTE);
             DadaMmioWrite32(dev->Gcc, DADA_GCC_APCS_CLK_BR_ENA_VOTE, cur & ~dev->SavedGccVoteBits);
             KeMemoryBarrier();

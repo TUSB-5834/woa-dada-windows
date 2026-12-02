@@ -127,7 +127,11 @@ static VOID ShmWriteWords(AUDIO_RUNTIME *rt, ULONG offset, const UCHAR *src, ULO
 
 static NTSTATUS EnsureSmmuAudioConfigured(PDADA_AUDIO_DEV dev, AUDIO_RUNTIME *rt) {
     NTSTATUS st = STATUS_OBJECT_NAME_NOT_FOUND;
-    for (ULONG attempt = 0u; attempt < 10u; attempt++) {
+    for (ULONG attempt = 0u; attempt < 100u; attempt++) {
+        if (dev->Stopping) {
+            dev->SmmuStatus = STATUS_CANCELLED;
+            return STATUS_CANCELLED;
+        }
         st = OpenKernelBrokerHandle(DADA_SMMU_DEVICE_NT_PATH, &rt->TouchHandle);
         if (NT_SUCCESS(st)) break;
         if (st != STATUS_OBJECT_NAME_NOT_FOUND && st != STATUS_NO_SUCH_DEVICE) break;
@@ -154,7 +158,19 @@ static NTSTATUS EnsureSmmuAudioConfigured(PDADA_AUDIO_DEV dev, AUDIO_RUNTIME *rt
 }
 
 static NTSTATUS EnsureGlinkAdspAppsReady(PDADA_AUDIO_DEV dev, AUDIO_RUNTIME *rt) {
-    NTSTATUS st = OpenKernelBrokerHandle(L"\\Device\\DadaSensorsRpc", &rt->SensorsHandle);
+    NTSTATUS st = STATUS_OBJECT_NAME_NOT_FOUND;
+    for (ULONG attempt = 0u; attempt < 100u; attempt++) {
+        if (dev->Stopping) {
+            dev->GlinkStatus = STATUS_CANCELLED;
+            return STATUS_CANCELLED;
+        }
+        st = OpenKernelBrokerHandle(L"\\Device\\DadaSensorsRpc", &rt->SensorsHandle);
+        if (NT_SUCCESS(st)) break;
+        if (st != STATUS_OBJECT_NAME_NOT_FOUND && st != STATUS_NO_SUCH_DEVICE) break;
+        LARGE_INTEGER delay;
+        delay.QuadPart = -1000000LL;
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    }
     if (!NT_SUCCESS(st)) {
         dev->GlinkStatus = st;
         return st;

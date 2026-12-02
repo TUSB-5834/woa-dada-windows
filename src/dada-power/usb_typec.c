@@ -2,6 +2,7 @@
 /* Phase 3 Type-C USB2/USB3 + Reversible CC Orientation + SMMU/QSCRATCH/eUSB2 Host support
  * for Xiaomi 15 (dada / SM8750-AB). */
 #include "usb_typec.h"
+#include "../platform/lock.h"
 
 #define APPS_SMMU_PHYS          0x15000000ULL
 #define APPS_SMMU_MAP_SIZE      0x00002000u
@@ -117,11 +118,14 @@ static BOOLEAN smmu_match_sid(dp_u32 smr, dp_u32 sid) {
 
 static VOID ensure_usb_smmu(DP_TYPEC_HW *hw) {
     if (hw->UsbSmmuChecked || !hw->Smmu) return;
+
+    PLATFORM_LOCK_GUARD guard = { 0 };
+    if (!NT_SUCCESS(PlatformLockAcquire(&guard, TRUE))) return;
     hw->UsbSmmuChecked = TRUE;
 
     dp_u32 idr0 = rd32(hw->Smmu, SMMU_IDR0);
     dp_u32 count = idr0 & 0xffu;
-    if (idr0 == MAXULONG || count == 0u) return;
+    if (idr0 == MAXULONG || count == 0u) goto done;
     if (count > 128u) count = 128u;
 
     dp_u32 ufs_slot = MAXULONG, ufs_s2cr = 0u;
@@ -129,7 +133,7 @@ static VOID ensure_usb_smmu(DP_TYPEC_HW *hw) {
 
     for (dp_u32 s = 0u; s < count; s++) {
         dp_u32 smr = rd32(hw->Smmu, SMMU_SMR(s));
-        if (smr == MAXULONG) return;
+        if (smr == MAXULONG) goto done;
         if ((smr & SMMU_SMR_VALID) == 0u) {
             if (free_slot == MAXULONG) free_slot = s;
             continue;
@@ -147,7 +151,7 @@ static VOID ensure_usb_smmu(DP_TYPEC_HW *hw) {
         hw->UsbSmmuSlot = usb_slot;
         hw->UsbSmmuSmr  = rd32(hw->Smmu, SMMU_SMR(usb_slot));
         hw->UsbSmmuS2cr = rd32(hw->Smmu, SMMU_S2CR(usb_slot));
-        return;
+        goto done;
     }
 
     /* DWC3 SID 0x40 missing from SMMU: program safe bypass matching UFS 0x60! */
@@ -167,6 +171,8 @@ static VOID ensure_usb_smmu(DP_TYPEC_HW *hw) {
             }
         }
     }
+done:
+    PlatformLockRelease(&guard);
 }
 
 static VOID set_eusb2_mode(DP_TYPEC_HW *hw, BOOLEAN enable_host) {
