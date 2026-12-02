@@ -213,7 +213,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path) {
     driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = SmControl;
     SmThermalInitialize();
     Sm.DisplayOn = 1;
-    if (SmReadUlongParam(L"EnableRetention", 0) == 1)
+    if (SmReadUlongParam(L"EnableRetention", 1) != 0)
         Sm.Retention = SmPsci(0x8400000Au, SM_CPU_SUSPEND) >= 0 ? 1 : 0;
     else
         Sm.Retention = 0;
