@@ -234,7 +234,6 @@ static NTSTATUS DnUmD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
         CloseTransportHandles(c);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    SetThreadPriority(c->RxThread, THREAD_PRIORITY_ABOVE_NORMAL);
     /* Wait until RxReaderThread is running and has posted its first READ_FRAME IOCTL
      * before DnUmPostStart triggers NfcCx's CORE_RESET / CORE_INIT sequence. */
     WaitForSingleObject(c->RxReadyEvent, 1000u);
