@@ -892,6 +892,27 @@ static NTSTATUS StreamSegmentToMapped(const WCHAR *dir_prefix, const WCHAR *stem
     return st;
 }
 
+static ULONG QueryModemBootMode(VOID) {
+    UNICODE_STRING path, name;
+    RtlInitUnicodeString(&path, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\dada_modem\\Parameters");
+    RtlInitUnicodeString(&name, L"MpssBootMode");
+    OBJECT_ATTRIBUTES attr;
+    HANDLE key = NULL;
+    InitializeObjectAttributes(&attr, &path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    if (!NT_SUCCESS(ZwOpenKey(&key, KEY_QUERY_VALUE, &attr))) return 0u;
+    UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+    ULONG used = 0;
+    PKEY_VALUE_PARTIAL_INFORMATION info = (PKEY_VALUE_PARTIAL_INFORMATION)buf;
+    NTSTATUS st = ZwQueryValueKey(key, &name, KeyValuePartialInformation, buf, sizeof(buf), &used);
+    ZwClose(key);
+    if (NT_SUCCESS(st) && info->Type == REG_DWORD && info->DataLength == sizeof(ULONG)) {
+        return *(const ULONG *)info->Data;
+    }
+    return 0u;
+}
+
+static NTSTATUS DadaNotifyGpuQuiesce(BOOLEAN quiesce, ULONG *ack_out);
+
 static NTSTATUS PilLoadAndAuth(
     const WCHAR *dir_prefix,
     const WCHAR *stem,
@@ -899,6 +920,10 @@ static NTSTATUS PilLoadAndAuth(
     ULONGLONG mem_phys,
     ULONG mem_size,
     ULONG base_step,
+    ULONG boot_mode,
+    PLATFORM_LOCK_GUARD *gpu_boot_guard,
+    BOOLEAN *gpu_quiesced,
+    ULONGLONG *quiesce_start_100ns,
     PUCHAR *retained_meta,
     ULONG *retained_meta_size,
     DADA_MODEM_BOOT_REPLY *reply)
@@ -1037,10 +1062,11 @@ static NTSTATUS PilLoadAndAuth(
         if (!NT_SUCCESS(st)) goto out;
     }
 
-    /* 3. Load segments into WC mapping and unmap BEFORE PAS_AUTH_AND_RESET */
+    /* 3. Load segments into WC (or NC for mode 4) mapping and unmap BEFORE PAS_AUTH_AND_RESET */
     reply->Step = base_step + 3u;
     PHYSICAL_ADDRESS seg_pa = { .QuadPart = (LONGLONG)mem_phys };
-    PUCHAR mapped = (PUCHAR)MmMapIoSpaceEx(seg_pa, mem_size, PAGE_READWRITE | PAGE_WRITECOMBINE);
+    ULONG cache_flag = (boot_mode == 4u) ? PAGE_NOCACHE : PAGE_WRITECOMBINE;
+    PUCHAR mapped = (PUCHAR)MmMapIoSpaceEx(seg_pa, mem_size, PAGE_READWRITE | cache_flag);
     if (!mapped) {
         st = STATUS_INSUFFICIENT_RESOURCES;
         goto out;
@@ -1067,11 +1093,33 @@ static NTSTATUS PilLoadAndAuth(
     TraceStep("after_segments", reply->Step, pas_id, mem_phys, (LONG)st);
     if (!NT_SUCCESS(st)) goto out;
 
+    /* Narrow-window GPU quiesce (modes 2 & 3): enter ONLY right before MPSS PAS_AUTH_AND_RESET */
+    if (pas_id == MPSS_PAS_ID && (boot_mode == 2u || boot_mode == 3u) &&
+        gpu_boot_guard && gpu_quiesced && !*gpu_quiesced) {
+        (VOID)PlatformGpuMpssBootLockAcquire(gpu_boot_guard);
+        if (quiesce_start_100ns) *quiesce_start_100ns = KeQueryInterruptTime();
+        ULONG gpu_ack = 0u;
+        NTSTATUS gpu_q_st = DadaNotifyGpuQuiesce(TRUE, &gpu_ack);
+        TraceStep("GPU_QUIESCE_BEGIN", 4u, gpu_ack, boot_mode, (LONG)gpu_q_st);
+        *gpu_quiesced = TRUE;
+    }
+
     /* 4. PAS_AUTH_AND_RESET (0x42000205) */
     reply->Step = base_step + 4u;
     TraceStep("before_PAS_AUTH_RESET", reply->Step, pas_id, 0, 0);
     st = QcomScmCall4(QCOM_SCM_FN_PAS_AUTH_AND_RESET, 0x01ULL, pas_id, 0, 0, 0, reply);
     TraceStep("after_PAS_AUTH_RESET", reply->Step, pas_id, reply->ScmRes0, reply->ScmRet);
+
+    /* Mode 2: release GPU quiesce IMMEDIATELY after PAS_AUTH_AND_RESET returns */
+    if (pas_id == MPSS_PAS_ID && boot_mode == 2u && gpu_boot_guard && gpu_quiesced && *gpu_quiesced) {
+        ULONG gpu_end_ack = 0u;
+        NTSTATUS gpu_end_st = DadaNotifyGpuQuiesce(FALSE, &gpu_end_ack);
+        ULONGLONG dt_ms = (quiesce_start_100ns && *quiesce_start_100ns)
+            ? (KeQueryInterruptTime() - *quiesce_start_100ns) / 10000ULL : 0ULL;
+        TraceStep("GPU_QUIESCE_END", 43u, gpu_end_ack, dt_ms, (LONG)gpu_end_st);
+        PlatformLockRelease(gpu_boot_guard);
+        *gpu_quiesced = FALSE;
+    }
 
 out:
     if (NT_SUCCESS(st)) {
@@ -1179,6 +1227,8 @@ NTSTATUS DadaMpssBootFromWindows(DADA_MODEM_BOOT_REPLY *reply) {
     PLATFORM_LOCK_GUARD gpu_boot_guard;
     RtlZeroMemory(&gpu_boot_guard, sizeof(gpu_boot_guard));
     BOOLEAN gpu_quiesced = FALSE;
+    ULONGLONG quiesce_start_100ns = 0ULL;
+    ULONG boot_mode = QueryModemBootMode();
 
     MPSS_HW_MAP hw;
     RtlZeroMemory(&hw, sizeof(hw));
@@ -1209,12 +1259,16 @@ NTSTATUS DadaMpssBootFromWindows(DADA_MODEM_BOOT_REPLY *reply) {
         InterlockedExchange(&gMpssBooted, 0);
     }
 
-    /* Serialize with GPU startup and temporarily suspend Adreno GMU/GX during MPSS cold boot. */
-    NTSTATUS gpu_lock_st = PlatformGpuMpssBootLockAcquire(&gpu_boot_guard);
-    ULONG gpu_ack = 0u;
-    NTSTATUS gpu_q_st = DadaNotifyGpuQuiesce(TRUE, &gpu_ack);
-    TraceStep("GPU_QUIESCE_BEGIN", 4u, gpu_ack, (ULONGLONG)(ULONG)gpu_lock_st, (LONG)gpu_q_st);
-    gpu_quiesced = TRUE;
+    /* Mode 0 (default): full-span GPU quiesce. Modes 1/4: zero GPU quiesce + max BCMs. Modes 2/3: narrow window. */
+    TraceStep("MPSS_BOOT_MODE", 4u, boot_mode, 0u, 0);
+    if (boot_mode == 0u) {
+        NTSTATUS gpu_lock_st = PlatformGpuMpssBootLockAcquire(&gpu_boot_guard);
+        quiesce_start_100ns = KeQueryInterruptTime();
+        ULONG gpu_ack = 0u;
+        NTSTATUS gpu_q_st = DadaNotifyGpuQuiesce(TRUE, &gpu_ack);
+        TraceStep("GPU_QUIESCE_BEGIN", 4u, gpu_ack, (ULONGLONG)(ULONG)gpu_lock_st, (LONG)gpu_q_st);
+        gpu_quiesced = TRUE;
+    }
 
     /* 1. Ensure 4 MiB RMTFS shared memory is allocated & assigned before MPSS boots */
     reply->Step = 5u;
@@ -1256,19 +1310,27 @@ NTSTATUS DadaMpssBootFromWindows(DADA_MODEM_BOOT_REPLY *reply) {
     TraceStep("after_mx", reply->Step, (ULONG)mx_st, (ULONG)mxc_st, 0);
 
     /* 5. Vote SM8750 MPSS rproc_ddr + crypto_ddr BCMs (including SH0 and ACV enable_mask=BIT(0)) */
-    static const struct { const CHAR *Name; ULONG VoteX; ULONG VoteY; } kBcms[] = {
+    typedef struct { const CHAR *Name; ULONG VoteX; ULONG VoteY; } MPSS_BCM_VOTE;
+    static const MPSS_BCM_VOTE kBcmsBase[] = {
         { "CE0", 0x80u, 0x80u }, { "SN3", 0x80u, 0x80u }, { "SH1", 1u, 1u },
         { "SH0", 0x80u, 0x80u }, { "MC0", 0x80u, 0x80u }, { "ACV", 0u, 1u }
     };
+    static const MPSS_BCM_VOTE kBcmsMax[] = {
+        { "CN0", 1u, 1u }, { "SN0", 0x800u, 0x800u },
+        { "CE0", 0x800u, 0x800u }, { "SN3", 0x800u, 0x800u }, { "SH1", 1u, 1u },
+        { "SH0", 0x3FFFu, 0x3FFFu }, { "MC0", 0x3FFFu, 0x3FFFu }, { "ACV", 0u, 1u }
+    };
+    const MPSS_BCM_VOTE *bcms = (boot_mode == 1u || boot_mode == 4u) ? kBcmsMax : kBcmsBase;
+    ULONG bcm_count = (boot_mode == 1u || boot_mode == 4u) ? RTL_NUMBER_OF(kBcmsMax) : RTL_NUMBER_OF(kBcmsBase);
     reply->Step = 13u;
     ULONG acv_addr = 0, acv_cmd = 0;
     NTSTATUS acv_st = STATUS_NOT_FOUND;
-    for (ULONG i = 0; i < RTL_NUMBER_OF(kBcms); i++) {
-        ULONG addr = CmdDbAddr(hw.CmdDb, kBcms[i].Name);
+    for (ULONG i = 0; i < bcm_count; i++) {
+        ULONG addr = CmdDbAddr(hw.CmdDb, bcms[i].Name);
         if (!addr) continue; /* Non-fatal if a board Cmd-DB omits an optional BCM */
-        ULONG cmd = BCM_TCS_CMD(kBcms[i].VoteX, kBcms[i].VoteY);
+        ULONG cmd = BCM_TCS_CMD(bcms[i].VoteX, bcms[i].VoteY);
         st = RpmhWriteSingle(&hw, addr, cmd);
-        if (kBcms[i].Name[0] == 'A' && kBcms[i].Name[1] == 'C' && kBcms[i].Name[2] == 'V') {
+        if (bcms[i].Name[0] == 'A' && bcms[i].Name[1] == 'C' && bcms[i].Name[2] == 'V') {
             acv_addr = addr;
             acv_cmd = cmd;
             acv_st = st;
@@ -1276,17 +1338,18 @@ NTSTATUS DadaMpssBootFromWindows(DADA_MODEM_BOOT_REPLY *reply) {
         if (!NT_SUCCESS(st)) break;
     }
     TraceStep("after_ACV", reply->Step, acv_addr, acv_cmd, (LONG)acv_st);
-    TraceStep("after_BCMs", reply->Step, 0, 0, (LONG)st);
+    TraceStep("after_BCMs", reply->Step, boot_mode, bcm_count, (LONG)st);
     if (!NT_SUCCESS(st)) goto cleanup;
 
     /* 6. Load & authenticate modem_dtb (PAS 0x26 -> 0x9B000000) */
     st = PilLoadAndAuth(chosen_dir, L"modem_dtb", MPSS_DTB_PAS_ID, MPSS_DTB_MEM_PHYS, MPSS_DTB_MEM_SIZE,
-                        20u, &dtb_meta, &dtb_meta_sz, reply);
+                        20u, boot_mode, NULL, NULL, NULL, &dtb_meta, &dtb_meta_sz, reply);
     if (!NT_SUCCESS(st)) goto cleanup;
 
     /* 7. Load & authenticate modem (PAS 0x04 -> 0x8BA00000) */
     st = PilLoadAndAuth(chosen_dir, L"modem", MPSS_PAS_ID, MPSS_MEM_PHYS, MPSS_MEM_SIZE,
-                        30u, &modem_meta, &modem_meta_sz, reply);
+                        30u, boot_mode, &gpu_boot_guard, &gpu_quiesced, &quiesce_start_100ns,
+                        &modem_meta, &modem_meta_sz, reply);
     if (!NT_SUCCESS(st)) goto cleanup;
 
     InterlockedExchange(&gMpssBooted, 1);
@@ -1329,7 +1392,8 @@ cleanup:
     if (gpu_quiesced) {
         ULONG gpu_end_ack = 0u;
         NTSTATUS gpu_end_st = DadaNotifyGpuQuiesce(FALSE, &gpu_end_ack);
-        TraceStep("GPU_QUIESCE_END", 43u, gpu_end_ack, (ULONGLONG)(ULONG)gpu_end_st, (LONG)st);
+        ULONGLONG dt_ms = quiesce_start_100ns ? (KeQueryInterruptTime() - quiesce_start_100ns) / 10000ULL : 0ULL;
+        TraceStep("GPU_QUIESCE_END", 43u, gpu_end_ack, dt_ms, (LONG)gpu_end_st);
         PlatformLockRelease(&gpu_boot_guard);
     }
     if (modem_meta) MmFreeContiguousMemorySpecifyCache(modem_meta, modem_meta_sz, MmNonCached);
@@ -1529,7 +1593,7 @@ NTSTATUS DadaPasBootIpaFws(DADA_MODEM_BOOT_REPLY *reply) {
     ULONG meta_sz = 0;
     NTSTATUS st = PilLoadAndAuth(chosen_dir, L"ipa_fws", DADA_IPA_PAS_ID,
                                  DADA_IPA_GSI_MEM_PHYS, DADA_IPA_GSI_MEM_SIZE,
-                                 60u, &meta, &meta_sz, reply);
+                                 60u, 0u, NULL, NULL, NULL, &meta, &meta_sz, reply);
     if (meta) MmFreeContiguousMemorySpecifyCache(meta, meta_sz, MmNonCached);
     reply->NtStatus = (dm_i32)st;
     return st;
