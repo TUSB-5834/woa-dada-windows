@@ -95,9 +95,10 @@ static VOID PollWorkerThread(PVOID ctx) {
             TryDeliverRxFrames(c);
 
         LARGE_INTEGER wait;
-        /* 2 ms poll when an NfcCx session has a pending read IRP; 25 ms when idle */
-        wait.QuadPart = (c->core.running && InterlockedCompareExchange(&c->pending_read_count, 0, 0) > 0)
-                        ? -20000LL : -250000LL;
+        /* 2 ms poll while a read IRP is pending or during initial NCI handshake; 25 ms when idle */
+        BOOLEAN fast = c->core.running &&
+                       (InterlockedCompareExchange(&c->pending_read_count, 0, 0) > 0 || c->core.tx_frames < 8u);
+        wait.QuadPart = fast ? -20000LL : -250000LL;
         KeWaitForSingleObject(&c->poll_wake, Executive, KernelMode, FALSE, &wait);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
@@ -203,6 +204,8 @@ static VOID DnControlIoctl(WDFQUEUE queue, WDFREQUEST request, size_t out_len, s
         status = DnHardwarePowerOn(c);
         if (NT_SUCCESS(status)) {
             int rc = dn_open(&c->core);
+            if (rc == DN_OK)
+                rc = dn_arm_rf_mode(&c->core);
             status = MapCoreErr(rc);
         }
         WdfWaitLockRelease(c->io_lock);

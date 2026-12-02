@@ -147,6 +147,9 @@ void dn_get_trace(const DN_CORE *c, DADA_NFC_TRACE *out);
 /* Runs ST54L reset pulse on GPIO34 and drains boot notifications, capturing HW/FW rev. */
 int dn_open(DN_CORE *c);
 
+/* Pre-arms ST54L RF mode (2F 02 02 02 01) before NfcCx starts its NCI init timeout timer. */
+int dn_arm_rf_mode(DN_CORE *c);
+
 /* Marks session closed while keeping RESET high (ST54L shares package with eSE). */
 void dn_close(DN_CORE *c);
 

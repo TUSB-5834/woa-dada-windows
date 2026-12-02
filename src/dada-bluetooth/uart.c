@@ -284,10 +284,15 @@ VOID QbtStop(QBT *c) {
         c->PinsSaved = FALSE;
     }
     if (c->Voted) {
-        PLATFORM_LOCK_GUARD guard = {0};
-        (VOID)PlatformGccVoteLockAcquire(&guard);
-        QbtWrite(c->G, 0x52010, QbtRead(c->G, 0x52010) & ~c->AddedVotes);
-        PlatformLockRelease(&guard);
+        /* Only clear BT's private SE2 clock bit (0x400); never clear QUPv3 wrap 1 shared
+         * wrapper bits (0x00f) which dada_ir (SE7) may still rely on! */
+        ULONG privateVote = c->AddedVotes & 0x400u;
+        if (privateVote) {
+            PLATFORM_LOCK_GUARD guard = {0};
+            (VOID)PlatformGccVoteLockAcquire(&guard);
+            QbtWrite(c->G, 0x52010, QbtRead(c->G, 0x52010) & ~privateVote);
+            PlatformLockRelease(&guard);
+        }
         c->Voted = FALSE;
     }
 }
@@ -305,7 +310,7 @@ VOID QbtRuntimeFill(QBT *c) {
     }
     QbtWrite(c->U, 0x614, 0x3300003d | (c->TxAt < c->TxLength ? 0x40000000 : 0));
 }
-static VOID DrainRx(QBT *c) {
+VOID QbtDrainRx(QBT *c) {
     ULONG status = QbtRead(c->U, 0x804), words = status & 0x1ffffff;
     if (words > 48)
         QbtSetFault(c, STATUS_DEVICE_DATA_ERROR, 1u, 0u, 0u, status);
@@ -344,7 +349,7 @@ BOOLEAN QbtIsr(WDFINTERRUPT interrupt, ULONG message) {
     ULONG m = rawM & QbtRead(c->U, 0x614), s = rawS & QbtRead(c->U, 0x644);
     QbtWrite(c->U, 0x618, rawM);
     QbtWrite(c->U, 0x648, rawS);
-    DrainRx(c);
+    QbtDrainRx(c);
     if ((s & 0x0300060c) || (m & 0x3300003c))
         QbtSetFault(c, STATUS_DEVICE_DATA_ERROR, 3u, m, s, QbtRead(c->U, 0x804));
     if (c->TxBytes) {
@@ -371,7 +376,7 @@ NTSTATUS QbtInterruptEnable(WDFINTERRUPT interrupt, WDFDEVICE device) {
     QbtWrite(c->U, 0x614, 0);
     QbtWrite(c->U, 0x644, 0x0f00063c);
     InterlockedExchange(&c->Online, 1);
-    DrainRx(c);
+    QbtDrainRx(c);
     QbtWrite(c->U, 0xe1c, 0x0c);
     WdfDpcEnqueue(c->Dpc);
     return STATUS_SUCCESS;

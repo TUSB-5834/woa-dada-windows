@@ -464,14 +464,32 @@ static VOID QbtWatchdog(WDFTIMER timer) {
     WdfSpinLockAcquire(c->WorkLock);
     ULONGLONG now = KeQueryInterruptTime();
     WdfInterruptAcquireLock(c->Interrupt);
-    BOOLEAN expired = c->TxBytes && now >= c->TxDeadline;
+    BOOLEAN recovered = FALSE;
+    if (c->TxBytes && !c->TxDone) {
+        ULONG rawM = QbtRead(c->U, 0x610);
+        if (rawM & 1u) {
+            /* Hardware already finished TX (M_CMD_DONE latched) but IRQ edge was missed. */
+            QbtWrite(c->U, 0x618, rawM);
+            c->TxDone = TRUE;
+            QbtWrite(c->U, 0x614, 0x3300003c);
+            recovered = TRUE;
+        }
+    }
+    if ((QbtRead(c->U, 0x804) & 0x1ffffffu) > 0u) {
+        ULONG rawS = QbtRead(c->U, 0x640);
+        if (rawS)
+            QbtWrite(c->U, 0x648, rawS);
+        QbtDrainRx(c);
+        recovered = TRUE;
+    }
+    BOOLEAN expired = !recovered && c->TxBytes && !c->TxDone && now >= c->TxDeadline;
     BOOLEAN idle = c->TxBytes == NULL;
     ULONG txLen = c->TxLength, txAt = c->TxAt;
     WdfInterruptReleaseLock(c->Interrupt);
     if (expired)
         QbtSetFault(c, STATUS_IO_TIMEOUT, 6u, QbtRead(c->U, 0x610), QbtRead(c->U, 0x800), (txLen << 16) | (txAt & 0xffffu));
     BOOLEAN service =
-        expired ||
+        recovered || expired ||
         (idle && (c->Ibs.State == 2 || (c->Ibs.State == 0 && now - c->Ibs.ChangedAt >= QBT_IBS_IDLE_TICKS)));
     WdfSpinLockRelease(c->WorkLock);
     if (service)

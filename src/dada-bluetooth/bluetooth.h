@@ -100,6 +100,7 @@ NTSTATUS QbtFastClock(QBT *);
 NTSTATUS QbtHardwareStart(QBT *);
 VOID QbtIrqOff(QBT *);
 VOID QbtRuntimeFill(QBT *);
+VOID QbtDrainRx(QBT *);
 EVT_WDF_INTERRUPT_ISR QbtIsr;
 EVT_WDF_INTERRUPT_ENABLE QbtInterruptEnable;
 EVT_WDF_INTERRUPT_DISABLE QbtInterruptDisable;
