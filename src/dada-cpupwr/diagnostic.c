@@ -2,9 +2,12 @@
 #include <wdmsec.h>
 
 #define SNAPSHOT_WORDS 96u
+#define DDR_SNAPSHOT_WORDS 24u
 #define GET_CPU_POWER CTL_CODE(FILE_DEVICE_UNKNOWN, 0x830, METHOD_BUFFERED, FILE_READ_ACCESS)
 #define SET_CPU_RETENTION CTL_CODE(FILE_DEVICE_UNKNOWN, 0x831, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 #define GET_CPU_STANDBY CTL_CODE(FILE_DEVICE_UNKNOWN, 0x832, METHOD_BUFFERED, FILE_READ_ACCESS)
+#define GET_DDR_POWER CTL_CODE(FILE_DEVICE_UNKNOWN, 0x833, METHOD_BUFFERED, FILE_READ_ACCESS)
+#define SET_DDR_MODE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x834, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 static const GUID ControlGuid = {
     0xfca463e1, 0x4d56, 0x4a2c, {0xad, 0x6e, 0xa9, 0x43, 0x33, 0x08, 0x75, 0x01}};
 static UNICODE_STRING Parameters;
@@ -168,6 +171,49 @@ NTSTATUS SmControl(PDEVICE_OBJECT device, PIRP irp) {
             out[3] = (ULONG)InterlockedCompareExchange(&Sm.RetentionRejects, 0, 0);
             bytes = 4 * sizeof(ULONG);
             status = STATUS_SUCCESS;
+        }
+    } else if (stack->Parameters.DeviceIoControl.IoControlCode == GET_DDR_POWER) {
+        if (stack->Parameters.DeviceIoControl.OutputBufferLength < DDR_SNAPSHOT_WORDS * sizeof(ULONG))
+            status = STATUS_BUFFER_TOO_SMALL;
+        else {
+            ULONG *out = irp->AssociatedIrp.SystemBuffer;
+            RtlZeroMemory(out, DDR_SNAPSHOT_WORDS * sizeof(ULONG));
+            out[0] = DDR_SNAPSHOT_WORDS * sizeof(ULONG);
+            out[1] = 1u;
+            out[2] = (ULONG)InterlockedCompareExchange(&Sm.Ddr.Mode, 0, 0);
+            out[3] = Sm.Ddr.Available;
+            out[4] = Sm.Ddr.CurrentTier;
+            out[5] = Sm.Ddr.TargetTier;
+            out[6] = Sm.Ddr.Sh0Addr;
+            out[7] = Sm.Ddr.Sh0Unit;
+            out[8] = Sm.Ddr.Sh0Width;
+            out[9] = Sm.Ddr.Sh0Vote;
+            out[10] = Sm.Ddr.Mc0Addr;
+            out[11] = Sm.Ddr.Mc0Unit;
+            out[12] = Sm.Ddr.Mc0Width;
+            out[13] = Sm.Ddr.Mc0Vote;
+            out[14] = Sm.Ddr.AcvAddr;
+            out[15] = Sm.Ddr.AcvVote;
+            out[16] = Sm.Ddr.VotesOk;
+            out[17] = Sm.Ddr.VotesFail;
+            out[18] = Sm.Ddr.SkipsBusy;
+            out[19] = (ULONG)Sm.Ddr.LastStatus;
+            out[20] = Sm.Ddr.RscMajor;
+            out[21] = Sm.Ddr.InitTried;
+            bytes = DDR_SNAPSHOT_WORDS * sizeof(ULONG);
+            status = STATUS_SUCCESS;
+        }
+    } else if (stack->Parameters.DeviceIoControl.IoControlCode == SET_DDR_MODE) {
+        if (stack->Parameters.DeviceIoControl.InputBufferLength < sizeof(ULONG))
+            status = STATUS_BUFFER_TOO_SMALL;
+        else {
+            ULONG req = *(const ULONG *)irp->AssociatedIrp.SystemBuffer;
+            if (req > 2u) {
+                status = STATUS_INVALID_PARAMETER;
+            } else {
+                SmDdrSetMode(req);
+                status = STATUS_SUCCESS;
+            }
         }
     }
     irp->IoStatus.Status = status;
