@@ -184,8 +184,8 @@ static NTSTATUS DnUmD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    /* Wait up to 10 s for ROOT\DEVGEN\DADANFCHW (dada_nfc_hw.sys) to expose \\.\DadaNfcHw. */
-    for (ULONG attempt = 0u; attempt < 100u; attempt++) {
+    /* Wait up to 20 s for ROOT\DEVGEN\DADANFCHW (dada_nfc_hw.sys) to expose \\.\DadaNfcHw. */
+    for (ULONG attempt = 0u; attempt < 200u; attempt++) {
         if (c->TxHandle == INVALID_HANDLE_VALUE) {
             c->TxHandle = CreateFileW(L"\\\\.\\DadaNfcHw", GENERIC_READ | GENERIC_WRITE,
                                       FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0u, NULL);
@@ -203,15 +203,16 @@ static NTSTATUS DnUmD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
         return STATUS_DEVICE_NOT_READY;
     }
 
+    /* Retry session start up to 5 s in case dada_nfc_hw is still completing PnP PrepareHardware/D0Entry. */
     DWORD dummy = 0u;
     BOOL started = FALSE;
-    for (ULONG attempt = 0u; attempt < 3u; attempt++) {
+    for (ULONG attempt = 0u; attempt < 20u; attempt++) {
         if (DeviceIoControl(c->TxHandle, DADA_NFC_SESSION_START_IOCTL, NULL, 0u, NULL, 0u, &dummy, NULL)) {
             started = TRUE;
             break;
         }
-        if (attempt + 1u < 3u)
-            Sleep(150u);
+        if (attempt + 1u < 20u)
+            Sleep(250u);
     }
     if (!started) {
         CloseTransportHandles(c);
