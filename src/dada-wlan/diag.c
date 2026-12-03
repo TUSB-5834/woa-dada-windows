@@ -92,6 +92,7 @@ VOID DadaWlanDiagCleanup(WDFOBJECT object)
 
 NTSTATUS DadaWlanDiagCreate(WDFDRIVER driver, WDFDEVICE target)
 {
+    KeInitializeSpinLock(&WcnGetDevice(target)->DadaConnectLock);
     DadaWlanReadFactoryMac(driver, WcnGetDevice(target));
     DECLARE_CONST_UNICODE_STRING(security, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
     DECLARE_CONST_UNICODE_STRING(name, L"\\Device\\DadaWlanDiag");
@@ -123,12 +124,15 @@ NTSTATUS DadaWlanDiagCreate(WDFDRIVER driver, WDFDEVICE target)
 
 VOID DadaWlanSnapshot(WDFQUEUE queue, WDFREQUEST request, size_t output, size_t input, ULONG code)
 {
-    UNREFERENCED_PARAMETER(output);
     if (code != DADA_WLAN_SNAPSHOT_IOCTL || input) {
         WdfRequestComplete(request, STATUS_INVALID_DEVICE_REQUEST); return;
     }
     DADA_WLAN_SNAPSHOT *s;
-    NTSTATUS status = WdfRequestRetrieveOutputBuffer(request, sizeof(*s), (PVOID *)&s, NULL);
+    size_t size = sizeof(*s);
+    if (output >= sizeof(DADA_WLAN_GROUP_SNAPSHOT)) size = sizeof(DADA_WLAN_GROUP_SNAPSHOT);
+    else if (output >= sizeof(DADA_WLAN_CONNECT_SNAPSHOT)) size = sizeof(DADA_WLAN_CONNECT_SNAPSHOT);
+    else if (output >= sizeof(DADA_WLAN_EXTENDED_SNAPSHOT)) size = sizeof(DADA_WLAN_EXTENDED_SNAPSHOT);
+    NTSTATUS status = WdfRequestRetrieveOutputBuffer(request, size, (PVOID *)&s, NULL);
     if (NT_SUCCESS(status)) {
         PWCN_DEVICE d = WcnGetDevice(DadaWlanDiagContext(WdfIoQueueGetDevice(queue))->target);
         RtlZeroMemory(s, sizeof(*s)); s->size = sizeof(*s); s->version = DADA_WLAN_SNAPSHOT_VERSION;
@@ -142,7 +146,29 @@ VOID DadaWlanSnapshot(WDFQUEUE queue, WDFREQUEST request, size_t output, size_t 
         s->join_state = d->Join.State; s->join_failed = d->Join.Failed;
         s->dma_guard_reason = d->DadaDmaGuardReason; s->smmu = d->DadaSmmu;
         s->qmi_message = d->DadaQmiMsg; s->qmi_result = d->DadaQmiResult; s->qmi_error = d->DadaQmiError;
-        WdfRequestSetInformation(request, sizeof(*s));
+        if (size >= sizeof(DADA_WLAN_EXTENDED_SNAPSHOT)) {
+            KIRQL irql;
+            KeAcquireSpinLock(&d->DadaConnectLock, &irql);
+            ((DADA_WLAN_EXTENDED_SNAPSHOT *)s)->scan = d->DadaWlanScan;
+            if (size >= sizeof(DADA_WLAN_CONNECT_SNAPSHOT)) {
+                DADA_WLAN_CONNECT_SNAPSHOT *full = (DADA_WLAN_CONNECT_SNAPSHOT *)s;
+                full->last = d->DadaConnectLast;
+                full->last_failed = d->DadaConnectFailed;
+            }
+            KeReleaseSpinLock(&d->DadaConnectLock, irql);
+        }
+        if (size == sizeof(DADA_WLAN_GROUP_SNAPSHOT)) {
+            DADA_WLAN_GROUP_SNAPSHOT *group = (DADA_WLAN_GROUP_SNAPSHOT *)s;
+            group->tkip_selected = d->DadaTkipSelected;
+            group->tkip_keys_parsed = d->DadaTkipKeysParsed;
+            group->tkip_keys_sent = d->DadaTkipKeysSent;
+            group->tkip_keys_ready = d->DadaTkipKeysReady;
+            group->tkip_rx = d->DadaTkipRx;
+            group->tkip_mic_failures = d->DadaTkipMicFailures;
+            group->station_group_tkip = d->Join.Ap.GroupTkip;
+            group->station_authorized = d->Join.Authorized;
+        }
+        WdfRequestSetInformation(request, size);
     }
     WdfRequestComplete(request, status);
 }

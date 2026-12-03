@@ -30,7 +30,7 @@ NTSTATUS S8FtPrepare(S8 *S,const WDI_CONNECT_BSS_ENTRY_CONTAINER &B,const WCN_JO
     F->Enabled=TRUE;F->Reassoc=A.FtMode==2;RtlCopyMemory(F->Mde,Md.pElements,5);
     if(!F->Reassoc){F->AssocLength=WcnRsnBuild(F->AssocIes,A.Auth,A.Pmf,FALSE);F->AssocIes[19]=A.Akm;RtlCopyMemory(F->AssocIes+F->AssocLength,F->Mde,5);F->AssocLength+=5;F->Ready=TRUE;return STATUS_SUCCESS;}
     auto &Ft=B.FTReAssocParameters.FTE;UCHAR *P=F->Request;Jputle16(P,2);Jputle16(P+2,1);Jputle16(P+4,0);
-    F->RequestLength=6+WcnRsnBuildCached(P+6,A.Auth,A.Pmf,FALSE,B.FTReAssocParameters.PMKR0Name.pmkname.Name);P[6+19]=A.Akm;
+    F->RequestLength=6+WcnRsnBuildCached(P+6,A.Auth,A.Pmf,FALSE,B.FTReAssocParameters.PMKR0Name.pmkname.Name,FALSE);P[6+19]=A.Akm;
     RtlCopyMemory(P+F->RequestLength,F->Mde,5);F->RequestLength+=5;RtlCopyMemory(P+F->RequestLength,Ft.pElements,Ft.ElementCount);F->RequestLength+=Ft.ElementCount;
     if(F->RequestLength>488){RtlSecureZeroMemory(F,sizeof(*F));return STATUS_INVALID_BUFFER_SIZE;}return STATUS_SUCCESS;
 }
