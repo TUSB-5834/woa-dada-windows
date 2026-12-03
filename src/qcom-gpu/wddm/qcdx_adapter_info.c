@@ -59,9 +59,9 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
         c->HighestAcceptableAddress.QuadPart = 0xFFFFFFFFFFFULL;
         c->MemoryManagementCaps.VirtualAddressingSupported = 1;
         c->MemoryManagementCaps.GpuMmuSupported = 1;
-        c->MemoryManagementCaps.NonCpuVisiblePrimary = 1;
-        c->FlipCaps.FlipOnVSyncMmIo = 1;
         if (a->DisplayActive) {
+            c->MemoryManagementCaps.NonCpuVisiblePrimary = 1;
+            c->FlipCaps.FlipOnVSyncMmIo = 1;
             c->FlipCaps.FlipInterval = 1;
             c->FlipCaps.FlipImmediateMmIo = 1;
             c->FlipCaps.FlipIndependent = 1;

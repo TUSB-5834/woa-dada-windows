@@ -52,7 +52,10 @@ typedef struct {
 struct QCDX_ALLOCATION {
     qct_allocation_info_t Info;
     ULONGLONG AlignedSize;
+    ULONGLONG TotalAlignedSize;
+    ULONGLONG UniqueHandle;
     ULONG SegmentId;
+    ULONG OutCpuMemFlags;
     D3DGPU_PHYSICAL_ADDRESS Resident;
 };
 
@@ -133,6 +136,8 @@ struct QCDX_ADAPTER {
     ULONGLONG QpcFreqKhz;
     ULONG SystemMemSizeMb;
     ULONG ChipRevIdOverride;
+    BOOLEAN EnableUnifiedDisplay;
+    volatile LONG64 NextAllocHandle;
     CHAR RegistryPathAnsi[260];
 
     /* Unified UEFI GOP linear-framebuffer display state */

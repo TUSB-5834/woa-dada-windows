@@ -416,7 +416,8 @@ NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION 
         }
         ULONGLONG expectedPrivateSize = (ULONGLONG)QCT_ALLOC_HEADER_SIZE +
                                         (ULONGLONG)req.numSubresources * QCT_ALLOC_SUBRESOURCE_SIZE;
-        if (expectedPrivateSize != (ULONGLONG)info->PrivateDriverDataSize) {
+        if (expectedPrivateSize != (ULONGLONG)info->PrivateDriverDataSize &&
+            info->PrivateDriverDataSize != QCT_ALLOC_MIN_SIZE) {
             status = STATUS_INVALID_PARAMETER;
             break;
         }
@@ -426,13 +427,16 @@ NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION 
         }
 
         ULONGLONG limit = min(a->Memory.Shared.Bytes, (ULONGLONG)GPU_BUFFER_LIMIT);
-        if (!req.allocationSize || req.allocationSize > limit) {
+        if (!req.allocationSize || req.allocationSize > limit || req.extraTailSize > limit) {
             status = STATUS_INVALID_PARAMETER;
             break;
         }
 
         ULONGLONG alignedSize = (req.allocationSize + PAGE_SIZE - 1) & ~(ULONGLONG)(PAGE_SIZE - 1);
-        if (!alignedSize || alignedSize > limit) {
+        ULONGLONG totalSize = req.allocationSize + (ULONGLONG)req.extraTailSize;
+        ULONGLONG totalAlignedSize = (totalSize + PAGE_SIZE - 1) & ~(ULONGLONG)(PAGE_SIZE - 1);
+        if (!alignedSize || alignedSize > limit || totalSize < req.allocationSize ||
+            !totalAlignedSize || totalAlignedSize > limit) {
             status = STATUS_INVALID_PARAMETER;
             break;
         }
@@ -450,6 +454,9 @@ NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION 
             break;
         }
 
+        BOOLEAN isGpuVaAlloc = ((req.allocFlags & 1u) == 0u &&
+                                (req.cpuMemFlags & QCT_CPUMEM_FLAG_GPUVA_RESIDENT) != 0u);
+
         QCDX_ALLOCATION *allocation = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*allocation), QCDX_TAG);
         if (!allocation) {
             status = STATUS_INSUFFICIENT_RESOURCES;
@@ -457,7 +464,10 @@ NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION 
         }
         allocation->Info = req;
         allocation->AlignedSize = alignedSize;
+        allocation->TotalAlignedSize = totalAlignedSize;
+        allocation->UniqueHandle = (ULONGLONG)InterlockedIncrement64(&a->NextAllocHandle);
         allocation->SegmentId = isPrimary ? 1u : 2u;
+        allocation->OutCpuMemFlags = isGpuVaAlloc ? QCT_CPUMEM_FLAG_GPUVA_RESIDENT : 0u;
 
         info->hAllocation = allocation;
         info->Size = (SIZE_T)alignedSize;
@@ -474,11 +484,30 @@ NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION 
         info->SupportedWriteSegmentSet = isPrimary ? 1 : 2;
         info->EvictionSegmentSet = 0;
 
+        /*
+         * Match official qcdxkm8480.sys DxKmDdiCreateAllocation FlagsWddm2 semantics:
+         *   - CpuVisible = 1 by default unless allocFlags bit 9 (non-CPU-visible) is set.
+         *   - Cached = 1 when !(allocFlags & 1) and (allocFlags & 0x80) (libgsluser cache bit).
+         *   - AccessedPhysically = 1 only for non-GPUVA / primary allocations.
+         *   - HardwareProtected (allocFlags bit 14) clears CpuVisible & Cached.
+         */
         info->FlagsWddm2.Value &= ~0x0007C3FFu;
-        info->FlagsWddm2.CpuVisible = (isPrimary || (req.cpuMemFlags & QCT_CPUMEM_FLAG_CPU_VISIBLE) || !req.cpuMemFlags) ? 1 : 0;
-        info->FlagsWddm2.AccessedPhysically = 1;
-        if (!isPrimary && ((req.cpuMemFlags & QCT_CPUMEM_FLAG_CPU_CACHED) || !req.cpuMemFlags)) {
+        info->FlagsWddm2.CpuVisible = ((req.allocFlags & (1u << 9)) == 0u) ? 1 : 0;
+        if (req.allocFlags & (1u << 1)) info->FlagsWddm2.Overlay = 1;
+        if (req.allocFlags & (1u << 5)) info->FlagsWddm2.Capture = 1;
+        if (req.flags0 & (1u << 3)) info->FlagsWddm2.HistoryBuffer = 1;
+        if (!isGpuVaAlloc) info->FlagsWddm2.AccessedPhysically = 1;
+        if (!isPrimary && (req.allocFlags & 1u) == 0u && (req.allocFlags & (1u << 7)) != 0u) {
             info->FlagsWddm2.Cached = 1;
+        }
+        if (req.allocFlags & (1u << 14)) {
+            info->FlagsWddm2.CpuVisible = 0;
+            info->FlagsWddm2.Cached = 0;
+            info->FlagsWddm2.HardwareProtected = 1;
+        }
+        if (isPrimary) {
+            info->FlagsWddm2.CpuVisible = 1;
+            info->FlagsWddm2.AccessedPhysically = 1;
         }
     }
 

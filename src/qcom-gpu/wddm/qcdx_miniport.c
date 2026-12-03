@@ -138,6 +138,10 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     if (QcdxReadServiceDwordParam(L"ChipRevIdOverride", &revOverride) && revOverride) {
         a->ChipRevIdOverride = revOverride;
     }
+    ULONG enableDisplay = 0;
+    if (QcdxReadServiceDwordParam(L"EnableUnifiedDisplay", &enableDisplay) && enableDisplay) {
+        a->EnableUnifiedDisplay = TRUE;
+    }
 
     *context = a;
     DadaRenderRecord(DadaRenderAddComplete, STATUS_SUCCESS);
@@ -200,11 +204,13 @@ static NTSTATUS StartDevice(PVOID context, PDXGK_START_INFO start, PDXGKRNL_INTE
 
     DadaRenderRecord(DadaRenderStartDevice, STATUS_PENDING);
 
-    NTSTATUS dispStatus = QcdxDisplayStart(a);
-    if (!NT_SUCCESS(dispStatus)) return dispStatus;
-    if (a->DisplayActive) {
-        *sources = 1;
-        *children = 1;
+    if (a->EnableUnifiedDisplay) {
+        NTSTATUS dispStatus = QcdxDisplayStart(a);
+        if (!NT_SUCCESS(dispStatus)) return dispStatus;
+        if (a->DisplayActive) {
+            *sources = 1;
+            *children = 1;
+        }
     }
 
     DXGK_DEVICE_INFO info = {0};
@@ -647,6 +653,29 @@ static NTSTATUS APIENTRY OpenAllocation(HANDLE device, const DXGKARG_OPENALLOCAT
         }
         if (!allocation) return STATUS_INVALID_HANDLE;
         p->pOpenAllocation[i].hDeviceSpecificAllocation = allocation;
+
+        /*
+         * Match official qcdxkm8480.sys DxKmDdiOpenAllocation output writeback:
+         * dxgkrnl copies pPrivateDriverData back to user-mode only on OpenAllocation
+         * (Flags.Create == 1), where libgsluser reads +0x30 (AlignedSize) into
+         * memdesc->size64 and +0xC8 (UniqueHandle) into memdesc->kmd_handle.
+         */
+        if (p->Flags.Create &&
+            p->pOpenAllocation[i].pPrivateDriverData &&
+            p->pOpenAllocation[i].PrivateDriverDataSize >= sizeof(qct_allocation_info_t)) {
+            QCDX_ALLOCATION *alloc = (QCDX_ALLOCATION *)allocation;
+            qct_allocation_info_t *out = (qct_allocation_info_t *)p->pOpenAllocation[i].pPrivateDriverData;
+            out->reserved_020 = 0xFC000000ULL;
+            RtlZeroMemory(out->reserved_0b8 + 8, sizeof(uint64_t));
+            if ((out->cpuMemFlags & (QCT_CPUMEM_FLAG_SHAREABLE | QCT_CPUMEM_FLAG_SHARED_HANDLE)) == 0u) {
+                out->sharedPrivateHandle = 0ULL;
+                out->crcTransient_0d8 = 0ULL;
+            }
+            out->cpuMemFlags = alloc->OutCpuMemFlags;
+            out->totalMultiChunkSize = alloc->AlignedSize;
+            RtlCopyMemory(out->reserved_0b8, &alloc->TotalAlignedSize, sizeof(uint64_t));
+            out->allocMetadata = alloc->UniqueHandle;
+        }
     }
     return STATUS_SUCCESS;
 }
@@ -768,7 +797,6 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT object, PUNICODE_STRING path) {
     d->DxgkDdiPresent = QcdxPresent;
     d->DxgkDdiControlInterrupt = QcdxControlInterrupt;
     d->DxgkDdiCancelCommand = CancelCommand;
-    QcdxDisplayRegisterDdi(d);
     d->DxgkDdiQueryAdapterInfo = QcdxQueryAdapterInfo;
     d->DxgkDdiCreateDevice = CreateDevice;
     d->DxgkDdiDestroyDevice = DestroyDevice;
@@ -801,6 +829,10 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT object, PUNICODE_STRING path) {
     d->DxgkDdiResetEngine = ResetEngine;
 
     QcdxCaptureRegistryPath(path);
+    ULONG enableDisplay = 0;
+    if (QcdxReadServiceDwordParam(L"EnableUnifiedDisplay", &enableDisplay) && enableDisplay) {
+        QcdxDisplayRegisterDdi(d);
+    }
     DadaGpuDriverObject = object;
     DadaRenderOpenTrace(object);
     DadaRenderRecord(DadaRenderEntry, STATUS_PENDING);
