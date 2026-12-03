@@ -3,6 +3,7 @@
 #define DADA_POWER_PMIC_CLIENT_H
 
 #include <ntddk.h>
+#include <wdf.h>
 #include "abi.h"
 #include "../dada-sensors/abi.h"
 #include "../dada-battery/gauge.h"
@@ -117,8 +118,13 @@ typedef struct {
 typedef VOID (*DP_PMIC_NOTIFY_CB)(void *ctx, dp_u32 owner, dp_u32 notify_type, const dp_u8 *data, dp_u32 len);
 
 typedef struct {
-    HANDLE SensorsHandle;
-    HANDLE BatteryHandle;
+    WDFWAITLOCK TargetLock;
+    WDFIOTARGET SensorsTarget;
+    WDFIOTARGET BatteryTarget;
+    volatile LONG SensorsOpen;
+    volatile LONG BatteryOpen;
+    volatile LONG *Stopping;
+    PKEVENT StopEvent;
     dp_u32 Seq;
     DADA_AUDIO_GPR_RX_REP RxBuf;
 } DP_PMIC_CLIENT;
@@ -134,8 +140,11 @@ typedef struct {
     dp_u32 Rdo;
 } DP_UCSI_CONN_STATUS;
 
-VOID DpPmicInit(DP_PMIC_CLIENT *pc);
+NTSTATUS DpPmicCreate(DP_PMIC_CLIENT *pc, WDFDEVICE device, volatile LONG *stopping, PKEVENT stop_event);
+VOID DpPmicReset(DP_PMIC_CLIENT *pc);
+VOID DpPmicCancelAll(DP_PMIC_CLIENT *pc);
 VOID DpPmicClose(DP_PMIC_CLIENT *pc);
+BOOLEAN DpPmicIsSensorsOpen(const DP_PMIC_CLIENT *pc);
 BOOLEAN DpPmicQueryReady(DP_PMIC_CLIENT *pc, DADA_AUDIO_GPR_STATUS_REP *st_out);
 VOID DpPmicDrainAsync(DP_PMIC_CLIENT *pc, ULONG first_timeout_ms, DP_PMIC_NOTIFY_CB cb, void *ctx);
 
