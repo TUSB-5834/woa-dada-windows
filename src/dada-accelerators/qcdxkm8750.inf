@@ -15,8 +15,9 @@ PnpLockdown=1
 ; requiring VendorID == QCT_PNP_VENDOR_ID_QCOM (0x4D4F4351, "QCOM" little-endian).
 ; ACPI\VEN_QCOM&DEV_0F36 is included as an optional fallback ID alongside ACPI\DADG0830.
 [Models.NTarm64.10.0...26100]
-%Device%=Render,ACPI\DADG0830
 %DeviceQcom%=Render,ACPI\VEN_QCOM&DEV_0F36
+%DeviceQcom%=Render,ACPI\QCOM0F36
+%Device%=Render,ACPI\DADG0830
 
 [Render.NT]
 FeatureScore=F8
@@ -36,6 +37,10 @@ AddReg=RenderParameters
 
 [RenderParameters]
 HKR,Parameters,RecordStartup,0x00010001,0
+; Compatibility rev_id for official qcdx8480 libgsluser_qcom.dll conv_revid_to_chipid;
+; the open-source libgsluser.dll forwarding proxy restores native Adreno 830 (0x44050001 / 12 MiB GMEM).
+; Set to 0xD5000014 to report raw Adreno 830 R1 rev_id directly.
+HKR,Parameters,ChipRevIdOverride,0x00010001,0xD600010A
 
 [DestinationDirs]
 DriverFiles=13

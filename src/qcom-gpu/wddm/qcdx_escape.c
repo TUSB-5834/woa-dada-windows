@@ -5,6 +5,7 @@ static BOOLEAN QcdxIsEscapeSupported(uint32_t escapeCode) {
     case QCT_ESCAPE_GET_SUPPORTED_ESC:
     case QCT_ESCAPE_GET_ENGINE_VA_RESERVATION:
     case QCT_ESCAPE_GET_SECUREMEM_IN_USE:
+    case QCT_ESCAPE_DADA_DUMP_TRACE:
     case QCT_ESCAPE_GFX_NULL_0:
     case QCT_ESCAPE_GFX_NULL_1:
     case QCT_ESCAPE_READ_CALIBRATED_TIMESTAMPS:
@@ -51,6 +52,33 @@ static VOID QcdxGetPerfTable(const QCDX_ADAPTER *a, ULONG *freqKhz, ULONG *bw, U
 
 static NTSTATUS QcdxHandleMiniportEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size, qct_escape_header_t *hdr) {
     switch (hdr->escapeCode) {
+    case QCT_ESCAPE_DADA_DUMP_TRACE: {
+        if (size < sizeof(qct_escape_dada_dump_trace_t)) return STATUS_SUCCESS;
+        qct_escape_dada_dump_trace_t *dump = (qct_escape_dada_dump_trace_t *)buf;
+        ULONG total = (ULONG)InterlockedCompareExchange(&a->TraceSeq, 0, 0);
+        ULONG count = min(total, (ULONG)QCT_DADA_TRACE_CAPACITY);
+        dump->totalEvents = total;
+        dump->returnedCount = count;
+        dump->queryCount = (uint32_t)InterlockedCompareExchange(&a->TraceQueryCount, 0, 0);
+        dump->escapeCount = (uint32_t)InterlockedCompareExchange(&a->TraceEscapeCount, 0, 0);
+        dump->allocCount = (uint32_t)InterlockedCompareExchange(&a->TraceAllocCount, 0, 0);
+        dump->ctxCount = (uint32_t)InterlockedCompareExchange(&a->TraceCtxCount, 0, 0);
+        dump->submitCount = (uint32_t)InterlockedCompareExchange(&a->TraceSubmitCount, 0, 0);
+        dump->faultCount = (uint32_t)InterlockedCompareExchange(&a->TraceFaultCount, 0, 0);
+        dump->activeChipRevId = a->ChipRevIdOverride ? a->ChipRevIdOverride : QCT_REVID_ADRENO_830_R1;
+        dump->gpuOnline = a->Hardware.Online ? 1u : 0u;
+        dump->lastFailedStatus = (int32_t)InterlockedCompareExchange(&a->Failed, 0, 0);
+        dump->gpuFaultStatus = (uint32_t)a->Hardware.Fault;
+        RtlZeroMemory(dump->entries, sizeof(dump->entries));
+        ULONG startSeq = (total > count) ? (total - count) : 0u;
+        for (ULONG i = 0; i < count; i++) {
+            ULONG slot = (startSeq + i) % QCT_DADA_TRACE_CAPACITY;
+            dump->entries[i] = a->TraceRing[slot];
+        }
+        hdr->status = 0u;
+        return STATUS_SUCCESS;
+    }
+
     case QCT_ESCAPE_GET_SUPPORTED_ESC: {
         if (size < QCT_ESCAPE_GET_SUPPORTED_ESC_SIZE) return STATUS_SUCCESS;
         qct_escape_get_supported_esc_t *esc = (qct_escape_get_supported_esc_t *)buf;
@@ -320,14 +348,23 @@ NTSTATUS APIENTRY QcdxEscape(HANDLE adapter, const DXGKARG_ESCAPE *args) {
     }
 
     hdr->status = 1u;
+    NTSTATUS status;
     switch (QCT_ESCAPE_TARGET(hdr->escapeCode)) {
     case QCT_ESCAPE_TARGET_MINIPORT:
-        return QcdxHandleMiniportEscape(a, args->pPrivateDriverData, args->PrivateDriverDataSize, hdr);
+        status = QcdxHandleMiniportEscape(a, args->pPrivateDriverData, args->PrivateDriverDataSize, hdr);
+        break;
     case QCT_ESCAPE_TARGET_ENGINE:
-        return QcdxHandleEngineEscape(a, args->pPrivateDriverData, args->PrivateDriverDataSize, hdr);
+        status = QcdxHandleEngineEscape(a, args->pPrivateDriverData, args->PrivateDriverDataSize, hdr);
+        break;
     case QCT_ESCAPE_TARGET_DISPLIB:
     default:
         hdr->status = 1u;
-        return STATUS_SUCCESS;
+        status = STATUS_SUCCESS;
+        break;
     }
+    if (hdr->escapeCode != QCT_ESCAPE_DADA_DUMP_TRACE) {
+        InterlockedIncrement(&a->TraceEscapeCount);
+        QcdxTraceRecord(a, QCT_TRACE_ESCAPE, hdr->escapeCode, args->PrivateDriverDataSize, hdr->status, status);
+    }
+    return status;
 }

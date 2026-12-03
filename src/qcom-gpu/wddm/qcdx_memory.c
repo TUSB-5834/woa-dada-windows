@@ -476,7 +476,18 @@ NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION 
         }
     }
 
-    if (i == p->NumAllocations) return STATUS_SUCCESS;
+    if (i == p->NumAllocations) {
+        InterlockedIncrement(&a->TraceAllocCount);
+        QcdxTraceRecord(a, QCT_TRACE_CREATE_ALLOC, p->NumAllocations,
+                        p->NumAllocations ? p->pAllocationInfo[0].PrivateDriverDataSize : 0u,
+                        p->NumAllocations ? (uint32_t)p->pAllocationInfo[0].Size : 0u, STATUS_SUCCESS);
+        return STATUS_SUCCESS;
+    }
+
+    InterlockedIncrement(&a->TraceAllocCount);
+    QcdxTraceRecord(a, QCT_TRACE_CREATE_ALLOC, p->NumAllocations,
+                    (i < p->NumAllocations) ? p->pAllocationInfo[i].PrivateDriverDataSize : 0u,
+                    i, status);
 
     while (i) {
         i--;

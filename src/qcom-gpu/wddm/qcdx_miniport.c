@@ -4,9 +4,13 @@
 #include "../../dada-accelerators/gpu-render.h"
 
 static CHAR QcdxDriverRegPathAnsi[260];
+static WCHAR QcdxDriverRegPathWide[260];
 
 static VOID QcdxCaptureRegistryPath(PUNICODE_STRING path) {
     if (!path || !path->Buffer || !path->Length) return;
+    ULONG wchars = min((ULONG)(path->Length / sizeof(WCHAR)), (ULONG)(RTL_NUMBER_OF(QcdxDriverRegPathWide) - 1));
+    RtlCopyMemory(QcdxDriverRegPathWide, path->Buffer, wchars * sizeof(WCHAR));
+    QcdxDriverRegPathWide[wchars] = L'\0';
     UNICODE_STRING prefix;
     RtlInitUnicodeString(&prefix, L"\\REGISTRY\\MACHINE\\");
     UNICODE_STRING stripped = *path;
@@ -22,6 +26,36 @@ static VOID QcdxCaptureRegistryPath(PUNICODE_STRING path) {
         ULONG term = min((ULONG)ansi.Length, (ULONG)(sizeof(QcdxDriverRegPathAnsi) - 1));
         QcdxDriverRegPathAnsi[term] = '\0';
     }
+}
+
+static BOOLEAN QcdxReadServiceDwordParam(PCWSTR valueName, PULONG outValue) {
+    if (!QcdxDriverRegPathWide[0] || !valueName || !outValue) return FALSE;
+    WCHAR paramPath[300];
+    if (!NT_SUCCESS(RtlStringCchPrintfW(paramPath, RTL_NUMBER_OF(paramPath), L"%ws\\Parameters", QcdxDriverRegPathWide))) {
+        return FALSE;
+    }
+    UNICODE_STRING keyPath;
+    RtlInitUnicodeString(&keyPath, paramPath);
+    OBJECT_ATTRIBUTES attr;
+    InitializeObjectAttributes(&attr, &keyPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    HANDLE key = NULL;
+    if (!NT_SUCCESS(ZwOpenKey(&key, KEY_READ, &attr))) return FALSE;
+
+    UNICODE_STRING name;
+    RtlInitUnicodeString(&name, valueName);
+    union {
+        KEY_VALUE_PARTIAL_INFORMATION info;
+        UCHAR bytes[FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) + sizeof(ULONG)];
+    } val;
+    ULONG resultLength = 0;
+    BOOLEAN ok = FALSE;
+    if (NT_SUCCESS(ZwQueryValueKey(key, &name, KeyValuePartialInformation, &val, sizeof(val), &resultLength)) &&
+        val.info.Type == REG_DWORD && val.info.DataLength == sizeof(ULONG)) {
+        RtlCopyMemory(outValue, val.info.Data, sizeof(ULONG));
+        ok = TRUE;
+    }
+    ZwClose(key);
+    return ok;
 }
 
 static BOOLEAN Barrier(PVOID context) {
@@ -98,6 +132,10 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
 
     if (QcdxDriverRegPathAnsi[0]) {
         RtlStringCchCopyA(a->RegistryPathAnsi, RTL_NUMBER_OF(a->RegistryPathAnsi), QcdxDriverRegPathAnsi);
+    }
+    ULONG revOverride = 0;
+    if (QcdxReadServiceDwordParam(L"ChipRevIdOverride", &revOverride) && revOverride) {
+        a->ChipRevIdOverride = revOverride;
     }
 
     *context = a;
@@ -206,6 +244,9 @@ static NTSTATUS StartDevice(PVOID context, PDXGK_START_INFO start, PDXGKRNL_INTE
     PlatformLockRelease(&gpuBootGuard);
 
     DadaRenderRecord(DadaRenderReady, status);
+    QcdxTraceRecord(a, QCT_TRACE_START_DEVICE,
+                    a->ChipRevIdOverride ? a->ChipRevIdOverride : QCT_REVID_ADRENO_830_R1,
+                    (uint32_t)a->Hardware.Online, a->Hardware.PerfCount, status);
     if (!NT_SUCCESS(status)) StopDevice(a);
     return status;
 }
@@ -227,6 +268,8 @@ static BOOLEAN InterruptRoutine(PVOID context, ULONG message) {
         if (GpuInterrupt(&a->Hardware, i)) handled = TRUE;
     }
     if (handled && a->Hardware.Fault && !InterlockedCompareExchange(&a->Failed, (LONG)a->Hardware.Fault, 0)) {
+        InterlockedIncrement(&a->TraceFaultCount);
+        QcdxTraceRecord(a, QCT_TRACE_GPU_FAULT, (uint32_t)a->Hardware.Fault, 0u, 0u, (NTSTATUS)a->Hardware.Fault);
         KeMemoryBarrier();
         if (a->IrqRead != a->IrqWrite) {
             ULONG slot = a->IrqRead % RTL_NUMBER_OF(a->IrqRecords);
@@ -482,6 +525,7 @@ static VOID APIENTRY SetRootPageTable(HANDLE adapter, const DXGKARG_SETROOTPAGET
     status = QcdxCopyKernelMappings(a, physical);
     if (NT_SUCCESS(status)) InterlockedExchange64((volatile LONG64 *)&process->Root, (LONG64)physical);
     KeReleaseMutex(&process->Lock, FALSE);
+    QcdxTraceRecord(a, QCT_TRACE_SET_ROOT_PT, (uint32_t)physical, (uint32_t)(physical >> 32), c->Node, status);
     if (NT_SUCCESS(status)) return;
 
 fail:
@@ -544,6 +588,9 @@ static NTSTATUS APIENTRY CreateContext(HANDLE device, DXGKARG_CREATECONTEXT *p) 
     p->ContextInfo.AllocationListSize = priv.allocationListSize ? min(priv.allocationListSize, 1024u) : 128u;
     p->ContextInfo.PatchLocationListSize = priv.patchLocationListSize ? min(priv.patchLocationListSize, 1024u) : 128u;
     p->ContextInfo.Caps.NoPatchingRequired = (c->Virtual || c->System) ? 1 : 0;
+    InterlockedIncrement(&c->Adapter->TraceCtxCount);
+    QcdxTraceRecord(c->Adapter, QCT_TRACE_CREATE_CTX, c->Node, c->UmdApiType,
+                    (c->Virtual ? 1u : 0u) | (c->System ? 2u : 0u), STATUS_SUCCESS);
     return STATUS_SUCCESS;
 }
 

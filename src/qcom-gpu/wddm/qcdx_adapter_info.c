@@ -226,7 +226,7 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
 
         p->engines[0].chipFamily = QCT_CHIP_FAMILY_A8X;
         p->engines[0].chipId = QCT_CHIP_ID_ADRENO_830;
-        p->engines[0].chipRevId = QCT_REVID_ADRENO_830_R1;
+        p->engines[0].chipRevId = a->ChipRevIdOverride ? a->ChipRevIdOverride : QCT_REVID_ADRENO_830_R1;
         p->engines[0].engineFlags = 0; /* SubmitCommandVirtual path (no HwQueue scheduling) */
 
         p->adapterStructVersion = QCT_ADAPTER_STRUCT_VERSION;
@@ -279,6 +279,9 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
             RtlStringCchCopyA(p->registryPathAnsi, RTL_NUMBER_OF(p->registryPathAnsi),
                               "SYSTEM\\CurrentControlSet\\Services\\qcdxkm8750");
         }
+        InterlockedIncrement(&a->TraceQueryCount);
+        QcdxTraceRecord(a, QCT_TRACE_QUERY_ADAPTER, (uint32_t)q->Type, q->OutputDataSize,
+                        p->engines[0].chipRevId, STATUS_SUCCESS);
         return STATUS_SUCCESS;
     }
 
@@ -305,6 +308,8 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
         return RtlStringCchCopyW(v->GpuArchitecture, RTL_NUMBER_OF(v->GpuArchitecture), L"Adreno 830");
     }
 
+    InterlockedIncrement(&a->TraceQueryCount);
+    QcdxTraceRecord(a, QCT_TRACE_QUERY_ADAPTER, (uint32_t)q->Type, q->OutputDataSize, 0u, STATUS_NOT_SUPPORTED);
     return STATUS_NOT_SUPPORTED;
 }
 

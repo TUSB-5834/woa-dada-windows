@@ -117,7 +117,17 @@ struct QCDX_ADAPTER {
     ULONGLONG AlwaysOnKhz;
     ULONGLONG QpcFreqKhz;
     ULONG SystemMemSizeMb;
+    ULONG ChipRevIdOverride;
     CHAR RegistryPathAnsi[260];
+
+    volatile LONG TraceSeq;
+    volatile LONG TraceQueryCount;
+    volatile LONG TraceEscapeCount;
+    volatile LONG TraceAllocCount;
+    volatile LONG TraceCtxCount;
+    volatile LONG TraceSubmitCount;
+    volatile LONG TraceFaultCount;
+    qct_dada_trace_entry_t TraceRing[QCT_DADA_TRACE_CAPACITY];
 
     HANDLE Thread;
     KEVENT Wake;
@@ -186,6 +196,21 @@ static __forceinline uint32_t QcdxCrc32Dwords(const void *data, size_t dwordCoun
         crc = (QCT_PRIVDATA_CRC_POLY * (crc >> 31)) ^ (crc << 1) ^ words[i];
     }
     return crc;
+}
+
+static __forceinline VOID QcdxTraceRecord(QCDX_ADAPTER *a, uint32_t event, uint32_t arg0,
+                                          uint32_t arg1, uint32_t arg2, NTSTATUS status) {
+    if (!a) return;
+    ULONG seq = (ULONG)InterlockedIncrement(&a->TraceSeq);
+    ULONG slot = (seq - 1u) % QCT_DADA_TRACE_CAPACITY;
+    qct_dada_trace_entry_t *e = &a->TraceRing[slot];
+    e->seq = seq;
+    e->event = event;
+    e->arg0 = arg0;
+    e->arg1 = arg1;
+    e->arg2 = arg2;
+    e->status = (int32_t)status;
+    e->qpc = (uint64_t)KeQueryPerformanceCounter(NULL).QuadPart;
 }
 
 /* qcdx_adapter_info.c */

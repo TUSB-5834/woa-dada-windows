@@ -619,10 +619,15 @@ NTSTATUS APIENTRY QcdxSubmitCommandVirtual(HANDLE adapter, const DXGKARG_SUBMITC
     dma.Context = c;
 
     status = EnqueueJob(a, node, p->SubmissionFenceId, &dma);
-    if (NT_SUCCESS(status)) return STATUS_SUCCESS;
+    if (NT_SUCCESS(status)) {
+        InterlockedIncrement(&a->TraceSubmitCount);
+        QcdxTraceRecord(a, QCT_TRACE_SUBMIT_VIRT, node, dma.IbCount, p->DmaBufferPrivateDataSize, STATUS_SUCCESS);
+        return STATUS_SUCCESS;
+    }
 
     ExReleaseRundownProtection(&c->Jobs);
 adapter_fail:
+    QcdxTraceRecord(a, QCT_TRACE_SUBMIT_VIRT, node, p->DmaBufferPrivateDataSize, 1u, status);
     if (node < QCDX_NODE_COUNT) {
         InterlockedExchange64(&a->FaultFence, ((LONG64)node << 32) | p->SubmissionFenceId);
     }
@@ -631,6 +636,7 @@ adapter_fail:
     return STATUS_SUCCESS;
 
 user_fail:
+    QcdxTraceRecord(a, QCT_TRACE_SUBMIT_VIRT, node, p->DmaBufferPrivateDataSize, 2u, status);
     if (c && c->Adapter == a) InterlockedExchange(&c->Faulted, 1);
     InterlockedExchange(&a->LastUserFaultStatus, status);
     if (node < QCDX_NODE_COUNT) {

@@ -937,6 +937,62 @@ QCT_STATIC_ASSERT(offsetof(qct_render_priv_header_t, flags) == 0x08, "rnd.flags"
 QCT_STATIC_ASSERT(offsetof(qct_render_priv_header_t, data) == 0x0C, "rnd.data");
 QCT_STATIC_ASSERT(offsetof(qct_render_priv_header_t, footerMagic) == 0x5C, "rnd.footerMagic");
 
+/* =========================================================================
+ * 9. Xiaomi 15 Open-Source Diagnostic Trace Escape (0x0000DD87)
+ * ========================================================================= */
+
+#define QCT_ESCAPE_DADA_DUMP_TRACE          0x0000DD87u
+#define QCT_DADA_TRACE_CAPACITY             64u
+
+enum qct_dada_trace_event {
+    QCT_TRACE_NONE          = 0u,
+    QCT_TRACE_START_DEVICE  = 1u,
+    QCT_TRACE_QUERY_ADAPTER = 2u,
+    QCT_TRACE_ESCAPE        = 3u,
+    QCT_TRACE_CREATE_ALLOC  = 4u,
+    QCT_TRACE_CREATE_CTX    = 5u,
+    QCT_TRACE_SUBMIT_VIRT   = 6u,
+    QCT_TRACE_SUBMIT_LEGACY = 7u,
+    QCT_TRACE_GPU_FAULT     = 8u,
+    QCT_TRACE_SET_ROOT_PT   = 9u
+};
+
+typedef struct qct_dada_trace_entry {
+    uint32_t seq;       /* +0x00: 1-based monotonic sequence */
+    uint32_t event;     /* +0x04: enum qct_dada_trace_event */
+    uint32_t arg0;      /* +0x08: opcode / type / flags */
+    uint32_t arg1;      /* +0x0C: size / node / subresource count */
+    uint32_t arg2;      /* +0x10: extra detail / ibCount / hdrStatus */
+    int32_t  status;    /* +0x14: NTSTATUS */
+    uint64_t qpc;       /* +0x18: KeQueryPerformanceCounter timestamp */
+} qct_dada_trace_entry_t;
+
+QCT_STATIC_ASSERT(sizeof(qct_dada_trace_entry_t) == 32u,
+                  "qct_dada_trace_entry_t must be 32 bytes");
+QCT_STATIC_ASSERT(offsetof(qct_dada_trace_entry_t, qpc) == 0x18, "trace.qpc");
+
+typedef struct qct_escape_dada_dump_trace {
+    qct_escape_header_t    hdr;              /* +0x000: 64 bytes */
+    uint32_t               totalEvents;      /* +0x040 */
+    uint32_t               returnedCount;    /* +0x044 */
+    uint32_t               queryCount;       /* +0x048 */
+    uint32_t               escapeCount;      /* +0x04C */
+    uint32_t               allocCount;       /* +0x050 */
+    uint32_t               ctxCount;         /* +0x054 */
+    uint32_t               submitCount;      /* +0x058 */
+    uint32_t               faultCount;       /* +0x05C */
+    uint32_t               activeChipRevId;  /* +0x060 */
+    uint32_t               gpuOnline;        /* +0x064 */
+    int32_t                lastFailedStatus; /* +0x068 */
+    uint32_t               gpuFaultStatus;   /* +0x06C */
+    qct_dada_trace_entry_t entries[QCT_DADA_TRACE_CAPACITY]; /* +0x070: 2048 bytes */
+} qct_escape_dada_dump_trace_t;
+
+QCT_STATIC_ASSERT(sizeof(qct_escape_dada_dump_trace_t) == 2160u,
+                  "qct_escape_dada_dump_trace_t must be 2160 bytes");
+QCT_STATIC_ASSERT(offsetof(qct_escape_dada_dump_trace_t, totalEvents) == 0x040, "dump.totalEvents");
+QCT_STATIC_ASSERT(offsetof(qct_escape_dada_dump_trace_t, entries) == 0x070, "dump.entries");
+
 #ifdef __cplusplus
 }
 #endif
