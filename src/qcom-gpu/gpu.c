@@ -1,4 +1,4 @@
-#if defined(DADA_RENDER_ONLY) || defined(DADA_UNIFIED_GPU)
+#if defined(DADA_RENDER_ONLY) || defined(DADA_UNIFIED_GPU) || defined(QCDX_KM_8750)
 #include "../dada-accelerators/gpu-render.h"
 #define START_STAGE(stage) DadaRenderRecord(stage, STATUS_PENDING)
 #else

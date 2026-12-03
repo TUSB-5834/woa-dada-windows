@@ -1,0 +1,61 @@
+[Version]
+Signature="$WINDOWS NT$"
+Class=Display
+ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
+Provider=%Provider%
+DriverVer=12/03/2026,31.0.8750.0
+CatalogFile=qcdxkm8750.cat
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Models,NTarm64.10.0...26100
+
+; Xiaomi 15 UEFI Dsdt.asl exposes the Adreno 830 GPU as ACPI\DADG0830.
+; Note: qcdx8480 libgsluser.dll filters adapters via KMTQAITYPE_PHYSICALADAPTERDEVICEIDS
+; requiring VendorID == QCT_PNP_VENDOR_ID_QCOM (0x4D4F4351, "QCOM" little-endian).
+; ACPI\VEN_QCOM&DEV_0F36 is included as an optional fallback ID alongside ACPI\DADG0830.
+[Models.NTarm64.10.0...26100]
+%Device%=Render,ACPI\DADG0830
+%DeviceQcom%=Render,ACPI\VEN_QCOM&DEV_0F36
+
+[Render.NT]
+FeatureScore=F8
+CopyFiles=DriverFiles
+
+[Render.NT.Services]
+AddService=qcdxkm8750,0x00000002,RenderService
+
+[RenderService]
+DisplayName=%Device%
+ServiceType=1
+StartType=3
+ErrorControl=1
+LoadOrderGroup=Video
+ServiceBinary=%13%\qcdxkm8750.sys
+AddReg=RenderParameters
+
+[RenderParameters]
+HKR,Parameters,RecordStartup,0x00010001,0
+
+[DestinationDirs]
+DriverFiles=13
+
+[SourceDisksNames]
+1=%Device%,,,
+
+[SourceDisksFiles]
+qcdxkm8750.sys=1
+gen80000_gmu.bin=1
+gen80000_sqe.fw=1
+gen80000_aqe.fw=1
+
+[DriverFiles]
+qcdxkm8750.sys
+gen80000_gmu.bin
+gen80000_sqe.fw
+gen80000_aqe.fw
+
+[Strings]
+Provider="Xiaomi 15 WoA Project"
+Device="Qualcomm Adreno 830 KMD Prototype (Xiaomi 15)"
+DeviceQcom="Qualcomm Adreno 830 KMD Prototype (QCOM PnP)"

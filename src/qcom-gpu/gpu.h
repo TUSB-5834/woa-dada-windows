@@ -56,7 +56,7 @@ NTSTATUS GpuPower(GPU *gpu,BOOLEAN enable);
 NTSTATUS GpuDb(GPU *gpu,PCSTR name,PULONG address,PULONG auxiliary,PULONG length);
 NTSTATUS GpuArc(GPU *gpu,PCSTR primary,PCSTR secondary,ULONG level,PULONG vote);
 NTSTATUS GpuRscWrite(GPU *gpu,ULONG address,ULONG value);
-#if defined(DADA_RENDER_ONLY) || defined(DADA_UNIFIED_GPU)
+#if defined(DADA_RENDER_ONLY) || defined(DADA_UNIFIED_GPU) || defined(QCDX_KM_8750)
 extern PDRIVER_OBJECT DadaGpuDriverObject;
 #define GPU_FIRMWARE_PATH(leaf) leaf
 #else
