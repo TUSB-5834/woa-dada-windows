@@ -288,7 +288,7 @@ static VOID TsetupService(PWCN_DEVICE D,PWCN_JOIN J,TPEER *P)
     case 3:St=WcnStage7PeerQueues(D,L);if(St==STATUS_PENDING)return;break;
     case 4:St=TpeerState(D,J,P,0);break;
     case 5:St=WcnPhyPeer(D,&L->Ap,L->Ap.Bssid,L->Vdev,P->Aid,1,L->Wire);if(NT_SUCCESS(St))L->State=8;break;
-    case 6:if(!L->AssocConfirmed)return;L->State=9;L->GroupInstalled=TRUE;if(P->Secure)St=WcnStage8Key(D,L,FALSE,0,P->Key+16,Rsc);else L->PairwiseInstalled=TRUE;break;
+    case 6:if(!L->AssocConfirmed)return;L->State=9;L->GroupInstalled=TRUE;if(P->Secure)St=WcnStage8Key(D,L,FALSE,0,P->Key+16,WCN_TEMPORAL_KEY_BYTES,Rsc);else L->PairwiseInstalled=TRUE;break;
     case 7:if(!L->PairwiseInstalled)return;RtlSecureZeroMemory(P->Key+16,16);break;
     case 8:St=TpeerState(D,J,P,1);break;
     case 9:St=WcnPeerParam(D,L->Vdev,L->Ap.Bssid,3,1);if(NT_SUCCESS(St)){L->Authorized=TRUE;P->State=Tup;P->LiveAt=P->At=WcnNowMs();}return;

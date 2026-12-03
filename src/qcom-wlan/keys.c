@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-3-Clause-Clear
- * Live CCMP rotation: one in-flight firmware key per peer, independent GTK
+ * Station data key rotation: one in-flight firmware key per peer, independent GTK
  * slots/PN streams, identical-key idempotence and deleted-key tombstones.
  * Windows owns the handshake. New key state commits only after firmware ACK
  * and the next RX drain; replacement PTKs also reset checked hardware PN state.
@@ -10,7 +10,7 @@
 #include "stage7-rx-protocol.h"
 static ULONG64 Kpn(const UCHAR P[6]){return Jle32(P)|((ULONG64)Jle16(P+4)<<32);}
 static NTSTATUS Kfail(PWCN_JOIN J)
-{RtlSecureZeroMemory(J->KeyUpdate.Key,16);WcnStage7Fail(J);return STATUS_DEVICE_HARDWARE_ERROR;}
+{RtlSecureZeroMemory(J->KeyUpdate.Key,sizeof(J->KeyUpdate.Key));WcnStage7Fail(J);return STATUS_DEVICE_HARDWARE_ERROR;}
 static VOID Kflags(PWCN_JOIN J)
 {
     ULONG I;J->PairwiseInstalled=J->Cipher[0].Installed;J->GroupInstalled=J->Tdls;
@@ -22,15 +22,17 @@ VOID WcnStationKeysClear(PWCN_JOIN J)
     RtlSecureZeroMemory(J->Cipher,sizeof(J->Cipher));RtlSecureZeroMemory(&J->KeyUpdate,sizeof(J->KeyUpdate));
     RtlSecureZeroMemory(J->RxPn,sizeof(J->RxPn));RtlSecureZeroMemory(J->RxPnValid,sizeof(J->RxPnValid));J->KeyHold=J->Authorized=J->PairwiseInstalled=J->GroupInstalled=FALSE;
 }
-static NTSTATUS Kbegin(PWCN_DEVICE D,PWCN_JOIN J,BOOLEAN Group,UCHAR Index,const UCHAR *Key,const UCHAR *Rsc,BOOLEAN Delete)
+static NTSTATUS Kbegin(PWCN_DEVICE D,PWCN_JOIN J,BOOLEAN Group,UCHAR Index,const UCHAR *Key,ULONG KeyLength,const UCHAR *Rsc,BOOLEAN Delete)
 {
     ULONG Slot=Group?Index+1u:0,I;WCN_CIPHER_KEY *K;WCN_KEY_UPDATE *U=&J->KeyUpdate;ULONG64 Floor;
+    BOOLEAN tkip=Group&&J->Ap.GroupTkip;
     UNREFERENCED_PARAMETER(D);if(J->State<9||J->Failed||J->Resetting||Index>3||(!Group&&Index))return STATUS_INVALID_DEVICE_STATE;
     if(U->Slot||(!Delete&&Group&&!J->PairwiseInstalled))return STATUS_DEVICE_BUSY;K=&J->Cipher[Slot];
     if(Delete){if(!K->Installed)return STATUS_SUCCESS;}
     else{
-        if(!Key||!Rsc)return STATUS_INVALID_PARAMETER;Floor=Kpn(Rsc);
+        if(!Key||!Rsc||KeyLength!=(tkip?WCN_TKIP_KEY_BYTES:WCN_TEMPORAL_KEY_BYTES))return STATUS_INVALID_PARAMETER;Floor=Kpn(Rsc);
         if(K->Known&&Jeq(K->Key,Key,16)){
+            if(K->Tkip!=tkip||(tkip&&!Jeq(K->Key+16,Key+16,16)))return STATUS_INVALID_PARAMETER;
             if(!K->Installed)return STATUS_INVALID_DEVICE_STATE; // Never revive a deleted key with a reset PN.
             if(Floor>K->Floor)K->Floor=Floor;for(I=0;I<17;I++)if(J->RxPn[Slot][I]<Floor){J->RxPn[Slot][I]=Floor;J->RxPnValid[Slot][I]=1;}
             return STATUS_SUCCESS; // No hardware install: TX PN and management PN remain untouched.
@@ -39,13 +41,13 @@ static NTSTATUS Kbegin(PWCN_DEVICE D,PWCN_JOIN J,BOOLEAN Group,UCHAR Index,const
             (J->Cipher[I].PreviousKnown&&Jeq(J->Cipher[I].Previous,Key,16)))return STATUS_INVALID_PARAMETER;
     }
     RtlZeroMemory(U,sizeof(*U));U->Slot=(UCHAR)(Slot+1);U->Delete=Delete;U->ResetPn=!Group&&K->Known;U->At=WcnNowMs();
-    if(!Delete){RtlCopyMemory(U->Key,Key,16);RtlCopyMemory(U->Rsc,Rsc,6);}J->KeyHold=!Group;
+    if(!Delete){U->Tkip=tkip;RtlCopyMemory(U->Key,Key,KeyLength);RtlCopyMemory(U->Rsc,Rsc,6);}J->KeyHold=!Group;
     if(Delete&&!Group)J->Authorized=FALSE;return STATUS_PENDING;
 }
-NTSTATUS WcnStage8Key(PWCN_DEVICE D,PWCN_JOIN J,BOOLEAN Group,UCHAR Index,const UCHAR Key[16],const UCHAR Rsc[6])
-{return Kbegin(D,J,Group,Index,Key,Rsc,FALSE);}
+NTSTATUS WcnStage8Key(PWCN_DEVICE D,PWCN_JOIN J,BOOLEAN Group,UCHAR Index,const UCHAR *Key,ULONG KeyLength,const UCHAR Rsc[6])
+{return Kbegin(D,J,Group,Index,Key,KeyLength,Rsc,FALSE);}
 NTSTATUS WcnStage8DeleteKey(PWCN_DEVICE D,PWCN_JOIN J,BOOLEAN Group,UCHAR Index)
-{return Kbegin(D,J,Group,Index,NULL,NULL,TRUE);}
+{return Kbegin(D,J,Group,Index,NULL,0,NULL,TRUE);}
 VOID WcnStationKeyComplete(PWCN_JOIN J,const UCHAR *P,ULONG N)
 {
     WCN_KEY_UPDATE *U=&J->KeyUpdate;ULONG Slot=U->Slot?U->Slot-1u:5;
@@ -57,6 +59,7 @@ NTSTATUS WcnStationKeysService(PWCN_DEVICE D,PWCN_JOIN J)
 {
     WCN_KEY_UPDATE *U=&J->KeyUpdate;WCN_CIPHER_KEY *K;ULONG Slot,I,Offset;NTSTATUS St;struct wmi_vdev_install_key_cmd *C;
     if(!U->Slot)return STATUS_SUCCESS;if(J->Failed||J->Resetting)return STATUS_INVALID_DEVICE_STATE;Slot=U->Slot-1u;K=&J->Cipher[Slot];
+    ULONG keyBytes=U->Delete?0u:(U->Tkip?WCN_TKIP_KEY_BYTES:WCN_TEMPORAL_KEY_BYTES);
     if(WcnNowMs()-U->At>5000)return Kfail(J);
     if(!U->Sent){
         St=WcnTwtStop(D,J);if(St==STATUS_DEVICE_BUSY)return St;if(!NT_SUCCESS(St))return Kfail(J);
@@ -66,10 +69,19 @@ NTSTATUS WcnStationKeysService(PWCN_DEVICE D,PWCN_JOIN J)
             for(I=0;I<WCN_TX_SLOTS;I++)if(D->Runtime.TxUsed[I]&&WcnOwnerVdev(D->Runtime.TxUsed[I])==J->Vdev)return STATUS_DEVICE_BUSY;
         }
         RtlZeroMemory(J->Wire,sizeof(J->Wire));C=(void*)J->Wire;JHDR(C,S7_WMI_TAG_VDEV_INSTALL_KEY_CMD);C->vdev_id=J->Vdev;
-        RtlCopyMemory(C->peer_macaddr.addr,J->Ap.Bssid,6);C->key_idx=Slot?Slot-1u:0;C->key_flags=Slot?1u:0;C->key_cipher=U->Delete?0:4;C->key_len=U->Delete?0:16;
-        if(!U->Delete)RtlCopyMemory(&C->key_rsc_counter,U->Rsc,6);Offset=sizeof(*C)/4;J->Wire[Offset++]=Jtlv(17,U->Delete?0:16);
-        if(!U->Delete)RtlCopyMemory(J->Wire+Offset,U->Key,16);St=WcnWmiSend(D,S7_WMI_VDEV_INSTALL_KEY_CMDID,J->Wire,(Offset+(U->Delete?0:4))*4);RtlSecureZeroMemory(J->Wire,sizeof(J->Wire));
+        RtlCopyMemory(C->peer_macaddr.addr,J->Ap.Bssid,6);C->key_idx=Slot?Slot-1u:0;C->key_flags=Slot?1u:0;
+        C->key_cipher=U->Delete?0:(U->Tkip?2:4); /* WMI_CIPHER_TKIP / AES_CCM */
+        C->key_len=keyBytes;
+        if(U->Tkip)C->key_txmic_len=C->key_rxmic_len=WCN_TKIP_MIC_BYTES;
+        if(!U->Delete)RtlCopyMemory(&C->key_rsc_counter,U->Rsc,6);
+        Offset=sizeof(*C)/4;J->Wire[Offset++]=Jtlv(17,keyBytes);
+        if(keyBytes)RtlCopyMemory(J->Wire+Offset,U->Key,keyBytes);
+        St=WcnWmiSend(D,S7_WMI_VDEV_INSTALL_KEY_CMDID,J->Wire,Offset*4+keyBytes);
+        RtlSecureZeroMemory(J->Wire,sizeof(J->Wire));
         if(St==STATUS_DEVICE_BUSY)return St;if(!NT_SUCCESS(St))return Kfail(J);U->Sent=TRUE;
+#ifdef DADA_WLAN
+        if(U->Tkip&&J==&D->Join)InterlockedIncrement(&D->DadaTkipKeysSent);
+#endif
         return STATUS_PENDING;
     }
     if(!U->Ack||!WcnStage7RxIdle(D))return STATUS_PENDING;
@@ -85,7 +97,13 @@ NTSTATUS WcnStationKeysService(PWCN_DEVICE D,PWCN_JOIN J)
             if(!NT_SUCCESS(St))return Kfail(J);U->ReoSent=TRUE;return STATUS_PENDING;}
     }
     if(!U->Delete){
-        if(K->Known){RtlCopyMemory(K->Previous,K->Key,16);K->PreviousKnown=TRUE;}RtlCopyMemory(K->Key,U->Key,16);K->Known=K->Installed=TRUE;K->Floor=Kpn(U->Rsc);
+        if(K->Known){RtlCopyMemory(K->Previous,K->Key,16);K->PreviousKnown=TRUE;}
+        RtlSecureZeroMemory(K->Key,sizeof(K->Key));
+        RtlCopyMemory(K->Key,U->Key,keyBytes);K->Tkip=U->Tkip;K->Known=K->Installed=TRUE;
+#ifdef DADA_WLAN
+        if(U->Tkip&&J==&D->Join)InterlockedIncrement(&D->DadaTkipKeysReady);
+#endif
+        K->Floor=Kpn(U->Rsc);
         RtlZeroMemory(J->RxPn[Slot],sizeof(J->RxPn[Slot]));RtlZeroMemory(J->RxPnValid[Slot],sizeof(J->RxPnValid[Slot]));
         if(!Slot)J->MgmtRxPn=J->MgmtTxPn=0;
     }else K->Installed=FALSE; // Retain a tombstone until session teardown.
