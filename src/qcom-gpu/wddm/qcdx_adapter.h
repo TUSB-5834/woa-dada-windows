@@ -76,6 +76,7 @@ typedef enum {
     QcdxDmaNop = 0,
     QcdxDmaFill = 2,
     QcdxDmaTransfer = 3,
+    QcdxDmaPresent = 6,
     QcdxDmaVirtualIbs = 7,
     QcdxDmaSignalFence = 8,
 } QCDX_DMA_OP;
@@ -87,15 +88,29 @@ typedef struct {
     ULONG IbCount;
     BOOLEAN FlushTlb;
     BOOLEAN HasTimestampVa;
+    BOOLEAN SrcSharedMap;
+    BOOLEAN DstSharedMap;
     PVOID Source;
     PVOID Destination;
     PMDL SourceMdl;
     PMDL DestinationMdl;
+    ULONGLONG SrcShared;
+    ULONGLONG DstShared;
+    SIZE_T SrcBytes;
+    SIZE_T DstBytes;
+    ULONG SrcPitch;
+    ULONG DstPitch;
+    ULONG SrcOffset;
+    ULONG DstOffset;
+    ULONG PresentCount;
+    ULONG PresentWidth;
+    ULONG PresentHeight;
     ULONGLONG MonitoredFenceValue;
     ULONGLONG RootPhysical;
     ULONGLONG TimestampGpuVa;
     QCDX_CONTEXT *Context;
     GPU_IB Ibs[QCDX_MAX_IBS];
+    RECT PresentRects[32];
 } QCDX_DMA;
 
 typedef struct {
@@ -119,6 +134,21 @@ struct QCDX_ADAPTER {
     ULONG SystemMemSizeMb;
     ULONG ChipRevIdOverride;
     CHAR RegistryPathAnsi[260];
+
+    /* Unified UEFI GOP linear-framebuffer display state */
+    DXGK_DISPLAY_INFORMATION DisplayInfo;
+    PUCHAR Framebuffer;
+    SIZE_T FramebufferSize;
+    BOOLEAN DisplayActive;
+    BOOLEAN Visible;
+    volatile LONG FlipPending;
+    volatile LONG VsyncEnabled;
+    ULONGLONG ScanoutOffset;
+    ULONGLONG ScanoutAddress;
+    ULONG ScanoutPitch;
+    ULONG RefreshRate;
+    PUCHAR ScanoutCpu;
+    EX_RUNDOWN_REF ScanoutAccess;
 
     volatile LONG TraceSeq;
     volatile LONG TraceQueryCount;
@@ -235,6 +265,21 @@ NTSTATUS APIENTRY QcdxBuildPagingBuffer(HANDLE adapter, DXGKARG_BUILDPAGINGBUFFE
 
 /* qcdx_escape.c */
 NTSTATUS APIENTRY QcdxEscape(HANDLE adapter, const DXGKARG_ESCAPE *args);
+
+/* qcdx_display.c */
+NTSTATUS QcdxDisplayStart(QCDX_ADAPTER *adapter);
+VOID QcdxDisplayStop(QCDX_ADAPTER *adapter);
+VOID QcdxDisplayRegisterDdi(DRIVER_INITIALIZATION_DATA *d);
+NTSTATUS QcdxDisplayChildRelations(QCDX_ADAPTER *adapter, PDXGK_CHILD_DESCRIPTOR descriptors, ULONG bytes);
+NTSTATUS QcdxDisplayChildStatus(QCDX_ADAPTER *adapter, PDXGK_CHILD_STATUS status);
+NTSTATUS QcdxDisplayDeviceDescriptor(QCDX_ADAPTER *adapter, ULONG child, PDXGK_DEVICE_DESCRIPTOR descriptor);
+NTSTATUS APIENTRY QcdxUpdateMonitorLinkInfo(HANDLE adapter, DXGKARG_UPDATEMONITORLINKINFO *args);
+NTSTATUS APIENTRY QcdxControlInterrupt(HANDLE adapter, const DXGK_INTERRUPT_TYPE type, BOOLEAN enable);
+NTSTATUS APIENTRY QcdxPresent(HANDLE context, DXGKARG_PRESENT *args);
+NTSTATUS QcdxExecutePresent(QCDX_ADAPTER *adapter, QCDX_DMA *dma);
+VOID QcdxDisplayPumpScanout(QCDX_ADAPTER *adapter, BOOLEAN tick);
+BOOLEAN QcdxNotifyVsync(PVOID context);
+NTSTATUS QcdxStopDeviceInternal(QCDX_ADAPTER *adapter);
 
 /* qcdx_scheduler.c */
 VOID QcdxFinishJob(QCDX_JOB *job, BOOLEAN signal);

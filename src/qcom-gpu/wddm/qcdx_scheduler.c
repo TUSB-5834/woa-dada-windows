@@ -295,8 +295,11 @@ static NTSTATUS IssueHardwareJob(QCDX_ADAPTER *a, QCDX_JOB *job) {
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS ExecuteCpuJob(const QCDX_DMA *dma) {
+static NTSTATUS ExecuteCpuJob(QCDX_ADAPTER *a, QCDX_DMA *dma) {
     if (dma->Operation == QcdxDmaNop) return STATUS_SUCCESS;
+    if (dma->Operation == QcdxDmaPresent) {
+        return QcdxExecutePresent(a, dma);
+    }
     if (dma->Operation == QcdxDmaSignalFence) {
         if (!dma->Destination || ((ULONG_PTR)dma->Destination & 7)) return STATUS_INVALID_PARAMETER;
         InterlockedExchange64((volatile LONG64 *)dma->Destination, (LONG64)dma->MonitoredFenceValue);
@@ -315,7 +318,7 @@ static NTSTATUS ExecuteCpuJob(const QCDX_DMA *dma) {
     return STATUS_INVALID_PARAMETER;
 }
 
-static PLARGE_INTEGER WorkerTimeout(QCDX_ADAPTER *a, PLARGE_INTEGER timeout) {
+static PLARGE_INTEGER WorkerTimeout(QCDX_ADAPTER *a, ULONGLONG now, ULONGLONG nextVsync, PLARGE_INTEGER timeout) {
     BOOLEAN pending = FALSE;
     if (!a->Stopping && !a->Failed) {
         KIRQL old;
@@ -324,16 +327,29 @@ static PLARGE_INTEGER WorkerTimeout(QCDX_ADAPTER *a, PLARGE_INTEGER timeout) {
                   !IsListEmpty(&a->Inflight) || a->PreemptPending || a->CpuBarriers;
         KeReleaseSpinLock(&a->QueueLock, old);
     }
-    if (!pending) return NULL;
-    timeout->QuadPart = -100000; /* 10 ms fallback poll */
+    ULONGLONG wait100ns = 0;
+    if (pending) wait100ns = 100000ULL; /* 10 ms fallback poll */
+    if (a->DisplayActive && a->VsyncEnabled && !a->Stopping) {
+        ULONGLONG toVsync = (nextVsync > now) ? (nextVsync - now) : 10000ULL;
+        if (!wait100ns || toVsync < wait100ns) wait100ns = toVsync;
+    }
+    if (!wait100ns) return NULL;
+    timeout->QuadPart = -(LONGLONG)wait100ns;
     return timeout;
 }
 
 VOID QcdxWorker(PVOID context) {
     QCDX_ADAPTER *a = context;
+    ULONGLONG vsyncPeriod = 166667ULL; /* 60 Hz */
+    ULONGLONG nextVsync = KeQueryInterruptTime() + vsyncPeriod;
     for (;;) {
+        ULONG hz = a->RefreshRate ? a->RefreshRate : 60u;
+        vsyncPeriod = (10000000ULL + hz / 2u) / hz;
+        ULONGLONG now = KeQueryInterruptTime();
+        if (nextVsync > now + vsyncPeriod) nextVsync = now + vsyncPeriod;
         LARGE_INTEGER timeout;
-        KeWaitForSingleObject(&a->Wake, Executive, KernelMode, FALSE, WorkerTimeout(a, &timeout));
+        KeWaitForSingleObject(&a->Wake, Executive, KernelMode, FALSE,
+                              WorkerTimeout(a, now, nextVsync, &timeout));
 
         PollCompletion(a);
         QcdxRetire(a);
@@ -351,6 +367,13 @@ VOID QcdxWorker(PVOID context) {
             a->Notify.DmaPageFaulted.FaultErrorCode.IsDeviceSpecificCode = 1;
             a->Notify.DmaPageFaulted.FaultErrorCode.DeviceSpecificCode = (ULONG)faultCode & 0x7FFFFFFFu;
             SignalDxgk(a);
+        }
+
+        if (a->DisplayActive) {
+            now = KeQueryInterruptTime();
+            BOOLEAN tick = (a->VsyncEnabled != 0) && (now >= nextVsync);
+            if (tick) nextVsync = now + vsyncPeriod;
+            QcdxDisplayPumpScanout(a, tick);
         }
 
         InterlockedExchange(&a->WorkerBusy, 1);
@@ -422,7 +445,7 @@ VOID QcdxWorker(PVOID context) {
                 break;
             }
 
-            NTSTATUS status = ExecuteCpuJob(&job->Dma);
+            NTSTATUS status = ExecuteCpuJob(a, &job->Dma);
             if (!NT_SUCCESS(status)) {
                 InterlockedExchange(&a->Failed, status);
                 RtlZeroMemory(&a->Notify, sizeof(a->Notify));

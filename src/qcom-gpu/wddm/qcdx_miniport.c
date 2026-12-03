@@ -173,14 +173,19 @@ static NTSTATUS StartWorker(QCDX_ADAPTER *a) {
     return PsCreateSystemThread(&a->Thread, SYNCHRONIZE, &attributes, NULL, NULL, QcdxWorker, a);
 }
 
-static NTSTATUS StopDevice(PVOID context) {
-    QCDX_ADAPTER *a = context;
+NTSTATUS QcdxStopDeviceInternal(QCDX_ADAPTER *a) {
+    if (!a) return STATUS_SUCCESS;
     StopWorker(a);
     GpuStop(&a->Hardware);
+    QcdxDisplayStop(a);
     QcdxMemoryStop(a);
     GpuUnbind(&a->Hardware);
     a->GpuRegisters.QuadPart = 0;
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS StopDevice(PVOID context) {
+    return QcdxStopDeviceInternal((QCDX_ADAPTER *)context);
 }
 
 static NTSTATUS StartDevice(PVOID context, PDXGK_START_INFO start, PDXGKRNL_INTERFACE dxgk,
@@ -194,13 +199,24 @@ static NTSTATUS StartDevice(PVOID context, PDXGK_START_INFO start, PDXGKRNL_INTE
 
     DadaRenderRecord(DadaRenderStartDevice, STATUS_PENDING);
 
+    NTSTATUS dispStatus = QcdxDisplayStart(a);
+    if (!NT_SUCCESS(dispStatus)) return dispStatus;
+    if (a->DisplayActive) {
+        *sources = 1;
+        *children = 1;
+    }
+
     DXGK_DEVICE_INFO info = {0};
     NTSTATUS status = dxgk->DxgkCbGetDeviceInformation(dxgk->DeviceHandle, &info);
     DadaRenderRecord(DadaRenderDeviceInfo, status);
-    if (!NT_SUCCESS(status)) return status;
+    if (!NT_SUCCESS(status)) {
+        QcdxDisplayStop(a);
+        return status;
+    }
 
     if (!info.TranslatedResourceList) {
         DadaRenderRecord(DadaRenderResources, STATUS_DEVICE_CONFIGURATION_ERROR);
+        QcdxDisplayStop(a);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
@@ -220,10 +236,16 @@ static NTSTATUS StartDevice(PVOID context, PDXGK_START_INFO start, PDXGKRNL_INTE
     status = (registers.QuadPart == 0x03D00000 && length == GPU_WINDOW)
              ? STATUS_SUCCESS : STATUS_DEVICE_CONFIGURATION_ERROR;
     DadaRenderRecord(DadaRenderResources, status);
-    if (!NT_SUCCESS(status)) return status;
+    if (!NT_SUCCESS(status)) {
+        QcdxDisplayStop(a);
+        return status;
+    }
 
     status = DadaRenderAuthenticate();
-    if (!NT_SUCCESS(status)) return status;
+    if (!NT_SUCCESS(status)) {
+        QcdxDisplayStop(a);
+        return status;
+    }
 
     DadaRenderRecord(DadaRenderBind, STATUS_PENDING);
     a->GpuRegisters = registers;
@@ -301,24 +323,16 @@ static NTSTATUS DispatchIoRequest(PVOID context, ULONG source, PVIDEO_REQUEST_PA
 }
 
 static NTSTATUS QueryChildRelations(PVOID context, PDXGK_CHILD_DESCRIPTOR descriptors, ULONG bytes) {
-    UNREFERENCED_PARAMETER(context);
-    if (bytes && !descriptors) return STATUS_INVALID_PARAMETER;
-    if (bytes) RtlZeroMemory(descriptors, bytes);
-    return STATUS_SUCCESS;
+    return QcdxDisplayChildRelations((QCDX_ADAPTER *)context, descriptors, bytes);
 }
 
 static NTSTATUS QueryChildStatus(PVOID context, PDXGK_CHILD_STATUS status, BOOLEAN nonDestructive) {
-    UNREFERENCED_PARAMETER(context);
-    UNREFERENCED_PARAMETER(status);
     UNREFERENCED_PARAMETER(nonDestructive);
-    return STATUS_INVALID_PARAMETER;
+    return QcdxDisplayChildStatus((QCDX_ADAPTER *)context, status);
 }
 
 static NTSTATUS QueryDeviceDescriptor(PVOID context, ULONG child, PDXGK_DEVICE_DESCRIPTOR descriptor) {
-    UNREFERENCED_PARAMETER(context);
-    UNREFERENCED_PARAMETER(child);
-    UNREFERENCED_PARAMETER(descriptor);
-    return STATUS_MONITOR_NO_DESCRIPTOR;
+    return QcdxDisplayDeviceDescriptor((QCDX_ADAPTER *)context, child, descriptor);
 }
 
 static NTSTATUS ResetToFence(QCDX_ADAPTER *a, ULONG aborted[QCDX_NODE_COUNT]) {
@@ -341,9 +355,15 @@ static NTSTATUS ResetToFence(QCDX_ADAPTER *a, ULONG aborted[QCDX_NODE_COUNT]) {
 }
 
 static NTSTATUS SetPowerState(PVOID context, ULONG uid, DEVICE_POWER_STATE state, POWER_ACTION action) {
-    UNREFERENCED_PARAMETER(action);
+    if (action == PowerActionShutdown || action == PowerActionShutdownReset || action == PowerActionShutdownOff) {
+        return STATUS_SUCCESS;
+    }
     if (state < PowerDeviceD0 || state > PowerDeviceD3) return STATUS_INVALID_PARAMETER;
     QCDX_ADAPTER *a = context;
+    if (a && a->DisplayActive && uid == 0) {
+        a->Visible = (state == PowerDeviceD0);
+        return STATUS_SUCCESS;
+    }
     if (uid != DISPLAY_ADAPTER_HW_ID) return STATUS_NOT_SUPPORTED;
     if (!a->GpuRegisters.QuadPart) return STATUS_SUCCESS;
     if (state != PowerDeviceD0) {
@@ -405,27 +425,6 @@ static NTSTATUS APIENTRY CalibrateGpuClock(HANDLE adapter, UINT32 node, UINT32 e
     p->GpuClockCounter = counter;
     p->CpuClockCounter = cpu;
     return STATUS_SUCCESS;
-}
-
-static NTSTATUS APIENTRY PresentStub(HANDLE context, DXGKARG_PRESENT *p) {
-    UNREFERENCED_PARAMETER(context);
-    UNREFERENCED_PARAMETER(p);
-    return STATUS_NOT_SUPPORTED;
-}
-
-static NTSTATUS APIENTRY ControlInterrupt(HANDLE adapter, DXGK_INTERRUPT_TYPE type, BOOLEAN enabled) {
-    UNREFERENCED_PARAMETER(adapter);
-    UNREFERENCED_PARAMETER(type);
-    UNREFERENCED_PARAMETER(enabled);
-    return STATUS_NOT_IMPLEMENTED;
-}
-
-static NTSTATUS APIENTRY StopReleasePostDisplay(PVOID context, D3DDDI_VIDEO_PRESENT_TARGET_ID targetId,
-                                                PDXGK_DISPLAY_INFORMATION displayInfo) {
-    UNREFERENCED_PARAMETER(context);
-    UNREFERENCED_PARAMETER(targetId);
-    UNREFERENCED_PARAMETER(displayInfo);
-    return STATUS_NOT_IMPLEMENTED;
 }
 
 static NTSTATUS APIENTRY CancelCommand(HANDLE adapter, const DXGKARG_CANCELCOMMAND *p) {
@@ -747,10 +746,10 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT object, PUNICODE_STRING path) {
     d->DxgkDdiStopCapture = StopCapture;
     d->DxgkDdiSetStablePowerState = SetStablePowerState;
     d->DxgkDdiCalibrateGpuClock = CalibrateGpuClock;
-    d->DxgkDdiPresent = PresentStub;
-    d->DxgkDdiControlInterrupt = ControlInterrupt;
-    d->DxgkDdiStopDeviceAndReleasePostDisplayOwnership = StopReleasePostDisplay;
+    d->DxgkDdiPresent = QcdxPresent;
+    d->DxgkDdiControlInterrupt = QcdxControlInterrupt;
     d->DxgkDdiCancelCommand = CancelCommand;
+    QcdxDisplayRegisterDdi(d);
     d->DxgkDdiQueryAdapterInfo = QcdxQueryAdapterInfo;
     d->DxgkDdiCreateDevice = CreateDevice;
     d->DxgkDdiDestroyDevice = DestroyDevice;

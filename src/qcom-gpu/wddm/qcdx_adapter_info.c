@@ -45,6 +45,12 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
         return STATUS_SUCCESS;
     }
 
+    if (q->Type == DXGKQAITYPE_DISPLAY_DRIVERCAPS_EXTENSION && a->DisplayActive) {
+        if (q->OutputDataSize < sizeof(DXGK_DISPLAY_DRIVERCAPS_EXTENSION)) return STATUS_BUFFER_TOO_SMALL;
+        RtlZeroMemory(q->pOutputData, q->OutputDataSize);
+        return STATUS_SUCCESS;
+    }
+
     if (q->Type == DXGKQAITYPE_DRIVERCAPS) {
         if (q->OutputDataSize < sizeof(DXGK_DRIVERCAPS)) return STATUS_BUFFER_TOO_SMALL;
         DXGK_DRIVERCAPS *c = q->pOutputData;
@@ -55,6 +61,13 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
         c->MemoryManagementCaps.GpuMmuSupported = 1;
         c->MemoryManagementCaps.NonCpuVisiblePrimary = 1;
         c->FlipCaps.FlipOnVSyncMmIo = 1;
+        if (a->DisplayActive) {
+            c->FlipCaps.FlipInterval = 1;
+            c->FlipCaps.FlipImmediateMmIo = 1;
+            c->FlipCaps.FlipIndependent = 1;
+            c->MaxQueuedFlipOnVSync = 1;
+            c->SupportSmoothRotation = TRUE;
+        }
         c->MaxAllocationListSlotId = 127;
         c->SchedulingCaps.MultiEngineAware = 1;
         c->SchedulingCaps.PreemptionAware = 1;
@@ -234,7 +247,7 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
         p->systemMemSizeMb = a->SystemMemSizeMb ? a->SystemMemSizeMb : 12288u;
         p->activeEngineMask = 1u;
         p->chipRevLow = (uint16_t)(QCT_GSL_CHIP_ID_ADRENO_830 & 0xFFFFu);
-        p->displayCaps = 0;
+        p->displayCaps = a->DisplayActive ? 1u : 0u;
 
         p->cuSimdInfo = 0x00001803u;
         p->gmemFlags = 0x11u;
@@ -346,6 +359,8 @@ NTSTATUS APIENTRY QcdxStandardAllocation(HANDLE adapter, DXGKARG_GETSTANDARDALLO
         width = s->Width;
         height = s->Height;
         format = s->Format;
+        info.flags0 = 1u;
+        info.allocFlags = (1u << 17); /* Primary scanout surface (Segment 1) */
         info.vidPnSourceOrDepth = s->VidPnSourceId;
         info.cpuMemFlags = QCT_CPUMEM_FLAG_GPUVA_RESIDENT | QCT_CPUMEM_FLAG_SHAREABLE;
     } else {

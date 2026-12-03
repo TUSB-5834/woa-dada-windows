@@ -444,6 +444,12 @@ NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION 
             alignment = 0x1000000u;
         }
 
+        BOOLEAN isPrimary = ((req.allocFlags & (1u << 17)) != 0);
+        if (isPrimary && alignedSize > A830_SEGMENT_BYTES) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+
         QCDX_ALLOCATION *allocation = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*allocation), QCDX_TAG);
         if (!allocation) {
             status = STATUS_INSUFFICIENT_RESOURCES;
@@ -451,7 +457,7 @@ NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION 
         }
         allocation->Info = req;
         allocation->AlignedSize = alignedSize;
-        allocation->SegmentId = 2u;
+        allocation->SegmentId = isPrimary ? 1u : 2u;
 
         info->hAllocation = allocation;
         info->Size = (SIZE_T)alignedSize;
@@ -463,15 +469,15 @@ NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION 
         info->Alignment = alignment;
 
         info->PreferredSegment.Value = 0;
-        info->PreferredSegment.SegmentId0 = 2;
-        info->SupportedReadSegmentSet = 2;
-        info->SupportedWriteSegmentSet = 2;
+        info->PreferredSegment.SegmentId0 = isPrimary ? 1 : 2;
+        info->SupportedReadSegmentSet = isPrimary ? 1 : 2;
+        info->SupportedWriteSegmentSet = isPrimary ? 1 : 2;
         info->EvictionSegmentSet = 0;
 
         info->FlagsWddm2.Value &= ~0x0007C3FFu;
-        info->FlagsWddm2.CpuVisible = ((req.cpuMemFlags & QCT_CPUMEM_FLAG_CPU_VISIBLE) || !req.cpuMemFlags) ? 1 : 0;
+        info->FlagsWddm2.CpuVisible = (isPrimary || (req.cpuMemFlags & QCT_CPUMEM_FLAG_CPU_VISIBLE) || !req.cpuMemFlags) ? 1 : 0;
         info->FlagsWddm2.AccessedPhysically = 1;
-        if ((req.cpuMemFlags & QCT_CPUMEM_FLAG_CPU_CACHED) || !req.cpuMemFlags) {
+        if (!isPrimary && ((req.cpuMemFlags & QCT_CPUMEM_FLAG_CPU_CACHED) || !req.cpuMemFlags)) {
             info->FlagsWddm2.Cached = 1;
         }
     }
