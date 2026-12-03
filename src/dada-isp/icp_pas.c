@@ -226,10 +226,44 @@ static __declspec(noinline) VOID SmcRaw(
     out->a6 = x6;
 }
 
+static NTSTATUS IspPilLockAcquire(PLATFORM_LOCK_GUARD *guard) {
+    if (!guard || KeGetCurrentIrql() != PASSIVE_LEVEL || guard->Handle || guard->Owned) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    UNICODE_STRING name;
+    RtlInitUnicodeString(&name, L"\\Device\\DadaWoa.QcomScmPil.Serialization.v1");
+    KeEnterCriticalRegion();
+    guard->Event = IoCreateSynchronizationEvent(&name, &guard->Handle);
+    if (!guard->Event) {
+        guard->Handle = NULL;
+        KeLeaveCriticalRegion();
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    LARGE_INTEGER timeout;
+    timeout.QuadPart = -300000000LL; /* 30 s */
+    NTSTATUS status = KeWaitForSingleObject(guard->Event, Executive, KernelMode, FALSE, &timeout);
+    if (status != STATUS_SUCCESS) {
+        ZwClose(guard->Handle);
+        guard->Handle = NULL;
+        guard->Event = NULL;
+        KeLeaveCriticalRegion();
+        return (status == STATUS_TIMEOUT) ? STATUS_IO_TIMEOUT : status;
+    }
+    guard->Owner = KeGetCurrentThread();
+    guard->Owned = TRUE;
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS ScmCall(ULONGLONG fn_id, ULONGLONG arginfo,
                         ULONGLONG a0, ULONGLONG a1, ULONGLONG a2,
                         DADA_ISP_CORE_STATE *st)
 {
+    PLATFORM_LOCK_GUARD pil_guard;
+    RtlZeroMemory(&pil_guard, sizeof(pil_guard));
+    NTSTATUS lock_st = IspPilLockAcquire(&pil_guard);
+    if (!NT_SUCCESS(lock_st)) return lock_st;
+
+    NTSTATUS final_st = STATUS_DEVICE_BUSY;
     ULONGLONG req_fn = fn_id;
     ULONGLONG req_ai = arginfo;
     ULONGLONG req_a0 = a0, req_a1 = a1, req_a2 = a2;
@@ -249,7 +283,7 @@ static NTSTATUS ScmCall(ULONGLONG fn_id, ULONGLONG arginfo,
             }
             if ((LONG)res.a0 != QCOM_SCM_INTERRUPTED) break;
             if (st) st->ScmInterrupted++;
-            if (KeQueryInterruptTime() >= end) return STATUS_IO_TIMEOUT;
+            if (KeQueryInterruptTime() >= end) { final_st = STATUS_IO_TIMEOUT; goto out; }
             if ((st && (st->ScmInterrupted & 31u) == 0u)) SleepMs(1u);
             cur_fn = res.a0;
             cookie = res.a6;
@@ -260,7 +294,8 @@ static NTSTATUS ScmCall(ULONGLONG fn_id, ULONGLONG arginfo,
             continue;
         }
         if ((LONG)res.a0 != QCOM_SCM_WAITQ_SLEEP && (LONG)res.a0 != QCOM_SCM_WAITQ_WAKE) {
-            return (res.a0 == 0 && res.a1 == 0) ? STATUS_SUCCESS : STATUS_DEVICE_HARDWARE_ERROR;
+            final_st = (res.a0 == 0 && res.a1 == 0) ? STATUS_SUCCESS : STATUS_DEVICE_HARDWARE_ERROR;
+            goto out;
         }
 
         const ULONGLONG wq = res.a1;
@@ -278,7 +313,7 @@ static NTSTATUS ScmCall(ULONGLONG fn_id, ULONGLONG arginfo,
                 }
                 SleepMs(1u);
             }
-            if (!ready) return STATUS_IO_TIMEOUT;
+            if (!ready) { final_st = STATUS_IO_TIMEOUT; goto out; }
             req_fn = QCOM_SCM_FN_WAITQ_RESUME;
         } else {
             req_fn = QCOM_SCM_FN_WAITQ_ACK;
@@ -288,7 +323,10 @@ static NTSTATUS ScmCall(ULONGLONG fn_id, ULONGLONG arginfo,
         req_a1 = 0;
         req_a2 = 0;
     }
-    return STATUS_DEVICE_BUSY;
+
+out:
+    (VOID)PlatformLockRelease(&pil_guard);
+    return final_st;
 }
 
 /* ---- Read-only cmd-db & RPMh AMC helper ---- */
@@ -711,6 +749,58 @@ static NTSTATUS CrmTransfer(PUCHAR crm, ULONG off, ULONG val) {
     return st;
 }
 
+/* Standalone \Device\DadaSmmu generic map-streams ABI (0x00222604) */
+#define ISP_SMMU_MAP_STREAMS_IOCTL    0x00222604u
+#define ISP_SMMU_MAX_REQ_STREAMS      4u
+
+typedef struct {
+    uint32_t size;
+    uint32_t version;
+    uint32_t client_tag;
+    uint32_t count;
+    uint32_t ids[ISP_SMMU_MAX_REQ_STREAMS];
+    uint32_t masks[ISP_SMMU_MAX_REQ_STREAMS];
+} ISP_SMMU_MAP_REQ;
+
+typedef struct {
+    uint32_t size;
+    uint32_t version;
+    DSS_SNAPSHOT snapshot;
+    uint32_t count;
+    uint32_t s2cr;
+    uint32_t route_reason;
+    uint32_t slots[ISP_SMMU_MAX_REQ_STREAMS];
+    uint32_t smrs[ISP_SMMU_MAX_REQ_STREAMS];
+} ISP_SMMU_MAP_REPLY;
+
+static NTSTATUS SendSmmuMapBatch(WDFIOTARGET target, uint32_t tag, uint32_t count,
+                                 const uint32_t *ids, const uint32_t *masks) {
+    ISP_SMMU_MAP_REQ req;
+    ISP_SMMU_MAP_REPLY rep;
+    RtlZeroMemory(&req, sizeof(req));
+    RtlZeroMemory(&rep, sizeof(rep));
+    req.size = sizeof(req);
+    req.version = DADA_SMMU_BROKER_VERSION;
+    req.client_tag = tag;
+    req.count = count;
+    for (uint32_t i = 0; i < count && i < ISP_SMMU_MAX_REQ_STREAMS; i++) {
+        req.ids[i] = ids[i];
+        req.masks[i] = masks[i];
+    }
+    WDF_MEMORY_DESCRIPTOR in_desc, out_desc;
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&in_desc, &req, sizeof(req));
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&out_desc, &rep, sizeof(rep));
+    WDF_REQUEST_SEND_OPTIONS opts;
+    WDF_REQUEST_SEND_OPTIONS_INIT(&opts, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+    WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&opts, WDF_REL_TIMEOUT_IN_MS(1000));
+    NTSTATUS st = WdfIoTargetSendIoctlSynchronously(target, NULL, ISP_SMMU_MAP_STREAMS_IOCTL,
+                                                    &in_desc, &out_desc, &opts, NULL);
+    if (NT_SUCCESS(st) && rep.route_reason != DSB_OK) {
+        st = STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    return st;
+}
+
 static NTSTATUS EnsureSmmuCameraConfigured(VOID) {
     if (gIcpBus.SmmuReady) return STATUS_SUCCESS;
     if (!gIspDevice) return STATUS_DEVICE_NOT_READY;
@@ -719,9 +809,31 @@ static NTSTATUS EnsureSmmuCameraConfigured(VOID) {
     NTSTATUS status = WdfIoTargetCreate(gIspDevice, WDF_NO_OBJECT_ATTRIBUTES, &target);
     if (!NT_SUCCESS(status)) return status;
 
-    DECLARE_CONST_UNICODE_STRING(name, L"\\Device\\DadaTouchDiag");
+    /* Prefer standalone \Device\DadaSmmu service (night/dada-fix); fall back to legacy \Device\DadaTouchDiag. */
+    DECLARE_CONST_UNICODE_STRING(smmu_name, L"\\Device\\DadaSmmu");
     WDF_IO_TARGET_OPEN_PARAMS open_params;
-    WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(&open_params, (PUNICODE_STRING)&name, GENERIC_READ | GENERIC_WRITE);
+    WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(&open_params, (PUNICODE_STRING)&smmu_name, GENERIC_READ | GENERIC_WRITE);
+    open_params.ShareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE;
+    status = WdfIoTargetOpen(target, &open_params);
+    if (NT_SUCCESS(status)) {
+        static const uint32_t ids0[4]   = { 0x1820u, 0x1800u, 0x1980u, 0x1C00u };
+        static const uint32_t masks0[4] = { 0x0000u, 0x00C0u, 0x0000u, 0x0000u };
+        static const uint32_t ids1[2]   = { 0x1860u, 0x18A0u };
+        static const uint32_t masks1[2] = { 0x0000u, 0x0000u };
+        status = SendSmmuMapBatch(target, 0x304D4143u /* "CAM0" */, 4u, ids0, masks0);
+        if (NT_SUCCESS(status)) {
+            status = SendSmmuMapBatch(target, 0x314D4143u /* "CAM1" */, 2u, ids1, masks1);
+        }
+        if (NT_SUCCESS(status)) {
+            gIcpBus.SmmuReady = TRUE;
+        }
+        WdfIoTargetClose(target);
+        WdfObjectDelete(target);
+        return status;
+    }
+
+    DECLARE_CONST_UNICODE_STRING(touch_name, L"\\Device\\DadaTouchDiag");
+    WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(&open_params, (PUNICODE_STRING)&touch_name, GENERIC_READ | GENERIC_WRITE);
     open_params.ShareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE;
     status = WdfIoTargetOpen(target, &open_params);
     if (NT_SUCCESS(status)) {
@@ -748,7 +860,7 @@ static NTSTATUS EnsureSmmuCameraConfigured(VOID) {
 
 static VOID IcpBusRelease(VOID);
 
-static NTSTATUS IcpBusAcquire(VOID) {
+static NTSTATUS IcpBusAcquireEx(BOOLEAN enable_tfe0_before_crm) {
     if (gIcpBus.RefCount > 0u) {
         gIcpBus.RefCount++;
         return STATUS_SUCCESS;
@@ -763,9 +875,19 @@ static NTSTATUS IcpBusAcquire(VOID) {
     gIcpBus.CpasBusOn = FALSE;
     gIcpBus.CrmPerfMask = 0u;
 
-    /* 1. Request Apps SMMU camera/ICP identity bypass routes from single owner dada-touch */
+    /* 1. Request Apps SMMU camera/ICP identity bypass routes from single owner dada-smmu/dada-touch */
     st = EnsureSmmuCameraConfigured();
     if (!NT_SUCCESS(st)) goto fail;
+
+    if (enable_tfe0_before_crm) {
+        st = EnablePll(gIcpBus.BusSaves, &gIcpBus.BusSaveCount, RTL_NUMBER_OF(gIcpBus.BusSaves),
+                       gTopPower.Camcc, 0x3000u, 0x25u, 0x8777u, 0x0400u);
+        if (NT_SUCCESS(st)) {
+            st = EnableGdsc(gIcpBus.BusSaves, &gIcpBus.BusSaveCount, RTL_NUMBER_OF(gIcpBus.BusSaves),
+                            gTopPower.Camcc, DADA_CAMCC_TFE0_GDSC);
+        }
+        if (!NT_SUCCESS(st)) goto fail;
+    }
 
     /* 2. Vote RPMh BCM camera interconnects (exact set from qcom-cam/rpmh.c) */
     static const struct { const CHAR *name; BOOLEAN en_only; } kBcms[] = {
@@ -906,6 +1028,10 @@ fail:
     gIcpBus.RefCount = 1u;
     IcpBusRelease();
     return st;
+}
+
+static NTSTATUS IcpBusAcquire(VOID) {
+    return IcpBusAcquireEx(FALSE);
 }
 
 static VOID IcpBusRelease(VOID) {
@@ -1933,6 +2059,10 @@ NTSTATUS DadaIspCaptureRaw(_In_ const DADA_ISP_CAPTURE_REQ *req, _Out_ DADA_ISP_
     const BOOLEAN frame_mode = ((in_req.Flags & 2u) != 0u);
     const BOOLEAN prime_tfe = ((in_req.Flags & 4u) != 0u);
     const BOOLEAN do_scm_qos = ((in_req.Flags & 8u) != 0u);
+    const BOOLEAN force_dt_2b = ((in_req.Flags & 0x10u) != 0u);
+    const BOOLEAN crm_order = ((in_req.Flags & 0x20u) != 0u);
+    const ULONG target_dt = ((in_req.Flags >> 8) & 0x3Fu) ? ((in_req.Flags >> 8) & 0x3Fu) : 0x2Bu;
+    const ULONG target_vc = (in_req.Flags >> 16) & 0x1Fu;
     ULONG timeout_ms = (in_req.TimeoutMs >= 100u && in_req.TimeoutMs <= 5000u) ? in_req.TimeoutMs : 1000u;
 
     /* Step 1: Load locally staged OVX9100 mode register table (C:\ProgramData\Dada\Isp\ovx9100_mode24.bin) */
@@ -2024,7 +2154,7 @@ NTSTATUS DadaIspCaptureRaw(_In_ const DADA_ISP_CAPTURE_REQ *req, _Out_ DADA_ISP_
         goto cleanup;
     }
 
-    status = IcpBusAcquire();
+    status = IcpBusAcquireEx(crm_order);
     if (!NT_SUCCESS(status)) goto cleanup;
     bus_acquired = TRUE;
 
@@ -2048,12 +2178,14 @@ NTSTATUS DadaIspCaptureRaw(_In_ const DADA_ISP_CAPTURE_REQ *req, _Out_ DADA_ISP_
     if (!NT_SUCCESS(status)) goto cleanup;
 
     /* Enable PLL3 (360.28 MHz for TFE0) + TFE0 GDSC + CSIPHY3/CSID0/TFE0 RCGs & branches */
-    status = EnablePll(saves, &save_cnt, RTL_NUMBER_OF(saves), gTopPower.Camcc, 0x3000u, 0x25u, 0x8777u, 0x0400u);
-    if (NT_SUCCESS(status)) status = EnableGdsc(saves, &save_cnt, RTL_NUMBER_OF(saves), gTopPower.Camcc, DADA_CAMCC_TFE0_GDSC);
-    if (NT_SUCCESS(status)) status = EnableRcg(saves, &save_cnt, RTL_NUMBER_OF(saves), gTopPower.Camcc, 0x11068u, 0x100105u, TRUE); /* cphy_rx 400MHz */
+    if (!crm_order) {
+        status = EnablePll(saves, &save_cnt, RTL_NUMBER_OF(saves), gTopPower.Camcc, 0x3000u, 0x25u, 0x8777u, 0x0400u);
+        if (NT_SUCCESS(status)) status = EnableGdsc(saves, &save_cnt, RTL_NUMBER_OF(saves), gTopPower.Camcc, DADA_CAMCC_TFE0_GDSC);
+        if (NT_SUCCESS(status)) status = EnableRcg(saves, &save_cnt, RTL_NUMBER_OF(saves), gTopPower.Camcc, 0x11068u, 0x100105u, TRUE); /* cphy_rx 400MHz */
+        if (NT_SUCCESS(status)) status = EnableRcg(saves, &save_cnt, RTL_NUMBER_OF(saves), gTopPower.Camcc, 0x112C0u, 0x100105u, TRUE); /* csid 400MHz */
+        if (NT_SUCCESS(status)) status = EnableRcg(saves, &save_cnt, RTL_NUMBER_OF(saves), gTopPower.Camcc, 0x11018u, 0x100601u, TRUE); /* tfe_0 360.28MHz */
+    }
     if (NT_SUCCESS(status)) status = EnableRcg(saves, &save_cnt, RTL_NUMBER_OF(saves), gTopPower.Camcc, 0x10064u, 0x100105u, TRUE); /* csi3phytimer 400MHz */
-    if (NT_SUCCESS(status)) status = EnableRcg(saves, &save_cnt, RTL_NUMBER_OF(saves), gTopPower.Camcc, 0x112C0u, 0x100105u, TRUE); /* csid 400MHz */
-    if (NT_SUCCESS(status)) status = EnableRcg(saves, &save_cnt, RTL_NUMBER_OF(saves), gTopPower.Camcc, 0x11018u, 0x100601u, TRUE); /* tfe_0 360.28MHz */
     static const ULONG kFrontBranches[] = {
         0x1007Cu, /* cam_cc_csi3phytimer_clk */
         0x10080u, /* cam_cc_csiphy3_clk */
@@ -2067,6 +2199,11 @@ NTSTATUS DadaIspCaptureRaw(_In_ const DADA_ISP_CAPTURE_REQ *req, _Out_ DADA_ISP_
         0x11064u, /* cam_cc_tfe_0_bayer_fast_ahb_clk */
     };
     for (ULONG i = 0; i < RTL_NUMBER_OF(kFrontBranches) && NT_SUCCESS(status); i++) {
+        if (crm_order && (kFrontBranches[i] == 0x112D8u || kFrontBranches[i] == 0x11030u ||
+                          kFrontBranches[i] == 0x11040u || kFrontBranches[i] == 0x11044u ||
+                          kFrontBranches[i] == 0x11054u)) {
+            continue;
+        }
         status = EnableBranch(saves, &save_cnt, RTL_NUMBER_OF(saves), gTopPower.Camcc, kFrontBranches[i], FALSE);
     }
     if (NT_SUCCESS(status)) status = EnableRcg(saves, &save_cnt, RTL_NUMBER_OF(saves), mclkcc, 0x401Cu, 1u, FALSE);
@@ -2158,6 +2295,11 @@ NTSTATUS DadaIspCaptureRaw(_In_ const DADA_ISP_CAPTURE_REQ *req, _Out_ DADA_ISP_
         if (entries[i].delay_ms) SleepMs(entries[i].delay_ms);
         else if (entries[i].addr == 0x0103u && entries[i].val == 1u) SleepMs(5u);
     }
+    if (force_dt_2b) {
+        status = Cci0M1WriteByte(cci, 0x10u, 0x4684u, 0x2Bu);
+        if (!NT_SUCCESS(status)) goto cleanup;
+        reply->RegsWritten++;
+    }
 
     /* Step 6: Verify CSID0/TFE0 versions, reset CSID0, configure CSIPHY3 (C-PHY 3-trio) */
     reply->Step = 6u;
@@ -2205,7 +2347,7 @@ NTSTATUS DadaIspCaptureRaw(_In_ const DADA_ISP_CAPTURE_REQ *req, _Out_ DADA_ISP_
     Wr32(csid, 0x14u, 1u);
     Wr32(csid, 0x400u, 0x01402102u); /* C-PHY (bit 24) | CSIPHY3 (4<<20) | lanes 0,1,2 (0x210) | 3 lanes (2) */
     Wr32(csid, 0x404u, 0x41u);
-    Wr32(csid, 0x408u, 0x02B002B5u);
+    Wr32(csid, 0x408u, (target_vc << 26) | (target_dt << 20) | (target_vc << 10) | (target_dt << 4) | 5u);
 
     /* Configure CSID0 RDI0 path so MeasuredSize (+0xE94) is always computed */
     Wr32(csid, 0xE0Cu, 0u);
@@ -2219,7 +2361,7 @@ NTSTATUS DadaIspCaptureRaw(_In_ const DADA_ISP_CAPTURE_REQ *req, _Out_ DADA_ISP_
     Wr32(csid, 0xE8Cu, (height << 16) | width);
 
     if (!rx_only) {
-        Wr32(csid, 0xE00u, 0x802B2260u);
+        Wr32(csid, 0xE00u, 0x80002260u | (target_vc << 22) | (target_dt << 16));
         Wr32(tfe, 0x80u, 0u); Wr32(tfe, 0x818u, 0u); Wr32(tfe, 0x81Cu, 0u);
         Wr32(tfe, 0x84u, MAXULONG); Wr32(tfe, 0x7Cu, 1u);
         Wr32(tfe, 0x820u, MAXULONG); Wr32(tfe, 0x824u, MAXULONG); Wr32(tfe, 0x830u, 1u);
@@ -2309,6 +2451,10 @@ NTSTATUS DadaIspCaptureRaw(_In_ const DADA_ISP_CAPTURE_REQ *req, _Out_ DADA_ISP_
     reply->MeasuredSize    = Rd32(csid, 0xE94u);
     reply->CsidShortPkt    = Rd32(csid, 0x40Cu);
     reply->CsidLongPkt     = Rd32(csid, 0x410u);
+    reply->CsidLongPkt1    = Rd32(csid, 0x414u);
+    reply->CsidCphyPkt     = Rd32(csid, 0x418u);
+    reply->CsidRdi0Err     = Rd32(csid, 0xE44u);
+    reply->CsidRdi0Cfg0    = Rd32(csid, 0xE00u);
     reply->CsidRdi0Status  = Rd32(csid, 0xE74u);
     reply->TfeWmConsumed   = Rd32(tfe, 0x2490u);
     reply->TfeWmFrame      = Rd32(tfe, 0x2494u);
@@ -2317,11 +2463,20 @@ NTSTATUS DadaIspCaptureRaw(_In_ const DADA_ISP_CAPTURE_REQ *req, _Out_ DADA_ISP_
     reply->TfeOverflow     = Rd32(tfe, 0x868u);
     reply->TfeSizeErr      = Rd32(tfe, 0x870u);
     reply->TfeTopSplitter  = Rd32(tfe, 0x1BCu);
+    reply->TfeBusIrq1      = Rd32(tfe, 0x82Cu);
+    reply->TfeViolation    = Rd32(tfe, 0x85Cu);
+    reply->TfeWmStatus0    = Rd32(tfe, 0x2480u);
+    reply->TfeWmStatus1    = Rd32(tfe, 0x2484u);
+    if (gIcpBus.Cpas) reply->CpasNrtStatus = Rd32(gIcpBus.Cpas, 0xF8u);
     {
         PLATFORM_LOCK_GUARD guard = {0};
         if (NT_SUCCESS(PlatformLockAcquire(&guard, TRUE))) {
-            PUCHAR smmu = MapMmio(DADA_APPS_SMMU_PHYS, DADA_APPS_SMMU_SIZE, TRUE);
+            const ULONG smmu_full_sz = 0x00100000u;
+            PUCHAR smmu = MapMmio(DADA_APPS_SMMU_PHYS, smmu_full_sz, TRUE);
             if (smmu) {
+                reply->SmmuGfsr    = Rd32(smmu, 0x48u);
+                reply->SmmuGfsynr0 = Rd32(smmu, 0x50u);
+                reply->SmmuGfsynr1 = Rd32(smmu, 0x54u);
                 ULONG id0 = Rd32(smmu, 0x20u);
                 ULONG id1 = Rd32(smmu, 0x24u);
                 ULONG slots = id0 & 0xFFu;
@@ -2338,14 +2493,16 @@ NTSTATUS DadaIspCaptureRaw(_In_ const DADA_ISP_CAPTURE_REQ *req, _Out_ DADA_ISP_
                         if (!(s2cr & 0x30000u)) {
                             ULONG bank = s2cr & 0xFFu;
                             ULONG cb_off = cb_base + (bank << shift);
-                            if (bank < banks && cb_off + 0x60u <= DADA_APPS_SMMU_SIZE) {
-                                reply->SmmuCbFsr = Rd32(smmu, cb_off + 0x58u);
+                            if (bank < banks && cb_off + 0x60u <= smmu_full_sz) {
+                                reply->SmmuCbCbar  = Rd32(smmu, 0x1000u + bank * 4u);
+                                reply->SmmuCbSctlr = Rd32(smmu, cb_off);
+                                reply->SmmuCbFsr   = Rd32(smmu, cb_off + 0x58u);
                             }
                         }
                         break;
                     }
                 }
-                MmUnmapIoSpace(smmu, DADA_APPS_SMMU_SIZE);
+                MmUnmapIoSpace(smmu, smmu_full_sz);
             }
             (VOID)PlatformLockRelease(&guard);
         }

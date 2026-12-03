@@ -181,7 +181,7 @@ typedef struct _DADA_ISP_HANDLE_REPLY {
 typedef struct _DADA_ISP_CAPTURE_REQ {
     ULONG Size;
     ULONG Abi;
-    ULONG Flags;        /* bit 0: rx_only, bit 1: frame_mode (1D WM23 0x10001), bit 2: prime_tfe, bit 3: scm_qos */
+    ULONG Flags;        /* bit0:rx bit1:frame bit2:prime bit3:qos bit4:force2b bit5:crmorder bits[15:8]:dt bits[19:16]:vc */
     ULONG SettleCount;  /* 0 = use sensor bin / PhyRates default */
     ULONG TimeoutMs;    /* 100..5000 (default 1000) */
     ULONG DataRateMbps; /* 0 = C-PHY default (hdr->data_rate_mbps * 2.28), else explicit Mbps */
@@ -229,4 +229,18 @@ typedef struct _DADA_ISP_CAPTURE_REPLY {
     ULONG SmmuIfeS2cr;
     ULONG ScmQosRet;
     ULONGLONG FramePhys;
+    ULONG CsidLongPkt1;
+    ULONG CsidCphyPkt;
+    ULONG CsidRdi0Err;
+    ULONG CsidRdi0Cfg0;
+    ULONG SmmuCbCbar;
+    ULONG SmmuCbSctlr;
+    ULONG SmmuGfsr;
+    ULONG SmmuGfsynr0;
+    ULONG SmmuGfsynr1;
+    ULONG TfeBusIrq1;
+    ULONG TfeViolation;
+    ULONG TfeWmStatus0;
+    ULONG TfeWmStatus1;
+    ULONG CpasNrtStatus;
 } DADA_ISP_CAPTURE_REPLY;

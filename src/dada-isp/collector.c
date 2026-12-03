@@ -215,7 +215,9 @@ void mainCRTStartup(void) {
         if (WstrContains(cmd, " frame")) req.Flags |= 2u;
         if (WstrContains(cmd, " prime")) req.Flags |= 4u;
         if (WstrContains(cmd, " qos")) req.Flags |= 8u;
-        /* Parse optional rate=<dec> and settle=<dec> */
+        if (WstrContains(cmd, " force2b")) req.Flags |= 0x10u;
+        if (WstrContains(cmd, " crmorder")) req.Flags |= 0x20u;
+        /* Parse optional rate=<dec>, settle=<dec>, dt=<dec>, vc=<dec> */
         for (const wchar_t *p = cmd; *p; p++) {
             if (p[0] == L'r' && p[1] == L'a' && p[2] == L't' && p[3] == L'e' && p[4] == L'=') {
                 ULONG v = 0; const wchar_t *q = p + 5;
@@ -225,6 +227,14 @@ void mainCRTStartup(void) {
                 ULONG v = 0; const wchar_t *q = p + 7;
                 while (*q >= L'0' && *q <= L'9') { v = v * 10u + (ULONG)(*q - L'0'); q++; }
                 req.SettleCount = v;
+            } else if (p[0] == L'd' && p[1] == L't' && p[2] == L'=') {
+                ULONG v = 0; const wchar_t *q = p + 3;
+                while (*q >= L'0' && *q <= L'9') { v = v * 10u + (ULONG)(*q - L'0'); q++; }
+                req.Flags = (req.Flags & ~0x3F00u) | ((v & 0x3Fu) << 8);
+            } else if (p[0] == L'v' && p[1] == L'c' && p[2] == L'=') {
+                ULONG v = 0; const wchar_t *q = p + 3;
+                while (*q >= L'0' && *q <= L'9') { v = v * 10u + (ULONG)(*q - L'0'); q++; }
+                req.Flags = (req.Flags & ~0x1F0000u) | ((v & 0x1Fu) << 16);
             }
         }
         DADA_ISP_CAPTURE_REPLY rep = {0};
@@ -242,6 +252,7 @@ void mainCRTStartup(void) {
         PutStr("\",\n  \"regsWritten\": "); PutU32(rep.RegsWritten);
         PutStr(",\n  \"phyRateIndex\": "); PutU32(rep.PhyRateIndex);
         PutStr(",\n  \"cpasRtStatus\": \""); PutHex(rep.CpasRtStatus, 8);
+        PutStr("\",\n  \"cpasNrtStatus\": \""); PutHex(rep.CpasNrtStatus, 8);
         PutStr("\",\n  \"csidVersion\": \""); PutHex(rep.CsidVersion, 8);
         PutStr("\",\n  \"tfeVersion\": \""); PutHex(rep.TfeVersion, 8);
         PutStr("\",\n  \"csidIrq\": \""); PutHex(rep.CsidIrq, 8);
@@ -250,8 +261,16 @@ void mainCRTStartup(void) {
         PutStr("\",\n  \"csidRdi0Status\": \""); PutHex(rep.CsidRdi0Status, 8);
         PutStr("\",\n  \"csidShortPkt\": \""); PutHex(rep.CsidShortPkt, 8);
         PutStr("\",\n  \"csidLongPkt\": \""); PutHex(rep.CsidLongPkt, 8);
+        PutStr("\",\n  \"csidLongPkt1\": \""); PutHex(rep.CsidLongPkt1, 8);
+        PutStr("\",\n  \"csidCphyPkt\": \""); PutHex(rep.CsidCphyPkt, 8);
+        PutStr("\",\n  \"csidRdi0Err\": \""); PutHex(rep.CsidRdi0Err, 8);
+        PutStr("\",\n  \"csidRdi0Cfg0\": \""); PutHex(rep.CsidRdi0Cfg0, 8);
         PutStr("\",\n  \"tfeIrq\": \""); PutHex(rep.TfeIrq, 8);
         PutStr("\",\n  \"tfeBusIrq\": \""); PutHex(rep.TfeBusIrq, 8);
+        PutStr("\",\n  \"tfeBusIrq1\": \""); PutHex(rep.TfeBusIrq1, 8);
+        PutStr("\",\n  \"tfeViolation\": \""); PutHex(rep.TfeViolation, 8);
+        PutStr("\",\n  \"tfeWmStatus0\": \""); PutHex(rep.TfeWmStatus0, 8);
+        PutStr("\",\n  \"tfeWmStatus1\": \""); PutHex(rep.TfeWmStatus1, 8);
         PutStr("\",\n  \"tfeOverflow\": \""); PutHex(rep.TfeOverflow, 8);
         PutStr("\",\n  \"tfeSizeErr\": \""); PutHex(rep.TfeSizeErr, 8);
         PutStr("\",\n  \"tfeWmConsumed\": \""); PutHex(rep.TfeWmConsumed, 8);
@@ -262,7 +281,12 @@ void mainCRTStartup(void) {
         PutStr("\",\n  \"camNocRdiFill\": \""); PutHex(rep.CamNocRdiFill, 8);
         PutStr("\",\n  \"hfTbuOtLow\": \""); PutHex(rep.HfTbuOtLow, 8);
         PutStr("\",\n  \"smmuIfeS2cr\": \""); PutHex(rep.SmmuIfeS2cr, 8);
+        PutStr("\",\n  \"smmuCbCbar\": \""); PutHex(rep.SmmuCbCbar, 8);
+        PutStr("\",\n  \"smmuCbSctlr\": \""); PutHex(rep.SmmuCbSctlr, 8);
         PutStr("\",\n  \"smmuCbFsr\": \""); PutHex(rep.SmmuCbFsr, 8);
+        PutStr("\",\n  \"smmuGfsr\": \""); PutHex(rep.SmmuGfsr, 8);
+        PutStr("\",\n  \"smmuGfsynr0\": \""); PutHex(rep.SmmuGfsynr0, 8);
+        PutStr("\",\n  \"smmuGfsynr1\": \""); PutHex(rep.SmmuGfsynr1, 8);
         PutStr("\",\n  \"scmQosRet\": \""); PutHex(rep.ScmQosRet, 8);
         PutStr("\",\n  \"packets\": "); PutU32(rep.Packets);
         PutStr(",\n  \"measuredSize\": \""); PutHex(rep.MeasuredSize, 8);
