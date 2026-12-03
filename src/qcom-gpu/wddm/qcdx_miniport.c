@@ -121,6 +121,7 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     InitializeListHead(&a->Inflight);
     InitializeListHead(&a->Contexts);
     KeInitializeDpc(&a->WakeDpc, WakeDpcRoutine, a);
+    ExInitializeRundownProtection(&a->ScanoutAccess);
     for (ULONG i = 0; i < QCDX_QUEUE_DEPTH; i++) {
         InsertTailList(&a->Free, &a->Jobs[i].Entry);
     }
@@ -389,6 +390,12 @@ static VOID UnloadDriver(VOID) {
     DadaRenderCloseTrace();
 }
 
+static NTSTATUS QueryInterface(PVOID context, PQUERY_INTERFACE query) {
+    UNREFERENCED_PARAMETER(context);
+    UNREFERENCED_PARAMETER(query);
+    return STATUS_NOT_SUPPORTED;
+}
+
 static NTSTATUS APIENTRY CollectDbgInfo(HANDLE adapter, const DXGKARG_COLLECTDBGINFO *p) {
     UNREFERENCED_PARAMETER(adapter);
     UNREFERENCED_PARAMETER(p);
@@ -584,6 +591,14 @@ static NTSTATUS APIENTRY CreateContext(HANDLE device, DXGKARG_CREATECONTEXT *p) 
     RtlZeroMemory(&p->ContextInfo, sizeof(p->ContextInfo));
     p->ContextInfo.DmaBufferSize = dmaBufSize;
     p->ContextInfo.DmaBufferPrivateDataSize = privSize;
+    /*
+     * VidMm (dxgmms2!VIDMM_DMA_POOL::AddDmaBufferToPool) requires a valid
+     * Aperture segment in DmaBufferSegmentSet for non-virtual contexts created
+     * on a GpuMmuSupported=1 node (such as DWM's Present context on Node 0).
+     * Leaving it 0 leaves VIDMM_DMA_BUFFER->pVidMmAlloc NULL and faults at
+     * dxgmms2+0xa42fc (BugCheck 0x3B). Segment 2 is our CacheCoherent Aperture.
+     */
+    p->ContextInfo.DmaBufferSegmentSet = (!c->Virtual && !c->System) ? 2u : 0u;
     p->ContextInfo.AllocationListSize = priv.allocationListSize ? min(priv.allocationListSize, 1024u) : 128u;
     p->ContextInfo.PatchLocationListSize = priv.patchLocationListSize ? min(priv.patchLocationListSize, 1024u) : 128u;
     p->ContextInfo.Caps.NoPatchingRequired = (c->Virtual || c->System) ? 1 : 0;
@@ -742,6 +757,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT object, PUNICODE_STRING path) {
     d->DxgkDdiSetPowerState = SetPowerState;
     d->DxgkDdiResetDevice = ResetDevice;
     d->DxgkDdiUnload = UnloadDriver;
+    d->DxgkDdiQueryInterface = QueryInterface;
     d->DxgkDdiCollectDbgInfo = CollectDbgInfo;
     d->DxgkDdiStopCapture = StopCapture;
     d->DxgkDdiSetStablePowerState = SetStablePowerState;

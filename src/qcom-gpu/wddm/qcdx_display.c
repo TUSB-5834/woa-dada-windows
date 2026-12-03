@@ -324,6 +324,7 @@ static NTSTATUS TargetModes(QCDX_ADAPTER *a, D3DKMDT_HVIDPN h, const DXGK_VIDPN_
     status = i->pfnCreateNewModeInfo(set, &m);
     if (NT_SUCCESS(status)) {
         m->VideoSignalInfo = QcdxDisplaySignal(a);
+        m->WireFormatAndPreference.Value = 0;
         m->Preference = D3DKMDT_MP_PREFERRED;
         status = i->pfnAddMode(set, m);
         if (!NT_SUCCESS(status)) i->pfnReleaseModeInfo(set, m);
