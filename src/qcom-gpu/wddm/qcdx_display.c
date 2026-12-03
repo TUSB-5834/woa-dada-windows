@@ -78,7 +78,7 @@ static BOOLEAN QcdxPathSupport(D3DKMDT_VIDPN_PRESENT_PATH *path,
     return changed;
 }
 
-NTSTATUS QcdxDisplayStart(QCDX_ADAPTER *a) {
+NTSTATUS QcdxDisplayStart(QCDX_ADAPTER *a, PHYSICAL_ADDRESS fallbackFb, ULONG fallbackFbLen) {
     a->DisplayActive = FALSE;
     a->Visible = FALSE;
     a->Framebuffer = NULL;
@@ -92,20 +92,40 @@ NTSTATUS QcdxDisplayStart(QCDX_ADAPTER *a) {
     InterlockedExchange(&a->VsyncEnabled, 0);
     ExInitializeRundownProtection(&a->ScanoutAccess);
 
-    if (!a->Dxgk.DxgkCbAcquirePostDisplayOwnership) {
-        return STATUS_SUCCESS;
-    }
     RtlZeroMemory(&a->DisplayInfo, sizeof(a->DisplayInfo));
     a->DisplayInfo.TargetId = D3DDDI_ID_UNINITIALIZED;
-    NTSTATUS status = a->Dxgk.DxgkCbAcquirePostDisplayOwnership(a->Dxgk.DeviceHandle, &a->DisplayInfo);
-    if (!NT_SUCCESS(status)) {
-        /* Graceful fallback to render-only if no POST display exists */
-        return STATUS_SUCCESS;
-    }
     SIZE_T fbSize = 0;
-    status = QcdxDisplayLayout(&a->DisplayInfo, &fbSize);
-    if (!NT_SUCCESS(status)) {
-        return STATUS_SUCCESS;
+    BOOLEAN havePost = FALSE;
+    if (a->Dxgk.DxgkCbAcquirePostDisplayOwnership) {
+        NTSTATUS status = a->Dxgk.DxgkCbAcquirePostDisplayOwnership(a->Dxgk.DeviceHandle, &a->DisplayInfo);
+        if (NT_SUCCESS(status) && NT_SUCCESS(QcdxDisplayLayout(&a->DisplayInfo, &fbSize))) {
+            havePost = TRUE;
+        }
+    }
+    if (!havePost) {
+        /*
+         * During a live hot-restart after BasicDisplay took POST ownership at boot,
+         * DxgkCbAcquirePostDisplayOwnership returns Width=0. Fall back to the ACPI
+         * _CRS UEFI GOP framebuffer resource (Xiaomi 15 1200x2670 X8R8G8B8) so the
+         * POST device satisfies dxgkrnl's display requirement without a reboot.
+         */
+        const ULONG defaultWidth = 1200u;
+        const ULONG defaultHeight = 2670u;
+        const ULONG defaultPitch = defaultWidth * 4u;
+        if (!fallbackFb.QuadPart || fallbackFbLen < defaultPitch * defaultHeight) {
+            return STATUS_SUCCESS;
+        }
+        RtlZeroMemory(&a->DisplayInfo, sizeof(a->DisplayInfo));
+        a->DisplayInfo.Width = defaultWidth;
+        a->DisplayInfo.Height = defaultHeight;
+        a->DisplayInfo.Pitch = defaultPitch;
+        a->DisplayInfo.ColorFormat = D3DDDIFMT_X8R8G8B8;
+        a->DisplayInfo.PhysicAddress = fallbackFb;
+        a->DisplayInfo.TargetId = 0;
+        a->DisplayInfo.AcpiId = 0;
+        if (!NT_SUCCESS(QcdxDisplayLayout(&a->DisplayInfo, &fbSize))) {
+            return STATUS_SUCCESS;
+        }
     }
     PUCHAR map = MmMapIoSpaceEx(a->DisplayInfo.PhysicAddress, fbSize, PAGE_READWRITE | PAGE_WRITECOMBINE);
     if (!map) {

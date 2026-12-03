@@ -31,7 +31,8 @@ static VOID QcdxCaptureRegistryPath(PUNICODE_STRING path) {
 static BOOLEAN QcdxReadServiceDwordParam(PCWSTR valueName, PULONG outValue) {
     if (!QcdxDriverRegPathWide[0] || !valueName || !outValue) return FALSE;
     WCHAR paramPath[300];
-    if (!NT_SUCCESS(RtlStringCchPrintfW(paramPath, RTL_NUMBER_OF(paramPath), L"%ws\\Parameters", QcdxDriverRegPathWide))) {
+    if (!NT_SUCCESS(RtlStringCchCopyW(paramPath, RTL_NUMBER_OF(paramPath), QcdxDriverRegPathWide)) ||
+        !NT_SUCCESS(RtlStringCchCatW(paramPath, RTL_NUMBER_OF(paramPath), L"\\Parameters"))) {
         return FALSE;
     }
     UNICODE_STRING keyPath;
@@ -138,10 +139,9 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     if (QcdxReadServiceDwordParam(L"ChipRevIdOverride", &revOverride) && revOverride) {
         a->ChipRevIdOverride = revOverride;
     }
-    ULONG enableDisplay = 0;
-    if (QcdxReadServiceDwordParam(L"EnableUnifiedDisplay", &enableDisplay) && enableDisplay) {
-        a->EnableUnifiedDisplay = TRUE;
-    }
+    ULONG enableDisplay = 1;
+    (VOID)QcdxReadServiceDwordParam(L"EnableUnifiedDisplay", &enableDisplay);
+    a->EnableUnifiedDisplay = (enableDisplay != 0);
 
     *context = a;
     DadaRenderRecord(DadaRenderAddComplete, STATUS_SUCCESS);
@@ -204,31 +204,22 @@ static NTSTATUS StartDevice(PVOID context, PDXGK_START_INFO start, PDXGKRNL_INTE
 
     DadaRenderRecord(DadaRenderStartDevice, STATUS_PENDING);
 
-    if (a->EnableUnifiedDisplay) {
-        NTSTATUS dispStatus = QcdxDisplayStart(a);
-        if (!NT_SUCCESS(dispStatus)) return dispStatus;
-        if (a->DisplayActive) {
-            *sources = 1;
-            *children = 1;
-        }
-    }
-
     DXGK_DEVICE_INFO info = {0};
     NTSTATUS status = dxgk->DxgkCbGetDeviceInformation(dxgk->DeviceHandle, &info);
     DadaRenderRecord(DadaRenderDeviceInfo, status);
     if (!NT_SUCCESS(status)) {
-        QcdxDisplayStop(a);
         return status;
     }
 
     if (!info.TranslatedResourceList) {
         DadaRenderRecord(DadaRenderResources, STATUS_DEVICE_CONFIGURATION_ERROR);
-        QcdxDisplayStop(a);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
     PHYSICAL_ADDRESS registers = {0};
     ULONG length = 0;
+    PHYSICAL_ADDRESS gopBase = {0};
+    ULONG gopLength = 0;
     for (ULONG list = 0; list < info.TranslatedResourceList->Count; list++) {
         PCM_PARTIAL_RESOURCE_LIST resources = &info.TranslatedResourceList->List[list].PartialResourceList;
         for (ULONG i = 0; i < resources->Count; i++) {
@@ -236,7 +227,21 @@ static NTSTATUS StartDevice(PVOID context, PDXGK_START_INFO start, PDXGKRNL_INTE
             if (r->Type == CmResourceTypeMemory && r->u.Memory.Start.QuadPart == 0x03D00000) {
                 registers = r->u.Memory.Start;
                 length = r->u.Memory.Length;
+            } else if (r->Type == CmResourceTypeMemory &&
+                       r->u.Memory.Start.QuadPart == 0xFC800000 &&
+                       r->u.Memory.Length >= 0x01000000) {
+                gopBase = r->u.Memory.Start;
+                gopLength = r->u.Memory.Length;
             }
+        }
+    }
+
+    if (a->EnableUnifiedDisplay) {
+        NTSTATUS dispStatus = QcdxDisplayStart(a, gopBase, gopLength);
+        if (!NT_SUCCESS(dispStatus)) return dispStatus;
+        if (a->DisplayActive) {
+            *sources = 1;
+            *children = 1;
         }
     }
 
@@ -829,8 +834,9 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT object, PUNICODE_STRING path) {
     d->DxgkDdiResetEngine = ResetEngine;
 
     QcdxCaptureRegistryPath(path);
-    ULONG enableDisplay = 0;
-    if (QcdxReadServiceDwordParam(L"EnableUnifiedDisplay", &enableDisplay) && enableDisplay) {
+    ULONG enableDisplay = 1;
+    (VOID)QcdxReadServiceDwordParam(L"EnableUnifiedDisplay", &enableDisplay);
+    if (enableDisplay != 0) {
         QcdxDisplayRegisterDdi(d);
     }
     DadaGpuDriverObject = object;

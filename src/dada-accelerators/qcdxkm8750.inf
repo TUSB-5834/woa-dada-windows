@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=Display
 ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=12/03/2026,31.0.8750.1
+DriverVer=12/03/2026,31.0.8750.4
 CatalogFile=qcdxkm8750.cat
 PnpLockdown=1
 
@@ -23,16 +23,20 @@ PnpLockdown=1
 FeatureScore=F8
 CopyFiles=DriverFiles
 DelReg=ClearLegacyUmd
+AddReg=QcdxUmdRegistry
 
 [ClearLegacyUmd]
-; Remove any stale third-party/Mesa UMD keys left on the same Display class instance
-; so DWM cleanly uses BasicDisplay/WARP until official DX11/DX12 UMDs are attached in M4.
-HKR,,UserModeDriverName
+; Remove any stale third-party/Mesa UMD keys left on the same Display class instance.
 HKR,,UserModeDriverNameWoW
-HKR,,InstalledDisplayDrivers
 HKR,,OpenGLDriverName
 HKR,,OpenGLDriverNameWow
 HKR,,VulkanDriverName
+
+[QcdxUmdRegistry]
+; dxgkrnl!DXGADAPTER::Initialize requires non-empty UserModeDriverName on non-ComputeOnly
+; Display-class adapters (otherwise returns STATUS_OBJECT_NAME_NOT_FOUND 0xC0000034).
+HKR,,UserModeDriverName,0x00010000,"<>","qcdx11arm64xum","qcdx11arm64xum","qcdx12arm64xum"
+HKR,,InstalledDisplayDrivers,0x00010000,"qcdx11arm64xum","qcdx11arm64xum","qcdx11arm64xum","qcdx12arm64xum"
 
 [Render.NT.Services]
 AddService=qcdxkm8750,0x00000002,RenderService
@@ -52,10 +56,9 @@ HKR,Parameters,RecordStartup,0x00010001,0
 ; the open-source libgsluser.dll forwarding proxy restores native Adreno 830 (0x44050001 / 12 MiB GMEM).
 ; Set to 0xD5000014 to report raw Adreno 830 R1 rev_id directly.
 HKR,Parameters,ChipRevIdOverride,0x00010001,0xD600010A
-; 0 = Render-Only WDDM 2.9 (lets Microsoft Basic Display Driver own UEFI GOP so DWM
-;     renders a bright desktop via WARP during M3 Vulkan bring-up).
-; 1 = Unified UEFI GOP Display (claim POST display ownership; requires D3D11 UMD in M4).
-HKR,Parameters,EnableUnifiedDisplay,0x00010001,0
+; 1 = Unified UEFI GOP Display (required on UEFI r62 where ACPI\QCOM0F36\0 owns 0xFC800000 as POST device).
+; 0 = Render-Only WDDM 2.9 (only for non-POST ACPI devices without GOP framebuffer in _CRS).
+HKR,Parameters,EnableUnifiedDisplay,0x00010001,1
 
 [DestinationDirs]
 DriverFiles=13

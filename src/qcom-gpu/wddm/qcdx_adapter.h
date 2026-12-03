@@ -272,7 +272,7 @@ NTSTATUS APIENTRY QcdxBuildPagingBuffer(HANDLE adapter, DXGKARG_BUILDPAGINGBUFFE
 NTSTATUS APIENTRY QcdxEscape(HANDLE adapter, const DXGKARG_ESCAPE *args);
 
 /* qcdx_display.c */
-NTSTATUS QcdxDisplayStart(QCDX_ADAPTER *adapter);
+NTSTATUS QcdxDisplayStart(QCDX_ADAPTER *adapter, PHYSICAL_ADDRESS fallbackFb, ULONG fallbackFbLen);
 VOID QcdxDisplayStop(QCDX_ADAPTER *adapter);
 VOID QcdxDisplayRegisterDdi(DRIVER_INITIALIZATION_DATA *d);
 NTSTATUS QcdxDisplayChildRelations(QCDX_ADAPTER *adapter, PDXGK_CHILD_DESCRIPTOR descriptors, ULONG bytes);
