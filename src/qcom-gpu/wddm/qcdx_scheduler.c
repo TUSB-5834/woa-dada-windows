@@ -576,13 +576,22 @@ NTSTATUS APIENTRY QcdxSubmitCommandVirtual(HANDLE adapter, const DXGKARG_SUBMITC
     NTSTATUS status = STATUS_INVALID_PARAMETER;
     if (p->EngineOrdinal || node >= QCDX_NODE_COUNT) goto adapter_fail;
 
-    if (p->Flags.Paging) {
+    if (p->Flags.Paging || (c && (c->System || (c->AddressSpace && c->AddressSpace->System)))) {
         if (!c || c->Adapter != a || p->DmaBufferPrivateDataSize < sizeof(QCDX_DMA) || !p->pDmaBufferPrivateData) {
+            goto adapter_fail;
+        }
+        if (p->Flags.NullRendering) {
+            QcdxReleaseMappings((QCDX_DMA *)p->pDmaBufferPrivateData);
+            QCDX_DMA nop = {0};
+            nop.Operation = QcdxDmaNop;
+            status = EnqueueJob(a, node, p->SubmissionFenceId, &nop);
+            if (NT_SUCCESS(status)) return STATUS_SUCCESS;
             goto adapter_fail;
         }
         const QCDX_DMA *dma = (const QCDX_DMA *)p->pDmaBufferPrivateData;
         if (dma->Operation != QcdxDmaNop && dma->Operation != QcdxDmaFill &&
-            dma->Operation != QcdxDmaTransfer && dma->Operation != QcdxDmaSignalFence) {
+            dma->Operation != QcdxDmaTransfer && dma->Operation != QcdxDmaPresent &&
+            dma->Operation != QcdxDmaSignalFence) {
             QcdxReleaseMappings((QCDX_DMA *)p->pDmaBufferPrivateData);
             goto adapter_fail;
         }

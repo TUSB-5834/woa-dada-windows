@@ -544,7 +544,8 @@ static NTSTATUS APIENTRY CreateContext(HANDLE device, DXGKARG_CREATECONTEXT *p) 
     if (!d || !p || p->NodeOrdinal >= QCDX_NODE_COUNT || p->EngineAffinity > 1) {
         return STATUS_INVALID_PARAMETER;
     }
-    if (p->Flags.VirtualAddressing && !p->Flags.SystemContext && (!d->Process || !d->Process->Reserved)) {
+    if (p->Flags.VirtualAddressing && !p->Flags.SystemContext &&
+        (!d->Process || (!d->Process->Reserved && !d->Process->System))) {
         return STATUS_NOT_SUPPORTED;
     }
 
@@ -593,13 +594,15 @@ static NTSTATUS APIENTRY CreateContext(HANDLE device, DXGKARG_CREATECONTEXT *p) 
     p->ContextInfo.DmaBufferPrivateDataSize = privSize;
     /*
      * VidMm (dxgmms2!VIDMM_DMA_POOL::AddDmaBufferToPool) requires a valid
-     * Aperture segment in DmaBufferSegmentSet for non-virtual contexts created
-     * on a GpuMmuSupported=1 node (such as DWM's Present context on Node 0).
-     * Leaving it 0 leaves VIDMM_DMA_BUFFER->pVidMmAlloc NULL and faults at
-     * dxgmms2+0xa42fc (BugCheck 0x3B). Segment 2 is our CacheCoherent Aperture.
+     * Aperture segment in DmaBufferSegmentSet whenever DXGCONTEXT::Initialize
+     * calls CreateDmaPool on a GpuMmuSupported=1 node — including win32kbase
+     * SystemDevice (DeviceType==2) / SystemContext (ContextType==2) contexts
+     * which still invoke CreateDmaPool even when VirtualAddressing=1.
+     * Normal user-mode VirtualAddressing contexts skip CreateDmaPool entirely.
+     * Segment 2 is our CacheCoherent Aperture segment.
      */
-    p->ContextInfo.DmaBufferSegmentSet = (!c->Virtual && !c->System) ? 2u : 0u;
-    p->ContextInfo.AllocationListSize = priv.allocationListSize ? min(priv.allocationListSize, 1024u) : 128u;
+    p->ContextInfo.DmaBufferSegmentSet = 2u;
+    p->ContextInfo.AllocationListSize = priv.allocationListSize ? min(priv.allocationListSize, 1024u) : 256u;
     p->ContextInfo.PatchLocationListSize = priv.patchLocationListSize ? min(priv.patchLocationListSize, 1024u) : 128u;
     p->ContextInfo.Caps.NoPatchingRequired = (c->Virtual || c->System) ? 1 : 0;
     InterlockedIncrement(&c->Adapter->TraceCtxCount);
