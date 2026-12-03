@@ -3,37 +3,86 @@
  * MCA 0x800a, UCSI 0x800b, USBC_PAN 0x800c) and \Device\DadaBattery. */
 #include "pmic_client.h"
 
-static NTSTATUS open_kernel_device(PCWSTR path, HANDLE *out_handle) {
-    *out_handle = NULL;
-    UNICODE_STRING name;
-    OBJECT_ATTRIBUTES oa;
-    IO_STATUS_BLOCK iosb;
-    RtlInitUnicodeString(&name, path);
-    InitializeObjectAttributes(&oa, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
-    return ZwOpenFile(
-        out_handle,
-        GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
-        &oa,
-        &iosb,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-        FILE_SYNCHRONOUS_IO_NONALERT
-    );
+static BOOLEAN dp_pmic_is_stopping(const DP_PMIC_CLIENT *pc) {
+    return (pc && pc->Stopping && InterlockedCompareExchange((volatile LONG *)pc->Stopping, 0, 0) != 0) ? TRUE : FALSE;
+}
+
+static BOOLEAN dp_pmic_sleep_ms(const DP_PMIC_CLIENT *pc, ULONG ms) {
+    if (dp_pmic_is_stopping(pc)) return FALSE;
+    LARGE_INTEGER d;
+    d.QuadPart = -(LONGLONG)ms * 10000LL;
+    if (pc && pc->StopEvent) {
+        (void)KeWaitForSingleObject(pc->StopEvent, Executive, KernelMode, FALSE, &d);
+    } else {
+        KeDelayExecutionThread(KernelMode, FALSE, &d);
+    }
+    return !dp_pmic_is_stopping(pc);
+}
+
+static BOOLEAN open_io_target(DP_PMIC_CLIENT *pc, WDFIOTARGET target, volatile LONG *open_flag, PCWSTR path) {
+    if (!pc || !target || !pc->TargetLock || dp_pmic_is_stopping(pc)) return FALSE;
+    if (InterlockedCompareExchange(open_flag, 0, 0) != 0) return TRUE;
+
+    WdfWaitLockAcquire(pc->TargetLock, NULL);
+    BOOLEAN ok = FALSE;
+    if (InterlockedCompareExchange(open_flag, 0, 0) != 0) {
+        ok = TRUE;
+    } else if (!dp_pmic_is_stopping(pc)) {
+        UNICODE_STRING name;
+        RtlInitUnicodeString(&name, path);
+        WDF_IO_TARGET_OPEN_PARAMS open_params;
+        WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(&open_params, &name, GENERIC_READ | GENERIC_WRITE);
+        open_params.ShareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE;
+        NTSTATUS st = WdfIoTargetOpen(target, &open_params);
+        if (NT_SUCCESS(st)) {
+            InterlockedExchange(open_flag, 1);
+            ok = TRUE;
+        }
+    }
+    WdfWaitLockRelease(pc->TargetLock);
+    return ok;
+}
+
+static VOID close_io_target(DP_PMIC_CLIENT *pc, WDFIOTARGET target, volatile LONG *open_flag) {
+    if (!pc || !target || !pc->TargetLock) return;
+    WdfWaitLockAcquire(pc->TargetLock, NULL);
+    if (InterlockedExchange(open_flag, 0) != 0) {
+        WdfIoTargetClose(target);
+    }
+    WdfWaitLockRelease(pc->TargetLock);
 }
 
 static NTSTATUS broker_ioctl(
-    HANDLE handle,
+    DP_PMIC_CLIENT *pc,
+    WDFIOTARGET target,
     ULONG code,
     const VOID *in_buf,
     ULONG in_len,
     VOID *out_buf,
-    ULONG out_len
+    ULONG out_len,
+    ULONG timeout_ms
 ) {
-    IO_STATUS_BLOCK iosb;
-    RtlZeroMemory(&iosb, sizeof(iosb));
-    return ZwDeviceIoControlFile(
-        handle, NULL, NULL, NULL, &iosb,
-        code, (PVOID)in_buf, in_len, out_buf, out_len
-    );
+    if (!pc || !target || dp_pmic_is_stopping(pc)) return STATUS_CANCELLED;
+
+    WDF_MEMORY_DESCRIPTOR in_desc;
+    WDF_MEMORY_DESCRIPTOR out_desc;
+    PWDF_MEMORY_DESCRIPTOR in_ptr = NULL;
+    PWDF_MEMORY_DESCRIPTOR out_ptr = NULL;
+    if (in_buf && in_len > 0u) {
+        WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&in_desc, (PVOID)in_buf, in_len);
+        in_ptr = &in_desc;
+    }
+    if (out_buf && out_len > 0u) {
+        WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&out_desc, out_buf, out_len);
+        out_ptr = &out_desc;
+    }
+
+    WDF_REQUEST_SEND_OPTIONS opts;
+    WDF_REQUEST_SEND_OPTIONS_INIT(&opts, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+    opts.Timeout = WDF_REL_TIMEOUT_IN_MS(timeout_ms ? timeout_ms : 1000u);
+
+    ULONG_PTR bytes = 0;
+    return WdfIoTargetSendIoctlSynchronously(target, NULL, code, in_ptr, out_ptr, &opts, &bytes);
 }
 
 static dp_u16 rd_le16(const dp_u8 *p) {
@@ -51,49 +100,80 @@ static void wr_le32(dp_u8 *p, dp_u32 v) {
     p[3] = (dp_u8)(v >> 24);
 }
 
-VOID DpPmicInit(DP_PMIC_CLIENT *pc) {
+NTSTATUS DpPmicCreate(DP_PMIC_CLIENT *pc, WDFDEVICE device, volatile LONG *stopping, PKEVENT stop_event) {
     RtlZeroMemory(pc, sizeof(*pc));
+    pc->Stopping = stopping;
+    pc->StopEvent = stop_event;
     pc->Seq = 1u;
+
+    WDF_OBJECT_ATTRIBUTES attrs;
+    WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
+    attrs.ParentObject = device;
+
+    NTSTATUS st = WdfWaitLockCreate(&attrs, &pc->TargetLock);
+    if (!NT_SUCCESS(st)) return st;
+    st = WdfIoTargetCreate(device, &attrs, &pc->SensorsTarget);
+    if (!NT_SUCCESS(st)) return st;
+    st = WdfIoTargetCreate(device, &attrs, &pc->BatteryTarget);
+    return st;
+}
+
+VOID DpPmicReset(DP_PMIC_CLIENT *pc) {
+    DpPmicClose(pc);
+    pc->Seq = 1u;
+    RtlZeroMemory(&pc->RxBuf, sizeof(pc->RxBuf));
+}
+
+VOID DpPmicCancelAll(DP_PMIC_CLIENT *pc) {
+    if (!pc || !pc->TargetLock) return;
+    WdfWaitLockAcquire(pc->TargetLock, NULL);
+    if (pc->SensorsTarget && InterlockedCompareExchange(&pc->SensorsOpen, 0, 0) != 0) {
+        WdfIoTargetStop(pc->SensorsTarget, WdfIoTargetCancelSentIo);
+    }
+    if (pc->BatteryTarget && InterlockedCompareExchange(&pc->BatteryOpen, 0, 0) != 0) {
+        WdfIoTargetStop(pc->BatteryTarget, WdfIoTargetCancelSentIo);
+    }
+    WdfWaitLockRelease(pc->TargetLock);
 }
 
 VOID DpPmicClose(DP_PMIC_CLIENT *pc) {
-    if (pc->SensorsHandle) {
-        ZwClose(pc->SensorsHandle);
-        pc->SensorsHandle = NULL;
-    }
-    if (pc->BatteryHandle) {
-        ZwClose(pc->BatteryHandle);
-        pc->BatteryHandle = NULL;
-    }
+    if (!pc) return;
+    close_io_target(pc, pc->SensorsTarget, &pc->SensorsOpen);
+    close_io_target(pc, pc->BatteryTarget, &pc->BatteryOpen);
+}
+
+BOOLEAN DpPmicIsSensorsOpen(const DP_PMIC_CLIENT *pc) {
+    return (pc && InterlockedCompareExchange((volatile LONG *)&pc->SensorsOpen, 0, 0) != 0) ? TRUE : FALSE;
 }
 
 BOOLEAN DpPmicQueryReady(DP_PMIC_CLIENT *pc, DADA_AUDIO_GPR_STATUS_REP *st_out) {
     RtlZeroMemory(st_out, sizeof(*st_out));
-    if (!pc->SensorsHandle) {
-        if (!NT_SUCCESS(open_kernel_device(L"\\Device\\DadaSensorsRpc", &pc->SensorsHandle))) {
-            return FALSE;
-        }
+    if (dp_pmic_is_stopping(pc)) return FALSE;
+    if (!open_io_target(pc, pc->SensorsTarget, &pc->SensorsOpen, L"\\Device\\DadaSensorsRpc")) {
+        return FALSE;
     }
     DADA_AUDIO_GPR_STATUS_REQ req = { DADA_PMIC_GLINK_BROKER_VERSION, 0u, 0u, 0u };
     NTSTATUS st = broker_ioctl(
-        pc->SensorsHandle, DADA_PMIC_GLINK_STATUS_IOCTL,
-        &req, sizeof(req), st_out, sizeof(*st_out)
+        pc, pc->SensorsTarget, DADA_PMIC_GLINK_STATUS_IOCTL,
+        &req, sizeof(req), st_out, sizeof(*st_out), 1000u
     );
     if (!NT_SUCCESS(st)) {
-        ZwClose(pc->SensorsHandle);
-        pc->SensorsHandle = NULL;
+        if (!dp_pmic_is_stopping(pc)) {
+            close_io_target(pc, pc->SensorsTarget, &pc->SensorsOpen);
+        }
         return FALSE;
     }
     return (st_out->VersionReady && st_out->ChannelAcked && st_out->Rcid != 0u && st_out->RemoteFreeIntents > 0u);
 }
 
 static BOOLEAN pop_rx(DP_PMIC_CLIENT *pc, ULONG timeout_ms) {
-    if (!pc->SensorsHandle) return FALSE;
+    if (!DpPmicIsSensorsOpen(pc) || dp_pmic_is_stopping(pc)) return FALSE;
     DADA_AUDIO_GPR_RX_REQ req = { timeout_ms, 0u };
     RtlZeroMemory(&pc->RxBuf, sizeof(pc->RxBuf));
+    ULONG io_timeout = (timeout_ms + 500u) > 1000u ? (timeout_ms + 500u) : 1000u;
     NTSTATUS st = broker_ioctl(
-        pc->SensorsHandle, DADA_PMIC_GLINK_RX_IOCTL,
-        &req, sizeof(req), &pc->RxBuf, sizeof(pc->RxBuf)
+        pc, pc->SensorsTarget, DADA_PMIC_GLINK_RX_IOCTL,
+        &req, sizeof(req), &pc->RxBuf, sizeof(pc->RxBuf), io_timeout
     );
     return NT_SUCCESS(st) && st != STATUS_TIMEOUT && pc->RxBuf.Bytes > 0u;
 }
@@ -118,6 +198,7 @@ static VOID dispatch_async(const dp_u8 *pkt, dp_u32 len, DP_PMIC_NOTIFY_CB cb, v
 VOID DpPmicDrainAsync(DP_PMIC_CLIENT *pc, ULONG first_timeout_ms, DP_PMIC_NOTIFY_CB cb, void *ctx) {
     ULONG tmo = first_timeout_ms;
     for (unsigned i = 0; i < 16u; i++) {
+        if (dp_pmic_is_stopping(pc)) break;
         if (!pop_rx(pc, tmo)) break;
         dispatch_async(pc->RxBuf.Data, pc->RxBuf.Bytes, cb, ctx);
         tmo = 0u;
@@ -136,7 +217,7 @@ static BOOLEAN mca_transact(
     DP_PMIC_NOTIFY_CB cb,
     void *ctx
 ) {
-    if (!pc->SensorsHandle) return FALSE;
+    if (!DpPmicIsSensorsOpen(pc) || dp_pmic_is_stopping(pc)) return FALSE;
     if (remote_rc_out) *remote_rc_out = 0u;
 
     dp_u8 req[DADA_MCA_REQUEST_SIZE];
@@ -146,12 +227,13 @@ static BOOLEAN mca_transact(
     if (dada_mca_build_request(req, sizeof(req), &id, in_buf, in_len) != DadaMcaOk) {
         return FALSE;
     }
-    NTSTATUS st = broker_ioctl(pc->SensorsHandle, DADA_PMIC_GLINK_TX_IOCTL, req, sizeof(req), NULL, 0u);
+    NTSTATUS st = broker_ioctl(pc, pc->SensorsTarget, DADA_PMIC_GLINK_TX_IOCTL, req, sizeof(req), NULL, 0u, 1000u);
     if (!NT_SUCCESS(st)) {
         return FALSE;
     }
 
     for (unsigned tries = 0; tries < 12u; tries++) {
+        if (dp_pmic_is_stopping(pc)) return FALSE;
         if (!pop_rx(pc, 250u)) return FALSE;
         if (pc->RxBuf.Bytes == DADA_MCA_RESPONSE_SIZE) {
             DADA_MCA_REPLY rep;
@@ -215,7 +297,7 @@ BOOLEAN DpPmicMcaWriteU8(DP_PMIC_CLIENT *pc, dp_u32 prop_id, dp_u8 val, DP_PMIC_
 }
 
 BOOLEAN DpPmicPanSendCmd(DP_PMIC_CLIENT *pc, dp_u32 cmd, dp_u32 arg) {
-    if (!pc->SensorsHandle) return FALSE;
+    if (!DpPmicIsSensorsOpen(pc) || dp_pmic_is_stopping(pc)) return FALSE;
     /* struct usbc_write_req { pmic_glink_hdr hdr; __le32 cmd, arg, reserved; } (24 bytes) */
     dp_u8 req[24];
     RtlZeroMemory(req, sizeof(req));
@@ -225,19 +307,20 @@ BOOLEAN DpPmicPanSendCmd(DP_PMIC_CLIENT *pc, dp_u32 cmd, dp_u32 arg) {
     wr_le32(req + 12u, cmd);
     wr_le32(req + 16u, arg);
     wr_le32(req + 20u, 0u);
-    return NT_SUCCESS(broker_ioctl(pc->SensorsHandle, DADA_PMIC_GLINK_TX_IOCTL, req, sizeof(req), NULL, 0u));
+    return NT_SUCCESS(broker_ioctl(pc, pc->SensorsTarget, DADA_PMIC_GLINK_TX_IOCTL, req, sizeof(req), NULL, 0u, 1000u));
 }
 
 BOOLEAN DpPmicUcsiReadBuf48(DP_PMIC_CLIENT *pc, dp_u8 out48[48], DP_PMIC_NOTIFY_CB cb, void *ctx) {
-    if (!pc->SensorsHandle) return FALSE;
+    if (!DpPmicIsSensorsOpen(pc) || dp_pmic_is_stopping(pc)) return FALSE;
     dp_u8 req[12];
     wr_le32(req + 0u, DP_OWNER_USBC);
     wr_le32(req + 4u, 1u);
     wr_le32(req + 8u, DP_UCSI_READ_BUF_REQ);
-    if (!NT_SUCCESS(broker_ioctl(pc->SensorsHandle, DADA_PMIC_GLINK_TX_IOCTL, req, sizeof(req), NULL, 0u))) {
+    if (!NT_SUCCESS(broker_ioctl(pc, pc->SensorsTarget, DADA_PMIC_GLINK_TX_IOCTL, req, sizeof(req), NULL, 0u, 1000u))) {
         return FALSE;
     }
     for (unsigned tries = 0; tries < 8u; tries++) {
+        if (dp_pmic_is_stopping(pc)) return FALSE;
         if (!pop_rx(pc, 250u)) return FALSE;
         if (pc->RxBuf.Bytes >= 64u &&
             rd_le32(pc->RxBuf.Data) == DP_OWNER_USBC &&
@@ -253,7 +336,7 @@ BOOLEAN DpPmicUcsiReadBuf48(DP_PMIC_CLIENT *pc, dp_u8 out48[48], DP_PMIC_NOTIFY_
 }
 
 static BOOLEAN ucsi_write_control(DP_PMIC_CLIENT *pc, dp_u64 ctrl, DP_PMIC_NOTIFY_CB cb, void *ctx) {
-    if (!pc->SensorsHandle) return FALSE;
+    if (!DpPmicIsSensorsOpen(pc) || dp_pmic_is_stopping(pc)) return FALSE;
     /* UCSI v1.1 write_buf_req: 12-byte hdr + 48-byte v1_buf + 4-byte reserved = 64 bytes */
     dp_u8 req[64];
     RtlZeroMemory(req, sizeof(req));
@@ -263,10 +346,11 @@ static BOOLEAN ucsi_write_control(DP_PMIC_CLIENT *pc, dp_u64 ctrl, DP_PMIC_NOTIF
     /* UCSI_CONTROL is at offset 8 inside v1_buf (i.e. req + 20) */
     wr_le32(req + 20u, (dp_u32)(ctrl & 0xffffffffULL));
     wr_le32(req + 24u, (dp_u32)(ctrl >> 32));
-    if (!NT_SUCCESS(broker_ioctl(pc->SensorsHandle, DADA_PMIC_GLINK_TX_IOCTL, req, sizeof(req), NULL, 0u))) {
+    if (!NT_SUCCESS(broker_ioctl(pc, pc->SensorsTarget, DADA_PMIC_GLINK_TX_IOCTL, req, sizeof(req), NULL, 0u, 1000u))) {
         return FALSE;
     }
     for (unsigned tries = 0; tries < 8u; tries++) {
+        if (dp_pmic_is_stopping(pc)) return FALSE;
         if (!pop_rx(pc, 300u)) return FALSE;
         if (pc->RxBuf.Bytes >= 16u &&
             rd_le32(pc->RxBuf.Data) == DP_OWNER_USBC &&
@@ -284,8 +368,7 @@ BOOLEAN DpPmicUcsiInit(DP_PMIC_CLIENT *pc, DP_PMIC_NOTIFY_CB cb, void *ctx) {
     if (!ucsi_write_control(pc, 0x01ULL, cb, ctx)) return FALSE;
     BOOLEAN reset_ok = FALSE;
     for (unsigned poll = 0; poll < 10u; poll++) {
-        LARGE_INTEGER d; d.QuadPart = -30LL * 10000LL;
-        KeDelayExecutionThread(KernelMode, FALSE, &d);
+        if (!dp_pmic_sleep_ms(pc, 30u)) return FALSE;
         if (!DpPmicUcsiReadBuf48(pc, buf, cb, ctx)) break;
         dp_u32 cci = rd_le32(buf + 4u);
         if (cci & (1u << 27)) { reset_ok = TRUE; break; } /* RESET_COMPLETE */
@@ -295,8 +378,7 @@ BOOLEAN DpPmicUcsiInit(DP_PMIC_CLIENT *pc, DP_PMIC_NOTIFY_CB cb, void *ctx) {
     /* Step 2: Send UCSI_SET_NOTIFICATION_ENABLE (0x05 | 0xFFFF << 16) */
     if (!ucsi_write_control(pc, 0x05ULL | (0xFFFFULL << 16), cb, ctx)) return FALSE;
     for (unsigned poll = 0; poll < 8u; poll++) {
-        LARGE_INTEGER d; d.QuadPart = -20LL * 10000LL;
-        KeDelayExecutionThread(KernelMode, FALSE, &d);
+        if (!dp_pmic_sleep_ms(pc, 20u)) return FALSE;
         if (!DpPmicUcsiReadBuf48(pc, buf, cb, ctx)) break;
         dp_u32 cci = rd_le32(buf + 4u);
         if (cci & (1u << 31)) break;
@@ -322,8 +404,7 @@ BOOLEAN DpPmicUcsiGetConnectorStatus(
     dp_u8 buf[48];
     BOOLEAN ok = FALSE;
     for (unsigned poll = 0; poll < 8u; poll++) {
-        LARGE_INTEGER d; d.QuadPart = -15LL * 10000LL;
-        KeDelayExecutionThread(KernelMode, FALSE, &d);
+        if (!dp_pmic_sleep_ms(pc, 15u)) return FALSE;
         if (!DpPmicUcsiReadBuf48(pc, buf, cb, ctx)) break;
         dp_u32 cci = rd_le32(buf + 4u);
         out_st->Version = rd_le16(buf + 0u);
@@ -396,8 +477,7 @@ BOOLEAN DpPmicUcsiGetSourcePdos(
         dp_u32 last_cci = 0u;
         BOOLEAN ok = FALSE;
         for (unsigned poll = 0u; poll < 8u; poll++) {
-            LARGE_INTEGER d; d.QuadPart = -15LL * 10000LL;
-            KeDelayExecutionThread(KernelMode, FALSE, &d);
+            if (!dp_pmic_sleep_ms(pc, 15u)) return FALSE;
             if (!DpPmicUcsiReadBuf48(pc, buf, cb, ctx)) break;
             dp_u32 cci = rd_le32(buf + 4u);
             last_cci = cci;
@@ -427,18 +507,18 @@ BOOLEAN DpPmicUcsiGetSourcePdos(
 
 BOOLEAN DpReadBatterySnapshot(DP_PMIC_CLIENT *pc, DB_SAMPLE *sample_out) {
     RtlZeroMemory(sample_out, sizeof(*sample_out));
-    if (!pc->BatteryHandle) {
-        if (!NT_SUCCESS(open_kernel_device(L"\\Device\\DadaBattery", &pc->BatteryHandle))) {
-            return FALSE;
-        }
+    if (dp_pmic_is_stopping(pc)) return FALSE;
+    if (!open_io_target(pc, pc->BatteryTarget, &pc->BatteryOpen, L"\\Device\\DadaBattery")) {
+        return FALSE;
     }
     NTSTATUS st = broker_ioctl(
-        pc->BatteryHandle, DB_IOCTL,
-        NULL, 0u, sample_out, sizeof(*sample_out)
+        pc, pc->BatteryTarget, DB_IOCTL,
+        NULL, 0u, sample_out, sizeof(*sample_out), 1000u
     );
     if (!NT_SUCCESS(st)) {
-        ZwClose(pc->BatteryHandle);
-        pc->BatteryHandle = NULL;
+        if (!dp_pmic_is_stopping(pc)) {
+            close_io_target(pc, pc->BatteryTarget, &pc->BatteryOpen);
+        }
         return FALSE;
     }
     return sample_out->valid != 0u;
