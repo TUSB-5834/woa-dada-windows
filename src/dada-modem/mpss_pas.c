@@ -52,6 +52,7 @@
 #define QCOM_SCM_FN_PAS_AUTH_AND_RESET  QCOM_SCM_STD_FNID(0x02u, 0x05u) /* 0x42000205 */
 #define QCOM_SCM_FN_PAS_SHUTDOWN        QCOM_SCM_STD_FNID(0x02u, 0x06u) /* 0x42000206 */
 #define QCOM_SCM_FN_MP_ASSIGN           QCOM_SCM_STD_FNID(0x0Cu, 0x16u) /* 0x42000C16 */
+#define QCOM_SCM_FN_WAITQ_ACK           QCOM_SCM_STD_FNID(0x24u, 0x01u) /* 0x42002401 */
 #define QCOM_SCM_FN_WAITQ_RESUME        QCOM_SCM_STD_FNID(0x24u, 0x02u) /* 0x42002402 */
 #define QCOM_SCM_FN_WAITQ_GET_WQ_CTX    QCOM_SCM_FAST_FNID(0x24u, 0x03u) /* 0xC2002403 */
 
@@ -60,6 +61,7 @@
 
 #define QCOM_SCM_INTERRUPTED            1
 #define QCOM_SCM_WAITQ_SLEEP            2
+#define QCOM_SCM_WAITQ_WAKE             3
 #define QCOM_SCM_V2_EBUSY               (-12)
 
 #define QCOM_SCM_VMID_HLOS              0x03u
@@ -325,7 +327,12 @@ NTSTATUS DadaScmCall4Ex(
     ULONG wq_sleeps = 0;
     ULONG wq_timeouts = 0;
     ULONG last_wq_ctx = 0;
+    PLATFORM_LOCK_GUARD pil_guard;
+    RtlZeroMemory(&pil_guard, sizeof(pil_guard));
+    NTSTATUS lock_st = PlatformPilLockAcquire(&pil_guard);
+    if (!NT_SUCCESS(lock_st)) return lock_st;
 
+    NTSTATUS final_st = STATUS_DEVICE_BUSY;
     for (ULONG busy_try = 0; busy_try <= 20u; busy_try++) {
         ULONGLONG cur_fn = fn_id;
         ULONGLONG cur_info = arginfo;
@@ -335,23 +342,26 @@ NTSTATUS DadaScmCall4Ex(
 
         for (ULONG wq_try = 0; wq_try < 500u; wq_try++) {
             SmcDoQuirkLoop(cur_fn, cur_info, c0, c1, c2, c3, &res, NULL);
-            if ((LONG)res.a0 != QCOM_SCM_WAITQ_SLEEP) break;
+            if ((LONG)res.a0 != QCOM_SCM_WAITQ_SLEEP && (LONG)res.a0 != QCOM_SCM_WAITQ_WAKE) break;
 
-            wq_sleeps++;
+            BOOLEAN is_wake = ((LONG)res.a0 == QCOM_SCM_WAITQ_WAKE);
             ULONG wq_ctx = (ULONG)res.a1;
             ULONG smc_call_ctx = (ULONG)res.a2;
             last_wq_ctx = wq_ctx;
-            if (!PollWaitqReady(wq_ctx, 500u, NULL)) {
-                wq_timeouts++;
-                PasSleepMs(2);
+            if (!is_wake) {
+                wq_sleeps++;
+                if (!PollWaitqReady(wq_ctx, 500u, NULL)) {
+                    wq_timeouts++;
+                    PasSleepMs(2);
+                }
             }
-            cur_fn = QCOM_SCM_FN_WAITQ_RESUME;
+            cur_fn = is_wake ? QCOM_SCM_FN_WAITQ_ACK : QCOM_SCM_FN_WAITQ_RESUME;
             cur_info = 1ULL;
             c0 = smc_call_ctx;
             c1 = 0;
             c2 = 0;
             c3 = 0;
-            if (wq_timeouts >= 2u) break;
+            if (!is_wake && wq_timeouts >= 2u) break;
         }
 
         if (res_a0) *res_a0 = res.a0;
@@ -366,15 +376,15 @@ NTSTATUS DadaScmCall4Ex(
             PasSleepMs(30);
             continue;
         }
-        if ((LONG)res.a0 != 0) {
-            return STATUS_UNSUCCESSFUL;
-        }
-        return STATUS_SUCCESS;
+        final_st = ((LONG)res.a0 != 0) ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS;
+        PlatformLockRelease(&pil_guard);
+        return final_st;
     }
     if (wq_sleeps_out) *wq_sleeps_out = wq_sleeps;
     if (wq_timeouts_out) *wq_timeouts_out = wq_timeouts;
     if (last_wq_ctx_out) *last_wq_ctx_out = last_wq_ctx;
-    return STATUS_DEVICE_BUSY;
+    PlatformLockRelease(&pil_guard);
+    return final_st;
 }
 
 NTSTATUS DadaScmCall4(
@@ -403,6 +413,12 @@ static NTSTATUS QcomScmCall4(
     ULONGLONG arg3,
     DADA_MODEM_BOOT_REPLY *reply)
 {
+    PLATFORM_LOCK_GUARD pil_guard;
+    RtlZeroMemory(&pil_guard, sizeof(pil_guard));
+    NTSTATUS lock_st = PlatformPilLockAcquire(&pil_guard);
+    if (!NT_SUCCESS(lock_st)) return lock_st;
+
+    NTSTATUS final_st = STATUS_DEVICE_BUSY;
     for (ULONG busy_try = 0; busy_try <= 20u; busy_try++) {
         ULONGLONG cur_fn = fn_id;
         ULONGLONG cur_info = arginfo;
@@ -413,15 +429,18 @@ static NTSTATUS QcomScmCall4(
         for (ULONG wq_try = 0; wq_try < 500u; wq_try++) {
             SmcDoQuirkLoop(cur_fn, cur_info, c0, c1, c2, c3, &res,
                            reply ? &reply->InterruptedRetries : NULL);
-            if ((LONG)res.a0 != QCOM_SCM_WAITQ_SLEEP) break;
+            if ((LONG)res.a0 != QCOM_SCM_WAITQ_SLEEP && (LONG)res.a0 != QCOM_SCM_WAITQ_WAKE) break;
 
-            if (reply) reply->WaitqSleeps++;
+            BOOLEAN is_wake = ((LONG)res.a0 == QCOM_SCM_WAITQ_WAKE);
             ULONG wq_ctx = (ULONG)res.a1;
             ULONG smc_call_ctx = (ULONG)res.a2;
-            if (!PollWaitqReady(wq_ctx, 3000u, reply ? &reply->InterruptedRetries : NULL)) {
-                PasSleepMs(2);
+            if (!is_wake) {
+                if (reply) reply->WaitqSleeps++;
+                if (!PollWaitqReady(wq_ctx, 3000u, reply ? &reply->InterruptedRetries : NULL)) {
+                    PasSleepMs(2);
+                }
             }
-            cur_fn = QCOM_SCM_FN_WAITQ_RESUME;
+            cur_fn = is_wake ? QCOM_SCM_FN_WAITQ_ACK : QCOM_SCM_FN_WAITQ_RESUME;
             cur_info = 1ULL;
             c0 = smc_call_ctx;
             c1 = 0;
@@ -440,12 +459,12 @@ static NTSTATUS QcomScmCall4(
             PasSleepMs(30);
             continue;
         }
-        if ((LONG)res.a0 != 0) {
-            return STATUS_UNSUCCESSFUL;
-        }
-        return STATUS_SUCCESS;
+        final_st = ((LONG)res.a0 != 0) ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS;
+        PlatformLockRelease(&pil_guard);
+        return final_st;
     }
-    return STATUS_DEVICE_BUSY;
+    PlatformLockRelease(&pil_guard);
+    return final_st;
 }
 
 /*
@@ -734,12 +753,19 @@ static BOOLEAN QmpWait32(PUCHAR qmp, ULONG off, ULONG val) {
 }
 
 static NTSTATUS QmpSendMessage(MPSS_HW_MAP *hw, const CHAR *msg) {
+    PLATFORM_LOCK_GUARD guard = { 0 };
+    NTSTATUS lock_st = PlatformLockAcquire(&guard, FALSE);
+    if (!NT_SUCCESS(lock_st)) return lock_st;
+
+    NTSTATUS st = STATUS_SUCCESS;
     if (MmioRd32(hw->Qmp, 0) != QMP_MAGIC || MmioRd32(hw->Qmp, 4u) != 1u) {
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
+        st = STATUS_DEVICE_CONFIGURATION_ERROR;
+        goto out;
     }
     if (MmioRd32(hw->Qmp, 0x34u) < sizeof(ULONG) + QMP_MSG_LEN ||
         MmioRd32(hw->Qmp, 0x38u) > QMP_SIZE - sizeof(ULONG) - QMP_MSG_LEN) {
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
+        st = STATUS_DEVICE_CONFIGURATION_ERROR;
+        goto out;
     }
     if (!(MmioRd32(hw->Qmp, 0x24u) == QMP_STATE_UP &&
           MmioRd32(hw->Qmp, 0x28u) == QMP_STATE_UP &&
@@ -750,13 +776,13 @@ static NTSTATUS QmpSendMessage(MPSS_HW_MAP *hw, const CHAR *msg) {
         MmioWr32(hw->Qmp, 0x10u, MmioRd32(hw->Qmp, 0x0Cu));
         MmioWr32(hw->Qmp, 0x24u, QMP_STATE_UP);
         MmioWr32(hw->Ipcc, DADA_IPCC_SEND_ID, 0);
-        if (!QmpWait32(hw->Qmp, 0x28u, QMP_STATE_UP)) return STATUS_IO_TIMEOUT;
+        if (!QmpWait32(hw->Qmp, 0x28u, QMP_STATE_UP)) { st = STATUS_IO_TIMEOUT; goto out; }
         MmioWr32(hw->Qmp, 0x2Cu, QMP_STATE_UP);
         MmioWr32(hw->Ipcc, DADA_IPCC_SEND_ID, 0);
-        if (!QmpWait32(hw->Qmp, 0x14u, QMP_STATE_UP)) return STATUS_IO_TIMEOUT;
+        if (!QmpWait32(hw->Qmp, 0x14u, QMP_STATE_UP)) { st = STATUS_IO_TIMEOUT; goto out; }
         MmioWr32(hw->Qmp, 0x18u, QMP_STATE_UP);
         MmioWr32(hw->Ipcc, DADA_IPCC_SEND_ID, 0);
-        if (!QmpWait32(hw->Qmp, 0x30u, QMP_STATE_UP)) return STATUS_IO_TIMEOUT;
+        if (!QmpWait32(hw->Qmp, 0x30u, QMP_STATE_UP)) { st = STATUS_IO_TIMEOUT; goto out; }
     }
 
     ULONG msg_len = 0;
@@ -774,9 +800,13 @@ static NTSTATUS QmpSendMessage(MPSS_HW_MAP *hw, const CHAR *msg) {
     MmioWr32(hw->Ipcc, DADA_IPCC_SEND_ID, 0);
     if (!QmpWait32(hw->Qmp, mbox, 0)) {
         MmioWr32(hw->Qmp, mbox, 0);
-        return STATUS_IO_TIMEOUT;
+        st = STATUS_IO_TIMEOUT;
+        goto out;
     }
-    return STATUS_SUCCESS;
+
+out:
+    PlatformLockRelease(&guard);
+    return st;
 }
 
 static NTSTATUS QmpSendModemLoadState(MPSS_HW_MAP *hw, BOOLEAN on) {
@@ -1125,6 +1155,16 @@ NTSTATUS DadaMpssBootFromWindows(DADA_MODEM_BOOT_REPLY *reply) {
         goto cleanup;
     }
 
+    /* Guard against re-entering PAS segment copies while TZ still owns MPSS/DTB carveouts. */
+    if (InterlockedCompareExchange(&gMpssBooted, 0, 0) != 0) {
+        DADA_MODEM_BOOT_REPLY shut_rep;
+        RtlZeroMemory(&shut_rep, sizeof(shut_rep));
+        NTSTATUS sst = QcomScmCall4(QCOM_SCM_FN_PAS_SHUTDOWN, 0x01ULL, MPSS_PAS_ID, 0, 0, 0, &shut_rep);
+        (VOID)QcomScmCall4(QCOM_SCM_FN_PAS_SHUTDOWN, 0x01ULL, MPSS_DTB_PAS_ID, 0, 0, 0, NULL);
+        TraceStep("reinit_PAS_SHUTDOWN", 4u, (ULONG)shut_rep.ScmRet, shut_rep.ScmRes0, (LONG)sst);
+        InterlockedExchange(&gMpssBooted, 0);
+    }
+
     /* 1. Ensure 4 MiB RMTFS shared memory is allocated & assigned before MPSS boots */
     reply->Step = 5u;
     st = EnsureRmtfsSharedMemory(reply);
@@ -1146,8 +1186,11 @@ NTSTATUS DadaMpssBootFromWindows(DADA_MODEM_BOOT_REPLY *reply) {
     TraceStep("after_QMP_load_state", reply->Step, 0, 0, (LONG)st);
     if (!NT_SUCCESS(st)) goto cleanup;
 
-    /* 4. Vote RPMh ARC rails cx.lvl + mss.lvl */
+    /* 4. Vote RPMh ARC rails xo.lvl + cx.lvl + mss.lvl (+ mx.lvl/mxc.lvl) per live.dtb remoteproc-mss */
     reply->Step = 11u;
+    NTSTATUS xo_st = VoteArcRail(&hw, "xo.lvl");
+    TraceStep("after_xo", reply->Step, CmdDbAddr(hw.CmdDb, "xo.lvl"), 0, (LONG)xo_st);
+
     st = VoteArcRail(&hw, "cx.lvl");
     TraceStep("after_cx", reply->Step, 0, 0, (LONG)st);
     if (!NT_SUCCESS(st)) goto cleanup;
@@ -1157,17 +1200,31 @@ NTSTATUS DadaMpssBootFromWindows(DADA_MODEM_BOOT_REPLY *reply) {
     TraceStep("after_mss", reply->Step, 0, 0, (LONG)st);
     if (!NT_SUCCESS(st)) goto cleanup;
 
-    /* 5. Vote SM8750 MPSS / Crypto / DDR BCMs from sun-icc-driver.c */
-    static const struct { const CHAR *Name; ULONG Val; } kBcms[] = {
-        { "CE0", 0x80u }, { "SN3", 0x80u }, { "SH1", 1u }, { "MC0", 0x80u }
+    NTSTATUS mx_st = VoteArcRail(&hw, "mx.lvl");
+    NTSTATUS mxc_st = VoteArcRail(&hw, "mxc.lvl");
+    TraceStep("after_mx", reply->Step, (ULONG)mx_st, (ULONG)mxc_st, 0);
+
+    /* 5. Vote SM8750 MPSS rproc_ddr + crypto_ddr BCMs (including SH0 and ACV enable_mask=BIT(0)) */
+    static const struct { const CHAR *Name; ULONG VoteX; ULONG VoteY; } kBcms[] = {
+        { "CE0", 0x80u, 0x80u }, { "SN3", 0x80u, 0x80u }, { "SH1", 1u, 1u },
+        { "SH0", 0x80u, 0x80u }, { "MC0", 0x80u, 0x80u }, { "ACV", 0u, 1u }
     };
     reply->Step = 13u;
+    ULONG acv_addr = 0, acv_cmd = 0;
+    NTSTATUS acv_st = STATUS_NOT_FOUND;
     for (ULONG i = 0; i < RTL_NUMBER_OF(kBcms); i++) {
         ULONG addr = CmdDbAddr(hw.CmdDb, kBcms[i].Name);
         if (!addr) continue; /* Non-fatal if a board Cmd-DB omits an optional BCM */
-        st = RpmhWriteSingle(&hw, addr, BCM_TCS_CMD(kBcms[i].Val, kBcms[i].Val));
+        ULONG cmd = BCM_TCS_CMD(kBcms[i].VoteX, kBcms[i].VoteY);
+        st = RpmhWriteSingle(&hw, addr, cmd);
+        if (kBcms[i].Name[0] == 'A' && kBcms[i].Name[1] == 'C' && kBcms[i].Name[2] == 'V') {
+            acv_addr = addr;
+            acv_cmd = cmd;
+            acv_st = st;
+        }
         if (!NT_SUCCESS(st)) break;
     }
+    TraceStep("after_ACV", reply->Step, acv_addr, acv_cmd, (LONG)acv_st);
     TraceStep("after_BCMs", reply->Step, 0, 0, (LONG)st);
     if (!NT_SUCCESS(st)) goto cleanup;
 
@@ -1197,6 +1254,26 @@ NTSTATUS DadaMpssBootFromWindows(DADA_MODEM_BOOT_REPLY *reply) {
     TraceStep("MPSS_PAS_COMPLETE", reply->Step, reply->DtbCrc32, reply->ModemCrc32,
               (LONG)((snap.GlinkVersionReady << 16) | (snap.Smp2pSlaveBits & 0xFFFFu)));
 
+    if (!DadaModemTransportIsAlive()) {
+        PHYSICAL_ADDRESS dpa;
+        dpa.QuadPart = 0x14680000ULL;
+        PUCHAR imem = (PUCHAR)MmMapIoSpaceEx(dpa, PAGE_SIZE, PAGE_READONLY | PAGE_NOCACHE);
+        if (imem) {
+            ULONG d0 = MmioRd32(imem, 0xC98u);
+            ULONG d1 = MmioRd32(imem, 0xC9Cu);
+            TraceStep("MPSS_DIAG_IMEM_DSM", 41u, d0, d1, 0);
+            MmUnmapIoSpace(imem, PAGE_SIZE);
+        }
+        dpa.QuadPart = 0x0C3F0000ULL;
+        PUCHAR rstat = (PUCHAR)MmMapIoSpaceEx(dpa, PAGE_SIZE, PAGE_READONLY | PAGE_NOCACHE);
+        if (rstat) {
+            ULONG s0 = MmioRd32(rstat, 0x00u);
+            ULONG s1 = MmioRd32(rstat, 0x04u);
+            TraceStep("MPSS_DIAG_RPMH_STAT", 42u, s0, s1, 0);
+            MmUnmapIoSpace(rstat, PAGE_SIZE);
+        }
+    }
+
 cleanup:
     if (modem_meta) MmFreeContiguousMemorySpecifyCache(modem_meta, modem_meta_sz, MmNonCached);
     if (dtb_meta) MmFreeContiguousMemorySpecifyCache(dtb_meta, dtb_meta_sz, MmNonCached);
@@ -1223,9 +1300,11 @@ NTSTATUS DadaMpssShutdownFromWindows(DADA_MODEM_BOOT_REPLY *reply) {
 
     reply->Step = 90u;
     NTSTATUS st = QcomScmCall4(QCOM_SCM_FN_PAS_SHUTDOWN, 0x01ULL, MPSS_PAS_ID, 0, 0, 0, reply);
-    (VOID)QcomScmCall4(QCOM_SCM_FN_PAS_SHUTDOWN, 0x01ULL, MPSS_DTB_PAS_ID, 0, 0, 0, NULL);
-    UnassignDsmPartitions(NULL);
-    InterlockedExchange(&gMpssBooted, 0);
+    if (NT_SUCCESS(st)) {
+        (VOID)QcomScmCall4(QCOM_SCM_FN_PAS_SHUTDOWN, 0x01ULL, MPSS_DTB_PAS_ID, 0, 0, 0, NULL);
+        UnassignDsmPartitions(NULL);
+        InterlockedExchange(&gMpssBooted, 0);
+    }
     reply->DsmAssigned = (dm_u32)InterlockedCompareExchange(&gDsmAssigned, 0, 0);
     reply->RmtfsAssigned = gRmtfsAssigned;
     reply->RmtfsPhys = gRmtfsPhys;
