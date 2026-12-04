@@ -4,6 +4,7 @@
 
 #ifdef DADA_WLAN
 #include "../dada-touch/drv/entry_trace.h"
+#include "../platform/lock.h"
 #define WCN_FIRMWARE_PATH L"\\SystemRoot\\System32\\drivers\\dada-wlan\\amss.bin"
 DRIVER_INITIALIZE DadaWlanImageEntry;
 DRIVER_INITIALIZE FxDriverEntry;
@@ -204,25 +205,32 @@ WcnThread (
         Status = WcnReadFile (WCN_FIRMWARE_PATH, &Dev->Firmware, &Dev->FirmwareSize); WCN_RECORD(Dev, 5, Status);
     }
     if (NT_SUCCESS (Status)) {
+#ifdef DADA_WLAN
+        PLATFORM_LOCK_GUARD wcnGuard = {0};
+        (VOID)PlatformWcnRadioLockAcquire(&wcnGuard);
+#endif
         WcnPcieSwReset (Dev, TRUE);
         WcnPcieMsiEnable (Dev, TRUE);
         Status = WcnMhiPrepare (Dev); WCN_RECORD(Dev, 6, Status);
-    }
-    if (NT_SUCCESS (Status)) {
+        if (NT_SUCCESS (Status)) {
 #ifdef DADA_WLAN
-        InterlockedExchange(&Dev->DadaMsiActive, 1);
-        WcnDbiWrite(Dev, DBI_MSI_INTR0_STATUS, MAXULONG);
-        WcnDbiWrite(Dev, DBI_MSI_INTR0_MASK, 0);
-        WcnDbiWrite(Dev, DBI_MSI_INTR0_ENABLE, MAXULONG);
-        WcnCfgWrite(Dev, 0x04, (WcnCfgRead(Dev, 0x04) & 0xffff) | 4u);
-        if (!(WcnCfgRead(Dev, 0x04) & 4u)) Status = STATUS_DEVICE_HARDWARE_ERROR;
-        else
+            InterlockedExchange(&Dev->DadaMsiActive, 1);
+            WcnDbiWrite(Dev, DBI_MSI_INTR0_STATUS, MAXULONG);
+            WcnDbiWrite(Dev, DBI_MSI_INTR0_MASK, 0);
+            WcnDbiWrite(Dev, DBI_MSI_INTR0_ENABLE, MAXULONG);
+            WcnCfgWrite(Dev, 0x04, (WcnCfgRead(Dev, 0x04) & 0xffff) | 4u);
+            if (!(WcnCfgRead(Dev, 0x04) & 4u)) Status = STATUS_DEVICE_HARDWARE_ERROR;
+            else
 #endif
-        Status = WcnMhiPowerUp (Dev);
-        WCN_RECORD(Dev, 7, Status);
-    }
-    if (NT_SUCCESS (Status)) {
-        Status = WcnMhiStartChannels (Dev); WCN_RECORD(Dev, 8, Status);
+            Status = WcnMhiPowerUp (Dev);
+            WCN_RECORD(Dev, 7, Status);
+        }
+        if (NT_SUCCESS (Status)) {
+            Status = WcnMhiStartChannels (Dev); WCN_RECORD(Dev, 8, Status);
+        }
+#ifdef DADA_WLAN
+        PlatformLockRelease(&wcnGuard);
+#endif
     }
 
     if (Dev->Firmware != NULL) {

@@ -1135,6 +1135,10 @@ NTSTATUS DadaMpssBootFromWindows(DADA_MODEM_BOOT_REPLY *reply) {
 
     PUCHAR dtb_meta = NULL, modem_meta = NULL;
     ULONG dtb_meta_sz = 0, modem_meta_sz = 0;
+    PLATFORM_LOCK_GUARD gpu_boot_guard;
+    RtlZeroMemory(&gpu_boot_guard, sizeof(gpu_boot_guard));
+    BOOLEAN gpu_boot_locked = FALSE;
+    BOOLEAN bcm_boosted = FALSE;
 
     MPSS_HW_MAP hw;
     RtlZeroMemory(&hw, sizeof(hw));
@@ -1163,6 +1167,11 @@ NTSTATUS DadaMpssBootFromWindows(DADA_MODEM_BOOT_REPLY *reply) {
         (VOID)QcomScmCall4(QCOM_SCM_FN_PAS_SHUTDOWN, 0x01ULL, MPSS_DTB_PAS_ID, 0, 0, 0, NULL);
         TraceStep("reinit_PAS_SHUTDOWN", 4u, (ULONG)shut_rep.ScmRet, shut_rep.ScmRes0, (LONG)sst);
         InterlockedExchange(&gMpssBooted, 0);
+    }
+
+    /* Serialize only against Adreno's one-time initial Start(); no runtime GPU pause is needed. */
+    if (NT_SUCCESS(PlatformGpuMpssBootLockAcquire(&gpu_boot_guard))) {
+        gpu_boot_locked = TRUE;
     }
 
     /* 1. Ensure 4 MiB RMTFS shared memory is allocated & assigned before MPSS boots */
@@ -1204,28 +1213,31 @@ NTSTATUS DadaMpssBootFromWindows(DADA_MODEM_BOOT_REPLY *reply) {
     NTSTATUS mxc_st = VoteArcRail(&hw, "mxc.lvl");
     TraceStep("after_mx", reply->Step, (ULONG)mx_st, (ULONG)mxc_st, 0);
 
-    /* 5. Vote SM8750 MPSS rproc_ddr + crypto_ddr BCMs (including SH0 and ACV enable_mask=BIT(0)) */
-    static const struct { const CHAR *Name; ULONG VoteX; ULONG VoteY; } kBcms[] = {
-        { "CE0", 0x80u, 0x80u }, { "SN3", 0x80u, 0x80u }, { "SH1", 1u, 1u },
-        { "SH0", 0x80u, 0x80u }, { "MC0", 0x80u, 0x80u }, { "ACV", 0u, 1u }
+    /* 5. Vote full SM8750 DDR/NoC BCMs during MPSS cold boot so concurrent Adreno 830
+     *    120Hz DMA cannot starve MPSS Hexagon early initialization. Relaxed after boot. */
+    static const struct { const CHAR *Name; ULONG VoteX; ULONG VoteY; } kBcmsBoost[] = {
+        { "CN0", 1u, 1u }, { "SN0", 0x800u, 0x800u },
+        { "CE0", 0x800u, 0x800u }, { "SN3", 0x800u, 0x800u }, { "SH1", 1u, 1u },
+        { "SH0", 0x3FFFu, 0x3FFFu }, { "MC0", 0x3FFFu, 0x3FFFu }, { "ACV", 0u, 1u }
     };
     reply->Step = 13u;
     ULONG acv_addr = 0, acv_cmd = 0;
     NTSTATUS acv_st = STATUS_NOT_FOUND;
-    for (ULONG i = 0; i < RTL_NUMBER_OF(kBcms); i++) {
-        ULONG addr = CmdDbAddr(hw.CmdDb, kBcms[i].Name);
+    for (ULONG i = 0; i < RTL_NUMBER_OF(kBcmsBoost); i++) {
+        ULONG addr = CmdDbAddr(hw.CmdDb, kBcmsBoost[i].Name);
         if (!addr) continue; /* Non-fatal if a board Cmd-DB omits an optional BCM */
-        ULONG cmd = BCM_TCS_CMD(kBcms[i].VoteX, kBcms[i].VoteY);
+        ULONG cmd = BCM_TCS_CMD(kBcmsBoost[i].VoteX, kBcmsBoost[i].VoteY);
         st = RpmhWriteSingle(&hw, addr, cmd);
-        if (kBcms[i].Name[0] == 'A' && kBcms[i].Name[1] == 'C' && kBcms[i].Name[2] == 'V') {
+        if (kBcmsBoost[i].Name[0] == 'A' && kBcmsBoost[i].Name[1] == 'C' && kBcmsBoost[i].Name[2] == 'V') {
             acv_addr = addr;
             acv_cmd = cmd;
             acv_st = st;
         }
         if (!NT_SUCCESS(st)) break;
     }
+    if (NT_SUCCESS(st)) bcm_boosted = TRUE;
     TraceStep("after_ACV", reply->Step, acv_addr, acv_cmd, (LONG)acv_st);
-    TraceStep("after_BCMs", reply->Step, 0, 0, (LONG)st);
+    TraceStep("after_BCMs", reply->Step, RTL_NUMBER_OF(kBcmsBoost), 0u, (LONG)st);
     if (!NT_SUCCESS(st)) goto cleanup;
 
     /* 6. Load & authenticate modem_dtb (PAS 0x26 -> 0x9B000000) */
@@ -1275,6 +1287,21 @@ NTSTATUS DadaMpssBootFromWindows(DADA_MODEM_BOOT_REPLY *reply) {
     }
 
 cleanup:
+    if (bcm_boosted && hw.CmdDb && hw.Rsc) {
+        static const struct { const CHAR *Name; ULONG VoteX; ULONG VoteY; } kBcmsRelax[] = {
+            { "SN0", 0x80u, 0x80u }, { "CE0", 0x80u, 0x80u }, { "SN3", 0x80u, 0x80u },
+            { "SH0", 0x80u, 0x80u }, { "MC0", 0x80u, 0x80u }
+        };
+        for (ULONG i = 0; i < RTL_NUMBER_OF(kBcmsRelax); i++) {
+            ULONG addr = CmdDbAddr(hw.CmdDb, kBcmsRelax[i].Name);
+            if (!addr) continue;
+            (VOID)RpmhWriteSingle(&hw, addr, BCM_TCS_CMD(kBcmsRelax[i].VoteX, kBcmsRelax[i].VoteY));
+        }
+        TraceStep("after_BCMs_relax", 43u, RTL_NUMBER_OF(kBcmsRelax), 0u, 0);
+    }
+    if (gpu_boot_locked) {
+        PlatformLockRelease(&gpu_boot_guard);
+    }
     if (modem_meta) MmFreeContiguousMemorySpecifyCache(modem_meta, modem_meta_sz, MmNonCached);
     if (dtb_meta) MmFreeContiguousMemorySpecifyCache(dtb_meta, dtb_meta_sz, MmNonCached);
     if (hw.Ipcc) MmUnmapIoSpace(hw.Ipcc, PAGE_SIZE);

@@ -47,6 +47,7 @@ static VOID DnUmFaultWork(WDFWORKITEM work) {
 static DWORD WINAPI RxReaderThread(LPVOID param) {
     DN_UM_CONTEXT *c = (DN_UM_CONTEXT *)param;
     HANDLE waits[2] = { c->StopEvent, c->RxEvent };
+    ULONG consecutive_errors = 0u;
 
     while (InterlockedCompareExchange(&c->Online, 0, 0) != 0) {
         OVERLAPPED ovl;
@@ -80,6 +81,10 @@ static DWORD WINAPI RxReaderThread(LPVOID param) {
                         InterlockedCompareExchange(&c->Online, 0, 0) == 0) {
                         break;
                     }
+                    if (++consecutive_errors < 4u) {
+                        WaitForSingleObject(c->StopEvent, 50u);
+                        continue;
+                    }
                     SignalFault(c);
                     break;
                 }
@@ -87,10 +92,15 @@ static DWORD WINAPI RxReaderThread(LPVOID param) {
                        InterlockedCompareExchange(&c->Online, 0, 0) == 0) {
                 break;
             } else {
+                if (++consecutive_errors < 4u) {
+                    WaitForSingleObject(c->StopEvent, 50u);
+                    continue;
+                }
                 SignalFault(c);
                 break;
             }
         }
+        consecutive_errors = 0u;
 
         if (InterlockedCompareExchange(&c->Online, 0, 0) == 0)
             break;
@@ -174,17 +184,36 @@ static NTSTATUS DnUmD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    c->TxHandle = CreateFileW(L"\\\\.\\DadaNfcHw", GENERIC_READ | GENERIC_WRITE,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0u, NULL);
-    c->RxHandle = CreateFileW(L"\\\\.\\DadaNfcHw", GENERIC_READ | GENERIC_WRITE,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+    /* Wait up to 10 s for ROOT\DEVGEN\DADANFCHW (dada_nfc_hw.sys) to expose \\.\DadaNfcHw. */
+    for (ULONG attempt = 0u; attempt < 100u; attempt++) {
+        if (c->TxHandle == INVALID_HANDLE_VALUE) {
+            c->TxHandle = CreateFileW(L"\\\\.\\DadaNfcHw", GENERIC_READ | GENERIC_WRITE,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0u, NULL);
+        }
+        if (c->TxHandle != INVALID_HANDLE_VALUE && c->RxHandle == INVALID_HANDLE_VALUE) {
+            c->RxHandle = CreateFileW(L"\\\\.\\DadaNfcHw", GENERIC_READ | GENERIC_WRITE,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+        }
+        if (c->TxHandle != INVALID_HANDLE_VALUE && c->RxHandle != INVALID_HANDLE_VALUE)
+            break;
+        Sleep(100u);
+    }
     if (c->TxHandle == INVALID_HANDLE_VALUE || c->RxHandle == INVALID_HANDLE_VALUE) {
         CloseTransportHandles(c);
         return STATUS_DEVICE_NOT_READY;
     }
 
     DWORD dummy = 0u;
-    if (!DeviceIoControl(c->TxHandle, DADA_NFC_SESSION_START_IOCTL, NULL, 0u, NULL, 0u, &dummy, NULL)) {
+    BOOL started = FALSE;
+    for (ULONG attempt = 0u; attempt < 3u; attempt++) {
+        if (DeviceIoControl(c->TxHandle, DADA_NFC_SESSION_START_IOCTL, NULL, 0u, NULL, 0u, &dummy, NULL)) {
+            started = TRUE;
+            break;
+        }
+        if (attempt + 1u < 3u)
+            Sleep(150u);
+    }
+    if (!started) {
         CloseTransportHandles(c);
         return STATUS_IO_DEVICE_ERROR;
     }
