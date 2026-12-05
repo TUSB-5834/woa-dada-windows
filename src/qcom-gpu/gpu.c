@@ -91,14 +91,19 @@ NTSTATUS GpuSubmitRootBatch(GPU *g,const GPU_IB *entries,ULONG count,ULONGLONG r
     if(!root || (root&4095) || (root>>44)){KeReleaseSpinLock(&g->RingLock,old);return STATUS_INVALID_PARAMETER;}
     BOOLEAN changed=root!=(g->LastRoot?g->LastRoot:defaultRoot);
     BOOLEAN switched=(!g->LastContextValid || cookie!=g->LastContextCookie);
-    GPU_U32 contextWords[GPU_PAGETABLE_PREAMBLE_MAX_WORDS],restoreWords[GPU_PAGETABLE_PREAMBLE_MAX_WORDS];
+    GPU_U32 contextWords[GPU_PAGETABLE_PREAMBLE_MAX_WORDS];
     ULONG n=changed?GpuBuildPageTablePreamble(contextWords,RTL_NUMBER_OF(contextWords),g->Memory.Address,(ULONG)g->Submitted,root):
         switched?GpuBuildContextPreamble(contextWords,RTL_NUMBER_OF(contextWords),g->Memory.Address,(ULONG)g->Submitted):0;
     if((changed || switched) && !n){KeReleaseSpinLock(&g->RingLock,old);return STATUS_INVALID_PARAMETER;}
+#ifdef QCDX_KM_8750
+    ULONG restore=0u;
+    if(space<4*count+384+n || g->Submitted>=MAXULONG-1){KeReleaseSpinLock(&g->RingLock,old);return STATUS_DEVICE_BUSY;}
+#else
+    GPU_U32 restoreWords[GPU_PAGETABLE_PREAMBLE_MAX_WORDS];
     ULONG restore=root!=defaultRoot?GpuBuildPageTablePreamble(restoreWords,RTL_NUMBER_OF(restoreWords),g->Memory.Address,(ULONG)g->Submitted+1,defaultRoot):0;
     if(root!=defaultRoot && !restore){KeReleaseSpinLock(&g->RingLock,old);return STATUS_INVALID_PARAMETER;}
+#endif
 #ifdef QCDX_KM_8750
-    if(space<4*count+384*(restore?2:1)+n+restore || g->Submitted>=MAXULONG-(restore?2:1)){KeReleaseSpinLock(&g->RingLock,old);return STATUS_DEVICE_BUSY;}
     Emit(g,Packet(CP_THREAD_CONTROL,1));Emit(g,0x80000003u);
     Emit(g,Packet(CP_SET_MARKER,1));Emit(g,0x101u);
     for(ULONG i=0;i<n;i++)Emit(g,contextWords[i]);
@@ -187,6 +192,7 @@ NTSTATUS GpuSubmitRootBatch(GPU *g,const GPU_IB *entries,ULONG count,ULONGLONG r
         Emit(g,Packet(CP_INDIRECT_BUFFER,3));Emit(g,(ULONG)s->Address);Emit(g,(ULONG)(s->Address>>32));Emit(g,s->Words);
     }
 #endif
+#ifndef QCDX_KM_8750
     /* Retire private-root work before restoring the default page table;
        the published fence must also cover the restore. */
     if(restore) {
@@ -194,9 +200,40 @@ NTSTATUS GpuSubmitRootBatch(GPU *g,const GPU_IB *entries,ULONG count,ULONGLONG r
         for(ULONG i=0;i<restore;i++)Emit(g,restoreWords[i]);
         g->LastRoot=defaultRoot;g->LastContextValid=FALSE;
     }
+#else
+    (void)restore;
+#endif
     g->LastSubmitTime=KeQueryInterruptTime();
     Fence(g);KeReleaseSpinLock(&g->RingLock,old);return STATUS_SUCCESS;
 }
+#ifdef QCDX_KM_8750
+NTSTATUS GpuRestoreDefaultRoot(GPU *g,ULONGLONG targetRoot) {
+    if(!g || g->Fault)return g?(NTSTATUS)g->Fault:STATUS_INVALID_PARAMETER;
+    KIRQL old;KeAcquireSpinLock(&g->RingLock,&old);
+    if(!g->Online || !g->Ring.Mdl || !g->Ring.Cpu || !g->Memory.Mdl || !g->Memory.Cpu) {
+        KeReleaseSpinLock(&g->RingLock,old);return STATUS_SUCCESS;
+    }
+    ULONGLONG defaultRoot=g->Vm[0].Tables.Physical;
+    if(!defaultRoot || !g->LastRoot || g->LastRoot==defaultRoot || (targetRoot && g->LastRoot!=targetRoot)) {
+        KeReleaseSpinLock(&g->RingLock,old);return STATUS_SUCCESS;
+    }
+    GPU_U32 restoreWords[GPU_PAGETABLE_PREAMBLE_MAX_WORDS];
+    ULONG n=GpuBuildPageTablePreamble(restoreWords,RTL_NUMBER_OF(restoreWords),g->Memory.Address,(ULONG)g->Submitted,defaultRoot);
+    ULONG read=Gr(g,REG_A6XX_CP_RB_RPTR)&8191;
+    ULONG space=(read-g->WriteIndex-1)&8191;
+    if(!n || space<n+48u || g->Submitted>=MAXULONG-1) {
+        KeReleaseSpinLock(&g->RingLock,old);return STATUS_DEVICE_BUSY;
+    }
+    Emit(g,Packet(CP_THREAD_CONTROL,1));Emit(g,0x80000003u);
+    for(ULONG i=0;i<n;i++)Emit(g,restoreWords[i]);
+    g->LastRoot=defaultRoot;g->LastContextValid=FALSE;
+    g->LastSubmitTime=KeQueryInterruptTime();
+    Fence(g);
+    ULONGLONG f=g->Submitted;
+    KeReleaseSpinLock(&g->RingLock,old);
+    return (KeGetCurrentIrql()==PASSIVE_LEVEL)?GpuWait(g,f,2500000ULL):STATUS_SUCCESS;
+}
+#endif
 static NTSTATUS Microcode(GPU *g,GPU_BO *bo,PCWSTR name,ULONGLONG address) {
     PUCHAR data=NULL;ULONG size=0;
     NTSTATUS status=GpuFirmware(name,&data,&size);

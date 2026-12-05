@@ -202,6 +202,14 @@ static VOID WakeDpcRoutine(PKDPC dpc, PVOID context, PVOID first, PVOID second) 
     KeSetEvent(&a->Wake, IO_NO_INCREMENT, FALSE);
 }
 
+static VOID DisplayWakeDpcRoutine(PKDPC dpc, PVOID context, PVOID first, PVOID second) {
+    UNREFERENCED_PARAMETER(dpc);
+    UNREFERENCED_PARAMETER(first);
+    UNREFERENCED_PARAMETER(second);
+    QCDX_ADAPTER *a = context;
+    KeSetEvent(&a->DisplayWake, IO_NO_INCREMENT, FALSE);
+}
+
 static VOID RegisterHardwareInfo(PDEVICE_OBJECT device) {
     HANDLE key = NULL;
     if (!NT_SUCCESS(IoOpenDeviceRegistryKey(device, PLUGPLAY_REGKEY_DRIVER, KEY_SET_VALUE, &key))) return;
@@ -240,11 +248,13 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     KeInitializeSpinLock(&a->QueueLock);
     KeInitializeSpinLock(&a->ContextLock);
     KeInitializeEvent(&a->Wake, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&a->DisplayWake, SynchronizationEvent, FALSE);
     InitializeListHead(&a->Pending);
     InitializeListHead(&a->Free);
     InitializeListHead(&a->Inflight);
     InitializeListHead(&a->Contexts);
     KeInitializeDpc(&a->WakeDpc, WakeDpcRoutine, a);
+    KeInitializeDpc(&a->DisplayWakeDpc, DisplayWakeDpcRoutine, a);
     ExInitializeRundownProtection(&a->ScanoutAccess);
     for (ULONG i = 0; i < QCDX_QUEUE_DEPTH; i++) {
         InsertTailList(&a->Free, &a->Jobs[i].Entry);
@@ -290,6 +300,12 @@ static VOID StopWorker(QCDX_ADAPTER *a) {
     InterlockedExchange(&a->Stopping, 1);
 
     KeSetEvent(&a->Wake, IO_NO_INCREMENT, FALSE);
+    KeSetEvent(&a->DisplayWake, IO_NO_INCREMENT, FALSE);
+    if (a->DisplayThread) {
+        ZwWaitForSingleObject(a->DisplayThread, FALSE, NULL);
+        ZwClose(a->DisplayThread);
+        a->DisplayThread = NULL;
+    }
     if (a->Thread) {
         ZwWaitForSingleObject(a->Thread, FALSE, NULL);
         ZwClose(a->Thread);
@@ -310,8 +326,20 @@ static VOID StopWorker(QCDX_ADAPTER *a) {
 static NTSTATUS StartWorker(QCDX_ADAPTER *a) {
     OBJECT_ATTRIBUTES attributes;
     InitializeObjectAttributes(&attributes, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+    InterlockedIncrement(&a->KernelMapGen);
     InterlockedExchange(&a->Stopping, 0);
-    return PsCreateSystemThread(&a->Thread, SYNCHRONIZE, &attributes, NULL, NULL, QcdxWorker, a);
+    NTSTATUS status = PsCreateSystemThread(&a->Thread, SYNCHRONIZE, &attributes, NULL, NULL, QcdxWorker, a);
+    if (NT_SUCCESS(status) && a->DisplayActive) {
+        status = PsCreateSystemThread(&a->DisplayThread, SYNCHRONIZE, &attributes, NULL, NULL, QcdxDisplayWorker, a);
+        if (!NT_SUCCESS(status)) {
+            InterlockedExchange(&a->Stopping, 1);
+            KeSetEvent(&a->Wake, IO_NO_INCREMENT, FALSE);
+            ZwWaitForSingleObject(a->Thread, FALSE, NULL);
+            ZwClose(a->Thread);
+            a->Thread = NULL;
+        }
+    }
+    return status;
 }
 
 NTSTATUS QcdxStopDeviceInternal(QCDX_ADAPTER *a) {
@@ -425,6 +453,7 @@ static NTSTATUS StartDevice(PVOID context, PDXGK_START_INFO start, PDXGKRNL_INTE
 static NTSTATUS RemoveDevice(PVOID context) {
     QCDX_ADAPTER *a = context;
     KeRemoveQueueDpc(&a->WakeDpc);
+    KeRemoveQueueDpc(&a->DisplayWakeDpc);
     KeFlushQueuedDpcs();
     ExFreePoolWithTag(a, QCDX_TAG);
     return STATUS_SUCCESS;
@@ -864,9 +893,13 @@ static NTSTATUS APIENTRY CreateProcess(HANDLE adapter, DXGKARG_CREATEPROCESS *p)
 }
 
 static NTSTATUS APIENTRY DestroyProcess(HANDLE adapter, HANDLE handle) {
-    UNREFERENCED_PARAMETER(adapter);
+    QCDX_ADAPTER *a = adapter;
     QCDX_PROCESS *process = handle;
     if (process) {
+        if (a && process->Root) {
+            QcdxWaitGpuIdleForUnmap(a);
+            (VOID)GpuRestoreDefaultRoot(&a->Hardware, process->Root);
+        }
         ObDereferenceObject(process->Owner);
         ExFreePoolWithTag(process, QCDX_TAG);
     }
@@ -911,9 +944,20 @@ static VOID APIENTRY SetRootPageTable(HANDLE adapter, const DXGKARG_SETROOTPAGET
 
     QCDX_PROCESS *process = c->AddressSpace;
     KeWaitForSingleObject(&process->Lock, Executive, KernelMode, FALSE, NULL);
+    ULONGLONG oldRoot = process->Root;
     status = QcdxCopyKernelMappings(a, physical);
-    if (NT_SUCCESS(status)) InterlockedExchange64((volatile LONG64 *)&process->Root, (LONG64)physical);
+    if (NT_SUCCESS(status)) {
+        LONG curGen = InterlockedCompareExchange(&a->KernelMapGen, 0, 0);
+        if (curGen) {
+            process->KernelMappedRoot = physical;
+            process->KernelMappedGen = curGen;
+        }
+        InterlockedExchange64((volatile LONG64 *)&process->Root, (LONG64)physical);
+    }
     KeReleaseMutex(&process->Lock, FALSE);
+    if (NT_SUCCESS(status) && oldRoot && oldRoot != physical) {
+        (VOID)GpuRestoreDefaultRoot(&a->Hardware, oldRoot);
+    }
     QcdxTraceRecord(a, QCT_TRACE_SET_ROOT_PT, (uint32_t)physical, (uint32_t)(physical >> 32), c->Node, status);
     if (NT_SUCCESS(status)) return;
 

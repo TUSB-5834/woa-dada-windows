@@ -36,7 +36,11 @@ static inline ULONG GpuResponsiveDemand(const ULONG *khz,
     if(current>ceiling)return ceiling;
     ULONG target=GpuChooseLevel(khz,ceiling,342000);
     if(busy>2 || slowPending) {
+#ifdef QCDX_KM_8750
+        ULONG demand=(slowPending || busy>=65)?khz[current]*2:khz[current]*busy/50;
+#else
         ULONG demand=(slowPending || busy>=80)?khz[current]*2:khz[current]*busy/70;
+#endif
         ULONG level=!slowPending && demand>=khz[current]*7/8 && demand<=khz[current]?
             current:GpuChooseLevel(khz,ceiling,demand);
         if(target<level)target=level;

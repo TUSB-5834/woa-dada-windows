@@ -33,6 +33,8 @@ typedef struct QCDX_SHARED_BLOCK QCDX_SHARED_BLOCK;
 typedef struct {
     PEPROCESS Owner;
     ULONGLONG Root;
+    ULONGLONG KernelMappedRoot;
+    LONG KernelMappedGen;
     KMUTEX Lock;
     BOOLEAN Reserved;
     BOOLEAN System;
@@ -171,6 +173,8 @@ typedef struct {
     ULONGLONG HardwareFence;
     ULONG Fence;
     ULONG Node;
+    ULONG IrqTicket;
+    BOOLEAN HasIrqTicket;
     BOOLEAN Dynamic;
     QCDX_DMA Dma;
 } QCDX_JOB;
@@ -231,8 +235,11 @@ struct QCDX_ADAPTER {
     qct_dada_trace_entry_t TraceRing[QCT_DADA_TRACE_CAPACITY];
 
     HANDLE Thread;
+    HANDLE DisplayThread;
     KEVENT Wake;
+    KEVENT DisplayWake;
     KDPC WakeDpc;
+    KDPC DisplayWakeDpc;
     KSPIN_LOCK QueueLock;
     KSPIN_LOCK ContextLock;
     LIST_ENTRY Pending;
@@ -246,7 +253,9 @@ struct QCDX_ADAPTER {
         ULONG Fence;
         ULONG Node;
         QCDX_CONTEXT *Context;
-    } IrqRecords[128];
+        volatile LONG64 *FenceCpuVa;
+        ULONGLONG FenceValue;
+    } IrqRecords[512];
     volatile ULONG IrqRead;
     volatile ULONG IrqWrite;
     volatile LONG WorkerBusy;
@@ -257,6 +266,7 @@ struct QCDX_ADAPTER {
     volatile LONG PreemptPending;
     volatile LONG SchedulerDpcPending;
     volatile LONG PendingTlbFlush;
+    volatile LONG KernelMapGen;
     volatile LONG Generation;
     volatile LONG CpuBarriers;
     volatile LONG LastTemperature;
@@ -284,6 +294,11 @@ static __forceinline ULONG QcdxPublishFence(volatile ULONG *field, ULONG fence) 
 static __forceinline VOID QcdxWakeWorker(QCDX_ADAPTER *a) {
     if (KeGetCurrentIrql() <= DISPATCH_LEVEL) KeSetEvent(&a->Wake, IO_NO_INCREMENT, FALSE);
     else KeInsertQueueDpc(&a->WakeDpc, NULL, NULL);
+}
+
+static __forceinline VOID QcdxWakeDisplay(QCDX_ADAPTER *a) {
+    if (KeGetCurrentIrql() <= DISPATCH_LEVEL) KeSetEvent(&a->DisplayWake, IO_NO_INCREMENT, FALSE);
+    else KeInsertQueueDpc(&a->DisplayWakeDpc, NULL, NULL);
 }
 
 static __forceinline BOOLEAN QcdxValidUserGpuVaRange(ULONGLONG address, ULONGLONG bytes) {
@@ -356,6 +371,7 @@ NTSTATUS APIENTRY QcdxControlInterrupt(HANDLE adapter, const DXGK_INTERRUPT_TYPE
 NTSTATUS APIENTRY QcdxPresent(HANDLE context, DXGKARG_PRESENT *args);
 NTSTATUS QcdxExecutePresent(QCDX_ADAPTER *adapter, QCDX_DMA *dma);
 VOID QcdxDisplayPumpScanout(QCDX_ADAPTER *adapter, BOOLEAN tick);
+VOID QcdxDisplayWorker(PVOID context);
 BOOLEAN QcdxNotifyVsync(PVOID context);
 NTSTATUS QcdxStopDeviceInternal(QCDX_ADAPTER *adapter);
 

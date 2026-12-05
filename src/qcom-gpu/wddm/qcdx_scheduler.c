@@ -158,14 +158,23 @@ BOOLEAN QcdxInterruptComplete(PVOID context) {
         ULONG slot = a->IrqRead % RTL_NUMBER_OF(a->IrqRecords);
         if (a->IrqRecords[slot].HardwareFence > completed) break;
 
-        DXGKARGCB_NOTIFY_INTERRUPT_DATA notification = {0};
-        notification.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
-        notification.Flags.EvaluateLegacyMonitoredFences = 1;
-        notification.DmaCompleted.SubmissionFenceId = a->IrqRecords[slot].Fence;
-        notification.DmaCompleted.NodeOrdinal = a->IrqRecords[slot].Node;
+        if (a->IrqRecords[slot].FenceCpuVa) {
+            InterlockedExchange64(a->IrqRecords[slot].FenceCpuVa,
+                                  (LONG64)a->IrqRecords[slot].FenceValue);
+            a->IrqRecords[slot].FenceCpuVa = NULL;
+            KeMemoryBarrier();
+        }
 
-        QcdxPublishFence(&a->Completed[a->IrqRecords[slot].Node], a->IrqRecords[slot].Fence);
-        a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle, &notification);
+        if (a->IrqRecords[slot].Fence) {
+            DXGKARGCB_NOTIFY_INTERRUPT_DATA notification = {0};
+            notification.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
+            notification.Flags.EvaluateLegacyMonitoredFences = 1;
+            notification.DmaCompleted.SubmissionFenceId = a->IrqRecords[slot].Fence;
+            notification.DmaCompleted.NodeOrdinal = a->IrqRecords[slot].Node;
+
+            QcdxPublishFence(&a->Completed[a->IrqRecords[slot].Node], a->IrqRecords[slot].Fence);
+            a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle, &notification);
+        }
 
         InterlockedIncrement((volatile LONG *)&a->IrqRead);
         InterlockedExchange(&a->SchedulerDpcPending, 1);
@@ -249,8 +258,10 @@ VOID QcdxRetire(QCDX_ADAPTER *a) {
         PLIST_ENTRY entry = ExInterlockedRemoveHeadList(&a->Inflight, &a->QueueLock);
         if (!entry) break;
         QCDX_JOB *job = CONTAINING_RECORD(entry, QCDX_JOB, Entry);
+        BOOLEAN irqPending = job->HasIrqTicket && ((LONG)(a->IrqRead - job->IrqTicket) < 0);
+        BOOLEAN fencePending = job->Fence && A830FenceAfter(job->Fence, a->Completed[job->Node]);
         if (!a->Stopping && !a->Failed &&
-            (job->HardwareFence > completed || A830FenceAfter(job->Fence, a->Completed[job->Node]))) {
+            (job->HardwareFence > completed || irqPending || fencePending)) {
             ExInterlockedInsertHeadList(&a->Inflight, entry, &a->QueueLock);
             break;
         }
@@ -284,8 +295,38 @@ static NTSTATUS IssueHardwareJob(QCDX_ADAPTER *a, QCDX_JOB *job) {
     a->IrqRecords[slot].Fence = job->Fence;
     a->IrqRecords[slot].Node = job->Node;
     a->IrqRecords[slot].Context = job->Dma.Context;
+    a->IrqRecords[slot].FenceCpuVa = NULL;
+    a->IrqRecords[slot].FenceValue = 0;
     KeMemoryBarrier();
     a->IrqWrite++;
+    job->IrqTicket = a->IrqWrite;
+    job->HasIrqTicket = TRUE;
+
+    BOOLEAN result = FALSE;
+    a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, QcdxInterruptComplete, a, 0, &result);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS IssueDeferredFenceOrNop(QCDX_ADAPTER *a, QCDX_JOB *job) {
+    if (job->Dma.Operation == QcdxDmaSignalFence &&
+        (!job->Dma.Destination || ((ULONG_PTR)job->Dma.Destination & 7))) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (a->IrqWrite - a->IrqRead >= RTL_NUMBER_OF(a->IrqRecords)) return STATUS_DEVICE_BUSY;
+    job->HardwareFence = a->Hardware.Submitted;
+
+    ULONG slot = a->IrqWrite % RTL_NUMBER_OF(a->IrqRecords);
+    a->IrqRecords[slot].HardwareFence = job->HardwareFence;
+    a->IrqRecords[slot].Fence = job->Fence;
+    a->IrqRecords[slot].Node = job->Node;
+    a->IrqRecords[slot].Context = NULL;
+    a->IrqRecords[slot].FenceCpuVa = (job->Dma.Operation == QcdxDmaSignalFence)
+                                     ? (volatile LONG64 *)job->Dma.Destination : NULL;
+    a->IrqRecords[slot].FenceValue = job->Dma.MonitoredFenceValue;
+    KeMemoryBarrier();
+    a->IrqWrite++;
+    job->IrqTicket = a->IrqWrite;
+    job->HasIrqTicket = TRUE;
 
     BOOLEAN result = FALSE;
     a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, QcdxInterruptComplete, a, 0, &result);
@@ -349,9 +390,12 @@ VOID QcdxWaitGpuIdleForUnmap(QCDX_ADAPTER *a) {
         delay.QuadPart = -2000; /* 200 us or wake immediately on GPU IRQ */
         KeWaitForSingleObject(&a->Hardware.Event, Executive, KernelMode, FALSE, &delay);
     }
+    if (!a->Stopping && !a->Failed && a->Hardware.Online) {
+        (VOID)GpuRestoreDefaultRoot(&a->Hardware, 0);
+    }
 }
 
-static PLARGE_INTEGER WorkerTimeout(QCDX_ADAPTER *a, ULONGLONG now, ULONGLONG nextVsync, PLARGE_INTEGER timeout) {
+static PLARGE_INTEGER WorkerTimeout(QCDX_ADAPTER *a, PLARGE_INTEGER timeout) {
     BOOLEAN pending = FALSE;
     if (!a->Stopping && !a->Failed) {
         KIRQL old;
@@ -365,10 +409,6 @@ static PLARGE_INTEGER WorkerTimeout(QCDX_ADAPTER *a, ULONGLONG now, ULONGLONG ne
     if (!a->Stopping && !a->Failed && a->Hardware.Online && a->Hardware.PerfIndex > 1u) {
         if (!wait100ns || 200000ULL < wait100ns) wait100ns = 200000ULL; /* 20 ms DCVS step-down poll */
     }
-    if (a->DisplayActive && a->VsyncEnabled && !a->Stopping) {
-        ULONGLONG toVsync = (nextVsync > now) ? (nextVsync - now) : 10000ULL;
-        if (!wait100ns || toVsync < wait100ns) wait100ns = toVsync;
-    }
     if (!wait100ns) return NULL;
     timeout->QuadPart = -(LONGLONG)wait100ns;
     return timeout;
@@ -376,16 +416,10 @@ static PLARGE_INTEGER WorkerTimeout(QCDX_ADAPTER *a, ULONGLONG now, ULONGLONG ne
 
 VOID QcdxWorker(PVOID context) {
     QCDX_ADAPTER *a = context;
-    ULONGLONG vsyncPeriod = 166667ULL; /* 60 Hz */
-    ULONGLONG nextVsync = KeQueryInterruptTime() + vsyncPeriod;
     for (;;) {
-        ULONG hz = a->RefreshRate ? a->RefreshRate : 60u;
-        vsyncPeriod = (10000000ULL + hz / 2u) / hz;
-        ULONGLONG now = KeQueryInterruptTime();
-        if (nextVsync > now + vsyncPeriod) nextVsync = now + vsyncPeriod;
         LARGE_INTEGER timeout;
         KeWaitForSingleObject(&a->Wake, Executive, KernelMode, FALSE,
-                              WorkerTimeout(a, now, nextVsync, &timeout));
+                              WorkerTimeout(a, &timeout));
 
         PollCompletion(a);
         QcdxRetire(a);
@@ -405,13 +439,6 @@ VOID QcdxWorker(PVOID context) {
             a->Notify.DmaPageFaulted.FaultErrorCode.IsDeviceSpecificCode = 1;
             a->Notify.DmaPageFaulted.FaultErrorCode.DeviceSpecificCode = (ULONG)faultCode & 0x7FFFFFFFu;
             SignalDxgk(a);
-        }
-
-        if (a->DisplayActive) {
-            now = KeQueryInterruptTime();
-            BOOLEAN tick = (a->VsyncEnabled != 0) && (now >= nextVsync);
-            if (tick) nextVsync = now + vsyncPeriod;
-            QcdxDisplayPumpScanout(a, tick);
         }
 
         if (a->Hardware.Online && !a->Failed && !a->Stopping) {
@@ -448,16 +475,41 @@ VOID QcdxWorker(PVOID context) {
             }
 
             BOOLEAN gpuBusy = !IsListEmpty(&a->Inflight);
-            if (gpuBusy && (!IsHardwareJob(&job->Dma) ||
-                            (job->Dma.Operation == QcdxDmaVirtualIbs &&
-                             job->Dma.RootPhysical != a->LastIbRoot))) {
+            BOOLEAN canDeferCpu = (job->Dma.Operation == QcdxDmaSignalFence ||
+                                   job->Dma.Operation == QcdxDmaNop);
+            if (gpuBusy && !IsHardwareJob(&job->Dma) && !canDeferCpu) {
                 ExInterlockedInsertHeadList(&a->Pending, entry, &a->QueueLock);
                 break;
             }
 
+            if (gpuBusy && canDeferCpu) {
+                KIRQL old;
+                KeAcquireSpinLock(&a->QueueLock, &old);
+                NTSTATUS deferred = IssueDeferredFenceOrNop(a, job);
+                KeReleaseSpinLock(&a->QueueLock, old);
+                if (deferred == STATUS_DEVICE_BUSY) {
+                    ExInterlockedInsertHeadList(&a->Pending, entry, &a->QueueLock);
+                    break;
+                }
+                if (NT_SUCCESS(deferred)) {
+                    ExInterlockedInsertTailList(&a->Inflight, entry, &a->QueueLock);
+                    continue;
+                }
+            }
+
             if (job->Dma.Operation == QcdxDmaVirtualIbs) {
                 ULONG failStage = 1u;
-                NTSTATUS issued = QcdxCopyKernelMappings(a, job->Dma.RootPhysical);
+                QCDX_PROCESS *proc = job->Dma.Context ? job->Dma.Context->AddressSpace : NULL;
+                LONG curMapGen = InterlockedCompareExchange(&a->KernelMapGen, 0, 0);
+                NTSTATUS issued = STATUS_SUCCESS;
+                if (!proc || proc->KernelMappedRoot != job->Dma.RootPhysical ||
+                    proc->KernelMappedGen != curMapGen) {
+                    issued = QcdxCopyKernelMappings(a, job->Dma.RootPhysical);
+                    if (NT_SUCCESS(issued) && proc) {
+                        proc->KernelMappedRoot = job->Dma.RootPhysical;
+                        proc->KernelMappedGen = curMapGen;
+                    }
+                }
                 if (NT_SUCCESS(issued) &&
                     (job->Dma.FlushTlb || InterlockedExchange(&a->PendingTlbFlush, 0) != 0)) {
                     failStage = 2u;
@@ -571,6 +623,8 @@ static NTSTATUS EnqueueJob(QCDX_ADAPTER *a, ULONG node, ULONG fenceId, const QCD
     job->HardwareFence = 0;
     job->Fence = fenceId;
     job->Node = node;
+    job->IrqTicket = 0;
+    job->HasIrqTicket = FALSE;
     job->Dma = *dma;
 
     if (!IsHardwareJob(&job->Dma)) InterlockedIncrement(&a->CpuBarriers);
