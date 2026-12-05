@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=Display
 ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=12/03/2026,31.0.8750.4
+DriverVer=12/05/2026,31.0.8750.49
 CatalogFile=qcdxkm8750.cat
 PnpLockdown=1
 
@@ -30,13 +30,22 @@ AddReg=QcdxUmdRegistry
 HKR,,UserModeDriverNameWoW
 HKR,,OpenGLDriverName
 HKR,,OpenGLDriverNameWow
-HKR,,VulkanDriverName
 
 [QcdxUmdRegistry]
 ; dxgkrnl!DXGADAPTER::Initialize requires non-empty UserModeDriverName on non-ComputeOnly
 ; Display-class adapters (otherwise returns STATUS_OBJECT_NAME_NOT_FOUND 0xC0000034).
-HKR,,UserModeDriverName,0x00010000,"<>","qcdx11arm64xum","qcdx11arm64xum","qcdx12arm64xum"
-HKR,,InstalledDisplayDrivers,0x00010000,"qcdx11arm64xum","qcdx11arm64xum","qcdx11arm64xum","qcdx12arm64xum"
+; Use NOCLOBBER (0x00010002) so custom path overrides on existing installs are preserved.
+HKR,,UserModeDriverName,0x00010002,"<>","qcdx11arm64xum","qcdx11arm64xum","qcdx12arm64xum"
+HKR,,InstalledDisplayDrivers,0x00010002,"qcdx11arm64xum","qcdx11arm64xum","qcdx11arm64xum","qcdx12arm64xum"
+; Adreno 830 (SM8750) UMD rendering & UBWC stability settings for DWM / Explorer / WinUI
+HKLM,SOFTWARE\QCOM\Drivers\Dx11UMD,0xf0181c04,0x00010001,0
+HKLM,SOFTWARE\QCOM\Drivers\Dx11UMD,0xdc994e62,0x00010001,0
+HKLM,SOFTWARE\QCOM\Drivers\Dx11UMD,0x8fc519b3,0x00010001,0
+; Adreno 830 (39-bit SMMUv2) DX12 UMD settings: disable 48-bit Glymur VA partitions (0xdb692cfd)
+HKLM,SOFTWARE\QCOM\Drivers\Dx12UMD,0xdb692cfd,0x00010001,0
+HKLM,SOFTWARE\QCOM\Drivers\Dx12UMD,0x8fc519b3,0x00010001,0
+; Adreno 830 Vulkan UMD (REG_SZ, NOCLOBBER 0x00000002): disable UBWC for linear GOP/WSI interop
+HKLM,SOFTWARE\QCOM\Drivers\VKUMD,0x8fc519b3,0x00000002,"0"
 
 [Render.NT.Services]
 AddService=qcdxkm8750,0x00000002,RenderService
@@ -52,10 +61,8 @@ AddReg=RenderParameters
 
 [RenderParameters]
 HKR,Parameters,RecordStartup,0x00010001,0
-; Compatibility rev_id for official qcdx8480 libgsluser_qcom.dll conv_revid_to_chipid;
-; the open-source libgsluser.dll forwarding proxy restores native Adreno 830 (0x44050001 / 12 MiB GMEM).
-; Set to 0xD5000014 to report raw Adreno 830 R1 rev_id directly.
-HKR,Parameters,ChipRevIdOverride,0x00010001,0xD600010A
+; 0 = Report native Adreno 830 R1 rev_id (0xD5000014 / 0x44050001 / 12 MiB GMEM).
+HKR,Parameters,ChipRevIdOverride,0x00010001,0
 ; 1 = Unified UEFI GOP Display (required on UEFI r62 where ACPI\QCOM0F36\0 owns 0xFC800000 as POST device).
 ; 0 = Render-Only WDDM 2.9 (only for non-POST ACPI devices without GOP framebuffer in _CRS).
 HKR,Parameters,EnableUnifiedDisplay,0x00010001,1

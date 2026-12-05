@@ -59,6 +59,129 @@ static BOOLEAN QcdxReadServiceDwordParam(PCWSTR valueName, PULONG outValue) {
     return ok;
 }
 
+static VOID QcdxWriteServiceDwordParam(PCWSTR valueName, ULONG value) {
+    if (!QcdxDriverRegPathWide[0] || !valueName || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    WCHAR paramPath[300];
+    if (!NT_SUCCESS(RtlStringCchCopyW(paramPath, RTL_NUMBER_OF(paramPath), QcdxDriverRegPathWide)) ||
+        !NT_SUCCESS(RtlStringCchCatW(paramPath, RTL_NUMBER_OF(paramPath), L"\\Parameters"))) {
+        return;
+    }
+    UNICODE_STRING keyPath;
+    RtlInitUnicodeString(&keyPath, paramPath);
+    OBJECT_ATTRIBUTES attr;
+    InitializeObjectAttributes(&attr, &keyPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    HANDLE key = NULL;
+    if (!NT_SUCCESS(ZwOpenKey(&key, KEY_SET_VALUE, &attr))) return;
+    UNICODE_STRING name;
+    RtlInitUnicodeString(&name, valueName);
+    (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &value, sizeof(value));
+    ZwClose(key);
+}
+
+static VOID QcdxEnsureDwordDefault(HANDLE key, PCWSTR valueName, ULONG defaultValue) {
+    UNICODE_STRING name;
+    RtlInitUnicodeString(&name, valueName);
+    union {
+        KEY_VALUE_PARTIAL_INFORMATION info;
+        UCHAR bytes[FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) + sizeof(ULONG)];
+    } val;
+    ULONG resultLength = 0;
+    if (NT_SUCCESS(ZwQueryValueKey(key, &name, KeyValuePartialInformation, &val, sizeof(val), &resultLength)) &&
+        val.info.Type == REG_DWORD && val.info.DataLength == sizeof(ULONG)) {
+        return;
+    }
+    (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &defaultValue, sizeof(defaultValue));
+}
+
+static BOOLEAN QcdxEnsureSubkeyDefaults(PCWSTR subkeyPath, const PCWSTR *names, ULONG count) {
+    UNICODE_STRING uPath;
+    RtlInitUnicodeString(&uPath, subkeyPath);
+    OBJECT_ATTRIBUTES attr;
+    InitializeObjectAttributes(&attr, &uPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    HANDLE key = NULL;
+    ULONG disposition = 0;
+    if (!NT_SUCCESS(ZwCreateKey(&key, KEY_QUERY_VALUE | KEY_SET_VALUE, &attr, 0, NULL,
+                                REG_OPTION_NON_VOLATILE, &disposition))) {
+        return FALSE;
+    }
+    for (ULONG i = 0; i < count; i++) {
+        QcdxEnsureDwordDefault(key, names[i], 0u);
+    }
+    ZwClose(key);
+    return TRUE;
+}
+
+static VOID QcdxEnsureSzDefault(HANDLE key, PCWSTR valueName, PCWSTR defaultStr, ULONG defaultBytes) {
+    UNICODE_STRING name;
+    RtlInitUnicodeString(&name, valueName);
+    union {
+        KEY_VALUE_PARTIAL_INFORMATION info;
+        UCHAR bytes[FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) + 32];
+    } val;
+    ULONG resultLength = 0;
+    if (NT_SUCCESS(ZwQueryValueKey(key, &name, KeyValuePartialInformation, &val, sizeof(val), &resultLength)) &&
+        val.info.Type == REG_SZ && val.info.DataLength >= sizeof(WCHAR)) {
+        return;
+    }
+    (VOID)ZwSetValueKey(key, &name, 0, REG_SZ, (PVOID)defaultStr, defaultBytes);
+}
+
+static BOOLEAN QcdxEnsureSzSubkeyDefaults(PCWSTR subkeyPath, const PCWSTR *names, ULONG count) {
+    UNICODE_STRING uPath;
+    RtlInitUnicodeString(&uPath, subkeyPath);
+    OBJECT_ATTRIBUTES attr;
+    InitializeObjectAttributes(&attr, &uPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    HANDLE key = NULL;
+    ULONG disposition = 0;
+    if (!NT_SUCCESS(ZwCreateKey(&key, KEY_QUERY_VALUE | KEY_SET_VALUE, &attr, 0, NULL,
+                                REG_OPTION_NON_VOLATILE, &disposition))) {
+        return FALSE;
+    }
+    static const WCHAR zeroSz[] = L"0";
+    for (ULONG i = 0; i < count; i++) {
+        QcdxEnsureSzDefault(key, names[i], zeroSz, sizeof(zeroSz));
+    }
+    ZwClose(key);
+    return TRUE;
+}
+
+static VOID QcdxEnsureUmdRegistryDefaults(QCDX_ADAPTER *a) {
+    if (!a || InterlockedCompareExchange(&a->UmdRegistrySynced, 0, 0) != 0 ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+    UNICODE_STRING swRoot;
+    RtlInitUnicodeString(&swRoot, L"\\REGISTRY\\MACHINE\\SOFTWARE");
+    OBJECT_ATTRIBUTES rootAttr;
+    InitializeObjectAttributes(&rootAttr, &swRoot, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    HANDLE hRoot = NULL;
+    if (!NT_SUCCESS(ZwOpenKey(&hRoot, KEY_READ, &rootAttr))) {
+        return;
+    }
+    ZwClose(hRoot);
+
+    static const PCWSTR parentKeys[] = {
+        L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM",
+        L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM\\Drivers",
+    };
+    for (ULONG i = 0; i < RTL_NUMBER_OF(parentKeys); i++) {
+        if (!QcdxEnsureSubkeyDefaults(parentKeys[i], NULL, 0u)) return;
+    }
+
+    static const PCWSTR dx11Values[] = {L"0xf0181c04", L"0xdc994e62", L"0x8fc519b3"};
+    static const PCWSTR dx12Values[] = {L"0xdb692cfd", L"0x8fc519b3"};
+    static const PCWSTR vkValues[]   = {L"0x8fc519b3"};
+    BOOLEAN ok11 = QcdxEnsureSubkeyDefaults(L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM\\Drivers\\Dx11UMD",
+                                            dx11Values, RTL_NUMBER_OF(dx11Values));
+    BOOLEAN ok12 = QcdxEnsureSubkeyDefaults(L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM\\Drivers\\Dx12UMD",
+                                            dx12Values, RTL_NUMBER_OF(dx12Values));
+    BOOLEAN okVk = QcdxEnsureSzSubkeyDefaults(L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM\\Drivers\\VKUMD",
+                                              vkValues, RTL_NUMBER_OF(vkValues));
+    if (ok11 && ok12 && okVk) {
+        InterlockedExchange(&a->UmdRegistrySynced, 1);
+    }
+}
+
 static BOOLEAN Barrier(PVOID context) {
     UNREFERENCED_PARAMETER(context);
     return TRUE;
@@ -97,7 +220,7 @@ static VOID RegisterHardwareInfo(PDEVICE_OBJECT device) {
         RtlInitUnicodeString(&value, strings[i].Value);
         ZwSetValueKey(key, &name, 0, REG_SZ, value.Buffer, value.Length + sizeof(WCHAR));
     }
-    ULONG bytes = A830_SEGMENT_BYTES;
+    ULONG bytes = QCDX_SEGMENT_BYTES;
     ULONGLONG wideBytes = bytes;
     RtlInitUnicodeString(&name, L"HardwareInformation.MemorySize");
     ZwSetValueKey(key, &name, 0, REG_DWORD, &bytes, sizeof(bytes));
@@ -137,11 +260,24 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     }
     ULONG revOverride = 0;
     if (QcdxReadServiceDwordParam(L"ChipRevIdOverride", &revOverride) && revOverride) {
+        if (revOverride == QCT_REVID_ADRENO_8440_R1) {
+            /* 0xD600010A breaks Adreno 830 DX11/DWM (0x887A0005); self-heal back to 0. */
+            QcdxWriteServiceDwordParam(L"ChipRevIdOverride", 0u);
+            revOverride = 0u;
+        }
         a->ChipRevIdOverride = revOverride;
+    }
+    ULONG idOverride = 0;
+    if (QcdxReadServiceDwordParam(L"ChipIdOverride", &idOverride) && idOverride) {
+        a->ChipIdOverride = idOverride;
     }
     ULONG enableDisplay = 1;
     (VOID)QcdxReadServiceDwordParam(L"EnableUnifiedDisplay", &enableDisplay);
     a->EnableUnifiedDisplay = (enableDisplay != 0);
+    ULONG kgslRegFix = 0;
+    if (QcdxReadServiceDwordParam(L"KgslRegFix", &kgslRegFix)) {
+        a->Hardware.KgslRegFix = kgslRegFix;
+    }
 
     *context = a;
     DadaRenderRecord(DadaRenderAddComplete, STATUS_SUCCESS);
@@ -201,6 +337,7 @@ static NTSTATUS StartDevice(PVOID context, PDXGK_START_INFO start, PDXGKRNL_INTE
     *sources = 0;
     *children = 0;
     InterlockedExchange(&a->Failed, 0);
+    QcdxEnsureUmdRegistryDefaults(a);
 
     DadaRenderRecord(DadaRenderStartDevice, STATUS_PENDING);
 
@@ -298,12 +435,33 @@ static BOOLEAN InterruptRoutine(PVOID context, ULONG message) {
     QCDX_ADAPTER *a = context;
     BOOLEAN handled = FALSE;
 
+    ULONG preFsr = 0, preFarLo = 0, preFarHi = 0, preRbbm = 0;
+    if (a->Hardware.Powered && a->Hardware.Registers) {
+        if (a->Hardware.Stage >= 6) {
+            preRbbm = Gr(&a->Hardware, REG_A8XX_RBBM_INT_0_STATUS);
+        }
+        if (a->Hardware.Stage >= 3 && a->Hardware.Vm[0].Tables.Mdl) {
+            PUCHAR m = a->Hardware.Registers + 0xA0000;
+            ULONG cb = a->Hardware.CbBase;
+            ULONG fsr = GpuRead(m, cb + 0x58);
+            if (fsr & 0xC00001FEu) {
+                preFsr = fsr;
+                preFarLo = GpuRead(m, cb + 0x60);
+                preFarHi = GpuRead(m, cb + 0x64);
+            }
+        }
+    }
+
     for (ULONG i = 0; i < 4 + RTL_NUMBER_OF(a->Hardware.Vm); i++) {
         if (GpuInterrupt(&a->Hardware, i)) handled = TRUE;
     }
     if (handled && a->Hardware.Fault && !InterlockedCompareExchange(&a->Failed, (LONG)a->Hardware.Fault, 0)) {
         InterlockedIncrement(&a->TraceFaultCount);
-        QcdxTraceRecord(a, QCT_TRACE_GPU_FAULT, (uint32_t)a->Hardware.Fault, 0u, 0u, (NTSTATUS)a->Hardware.Fault);
+        a->LastFaultFsr = preFsr;
+        a->LastFaultRbbm = preRbbm;
+        a->LastFaultFar = ((ULONGLONG)preFarHi << 32) | preFarLo;
+        QcdxTraceRecord(a, QCT_TRACE_GPU_FAULT,
+                        preFsr ? preFsr : preRbbm, preFarLo, preFarHi, (NTSTATUS)a->Hardware.Fault);
         KeMemoryBarrier();
         if (a->IrqRead != a->IrqWrite) {
             ULONG slot = a->IrqRead % RTL_NUMBER_OF(a->IrqRecords);
@@ -353,7 +511,14 @@ static NTSTATUS ResetToFence(QCDX_ADAPTER *a, ULONG aborted[QCDX_NODE_COUNT]) {
     StopWorker(a);
 
     GpuStop(&a->Hardware);
-    NTSTATUS status = GpuStart(&a->Hardware);
+    NTSTATUS status = STATUS_UNSUCCESSFUL;
+    for (ULONG attempt = 0; attempt < 3u; attempt++) {
+        status = GpuStart(&a->Hardware);
+        if (NT_SUCCESS(status) || status != STATUS_INSUFFICIENT_RESOURCES) break;
+        LARGE_INTEGER delay;
+        delay.QuadPart = -500000LL; /* 50 ms for Mm to coalesce freed contiguous page tables */
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    }
     if (NT_SUCCESS(status)) status = GpuMap(&a->Hardware, 0, &a->Memory.Segment, QCDX_SEGMENT_ADDRESS);
     if (NT_SUCCESS(status)) status = GpuMap(&a->Hardware, 0, &a->Memory.Commands, QCDX_COMMAND_ADDRESS);
     if (NT_SUCCESS(status)) {
@@ -407,10 +572,185 @@ static NTSTATUS QueryInterface(PVOID context, PQUERY_INTERFACE query) {
     return STATUS_NOT_SUPPORTED;
 }
 
+typedef struct {
+    CHAR Magic[8];              /* "QCDXDBG5" */
+    ULONG Reason;
+    ULONG Failed;
+    ULONG LastUserFaultStatus;
+    ULONG LastFaultFsr;
+    ULONG LastFaultRbbm;
+    ULONG TraceSeq;
+    ULONGLONG LastFaultFar;
+    ULONG TraceSubmitCount;
+    ULONG TraceFaultCount;
+    ULONG ScanoutSegment;
+    ULONG ScanoutPitch;
+    ULONG Completed[QCDX_NODE_COUNT];
+    ULONG LastSubmitted[QCDX_NODE_COUNT];
+    ULONG HwSubmitted;
+    ULONG HwFenceBr;
+    ULONG HwFenceBv;
+    ULONG RbRptrMem;
+    ULONG RbRptrBvMem;
+    ULONG RbWptr;
+    ULONG RbRptrReg;
+    ULONG RbbmIntNow;
+    ULONG SmmuFsrNow;
+    ULONG IrqRead;
+    ULONG IrqWrite;
+    ULONG WorkerFlags;          /* bit0=WorkerBusy, bit1=PreemptPending, bit2=PendingEmpty, bit3=InflightEmpty, bit4=Online */
+    ULONG RbbmStatus[6];        /* 0x0012..0x0017 */
+    ULONG RbbmBrStatus;         /* 0x001A */
+    ULONG RbbmBvStatus;         /* 0x001C */
+    ULONG RbbmMiscStatus;       /* 0x001E */
+    ULONG ActiveKgslRegFix;     /* KgslRegFix reg value */
+    ULONG CpIntGlobal;          /* 0x08B5 CP_INTERRUPT_STATUS_GLOBAL */
+    ULONG RbCtxSwitchGmem;      /* pipe1 0x8E50 */
+    struct {
+        ULONG HwFault;          /* 0x08B3 CP_HW_FAULT_STATUS_PIPE */
+        ULONG IntPipe;          /* 0x08B7 CP_INTERRUPT_STATUS_PIPE */
+        ULONG PipeStatus;       /* 0x08B9 CP_PIPE_STATUS_PIPE */
+        ULONG SqeStatus;        /* 0x08BB CP_SQE_STATUS_PIPE */
+        ULONG ChickenDbg;       /* 0x08B2 CP_CHICKEN_DBG_PIPE */
+        ULONG RoqAvailIb1;      /* 0x0919 CP_ROQ_AVAIL_IB1 */
+        ULONG RoqAvailIb2;      /* 0x091A CP_ROQ_AVAIL_IB2 */
+        ULONG Ib1Lo;            /* 0x0900 */
+        ULONG Ib1Hi;            /* 0x0901 */
+        ULONG Ib1Rem;           /* 0x0902 */
+        ULONG Ib2Lo;            /* 0x0904 */
+        ULONG Ib2Hi;            /* 0x0905 */
+        ULONG Ib2Rem;           /* 0x0906 */
+        ULONG Ib3Lo;            /* 0x0908 */
+        ULONG Ib3Hi;            /* 0x0909 */
+        ULONG Ib3Rem;           /* 0x090A */
+        ULONG SqeStat[36];      /* 0x08F0/0x08F1 [0..35] (PC + regs) */
+    } PipeDbg[3];               /* [0]=pipe1(BR), [1]=pipe2(BV), [2]=pipe6(DDE_BR) */
+    ULONGLONG LastIbVa;
+    ULONGLONG LastIbRoot;
+    ULONG LastIbWords;
+    ULONG LastIbCount;
+    ULONG LastIbDwords[256];
+    ULONGLONG LastIb2Va;
+    ULONG LastIb2Words;
+    ULONG LastIb2Copied;
+    ULONG LastIb2Dwords[320];
+    ULONG EntryCount;
+    ULONG Reserved;
+} QCDX_TDR_DBG_HEADER;
+
 static NTSTATUS APIENTRY CollectDbgInfo(HANDLE adapter, const DXGKARG_COLLECTDBGINFO *p) {
-    UNREFERENCED_PARAMETER(adapter);
-    UNREFERENCED_PARAMETER(p);
-    return STATUS_NOT_SUPPORTED;
+    QCDX_ADAPTER *a = adapter;
+    if (!a || !p || !p->pBuffer || p->BufferSize < sizeof(QCDX_TDR_DBG_HEADER)) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    RtlZeroMemory(p->pBuffer, p->BufferSize);
+    QCDX_TDR_DBG_HEADER *hdr = (QCDX_TDR_DBG_HEADER *)p->pBuffer;
+    RtlCopyMemory(hdr->Magic, "QCDXDBG6", 8);
+    hdr->Reason = p->Reason;
+    hdr->Failed = (ULONG)a->Failed;
+    hdr->LastUserFaultStatus = (ULONG)a->LastUserFaultStatus;
+    hdr->LastFaultFsr = a->LastFaultFsr;
+    hdr->LastFaultRbbm = a->LastFaultRbbm;
+    hdr->TraceSeq = (ULONG)a->TraceSeq;
+    hdr->LastFaultFar = a->LastFaultFar;
+    hdr->TraceSubmitCount = (ULONG)a->TraceSubmitCount;
+    hdr->TraceFaultCount = (ULONG)a->TraceFaultCount;
+    hdr->ScanoutSegment = a->ScanoutSegment;
+    hdr->ScanoutPitch = a->ScanoutPitch;
+    for (ULONG n = 0; n < QCDX_NODE_COUNT; n++) {
+        hdr->Completed[n] = a->Completed[n];
+        hdr->LastSubmitted[n] = a->LastSubmitted[n];
+    }
+    hdr->HwSubmitted = (ULONG)a->Hardware.Submitted;
+    if (a->Hardware.Memory.Cpu) {
+        hdr->HwFenceBr = *(volatile ULONG *)a->Hardware.Memory.Cpu;
+        hdr->HwFenceBv = *(volatile ULONG *)(a->Hardware.Memory.Cpu + 8);
+        hdr->RbRptrMem = *(volatile ULONG *)(a->Hardware.Memory.Cpu + 64);
+        hdr->RbRptrBvMem = *(volatile ULONG *)(a->Hardware.Memory.Cpu + 68);
+    }
+    hdr->RbWptr = (ULONG)(a->Hardware.WriteIndex & 8191u);
+    hdr->ActiveKgslRegFix = a->Hardware.KgslRegFix;
+    if (a->Hardware.Powered && a->Hardware.Registers) {
+        if (a->Hardware.Stage >= 6) {
+            Gw(&a->Hardware, REG_A8XX_CP_APERTURE_CNTL_HOST, 0);
+            (VOID)Gr(&a->Hardware, REG_A8XX_CP_APERTURE_CNTL_HOST);
+            hdr->RbRptrReg = Gr(&a->Hardware, REG_A6XX_CP_RB_RPTR);
+            hdr->RbbmIntNow = Gr(&a->Hardware, REG_A8XX_RBBM_INT_0_STATUS);
+            for (ULONG i = 0; i < 6; i++) {
+                hdr->RbbmStatus[i] = Gr(&a->Hardware, 0x12u + i);
+            }
+            hdr->RbbmBrStatus = Gr(&a->Hardware, 0x1Au);
+            hdr->RbbmBvStatus = Gr(&a->Hardware, 0x1Cu);
+            hdr->RbbmMiscStatus = Gr(&a->Hardware, 0x1Eu);
+            hdr->CpIntGlobal = Gr(&a->Hardware, 0x8B5u);
+            static const ULONG dbgPipes[3] = { 1u, 2u, 6u };
+            for (ULONG idx = 0; idx < 3; idx++) {
+                ULONG pipe = dbgPipes[idx];
+                Gw(&a->Hardware, REG_A8XX_CP_APERTURE_CNTL_HOST, pipe << 12);
+                (VOID)Gr(&a->Hardware, REG_A8XX_CP_APERTURE_CNTL_HOST);
+                if (pipe == 1u) {
+                    hdr->RbCtxSwitchGmem = Gr(&a->Hardware, 0x8E50u);
+                }
+                hdr->PipeDbg[idx].HwFault = Gr(&a->Hardware, 0x8B3u);
+                hdr->PipeDbg[idx].IntPipe = Gr(&a->Hardware, 0x8B7u);
+                hdr->PipeDbg[idx].PipeStatus = Gr(&a->Hardware, 0x8B9u);
+                hdr->PipeDbg[idx].SqeStatus = Gr(&a->Hardware, 0x8BBu);
+                hdr->PipeDbg[idx].ChickenDbg = Gr(&a->Hardware, 0x8B2u);
+                hdr->PipeDbg[idx].RoqAvailIb1 = Gr(&a->Hardware, 0x919u);
+                hdr->PipeDbg[idx].RoqAvailIb2 = Gr(&a->Hardware, 0x91Au);
+                hdr->PipeDbg[idx].Ib1Lo = Gr(&a->Hardware, 0x900u);
+                hdr->PipeDbg[idx].Ib1Hi = Gr(&a->Hardware, 0x901u);
+                hdr->PipeDbg[idx].Ib1Rem = Gr(&a->Hardware, 0x902u);
+                hdr->PipeDbg[idx].Ib2Lo = Gr(&a->Hardware, 0x904u);
+                hdr->PipeDbg[idx].Ib2Hi = Gr(&a->Hardware, 0x905u);
+                hdr->PipeDbg[idx].Ib2Rem = Gr(&a->Hardware, 0x906u);
+                hdr->PipeDbg[idx].Ib3Lo = Gr(&a->Hardware, 0x908u);
+                hdr->PipeDbg[idx].Ib3Hi = Gr(&a->Hardware, 0x909u);
+                hdr->PipeDbg[idx].Ib3Rem = Gr(&a->Hardware, 0x90Au);
+                for (ULONG s = 0; s < 36u; s++) {
+                    Gw(&a->Hardware, 0x8F0u, s);
+                    hdr->PipeDbg[idx].SqeStat[s] = Gr(&a->Hardware, 0x8F1u);
+                }
+            }
+            Gw(&a->Hardware, REG_A8XX_CP_APERTURE_CNTL_HOST, 0);
+            (VOID)Gr(&a->Hardware, REG_A8XX_CP_APERTURE_CNTL_HOST);
+        }
+        if (a->Hardware.Stage >= 3 && a->Hardware.Vm[0].Tables.Mdl) {
+            PUCHAR m = a->Hardware.Registers + 0xA0000;
+            hdr->SmmuFsrNow = GpuRead(m, a->Hardware.CbBase + 0x58);
+        }
+    }
+    hdr->IrqRead = a->IrqRead;
+    hdr->IrqWrite = a->IrqWrite;
+    hdr->WorkerFlags = (a->WorkerBusy ? 1u : 0u) |
+                       (a->PreemptPending ? 2u : 0u) |
+                       (IsListEmpty(&a->Pending) ? 4u : 0u) |
+                       (IsListEmpty(&a->Inflight) ? 8u : 0u) |
+                       (a->Hardware.Online ? 16u : 0u);
+    hdr->LastIbVa = a->LastIbVa;
+    hdr->LastIbRoot = a->LastIbRoot;
+    hdr->LastIbWords = a->LastIbWords;
+    hdr->LastIbCount = a->LastIbCount;
+    RtlCopyMemory(hdr->LastIbDwords, a->LastIbDwords, sizeof(hdr->LastIbDwords));
+    hdr->LastIb2Va = a->LastIb2Va;
+    hdr->LastIb2Words = a->LastIb2Words;
+    hdr->LastIb2Copied = a->LastIb2Copied;
+    RtlCopyMemory(hdr->LastIb2Dwords, a->LastIb2Dwords, sizeof(hdr->LastIb2Dwords));
+
+    SIZE_T avail = p->BufferSize - sizeof(QCDX_TDR_DBG_HEADER);
+    ULONG maxEntries = (ULONG)(avail / sizeof(qct_dada_trace_entry_t));
+    ULONG total = (ULONG)a->TraceSeq;
+    ULONG count = min(total, min(maxEntries, (ULONG)QCT_DADA_TRACE_CAPACITY));
+    hdr->EntryCount = count;
+    qct_dada_trace_entry_t *dst = (qct_dada_trace_entry_t *)(hdr + 1);
+    ULONG start = total - count;
+    for (ULONG i = 0; i < count; i++) {
+        dst[i] = a->TraceRing[(start + i) % QCT_DADA_TRACE_CAPACITY];
+    }
+    if (p->pExtension) {
+        p->pExtension->BucketingKey = a->LastFaultFsr ? a->LastFaultFsr : (ULONG)a->Failed;
+    }
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS APIENTRY StopCapture(HANDLE adapter, const DXGKARG_STOPCAPTURE *p) {
@@ -478,6 +818,34 @@ static NTSTATUS APIENTRY CreateProcess(HANDLE adapter, DXGKARG_CREATEPROCESS *p)
     process->System = (p->Flags.SystemProcess != 0);
 
     if (!process->System && a->Dxgk.DxgkCbReserveGpuVirtualAddressRange) {
+        /*
+         * Reserve [2 MiB, 1 GiB) with 2 MiB PDE alignment so VidMm never hands out
+         * user GPU VAs inside Adreno 830's hardware GMEM window [0x04000000, 0x04C00000),
+         * and also best-effort reserve [64 KiB, 2 MiB).
+         */
+        DXGKARGCB_RESERVEGPUVIRTUALADDRESSRANGE sub2m = {0};
+        sub2m.hDxgkProcess = p->hDxgkProcess;
+        sub2m.BaseAddress = 0x10000ULL;
+        sub2m.SizeInBytes = 0x200000ULL - 0x10000ULL;
+        sub2m.Alignment = 0x10000ULL;
+        (VOID)a->Dxgk.DxgkCbReserveGpuVirtualAddressRange(a->Dxgk.DeviceHandle, &sub2m);
+
+        DXGKARGCB_RESERVEGPUVIRTUALADDRESSRANGE lowRange = {0};
+        lowRange.hDxgkProcess = p->hDxgkProcess;
+        lowRange.BaseAddress = 0x200000ULL;
+        lowRange.SizeInBytes = QCDX_MINIPORT_RESERVED_ADDR_BASE - 0x200000ULL;
+        lowRange.Alignment = 0x200000ULL;
+        NTSTATUS lowStatus = a->Dxgk.DxgkCbReserveGpuVirtualAddressRange(a->Dxgk.DeviceHandle, &lowRange);
+        if (!NT_SUCCESS(lowStatus)) {
+            /* Fallback: at minimum reserve the 2 MiB-aligned GMEM window [0x04000000, 0x04E00000). */
+            RtlZeroMemory(&lowRange, sizeof(lowRange));
+            lowRange.hDxgkProcess = p->hDxgkProcess;
+            lowRange.BaseAddress = QCDX_GMEM_VA_BASE;
+            lowRange.SizeInBytes = 0x00E00000ULL;
+            lowRange.Alignment = 0x200000ULL;
+            (VOID)a->Dxgk.DxgkCbReserveGpuVirtualAddressRange(a->Dxgk.DeviceHandle, &lowRange);
+        }
+
         DXGKARGCB_RESERVEGPUVIRTUALADDRESSRANGE range = {0};
         range.hDxgkProcess = p->hDxgkProcess;
         range.BaseAddress = QCDX_MINIPORT_RESERVED_ADDR_BASE;
@@ -485,6 +853,10 @@ static NTSTATUS APIENTRY CreateProcess(HANDLE adapter, DXGKARG_CREATEPROCESS *p)
         range.Alignment = 0x200000ULL;
         NTSTATUS status = a->Dxgk.DxgkCbReserveGpuVirtualAddressRange(a->Dxgk.DeviceHandle, &range);
         process->Reserved = NT_SUCCESS(status) && range.StartVirtualAddress == range.BaseAddress;
+    }
+
+    if (!process->System) {
+        QcdxEnsureUmdRegistryDefaults(a);
     }
 
     p->hKmdProcess = process;
@@ -596,8 +968,9 @@ static NTSTATUS APIENTRY CreateContext(HANDLE device, DXGKARG_CREATECONTEXT *p) 
     ULONG dmaBufSize = priv.dmaBufferSize;
     if (dmaBufSize < PAGE_SIZE || dmaBufSize > 0x100000u) dmaBufSize = QCDX_DMA_BYTES;
     ULONG privSize = priv.dmaBufferPrivateDataSize;
+    if (!privSize) privSize = (c->Virtual && !c->System) ? 0x4000u : (ULONG)sizeof(QCDX_DMA);
     if (privSize < sizeof(QCDX_DMA)) privSize = sizeof(QCDX_DMA);
-    else if (privSize > 0x4000u) privSize = 0x4000u;
+    else if (privSize > 0x10000u) privSize = 0x10000u;
 
     p->hContext = c;
     RtlZeroMemory(&p->ContextInfo, sizeof(p->ContextInfo));
@@ -633,6 +1006,11 @@ static NTSTATUS APIENTRY DestroyContext(HANDLE context) {
     KeReleaseSpinLock(&c->Adapter->ContextLock, old);
 
     ExWaitForRundownProtectionRelease(&c->Jobs);
+    KeAcquireSpinLock(&c->Adapter->Hardware.RingLock, &old);
+    if (c->Adapter->Hardware.LastContextCookie == (ULONGLONG)c) {
+        c->Adapter->Hardware.LastContextValid = FALSE;
+    }
+    KeReleaseSpinLock(&c->Adapter->Hardware.RingLock, old);
     ObDereferenceObject(c->Process);
     ExFreePoolWithTag(c, QCDX_TAG);
     return STATUS_SUCCESS;
@@ -660,23 +1038,24 @@ static NTSTATUS APIENTRY OpenAllocation(HANDLE device, const DXGKARG_OPENALLOCAT
         p->pOpenAllocation[i].hDeviceSpecificAllocation = allocation;
 
         /*
-         * Match official qcdxkm8480.sys DxKmDdiOpenAllocation output writeback:
-         * dxgkrnl copies pPrivateDriverData back to user-mode only on OpenAllocation
-         * (Flags.Create == 1), where libgsluser reads +0x30 (AlignedSize) into
-         * memdesc->size64 and +0xC8 (UniqueHandle) into memdesc->kmd_handle.
+         * Populate output metadata on both Create (Flags.Create == 1) and cross-API
+         * shared NT-handle OpenAllocation (Flags.Create == 0), where libgsluser reads
+         * +0x30 (AlignedSize) into memdesc->size64 and +0xC8 (UniqueHandle) into
+         * memdesc->kmd_handle.
          */
-        if (p->Flags.Create &&
-            p->pOpenAllocation[i].pPrivateDriverData &&
+        if (p->pOpenAllocation[i].pPrivateDriverData &&
             p->pOpenAllocation[i].PrivateDriverDataSize >= sizeof(qct_allocation_info_t)) {
             QCDX_ALLOCATION *alloc = (QCDX_ALLOCATION *)allocation;
             qct_allocation_info_t *out = (qct_allocation_info_t *)p->pOpenAllocation[i].pPrivateDriverData;
             out->reserved_020 = 0xFC000000ULL;
             RtlZeroMemory(out->reserved_0b8 + 8, sizeof(uint64_t));
-            if ((out->cpuMemFlags & (QCT_CPUMEM_FLAG_SHAREABLE | QCT_CPUMEM_FLAG_SHARED_HANDLE)) == 0u) {
-                out->sharedPrivateHandle = 0ULL;
-                out->crcTransient_0d8 = 0ULL;
+            if (p->Flags.Create) {
+                if ((out->cpuMemFlags & (QCT_CPUMEM_FLAG_SHAREABLE | QCT_CPUMEM_FLAG_SHARED_HANDLE)) == 0u) {
+                    out->sharedPrivateHandle = 0ULL;
+                    out->crcTransient_0d8 = 0ULL;
+                }
+                out->cpuMemFlags = alloc->OutCpuMemFlags;
             }
-            out->cpuMemFlags = alloc->OutCpuMemFlags;
             out->totalMultiChunkSize = alloc->AlignedSize;
             RtlCopyMemory(out->reserved_0b8, &alloc->TotalAlignedSize, sizeof(uint64_t));
             out->allocMetadata = alloc->UniqueHandle;
@@ -692,19 +1071,47 @@ static NTSTATUS APIENTRY CloseAllocation(HANDLE device, const DXGKARG_CLOSEALLOC
 }
 
 static NTSTATUS APIENTRY DescribeAllocation(HANDLE adapter, DXGKARG_DESCRIBEALLOCATION *p) {
-    UNREFERENCED_PARAMETER(adapter);
+    QCDX_ADAPTER *a = adapter;
     if (!p || !p->hAllocation) return STATUS_INVALID_PARAMETER;
     QCDX_ALLOCATION *alloc = p->hAllocation;
-    p->Width = alloc->Info.primaryWidth ? alloc->Info.primaryWidth : 1u;
-    p->Height = alloc->Info.primaryHeight ? alloc->Info.primaryHeight : 1u;
-    p->Format = alloc->Info.format ? (D3DDDIFORMAT)alloc->Info.format : D3DDDIFMT_X8R8G8B8;
+    ULONG w = alloc->Info.subresources[0].width;
+    ULONG h = alloc->Info.subresources[0].height;
+    if ((!w || !h) && a && a->DisplayActive && alloc->SegmentId == 1u) {
+        w = a->DisplayInfo.Width;
+        h = a->DisplayInfo.Height;
+    }
+    uint32_t rot = 0u;
+    RtlCopyMemory(&rot, alloc->Info.reserved_058, sizeof(rot));
+    if ((alloc->Info.allocFlags & 0x100u) != 0u && ((rot - 1u) & ~2u) == 0u) {
+        ULONG tmp = w;
+        w = h;
+        h = tmp;
+    }
+    D3DDDIFORMAT fmt = QcdxTranslatePixelFormat(alloc->Info.format);
+    ULONG refreshNum = alloc->Info.primaryWidth;   /* +0x4C: RefreshRate.Numerator in qcdxkm8480 */
+    ULONG refreshDen = alloc->Info.primaryHeight;  /* +0x50: RefreshRate.Denominator in qcdxkm8480 */
+    if (!refreshNum || !refreshDen) {
+        refreshNum = (a && a->RefreshRate) ? a->RefreshRate : 60u;
+        refreshDen = 1u;
+    }
+    p->Width = w ? w : 1u;
+    p->Height = h ? h : 1u;
+    p->Format = (fmt != D3DDDIFMT_UNKNOWN) ? fmt : D3DDDIFMT_A8R8G8B8;
     p->MultisampleMethod.NumSamples = alloc->Info.sampleCount ? alloc->Info.sampleCount : 1u;
-    p->MultisampleMethod.NumQualityLevels = 0;
-    p->RefreshRate.Numerator = 60u;
-    p->RefreshRate.Denominator = 1u;
-    p->Rotation = D3DDDI_ROTATION_IDENTITY;
-    p->PrivateDriverFormatAttribute = 0;
-    p->Flags.Value = 0;
+    p->MultisampleMethod.NumQualityLevels = 0u;
+    p->RefreshRate.Numerator = refreshNum;
+    p->RefreshRate.Denominator = refreshDen;
+    /*
+     * Match official qcdxkm8480.sys DxKmDdiDescribeAllocation (sub_1406F6020):
+     * Leave p->Rotation (initialized to -1 sentinel by dxgkrnl), p->Flags, and
+     * p->PrivateDriverFormatAttribute untouched so DXGDEVICE::SetDisplayMode
+     * does not fail with STATUS_GRAPHICS_TRY_AGAIN_LATER (0xC01E0005).
+     */
+    if (a) {
+        QcdxTraceRecord(a, 0xF0u, (p->Width << 16) | (p->Height & 0xFFFFu),
+                        ((uint32_t)p->Format << 16) | (p->RefreshRate.Numerator & 0xFFFFu),
+                        (p->RefreshRate.Denominator << 16) | (rot & 0xFFFFu), STATUS_SUCCESS);
+    }
     return STATUS_SUCCESS;
 }
 

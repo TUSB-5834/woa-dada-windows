@@ -97,6 +97,85 @@ NTSTATUS GpuSubmitRootBatch(GPU *g,const GPU_IB *entries,ULONG count,ULONGLONG r
     if((changed || switched) && !n){KeReleaseSpinLock(&g->RingLock,old);return STATUS_INVALID_PARAMETER;}
     ULONG restore=root!=defaultRoot?GpuBuildPageTablePreamble(restoreWords,RTL_NUMBER_OF(restoreWords),g->Memory.Address,(ULONG)g->Submitted+1,defaultRoot):0;
     if(root!=defaultRoot && !restore){KeReleaseSpinLock(&g->RingLock,old);return STATUS_INVALID_PARAMETER;}
+#ifdef QCDX_KM_8750
+    if(space<4*count+384*(restore?2:1)+n+restore || g->Submitted>=MAXULONG-(restore?2:1)){KeReleaseSpinLock(&g->RingLock,old);return STATUS_DEVICE_BUSY;}
+    Emit(g,Packet(CP_THREAD_CONTROL,1));Emit(g,0x80000003u);
+    Emit(g,Packet(CP_SET_MARKER,1));Emit(g,0x101u);
+    for(ULONG i=0;i<n;i++)Emit(g,contextWords[i]);
+    if(switched || changed) {
+        static const ULONG kBothZeroRegs[]={
+            0x8100u,
+            0x9805u,0x9806u,0x9807u,0x9808u,0x9809u,0x980Au,
+            0xA000u,
+            0xAB0Au,0xAB0Bu,0xAB0Cu,0xAB0Du,0xAB0Eu,0xAB0Fu,0xAB10u,0xAB11u,
+            0xAB12u,0xAB13u,0xAB14u,0xAB15u,0xAB16u,0xAB17u,0xAB18u,0xAB19u,
+            0xA800u,0xA81Cu,0xA81Du,0xA81Eu,0xA81Fu,0xA820u,0xA824u,0xA825u,
+            0xA834u,0xA835u,0xA836u,0xA837u,0xA838u,0xA83Du,
+            0xA85Cu,0xA85Du,0xA85Eu,0xA85Fu,0xA860u,0xA865u,
+            0xA88Du,0xA88Eu,0xA88Fu,0xA890u,0xA891u,0xA896u,
+        };
+        static const struct { ULONG Reg, Val; } kBothRestorePairs[]={
+            {0xB309u,0x000000ECu},
+            {0xAB00u,0x00000001u},
+            {0xB302u,0u},{0xB303u,0u},
+            {0x980Bu,0u},
+            {0x810Bu,0x00000002u},
+            {0x8204u,0u},
+            {0x820Au,0x00100010u},{0x820Bu,0x00000010u},
+            {0x8231u,0x30000000u},
+            {0x8824u,0u},{0x8825u,0u},{0x8826u,0u},
+            {0x88D8u,0u},{0x88D9u,0u},{0x88DCu,0u},{0x88DDu,0u},
+            {0x8903u,0u},{0x8904u,0u},
+            {0x930Fu,0x00000005u},{0x9B01u,0x00000005u},
+            {0x9B0Cu,0u},{0x9B15u,0xFFFFFFFFu},
+            {0xA009u,0u},{0xA090u,0u},
+            {0xA821u,0u},{0xA839u,0u},{0xA861u,0u},{0xA892u,0u},
+        };
+        static const ULONG kBrZeroRegs[]={
+            0xA980u,0xA983u,0xA984u,0xA985u,0xA986u,0xA987u,
+            0xA9A9u,0xA9AEu,0xA9B7u,0xA9B8u,
+        };
+        static const struct { ULONG Reg, Val; } kBrRestorePairs[]={
+            {0xB180u,0u},{0xB181u,0u},
+            {0xA988u,0u},{0xA99Eu,0u},
+            {0x8800u,0x30000000u},{0x8811u,0x00000040u},{0x8816u,0u},{0x88F1u,0u},
+            {0x90C1u,0u},{0x9B0Du,0u},
+        };
+        g->LastContextCookie=cookie;g->LastContextValid=TRUE;
+        Emit(g,Packet(CP_THREAD_CONTROL,1));Emit(g,3u);
+        Emit(g,Packet(0x43u,3u));Emit(g,0x00040000u);Emit(g,0u);Emit(g,0u);
+        Emit(g,Packet(0x5Cu,2u*(RTL_NUMBER_OF(kBothZeroRegs)+RTL_NUMBER_OF(kBothRestorePairs))));
+        for(ULONG i=0;i<RTL_NUMBER_OF(kBothZeroRegs);i++){Emit(g,kBothZeroRegs[i]);Emit(g,0u);}
+        for(ULONG i=0;i<RTL_NUMBER_OF(kBothRestorePairs);i++){Emit(g,kBothRestorePairs[i].Reg);Emit(g,kBothRestorePairs[i].Val);}
+        Emit(g,Packet(CP_THREAD_CONTROL,1));Emit(g,1u);
+        Emit(g,Packet(0x5Cu,2u*(RTL_NUMBER_OF(kBrZeroRegs)+RTL_NUMBER_OF(kBrRestorePairs))));
+        for(ULONG i=0;i<RTL_NUMBER_OF(kBrZeroRegs);i++){Emit(g,kBrZeroRegs[i]);Emit(g,0u);}
+        for(ULONG i=0;i<RTL_NUMBER_OF(kBrRestorePairs);i++){Emit(g,kBrRestorePairs[i].Reg);Emit(g,kBrRestorePairs[i].Val);}
+        Emit(g,Packet(CP_EVENT_WRITE,1));Emit(g,0x1Fu);
+        Emit(g,Packet(CP_THREAD_CONTROL,1));Emit(g,3u);
+    }
+    g->LastRoot=root;
+    Emit(g,Packet(CP_THREAD_CONTROL,1));Emit(g,3u);
+    if(g->CtxSave.Mdl && g->CtxSave.Cpu && g->CtxSave.Address) {
+        ((PULONG)g->CtxSave.Cpu)[0]=0x241350D5u;
+        ((PULONG)g->CtxSave.Cpu)[1]=0u;
+        ((PULONGLONG)(g->CtxSave.Cpu+8))[0]=root;
+        KeMemoryBarrier();
+        ULONGLONG smmuVa=g->CtxSave.Address;
+        ULONGLONG privVa=g->CtxSave.Address+0x004000ULL;
+        ULONGLONG nonPrivVa=g->CtxSave.Address+0x190000ULL;
+        ULONGLONG perfVa=g->CtxSave.Address+0x1C0000ULL;
+        Emit(g,Packet(0x56u,12u));
+        Emit(g,0u);Emit(g,(ULONG)smmuVa);Emit(g,(ULONG)(smmuVa>>32)&0x1FFFFu);
+        Emit(g,1u);Emit(g,(ULONG)privVa);Emit(g,(ULONG)(privVa>>32)&0x1FFFFu);
+        Emit(g,3u);Emit(g,(ULONG)nonPrivVa);Emit(g,(ULONG)(nonPrivVa>>32)&0x1FFFFu);
+        Emit(g,4u);Emit(g,(ULONG)perfVa);Emit(g,(ULONG)(perfVa>>32)&0x1FFFFu);
+    }
+    for(ULONG i=0;i<count;i++) {
+        const GPU_IB *s=entries+i;
+        Emit(g,Packet(CP_INDIRECT_BUFFER,3));Emit(g,(ULONG)s->Address);Emit(g,(ULONG)(s->Address>>32));Emit(g,s->Words);
+    }
+#else
     if(space<4*count+48*(restore?2:1)+n+restore || g->Submitted>=MAXULONG-(restore?2:1)){KeReleaseSpinLock(&g->RingLock,old);return STATUS_DEVICE_BUSY;}
     Emit(g,Packet(CP_THREAD_CONTROL,1));Emit(g,0x80000001);
     for(ULONG i=0;i<n;i++)Emit(g,contextWords[i]);
@@ -107,6 +186,7 @@ NTSTATUS GpuSubmitRootBatch(GPU *g,const GPU_IB *entries,ULONG count,ULONGLONG r
         const GPU_IB *s=entries+i;
         Emit(g,Packet(CP_INDIRECT_BUFFER,3));Emit(g,(ULONG)s->Address);Emit(g,(ULONG)(s->Address>>32));Emit(g,s->Words);
     }
+#endif
     /* Retire private-root work before restoring the default page table;
        the published fence must also cover the restore. */
     if(restore) {
@@ -142,6 +222,10 @@ static NTSTATUS Buffers(GPU *g) {
     if(NT_SUCCESS(status))status=GpuMap(g,0,&g->Memory,0x40000000);
     if(NT_SUCCESS(status))status=GpuAllocate(&g->Ring,32768);
     if(NT_SUCCESS(status))status=GpuMap(g,0,&g->Ring,0x40040000);
+#ifdef QCDX_KM_8750
+    if(NT_SUCCESS(status))status=GpuAllocate(&g->CtxSave,0x200000u);
+    if(NT_SUCCESS(status))status=GpuMap(g,0,&g->CtxSave,0x40100000ULL);
+#endif
     return status;
 }
 static NTSTATUS Core(GPU *g) {
@@ -156,8 +240,20 @@ static NTSTATUS Core(GPU *g) {
     Gw(g,REG_A8XX_RBBM_PERFCTR_GPU_BUSY_MASKED,MAXULONG);
     for(ULONG i=0;i<RTL_NUMBER_OF(GpuRegisters);i++)for(ULONG p=0;p<3;p++)if(GpuRegisters[i].Pipes&(1u<<p)) {
         if(GpuRegisters[i].Register==REG_A8XX_RB_GC_GMEM_PROTECT)continue;
+#ifdef QCDX_KM_8750
+        if((g->KgslRegFix&1u) && GpuRegisters[i].Register==REG_A7XX_RB_CCU_DBG_ECO_CNTL)continue;
+        ULONG regVal=GpuRegisters[i].Value;
+        if((g->KgslRegFix&1u) && GpuRegisters[i].Register==REG_A6XX_TPL1_DBG_ECO_CNTL1)regVal=0x00000724u;
+        Pipe(g,p);Gw(g,GpuRegisters[i].Register,regVal);
+#else
         Pipe(g,p);Gw(g,GpuRegisters[i].Register,GpuRegisters[i].Value);
+#endif
     }
+#ifdef QCDX_KM_8750
+    if(g->KgslRegFix&1u) {
+        Pipe(g,0);Gw(g,0x0E04u,0x00080000u); /* UCHE_CACHE_WAYS from stock gen8_0_0_nonctxt_regs */
+    }
+#endif
     Pipe(g,0);
     Gw64(g,REG_A8XX_UCHE_CCHE_GC_GMEM_RANGE_MIN,0x4000000);Gw64(g,REG_A8XX_SP_HLSQ_GC_GMEM_RANGE_MIN,0x4000000);
     static const ULONG traps[]={REG_A8XX_UCHE_WRITE_THRU_BASE,REG_A8XX_UCHE_TRAP_BASE,REG_A8XX_UCHE_CCHE_WRITE_THRU_BASE,REG_A8XX_UCHE_CCHE_TRAP_BASE};
@@ -165,16 +261,28 @@ static NTSTATUS Core(GPU *g) {
     Gw(g,REG_A6XX_SP_NC_MODE_CNTL,0x26);Gw(g,REG_A6XX_TPL1_NC_MODE_CNTL,6);
     for(ULONG p=1;p<=2;p++){Pipe(g,p);Gw(g,REG_A8XX_GRAS_NC_MODE_CNTL,0x60);}
     Pipe(g,1);Gw(g,REG_A8XX_RB_CCU_NC_MODE_CNTL,6);Gw(g,REG_A8XX_RB_CMP_NC_MODE_CNTL,0x20006);
+#ifdef QCDX_KM_8750
+    for(ULONG p=1;p<=7;p++) {
+        if(p==3)continue;
+        Pipe(g,p);Gw(g,REG_A8XX_CP_APRIV_CNTL_PIPE,p==1?0x6F:0xF);
+        Gw(g,REG_A8XX_CP_HW_FAULT_STATUS_MASK_PIPE,0xFFFFFFFF);
+        Gw(g,REG_A8XX_CP_INTERRUPT_STATUS_MASK_PIPE,0xFFFFFFFF);
+    }
+#else
     for(ULONG p=1;p<=5;p++) {
         if(p==3)continue;
         Pipe(g,p);Gw(g,REG_A8XX_CP_APRIV_CNTL_PIPE,p==1?0x6F:0xF);
         Gw(g,REG_A8XX_CP_HW_FAULT_STATUS_MASK_PIPE,0xFFFFFFFF);
         Gw(g,REG_A8XX_CP_INTERRUPT_STATUS_MASK_PIPE,0xFFFFFFFF);
     }
+#endif
     Pipe(g,0);Gw(g,REG_A8XX_CP_INTERRUPT_STATUS_MASK_GLOBAL,0xFFFFFFFF);
     Gw(g,REG_A8XX_RBBM_INT_0_MASK,0xFFFFFFFF);
     Gw64(g,REG_A8XX_CP_SQE_INSTR_BASE,g->Sqe.Address);
     Gw64(g,REG_A8XX_CP_AQE_INSTR_BASE_0,g->Aqe.Address);
+#ifdef QCDX_KM_8750
+    Gw64(g,0x81Au,g->Aqe.Address); /* REG_A8XX_CP_AQE_INSTR_BASE_1 (qcdxkm8480 0x140780bc4) */
+#endif
     Gw64(g,REG_A6XX_CP_RB_BASE,g->Ring.Address);Gw(g,REG_A6XX_CP_RB_CNTL,0x20C);
     Gw64(g,REG_A6XX_CP_RB_RPTR_ADDR,g->Memory.Address+64);Gw64(g,REG_A8XX_CP_RB_RPTR_ADDR_BV,g->Memory.Address+68);
     g->WriteIndex=0;Gw(g,REG_A8XX_CP_SQE_CNTL,1);
@@ -244,7 +352,11 @@ static VOID StopLocked(GPU *g) {
     BOOLEAN powered=g->Powered;g->Powered=FALSE;KeMemoryBarrier();
     if(g->Synchronize)g->Synchronize(g->Host);
     if(powered)GpuMmuStop(g);
+#ifdef QCDX_KM_8750
+    GPU_BO *internal[]={&g->Cache,&g->Dummy,&g->Debug,&g->Log,&g->Hfi,&g->Sqe,&g->Aqe,&g->Ring,&g->Memory,&g->CtxSave};
+#else
     GPU_BO *internal[]={&g->Cache,&g->Dummy,&g->Debug,&g->Log,&g->Hfi,&g->Sqe,&g->Aqe,&g->Ring,&g->Memory};
+#endif
     for(ULONG i=0;i<RTL_NUMBER_OF(internal);i++)GpuFree(internal[i]);
     if(g->ClockMask)GpuPower(g,FALSE);
 }

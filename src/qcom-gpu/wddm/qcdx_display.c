@@ -28,7 +28,7 @@ static NTSTATUS QcdxDisplayLayout(const DXGK_DISPLAY_INFORMATION *d, SIZE_T *byt
     if (!d || !d->Width || !d->Height || d->Width > 16384u || d->Height > 16384u ||
         d->Pitch < d->Width * 4u || !d->PhysicAddress.QuadPart ||
         !QcdxDisplayFormatSupported(d->ColorFormat) ||
-        d->Pitch > A830_SEGMENT_BYTES / d->Height) {
+        d->Pitch > QCDX_SEGMENT_BYTES / d->Height) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
     *bytes = (SIZE_T)d->Pitch * d->Height;
@@ -86,6 +86,8 @@ NTSTATUS QcdxDisplayStart(QCDX_ADAPTER *a, PHYSICAL_ADDRESS fallbackFb, ULONG fa
     a->RefreshRate = 60u;
     a->ScanoutOffset = 0;
     a->ScanoutPitch = 0;
+    a->ScanoutSegment = 0;
+    a->ScanoutBytes = 0;
     a->ScanoutAddress = 0;
     a->ScanoutCpu = NULL;
     InterlockedExchange(&a->FlipPending, 0);
@@ -241,21 +243,61 @@ BOOLEAN QcdxNotifyVsync(PVOID context) {
     return a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
 }
 
+typedef struct {
+    QCDX_ADAPTER *Adapter;
+    ULONG Segment;
+    ULONGLONG Offset;
+    ULONG Pitch;
+    SIZE_T Bytes;
+    PUCHAR Cpu;
+} QCDX_SCANOUT_SNAPSHOT;
+
+static BOOLEAN SnapshotScanoutAtIrql(PVOID context) {
+    QCDX_SCANOUT_SNAPSHOT *s = context;
+    QCDX_ADAPTER *a = s->Adapter;
+    s->Segment = a->ScanoutSegment;
+    s->Offset = a->ScanoutOffset;
+    s->Pitch = a->ScanoutPitch;
+    s->Bytes = a->ScanoutBytes;
+    s->Cpu = a->ScanoutCpu;
+    return TRUE;
+}
+
 VOID QcdxDisplayPumpScanout(QCDX_ADAPTER *a, BOOLEAN tick) {
     if (!a || !a->DisplayActive || !a->Framebuffer) return;
     if ((tick || !a->VsyncEnabled) && InterlockedExchange(&a->FlipPending, 0)) {
         if (ExAcquireRundownProtection(&a->ScanoutAccess)) {
-            ULONGLONG offset = a->ScanoutOffset;
-            ULONG pitch = a->ScanoutPitch;
-            PUCHAR source = a->ScanoutCpu ? a->ScanoutCpu : (a->Memory.Segment.Cpu + (SIZE_T)offset);
-            if (source && pitch >= a->DisplayInfo.Width * 4u && offset <= A830_SEGMENT_BYTES &&
-                (ULONGLONG)pitch * a->DisplayInfo.Height <= A830_SEGMENT_BYTES - offset) {
-                for (ULONG y = 0; y < a->DisplayInfo.Height; y++) {
-                    RtlCopyMemory(a->Framebuffer + (SIZE_T)y * a->DisplayInfo.Pitch,
-                                  source + (SIZE_T)y * pitch,
-                                  (SIZE_T)a->DisplayInfo.Width * 4u);
+            QCDX_SCANOUT_SNAPSHOT snap = {0};
+            snap.Adapter = a;
+            BOOLEAN syncOk = FALSE;
+            if (!NT_SUCCESS(a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, SnapshotScanoutAtIrql, &snap, 0, &syncOk))) {
+                SnapshotScanoutAtIrql(&snap);
+            }
+            if (snap.Segment == 1u) {
+                PUCHAR source = snap.Cpu ? snap.Cpu : (a->Memory.Segment.Cpu + (SIZE_T)snap.Offset);
+                if (source && snap.Pitch >= a->DisplayInfo.Width * 4u && snap.Offset <= a->Memory.Segment.Size &&
+                    (ULONGLONG)snap.Pitch * a->DisplayInfo.Height <= a->Memory.Segment.Size - snap.Offset) {
+                    for (ULONG y = 0; y < a->DisplayInfo.Height; y++) {
+                        RtlCopyMemory(a->Framebuffer + (SIZE_T)y * a->DisplayInfo.Pitch,
+                                      source + (SIZE_T)y * snap.Pitch,
+                                      (SIZE_T)a->DisplayInfo.Width * 4u);
+                    }
+                    KeMemoryBarrier();
                 }
-                KeMemoryBarrier();
+            } else if (snap.Segment == 2u && snap.Pitch >= a->DisplayInfo.Width * 4u && snap.Bytes) {
+                PVOID map = NULL;
+                PMDL mdl = NULL;
+                if (NT_SUCCESS(QcdxMapSharedCpu(a, snap.Offset, snap.Bytes, &map, &mdl)) && map) {
+                    PUCHAR source = (PUCHAR)map;
+                    for (ULONG y = 0; y < a->DisplayInfo.Height; y++) {
+                        RtlCopyMemory(a->Framebuffer + (SIZE_T)y * a->DisplayInfo.Pitch,
+                                      source + (SIZE_T)y * snap.Pitch,
+                                      (SIZE_T)a->DisplayInfo.Width * 4u);
+                    }
+                    KeMemoryBarrier();
+                    MmUnmapLockedPages(map, mdl);
+                    IoFreeMdl(mdl);
+                }
             }
             ExReleaseRundownProtection(&a->ScanoutAccess);
         }
@@ -479,24 +521,69 @@ static NTSTATUS APIENTRY CommitVidPn(HANDLE adapter, const DXGKARG_COMMITVIDPN *
 static NTSTATUS APIENTRY SetVidPnSourceAddress(HANDLE adapter, const DXGKARG_SETVIDPNSOURCEADDRESS *p) {
     QCDX_ADAPTER *a = adapter;
     if (!a || !p || p->VidPnSourceId || !a->Framebuffer || !a->Memory.Segment.Cpu) {
+        if (a) QcdxTraceRecord(a, 0xF1u, p ? p->VidPnSourceId : 0xDEADu,
+                               p ? p->PrimarySegment : 0u, 1u, STATUS_INVALID_PARAMETER);
         return STATUS_INVALID_PARAMETER;
     }
     QCDX_ALLOCATION *alloc = p->hAllocation;
-    ULONG pitch = (a->DisplayInfo.Width * 4u + 255u) & ~255u;
-    if (alloc && alloc->Info.subresources[0].pitchBytes >= a->DisplayInfo.Width * 4u) {
-        pitch = alloc->Info.subresources[0].pitchBytes;
+    ULONG minPitch = a->DisplayInfo.Width * 4u;
+    ULONG maxPitch = minPitch * 4u;
+    ULONG pitch = (minPitch + 255u) & ~255u;
+    ULONG dataOffset = 0u;
+    if (alloc) {
+        /*
+         * Verified from official qcdxkm8480.sys sub_1406F3B00 (lines 271 & 312):
+         *   +0xEC (subresources[0].depth) is the actual row pitch in bytes!
+         *   +0xFC (subresources[0].pitchBytes) is plane/slice size in qcdx11arm64xum.
+         */
+        ULONG candPitch = alloc->Info.subresources[0].depth;
+        if (candPitch < minPitch || candPitch > maxPitch) {
+            candPitch = alloc->Info.subresources[0].pitchBytes;
+        }
+        if (candPitch >= minPitch && candPitch <= maxPitch) {
+            pitch = candPitch;
+        }
+        SIZE_T tmpBytes = (SIZE_T)pitch * a->DisplayInfo.Height;
+        ULONG candOff = alloc->Info.subresources[0].offsetBytes;
+        if (candOff && (ULONGLONG)candOff + tmpBytes <= alloc->AlignedSize) {
+            dataOffset = candOff;
+        }
     }
     SIZE_T bytes = (SIZE_T)pitch * a->DisplayInfo.Height;
     ULONGLONG offset = (ULONGLONG)p->PrimaryAddress.QuadPart;
-    if (offset >= QCDX_SEGMENT_ADDRESS) offset -= QCDX_SEGMENT_ADDRESS;
-    if (p->PrimarySegment != 1u || offset > A830_SEGMENT_BYTES || bytes > A830_SEGMENT_BYTES - offset) {
+    if (p->PrimarySegment == 1u) {
+        if (offset >= QCDX_SEGMENT_ADDRESS) offset -= QCDX_SEGMENT_ADDRESS;
+        if (offset > a->Memory.Segment.Size || (ULONGLONG)dataOffset + bytes > a->Memory.Segment.Size - offset) {
+            QcdxTraceRecord(a, 0xF1u, (p->PrimarySegment << 16) | (pitch & 0xFFFFu),
+                            (uint32_t)(offset & 0xFFFFFFFFULL), (uint32_t)a->Memory.Segment.Size,
+                            STATUS_INVALID_PARAMETER);
+            return STATUS_INVALID_PARAMETER;
+        }
+        a->ScanoutSegment = 1u;
+        a->ScanoutOffset = offset + dataOffset;
+        a->ScanoutBytes = bytes;
+        a->ScanoutCpu = a->Memory.Segment.Cpu + (SIZE_T)(offset + dataOffset);
+    } else if (p->PrimarySegment == 2u) {
+        if (offset >= QCDX_SHARED_ADDRESS) offset -= QCDX_SHARED_ADDRESS;
+        if (offset > a->Memory.Shared.Bytes || (ULONGLONG)dataOffset + bytes > a->Memory.Shared.Bytes - offset) {
+            QcdxTraceRecord(a, 0xF1u, (p->PrimarySegment << 16) | (pitch & 0xFFFFu),
+                            (uint32_t)(offset & 0xFFFFFFFFULL), dataOffset, STATUS_INVALID_PARAMETER);
+            return STATUS_INVALID_PARAMETER;
+        }
+        a->ScanoutSegment = 2u;
+        a->ScanoutOffset = offset + dataOffset;
+        a->ScanoutBytes = bytes;
+        a->ScanoutCpu = NULL;
+    } else {
+        QcdxTraceRecord(a, 0xF1u, (p->PrimarySegment << 16) | (pitch & 0xFFFFu),
+                        (uint32_t)(offset & 0xFFFFFFFFULL), 2u, STATUS_INVALID_PARAMETER);
         return STATUS_INVALID_PARAMETER;
     }
-    a->ScanoutOffset = offset;
     a->ScanoutPitch = pitch;
     a->ScanoutAddress = (ULONGLONG)p->PrimaryAddress.QuadPart;
-    a->ScanoutCpu = a->Memory.Segment.Cpu + (SIZE_T)offset;
     InterlockedExchange(&a->FlipPending, 1);
+    QcdxTraceRecord(a, 0xF1u, (p->PrimarySegment << 16) | (pitch & 0xFFFFu),
+                    (uint32_t)(offset & 0xFFFFFFFFULL), dataOffset, STATUS_SUCCESS);
     QcdxWakeWorker(a);
     return STATUS_SUCCESS;
 }
@@ -705,9 +792,16 @@ static NTSTATUS ResolvePresentSurface(QCDX_ADAPTER *a, const DXGK_ALLOCATIONLIST
         return STATUS_INVALID_PARAMETER;
     }
     ULONG bpp = alloc->Info.bpp ? alloc->Info.bpp : 4u;
-    ULONG w = alloc->Info.primaryWidth ? alloc->Info.primaryWidth : alloc->Info.subresources[0].width;
-    ULONG h = alloc->Info.primaryHeight ? alloc->Info.primaryHeight : alloc->Info.subresources[0].height;
-    ULONG pitch = alloc->Info.subresources[0].pitchBytes ? alloc->Info.subresources[0].pitchBytes : (w * bpp);
+    ULONG w = alloc->Info.subresources[0].width;
+    ULONG h = alloc->Info.subresources[0].height;
+    ULONG minPitch = w * bpp;
+    ULONG pitch = alloc->Info.subresources[0].depth;
+    if (pitch < minPitch || pitch > minPitch * 4u) {
+        pitch = alloc->Info.subresources[0].pitchBytes;
+    }
+    if (pitch < minPitch || pitch > minPitch * 4u) {
+        pitch = (minPitch + 255u) & ~255u;
+    }
     SIZE_T size = (SIZE_T)alloc->AlignedSize;
     if (!w || !h || (ULONG)rect->right > w || (ULONG)rect->bottom > h ||
         pitch < w * bpp || (SIZE_T)pitch * h > size) {
@@ -721,7 +815,7 @@ static NTSTATUS ResolvePresentSurface(QCDX_ADAPTER *a, const DXGK_ALLOCATIONLIST
     *sharedAddrOut = 0;
     if (info->SegmentId == 1u) {
         if (offset >= QCDX_SEGMENT_ADDRESS) offset -= QCDX_SEGMENT_ADDRESS;
-        if (offset > A830_SEGMENT_BYTES || size > A830_SEGMENT_BYTES - offset) return STATUS_INVALID_PARAMETER;
+        if (offset > a->Memory.Segment.Size || size > a->Memory.Segment.Size - offset) return STATUS_INVALID_PARAMETER;
         *mapOut = a->Memory.Segment.Cpu + (SIZE_T)offset;
         return STATUS_SUCCESS;
     }

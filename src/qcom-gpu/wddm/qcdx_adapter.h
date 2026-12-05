@@ -13,11 +13,14 @@
 #define QCDX_MAX_IBS 64u
 #define QCDX_DMA_BYTES 0x4000u
 
+#define QCDX_SEGMENT_BYTES   (128u * 1024u * 1024u)
 #define QCDX_SEGMENT_ADDRESS 0x70000000ULL
-#define QCDX_COMMAND_ADDRESS (QCDX_SEGMENT_ADDRESS + A830_SEGMENT_BYTES)
+#define QCDX_COMMAND_ADDRESS (QCDX_SEGMENT_ADDRESS + QCDX_SEGMENT_BYTES)
 #define QCDX_SHARED_ADDRESS  A830_SHARED_ADDRESS
 #define QCDX_USER_VA_BASE    0x100000000ULL
 #define QCDX_USER_VA_END     0x8000000000ULL /* 39-bit SMMUv2 VA */
+#define QCDX_GMEM_VA_BASE    0x04000000ULL   /* Matches gpu.c REG_A8XX_UCHE_CCHE_GC_GMEM_RANGE_MIN */
+#define QCDX_UCHE_TRAP_BASE  0x1FFFFFFFFF000ULL /* Matches gpu.c REG_A8XX_UCHE_TRAP_BASE */
 
 #define QCDX_MINIPORT_RESERVED_ADDR_BASE 0x40000000ULL
 #define QCDX_MINIPORT_RESERVED_ADDR_SIZE 0xC0000000ULL
@@ -46,6 +49,12 @@ typedef struct {
 typedef struct {
     GPU_BO Segment;
     GPU_BO Commands;
+    GPU_BO ZeroPage;
+    GPU_BO ZeroL0Table;
+    GPU_BO ZeroL1Table;
+    ULONGLONG ZeroPagePhys;
+    ULONGLONG ZeroL0Phys;
+    ULONGLONG ZeroL1Phys;
     QCDX_SHARED_MEMORY Shared;
 } QCDX_MEMORY;
 
@@ -57,7 +66,47 @@ struct QCDX_ALLOCATION {
     ULONG SegmentId;
     ULONG OutCpuMemFlags;
     D3DGPU_PHYSICAL_ADDRESS Resident;
+    DXGK_ALLOCATIONUSAGEHINT UsageHint;
 };
+
+static __inline D3DDDIFORMAT QcdxTranslatePixelFormat(uint32_t fmt) {
+    /*
+     * Match official qcdxkm8480.sys sub_14001C3B0 (DXGI_FORMAT / QCT -> D3DDDIFORMAT),
+     * plus passthrough for standard D3DDDIFMT values from QcdxStandardAllocation.
+     */
+    switch (fmt) {
+        case 87u: /* DXGI_FORMAT_B8G8R8A8_UNORM */
+        case 91u: /* DXGI_FORMAT_B8G8R8A8_UNORM_SRGB */
+        case D3DDDIFMT_A8R8G8B8:
+            return D3DDDIFMT_A8R8G8B8;
+        case 88u: /* DXGI_FORMAT_B8G8R8X8_UNORM */
+        case D3DDDIFMT_X8R8G8B8:
+            return D3DDDIFMT_X8R8G8B8;
+        case 28u: /* DXGI_FORMAT_R8G8B8A8_UNORM */
+        case 29u: /* DXGI_FORMAT_R8G8B8A8_UNORM_SRGB */
+            return D3DDDIFMT_A8B8G8R8;
+        case 24u: /* DXGI_FORMAT_R10G10B10A2_UNORM */
+            return D3DDDIFMT_A2B10G10R10;
+        case 10u: /* DXGI_FORMAT_R16G16B16A16_FLOAT */
+            return D3DDDIFMT_A16B16G16R16F;
+        case 85u: /* DXGI_FORMAT_B5G6R5_UNORM */
+            return D3DDDIFMT_R5G6B5;
+        case 86u: /* DXGI_FORMAT_B5G5R5A1_UNORM */
+            return D3DDDIFMT_A1R5G5B5;
+        case 45u: /* DXGI_FORMAT_D24_UNORM_S8_UINT */
+            return D3DDDIFMT_D24S8;
+        case 55u: /* DXGI_FORMAT_D16_UNORM */
+            return D3DDDIFMT_D16;
+        case 41u: /* DXGI_FORMAT_R32_FLOAT */
+            return D3DDDIFMT_R32F;
+        case 54u: /* DXGI_FORMAT_R16_FLOAT */
+            return D3DDDIFMT_R16F;
+        case 65u: /* DXGI_FORMAT_A8_UNORM */
+            return D3DDDIFMT_A8;
+        default:
+            return D3DDDIFMT_UNKNOWN;
+    }
+}
 
 struct QCDX_CONTEXT {
     QCDX_ADAPTER *Adapter;
@@ -82,6 +131,7 @@ typedef enum {
     QcdxDmaPresent = 6,
     QcdxDmaVirtualIbs = 7,
     QcdxDmaSignalFence = 8,
+    QcdxDmaFlushTlb = 9,
 } QCDX_DMA_OP;
 
 typedef struct {
@@ -136,7 +186,9 @@ struct QCDX_ADAPTER {
     ULONGLONG QpcFreqKhz;
     ULONG SystemMemSizeMb;
     ULONG ChipRevIdOverride;
+    ULONG ChipIdOverride;
     BOOLEAN EnableUnifiedDisplay;
+    volatile LONG UmdRegistrySynced;
     volatile LONG64 NextAllocHandle;
     CHAR RegistryPathAnsi[260];
 
@@ -151,6 +203,8 @@ struct QCDX_ADAPTER {
     ULONGLONG ScanoutOffset;
     ULONGLONG ScanoutAddress;
     ULONG ScanoutPitch;
+    ULONG ScanoutSegment;
+    SIZE_T ScanoutBytes;
     ULONG RefreshRate;
     PUCHAR ScanoutCpu;
     EX_RUNDOWN_REF ScanoutAccess;
@@ -162,6 +216,18 @@ struct QCDX_ADAPTER {
     volatile LONG TraceCtxCount;
     volatile LONG TraceSubmitCount;
     volatile LONG TraceFaultCount;
+    ULONG LastFaultFsr;
+    ULONG LastFaultRbbm;
+    ULONGLONG LastFaultFar;
+    ULONGLONG LastIbVa;
+    ULONGLONG LastIbRoot;
+    ULONG LastIbWords;
+    ULONG LastIbCount;
+    ULONG LastIbDwords[256];
+    ULONGLONG LastIb2Va;
+    ULONG LastIb2Words;
+    ULONG LastIb2Copied;
+    ULONG LastIb2Dwords[320];
     qct_dada_trace_entry_t TraceRing[QCT_DADA_TRACE_CAPACITY];
 
     HANDLE Thread;
@@ -190,6 +256,7 @@ struct QCDX_ADAPTER {
     volatile LONG LastUserFaultStatus;
     volatile LONG PreemptPending;
     volatile LONG SchedulerDpcPending;
+    volatile LONG PendingTlbFlush;
     volatile LONG Generation;
     volatile LONG CpuBarriers;
     volatile LONG LastTemperature;
@@ -220,8 +287,14 @@ static __forceinline VOID QcdxWakeWorker(QCDX_ADAPTER *a) {
 }
 
 static __forceinline BOOLEAN QcdxValidUserGpuVaRange(ULONGLONG address, ULONGLONG bytes) {
-    if (!bytes || address < QCDX_USER_VA_BASE || address >= QCDX_USER_VA_END) return FALSE;
-    return bytes <= (QCDX_USER_VA_END - address);
+    if (!bytes || address < 0x10000ULL || address >= QCDX_USER_VA_END) return FALSE;
+    if (bytes > (QCDX_USER_VA_END - address)) return FALSE;
+    ULONGLONG end = address + bytes;
+    const ULONGLONG gmemEnd = QCDX_GMEM_VA_BASE + (ULONGLONG)QCT_GMEM_SIZE_ADRENO_830;
+    if (address < gmemEnd && end > QCDX_GMEM_VA_BASE) return FALSE;
+    const ULONGLONG rsvEnd = QCDX_MINIPORT_RESERVED_ADDR_BASE + QCDX_MINIPORT_RESERVED_ADDR_SIZE;
+    if (address < rsvEnd && end > QCDX_MINIPORT_RESERVED_ADDR_BASE) return FALSE;
+    return TRUE;
 }
 
 static __forceinline uint32_t QcdxCrc32Dwords(const void *data, size_t dwordCount, uint32_t seed) {
@@ -294,6 +367,7 @@ BOOLEAN QcdxInterruptComplete(PVOID context);
 VOID QcdxFreezeFences(QCDX_ADAPTER *adapter, ULONG boundaries[QCDX_NODE_COUNT]);
 QCDX_JOB *QcdxTakePending(QCDX_ADAPTER *adapter);
 VOID QcdxWorker(PVOID context);
+VOID QcdxWaitGpuIdleForUnmap(QCDX_ADAPTER *adapter);
 NTSTATUS APIENTRY QcdxRender(HANDLE context, DXGKARG_RENDER *args);
 NTSTATUS APIENTRY QcdxPatch(HANDLE adapter, const DXGKARG_PATCH *args);
 NTSTATUS APIENTRY QcdxSubmitCommand(HANDLE adapter, const DXGKARG_SUBMITCOMMAND *args);

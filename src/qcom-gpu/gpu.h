@@ -16,6 +16,9 @@ typedef struct {
     PUCHAR Registers,Gcc,Rsc,Db,Thermal;
     GPU_VM Vm[2];
     GPU_BO Cache,Dummy,Debug,Log,Hfi,Sqe,Aqe,Ring,Memory,Prr;
+#ifdef QCDX_KM_8750
+    GPU_BO CtxSave;
+#endif
     KEVENT Event;
     GPU_SYNCHRONIZE Synchronize;
     PVOID Host;
@@ -33,6 +36,9 @@ typedef struct {
     ULONGLONG LastContextCookie;
     ULONGLONG LastRoot;
     ULONGLONG LastSubmitTime,PendingSince,PendingCompleted,RaisedAt;
+#ifdef QCDX_KM_8750
+    ULONG KgslRegFix;
+#endif
 } GPU;
 VOID GpuInitialize(GPU *gpu,GPU_SYNCHRONIZE synchronize,PVOID host);
 NTSTATUS GpuBind(GPU *gpu,PHYSICAL_ADDRESS registers,ULONG length);

@@ -1,7 +1,11 @@
 #pragma once
 #include "uapi.h"
 #define GPU_CONTEXT_PREAMBLE_MAX_WORDS 11u
+#ifdef QCDX_KM_8750
+#define GPU_PAGETABLE_PREAMBLE_MAX_WORDS 37u
+#else
 #define GPU_PAGETABLE_PREAMBLE_MAX_WORDS 35u
+#endif
 static inline GPU_U32 GpuContextPacket(GPU_U32 operation,GPU_U32 words) {
     GPU_U32 a=operation,b=words;a^=a>>4;a^=a>>2;a^=a>>1;b^=b>>8;b^=b>>4;b^=b>>2;b^=b>>1;
     return 0x70000000u|(operation<<16)|words|((~a&1)<<23)|((~b&1)<<15);
@@ -38,5 +42,8 @@ static inline unsigned GpuBuildPageTablePreamble(GPU_U32 *out,unsigned capacity,
     out[at++]=GpuContextPacket(0x17,1);out[at++]=0x80000001u;
     out[at++]=GpuContextPacket(0x46,1);out[at++]=0x33; /* A7xx/A8xx UCHE invalidate */
     out[at++]=GpuContextPacket(0x3c,6);out[at++]=3;out[at++]=0x19f;out[at++]=0;out[at++]=1;out[at++]=1;out[at++]=0;
+#ifdef QCDX_KM_8750
+    out[at++]=GpuContextPacket(0x17,1);out[at++]=0x80000003u; /* Restore SYNC_THREADS | BOTH (qcdxkm8480 0x140043bc8) */
+#endif
     return at;
 }

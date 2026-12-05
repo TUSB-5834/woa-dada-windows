@@ -198,8 +198,8 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
         d->Flags.PopulatedFromSystemMemory = 1;
         d->BaseAddress.QuadPart = QCDX_SEGMENT_ADDRESS;
         d->CpuTranslatedAddress.QuadPart = a->Memory.Segment.Physical;
-        d->Size = A830_SEGMENT_BYTES;
-        d->CommitLimit = A830_SEGMENT_BYTES;
+        d->Size = a->Memory.Segment.Size;
+        d->CommitLimit = a->Memory.Segment.Size;
 
         DXGK_SEGMENTDESCRIPTOR4 *aperture = (PVOID)((PUCHAR)s->pSegmentDescriptor + s->SegmentDescriptorStride);
         RtlZeroMemory(aperture, sizeof(*aperture));
@@ -238,17 +238,45 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
         p->abiMajor = QCT_ABI_MAJOR;
         p->abiMinor = QCT_ABI_MINOR;
 
+        /*
+         * Official public Qualcomm qcdx8480 UMDs (qcdx11arm64xum.dll / qcdx12arm64xum.dll)
+         * omit 0x70D500 from their qcgpuarm64xcompilercore.DLL QCC_ASICID switch table,
+         * causing DX11/DX12 shader compilation to fail if chipId == 0x70D500.
+         * Pairing chipId = 0x70D600 (QCT_CHIP_ID_ADRENO_8440) with chipRevId = 0xD5000014
+         * (Adreno 830 R1) enables native A8x shader compilation while keeping all Adreno 830
+         * hardware UBWC / GMEM / A2D paths intact (verified live on DX11 2D/3D, DWM, Vulkan).
+         */
+        ULONG chipRevId = a->ChipRevIdOverride ? a->ChipRevIdOverride : QCT_REVID_ADRENO_830_R1;
+        ULONG chipId = a->ChipIdOverride ? a->ChipIdOverride : QCT_CHIP_ID_ADRENO_8440;
+        if (!a->ChipIdOverride) {
+            if ((chipRevId >> 24) == 0xD7u) {
+                chipId = QCT_CHIP_ID_ADRENO_8480;
+            }
+        }
         p->engines[0].chipFamily = QCT_CHIP_FAMILY_A8X;
-        p->engines[0].chipId = QCT_CHIP_ID_ADRENO_830;
-        p->engines[0].chipRevId = a->ChipRevIdOverride ? a->ChipRevIdOverride : QCT_REVID_ADRENO_830_R1;
+        p->engines[0].chipId = chipId;
+        p->engines[0].chipRevId = chipRevId;
         p->engines[0].engineFlags = 0; /* SubmitCommandVirtual path (no HwQueue scheduling) */
 
         p->adapterStructVersion = QCT_ADAPTER_STRUCT_VERSION;
         p->gmemSizeBytes = QCT_GMEM_SIZE_ADRENO_830;
         p->systemMemSizeMb = a->SystemMemSizeMb ? a->SystemMemSizeMb : 12288u;
         p->activeEngineMask = 1u;
-        p->chipRevLow = (uint16_t)(QCT_GSL_CHIP_ID_ADRENO_830 & 0xFFFFu);
-        p->displayCaps = a->DisplayActive ? 1u : 0u;
+        /*
+         * libgsluser_qcom.dll (0x1802b69b8) loads UMDRIVERPRIVATE+0x19C via 16-bit `ldrh`,
+         * which truncates 32-bit A8xx SQE ucode version 0x01500081 below qcvkarm64xum.dll's
+         * 32-bit threshold 0x01500052 (0x180429240) if non-zero! Keep +0x19C/+0x19E = 0 in KMD
+         * (which passes 0x18042923c `cbz w1` even without proxy), while gsl_proxy's
+         * gsl_device_getinfo_ext populates the full 32-bit 0x01500081 in pfp_ucode_ver (+0x38).
+         */
+        p->sqeUcodeVer = 0u;
+        p->meUcodeVer = 0u;
+        /*
+         * displayCaps bit 0 (+0x318) advertises DPU UBWC/Macrotile primary scanout support
+         * to Qualcomm UMDs (qcdx11arm64xum.dll 0x1800fbfe8). Our UEFI GOP framebuffer is
+         * strictly linear, so keep displayCaps = 0 to force linear primary scanout surfaces.
+         */
+        p->displayCaps = 0u;
 
         p->cuSimdInfo = 0x00001803u;
         p->gmemFlags = 0x11u;
@@ -261,13 +289,35 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
         p->alwaysOnTimerKhz = (uint32_t)(a->AlwaysOnKhz ? a->AlwaysOnKhz : 19200u);
         p->ucodeVersionCaps = 1u;
 
+        /*
+         * Official qcdxkm8480.sys (sub_140757E70 / sub_140758A00 / sub_140736BC0):
+         *   +0x3B0..+0x3B7 (gpuVaApertureInfoLo/Hi) = UcheTrapBase (0x1FFFFFFFFF000ULL)
+         *   +0x3B8..+0x3BF (gpuVaRangeSize)         = GmemVirtualAddress (0x04000000ULL)
+         * Both MUST match gpu.c Core() hardware register programming so A830 3D GMEM
+         * rendering (qcdx11 / qcdx12 / qcvk) hits on-chip GMEM instead of faulting.
+         */
         p->gpuVaBase = QCDX_USER_VA_BASE;
-        p->gpuVaApertureInfoLo = 0u;
-        p->gpuVaApertureInfoHi = 0u;
-        p->gpuVaRangeSize = QCDX_USER_VA_END - QCDX_USER_VA_BASE;
+        p->gpuVaApertureInfoLo = (uint32_t)(QCDX_UCHE_TRAP_BASE & 0xFFFFFFFFULL);
+        p->gpuVaApertureInfoHi = (uint32_t)(QCDX_UCHE_TRAP_BASE >> 32);
+        p->gpuVaRangeSize = QCDX_GMEM_VA_BASE;
 
-        p->gpuVaMode = QCT_GPUVA_MODE_39BIT_DEFAULT; /* 39-bit SMMUv2 mode matching GPUMMUCAPS */
-        p->hwFeatureBits = QCT_HW_FEATURE_BIT2;
+        /*
+         * On Windows 11 ARM64, user CPU VA space is 47-bit while Adreno 830 SMMUv2 GPU VA
+         * space is 39-bit (512 GiB). If gpuVaMode <= 47 (e.g. 0), qcdx12arm64xum.dll
+         * (0x18002b3d0 / 0x180113184) enables 1:1 SVM and loops calling VirtualAlloc2()
+         * trying to map >39-bit CPU VAs via MapGpuVirtualAddressCb, leaking millions of VADs.
+         * Reporting QCT_GPUVA_MODE_NON_SVM_39BIT (49, >48) cleanly disables DX12 SVM and
+         * leaves [MinimumAddress, MaximumAddress] = [0, 0] so VidMm assigns valid 39-bit GPU VAs,
+         * while libgsluser.dll (0x1802b5cc4 / 0x1802b5e48) also skips unnecessary VirtualAlloc.
+         */
+        p->gpuVaMode = QCT_GPUVA_MODE_NON_SVM_39BIT;
+        /*
+         * Adreno 830 SMMUv2 has 39-bit GPU virtual addressing (VirtualAddressBitCount = 39),
+         * whereas D3D12Core.dll enforces >= 40-bit GPU VA for Feature Level 12_2+.
+         * Keeping QCT_HW_FEATURE_BIT2 cleared instructs qcdx12arm64xum.dll (0x1800b7c6c)
+         * to advertise Feature Level 12_1 (3DPIPELINELEVEL_12_1), which is 100% valid on 39-bit SMMUv2.
+         */
+        p->hwFeatureBits = 0u;
         p->smmuCaps = 1u;
         p->preemptionCaps = 1u;
 
@@ -344,7 +394,7 @@ NTSTATUS APIENTRY QcdxStandardAllocation(HANDLE adapter, DXGKARG_GETSTANDARDALLO
         height = s->Height;
         format = D3DDDIFMT_X8R8G8B8;
         pitchOut = &s->Pitch;
-        info.allocFlags = QCT_ALLOC_FLAG_TILED_OR_STAGING;
+        info.allocFlags = 0u;
         info.cpuMemFlags = QCT_CPUMEM_FLAG_CPU_VISIBLE | QCT_CPUMEM_FLAG_CPU_CACHED | QCT_CPUMEM_FLAG_GPUVA_RESIDENT;
     } else if (p->StandardAllocationType == D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE && p->pCreateShadowSurfaceData) {
         D3DKMDT_SHADOWSURFACEDATA *s = p->pCreateShadowSurfaceData;
@@ -352,7 +402,7 @@ NTSTATUS APIENTRY QcdxStandardAllocation(HANDLE adapter, DXGKARG_GETSTANDARDALLO
         height = s->Height;
         format = s->Format;
         pitchOut = &s->Pitch;
-        info.allocFlags = QCT_ALLOC_FLAG_TILED_OR_STAGING;
+        info.allocFlags = 0u;
         info.cpuMemFlags = QCT_CPUMEM_FLAG_CPU_VISIBLE | QCT_CPUMEM_FLAG_CPU_CACHED | QCT_CPUMEM_FLAG_GPUVA_RESIDENT;
     } else if (p->StandardAllocationType == D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE && p->pCreateSharedPrimarySurfaceData) {
         D3DKMDT_SHAREDPRIMARYSURFACEDATA *s = p->pCreateSharedPrimarySurfaceData;
@@ -361,7 +411,7 @@ NTSTATUS APIENTRY QcdxStandardAllocation(HANDLE adapter, DXGKARG_GETSTANDARDALLO
         height = s->Height;
         format = s->Format;
         info.flags0 = 1u;
-        info.allocFlags = (1u << 17); /* Primary scanout surface (Segment 1) */
+        info.allocFlags = 1u; /* Primary scanout surface (Segment 1) */
         info.vidPnSourceOrDepth = s->VidPnSourceId;
         info.cpuMemFlags = QCT_CPUMEM_FLAG_GPUVA_RESIDENT | QCT_CPUMEM_FLAG_SHAREABLE;
     } else {
@@ -390,17 +440,22 @@ NTSTATUS APIENTRY QcdxStandardAllocation(HANDLE adapter, DXGKARG_GETSTANDARDALLO
     info.resourceType = resType;
     info.format = (uint32_t)format;
     info.bpp = bpp;
-    info.primaryWidth = width;
-    info.primaryHeight = height;
+    ULONG refreshHz = 60u;
+    if (adapter) {
+        QCDX_ADAPTER *a = adapter;
+        if (a->RefreshRate) refreshHz = a->RefreshRate;
+    }
+    info.primaryWidth = refreshHz;  /* +0x4C: RefreshRate.Numerator */
+    info.primaryHeight = 1u;        /* +0x50: RefreshRate.Denominator */
     info.mipLevels = 1;
     info.arraySize = 1;
     info.sampleCount = 1;
     info.subresources[0].width = width;
     info.subresources[0].height = height;
-    info.subresources[0].depth = 1;
+    info.subresources[0].depth = pitch; /* +0xEC: actual row pitch in bytes in qcdxkm8480 */
     info.subresources[0].alignedWidth = width;
     info.subresources[0].alignedHeight = height;
-    info.subresources[0].sliceOrPlaneCount = 1;
+    info.subresources[0].sliceOrPlaneCount = (uint32_t)alignedSize;
     info.subresources[0].pitchBytes = pitch;
     info.subresources[0].slicePitchBytes = (uint32_t)alignedSize;
 

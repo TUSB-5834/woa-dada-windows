@@ -85,6 +85,7 @@ enum qct_chip_family {
 #define QCT_GPUVA_MODE_SKIP_RESERVE         2u  /* libgsluser skips VirtualAlloc, vaMin=0x160000000, vaMax=lpMaxAppAddr */
 #define QCT_GPUVA_MODE_47BIT                47u /* libgsluser forces VirtualAlloc(0x7FFF00000000) & vaMax=0x7FFEFFFFFFFF */
 #define QCT_GPUVA_MODE_48BIT                48u /* libgsluser uses [0x800000000000, 0xFFFEFFFFFFFF] */
+#define QCT_GPUVA_MODE_NON_SVM_39BIT        49u /* >48 disables DX12 SVM VirtualAlloc2 (0x18002b3d0) & leaves [vaMin,vaMax]=0 for 39-bit SMMUv2 */
 
 /* Engine Flags (qct_umdriverprivate_engine_t.engineFlags) */
 #define QCT_ENGINE_FLAG_HW_SCHEDULING       (1u << 0)
@@ -138,8 +139,8 @@ typedef struct qct_umdriverprivate {
     uint32_t gmemSizeBytes;             /* +0x190: e.g. 0xC00000 (12 MiB) */
     uint32_t systemMemSizeMb;           /* +0x194 */
     uint32_t activeEngineMask;          /* +0x198 */
-    uint16_t chipRevLow;                /* +0x19C */
-    uint16_t reserved_19e;              /* +0x19E */
+    uint16_t sqeUcodeVer;               /* +0x19C: SQE/PFP ucode ver -> gsl_devinfo_ext+0x38 */
+    uint16_t meUcodeVer;                /* +0x19E: ME ucode ver -> gsl_devinfo_ext+0x34 */
     uint8_t  videoAdapterInfo[372];     /* +0x1A0..+0x313 */
     uint32_t videoTrailingZero;         /* +0x314 */
     uint32_t displayCaps;               /* +0x318 */
@@ -197,7 +198,8 @@ QCT_STATIC_ASSERT(offsetof(qct_umdriverprivate_t, adapterStructVersion) == 0x18C
 QCT_STATIC_ASSERT(offsetof(qct_umdriverprivate_t, gmemSizeBytes) == 0x190, "umdpriv.gmemSizeBytes");
 QCT_STATIC_ASSERT(offsetof(qct_umdriverprivate_t, systemMemSizeMb) == 0x194, "umdpriv.systemMemSizeMb");
 QCT_STATIC_ASSERT(offsetof(qct_umdriverprivate_t, activeEngineMask) == 0x198, "umdpriv.activeEngineMask");
-QCT_STATIC_ASSERT(offsetof(qct_umdriverprivate_t, chipRevLow) == 0x19C, "umdpriv.chipRevLow");
+QCT_STATIC_ASSERT(offsetof(qct_umdriverprivate_t, sqeUcodeVer) == 0x19C, "umdpriv.sqeUcodeVer");
+QCT_STATIC_ASSERT(offsetof(qct_umdriverprivate_t, meUcodeVer) == 0x19E, "umdpriv.meUcodeVer");
 QCT_STATIC_ASSERT(offsetof(qct_umdriverprivate_t, videoAdapterInfo) == 0x1A0, "umdpriv.videoAdapterInfo");
 QCT_STATIC_ASSERT(offsetof(qct_umdriverprivate_t, videoTrailingZero) == 0x314, "umdpriv.videoTrailingZero");
 QCT_STATIC_ASSERT(offsetof(qct_umdriverprivate_t, displayCaps) == 0x318, "umdpriv.displayCaps");

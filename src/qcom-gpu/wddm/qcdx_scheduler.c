@@ -85,8 +85,13 @@ static NTSTATUS ParsePrivDataSubmit(const QCDX_CONTEXT *ctx, const uint8_t *buf,
                             words = ent->numDwordsOrPacked;
                             ibVa = baseVa;
                         }
-                        if (!words || words > 0xFFFFFu || (ibVa & 3ULL) ||
+                        if (!words) {
+                            continue;
+                        }
+                        if (words > 0xFFFFFu || (ibVa & 3ULL) ||
                             !QcdxValidUserGpuVaRange(ibVa, (ULONGLONG)words * 4ULL)) {
+                            dma->Ibs[0].Address = ibVa;
+                            dma->Ibs[0].Words = words;
                             return STATUS_INVALID_USER_BUFFER;
                         }
                         dma->Ibs[dma->IbCount].Address = ibVa;
@@ -111,9 +116,6 @@ static NTSTATUS ParsePrivDataSubmit(const QCDX_CONTEXT *ctx, const uint8_t *buf,
                     }
                 } else if (iblk->blockId == QCT_A8X_BLOCK_TLB_FLUSH) {
                     if (iblk->blockSize < QCT_A8X_TLB_FLUSH_BLOCK_SIZE) {
-                        return STATUS_INVALID_PARAMETER;
-                    }
-                    if (ctx->UmdApiType != QCT_A8X_TLB_FLUSH_ALLOWED_API) {
                         return STATUS_INVALID_PARAMETER;
                     }
                     dma->FlushTlb = TRUE;
@@ -268,14 +270,9 @@ QCDX_JOB *QcdxTakePending(QCDX_ADAPTER *a) {
 
 static NTSTATUS IssueHardwareJob(QCDX_ADAPTER *a, QCDX_JOB *job) {
     if (a->IrqWrite - a->IrqRead >= RTL_NUMBER_OF(a->IrqRecords)) return STATUS_DEVICE_BUSY;
-    if (job->Dma.FlushTlb) {
-        NTSTATUS flushStatus = GpuFlushMappings(&a->Hardware, 0);
-        if (!NT_SUCCESS(flushStatus)) return flushStatus;
-    }
     /*
-     * Note: GpuSubmitRootBatch currently emits CP_INDIRECT_BUFFER packets only;
-     * dma->HasTimestampVa / dma->TimestampGpuVa is preserved on QCDX_DMA/QCDX_JOB
-     * for pre/post CP_REG_TO_MEM emission during runtime bring-up without modifying gpu.c.
+     * Note: FlushTlb (GpuFlushMappings) must run at PASSIVE_LEVEL before QueueLock
+     * is acquired in QcdxWorker; GpuSubmitRootBatch runs safely at DISPATCH_LEVEL.
      */
     NTSTATUS status = GpuSubmitRootBatch(&a->Hardware, job->Dma.Ibs, job->Dma.IbCount,
                                          job->Dma.RootPhysical, (ULONGLONG)job->Dma.Context);
@@ -315,7 +312,43 @@ static NTSTATUS ExecuteCpuJob(QCDX_ADAPTER *a, QCDX_DMA *dma) {
         KeMemoryBarrier();
         return STATUS_SUCCESS;
     }
+    if (dma->Operation == QcdxDmaFlushTlb) {
+        return GpuFlushMappings(&a->Hardware, 0);
+    }
     return STATUS_INVALID_PARAMETER;
+}
+
+VOID QcdxWaitGpuIdleForUnmap(QCDX_ADAPTER *a) {
+    if (!a || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    ULONGLONG deadline = KeQueryInterruptTime() + 2500000ULL; /* 250 ms safety cap */
+    while (KeQueryInterruptTime() < deadline) {
+        if (a->Stopping || a->Failed || !a->Hardware.Online) break;
+        BOOLEAN busy = FALSE;
+        KIRQL old;
+        KeAcquireSpinLock(&a->QueueLock, &old);
+        for (PLIST_ENTRY e = a->Pending.Flink; e != &a->Pending; e = e->Flink) {
+            QCDX_JOB *j = CONTAINING_RECORD(e, QCDX_JOB, Entry);
+            if (IsHardwareJob(&j->Dma)) {
+                busy = TRUE;
+                break;
+            }
+        }
+        if (!busy && !IsListEmpty(&a->Inflight)) busy = TRUE;
+        KeReleaseSpinLock(&a->QueueLock, old);
+
+        if (!busy && a->Hardware.Memory.Cpu) {
+            KeMemoryBarrier();
+            if (*(volatile ULONGLONG *)a->Hardware.Memory.Cpu < a->Hardware.Submitted) {
+                busy = TRUE;
+            }
+        }
+        if (!busy) break;
+
+        KeSetEvent(&a->Wake, IO_NO_INCREMENT, FALSE);
+        LARGE_INTEGER delay;
+        delay.QuadPart = -2000; /* 200 us or wake immediately on GPU IRQ */
+        KeWaitForSingleObject(&a->Hardware.Event, Executive, KernelMode, FALSE, &delay);
+    }
 }
 
 static PLARGE_INTEGER WorkerTimeout(QCDX_ADAPTER *a, ULONGLONG now, ULONGLONG nextVsync, PLARGE_INTEGER timeout) {
@@ -329,6 +362,9 @@ static PLARGE_INTEGER WorkerTimeout(QCDX_ADAPTER *a, ULONGLONG now, ULONGLONG ne
     }
     ULONGLONG wait100ns = 0;
     if (pending) wait100ns = 100000ULL; /* 10 ms fallback poll */
+    if (!a->Stopping && !a->Failed && a->Hardware.Online && a->Hardware.PerfIndex > 1u) {
+        if (!wait100ns || 200000ULL < wait100ns) wait100ns = 200000ULL; /* 20 ms DCVS step-down poll */
+    }
     if (a->DisplayActive && a->VsyncEnabled && !a->Stopping) {
         ULONGLONG toVsync = (nextVsync > now) ? (nextVsync - now) : 10000ULL;
         if (!wait100ns || toVsync < wait100ns) wait100ns = toVsync;
@@ -356,13 +392,15 @@ VOID QcdxWorker(PVOID context) {
         if (a->Stopping) break;
 
         LONG64 fault = InterlockedExchange64(&a->FaultFence, 0);
-        if (fault) {
-            LONG faultCode = a->Failed ? InterlockedCompareExchange(&a->Failed, 0, 0)
-                                       : InterlockedExchange(&a->LastUserFaultStatus, 0);
+        if (fault && a->Failed) {
+            LONG faultCode = InterlockedCompareExchange(&a->Failed, 0, 0);
             RtlZeroMemory(&a->Notify, sizeof(a->Notify));
             a->Notify.InterruptType = DXGK_INTERRUPT_DMA_PAGE_FAULTED;
             a->Notify.DmaPageFaulted.FaultedFenceId = (ULONG)fault;
             a->Notify.DmaPageFaulted.NodeOrdinal = (ULONG)((ULONGLONG)fault >> 32);
+            a->Notify.DmaPageFaulted.FaultedPrimitiveAPISequenceNumber = MAXULONGLONG;
+            a->Notify.DmaPageFaulted.FaultedPipelineStage = DXGK_RENDER_PIPELINE_STAGE_UNKNOWN;
+            a->Notify.DmaPageFaulted.FaultedBindTableEntry = MAXULONG;
             a->Notify.DmaPageFaulted.PageFaultFlags = DXGK_PAGE_FAULT_ENGINE_RESET_REQUIRED;
             a->Notify.DmaPageFaulted.FaultErrorCode.IsDeviceSpecificCode = 1;
             a->Notify.DmaPageFaulted.FaultErrorCode.DeviceSpecificCode = (ULONG)faultCode & 0x7FFFFFFFu;
@@ -374,6 +412,10 @@ VOID QcdxWorker(PVOID context) {
             BOOLEAN tick = (a->VsyncEnabled != 0) && (now >= nextVsync);
             if (tick) nextVsync = now + vsyncPeriod;
             QcdxDisplayPumpScanout(a, tick);
+        }
+
+        if (a->Hardware.Online && !a->Failed && !a->Stopping) {
+            GpuGovern(&a->Hardware);
         }
 
         InterlockedExchange(&a->WorkerBusy, 1);
@@ -406,15 +448,29 @@ VOID QcdxWorker(PVOID context) {
             }
 
             BOOLEAN gpuBusy = !IsListEmpty(&a->Inflight);
-            if (gpuBusy && !IsHardwareJob(&job->Dma)) {
+            if (gpuBusy && (!IsHardwareJob(&job->Dma) ||
+                            (job->Dma.Operation == QcdxDmaVirtualIbs &&
+                             job->Dma.RootPhysical != a->LastIbRoot))) {
                 ExInterlockedInsertHeadList(&a->Pending, entry, &a->QueueLock);
                 break;
             }
 
             if (job->Dma.Operation == QcdxDmaVirtualIbs) {
-                NTSTATUS copyStatus = QcdxCopyKernelMappings(a, job->Dma.RootPhysical);
-                NTSTATUS issued = NT_SUCCESS(copyStatus) ? STATUS_SUCCESS : copyStatus;
+                ULONG failStage = 1u;
+                NTSTATUS issued = QcdxCopyKernelMappings(a, job->Dma.RootPhysical);
+                if (NT_SUCCESS(issued) &&
+                    (job->Dma.FlushTlb || InterlockedExchange(&a->PendingTlbFlush, 0) != 0)) {
+                    failStage = 2u;
+                    issued = GpuFlushMappings(&a->Hardware, 0);
+                }
+                if (NT_SUCCESS(issued) && job->Dma.IbCount) {
+                    a->LastIbVa = job->Dma.Ibs[0].Address;
+                    a->LastIbRoot = job->Dma.RootPhysical;
+                    a->LastIbWords = job->Dma.Ibs[0].Words;
+                    a->LastIbCount = job->Dma.IbCount;
+                }
                 if (NT_SUCCESS(issued)) {
+                    failStage = 3u;
                     KIRQL old;
                     KeAcquireSpinLock(&a->QueueLock, &old);
                     issued = IssueHardwareJob(a, job);
@@ -428,6 +484,8 @@ VOID QcdxWorker(PVOID context) {
                         continue;
                     }
                 }
+                InterlockedIncrement(&a->TraceFaultCount);
+                QcdxTraceRecord(a, 0xF2u, failStage, job->Node, job->Fence, issued);
                 InterlockedExchange(&a->Failed, issued);
                 RtlZeroMemory(&a->Notify, sizeof(a->Notify));
                 a->Notify.InterruptType = DXGK_INTERRUPT_DMA_PAGE_FAULTED;
@@ -447,6 +505,8 @@ VOID QcdxWorker(PVOID context) {
 
             NTSTATUS status = ExecuteCpuJob(a, &job->Dma);
             if (!NT_SUCCESS(status)) {
+                InterlockedIncrement(&a->TraceFaultCount);
+                QcdxTraceRecord(a, 0xF2u, 4u | (job->Dma.Operation << 8), job->Node, job->Fence, status);
                 InterlockedExchange(&a->Failed, status);
                 RtlZeroMemory(&a->Notify, sizeof(a->Notify));
                 a->Notify.InterruptType = DXGK_INTERRUPT_DMA_PAGE_FAULTED;
@@ -464,12 +524,14 @@ VOID QcdxWorker(PVOID context) {
                 break;
             }
 
-            QcdxPublishFence(&a->Completed[job->Node], job->Fence);
-            RtlZeroMemory(&a->Notify, sizeof(a->Notify));
-            a->Notify.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
-            a->Notify.DmaCompleted.SubmissionFenceId = job->Fence;
-            a->Notify.DmaCompleted.NodeOrdinal = job->Node;
-            SignalDxgk(a);
+            if (job->Fence) {
+                QcdxPublishFence(&a->Completed[job->Node], job->Fence);
+                RtlZeroMemory(&a->Notify, sizeof(a->Notify));
+                a->Notify.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
+                a->Notify.DmaCompleted.SubmissionFenceId = job->Fence;
+                a->Notify.DmaCompleted.NodeOrdinal = job->Node;
+                SignalDxgk(a);
+            }
             QcdxFinishJob(job, TRUE);
             QcdxRecycleJob(a, job);
             if (a->Stopping || a->Failed) break;
@@ -533,14 +595,27 @@ NTSTATUS APIENTRY QcdxSubmitCommand(HANDLE adapter, const DXGKARG_SUBMITCOMMAND 
 
     /* Never return failing NTSTATUS from SubmitCommand (VidSch bugcheck 0x119). */
     NTSTATUS status = STATUS_INVALID_PARAMETER;
-    if (p->EngineOrdinal || node >= QCDX_NODE_COUNT || p->DmaBufferPrivateDataSubmissionStartOffset ||
-        p->DmaBufferPrivateDataSubmissionEndOffset != sizeof(QCDX_DMA) ||
-        p->DmaBufferPrivateDataSize < sizeof(QCDX_DMA) || !p->pDmaBufferPrivateData) {
+    if (p->EngineOrdinal || node >= QCDX_NODE_COUNT) {
+        goto fail;
+    }
+    UINT startOff = p->DmaBufferPrivateDataSubmissionStartOffset;
+    UINT endOff = p->DmaBufferPrivateDataSubmissionEndOffset;
+    if (endOff == startOff) {
+        QCDX_DMA nop = {0};
+        nop.Operation = QcdxDmaNop;
+        status = EnqueueJob(a, node, p->SubmissionFenceId, &nop);
+        if (NT_SUCCESS(status)) return STATUS_SUCCESS;
+        goto fail;
+    }
+    if (endOff < startOff || endOff > p->DmaBufferPrivateDataSize || !p->pDmaBufferPrivateData ||
+        (startOff % sizeof(QCDX_DMA)) != 0 || ((endOff - startOff) % sizeof(QCDX_DMA)) != 0) {
         goto fail;
     }
 
+    ULONG count = (ULONG)((endOff - startOff) / sizeof(QCDX_DMA));
+    QCDX_DMA *slice = (QCDX_DMA *)((PUCHAR)p->pDmaBufferPrivateData + startOff);
     if (p->Flags.NullRendering) {
-        QcdxReleaseMappings((QCDX_DMA *)p->pDmaBufferPrivateData);
+        for (ULONG i = 0; i < count; i++) QcdxReleaseMappings(&slice[i]);
         QCDX_DMA nop = {0};
         nop.Operation = QcdxDmaNop;
         status = EnqueueJob(a, node, p->SubmissionFenceId, &nop);
@@ -548,17 +623,25 @@ NTSTATUS APIENTRY QcdxSubmitCommand(HANDLE adapter, const DXGKARG_SUBMITCOMMAND 
         goto fail;
     }
 
-    const QCDX_DMA *src = (const QCDX_DMA *)p->pDmaBufferPrivateData;
-    status = EnqueueJob(a, node, p->SubmissionFenceId, src);
-    if (NT_SUCCESS(status)) return STATUS_SUCCESS;
-
-    QcdxReleaseMappings((QCDX_DMA *)p->pDmaBufferPrivateData);
-fail:
-    if (node < QCDX_NODE_COUNT) {
-        InterlockedExchange64(&a->FaultFence, ((LONG64)node << 32) | p->SubmissionFenceId);
+    for (ULONG i = 0; i < count; i++) {
+        ULONG fence = (i + 1u == count) ? p->SubmissionFenceId : 0u;
+        status = EnqueueJob(a, node, fence, &slice[i]);
+        if (!NT_SUCCESS(status)) {
+            for (ULONG j = i; j < count; j++) QcdxReleaseMappings(&slice[j]);
+            goto fail;
+        }
     }
-    InterlockedExchange(&a->Failed, status);
-    KeSetEvent(&a->Wake, 0, FALSE);
+    return STATUS_SUCCESS;
+
+fail:
+    InterlockedIncrement(&a->TraceFaultCount);
+    QcdxTraceRecord(a, QCT_TRACE_SUBMIT_LEGACY, node, p->DmaBufferPrivateDataSubmissionStartOffset,
+                    p->DmaBufferPrivateDataSubmissionEndOffset, status);
+    if (node < QCDX_NODE_COUNT) {
+        QCDX_DMA nop = {0};
+        nop.Operation = QcdxDmaNop;
+        (VOID)EnqueueJob(a, node, p->SubmissionFenceId, &nop);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -566,46 +649,65 @@ NTSTATUS APIENTRY QcdxSubmitCommandVirtual(HANDLE adapter, const DXGKARG_SUBMITC
     QCDX_ADAPTER *a = adapter;
     QCDX_CONTEXT *c = p->hContext;
     ULONG node = c ? c->Node : p->NodeOrdinal;
+    uint32_t diag0 = p->DmaBufferPrivateDataSize;
+    uint32_t diag1 = p->DmaBufferUmdPrivateDataSize;
 
     KIRQL publish;
     KeAcquireSpinLock(&a->QueueLock, &publish);
     if (node < QCDX_NODE_COUNT) QcdxPublishFence(&a->LastSubmitted[node], p->SubmissionFenceId);
     KeReleaseSpinLock(&a->QueueLock, publish);
 
-    /* Never return failing NTSTATUS from SubmitCommandVirtual (VidSch bugcheck 0x119). */
+    /* Never return failing NTSTATUS or out-of-band FaultFence from SubmitCommandVirtual (VidSch bugcheck 0x119). */
     NTSTATUS status = STATUS_INVALID_PARAMETER;
     if (p->EngineOrdinal || node >= QCDX_NODE_COUNT) goto adapter_fail;
 
     if (p->Flags.Paging || (c && (c->System || (c->AddressSpace && c->AddressSpace->System)))) {
-        if (!c || c->Adapter != a || p->DmaBufferPrivateDataSize < sizeof(QCDX_DMA) || !p->pDmaBufferPrivateData) {
+        if (!c || c->Adapter != a) {
             goto adapter_fail;
         }
-        if (p->Flags.NullRendering) {
-            QcdxReleaseMappings((QCDX_DMA *)p->pDmaBufferPrivateData);
+        if (!p->DmaBufferPrivateDataSize || !p->pDmaBufferPrivateData) {
             QCDX_DMA nop = {0};
             nop.Operation = QcdxDmaNop;
             status = EnqueueJob(a, node, p->SubmissionFenceId, &nop);
             if (NT_SUCCESS(status)) return STATUS_SUCCESS;
             goto adapter_fail;
         }
-        const QCDX_DMA *dma = (const QCDX_DMA *)p->pDmaBufferPrivateData;
-        if (dma->Operation != QcdxDmaNop && dma->Operation != QcdxDmaFill &&
-            dma->Operation != QcdxDmaTransfer && dma->Operation != QcdxDmaPresent &&
-            dma->Operation != QcdxDmaSignalFence) {
-            QcdxReleaseMappings((QCDX_DMA *)p->pDmaBufferPrivateData);
+        if (p->DmaBufferPrivateDataSize < sizeof(QCDX_DMA)) {
             goto adapter_fail;
         }
-        status = EnqueueJob(a, node, p->SubmissionFenceId, dma);
-        if (NT_SUCCESS(status)) return STATUS_SUCCESS;
-        QcdxReleaseMappings((QCDX_DMA *)p->pDmaBufferPrivateData);
-        goto adapter_fail;
+        ULONG count = p->DmaBufferPrivateDataSize / (ULONG)sizeof(QCDX_DMA);
+        QCDX_DMA *slice = (QCDX_DMA *)p->pDmaBufferPrivateData;
+        if (p->Flags.NullRendering) {
+            for (ULONG i = 0; i < count; i++) QcdxReleaseMappings(&slice[i]);
+            QCDX_DMA nop = {0};
+            nop.Operation = QcdxDmaNop;
+            status = EnqueueJob(a, node, p->SubmissionFenceId, &nop);
+            if (NT_SUCCESS(status)) return STATUS_SUCCESS;
+            goto adapter_fail;
+        }
+        for (ULONG i = 0; i < count; i++) {
+            const QCDX_DMA *dmaOp = &slice[i];
+            if (dmaOp->Operation != QcdxDmaNop && dmaOp->Operation != QcdxDmaFill &&
+                dmaOp->Operation != QcdxDmaTransfer && dmaOp->Operation != QcdxDmaPresent &&
+                dmaOp->Operation != QcdxDmaSignalFence && dmaOp->Operation != QcdxDmaFlushTlb) {
+                for (ULONG j = i; j < count; j++) QcdxReleaseMappings(&slice[j]);
+                goto adapter_fail;
+            }
+            ULONG fence = (i + 1u == count) ? p->SubmissionFenceId : 0u;
+            status = EnqueueJob(a, node, fence, dmaOp);
+            if (!NT_SUCCESS(status)) {
+                for (ULONG j = i; j < count; j++) QcdxReleaseMappings(&slice[j]);
+                goto adapter_fail;
+            }
+        }
+        return STATUS_SUCCESS;
     }
 
     if (!c || c->Adapter != a) {
         status = STATUS_INVALID_HANDLE;
         goto user_fail;
     }
-    if (InterlockedCompareExchange(&c->Faulted, 0, 0) || c->Closing) {
+    if (c->Closing) {
         status = STATUS_DEVICE_REMOVED;
         goto user_fail;
     }
@@ -624,15 +726,29 @@ NTSTATUS APIENTRY QcdxSubmitCommandVirtual(HANDLE adapter, const DXGKARG_SUBMITC
     RtlZeroMemory(&dma, sizeof(dma));
     dma.RootPhysical = root;
 
+    ULONG privBytes = p->DmaBufferPrivateDataSize;
+    if (p->DmaBufferUmdPrivateDataSize && p->DmaBufferUmdPrivateDataSize < privBytes) {
+        privBytes = p->DmaBufferUmdPrivateDataSize;
+    }
+    const uint8_t *privBuf = (const uint8_t *)p->pDmaBufferPrivateData;
+    uint32_t privMagic = (privBuf && privBytes >= sizeof(uint32_t)) ? *(const uint32_t *)privBuf : 0u;
+
     if (p->Flags.NullRendering) {
         dma.Operation = QcdxDmaNop;
-    } else if (p->pDmaBufferPrivateData && p->DmaBufferPrivateDataSize >= QCT_PRIVDATA_HEADER_SIZE) {
-        status = ParsePrivDataSubmit(c, (const uint8_t *)p->pDmaBufferPrivateData, p->DmaBufferPrivateDataSize, &dma);
-        if (!NT_SUCCESS(status)) goto user_fail;
-    } else if (p->DmaBufferSize) {
+    } else if (privBuf && privBytes >= QCT_PRIVDATA_HEADER_SIZE &&
+               (p->DmaBufferUmdPrivateDataSize >= QCT_PRIVDATA_HEADER_SIZE || privMagic == QCT_PRIVDATA_MAGIC)) {
+        status = ParsePrivDataSubmit(c, privBuf, privBytes, &dma);
+        if (!NT_SUCCESS(status)) {
+            diag0 = dma.Ibs[0].Address ? (uint32_t)dma.Ibs[0].Address : privMagic;
+            diag1 = dma.Ibs[0].Address ? (uint32_t)(dma.Ibs[0].Address >> 32) : privBytes;
+            goto user_fail;
+        }
+    } else if (p->DmaBufferSize && p->DmaBufferVirtualAddress) {
         if ((p->DmaBufferSize & 3u) || p->DmaBufferSize / 4u > 0xFFFFFu ||
             (p->DmaBufferVirtualAddress & 3ULL) ||
             !QcdxValidUserGpuVaRange(p->DmaBufferVirtualAddress, p->DmaBufferSize)) {
+            diag0 = (uint32_t)p->DmaBufferVirtualAddress;
+            diag1 = (uint32_t)(p->DmaBufferVirtualAddress >> 32);
             status = STATUS_INVALID_USER_BUFFER;
             goto user_fail;
         }
@@ -653,27 +769,35 @@ NTSTATUS APIENTRY QcdxSubmitCommandVirtual(HANDLE adapter, const DXGKARG_SUBMITC
     status = EnqueueJob(a, node, p->SubmissionFenceId, &dma);
     if (NT_SUCCESS(status)) {
         InterlockedIncrement(&a->TraceSubmitCount);
-        QcdxTraceRecord(a, QCT_TRACE_SUBMIT_VIRT, node, dma.IbCount, p->DmaBufferPrivateDataSize, STATUS_SUCCESS);
+        uint32_t ibLo = dma.IbCount ? (uint32_t)dma.Ibs[0].Address : 0u;
+        uint32_t ibWords = dma.IbCount ? dma.Ibs[0].Words : privBytes;
+        QcdxTraceRecord(a, QCT_TRACE_SUBMIT_VIRT,
+                        ((node & 0xFFu) << 24) | (dma.IbCount & 0xFFFFu),
+                        ibLo, ibWords, STATUS_SUCCESS);
         return STATUS_SUCCESS;
     }
 
     ExReleaseRundownProtection(&c->Jobs);
 adapter_fail:
-    QcdxTraceRecord(a, QCT_TRACE_SUBMIT_VIRT, node, p->DmaBufferPrivateDataSize, 1u, status);
+    InterlockedIncrement(&a->TraceFaultCount);
+    QcdxTraceRecord(a, QCT_TRACE_SUBMIT_VIRT, 0xA0000000u | (node & 0xFFu), diag0, diag1, status);
     if (node < QCDX_NODE_COUNT) {
-        InterlockedExchange64(&a->FaultFence, ((LONG64)node << 32) | p->SubmissionFenceId);
+        QCDX_DMA nop = {0};
+        nop.Operation = QcdxDmaNop;
+        (VOID)EnqueueJob(a, node, p->SubmissionFenceId, &nop);
     }
-    InterlockedExchange(&a->Failed, status);
-    KeSetEvent(&a->Wake, 0, FALSE);
     return STATUS_SUCCESS;
 
 user_fail:
-    QcdxTraceRecord(a, QCT_TRACE_SUBMIT_VIRT, node, p->DmaBufferPrivateDataSize, 2u, status);
-    if (c && c->Adapter == a) InterlockedExchange(&c->Faulted, 1);
+    InterlockedIncrement(&a->TraceFaultCount);
     InterlockedExchange(&a->LastUserFaultStatus, status);
+    QcdxTraceRecord(a, QCT_TRACE_SUBMIT_VIRT,
+                    0xE0000000u | ((c ? (c->UmdApiType & 0xFFu) : 0u) << 8) | (node & 0xFFu),
+                    diag0, diag1, status);
     if (node < QCDX_NODE_COUNT) {
-        InterlockedExchange64(&a->FaultFence, ((LONG64)node << 32) | p->SubmissionFenceId);
+        QCDX_DMA nop = {0};
+        nop.Operation = QcdxDmaNop;
+        (VOID)EnqueueJob(a, node, p->SubmissionFenceId, &nop);
     }
-    KeSetEvent(&a->Wake, 0, FALSE);
     return STATUS_SUCCESS;
 }
