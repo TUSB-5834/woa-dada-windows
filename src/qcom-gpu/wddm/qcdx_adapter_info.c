@@ -256,6 +256,15 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
             if ((chipRevId >> 24) == 0xD7u) {
                 chipId = QCT_CHIP_ID_ADRENO_8480;
             }
+        } else if (chipId == QCT_CHIP_ID_ADRENO_830 && IoIs32bitProcess(NULL)) {
+            /*
+             * Qualcomm's 32-bit qcdx12chpeum.dll / qcdx12x86um.dll (32.0.141.366) omit 0x70D500
+             * from A8xSettings::InitChipOverrides (+0xFD43C, returning E_NOTIMPL -> NULL deref
+             * at +0x10200), whereas 64-bit qcdx12arm64xum.dll includes 0x70D500 natively.
+             * Report 0x70D600 to 32-bit WoW64 callers (paired with WOW6432Node 0x8fc519b3=0)
+             * while keeping native 0x70D500 + UBWC 5.0 for all 64-bit DX11/DX12/Vulkan callers.
+             */
+            chipId = QCT_CHIP_ID_ADRENO_8440;
         }
         p->engines[0].chipFamily = QCT_CHIP_FAMILY_A8X;
         p->engines[0].chipId = chipId;

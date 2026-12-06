@@ -252,9 +252,10 @@ VOID QcdxEnsureUmdRegistryDefaults(QCDX_ADAPTER *a, BOOLEAN ubwcActive) {
 
     /*
      * 32-bit WoW64 processes (x86/CHPE qcdx11x86um.dll, qcdx12x86um.dll, OpenGLOn12, etc.)
-     * read HKLM\SOFTWARE\WOW6432Node\QCOM\Drivers\{Dx11UMD,Dx12UMD,VKUMD}. Mirror the
-     * exact same defaults there so 32-bit DX12 disables 48-bit VA partitions (0xdb692cfd)
-     * and gen2 UBWC 6.0 (0x8fc519b3) identically to 64-bit UMDs.
+     * read HKLM\SOFTWARE\WOW6432Node\QCOM\Drivers\{Dx11UMD,Dx12UMD,VKUMD}. Because 32-bit
+     * qcdx12chpeum.dll/qcdx12x86um.dll (32.0.141.366) receive compat chipId 0x70D600 via
+     * IoIs32bitProcess(NULL), keep 0x8fc519b3 = 0 under WOW6432Node so 32-bit callers never
+     * enable a8xx_gen2 UBWC 6.0 on physical Adreno 830 while 64-bit callers run native UBWC 5.0.
      */
     BOOLEAN ok32 = QcdxEnsureSubkeyDefaults(L"\\REGISTRY\\MACHINE\\SOFTWARE\\WOW6432Node", NULL, 0u) &&
                    QcdxSyncUmdRegistryTree(
@@ -263,7 +264,7 @@ VOID QcdxEnsureUmdRegistryDefaults(QCDX_ADAPTER *a, BOOLEAN ubwcActive) {
                        L"\\REGISTRY\\MACHINE\\SOFTWARE\\WOW6432Node\\QCOM\\Drivers\\Dx11UMD",
                        L"\\REGISTRY\\MACHINE\\SOFTWARE\\WOW6432Node\\QCOM\\Drivers\\Dx12UMD",
                        L"\\REGISTRY\\MACHINE\\SOFTWARE\\WOW6432Node\\QCOM\\Drivers\\VKUMD",
-                       nativeGen1Umd);
+                       FALSE);
     if (ok64 && ok32) {
         InterlockedExchange(&a->UmdRegistrySynced, 1);
     }
