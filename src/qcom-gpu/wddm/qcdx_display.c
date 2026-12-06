@@ -92,6 +92,7 @@ NTSTATUS QcdxDisplayStart(QCDX_ADAPTER *a, PHYSICAL_ADDRESS fallbackFb, ULONG fa
     a->ScanoutSegment = 0;
     a->ScanoutBytes = 0;
     a->ScanoutAddress = 0;
+    a->PresentedAddress = 0;
     a->ScanoutCpu = NULL;
     InterlockedExchange(&a->FlipPending, 0);
     InterlockedExchange(&a->VsyncEnabled, 0);
@@ -243,7 +244,17 @@ BOOLEAN QcdxNotifyVsync(PVOID context) {
     notification.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
     notification.Flags.ValidPhysicalAdapterMask = 1;
     notification.CrtcVsync.PhysicalAdapterMask = 1;
-    notification.CrtcVsync.PhysicalAddress.QuadPart = (LONGLONG)a->ScanoutAddress;
+    /*
+     * On UEFI GOP CPU-copy scanout, only report a primary address as presented to dxgkrnl
+     * AFTER QcdxDisplayCopyScanout has completely finished copying it. Otherwise a 120 Hz
+     * VSync can prematurely release the buffer back to DWM while QcdxDisplayWorker is still
+     * mid-copy from MmWriteCombined Segment 1, causing DWM's black clear to flash as
+     * horizontal black lines on the physical panel.
+     */
+    ULONGLONG activeAddr = (!QcdxDpuEnabled(a) && a->PresentedAddress)
+                           ? a->PresentedAddress
+                           : a->ScanoutAddress;
+    notification.CrtcVsync.PhysicalAddress.QuadPart = (LONGLONG)activeAddr;
     a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle, &notification);
     InterlockedExchange(&a->SchedulerDpcPending, 1);
     return a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
@@ -253,6 +264,7 @@ typedef struct {
     QCDX_ADAPTER *Adapter;
     ULONG Segment;
     ULONGLONG Offset;
+    ULONGLONG Address;
     ULONG Pitch;
     SIZE_T Bytes;
     PUCHAR Cpu;
@@ -263,9 +275,21 @@ static BOOLEAN SnapshotScanoutAtIrql(PVOID context) {
     QCDX_ADAPTER *a = s->Adapter;
     s->Segment = a->ScanoutSegment;
     s->Offset = a->ScanoutOffset;
+    s->Address = a->ScanoutAddress;
     s->Pitch = a->ScanoutPitch;
     s->Bytes = a->ScanoutBytes;
     s->Cpu = a->ScanoutCpu;
+    return TRUE;
+}
+
+typedef struct {
+    QCDX_ADAPTER *Adapter;
+    ULONGLONG Address;
+} QCDX_PRESENTED_COMMIT;
+
+static BOOLEAN CommitPresentedAtIrql(PVOID context) {
+    QCDX_PRESENTED_COMMIT *c = context;
+    c->Adapter->PresentedAddress = c->Address;
     return TRUE;
 }
 
@@ -279,6 +303,7 @@ static VOID QcdxDisplayCopyScanout(QCDX_ADAPTER *a) {
         if (!NT_SUCCESS(a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, SnapshotScanoutAtIrql, &snap, 0, &syncOk))) {
             SnapshotScanoutAtIrql(&snap);
         }
+        BOOLEAN copied = FALSE;
         if (snap.Segment == 1u) {
             PUCHAR source = snap.Cpu ? snap.Cpu : (a->Memory.Segment.Cpu + (SIZE_T)snap.Offset);
             if (source && snap.Pitch >= a->DisplayInfo.Width * 4u && snap.Offset <= a->Memory.Segment.Size &&
@@ -294,6 +319,7 @@ static VOID QcdxDisplayCopyScanout(QCDX_ADAPTER *a) {
                     }
                 }
                 KeMemoryBarrier();
+                copied = TRUE;
             }
         } else if (snap.Segment == 2u && snap.Pitch >= a->DisplayInfo.Width * 4u && snap.Bytes) {
             PVOID map = NULL;
@@ -311,8 +337,16 @@ static VOID QcdxDisplayCopyScanout(QCDX_ADAPTER *a) {
                     }
                 }
                 KeMemoryBarrier();
+                copied = TRUE;
                 MmUnmapLockedPages(map, mdl);
                 IoFreeMdl(mdl);
+            }
+        }
+        if (copied && snap.Address) {
+            QCDX_PRESENTED_COMMIT commit = {a, snap.Address};
+            BOOLEAN commitOk = FALSE;
+            if (!NT_SUCCESS(a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, CommitPresentedAtIrql, &commit, 0, &commitOk))) {
+                a->PresentedAddress = snap.Address;
             }
         }
         ExReleaseRundownProtection(&a->ScanoutAccess);
@@ -415,6 +449,7 @@ VOID QcdxVsyncWorker(PVOID context) {
 
 VOID QcdxDisplayWorker(PVOID context) {
     QCDX_ADAPTER *a = context;
+    KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY - 2);
     PEX_TIMER paceTimer = ExAllocateTimer(QcdxScanoutTimerCallback, a, EX_TIMER_HIGH_RESOLUTION);
     EXT_SET_PARAMETERS params;
     ExInitializeSetTimerParameters(&params);

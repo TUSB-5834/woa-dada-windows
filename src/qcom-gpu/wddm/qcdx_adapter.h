@@ -213,6 +213,7 @@ struct QCDX_ADAPTER {
     volatile LONG VsyncEnabled;
     ULONGLONG ScanoutOffset;
     ULONGLONG ScanoutAddress;
+    ULONGLONG PresentedAddress;
     ULONG ScanoutPitch;
     ULONG ScanoutSegment;
     SIZE_T ScanoutBytes;
