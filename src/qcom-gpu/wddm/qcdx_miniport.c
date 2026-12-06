@@ -635,14 +635,14 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
 
 VOID QcdxReloadLtpoConfig(QCDX_ADAPTER *a) {
     if (!a || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
-    ULONG enableLtpo = 0u;
+    ULONG enableLtpo = 1u;
     (VOID)QcdxReadServiceDwordParam(L"EnableLtpoIdle", &enableLtpo);
     a->LtpoEnabled = (enableLtpo != 0u);
-    ULONG ltpoIdleHz = 24u;
+    ULONG ltpoIdleHz = 10u;
     if (QcdxReadServiceDwordParam(L"LtpoIdleHz", &ltpoIdleHz)) {
         if (ltpoIdleHz != 1u && ltpoIdleHz != 10u && ltpoIdleHz != 24u &&
             ltpoIdleHz != 30u && ltpoIdleHz != 40u && ltpoIdleHz != 60u) {
-            ltpoIdleHz = 24u;
+            ltpoIdleHz = 10u;
         }
     }
     a->LtpoIdleHz = ltpoIdleHz;
