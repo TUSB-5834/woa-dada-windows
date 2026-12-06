@@ -192,10 +192,14 @@ struct QCDX_ADAPTER {
     ULONG ChipRevIdOverride;
     ULONG ChipIdOverride;
     BOOLEAN EnableUnifiedDisplay;
-    BOOLEAN EnableDpuDirectScanout;
+    ULONG EnableDpuDirectScanout;
     BOOLEAN EnableDpuUbwc;
     NTSTATUS DpuInitStatus;
     PVOID Dpu;
+    ULONG GopResourceLength;
+    volatile LONG Seg1AllocCount;
+    volatile LONG64 Seg1CurBytes;
+    volatile LONG64 Seg1PeakBytes;
     volatile LONG64 GopFallbackCount;
     volatile LONG UmdRegistrySynced;
     volatile LONG UbwcGuardArmed;      /* boot attempt with native 830 UBWC pending stability proof */

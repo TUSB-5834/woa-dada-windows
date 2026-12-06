@@ -409,7 +409,7 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     a->EnableUnifiedDisplay = (enableDisplay != 0);
     ULONG enableDpu = 0;
     (VOID)QcdxReadServiceDwordParam(L"EnableDpuDirectScanout", &enableDpu);
-    a->EnableDpuDirectScanout = (enableDpu != 0);
+    a->EnableDpuDirectScanout = enableDpu;
     ULONG enableDpuUbwc = 0;
     (VOID)QcdxReadServiceDwordParam(L"EnableDpuUbwc", &enableDpuUbwc);
     a->EnableDpuUbwc = (enableDpuUbwc != 0);
@@ -583,6 +583,7 @@ static NTSTATUS StartDevice(PVOID context, PDXGK_START_INFO start, PDXGKRNL_INTE
                        r->u.Memory.Length >= 0x01000000) {
                 gopBase = r->u.Memory.Start;
                 gopLength = r->u.Memory.Length;
+                a->GopResourceLength = gopLength;
             }
         }
     }

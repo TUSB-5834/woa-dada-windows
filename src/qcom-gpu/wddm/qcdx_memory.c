@@ -660,6 +660,16 @@ NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION 
         info->SupportedReadSegmentSet = isPrimary ? 1 : 2;
         info->SupportedWriteSegmentSet = isPrimary ? 1 : 2;
         info->EvictionSegmentSet = 0;
+        if (isPrimary) {
+            InterlockedIncrement(&a->Seg1AllocCount);
+            LONG64 delta = (LONG64)allocation->AlignedSize;
+            LONG64 cur = InterlockedExchangeAdd64(&a->Seg1CurBytes, delta) + delta;
+            LONG64 peak;
+            do {
+                peak = ReadAcquire64(&a->Seg1PeakBytes);
+                if (cur <= peak) break;
+            } while (InterlockedCompareExchange64(&a->Seg1PeakBytes, cur, peak) != peak);
+        }
     }
 
     if (i == p->NumAllocations) {
@@ -684,7 +694,13 @@ NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION 
     while (i) {
         i--;
         QCDX_ALLOCATION *allocation = p->pAllocationInfo[i].hAllocation;
-        if (allocation) ExFreePoolWithTag(allocation, QCDX_TAG);
+        if (allocation) {
+            if (allocation->SegmentId == 1u) {
+                InterlockedDecrement(&a->Seg1AllocCount);
+                InterlockedExchangeAdd64(&a->Seg1CurBytes, -(LONG64)allocation->AlignedSize);
+            }
+            ExFreePoolWithTag(allocation, QCDX_TAG);
+        }
         p->pAllocationInfo[i].hAllocation = NULL;
     }
     if (resource) {
@@ -695,10 +711,17 @@ NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION 
 }
 
 NTSTATUS APIENTRY QcdxDestroyAllocation(HANDLE adapter, const DXGKARG_DESTROYALLOCATION *p) {
-    UNREFERENCED_PARAMETER(adapter);
+    QCDX_ADAPTER *a = adapter;
     if (!p) return STATUS_INVALID_PARAMETER;
     for (ULONG i = 0; i < p->NumAllocations; i++) {
-        if (p->pAllocationList[i]) ExFreePoolWithTag(p->pAllocationList[i], QCDX_TAG);
+        QCDX_ALLOCATION *allocation = p->pAllocationList[i];
+        if (allocation) {
+            if (a && allocation->SegmentId == 1u) {
+                InterlockedDecrement(&a->Seg1AllocCount);
+                InterlockedExchangeAdd64(&a->Seg1CurBytes, -(LONG64)allocation->AlignedSize);
+            }
+            ExFreePoolWithTag(allocation, QCDX_TAG);
+        }
     }
     if (p->Flags.DestroyResource && p->hResource) ExFreePoolWithTag(p->hResource, QCDX_TAG);
     return STATUS_SUCCESS;

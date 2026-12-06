@@ -39,6 +39,14 @@ typedef struct {
     ULONG S2cr[2];
     ULONG Sctlr[2];
     ULONG Cbar[2];
+    ULONG CbTtbr0Lo[2];
+    ULONG CbTtbr0Hi[2];
+    ULONG CbTcr[2];
+    ULONG CbFsr[2];
+    ULONG IntfTeCtrl284;
+    ULONG IntfTeSync288;
+    ULONG IntfAuto2B4;
+    ULONG ProbeFrameDelta;
     ULONG AddedAhb;
 } QCDX_DPU_PLATFORM;
 
@@ -368,6 +376,12 @@ static NTSTATUS PreparePlatform(QCDX_ADAPTER *a, QCDX_DPU_PLATFORM *plat) {
         }
         status = ReadPlatform(0x15000000ULL + offset, plat->Sctlr + i);
         if (NT_SUCCESS(status)) status = ReadPlatform(0x15000000ULL + (1ULL << shift) + bank * 4u, plat->Cbar + i);
+        if (NT_SUCCESS(status)) {
+            (VOID)ReadPlatform(0x15000000ULL + offset + 0x20u, plat->CbTtbr0Lo + i);
+            (VOID)ReadPlatform(0x15000000ULL + offset + 0x24u, plat->CbTtbr0Hi + i);
+            (VOID)ReadPlatform(0x15000000ULL + offset + 0x30u, plat->CbTcr + i);
+            (VOID)ReadPlatform(0x15000000ULL + offset + 0x58u, plat->CbFsr + i);
+        }
         if (!NT_SUCCESS(status)) {
             PlatformLockRelease(&smmuGuard);
             return status;
@@ -909,12 +923,116 @@ VOID QcdxDpuRestoreRegisters(QCDX_ADAPTER *a) {
     FlushCtls(d);
 }
 
+static NTSTATUS QcdxDpuProbeReadOnly(QCDX_ADAPTER *a) {
+    QCDX_DPU *d = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*d), QCDX_TAG);
+    if (!d) {
+        a->DpuInitStatus = STATUS_INSUFFICIENT_RESOURCES;
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    d->Adapter = a;
+    d->Period = 83333ULL;
+    d->ActiveIsGop = TRUE;
+    d->Restored = TRUE; /* Never write any DPU register on stop */
+    InterlockedExchange(&d->Enabled, 0);
+
+    NTSTATUS platStatus = PreparePlatform(a, &d->Platform);
+    PHYSICAL_ADDRESS p;
+    p.QuadPart = 0xAE01000;
+    /* Hardware-enforced read-only MMIO mapping: zero possibility of altering live display state */
+    d->Registers = MmMapIoSpaceEx(p, QCDX_DPU_REGISTER_BYTES, PAGE_READONLY | PAGE_NOCACHE);
+    ULONGLONG firmware = (ULONGLONG)a->DisplayInfo.PhysicAddress.QuadPart;
+    if (d->Registers && firmware && firmware <= MAXULONG) {
+        ULONG active = 0u, flush = 0u;
+        for (ULONG i = 0; i < RTL_NUMBER_OF(PipeDescriptions); i++) {
+            ULONG base = PipeDescriptions[i].Base;
+            ULONG address = DpuRead(d, base + 0x14u);
+            ULONG stride = DpuRead(d, base + 0x24u);
+            if ((ULONGLONG)address < firmware || (ULONGLONG)address >= firmware + a->FramebufferSize ||
+                (stride & 0xFFFFu) != a->DisplayInfo.Pitch) {
+                continue;
+            }
+            if (d->PipeCount >= RTL_NUMBER_OF(d->Pipes)) break;
+            QCDX_DPU_PIPE *pipe = &d->Pipes[d->PipeCount++];
+            pipe->Base = base;
+            pipe->Offset = (ULONG)((ULONGLONG)address - firmware);
+            pipe->OrigSrcSize = DpuRead(d, base + 0x00u);
+            pipe->OrigImgSize = DpuRead(d, base + 0x04u);
+            pipe->OrigSrcXy = DpuRead(d, base + 0x08u);
+            pipe->OrigOutSize = DpuRead(d, base + 0x0Cu);
+            pipe->OrigOutXy = DpuRead(d, base + 0x10u);
+            pipe->OrigAddr0 = address;
+            pipe->OrigAddr2 = DpuRead(d, base + 0x1Cu);
+            pipe->OrigStride0 = stride;
+            pipe->OrigStride1 = DpuRead(d, base + 0x28u);
+            pipe->OrigFormat = DpuRead(d, base + 0x30u);
+            pipe->OrigUnpack = DpuRead(d, base + 0x34u);
+            pipe->OrigOpMode = DpuRead(d, base + 0x38u);
+            pipe->OrigUbwcStatic44 = DpuRead(d, base + 0x44u);
+            pipe->OrigFetchConfig48 = DpuRead(d, base + 0x48u);
+            active |= PipeDescriptions[i].Active;
+            flush |= PipeDescriptions[i].Flush;
+        }
+        ULONG intfs = 0u;
+        for (ULONG i = 0; i < 6u && active; i++) {
+            ULONG base = 0x15000u + i * 0x1000u;
+            ULONG pipes = DpuRead(d, base + 0x12Cu);
+            if (!(pipes & active)) continue;
+            if (d->CtlCount < RTL_NUMBER_OF(d->Ctls)) {
+                d->Ctls[d->CtlCount].Base = base;
+                d->Ctls[d->CtlCount++].Mask = flush;
+            }
+            intfs |= DpuRead(d, base + 0xF4u);
+        }
+        for (ULONG i = 0; i < 4u; i++) {
+            if (intfs & (1u << i)) {
+                ULONG base = 0x34000u + i * 0x1000u;
+                if (!d->Intf) d->Intf = base;
+            }
+        }
+        if (d->Intf) {
+            d->Platform.IntfTeCtrl284 = DpuRead(d, d->Intf + 0x284u);
+            d->Platform.IntfTeSync288 = DpuRead(d, d->Intf + 0x288u);
+            d->Platform.IntfAuto2B4 = DpuRead(d, d->Intf + 0x2B4u);
+            /* Pure read-only frame rate measurement via INTF TX_FRAME counter over ~150 ms */
+            ULONG f0 = ReadTxFrame(d);
+            ULONGLONG t0 = PreciseTime();
+            LARGE_INTEGER delay;
+            delay.QuadPart = -1500000LL; /* 150 ms */
+            KeDelayExecutionThread(KernelMode, FALSE, &delay);
+            ULONG f1 = ReadTxFrame(d);
+            ULONGLONG t1 = PreciseTime();
+            ULONG df = (f1 >= f0) ? (f1 - f0) : 0u;
+            d->Platform.ProbeFrameDelta = df;
+            d->TeEdgeCount = df;
+            if (df > 0u && t1 > t0) {
+                d->Period = (t1 - t0) / df;
+            }
+        }
+        MmUnmapIoSpace(d->Registers, QCDX_DPU_REGISTER_BYTES);
+        d->Registers = NULL;
+    }
+    (VOID)RestoreAhb(&d->Platform);
+
+    a->Dpu = d;
+    a->DpuInitStatus = platStatus;
+    QcdxTraceRecord(a, 0xF5u, d->Platform.Sctlr[0], d->Platform.Cbar[0],
+                    d->Platform.Sctlr[1], (NTSTATUS)d->Platform.Cbar[1]);
+    QcdxTraceRecord(a, 0xF6u, d->Platform.CbTtbr0Lo[0], d->Platform.CbTtbr0Hi[0],
+                    d->Platform.CbTcr[0], (NTSTATUS)d->Platform.CbFsr[0]);
+    QcdxTraceRecord(a, 0xF8u, d->Platform.IntfTeCtrl284, d->Platform.IntfTeSync288,
+                    d->Platform.IntfAuto2B4, (NTSTATUS)d->Platform.ProbeFrameDelta);
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS QcdxDpuInitialize(QCDX_ADAPTER *a) {
     if (!a || !a->DisplayActive || !a->EnableDpuDirectScanout) {
         if (a) a->DpuInitStatus = STATUS_NOT_SUPPORTED;
         return STATUS_NOT_SUPPORTED;
     }
     if (a->Dpu) return STATUS_ALREADY_INITIALIZED;
+    if (a->EnableDpuDirectScanout == 2u) {
+        return QcdxDpuProbeReadOnly(a);
+    }
     if (!a->Memory.Segment.Physical ||
         a->Memory.Segment.Physical > MAXULONG ||
         a->Memory.Segment.Size > (ULONGLONG)MAXULONG - a->Memory.Segment.Physical) {
@@ -1222,6 +1340,23 @@ VOID QcdxDpuFillInfo(QCDX_ADAPTER *a, qct_escape_dada_dpu_info_t *out) {
         out->lastFormat = d->LastCommittedFlip.Format;
         out->lastPitch = d->LastCommittedFlip.Pitch;
         out->lastMetaPitch = d->LastCommittedFlip.MetaPitch;
+        if (a->EnableDpuDirectScanout == 2u) {
+            out->lastTileFlags = d->Platform.Sctlr[0];
+            out->lastFormat = d->Platform.Cbar[0];
+            out->lastPitch = d->Platform.CbTtbr0Lo[0];
+            out->lastMetaPitch = d->Platform.CbTcr[0];
+            out->ubwcErrStatus = d->Platform.CbFsr[0];
+            QcdxTraceRecord(a, 0xF5u, d->Platform.Sctlr[0], d->Platform.Cbar[0],
+                            d->Platform.Sctlr[1], (NTSTATUS)d->Platform.Cbar[1]);
+            QcdxTraceRecord(a, 0xF6u, d->Platform.CbTtbr0Lo[0], d->Platform.CbTtbr0Hi[0],
+                            d->Platform.CbTcr[0], (NTSTATUS)d->Platform.CbFsr[0]);
+            QcdxTraceRecord(a, 0xF7u, (uint32_t)InterlockedCompareExchange(&a->Seg1AllocCount, 0, 0),
+                            (uint32_t)ReadAcquire64(&a->Seg1CurBytes),
+                            (uint32_t)ReadAcquire64(&a->Seg1PeakBytes),
+                            (NTSTATUS)a->GopResourceLength);
+            QcdxTraceRecord(a, 0xF8u, d->Platform.IntfTeCtrl284, d->Platform.IntfTeSync288,
+                            d->Platform.IntfAuto2B4, (NTSTATUS)d->Platform.ProbeFrameDelta);
+        }
         ULONG n = min(d->PipeCount, (ULONG)QCT_DADA_DPU_MAX_PIPES);
         for (ULONG i = 0; i < n; i++) {
             const QCDX_DPU_PIPE *p = &d->Pipes[i];
