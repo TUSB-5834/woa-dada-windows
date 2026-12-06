@@ -407,7 +407,7 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     ULONG enableDisplay = 1;
     (VOID)QcdxReadServiceDwordParam(L"EnableUnifiedDisplay", &enableDisplay);
     a->EnableUnifiedDisplay = (enableDisplay != 0);
-    ULONG enableDpu = 0;
+    ULONG enableDpu = 1;
     (VOID)QcdxReadServiceDwordParam(L"EnableDpuDirectScanout", &enableDpu);
     a->EnableDpuDirectScanout = enableDpu;
     ULONG enableDpuUbwc = 0;

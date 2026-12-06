@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=Display
 ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=12/06/2026,31.0.8750.65
+DriverVer=12/06/2026,31.0.8750.66
 CatalogFile=qcdxkm8750.cat
 PnpLockdown=1
 
@@ -70,8 +70,9 @@ HKR,Parameters,ChipIdOverride,0x00010001,0
 ; 1 = Unified UEFI GOP Display (required on UEFI r62 where ACPI\QCOM0F36\0 owns 0xFC800000 as POST device).
 ; 0 = Render-Only WDDM 2.9 (only for non-POST ACPI devices without GOP framebuffer in _CRS).
 HKR,Parameters,EnableUnifiedDisplay,0x00010001,1
-; Keep DPU direct scanout disabled by default on Xiaomi 15 (apps_smmu CB2 Stage-2 maps Display_Reserved 0xFC800000 only).
-HKR,Parameters,EnableDpuDirectScanout,0x00010001,0
+; 1 = Native SM8750 DPU12 zero-copy 120 Hz TE linear direct scanout (apps_smmu CB2 verified bypass on Xiaomi 15; auto-falls back to UEFI GOP on any error).
+; 0 = Force UEFI GOP CPU-copy scanout; 2 = Read-only DPU/SMMU telemetry probe.
+HKR,Parameters,EnableDpuDirectScanout,0x00010001,1
 HKR,Parameters,EnableDpuUbwc,0x00010001,0
 
 [DestinationDirs]

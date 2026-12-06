@@ -652,6 +652,7 @@ static VOID ProgramFlipPipes(QCDX_DPU *d, const QCDX_DPU_FLIP *flip) {
 static VOID CompleteTx(QCDX_DPU *d) {
     d->LastCommittedFlip = d->TxFlip;
     InterlockedExchange64((volatile LONG64 *)&d->Adapter->ScanoutAddress, (LONG64)d->TxFlip.WddmAddress);
+    InterlockedExchange64((volatile LONG64 *)&d->Adapter->PresentedAddress, (LONG64)d->TxFlip.WddmAddress);
     InterlockedExchange64(&d->Applied, d->TxSequence);
     if (d->TxFlip.IsUbwc) {
         InterlockedIncrement64(&d->UbwcFlipCount);
