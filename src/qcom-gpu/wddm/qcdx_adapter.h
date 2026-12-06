@@ -213,6 +213,17 @@ struct QCDX_ADAPTER {
     SIZE_T FramebufferSize;
     BOOLEAN DisplayActive;
     BOOLEAN Visible;
+    BOOLEAN PanelReady;
+    BOOLEAN PanelOn;
+    BOOLEAN AdapterOn;
+    BOOLEAN MonitorOn;
+    BOOLEAN AddedPanelGccAhb;
+    BOOLEAN AddedPanelDispAhb;
+    UCHAR Brightness;
+    ULONG PanelDbv;
+    PUCHAR PanelGcc;
+    PUCHAR PanelClocks;
+    KMUTEX DisplayPowerLock;
     volatile LONG FlipPending;
     volatile LONG VsyncEnabled;
     ULONGLONG ScanoutOffset;
@@ -404,11 +415,20 @@ BOOLEAN QcdxDpuUbwcActive(QCDX_ADAPTER *adapter);
 NTSTATUS QcdxDpuQueue(QCDX_ADAPTER *adapter, const QCDX_DPU_FLIP *flip);
 VOID QcdxDpuEnableVsync(QCDX_ADAPTER *adapter, BOOLEAN enabled);
 VOID QcdxDpuWork(QCDX_ADAPTER *adapter);
+VOID QcdxDpuPreparePanelOff(QCDX_ADAPTER *adapter);
+VOID QcdxDpuNotifyPanelOn(QCDX_ADAPTER *adapter);
 VOID QcdxDpuFillInfo(QCDX_ADAPTER *adapter, qct_escape_dada_dpu_info_t *out);
+
+/* dada-display/command.c */
+NTSTATUS DadaPanelPower(BOOLEAN on);
+NTSTATUS DadaPanelRead(UCHAR command, PULONG response, PULONG irq);
+NTSTATUS DadaPanelBrightness(ULONG dbv, PULONG response, PULONG irq, PULONG previous);
 
 /* qcdx_display.c */
 NTSTATUS QcdxDisplayStart(QCDX_ADAPTER *adapter, PHYSICAL_ADDRESS fallbackFb, ULONG fallbackFbLen);
 VOID QcdxDisplayStop(QCDX_ADAPTER *adapter);
+NTSTATUS QcdxDisplaySetPower(QCDX_ADAPTER *adapter, ULONG uid, BOOLEAN on);
+NTSTATUS QcdxBrightnessInterface(PVOID context, PQUERY_INTERFACE query);
 VOID QcdxDisplayRegisterDdi(DRIVER_INITIALIZATION_DATA *d);
 NTSTATUS QcdxDisplayChildRelations(QCDX_ADAPTER *adapter, PDXGK_CHILD_DESCRIPTOR descriptors, ULONG bytes);
 NTSTATUS QcdxDisplayChildStatus(QCDX_ADAPTER *adapter, PDXGK_CHILD_STATUS status);

@@ -84,6 +84,17 @@ static BOOLEAN QcdxPathSupport(D3DKMDT_VIDPN_PRESENT_PATH *path,
 NTSTATUS QcdxDisplayStart(QCDX_ADAPTER *a, PHYSICAL_ADDRESS fallbackFb, ULONG fallbackFbLen) {
     a->DisplayActive = FALSE;
     a->Visible = FALSE;
+    a->PanelReady = FALSE;
+    a->PanelOn = TRUE;
+    a->AdapterOn = TRUE;
+    a->MonitorOn = TRUE;
+    a->AddedPanelGccAhb = FALSE;
+    a->AddedPanelDispAhb = FALSE;
+    a->Brightness = 50u;
+    a->PanelDbv = 1378u;
+    a->PanelGcc = NULL;
+    a->PanelClocks = NULL;
+    KeInitializeMutex(&a->DisplayPowerLock, 0);
     a->Framebuffer = NULL;
     a->FramebufferSize = 0;
     a->RefreshRate = 120u;
@@ -144,10 +155,267 @@ NTSTATUS QcdxDisplayStart(QCDX_ADAPTER *a, PHYSICAL_ADDRESS fallbackFb, ULONG fa
     return STATUS_SUCCESS;
 }
 
+static ULONG QcdxReadDispReg(PUCHAR base, ULONG offset) {
+    return READ_REGISTER_ULONG((PULONG)(base + offset));
+}
+
+static __inline ULONG QcdxBacklightDbv(UCHAR brightness) {
+    return 25u + (2706u * (ULONG)brightness + 50u) / 100u;
+}
+
+static NTSTATUS QcdxPanelStartClocksLocked(QCDX_ADAPTER *a) {
+    PHYSICAL_ADDRESS gccAddr;
+    gccAddr.QuadPart = 0x127000;
+    if (!a->PanelGcc) {
+        a->PanelGcc = MmMapIoSpaceEx(gccAddr, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+    }
+    if (!a->PanelGcc) return STATUS_INSUFFICIENT_RESOURCES;
+    ULONG axi = QcdxReadDispReg(a->PanelGcc, 0x8u);
+    ULONG gccAhb = QcdxReadDispReg(a->PanelGcc, 0x4u);
+    if (axi == MAXULONG || gccAhb == MAXULONG || !(axi & 1u)) return STATUS_DEVICE_NOT_READY;
+    if (!(gccAhb & 1u)) {
+        WRITE_REGISTER_ULONG((PULONG)(a->PanelGcc + 0x4u), gccAhb | 1u);
+        KeMemoryBarrier();
+        a->AddedPanelGccAhb = TRUE;
+    }
+    for (ULONG i = 0; i < 1000u; i++) {
+        gccAhb = QcdxReadDispReg(a->PanelGcc, 0x4u);
+        if (gccAhb == MAXULONG) return STATUS_IO_DEVICE_ERROR;
+        if ((gccAhb & 1u) && ((gccAhb & 2u) || !(gccAhb & 0x80000000u) || ((gccAhb >> 28) & 7u) == 2u)) break;
+        if (i == 999u) return STATUS_IO_TIMEOUT;
+        KeStallExecutionProcessor(10);
+    }
+
+    PHYSICAL_ADDRESS dispAddr;
+    dispAddr.QuadPart = 0xAF08000;
+    if (!a->PanelClocks) {
+        a->PanelClocks = MmMapIoSpaceEx(dispAddr, 0x2000, PAGE_READWRITE | PAGE_NOCACHE);
+    }
+    if (!a->PanelClocks) return STATUS_INSUFFICIENT_RESOURCES;
+    ULONG power = QcdxReadDispReg(a->PanelClocks, 0x1004u);
+    ULONG clock = QcdxReadDispReg(a->PanelClocks, 0xB0u);
+    if (power == MAXULONG || clock == MAXULONG || !(power & (1u << 16))) return STATUS_DEVICE_NOT_READY;
+    if (!(clock & 1u)) {
+        WRITE_REGISTER_ULONG((PULONG)(a->PanelClocks + 0xB0u), clock | 1u);
+        KeMemoryBarrier();
+        a->AddedPanelDispAhb = TRUE;
+    }
+    for (ULONG i = 0; i < 1000u; i++) {
+        clock = QcdxReadDispReg(a->PanelClocks, 0xB0u);
+        if (clock == MAXULONG) return STATUS_IO_DEVICE_ERROR;
+        if ((clock & 1u) && ((clock & 2u) || !(clock & 0x80000000u) || ((clock >> 28) & 7u) == 2u)) {
+            return STATUS_SUCCESS;
+        }
+        KeStallExecutionProcessor(10);
+    }
+    return STATUS_IO_TIMEOUT;
+}
+
+static VOID QcdxPanelStop(QCDX_ADAPTER *a) {
+    if (!a) return;
+    KeWaitForSingleObject(&a->DisplayPowerLock, Executive, KernelMode, FALSE, NULL);
+    a->PanelReady = FALSE;
+    if (a->PanelClocks) {
+        ULONG clock = QcdxReadDispReg(a->PanelClocks, 0xB0u);
+        if (a->AddedPanelDispAhb && clock != MAXULONG) {
+            WRITE_REGISTER_ULONG((PULONG)(a->PanelClocks + 0xB0u), clock & ~1u);
+            KeMemoryBarrier();
+        }
+        MmUnmapIoSpace(a->PanelClocks, 0x2000);
+        a->PanelClocks = NULL;
+    }
+    a->AddedPanelDispAhb = FALSE;
+    if (a->PanelGcc) {
+        ULONG gccAhb = QcdxReadDispReg(a->PanelGcc, 0x4u);
+        if (a->AddedPanelGccAhb && gccAhb != MAXULONG) {
+            WRITE_REGISTER_ULONG((PULONG)(a->PanelGcc + 0x4u), gccAhb & ~1u);
+            KeMemoryBarrier();
+        }
+        MmUnmapIoSpace(a->PanelGcc, PAGE_SIZE);
+        a->PanelGcc = NULL;
+    }
+    a->AddedPanelGccAhb = FALSE;
+    KeReleaseMutex(&a->DisplayPowerLock, FALSE);
+}
+
+static NTSTATUS QcdxPanelEnsureReadyLocked(QCDX_ADAPTER *a) {
+    if (a->PanelReady) return STATUS_SUCCESS;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_DEVICE_NOT_READY;
+    NTSTATUS status = QcdxPanelStartClocksLocked(a);
+    if (!NT_SUCCESS(status)) return status;
+    ULONG response[4] = {0}, irq = 0;
+    LARGE_INTEGER retryDelay;
+    retryDelay.QuadPart = -50000LL; /* 5 ms */
+    for (ULONG attempt = 0; attempt < 6u; attempt++) {
+        status = DadaPanelRead(0x52u, response, &irq);
+        if (status != STATUS_DEVICE_BUSY) break;
+        KeDelayExecutionThread(KernelMode, FALSE, &retryDelay);
+    }
+    if (NT_SUCCESS(status) && (response[0] >> 24) != 0x22u) {
+        status = STATUS_IO_DEVICE_ERROR;
+    }
+    if (NT_SUCCESS(status)) {
+        ULONG dbv = (response[0] >> 8) & 0xFFFFu;
+        if (dbv < 25u) dbv = 25u;
+        if (dbv > 2731u) dbv = 2731u;
+        a->PanelDbv = dbv;
+        a->Brightness = (UCHAR)min(100u, ((dbv - 25u) * 100u + 1353u) / 2706u);
+        a->PanelReady = TRUE;
+    }
+    return status;
+}
+
+static NTSTATUS QcdxPanelApplyBrightnessLocked(QCDX_ADAPTER *a, ULONG dbv) {
+    if (dbv < 25u) dbv = 25u;
+    if (dbv > 2731u) dbv = 2731u;
+    ULONG response[4] = {0}, irq = 0, previous = 0;
+    NTSTATUS status = STATUS_DEVICE_NOT_READY;
+    LARGE_INTEGER retryDelay;
+    retryDelay.QuadPart = -50000LL; /* 5 ms */
+    for (ULONG attempt = 0; attempt < 6u; attempt++) {
+        status = DadaPanelBrightness(dbv, response, &irq, &previous);
+        if (status != STATUS_DEVICE_BUSY) break;
+        KeDelayExecutionThread(KernelMode, FALSE, &retryDelay);
+    }
+    if (NT_SUCCESS(status)) {
+        a->PanelDbv = dbv;
+    }
+    return status;
+}
+
+NTSTATUS QcdxDisplaySetPower(QCDX_ADAPTER *a, ULONG uid, BOOLEAN on) {
+    if (!a || !a->DisplayActive) return STATUS_SUCCESS;
+    if (uid && uid != DISPLAY_ADAPTER_HW_ID) return STATUS_SUCCESS;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+
+    KeWaitForSingleObject(&a->DisplayPowerLock, Executive, KernelMode, FALSE, NULL);
+    if (uid == 0) a->MonitorOn = on;
+    else a->AdapterOn = on;
+    BOOLEAN wantOn = (a->AdapterOn && a->MonitorOn) ? TRUE : FALSE;
+
+    if (a->PanelOn != wantOn) {
+        NTSTATUS readySt = QcdxPanelEnsureReadyLocked(a);
+        if (NT_SUCCESS(readySt)) {
+            LARGE_INTEGER retryDelay;
+            retryDelay.QuadPart = -50000LL; /* 5 ms */
+            if (!wantOn) {
+                /*
+                 * Pause new DPU commits and drain any in-flight TE flip before sending
+                 * MIPI DCS 0x28 (Display Off) so DPU never hits a TE timeout fallback.
+                 */
+                a->PanelOn = FALSE;
+                a->Visible = FALSE;
+                KeMemoryBarrier();
+                QcdxDpuPreparePanelOff(a);
+                NTSTATUS pwrSt = STATUS_DEVICE_BUSY;
+                for (ULONG attempt = 0; attempt < 8u; attempt++) {
+                    pwrSt = DadaPanelPower(FALSE);
+                    if (pwrSt != STATUS_DEVICE_BUSY) break;
+                    KeDelayExecutionThread(KernelMode, FALSE, &retryDelay);
+                }
+                if (!NT_SUCCESS(pwrSt)) {
+                    a->PanelOn = TRUE;
+                    a->Visible = TRUE;
+                    KeMemoryBarrier();
+                    QcdxDpuNotifyPanelOn(a);
+                }
+            } else {
+                NTSTATUS pwrSt = STATUS_DEVICE_BUSY;
+                for (ULONG attempt = 0; attempt < 8u; attempt++) {
+                    pwrSt = DadaPanelPower(TRUE);
+                    if (pwrSt != STATUS_DEVICE_BUSY) break;
+                    KeDelayExecutionThread(KernelMode, FALSE, &retryDelay);
+                }
+                if (NT_SUCCESS(pwrSt)) {
+                    (VOID)QcdxPanelApplyBrightnessLocked(a, a->PanelDbv);
+                }
+                a->PanelOn = TRUE;
+                a->Visible = TRUE;
+                KeMemoryBarrier();
+                QcdxDpuNotifyPanelOn(a);
+                InterlockedExchange(&a->FlipPending, 1);
+                QcdxWakeDisplay(a);
+            }
+        } else {
+            a->Visible = wantOn;
+        }
+    } else {
+        a->Visible = wantOn;
+    }
+
+    KeReleaseMutex(&a->DisplayPowerLock, FALSE);
+    return STATUS_SUCCESS;
+}
+
+static VOID QcdxBrightnessRef(PVOID context) {
+    UNREFERENCED_PARAMETER(context);
+}
+
+static NTSTATUS QcdxBrightnessLevels(PVOID context, ULONG bytes, PUCHAR count, PUCHAR levels) {
+    UNREFERENCED_PARAMETER(context);
+    if (!count) return STATUS_INVALID_PARAMETER;
+    *count = 101u;
+    if (bytes < 101u || !levels) return STATUS_BUFFER_TOO_SMALL;
+    for (ULONG i = 0; i < 101u; i++) levels[i] = (UCHAR)i;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS QcdxBrightnessGet(PVOID context, PUCHAR brightness) {
+    QCDX_ADAPTER *a = context;
+    if (!a || !brightness) return STATUS_INVALID_PARAMETER;
+    if (!a->PanelReady && a->DisplayActive && !a->Stopping && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        KeWaitForSingleObject(&a->DisplayPowerLock, Executive, KernelMode, FALSE, NULL);
+        (VOID)QcdxPanelEnsureReadyLocked(a);
+        KeReleaseMutex(&a->DisplayPowerLock, FALSE);
+    }
+    *brightness = a->Brightness;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS QcdxBrightnessSet(PVOID context, UCHAR brightness) {
+    QCDX_ADAPTER *a = context;
+    if (!a || brightness > 100u || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (!a->DisplayActive || a->Stopping) return STATUS_DEVICE_NOT_READY;
+    KeWaitForSingleObject(&a->DisplayPowerLock, Executive, KernelMode, FALSE, NULL);
+    NTSTATUS status = STATUS_SUCCESS;
+    a->Brightness = brightness;
+    ULONG dbv = QcdxBacklightDbv(brightness);
+    a->PanelDbv = dbv;
+    if (a->PanelOn) {
+        status = QcdxPanelEnsureReadyLocked(a);
+        if (NT_SUCCESS(status)) {
+            status = QcdxPanelApplyBrightnessLocked(a, dbv);
+        }
+    }
+    KeReleaseMutex(&a->DisplayPowerLock, FALSE);
+    return status;
+}
+
+NTSTATUS QcdxBrightnessInterface(PVOID context, PQUERY_INTERFACE query) {
+    QCDX_ADAPTER *a = context;
+    if (!a || !a->DisplayActive || !query) return STATUS_NOT_SUPPORTED;
+    static const GUID guid = {0xfde5bba4, 0xb3f9, 0x46fb, {0xbd, 0xaa, 0x07, 0x28, 0xce, 0x31, 0x00, 0xb4}};
+    if (!query->InterfaceType || !RtlEqualMemory(query->InterfaceType, &guid, sizeof(guid)) || query->Version != 1) {
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (query->Size < sizeof(DXGK_BRIGHTNESS_INTERFACE) || !query->Interface) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    DXGK_BRIGHTNESS_INTERFACE value = {
+        sizeof(value), 1, context, QcdxBrightnessRef, QcdxBrightnessRef,
+        QcdxBrightnessLevels, QcdxBrightnessSet, QcdxBrightnessGet
+    };
+    *(DXGK_BRIGHTNESS_INTERFACE *)query->Interface = value;
+    return STATUS_SUCCESS;
+}
+
 VOID QcdxDisplayStop(QCDX_ADAPTER *a) {
     if (!a) return;
     InterlockedExchange(&a->VsyncEnabled, 0);
     InterlockedExchange(&a->FlipPending, 0);
+    QcdxPanelStop(a);
     (VOID)QcdxDpuStop(a);
     a->Visible = FALSE;
     a->DisplayActive = FALSE;
@@ -294,7 +562,7 @@ static BOOLEAN CommitPresentedAtIrql(PVOID context) {
 }
 
 static VOID QcdxDisplayCopyScanout(QCDX_ADAPTER *a) {
-    if (!a || !a->DisplayActive || !a->Framebuffer) return;
+    if (!a || !a->DisplayActive || !a->Framebuffer || !a->PanelOn) return;
     if (!InterlockedExchange(&a->FlipPending, 0)) return;
     if (ExAcquireRundownProtection(&a->ScanoutAccess)) {
         QCDX_SCANOUT_SNAPSHOT snap = {0};

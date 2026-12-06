@@ -974,19 +974,32 @@ static NTSTATUS SetPowerState(PVOID context, ULONG uid, DEVICE_POWER_STATE state
     if (state < PowerDeviceD0 || state > PowerDeviceD3) return STATUS_INVALID_PARAMETER;
     QCDX_ADAPTER *a = context;
     if (a && a->DisplayActive && uid == 0) {
-        a->Visible = (state == PowerDeviceD0);
-        return STATUS_SUCCESS;
+        return QcdxDisplaySetPower(a, uid, state == PowerDeviceD0);
     }
     if (uid != DISPLAY_ADAPTER_HW_ID) return STATUS_NOT_SUPPORTED;
-    if (!a->GpuRegisters.QuadPart) return STATUS_SUCCESS;
+    if (a && a->DisplayActive && state != PowerDeviceD0) {
+        (VOID)QcdxDisplaySetPower(a, uid, FALSE);
+    }
+    if (!a->GpuRegisters.QuadPart) {
+        if (a && a->DisplayActive && state == PowerDeviceD0) {
+            (VOID)QcdxDisplaySetPower(a, uid, TRUE);
+        }
+        return STATUS_SUCCESS;
+    }
     if (state != PowerDeviceD0) {
         if (a->Thread) StopWorker(a);
         return STATUS_SUCCESS;
     }
-    if (a->Thread) return STATUS_SUCCESS;
-    ULONG aborted[QCDX_NODE_COUNT];
-    NTSTATUS status = ResetToFence(a, aborted);
-    return NT_SUCCESS(status) ? StartWorker(a) : status;
+    NTSTATUS status = STATUS_SUCCESS;
+    if (!a->Thread) {
+        ULONG aborted[QCDX_NODE_COUNT];
+        status = ResetToFence(a, aborted);
+        if (NT_SUCCESS(status)) status = StartWorker(a);
+    }
+    if (NT_SUCCESS(status) && a && a->DisplayActive) {
+        (VOID)QcdxDisplaySetPower(a, uid, TRUE);
+    }
+    return status;
 }
 
 static VOID ResetDevice(PVOID context) {
@@ -1004,9 +1017,7 @@ static VOID UnloadDriver(VOID) {
 }
 
 static NTSTATUS QueryInterface(PVOID context, PQUERY_INTERFACE query) {
-    UNREFERENCED_PARAMETER(context);
-    UNREFERENCED_PARAMETER(query);
-    return STATUS_NOT_SUPPORTED;
+    return QcdxBrightnessInterface(context, query);
 }
 
 typedef struct {

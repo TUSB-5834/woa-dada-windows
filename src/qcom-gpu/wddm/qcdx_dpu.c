@@ -689,6 +689,7 @@ static BOOLEAN AdvanceTransaction(PVOID context) {
         return TRUE;
     }
     if (!d->TxState) {
+        if (!d->Adapter->PanelOn) return TRUE;
         LONG64 seq = ReadAcquire64(&d->Queued);
         if ((seq & 1) || seq <= ReadAcquire64(&d->Applied)) return TRUE;
         d->TxSequence = seq;
@@ -815,10 +816,10 @@ static VOID DpuTimerPoll(PEX_TIMER timer, PVOID context) {
         (!d->LastEdge && now - d->PollBegin > d->Period * 2ULL)) {
         wait = 83333ULL;
     }
-    if (d->TxState || ReadAcquire64(&d->Queued) > ReadAcquire64(&d->Applied)) {
+    if (d->TxState || (d->Adapter->PanelOn && ReadAcquire64(&d->Queued) > ReadAcquire64(&d->Applied))) {
         wait = 1500ULL;
     }
-    if (!d->Vsync && !d->TxState && ReadAcquire64(&d->Queued) <= ReadAcquire64(&d->Applied)) {
+    if (!d->Vsync && !d->TxState && (!d->Adapter->PanelOn || ReadAcquire64(&d->Queued) <= ReadAcquire64(&d->Applied))) {
         return;
     }
     if (!d->Stopping && d->Enabled) {
@@ -1328,6 +1329,31 @@ NTSTATUS QcdxDpuStop(QCDX_ADAPTER *a) {
     if (d->Smmu) MmUnmapIoSpace(d->Smmu, 0x1000);
     ExFreePoolWithTag(d, QCDX_TAG);
     return STATUS_SUCCESS;
+}
+
+VOID QcdxDpuPreparePanelOff(QCDX_ADAPTER *a) {
+    if (!a || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    QCDX_DPU *d = a->Dpu;
+    if (!d || !d->Enabled || d->Stopping) return;
+    /* Wait up to 35 ms for any in-flight DPU flip commit to finish before DSI 0x28 Display Off. */
+    ULONGLONG deadline = KeQueryInterruptTime() + 350000ULL;
+    LARGE_INTEGER delay;
+    delay.QuadPart = -10000LL; /* 1 ms */
+    while (d->TxState != 0u && d->TxState != 4u && d->Enabled && !d->Stopping &&
+           KeQueryInterruptTime() < deadline) {
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    }
+}
+
+VOID QcdxDpuNotifyPanelOn(QCDX_ADAPTER *a) {
+    if (!a) return;
+    KIRQL old;
+    KeAcquireSpinLock(&a->QueueLock, &old);
+    QCDX_DPU *d = a->Dpu;
+    if (d && d->Enabled && !d->Stopping && d->Timer) {
+        ExSetTimer(d->Timer, -1500LL, 0, NULL);
+    }
+    KeReleaseSpinLock(&a->QueueLock, old);
 }
 
 VOID QcdxDpuFillInfo(QCDX_ADAPTER *a, qct_escape_dada_dpu_info_t *out) {
