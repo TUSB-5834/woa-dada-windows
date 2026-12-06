@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=Display
 ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=12/06/2026,31.0.8750.62
+DriverVer=12/06/2026,31.0.8750.63
 CatalogFile=qcdxkm8750.cat
 PnpLockdown=1
 
@@ -26,23 +26,28 @@ DelReg=ClearLegacyUmd
 AddReg=QcdxUmdRegistry
 
 [ClearLegacyUmd]
-; Remove any stale third-party/Mesa UMD keys.
-HKR,,UserModeDriverNameWoW
+; Remove any stale third-party/Mesa OpenGL ICD keys (OpenGLOn12 uses D3D12 directly).
 HKR,,OpenGLDriverName
 HKR,,OpenGLDriverNameWow
 
 [QcdxUmdRegistry]
 ; dxgkrnl!DXGADAPTER::Initialize requires non-empty UserModeDriverName on non-ComputeOnly
 ; Display-class adapters (otherwise returns STATUS_OBJECT_NAME_NOT_FOUND 0xC0000034).
-; Use NOCLOBBER (0x00010002) so custom path overrides on existing installs are preserved.
+; Use NOCLOBBER (0x00010002 / 0x00000002) so custom path overrides on existing installs are preserved.
 HKR,,UserModeDriverName,0x00010002,"<>","qcdx11arm64xum","qcdx11arm64xum","qcdx12arm64xum"
+HKR,,UserModeDriverNameWow,0x00010002,"<>","qcdx11x86um","qcdx11x86um","qcdx12x86um"
+HKR,,UserModeDriverCompilerWow,0x00000002,"qcdx12x86um"
+HKR,,GpuStatisticsDriverNameWow,0x00000002,"qcdxsdx86"
 HKR,,InstalledDisplayDrivers,0x00010002,"qcdx11arm64xum","qcdx11arm64xum","qcdx11arm64xum","qcdx12arm64xum"
 ; Adreno 830 (SM8750, a8xx_gen1) UMD baseline settings; UBWC 5.0 (0x8fc519b3) is dynamically
 ; managed in KMD QcdxEnsureUmdRegistryDefaults based on ChipIdOverride (0x70D500 vs 0x70D600).
 HKLM,SOFTWARE\QCOM\Drivers\Dx11UMD,0xf0181c04,0x00010001,0
 HKLM,SOFTWARE\QCOM\Drivers\Dx11UMD,0xdc994e62,0x00010001,0
+HKLM,SOFTWARE\WOW6432Node\QCOM\Drivers\Dx11UMD,0xf0181c04,0x00010001,0
+HKLM,SOFTWARE\WOW6432Node\QCOM\Drivers\Dx11UMD,0xdc994e62,0x00010001,0
 ; Adreno 830 (39-bit SMMUv2) DX12 UMD settings: disable 48-bit Glymur VA partitions (0xdb692cfd)
 HKLM,SOFTWARE\QCOM\Drivers\Dx12UMD,0xdb692cfd,0x00010001,0
+HKLM,SOFTWARE\WOW6432Node\QCOM\Drivers\Dx12UMD,0xdb692cfd,0x00010001,0
 
 [Render.NT.Services]
 AddService=qcdxkm8750,0x00000002,RenderService

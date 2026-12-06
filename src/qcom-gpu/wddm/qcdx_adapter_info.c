@@ -41,7 +41,8 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
         if (q->OutputDataSize < sizeof(DXGK_64_BIT_ONLY_CAPS)) return STATUS_BUFFER_TOO_SMALL;
         DXGK_64_BIT_ONLY_CAPS *c = q->pOutputData;
         RtlZeroMemory(c, sizeof(*c));
-        c->SupportsOnly64Bit = 1;
+        /* Support both 64-bit (ARM64X) and 32-bit (WoW64 x86/CHPE) user-mode drivers. */
+        c->SupportsOnly64Bit = 0;
         return STATUS_SUCCESS;
     }
 

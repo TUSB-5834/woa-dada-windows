@@ -174,39 +174,20 @@ static VOID QcdxDeleteKeyValue(PCWSTR subkeyPath, PCWSTR valueName) {
     }
 }
 
-VOID QcdxEnsureUmdRegistryDefaults(QCDX_ADAPTER *a, BOOLEAN ubwcActive) {
-    if (!a || InterlockedCompareExchange(&a->UmdRegistrySynced, 0, 0) != 0 ||
-        KeGetCurrentIrql() != PASSIVE_LEVEL) {
-        return;
-    }
-    UNICODE_STRING swRoot;
-    RtlInitUnicodeString(&swRoot, L"\\REGISTRY\\MACHINE\\SOFTWARE");
-    OBJECT_ATTRIBUTES rootAttr;
-    InitializeObjectAttributes(&rootAttr, &swRoot, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
-    HANDLE hRoot = NULL;
-    if (!NT_SUCCESS(ZwOpenKey(&hRoot, KEY_READ, &rootAttr))) {
-        return;
-    }
-    ZwClose(hRoot);
-
-    static const PCWSTR parentKeys[] = {
-        L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM",
-        L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM\\Drivers",
-        L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM\\Drivers\\VKUMD",
-    };
+static BOOLEAN QcdxSyncUmdRegistryTree(PCWSTR qcomRoot, PCWSTR driversRoot,
+                                       PCWSTR dx11Key, PCWSTR dx12Key, PCWSTR vkKey,
+                                       BOOLEAN nativeGen1Umd) {
+    const PCWSTR parentKeys[] = {qcomRoot, driversRoot, vkKey};
     for (ULONG i = 0; i < RTL_NUMBER_OF(parentKeys); i++) {
-        if (!QcdxEnsureSubkeyDefaults(parentKeys[i], NULL, 0u)) return;
+        if (!QcdxEnsureSubkeyDefaults(parentKeys[i], NULL, 0u)) return FALSE;
     }
 
     static const PCWSTR dx11Base[] = {L"0xf0181c04", L"0xdc994e62"};
     static const PCWSTR dx12Base[] = {L"0xdb692cfd"};
-    BOOLEAN ok11 = QcdxEnsureSubkeyDefaults(L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM\\Drivers\\Dx11UMD",
-                                            dx11Base, RTL_NUMBER_OF(dx11Base));
-    BOOLEAN ok12 = QcdxEnsureSubkeyDefaults(L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM\\Drivers\\Dx12UMD",
-                                            dx12Base, RTL_NUMBER_OF(dx12Base));
+    BOOLEAN ok11 = QcdxEnsureSubkeyDefaults(dx11Key, dx11Base, RTL_NUMBER_OF(dx11Base));
+    BOOLEAN ok12 = QcdxEnsureSubkeyDefaults(dx12Key, dx12Base, RTL_NUMBER_OF(dx12Base));
     BOOLEAN okVk = TRUE;
-    (VOID)ubwcActive;
-    BOOLEAN nativeGen1Umd = (a->ChipIdOverride == QCT_CHIP_ID_ADRENO_830);
+
     if (nativeGen1Umd) {
         /*
          * Native Adreno 830 (0x70D500 -> 0x44050001, a8xx_gen1, UBWC 5.0) UMD active:
@@ -215,9 +196,9 @@ VOID QcdxEnsureUmdRegistryDefaults(QCDX_ADAPTER *a, BOOLEAN ubwcActive) {
          * When EnableDpuDirectScanout == 0 (displayCaps == 0), DWM's Segment 1 desktop
          * primary remains Linear for GOP scanout while Segment 2 surfaces use UBWC 5.0.
          */
-        QcdxDeleteKeyValue(L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM\\Drivers\\Dx11UMD", L"0x8fc519b3");
-        QcdxDeleteKeyValue(L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM\\Drivers\\Dx12UMD", L"0x8fc519b3");
-        QcdxDeleteKeyValue(L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM\\Drivers\\VKUMD", L"0x8fc519b3");
+        QcdxDeleteKeyValue(dx11Key, L"0x8fc519b3");
+        QcdxDeleteKeyValue(dx12Key, L"0x8fc519b3");
+        QcdxDeleteKeyValue(vkKey, L"0x8fc519b3");
     } else {
         /*
          * When qcdx8480 UMDs run with chipId = 0x70D600 (a8xx_gen2 / UBWC 6.0) for shader
@@ -225,12 +206,9 @@ VOID QcdxEnsureUmdRegistryDefaults(QCDX_ADAPTER *a, BOOLEAN ubwcActive) {
          * bit 12 (0x8fc519b3) must stay 0 so a8xx_gen2 RB/UBWC 6.0 swizzles do not corrupt DWM.
          */
         static const PCWSTR ubwcKey[] = {L"0x8fc519b3"};
-        ok11 = ok11 && QcdxEnsureSubkeyDefaults(L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM\\Drivers\\Dx11UMD",
-                                                ubwcKey, RTL_NUMBER_OF(ubwcKey));
-        ok12 = ok12 && QcdxEnsureSubkeyDefaults(L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM\\Drivers\\Dx12UMD",
-                                                ubwcKey, RTL_NUMBER_OF(ubwcKey));
-        okVk = QcdxEnsureSzSubkeyDefaults(L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM\\Drivers\\VKUMD",
-                                          ubwcKey, RTL_NUMBER_OF(ubwcKey));
+        ok11 = ok11 && QcdxEnsureSubkeyDefaults(dx11Key, ubwcKey, RTL_NUMBER_OF(ubwcKey));
+        ok12 = ok12 && QcdxEnsureSubkeyDefaults(dx12Key, ubwcKey, RTL_NUMBER_OF(ubwcKey));
+        okVk = QcdxEnsureSzSubkeyDefaults(vkKey, ubwcKey, RTL_NUMBER_OF(ubwcKey));
     }
     /*
      * Enable qcvkarm64xum.dll's automatic high-vertex-to-texture-ratio DirectRender punt
@@ -242,10 +220,51 @@ VOID QcdxEnsureUmdRegistryDefaults(QCDX_ADAPTER *a, BOOLEAN ubwcActive) {
      */
     {
         static const WCHAR oneSz[] = L"1";
-        okVk = okVk && QcdxEnsureSzSubkeyValue(L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM\\Drivers\\VKUMD",
-                                               L"0xbf4e2477", oneSz, sizeof(oneSz));
+        okVk = okVk && QcdxEnsureSzSubkeyValue(vkKey, L"0xbf4e2477", oneSz, sizeof(oneSz));
     }
-    if (ok11 && ok12 && okVk) {
+    return ok11 && ok12 && okVk;
+}
+
+VOID QcdxEnsureUmdRegistryDefaults(QCDX_ADAPTER *a, BOOLEAN ubwcActive) {
+    if (!a || InterlockedCompareExchange(&a->UmdRegistrySynced, 0, 0) != 0 ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+    (VOID)ubwcActive;
+    UNICODE_STRING swRoot;
+    RtlInitUnicodeString(&swRoot, L"\\REGISTRY\\MACHINE\\SOFTWARE");
+    OBJECT_ATTRIBUTES rootAttr;
+    InitializeObjectAttributes(&rootAttr, &swRoot, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    HANDLE hRoot = NULL;
+    if (!NT_SUCCESS(ZwOpenKey(&hRoot, KEY_READ, &rootAttr))) {
+        return;
+    }
+    ZwClose(hRoot);
+
+    BOOLEAN nativeGen1Umd = (a->ChipIdOverride == QCT_CHIP_ID_ADRENO_830);
+    BOOLEAN ok64 = QcdxSyncUmdRegistryTree(
+        L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM",
+        L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM\\Drivers",
+        L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM\\Drivers\\Dx11UMD",
+        L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM\\Drivers\\Dx12UMD",
+        L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM\\Drivers\\VKUMD",
+        nativeGen1Umd);
+
+    /*
+     * 32-bit WoW64 processes (x86/CHPE qcdx11x86um.dll, qcdx12x86um.dll, OpenGLOn12, etc.)
+     * read HKLM\SOFTWARE\WOW6432Node\QCOM\Drivers\{Dx11UMD,Dx12UMD,VKUMD}. Mirror the
+     * exact same defaults there so 32-bit DX12 disables 48-bit VA partitions (0xdb692cfd)
+     * and gen2 UBWC 6.0 (0x8fc519b3) identically to 64-bit UMDs.
+     */
+    BOOLEAN ok32 = QcdxEnsureSubkeyDefaults(L"\\REGISTRY\\MACHINE\\SOFTWARE\\WOW6432Node", NULL, 0u) &&
+                   QcdxSyncUmdRegistryTree(
+                       L"\\REGISTRY\\MACHINE\\SOFTWARE\\WOW6432Node\\QCOM",
+                       L"\\REGISTRY\\MACHINE\\SOFTWARE\\WOW6432Node\\QCOM\\Drivers",
+                       L"\\REGISTRY\\MACHINE\\SOFTWARE\\WOW6432Node\\QCOM\\Drivers\\Dx11UMD",
+                       L"\\REGISTRY\\MACHINE\\SOFTWARE\\WOW6432Node\\QCOM\\Drivers\\Dx12UMD",
+                       L"\\REGISTRY\\MACHINE\\SOFTWARE\\WOW6432Node\\QCOM\\Drivers\\VKUMD",
+                       nativeGen1Umd);
+    if (ok64 && ok32) {
         InterlockedExchange(&a->UmdRegistrySynced, 1);
     }
 }
