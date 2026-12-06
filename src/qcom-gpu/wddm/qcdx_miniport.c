@@ -389,6 +389,7 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
             (VOID)QcdxReadServiceDwordParam(L"UbwcBootAttempts", &attempts);
             if (attempts >= 2u) {
                 QcdxWriteServiceDwordParam(L"EnableVerifiedNative830Ubwc", 0u);
+                QcdxWriteServiceDwordParam(L"EnableDpuUbwc", 0u);
                 QcdxWriteServiceDwordParam(L"UbwcBootAttempts", 0u);
                 QcdxWriteServiceDwordParam(L"UbwcAutoDisabled", 1u);
                 native830Umd = 0u;
@@ -401,6 +402,7 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
             /* Self-heal back to 0 so previous EnableNative830Umd=1 cannot trigger UBWC TDR on boot. */
             QcdxWriteServiceDwordParam(L"ChipIdOverride", 0u);
             QcdxWriteServiceDwordParam(L"EnableNative830Umd", 0u);
+            QcdxWriteServiceDwordParam(L"EnableDpuUbwc", 0u);
             idOverride = 0u;
         }
         a->ChipIdOverride = idOverride;
@@ -413,7 +415,7 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     a->EnableDpuDirectScanout = enableDpu;
     ULONG enableDpuUbwc = 0;
     (VOID)QcdxReadServiceDwordParam(L"EnableDpuUbwc", &enableDpuUbwc);
-    a->EnableDpuUbwc = (enableDpuUbwc != 0);
+    a->EnableDpuUbwc = (enableDpuUbwc != 0) && (a->ChipIdOverride == QCT_CHIP_ID_ADRENO_830);
     a->DpuInitStatus = STATUS_NOT_SUPPORTED;
     ULONG kgslRegFix = 0;
     if (QcdxReadServiceDwordParam(L"KgslRegFix", &kgslRegFix)) {

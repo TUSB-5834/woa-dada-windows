@@ -274,6 +274,7 @@ enum qct_resource_type {
 
 /* qct_allocation_info_t.allocFlags (+0x3C) */
 #define QCT_ALLOC_FLAG_TILED_OR_STAGING     (1u << 0)
+#define QCT_ALLOC_FLAG_MACROTILE            (1u << 25) /* qcdxkm8750 0x140653948: 128B pitch / 4-line height Macrotile */
 
 /* qct_allocation_info_t.cpuMemFlags (+0xD0) */
 #define QCT_CPUMEM_FLAG_GPUVA_RESIDENT      (1u << 0)
@@ -294,8 +295,8 @@ typedef struct qct_subresource_info {
     uint32_t slicePitchBytes;   /* +0x20 (abs +0x104) */
     uint32_t ubwcFlagPitch;     /* +0x24 (abs +0x108) */
     uint32_t ubwcFlagOffset;    /* +0x28 (abs +0x10C) */
-    uint32_t planarOffset1;     /* +0x2C (abs +0x110) */
-    uint32_t planarPitch1;      /* +0x30 (abs +0x114) */
+    uint32_t planarOffset1;     /* +0x2C (abs +0x110): Plane 0 UBWC flag buffer size (= pixel payload offset on SM8750) */
+    uint32_t planarPitch1;      /* +0x30 (abs +0x114): Plane 0 UBWC flag buffer stride (e.g. 128B on 1200x2670) */
     uint32_t planarFlagOffset1; /* +0x34 (abs +0x118) */
     uint32_t planarFlagPitch1;  /* +0x38 (abs +0x11C) */
     uint32_t reserved[4];       /* +0x3C..+0x4B */

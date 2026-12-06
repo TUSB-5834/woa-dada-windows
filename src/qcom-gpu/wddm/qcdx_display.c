@@ -719,20 +719,27 @@ static NTSTATUS APIENTRY CommitVidPn(HANDLE adapter, const DXGKARG_COMMITVIDPN *
 
 static __inline BOOLEAN QcdxAllocIsUbwc(const QCDX_ALLOCATION *alloc) {
     if (!alloc) return FALSE;
-    return (alloc->Info.subresources[0].ubwcFlagPitch != 0u) ||
+    const qct_subresource_info_t *sr = &alloc->Info.subresources[0];
+    return (sr->planarOffset1 != 0u && sr->planarPitch1 != 0u) ||
+           (sr->ubwcFlagPitch != 0u) ||
            (((alloc->Info.flags0 & 1u) != 0u) && ((alloc->Info.tileUbwcFlags & 2u) != 0u));
 }
 
 static __inline BOOLEAN QcdxAllocIsTiled(const QCDX_ALLOCATION *alloc) {
     if (!alloc) return FALSE;
     /*
-     * Match official qcdxkm8480.sys (0x1406f4b70..0x1406f4bb8) and qcdx11arm64xum.dll
-     * (0x180170618..0x180170740):
-     *   - bit 0 (0x01) = Macrotile, bit 1 (0x02) = UBWC (when flags0 bit 0 is set)
-     *   - bit 3 (0x08) = RenderTarget, bit 4 (0x10) = ShaderResource in DX11 (NOT Macrotile!)
-     *   - ubwcFlagPitch (+0x108) > 0 identifies an active UBWC metadata flag plane in DX11/DX12.
+     * Verified against SM8750 qcdx11arm64xum.dll (0x180170f48..0x18017107c),
+     * qcdxkm8750.sys (0x1406537f8..0x140653804, 0x140654150..0x14065418c),
+     * qcdxkm8480.sys (0x1406f3cd4..0x1406f3ce0), and live Xiaomi 15 primary probes:
+     *   - subresources[0].planarOffset1 (+0x110) & planarPitch1 (+0x114) carry Plane 0
+     *     UBWC 5.0 flag buffer size (= pixel data offset) & flag pitch (128B on 1200x2670).
+     *   - subresources[0].ubwcFlagPitch (+0x108) > 0 identifies secondary/legacy UBWC layout.
+     *   - allocFlags (+0x3C) bit 25 (QCT_ALLOC_FLAG_MACROTILE) identifies Macrotile surfaces.
+     *   - tileUbwcFlags (+0x8C) bits 0..1 are preserved for legacy DX11 tiled/UBWC paths;
+     *     bits 3/4/8/14 (e.g. 0x4118) are DX11 bind/usage flags and NOT Macrotile.
      */
     return QcdxAllocIsUbwc(alloc) ||
+           ((alloc->Info.allocFlags & QCT_ALLOC_FLAG_MACROTILE) != 0u) ||
            (((alloc->Info.flags0 & 1u) != 0u) && ((alloc->Info.tileUbwcFlags & 3u) != 0u));
 }
 
@@ -764,14 +771,34 @@ static NTSTATUS APIENTRY SetVidPnSourceAddress(HANDLE adapter, const DXGKARG_SET
         }
         ULONG candOff = alloc->Info.subresources[0].offsetBytes;
         if (isUbwc) {
-            metaPitch = alloc->Info.subresources[0].ubwcFlagPitch;
-            uint32_t rawFlagOff = alloc->Info.subresources[0].ubwcFlagOffset;
-            uint32_t computedMeta = (rawFlagOff == 0u && candOff > 0u)
-                                    ? 0u : (uint32_t)(candOff + rawFlagOff);
-            if ((ULONGLONG)candOff < alloc->AlignedSize &&
-                (ULONGLONG)computedMeta < alloc->AlignedSize) {
-                dataOffset = candOff;
-                metaOffset = computedMeta;
+            const qct_subresource_info_t *sr = &alloc->Info.subresources[0];
+            if (sr->planarOffset1 != 0u && sr->planarPitch1 != 0u) {
+                /*
+                 * Plane 0 RGB UBWC 5.0 layout (qcdx11arm64xum.dll 0x180170f48..0x180171040,
+                 * qcdxkm8750.sys 0x1406537f8..0x140653804, verified on live Xiaomi 15):
+                 *   offsetBytes (+0x100)   = UBWC flag buffer offset (0x0)
+                 *   planarOffset1 (+0x110) = UBWC flag buffer size (= pixel payload offset, 0x15000)
+                 *   planarPitch1 (+0x114)  = UBWC flag buffer stride (0x80 = 128 bytes)
+                 */
+                metaPitch = sr->planarPitch1;
+                uint32_t computedMeta = candOff;
+                uint32_t computedData = candOff + sr->planarOffset1;
+                if (computedData >= candOff &&
+                    (ULONGLONG)computedData < alloc->AlignedSize &&
+                    (ULONGLONG)computedMeta < alloc->AlignedSize) {
+                    metaOffset = computedMeta;
+                    dataOffset = computedData;
+                }
+            } else {
+                metaPitch = sr->ubwcFlagPitch;
+                uint32_t rawFlagOff = sr->ubwcFlagOffset;
+                uint32_t computedMeta = (rawFlagOff == 0u && candOff > 0u)
+                                        ? 0u : (uint32_t)(candOff + rawFlagOff);
+                if ((ULONGLONG)candOff < alloc->AlignedSize &&
+                    (ULONGLONG)computedMeta < alloc->AlignedSize) {
+                    dataOffset = candOff;
+                    metaOffset = computedMeta;
+                }
             }
         } else if (isTiled) {
             if (candOff && (ULONGLONG)candOff < alloc->AlignedSize) {
@@ -812,7 +839,7 @@ static NTSTATUS APIENTRY SetVidPnSourceAddress(HANDLE adapter, const DXGKARG_SET
             flip.Pitch = pitch;
             flip.MetaPitch = metaPitch;
             flip.Format = alloc ? alloc->Info.format : (ULONG)a->DisplayInfo.ColorFormat;
-            flip.TileUbwcFlags = alloc ? alloc->Info.tileUbwcFlags : 0u;
+            flip.TileUbwcFlags = alloc ? alloc->Info.allocFlags : 0u;
             flip.IsTiled = isTiled;
             flip.IsUbwc = isUbwc;
             if (NT_SUCCESS(QcdxDpuQueue(a, &flip))) {

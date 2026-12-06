@@ -113,6 +113,9 @@ typedef struct {
     ULONG Frame;
     ULONG AutoRefresh;
     ULONG PpMask;
+    ULONG OrigMdssUbwcCtrl2;
+    ULONG OrigMdssUbwcPred;
+    BOOLEAN MdssUbwcUpdated;
     BOOLEAN Restored;
     BOOLEAN ActiveIsGop;
     BOOLEAN ActiveIsTiled;
@@ -515,26 +518,14 @@ static VOID ProgramInheritedGopPipes(QCDX_DPU *d) {
 
 static ULONG ComputeUbwcUnpack(ULONG qctFormat, ULONG inheritedUnpack) {
     /*
-     * Verified against qcdxkm8480.sys 0x140485c00 (tight Macrotile/UBWC unpack patterns):
-     *   - B8G8R8A8 / B8G8R8X8 (87, 88, 91, D3DDDIFMT_A8R8G8B8=21, X8R8G8B8=22): 0x03020001
-     *   - R8G8B8A8 / R10G10B10A2 (28, 29, 24, D3DDDIFMT_A8B8G8R8=32, A2B10G10R10=31): 0x03010002
+     * Verified against SM8750 qcdxkm8750.sys (0x1401670c0..0x140167104 + 0x1400f7530):
+     * On DPU 12.0 (UBWC_VER == 2 / UBWC 5.0), the UBWC unpack converter swaps byte 0 and
+     * byte 2 for B8G8R8A8/B8G8R8X8 (0x03020001 -> 0x03010002), while R8G8B8A8 / R10G10B10A2
+     * also use 0x03010002.
      */
-    ULONG order = 0x03020001u;
-    switch (qctFormat) {
-    case 28u: /* DXGI_FORMAT_R8G8B8A8_UNORM */
-    case 29u: /* DXGI_FORMAT_R8G8B8A8_UNORM_SRGB */
-    case 24u: /* DXGI_FORMAT_R10G10B10A2_UNORM */
-    case D3DDDIFMT_A8B8G8R8:
-    case D3DDDIFMT_X8B8G8R8:
-    case D3DDDIFMT_A2B10G10R10:
-        order = 0x03010002u;
-        break;
-    default:
-        order = 0x03020001u;
-        break;
-    }
+    UNREFERENCED_PARAMETER(qctFormat);
     UNREFERENCED_PARAMETER(inheritedUnpack);
-    return order;
+    return 0x03010002u;
 }
 
 static ULONG ComputeLinearUnpack(ULONG qctFormat, ULONG inheritedUnpack) {
@@ -607,6 +598,8 @@ static VOID ProgramFlipPipes(QCDX_DPU *d, const QCDX_DPU_FLIP *flip) {
             ULONG fetchCfg = (p->OrigFetchConfig48 && p->OrigFetchConfig48 != MAXULONG)
                              ? p->OrigFetchConfig48 : 0x00000087u;
 
+            ULONG imgSize = (d->Adapter->DisplayInfo.Height << 16) | d->Adapter->DisplayInfo.Width;
+            DpuWrite(d, p->Base + 0x04u, imgSize);
             DpuWrite(d, p->Base + 0x08u, srcXy);
             DpuWrite(d, p->Base + 0x14u, (ULONG)flip->Physical);
             if (flip->IsUbwc) {
@@ -623,6 +616,12 @@ static VOID ProgramFlipPipes(QCDX_DPU *d, const QCDX_DPU_FLIP *flip) {
             DpuWrite(d, p->Base + 0x34u, unpack);
             DpuWrite(d, p->Base + 0x38u, opMode);
             if (flip->IsUbwc) {
+                if (d->ActiveIsUbwc) {
+                    ULONG prevErr = DpuRead(d, p->Base + 0x138u);
+                    if (prevErr && prevErr != MAXULONG) {
+                        InterlockedOr(&d->LatchedUbwcErr, (LONG)prevErr);
+                    }
+                }
                 DpuWrite(d, p->Base + 0x138u, 0x80000000u); /* Clear SSPP_UBWC_ERROR_STATUS */
             }
         } else {
@@ -631,6 +630,7 @@ static VOID ProgramFlipPipes(QCDX_DPU *d, const QCDX_DPU_FLIP *flip) {
             ULONG opMode = p->OrigOpMode & ~1u; /* Clear BWC_EN */
 
             if (d->ActiveIsTiled) {
+                DpuWrite(d, p->Base + 0x04u, p->OrigImgSize);
                 DpuWrite(d, p->Base + 0x08u, p->OrigSrcXy);
                 DpuWrite(d, p->Base + 0x1Cu, p->OrigAddr2);
                 DpuWrite(d, p->Base + 0x28u, p->OrigStride1);
@@ -866,7 +866,7 @@ BOOLEAN QcdxDpuEnabled(QCDX_ADAPTER *a) {
 }
 
 BOOLEAN QcdxDpuUbwcActive(QCDX_ADAPTER *a) {
-    return a && a->EnableDpuUbwc && QcdxDpuEnabled(a);
+    return a && a->EnableDpuUbwc && (a->ChipIdOverride == QCT_CHIP_ID_ADRENO_830) && QcdxDpuEnabled(a);
 }
 
 NTSTATUS QcdxDpuQueue(QCDX_ADAPTER *a, const QCDX_DPU_FLIP *flip) {
@@ -920,6 +920,12 @@ VOID QcdxDpuRestoreRegisters(QCDX_ADAPTER *a) {
     QCDX_DPU *d = a->Dpu;
     if (!d || !d->Registers || d->Restored) return;
     RestoreTxGate(d);
+    if (d->Mdss && d->MdssUbwcUpdated) {
+        WRITE_REGISTER_ULONG((PULONG)(d->Mdss + 0x150u), d->OrigMdssUbwcCtrl2);
+        WRITE_REGISTER_ULONG((PULONG)(d->Mdss + 0x154u), d->OrigMdssUbwcPred);
+        KeMemoryBarrier();
+        d->MdssUbwcUpdated = FALSE;
+    }
     ProgramInheritedGopPipes(d);
     FlushCtls(d);
 }
@@ -1063,13 +1069,31 @@ NTSTATUS QcdxDpuInitialize(QCDX_ADAPTER *a) {
     if (!NT_SUCCESS(status)) goto failed;
 
     PHYSICAL_ADDRESS p;
+    p.QuadPart = 0xAE00000;
+    d->Mdss = MmMapIoSpaceEx(p, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
     p.QuadPart = 0xAE01000;
     d->Registers = MmMapIoSpaceEx(p, QCDX_DPU_REGISTER_BYTES, PAGE_READWRITE | PAGE_NOCACHE);
     p.QuadPart = 0x15000000;
     d->Smmu = MmMapIoSpaceEx(p, 0x1000, PAGE_READONLY | PAGE_NOCACHE);
-    if (!d->Registers || !d->Smmu) {
+    if (!d->Mdss || !d->Registers || !d->Smmu) {
         status = STATUS_INSUFFICIENT_RESOURCES;
         goto failed;
+    }
+    d->OrigMdssUbwcCtrl2 = READ_REGISTER_ULONG((PULONG)(d->Mdss + 0x150u));
+    d->OrigMdssUbwcPred = READ_REGISTER_ULONG((PULONG)(d->Mdss + 0x154u));
+    if (a->EnableDpuUbwc && a->ChipIdOverride == QCT_CHIP_ID_ADRENO_830 &&
+        d->Platform.HwVersion == 0xC0000000u) {
+        /*
+         * SM8750 DPU 12.0 (UBWC 5.0, upstream Linux msm_mdss_setup_ubwc_dec_50):
+         * Xiaomi 15 UEFI leaves REG_MDSS_UBWC_CTRL_2 (+0x150) at 3 (UBWC 4.3), which
+         * causes DPU12 to decode constant-color tiles cleanly while rejecting Adreno 830
+         * UBWC 5.0 compressed blocks. Program CTRL_2 = 4 (UBWC 5.0) and PREDICTION_MODE = 1
+         * while preserving UEFI's verified UBWC_STATIC (+0x144 = 0x0000103E).
+         */
+        WRITE_REGISTER_ULONG((PULONG)(d->Mdss + 0x150u), 4u);
+        WRITE_REGISTER_ULONG((PULONG)(d->Mdss + 0x154u), 1u);
+        KeMemoryBarrier();
+        d->MdssUbwcUpdated = TRUE;
     }
 
     PLATFORM_LOCK_GUARD smmuGuard = {0};
@@ -1299,6 +1323,7 @@ NTSTATUS QcdxDpuStop(QCDX_ADAPTER *a) {
     (VOID)ReleaseClocks(d);
     (VOID)RestoreAhb(&d->Platform);
     (VOID)SynchronizeStop(a, d, TRUE);
+    if (d->Mdss) MmUnmapIoSpace(d->Mdss, PAGE_SIZE);
     if (d->Registers) MmUnmapIoSpace(d->Registers, QCDX_DPU_REGISTER_BYTES);
     if (d->Smmu) MmUnmapIoSpace(d->Smmu, 0x1000);
     ExFreePoolWithTag(d, QCDX_TAG);
@@ -1317,12 +1342,13 @@ VOID QcdxDpuFillInfo(QCDX_ADAPTER *a, qct_escape_dada_dpu_info_t *out) {
     QCDX_DPU *d = a->Dpu;
     if (d) {
         out->dpuEnabled = (d->Enabled && !d->Stopping) ? 1u : 0u;
-        out->dpuUbwcEnabled = (out->dpuEnabled && a->EnableDpuUbwc) ? 1u : 0u;
+        out->dpuUbwcEnabled = (out->dpuEnabled && a->EnableDpuUbwc &&
+                               a->ChipIdOverride == QCT_CHIP_ID_ADRENO_830) ? 1u : 0u;
         out->dpuProofMask = d->Platform.ProofMask;
         out->hwVersion = d->Platform.HwVersion;
-        out->mdssUbwcStatic = d->Platform.MdssUbwcStatic;
-        out->mdssUbwcCtrl2 = d->Platform.MdssUbwcCtrl2;
-        out->mdssBwc = d->Platform.MdssBwc;
+        out->mdssUbwcStatic = d->Mdss ? READ_REGISTER_ULONG((PULONG)(d->Mdss + 0x144u)) : d->Platform.MdssUbwcStatic;
+        out->mdssUbwcCtrl2 = d->Mdss ? READ_REGISTER_ULONG((PULONG)(d->Mdss + 0x150u)) : d->Platform.MdssUbwcCtrl2;
+        out->mdssBwc = d->Mdss ? READ_REGISTER_ULONG((PULONG)(d->Mdss + 0x154u)) : d->Platform.MdssBwc;
         out->pipeCount = d->PipeCount;
         out->ctlCount = d->CtlCount;
         out->intfBase = d->Intf;
@@ -1332,7 +1358,16 @@ VOID QcdxDpuFillInfo(QCDX_ADAPTER *a, qct_escape_dada_dpu_info_t *out) {
         out->ubwcFlips = (uint64_t)ReadAcquire64(&d->UbwcFlipCount);
         out->teEdges = (uint64_t)ReadAcquire64(&d->TeEdgeCount);
         out->lastFlipMode = (uint32_t)InterlockedCompareExchange(&d->LastFlipMode, 0, 0);
-        out->ubwcErrStatus = (uint32_t)InterlockedCompareExchange(&d->LatchedUbwcErr, 0, 0);
+        {
+            uint32_t err = (uint32_t)InterlockedCompareExchange(&d->LatchedUbwcErr, 0, 0);
+            if (d->Registers && d->ActiveIsUbwc) {
+                for (ULONG ei = 0; ei < d->PipeCount; ei++) {
+                    ULONG liveErr = DpuRead(d, d->Pipes[ei].Base + 0x138u);
+                    if (liveErr && liveErr != MAXULONG) err |= liveErr;
+                }
+            }
+            out->ubwcErrStatus = err;
+        }
         out->smmuSmr[0] = d->Platform.Smr[0];
         out->smmuSmr[1] = d->Platform.Smr[1];
         out->smmuS2cr[0] = d->Platform.S2cr[0];
