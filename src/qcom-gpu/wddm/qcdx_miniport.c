@@ -270,6 +270,202 @@ VOID QcdxEnsureUmdRegistryDefaults(QCDX_ADAPTER *a, BOOLEAN ubwcActive) {
     }
 }
 
+#ifndef STATUS_CALLBACK_BYPASS
+#define STATUS_CALLBACK_BYPASS ((NTSTATUS)0xC0000503L)
+#endif
+#ifndef KEY_WOW64_64KEY
+#define KEY_WOW64_64KEY 0x0100u
+#endif
+#ifndef KEY_WOW64_32KEY
+#define KEY_WOW64_32KEY 0x0200u
+#endif
+
+static LARGE_INTEGER QcdxWow64RegCookie;
+static volatile LONG QcdxWow64RegRegistered = 0;
+static volatile LONG QcdxWow64RegRedirectActive = 0;
+
+static __inline WCHAR QcdxAsciiLowerW(WCHAR c) {
+    return (c >= L'A' && c <= L'Z') ? (WCHAR)(c + (L'a' - L'A')) : c;
+}
+
+static LONG QcdxMatchUmdKeySuffix(PCUNICODE_STRING name) {
+    static const struct {
+        PCWSTR Suffix;
+        ULONG Len;
+    } kSuffixes[3] = {
+        { L"dx11umd", 7u },
+        { L"dx12umd", 7u },
+        { L"vkumd",   5u },
+    };
+    if (!name || !name->Buffer || name->Length < 10u) return -1;
+    ULONG len = name->Length / sizeof(WCHAR);
+    while (len > 0 && name->Buffer[len - 1] == L'\\') len--;
+    for (LONG idx = 0; idx < 3; idx++) {
+        ULONG sLen = kSuffixes[idx].Len;
+        if (len < sLen) continue;
+        if (len > sLen && name->Buffer[len - sLen - 1] != L'\\') continue;
+        BOOLEAN match = TRUE;
+        for (ULONG i = 0; i < sLen; i++) {
+            if (QcdxAsciiLowerW(name->Buffer[len - sLen + i]) != kSuffixes[idx].Suffix[i]) {
+                match = FALSE;
+                break;
+            }
+        }
+        if (match) return idx;
+    }
+    return -1;
+}
+
+static NTSTATUS QcdxWow64UmdRegCallback(PVOID callbackContext, PVOID arg1, PVOID arg2) {
+    UNREFERENCED_PARAMETER(callbackContext);
+    if ((REG_NOTIFY_CLASS)(ULONG_PTR)arg1 != RegNtPreOpenKeyEx) {
+        return STATUS_SUCCESS;
+    }
+    if (InterlockedCompareExchange(&QcdxWow64RegRedirectActive, 0, 0) == 0 ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return STATUS_SUCCESS;
+    }
+    PREG_OPEN_KEY_INFORMATION_V1 info = (PREG_OPEN_KEY_INFORMATION_V1)arg2;
+    if (!info || !info->CompleteName || !info->CompleteName->Buffer ||
+        !info->CompleteName->Length || !info->ResultObject) {
+        return STATUS_SUCCESS;
+    }
+    /*
+     * Only redirect 32-bit WoW64 user-mode read opens. Kernel-mode opens (including our
+     * own ZwOpenKey below) have CheckAccessMode == KernelMode, preventing recursion.
+     */
+    if (info->CheckAccessMode != UserMode || !IoIs32bitProcess(NULL)) {
+        return STATUS_SUCCESS;
+    }
+    if ((info->DesiredAccess & (KEY_SET_VALUE | KEY_CREATE_SUB_KEY | DELETE |
+                                WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL)) != 0) {
+        return STATUS_SUCCESS;
+    }
+
+    LONG umdIdx = QcdxMatchUmdKeySuffix(info->CompleteName);
+    if (umdIdx < 0) {
+        return STATUS_SUCCESS;
+    }
+
+    /*
+     * Qualcomm's 32-bit qcdx11x86um.dll / qcdx12x86um.dll pass KEY_WOW64_64KEY (0x101) to
+     * RegOpenKeyExA("Software\\QCOM\\Drivers\\Dx1[12]UMD"), bypassing WOW6432Node and reading
+     * the 64-bit native Adreno 830 UBWC 5.0 tree while running with compat chipId 0x70D600
+     * (a8xx_gen2 / UBWC 6.0). Redirect exact 64-bit UMD key opens from 32-bit processes to
+     * HKLM\SOFTWARE\WOW6432Node\QCOM\Drivers\{Dx11UMD,Dx12UMD,VKUMD} where 0x8fc519b3 = 0.
+     */
+    WCHAR fullBuf[256];
+    ULONG pos = 0;
+    if (info->RootObject) {
+        PCUNICODE_STRING rootName = NULL;
+        NTSTATUS idStatus = CmCallbackGetKeyObjectIDEx(&QcdxWow64RegCookie, info->RootObject,
+                                                       NULL, &rootName, 0);
+        if (!NT_SUCCESS(idStatus) || !rootName || !rootName->Buffer) {
+            return STATUS_SUCCESS;
+        }
+        ULONG rootChars = rootName->Length / sizeof(WCHAR);
+        while (rootChars > 0 && rootName->Buffer[rootChars - 1] == L'\\') rootChars--;
+        if (rootChars >= RTL_NUMBER_OF(fullBuf) - 2u) {
+            CmCallbackReleaseKeyObjectIDEx(rootName);
+            return STATUS_SUCCESS;
+        }
+        RtlCopyMemory(fullBuf, rootName->Buffer, rootChars * sizeof(WCHAR));
+        pos = rootChars;
+        CmCallbackReleaseKeyObjectIDEx(rootName);
+        if (info->CompleteName->Buffer[0] != L'\\') {
+            fullBuf[pos++] = L'\\';
+        }
+    }
+    ULONG subChars = info->CompleteName->Length / sizeof(WCHAR);
+    while (subChars > 0 && info->CompleteName->Buffer[subChars - 1] == L'\\') subChars--;
+    if (pos + subChars >= RTL_NUMBER_OF(fullBuf)) {
+        return STATUS_SUCCESS;
+    }
+    RtlCopyMemory(fullBuf + pos, info->CompleteName->Buffer, subChars * sizeof(WCHAR));
+    pos += subChars;
+    fullBuf[pos] = L'\0';
+
+    UNICODE_STRING fullName;
+    fullName.Buffer = fullBuf;
+    fullName.Length = (USHORT)(pos * sizeof(WCHAR));
+    fullName.MaximumLength = (USHORT)((pos + 1u) * sizeof(WCHAR));
+
+    static const PCWSTR kSrcPaths[3] = {
+        L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM\\Drivers\\Dx11UMD",
+        L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM\\Drivers\\Dx12UMD",
+        L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM\\Drivers\\VKUMD",
+    };
+    static const PCWSTR kDstPaths[3] = {
+        L"\\REGISTRY\\MACHINE\\SOFTWARE\\WOW6432Node\\QCOM\\Drivers\\Dx11UMD",
+        L"\\REGISTRY\\MACHINE\\SOFTWARE\\WOW6432Node\\QCOM\\Drivers\\Dx12UMD",
+        L"\\REGISTRY\\MACHINE\\SOFTWARE\\WOW6432Node\\QCOM\\Drivers\\VKUMD",
+    };
+
+    UNICODE_STRING expectedSrc;
+    RtlInitUnicodeString(&expectedSrc, kSrcPaths[umdIdx]);
+    if (!RtlEqualUnicodeString(&fullName, &expectedSrc, TRUE)) {
+        return STATUS_SUCCESS;
+    }
+
+    UNICODE_STRING targetDst;
+    RtlInitUnicodeString(&targetDst, kDstPaths[umdIdx]);
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &targetDst, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+
+    ACCESS_MASK openAccess = (info->DesiredAccess &
+                              (STANDARD_RIGHTS_READ | KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS | KEY_NOTIFY));
+    if (!openAccess) openAccess = KEY_READ;
+
+    HANDLE hKey = NULL;
+    NTSTATUS st = ZwOpenKey(&hKey, openAccess, &oa);
+    if (!NT_SUCCESS(st)) {
+        return STATUS_SUCCESS;
+    }
+
+    PVOID keyObj = NULL;
+    POBJECT_TYPE keyType = info->ObjectType ? (POBJECT_TYPE)info->ObjectType : *CmKeyObjectType;
+    st = ObReferenceObjectByHandle(hKey, openAccess, keyType, KernelMode, &keyObj, NULL);
+    ZwClose(hKey);
+    if (!NT_SUCCESS(st) || !keyObj) {
+        return STATUS_SUCCESS;
+    }
+
+    *info->ResultObject = keyObj;
+    info->GrantedAccess = openAccess;
+    if (info->Disposition) {
+        *info->Disposition = REG_OPENED_EXISTING_KEY;
+    }
+    return STATUS_CALLBACK_BYPASS;
+}
+
+static VOID QcdxRegisterWow64RegRedirect(VOID) {
+    if (!DadaGpuDriverObject || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    if (InterlockedCompareExchange(&QcdxWow64RegRegistered, 1, 0) != 0) return;
+
+    static const PCWSTR kAltitudes[] = {
+        L"327510", L"327511", L"327512", L"327513", L"327514"
+    };
+    NTSTATUS st = STATUS_UNSUCCESSFUL;
+    for (ULONG i = 0; i < RTL_NUMBER_OF(kAltitudes); i++) {
+        UNICODE_STRING alt;
+        RtlInitUnicodeString(&alt, kAltitudes[i]);
+        st = CmRegisterCallbackEx(QcdxWow64UmdRegCallback, &alt, DadaGpuDriverObject,
+                                  NULL, &QcdxWow64RegCookie, NULL);
+        if (NT_SUCCESS(st)) {
+            return;
+        }
+    }
+    InterlockedExchange(&QcdxWow64RegRegistered, 0);
+}
+
+static VOID QcdxUnregisterWow64RegRedirect(VOID) {
+    InterlockedExchange(&QcdxWow64RegRedirectActive, 0);
+    if (InterlockedExchange(&QcdxWow64RegRegistered, 0) != 0) {
+        (VOID)CmUnRegisterCallback(QcdxWow64RegCookie);
+        QcdxWow64RegCookie.QuadPart = 0;
+    }
+}
+
 static BOOLEAN Barrier(PVOID context) {
     UNREFERENCED_PARAMETER(context);
     return TRUE;
@@ -534,6 +730,7 @@ static NTSTATUS StartWorker(QCDX_ADAPTER *a) {
 
 NTSTATUS QcdxStopDeviceInternal(QCDX_ADAPTER *a) {
     if (!a) return STATUS_SUCCESS;
+    InterlockedExchange(&QcdxWow64RegRedirectActive, 0);
     StopWorker(a);
     GpuStop(&a->Hardware);
     QcdxDisplayStop(a);
@@ -631,6 +828,12 @@ static NTSTATUS StartDevice(PVOID context, PDXGK_START_INFO start, PDXGKRNL_INTE
     }
     if (NT_SUCCESS(status)) {
         QcdxEnsureUmdRegistryDefaults(a, QcdxDpuUbwcActive(a));
+        if (a->ChipIdOverride == QCT_CHIP_ID_ADRENO_830) {
+            QcdxRegisterWow64RegRedirect();
+            InterlockedExchange(&QcdxWow64RegRedirectActive, 1);
+        } else {
+            InterlockedExchange(&QcdxWow64RegRedirectActive, 0);
+        }
     }
 
     if (NT_SUCCESS(status)) DadaRenderRecord(DadaRenderWorker, STATUS_PENDING);
@@ -796,6 +999,7 @@ static VOID ResetDevice(PVOID context) {
 }
 
 static VOID UnloadDriver(VOID) {
+    QcdxUnregisterWow64RegRedirect();
     DadaRenderCloseTrace();
 }
 
