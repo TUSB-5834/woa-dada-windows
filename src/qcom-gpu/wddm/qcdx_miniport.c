@@ -145,7 +145,36 @@ static BOOLEAN QcdxEnsureSzSubkeyDefaults(PCWSTR subkeyPath, const PCWSTR *names
     return TRUE;
 }
 
-static VOID QcdxEnsureUmdRegistryDefaults(QCDX_ADAPTER *a) {
+static BOOLEAN QcdxEnsureSzSubkeyValue(PCWSTR subkeyPath, PCWSTR valueName, PCWSTR defaultStr, ULONG defaultBytes) {
+    UNICODE_STRING uPath;
+    RtlInitUnicodeString(&uPath, subkeyPath);
+    OBJECT_ATTRIBUTES attr;
+    InitializeObjectAttributes(&attr, &uPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    HANDLE key = NULL;
+    ULONG disposition = 0;
+    if (!NT_SUCCESS(ZwCreateKey(&key, KEY_QUERY_VALUE | KEY_SET_VALUE, &attr, 0, NULL,
+                                REG_OPTION_NON_VOLATILE, &disposition))) {
+        return FALSE;
+    }
+    QcdxEnsureSzDefault(key, valueName, defaultStr, defaultBytes);
+    ZwClose(key);
+    return TRUE;
+}
+
+static VOID QcdxDeleteKeyValue(PCWSTR subkeyPath, PCWSTR valueName) {
+    UNICODE_STRING uPath, uName;
+    RtlInitUnicodeString(&uPath, subkeyPath);
+    RtlInitUnicodeString(&uName, valueName);
+    OBJECT_ATTRIBUTES attr;
+    InitializeObjectAttributes(&attr, &uPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    HANDLE key = NULL;
+    if (NT_SUCCESS(ZwOpenKey(&key, KEY_SET_VALUE, &attr))) {
+        (VOID)ZwDeleteValueKey(key, &uName);
+        ZwClose(key);
+    }
+}
+
+VOID QcdxEnsureUmdRegistryDefaults(QCDX_ADAPTER *a, BOOLEAN ubwcActive) {
     if (!a || InterlockedCompareExchange(&a->UmdRegistrySynced, 0, 0) != 0 ||
         KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return;
@@ -163,20 +192,59 @@ static VOID QcdxEnsureUmdRegistryDefaults(QCDX_ADAPTER *a) {
     static const PCWSTR parentKeys[] = {
         L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM",
         L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM\\Drivers",
+        L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM\\Drivers\\VKUMD",
     };
     for (ULONG i = 0; i < RTL_NUMBER_OF(parentKeys); i++) {
         if (!QcdxEnsureSubkeyDefaults(parentKeys[i], NULL, 0u)) return;
     }
 
-    static const PCWSTR dx11Values[] = {L"0xf0181c04", L"0xdc994e62", L"0x8fc519b3"};
-    static const PCWSTR dx12Values[] = {L"0xdb692cfd", L"0x8fc519b3"};
-    static const PCWSTR vkValues[]   = {L"0x8fc519b3"};
+    static const PCWSTR dx11Base[] = {L"0xf0181c04", L"0xdc994e62"};
+    static const PCWSTR dx12Base[] = {L"0xdb692cfd"};
     BOOLEAN ok11 = QcdxEnsureSubkeyDefaults(L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM\\Drivers\\Dx11UMD",
-                                            dx11Values, RTL_NUMBER_OF(dx11Values));
+                                            dx11Base, RTL_NUMBER_OF(dx11Base));
     BOOLEAN ok12 = QcdxEnsureSubkeyDefaults(L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM\\Drivers\\Dx12UMD",
-                                            dx12Values, RTL_NUMBER_OF(dx12Values));
-    BOOLEAN okVk = QcdxEnsureSzSubkeyDefaults(L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM\\Drivers\\VKUMD",
-                                              vkValues, RTL_NUMBER_OF(vkValues));
+                                            dx12Base, RTL_NUMBER_OF(dx12Base));
+    BOOLEAN okVk = TRUE;
+    (VOID)ubwcActive;
+    BOOLEAN nativeGen1Umd = (a->ChipIdOverride == QCT_CHIP_ID_ADRENO_830);
+    if (nativeGen1Umd) {
+        /*
+         * Native Adreno 830 (0x70D500 -> 0x44050001, a8xx_gen1, UBWC 5.0) UMD active:
+         * enable hardware UBWC 5.0 across DX11, DX12, and Vulkan for all render targets,
+         * depth/stencil, textures, and cross-API shared DXGI swapchain surfaces.
+         * When EnableDpuDirectScanout == 0 (displayCaps == 0), DWM's Segment 1 desktop
+         * primary remains Linear for GOP scanout while Segment 2 surfaces use UBWC 5.0.
+         */
+        QcdxDeleteKeyValue(L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM\\Drivers\\Dx11UMD", L"0x8fc519b3");
+        QcdxDeleteKeyValue(L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM\\Drivers\\Dx12UMD", L"0x8fc519b3");
+        QcdxDeleteKeyValue(L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM\\Drivers\\VKUMD", L"0x8fc519b3");
+    } else {
+        /*
+         * When qcdx8480 UMDs run with chipId = 0x70D600 (a8xx_gen2 / UBWC 6.0) for shader
+         * compiler compatibility on physical Adreno 830 (a8xx_gen1 / UBWC 5.0), A8xSettings+0x1660
+         * bit 12 (0x8fc519b3) must stay 0 so a8xx_gen2 RB/UBWC 6.0 swizzles do not corrupt DWM.
+         */
+        static const PCWSTR ubwcKey[] = {L"0x8fc519b3"};
+        ok11 = ok11 && QcdxEnsureSubkeyDefaults(L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM\\Drivers\\Dx11UMD",
+                                                ubwcKey, RTL_NUMBER_OF(ubwcKey));
+        ok12 = ok12 && QcdxEnsureSubkeyDefaults(L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM\\Drivers\\Dx12UMD",
+                                                ubwcKey, RTL_NUMBER_OF(ubwcKey));
+        okVk = QcdxEnsureSzSubkeyDefaults(L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM\\Drivers\\VKUMD",
+                                          ubwcKey, RTL_NUMBER_OF(ubwcKey));
+    }
+    /*
+     * Enable qcvkarm64xum.dll's automatic high-vertex-to-texture-ratio DirectRender punt
+     * (A8xSettings+0x196c, hash 0xbf4e2477, default 0 = disabled) at threshold "1".
+     * Heavy-geometry textured workloads (e.g. FurMark 2's 128 shells x 240k indices = 10.24M tris)
+     * otherwise stay in Concurrent Binning, repeatedly overflowing and reallocating visibility
+     * streams (1 -> 4 -> 8 -> 17 -> 34 MiB) and running ~40-50% slower than OpenGL-on-D3D12,
+     * while untextured/mixed passes (denominator == 0 or drawCount/denom > 1) keep GMEM Binning.
+     */
+    {
+        static const WCHAR oneSz[] = L"1";
+        okVk = okVk && QcdxEnsureSzSubkeyValue(L"\\REGISTRY\\MACHINE\\SOFTWARE\\QCOM\\Drivers\\VKUMD",
+                                               L"0xbf4e2477", oneSz, sizeof(oneSz));
+    }
     if (ok11 && ok12 && okVk) {
         InterlockedExchange(&a->UmdRegistrySynced, 1);
     }
@@ -208,6 +276,14 @@ static VOID DisplayWakeDpcRoutine(PKDPC dpc, PVOID context, PVOID first, PVOID s
     UNREFERENCED_PARAMETER(second);
     QCDX_ADAPTER *a = context;
     KeSetEvent(&a->DisplayWake, IO_NO_INCREMENT, FALSE);
+}
+
+static VOID VsyncWakeDpcRoutine(PKDPC dpc, PVOID context, PVOID first, PVOID second) {
+    UNREFERENCED_PARAMETER(dpc);
+    UNREFERENCED_PARAMETER(first);
+    UNREFERENCED_PARAMETER(second);
+    QCDX_ADAPTER *a = context;
+    KeSetEvent(&a->VsyncWake, IO_NO_INCREMENT, FALSE);
 }
 
 static VOID RegisterHardwareInfo(PDEVICE_OBJECT device) {
@@ -249,12 +325,14 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     KeInitializeSpinLock(&a->ContextLock);
     KeInitializeEvent(&a->Wake, SynchronizationEvent, FALSE);
     KeInitializeEvent(&a->DisplayWake, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&a->VsyncWake, SynchronizationEvent, FALSE);
     InitializeListHead(&a->Pending);
     InitializeListHead(&a->Free);
     InitializeListHead(&a->Inflight);
     InitializeListHead(&a->Contexts);
     KeInitializeDpc(&a->WakeDpc, WakeDpcRoutine, a);
     KeInitializeDpc(&a->DisplayWakeDpc, DisplayWakeDpcRoutine, a);
+    KeInitializeDpc(&a->VsyncWakeDpc, VsyncWakeDpcRoutine, a);
     ExInitializeRundownProtection(&a->ScanoutAccess);
     for (ULONG i = 0; i < QCDX_QUEUE_DEPTH; i++) {
         InsertTailList(&a->Free, &a->Jobs[i].Entry);
@@ -277,21 +355,76 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
         }
         a->ChipRevIdOverride = revOverride;
     }
+    ULONG native830Umd = 0;
+    (VOID)QcdxReadServiceDwordParam(L"EnableVerifiedNative830Ubwc", &native830Umd);
     ULONG idOverride = 0;
     if (QcdxReadServiceDwordParam(L"ChipIdOverride", &idOverride) && idOverride) {
+        if (idOverride == QCT_CHIP_ID_ADRENO_830 && native830Umd) {
+            /*
+             * UBWC boot guard: count consecutive starts with native 830 UBWC. The worker clears the
+             * counter after 120 s of healthy operation; if two starts in a row never reached that
+             * point (TDR/BSOD/hard hang), fall back to the safe 0x70D600 non-UBWC configuration.
+             */
+            ULONG attempts = 0;
+            (VOID)QcdxReadServiceDwordParam(L"UbwcBootAttempts", &attempts);
+            if (attempts >= 2u) {
+                QcdxWriteServiceDwordParam(L"EnableVerifiedNative830Ubwc", 0u);
+                QcdxWriteServiceDwordParam(L"UbwcBootAttempts", 0u);
+                QcdxWriteServiceDwordParam(L"UbwcAutoDisabled", 1u);
+                native830Umd = 0u;
+            } else {
+                QcdxWriteServiceDwordParam(L"UbwcBootAttempts", attempts + 1u);
+                InterlockedExchange(&a->UbwcGuardArmed, 1);
+            }
+        }
+        if (idOverride == QCT_CHIP_ID_ADRENO_830 && !native830Umd) {
+            /* Self-heal back to 0 so previous EnableNative830Umd=1 cannot trigger UBWC TDR on boot. */
+            QcdxWriteServiceDwordParam(L"ChipIdOverride", 0u);
+            QcdxWriteServiceDwordParam(L"EnableNative830Umd", 0u);
+            idOverride = 0u;
+        }
         a->ChipIdOverride = idOverride;
     }
     ULONG enableDisplay = 1;
     (VOID)QcdxReadServiceDwordParam(L"EnableUnifiedDisplay", &enableDisplay);
     a->EnableUnifiedDisplay = (enableDisplay != 0);
+    ULONG enableDpu = 0;
+    (VOID)QcdxReadServiceDwordParam(L"EnableDpuDirectScanout", &enableDpu);
+    a->EnableDpuDirectScanout = (enableDpu != 0);
+    ULONG enableDpuUbwc = 0;
+    (VOID)QcdxReadServiceDwordParam(L"EnableDpuUbwc", &enableDpuUbwc);
+    a->EnableDpuUbwc = (enableDpuUbwc != 0);
+    a->DpuInitStatus = STATUS_NOT_SUPPORTED;
     ULONG kgslRegFix = 0;
     if (QcdxReadServiceDwordParam(L"KgslRegFix", &kgslRegFix)) {
         a->Hardware.KgslRegFix = kgslRegFix;
     }
+    ULONG refRegInit = 0;
+    (VOID)QcdxReadServiceDwordParam(L"EnableRefRegInit", &refRegInit);
+    a->Hardware.RefRegInit = refRegInit ? 1u : 0u;
+    ULONG gopScanoutHz = 60u;
+    if (QcdxReadServiceDwordParam(L"GopScanoutHz", &gopScanoutHz)) {
+        if (gopScanoutHz < 15u) gopScanoutHz = 15u;
+        if (gopScanoutHz > 120u) gopScanoutHz = 120u;
+    }
+    a->GopScanoutHz = gopScanoutHz;
 
     *context = a;
     DadaRenderRecord(DadaRenderAddComplete, STATUS_SUCCESS);
     return STATUS_SUCCESS;
+}
+
+VOID QcdxUbwcGuardTick(QCDX_ADAPTER *a) {
+    if (!a || !a->UbwcGuardArmed || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    ULONGLONG now = KeQueryInterruptTime();
+    if (!a->UbwcGuardStart) {
+        a->UbwcGuardStart = now;
+        return;
+    }
+    if (now - a->UbwcGuardStart < 1200000000ULL) return; /* 120 s in 100 ns units */
+    if (InterlockedExchange(&a->UbwcGuardArmed, 0)) {
+        QcdxWriteServiceDwordParam(L"UbwcBootAttempts", 0u);
+    }
 }
 
 static VOID StopWorker(QCDX_ADAPTER *a) {
@@ -301,6 +434,12 @@ static VOID StopWorker(QCDX_ADAPTER *a) {
 
     KeSetEvent(&a->Wake, IO_NO_INCREMENT, FALSE);
     KeSetEvent(&a->DisplayWake, IO_NO_INCREMENT, FALSE);
+    KeSetEvent(&a->VsyncWake, IO_NO_INCREMENT, FALSE);
+    if (a->VsyncThread) {
+        ZwWaitForSingleObject(a->VsyncThread, FALSE, NULL);
+        ZwClose(a->VsyncThread);
+        a->VsyncThread = NULL;
+    }
     if (a->DisplayThread) {
         ZwWaitForSingleObject(a->DisplayThread, FALSE, NULL);
         ZwClose(a->DisplayThread);
@@ -314,13 +453,27 @@ static VOID StopWorker(QCDX_ADAPTER *a) {
     if (a->Hardware.Online) GpuStop(&a->Hardware);
 
     QcdxRetire(a);
-    a->IrqRead = a->IrqWrite;
+    while (a->IrqRead != a->IrqWrite) {
+        ULONG slot = a->IrqRead % RTL_NUMBER_OF(a->IrqRecords);
+        if (a->IrqRecords[slot].FenceCpuVa) {
+            InterlockedExchange64(a->IrqRecords[slot].FenceCpuVa,
+                                  (LONG64)a->IrqRecords[slot].FenceValue);
+            a->IrqRecords[slot].FenceCpuVa = NULL;
+        }
+        a->IrqRead++;
+    }
     PLIST_ENTRY entry;
     while ((entry = ExInterlockedRemoveHeadList(&a->Pending, &a->QueueLock))) {
         QCDX_JOB *job = CONTAINING_RECORD(entry, QCDX_JOB, Entry);
+        if (job->Dma.Operation == QcdxDmaSignalFence &&
+            job->Dma.Destination && (((ULONG_PTR)job->Dma.Destination & 7) == 0)) {
+            InterlockedExchange64((volatile LONG64 *)job->Dma.Destination,
+                                  (LONG64)job->Dma.MonitoredFenceValue);
+        }
         QcdxFinishJob(job, TRUE);
         QcdxRecycleJob(a, job);
     }
+    KeMemoryBarrier();
 }
 
 static NTSTATUS StartWorker(QCDX_ADAPTER *a) {
@@ -331,9 +484,24 @@ static NTSTATUS StartWorker(QCDX_ADAPTER *a) {
     NTSTATUS status = PsCreateSystemThread(&a->Thread, SYNCHRONIZE, &attributes, NULL, NULL, QcdxWorker, a);
     if (NT_SUCCESS(status) && a->DisplayActive) {
         status = PsCreateSystemThread(&a->DisplayThread, SYNCHRONIZE, &attributes, NULL, NULL, QcdxDisplayWorker, a);
+        if (NT_SUCCESS(status)) {
+            status = PsCreateSystemThread(&a->VsyncThread, SYNCHRONIZE, &attributes, NULL, NULL, QcdxVsyncWorker, a);
+        }
         if (!NT_SUCCESS(status)) {
             InterlockedExchange(&a->Stopping, 1);
             KeSetEvent(&a->Wake, IO_NO_INCREMENT, FALSE);
+            KeSetEvent(&a->DisplayWake, IO_NO_INCREMENT, FALSE);
+            KeSetEvent(&a->VsyncWake, IO_NO_INCREMENT, FALSE);
+            if (a->VsyncThread) {
+                ZwWaitForSingleObject(a->VsyncThread, FALSE, NULL);
+                ZwClose(a->VsyncThread);
+                a->VsyncThread = NULL;
+            }
+            if (a->DisplayThread) {
+                ZwWaitForSingleObject(a->DisplayThread, FALSE, NULL);
+                ZwClose(a->DisplayThread);
+                a->DisplayThread = NULL;
+            }
             ZwWaitForSingleObject(a->Thread, FALSE, NULL);
             ZwClose(a->Thread);
             a->Thread = NULL;
@@ -365,7 +533,6 @@ static NTSTATUS StartDevice(PVOID context, PDXGK_START_INFO start, PDXGKRNL_INTE
     *sources = 0;
     *children = 0;
     InterlockedExchange(&a->Failed, 0);
-    QcdxEnsureUmdRegistryDefaults(a);
 
     DadaRenderRecord(DadaRenderStartDevice, STATUS_PENDING);
 
@@ -436,6 +603,12 @@ static NTSTATUS StartDevice(PVOID context, PDXGK_START_INFO start, PDXGKRNL_INTE
 
     if (NT_SUCCESS(status)) DadaRenderRecord(DadaRenderMemory, STATUS_PENDING);
     if (NT_SUCCESS(status)) status = QcdxMemoryStart(a);
+    if (NT_SUCCESS(status) && a->DisplayActive && a->EnableDpuDirectScanout) {
+        (VOID)QcdxDpuInitialize(a);
+    }
+    if (NT_SUCCESS(status)) {
+        QcdxEnsureUmdRegistryDefaults(a, QcdxDpuUbwcActive(a));
+    }
 
     if (NT_SUCCESS(status)) DadaRenderRecord(DadaRenderWorker, STATUS_PENDING);
     if (NT_SUCCESS(status)) status = StartWorker(a);
@@ -454,6 +627,7 @@ static NTSTATUS RemoveDevice(PVOID context) {
     QCDX_ADAPTER *a = context;
     KeRemoveQueueDpc(&a->WakeDpc);
     KeRemoveQueueDpc(&a->DisplayWakeDpc);
+    KeRemoveQueueDpc(&a->VsyncWakeDpc);
     KeFlushQueuedDpcs();
     ExFreePoolWithTag(a, QCDX_TAG);
     return STATUS_SUCCESS;
@@ -538,6 +712,10 @@ static NTSTATUS ResetToFence(QCDX_ADAPTER *a, ULONG aborted[QCDX_NODE_COUNT]) {
     ULONG boundary[QCDX_NODE_COUNT];
     QcdxFreezeFences(a, boundary);
     StopWorker(a);
+    InterlockedExchange64(&a->FaultFence, 0);
+
+    PLATFORM_LOCK_GUARD gpuBootGuard = {0};
+    (VOID)PlatformGpuMpssBootLockAcquire(&gpuBootGuard);
 
     GpuStop(&a->Hardware);
     NTSTATUS status = STATUS_UNSUCCESSFUL;
@@ -550,10 +728,13 @@ static NTSTATUS ResetToFence(QCDX_ADAPTER *a, ULONG aborted[QCDX_NODE_COUNT]) {
     }
     if (NT_SUCCESS(status)) status = GpuMap(&a->Hardware, 0, &a->Memory.Segment, QCDX_SEGMENT_ADDRESS);
     if (NT_SUCCESS(status)) status = GpuMap(&a->Hardware, 0, &a->Memory.Commands, QCDX_COMMAND_ADDRESS);
+    PlatformLockRelease(&gpuBootGuard);
+
     if (NT_SUCCESS(status)) {
         for (ULONG node = 0; node < QCDX_NODE_COUNT; node++) {
             a->Completed[node] = aborted[node] = boundary[node];
         }
+        InterlockedExchange(&a->PendingTlbFlush, 1);
     }
     InterlockedExchange(&a->Failed, NT_SUCCESS(status) ? 0 : status);
     InterlockedExchange(&a->PreemptPending, 0);
@@ -669,7 +850,8 @@ typedef struct {
 
 static NTSTATUS APIENTRY CollectDbgInfo(HANDLE adapter, const DXGKARG_COLLECTDBGINFO *p) {
     QCDX_ADAPTER *a = adapter;
-    if (!a || !p || !p->pBuffer || p->BufferSize < sizeof(QCDX_TDR_DBG_HEADER)) {
+    const SIZE_T minHdr = FIELD_OFFSET(QCDX_TDR_DBG_HEADER, LastIbDwords);
+    if (!a || !p || !p->pBuffer || p->BufferSize < minHdr) {
         return STATUS_BUFFER_TOO_SMALL;
     }
     RtlZeroMemory(p->pBuffer, p->BufferSize);
@@ -760,21 +942,23 @@ static NTSTATUS APIENTRY CollectDbgInfo(HANDLE adapter, const DXGKARG_COLLECTDBG
     hdr->LastIbRoot = a->LastIbRoot;
     hdr->LastIbWords = a->LastIbWords;
     hdr->LastIbCount = a->LastIbCount;
-    RtlCopyMemory(hdr->LastIbDwords, a->LastIbDwords, sizeof(hdr->LastIbDwords));
-    hdr->LastIb2Va = a->LastIb2Va;
-    hdr->LastIb2Words = a->LastIb2Words;
-    hdr->LastIb2Copied = a->LastIb2Copied;
-    RtlCopyMemory(hdr->LastIb2Dwords, a->LastIb2Dwords, sizeof(hdr->LastIb2Dwords));
+    if (p->BufferSize >= sizeof(QCDX_TDR_DBG_HEADER)) {
+        RtlCopyMemory(hdr->LastIbDwords, a->LastIbDwords, sizeof(hdr->LastIbDwords));
+        hdr->LastIb2Va = a->LastIb2Va;
+        hdr->LastIb2Words = a->LastIb2Words;
+        hdr->LastIb2Copied = a->LastIb2Copied;
+        RtlCopyMemory(hdr->LastIb2Dwords, a->LastIb2Dwords, sizeof(hdr->LastIb2Dwords));
 
-    SIZE_T avail = p->BufferSize - sizeof(QCDX_TDR_DBG_HEADER);
-    ULONG maxEntries = (ULONG)(avail / sizeof(qct_dada_trace_entry_t));
-    ULONG total = (ULONG)a->TraceSeq;
-    ULONG count = min(total, min(maxEntries, (ULONG)QCT_DADA_TRACE_CAPACITY));
-    hdr->EntryCount = count;
-    qct_dada_trace_entry_t *dst = (qct_dada_trace_entry_t *)(hdr + 1);
-    ULONG start = total - count;
-    for (ULONG i = 0; i < count; i++) {
-        dst[i] = a->TraceRing[(start + i) % QCT_DADA_TRACE_CAPACITY];
+        SIZE_T avail = p->BufferSize - sizeof(QCDX_TDR_DBG_HEADER);
+        ULONG maxEntries = (ULONG)(avail / sizeof(qct_dada_trace_entry_t));
+        ULONG total = (ULONG)a->TraceSeq;
+        ULONG count = min(total, min(maxEntries, (ULONG)QCT_DADA_TRACE_CAPACITY));
+        hdr->EntryCount = count;
+        qct_dada_trace_entry_t *dst = (qct_dada_trace_entry_t *)(hdr + 1);
+        ULONG start = total - count;
+        for (ULONG i = 0; i < count; i++) {
+            dst[i] = a->TraceRing[(start + i) % QCT_DADA_TRACE_CAPACITY];
+        }
     }
     if (p->pExtension) {
         p->pExtension->BucketingKey = a->LastFaultFsr ? a->LastFaultFsr : (ULONG)a->Failed;
@@ -885,7 +1069,7 @@ static NTSTATUS APIENTRY CreateProcess(HANDLE adapter, DXGKARG_CREATEPROCESS *p)
     }
 
     if (!process->System) {
-        QcdxEnsureUmdRegistryDefaults(a);
+        QcdxEnsureUmdRegistryDefaults(a, QcdxDpuUbwcActive(a));
     }
 
     p->hKmdProcess = process;

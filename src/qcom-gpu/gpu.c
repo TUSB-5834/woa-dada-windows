@@ -278,7 +278,7 @@ static NTSTATUS Core(GPU *g) {
     for(ULONG i=0;i<RTL_NUMBER_OF(GpuRegisters);i++)for(ULONG p=0;p<3;p++)if(GpuRegisters[i].Pipes&(1u<<p)) {
         if(GpuRegisters[i].Register==REG_A8XX_RB_GC_GMEM_PROTECT)continue;
 #ifdef QCDX_KM_8750
-        if((g->KgslRegFix&1u) && GpuRegisters[i].Register==REG_A7XX_RB_CCU_DBG_ECO_CNTL)continue;
+        if(GpuRegisters[i].Register==REG_A7XX_RB_CCU_DBG_ECO_CNTL && ((g->KgslRegFix&1u) || g->RefRegInit))continue;
         ULONG regVal=GpuRegisters[i].Value;
         if((g->KgslRegFix&1u) && GpuRegisters[i].Register==REG_A6XX_TPL1_DBG_ECO_CNTL1)regVal=0x00000724u;
         Pipe(g,p);Gw(g,GpuRegisters[i].Register,regVal);
@@ -287,6 +287,28 @@ static NTSTATUS Core(GPU *g) {
 #endif
     }
 #ifdef QCDX_KM_8750
+    if(g->RefRegInit && !(g->KgslRegFix&1u)) {
+        /*
+         * RB_CCU_DBG_ECO_CNTL: preserve hardware reset bits and only set bits[13:12]=2 and bit 9,
+         * matching the reference SM8750 KMD read-modify-write (0x140607f08 / 0x1406080e8)
+         * instead of overwriting the whole register with 0x2200.
+         */
+        Pipe(g,1);
+        ULONG eco=Gr(g,REG_A7XX_RB_CCU_DBG_ECO_CNTL);
+        eco=(eco&~0x3000u)|0x2000u|0x200u;
+        Gw(g,REG_A7XX_RB_CCU_DBG_ECO_CNTL,eco);
+    }
+    if(g->RefRegInit) {
+        /* TPL1 bicubic filter weight table 0xB606..0xB619 (reference Adreno 830 R1 table 0x1402f14f0). */
+        static const ULONG kTpl1BicubicWeights[20]={
+            0x00000000u,0x3FE05FF4u,0x3FA0EBEEu,0x3F5193EDu,0x3F0243F0u,
+            0x00000000u,0x3FD093E8u,0x3F4133DCu,0x3EA1DFDBu,0x3E0283E0u,
+            0x0000AC2Bu,0x0000F01Du,0x00114412u,0x0021980Au,0x0051EC05u,
+            0x0000380Eu,0x3FF09001u,0x3FC10BFAu,0x3F9193F7u,0x3F7227F7u,
+        };
+        Pipe(g,0);
+        for(ULONG i=0;i<RTL_NUMBER_OF(kTpl1BicubicWeights);i++)Gw(g,0xB606u+i,kTpl1BicubicWeights[i]);
+    }
     if(g->KgslRegFix&1u) {
         Pipe(g,0);Gw(g,0x0E04u,0x00080000u); /* UCHE_CACHE_WAYS from stock gen8_0_0_nonctxt_regs */
     }

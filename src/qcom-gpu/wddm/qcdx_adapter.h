@@ -192,7 +192,14 @@ struct QCDX_ADAPTER {
     ULONG ChipRevIdOverride;
     ULONG ChipIdOverride;
     BOOLEAN EnableUnifiedDisplay;
+    BOOLEAN EnableDpuDirectScanout;
+    BOOLEAN EnableDpuUbwc;
+    NTSTATUS DpuInitStatus;
+    PVOID Dpu;
+    volatile LONG64 GopFallbackCount;
     volatile LONG UmdRegistrySynced;
+    volatile LONG UbwcGuardArmed;      /* boot attempt with native 830 UBWC pending stability proof */
+    ULONGLONG UbwcGuardStart;          /* KeQueryInterruptTime() when worker first saw GPU online */
     volatile LONG64 NextAllocHandle;
     CHAR RegistryPathAnsi[260];
 
@@ -210,6 +217,7 @@ struct QCDX_ADAPTER {
     ULONG ScanoutSegment;
     SIZE_T ScanoutBytes;
     ULONG RefreshRate;
+    ULONG GopScanoutHz;
     PUCHAR ScanoutCpu;
     EX_RUNDOWN_REF ScanoutAccess;
 
@@ -236,10 +244,13 @@ struct QCDX_ADAPTER {
 
     HANDLE Thread;
     HANDLE DisplayThread;
+    HANDLE VsyncThread;
     KEVENT Wake;
     KEVENT DisplayWake;
+    KEVENT VsyncWake;
     KDPC WakeDpc;
     KDPC DisplayWakeDpc;
+    KDPC VsyncWakeDpc;
     KSPIN_LOCK QueueLock;
     KSPIN_LOCK ContextLock;
     LIST_ENTRY Pending;
@@ -301,6 +312,11 @@ static __forceinline VOID QcdxWakeDisplay(QCDX_ADAPTER *a) {
     else KeInsertQueueDpc(&a->DisplayWakeDpc, NULL, NULL);
 }
 
+static __forceinline VOID QcdxWakeVsync(QCDX_ADAPTER *a) {
+    if (KeGetCurrentIrql() <= DISPATCH_LEVEL) KeSetEvent(&a->VsyncWake, IO_NO_INCREMENT, FALSE);
+    else KeInsertQueueDpc(&a->VsyncWakeDpc, NULL, NULL);
+}
+
 static __forceinline BOOLEAN QcdxValidUserGpuVaRange(ULONGLONG address, ULONGLONG bytes) {
     if (!bytes || address < 0x10000ULL || address >= QCDX_USER_VA_END) return FALSE;
     if (bytes > (QCDX_USER_VA_END - address)) return FALSE;
@@ -336,6 +352,9 @@ static __forceinline VOID QcdxTraceRecord(QCDX_ADAPTER *a, uint32_t event, uint3
     e->qpc = (uint64_t)KeQueryPerformanceCounter(NULL).QuadPart;
 }
 
+/* qcdx_miniport.c */
+VOID QcdxUbwcGuardTick(QCDX_ADAPTER *a);
+
 /* qcdx_adapter_info.c */
 NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTERINFO *args);
 NTSTATUS APIENTRY QcdxStandardAllocation(HANDLE adapter, DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA *args);
@@ -359,6 +378,29 @@ NTSTATUS APIENTRY QcdxBuildPagingBuffer(HANDLE adapter, DXGKARG_BUILDPAGINGBUFFE
 /* qcdx_escape.c */
 NTSTATUS APIENTRY QcdxEscape(HANDLE adapter, const DXGKARG_ESCAPE *args);
 
+/* qcdx_dpu.c */
+typedef struct {
+    ULONGLONG Physical;     /* Pixel plane physical address (< 4 GiB) */
+    ULONGLONG MetaPhysical; /* UBWC flag buffer physical address (< 4 GiB) */
+    ULONGLONG WddmAddress;  /* PrimaryAddress reported in CrtcVsync */
+    ULONG Pitch;            /* Pixel stride in bytes (YSTRIDE0) */
+    ULONG MetaPitch;        /* UBWC flag stride in bytes (YSTRIDE1) */
+    ULONG Format;           /* QCT / DXGI / D3DDDIFORMAT code */
+    ULONG TileUbwcFlags;    /* QCTALLOCATIONINFO.tileUbwcFlags */
+    BOOLEAN IsTiled;        /* TRUE = Adreno 4KB Macrotile (compressed or uncompressed) */
+    BOOLEAN IsUbwc;         /* TRUE = hardware UBWC Macrotile scanout */
+} QCDX_DPU_FLIP;
+
+NTSTATUS QcdxDpuInitialize(QCDX_ADAPTER *adapter);
+NTSTATUS QcdxDpuStop(QCDX_ADAPTER *adapter);
+VOID QcdxDpuRestoreRegisters(QCDX_ADAPTER *adapter);
+BOOLEAN QcdxDpuEnabled(QCDX_ADAPTER *adapter);
+BOOLEAN QcdxDpuUbwcActive(QCDX_ADAPTER *adapter);
+NTSTATUS QcdxDpuQueue(QCDX_ADAPTER *adapter, const QCDX_DPU_FLIP *flip);
+VOID QcdxDpuEnableVsync(QCDX_ADAPTER *adapter, BOOLEAN enabled);
+VOID QcdxDpuWork(QCDX_ADAPTER *adapter);
+VOID QcdxDpuFillInfo(QCDX_ADAPTER *adapter, qct_escape_dada_dpu_info_t *out);
+
 /* qcdx_display.c */
 NTSTATUS QcdxDisplayStart(QCDX_ADAPTER *adapter, PHYSICAL_ADDRESS fallbackFb, ULONG fallbackFbLen);
 VOID QcdxDisplayStop(QCDX_ADAPTER *adapter);
@@ -372,8 +414,10 @@ NTSTATUS APIENTRY QcdxPresent(HANDLE context, DXGKARG_PRESENT *args);
 NTSTATUS QcdxExecutePresent(QCDX_ADAPTER *adapter, QCDX_DMA *dma);
 VOID QcdxDisplayPumpScanout(QCDX_ADAPTER *adapter, BOOLEAN tick);
 VOID QcdxDisplayWorker(PVOID context);
+VOID QcdxVsyncWorker(PVOID context);
 BOOLEAN QcdxNotifyVsync(PVOID context);
 NTSTATUS QcdxStopDeviceInternal(QCDX_ADAPTER *adapter);
+VOID QcdxEnsureUmdRegistryDefaults(QCDX_ADAPTER *adapter, BOOLEAN ubwcActive);
 
 /* qcdx_scheduler.c */
 VOID QcdxFinishJob(QCDX_JOB *job, BOOLEAN signal);

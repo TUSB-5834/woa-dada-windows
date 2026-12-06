@@ -995,6 +995,67 @@ QCT_STATIC_ASSERT(sizeof(qct_escape_dada_dump_trace_t) == 2160u,
 QCT_STATIC_ASSERT(offsetof(qct_escape_dada_dump_trace_t, totalEvents) == 0x040, "dump.totalEvents");
 QCT_STATIC_ASSERT(offsetof(qct_escape_dada_dump_trace_t, entries) == 0x070, "dump.entries");
 
+#define QCT_ESCAPE_DADA_DPU_INFO            0x0000DD88u
+#define QCT_DADA_DPU_MAX_PIPES              4u
+
+typedef struct qct_dada_dpu_pipe_info {
+    uint32_t base;              /* +0x00: offset from MDP_BASE (0xAE01000) */
+    uint32_t offset;            /* +0x04: byte offset from firmware GOP base */
+    uint32_t origSrcSize;       /* +0x08: +0x00 SSPP_SRC_SIZE */
+    uint32_t origImgSize;       /* +0x0C: +0x04 SSPP_SRC_IMG_SIZE */
+    uint32_t origSrcXy;         /* +0x10: +0x08 SSPP_SRC_XY */
+    uint32_t origOutSize;       /* +0x14: +0x0C SSPP_OUT_SIZE */
+    uint32_t origOutXy;         /* +0x18: +0x10 SSPP_OUT_XY */
+    uint32_t origAddr0;         /* +0x1C: +0x14 SSPP_SRC0_ADDR */
+    uint32_t origAddr2;         /* +0x20: +0x1C SSPP_SRC2_ADDR */
+    uint32_t origStride0;       /* +0x24: +0x24 SSPP_SRC_YSTRIDE0 */
+    uint32_t origStride1;       /* +0x28: +0x28 SSPP_SRC_YSTRIDE1 */
+    uint32_t origFormat;        /* +0x2C: +0x30 SSPP_SRC_FORMAT */
+    uint32_t origUnpack;        /* +0x30: +0x34 SSPP_SRC_UNPACK_PATTERN */
+    uint32_t origOpMode;        /* +0x34: +0x38 SSPP_SRC_OP_MODE */
+    uint32_t origUbwcStatic44;  /* +0x38: +0x44 SSPP_UBWC_STATIC_CTRL */
+    uint32_t origFetchConfig48; /* +0x3C: +0x48 SSPP_FETCH_CONFIG */
+} qct_dada_dpu_pipe_info_t;
+
+QCT_STATIC_ASSERT(sizeof(qct_dada_dpu_pipe_info_t) == 64u,
+                  "qct_dada_dpu_pipe_info_t must be 64 bytes");
+
+typedef struct qct_escape_dada_dpu_info {
+    qct_escape_header_t       hdr;              /* +0x000: 64 bytes */
+    uint32_t                  dpuEnabled;       /* +0x040 */
+    uint32_t                  dpuUbwcEnabled;   /* +0x044 */
+    int32_t                   dpuInitStatus;    /* +0x048 */
+    uint32_t                  dpuProofMask;     /* +0x04C */
+    uint64_t                  segmentPhys;      /* +0x050 */
+    uint64_t                  segmentSize;      /* +0x058 */
+    uint32_t                  hwVersion;        /* +0x060: 0xAE00000 */
+    uint32_t                  mdssUbwcStatic;   /* +0x064: 0xAE00144 */
+    uint32_t                  mdssUbwcCtrl2;    /* +0x068: 0xAE00150 */
+    uint32_t                  mdssBwc;          /* +0x06C: 0xAE00180 */
+    uint32_t                  pipeCount;        /* +0x070 */
+    uint32_t                  ctlCount;         /* +0x074 */
+    uint32_t                  intfBase;         /* +0x078 */
+    uint32_t                  tePeriod100ns;    /* +0x07C */
+    uint64_t                  queuedFlips;      /* +0x080 */
+    uint64_t                  appliedFlips;     /* +0x088 */
+    uint64_t                  ubwcFlips;        /* +0x090 */
+    uint64_t                  gopFallbacks;     /* +0x098 */
+    uint64_t                  teEdges;          /* +0x0A0 */
+    uint32_t                  lastFlipMode;     /* +0x0A8: 0=GOP, 1=LINEAR, 2=UBWC, 3=MACROTILE */
+    uint32_t                  ubwcErrStatus;    /* +0x0AC: latched UBWC error status */
+    uint32_t                  smmuSmr[2];       /* +0x0B0 */
+    uint32_t                  smmuS2cr[2];      /* +0x0B8 */
+    uint32_t                  lastTileFlags;    /* +0x0C0 */
+    uint32_t                  lastFormat;       /* +0x0C4 */
+    uint32_t                  lastPitch;        /* +0x0C8 */
+    uint32_t                  lastMetaPitch;    /* +0x0CC */
+    qct_dada_dpu_pipe_info_t  pipes[QCT_DADA_DPU_MAX_PIPES]; /* +0x0D0: 256 bytes */
+} qct_escape_dada_dpu_info_t;
+
+QCT_STATIC_ASSERT(sizeof(qct_escape_dada_dpu_info_t) == 464u,
+                  "qct_escape_dada_dpu_info_t must be 464 bytes");
+QCT_STATIC_ASSERT(offsetof(qct_escape_dada_dpu_info_t, pipes) == 0x0D0, "dpuinfo.pipes");
+
 #ifdef __cplusplus
 }
 #endif

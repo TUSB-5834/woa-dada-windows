@@ -217,6 +217,9 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
     }
 
     if (q->Type == DXGKQAITYPE_UMDRIVERPRIVATE) {
+        if (!a->UmdRegistrySynced && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+            QcdxEnsureUmdRegistryDefaults(a, QcdxDpuUbwcActive(a));
+        }
         if (q->OutputDataSize == QCT_UMDRIVERPRIVATE_MPO_SIZE) {
             qct_umdriverprivate_mpo_t *mpo = q->pOutputData;
             RtlZeroMemory(mpo, sizeof(*mpo));
@@ -273,13 +276,21 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
         p->meUcodeVer = 0u;
         /*
          * displayCaps bit 0 (+0x318) advertises DPU UBWC/Macrotile primary scanout support
-         * to Qualcomm UMDs (qcdx11arm64xum.dll 0x1800fbfe8). Our UEFI GOP framebuffer is
-         * strictly linear, so keep displayCaps = 0 to force linear primary scanout surfaces.
+         * to Qualcomm UMDs (qcdxkm8480.sys 0x140737334, qcdx11arm64xum.dll 0x1800fbfe8).
+         * Advertise 1u only when native SM8750 DPU12 UBWC direct scanout is active.
          */
-        p->displayCaps = 0u;
+        p->displayCaps = QcdxDpuUbwcActive(a) ? 1u : 0u;
 
         p->cuSimdInfo = 0x00001803u;
         p->gmemFlags = 0x11u;
+        /*
+         * libgsluser_qcom.dll (0x1802b6988) reads highest_bank_bit from UMDRIVERPRIVATE+0x36C
+         * (hwProductInfo[4..7] & 0x7F); populate both +0x36C and +0x388 for full ABI parity.
+         */
+        {
+            uint32_t hbb36c = 16u;
+            RtlCopyMemory(p->hwProductInfo + 4, &hbb36c, sizeof(hbb36c));
+        }
         p->shaderCoreMask = 0x3Fu;
         p->highestBankBit = 16u;
         p->gpuMaxFreqKhz = maxKhz;

@@ -6,6 +6,7 @@ static BOOLEAN QcdxIsEscapeSupported(uint32_t escapeCode) {
     case QCT_ESCAPE_GET_ENGINE_VA_RESERVATION:
     case QCT_ESCAPE_GET_SECUREMEM_IN_USE:
     case QCT_ESCAPE_DADA_DUMP_TRACE:
+    case QCT_ESCAPE_DADA_DPU_INFO:
     case QCT_ESCAPE_GFX_NULL_0:
     case QCT_ESCAPE_GFX_NULL_1:
     case QCT_ESCAPE_READ_CALIBRATED_TIMESTAMPS:
@@ -75,6 +76,16 @@ static NTSTATUS QcdxHandleMiniportEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size,
             ULONG slot = (startSeq + i) % QCT_DADA_TRACE_CAPACITY;
             dump->entries[i] = a->TraceRing[slot];
         }
+        hdr->status = 0u;
+        return STATUS_SUCCESS;
+    }
+
+    case QCT_ESCAPE_DADA_DPU_INFO: {
+        if (size < sizeof(qct_escape_dada_dpu_info_t)) return STATUS_SUCCESS;
+        qct_escape_dada_dpu_info_t *info = (qct_escape_dada_dpu_info_t *)buf;
+        RtlZeroMemory((uint8_t *)info + sizeof(qct_escape_header_t),
+                      sizeof(*info) - sizeof(qct_escape_header_t));
+        QcdxDpuFillInfo(a, info);
         hdr->status = 0u;
         return STATUS_SUCCESS;
     }

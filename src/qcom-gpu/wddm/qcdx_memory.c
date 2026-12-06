@@ -353,17 +353,30 @@ static NTSTATUS QcdxZeroTablesStart(QCDX_ADAPTER *a) {
 NTSTATUS QcdxMemoryStart(QCDX_ADAPTER *a) {
     GPU_BO *b = &a->Memory.Segment;
     PHYSICAL_ADDRESS low = {0}, high, skip = {0};
-    high.QuadPart = 0xFFFFFFFFFFFULL;
     static const ULONG trySizes[] = {
         QCDX_SEGMENT_BYTES,
         96u * 1024u * 1024u,
         64u * 1024u * 1024u
     };
     b->Cpu = NULL;
+    /*
+     * Prefer < 4 GiB 32-bit physical contiguous memory first so SM8750 DPU12 SSPP
+     * (32-bit SRC0_ADDR / SRC2_ADDR physical bypass) can scan out Segment 1 primaries
+     * directly with zero CPU copy. Fall back to > 4 GiB (GOP scanout) only if needed.
+     */
+    high.QuadPart = 0xFFFFFFFFULL;
     for (ULONG s = 0; s < RTL_NUMBER_OF(trySizes); s++) {
         b->Size = trySizes[s];
         b->Cpu = MmAllocateContiguousMemorySpecifyCache(b->Size, low, high, skip, MmWriteCombined);
         if (b->Cpu) break;
+    }
+    if (!b->Cpu) {
+        high.QuadPart = 0xFFFFFFFFFFFULL;
+        for (ULONG s = 0; s < RTL_NUMBER_OF(trySizes); s++) {
+            b->Size = trySizes[s];
+            b->Cpu = MmAllocateContiguousMemorySpecifyCache(b->Size, low, high, skip, MmWriteCombined);
+            if (b->Cpu) break;
+        }
     }
     if (!b->Cpu) return STATUS_INSUFFICIENT_RESOURCES;
     b->Mdl = IoAllocateMdl(b->Cpu, b->Size, FALSE, FALSE, NULL);

@@ -191,6 +191,13 @@ static BOOLEAN PollAtInterrupt(PVOID context) {
 
 static VOID PollCompletion(QCDX_ADAPTER *a) {
     if (a->Stopping || a->Failed || a->IrqRead == a->IrqWrite) return;
+    if (a->Hardware.Memory.Cpu) {
+        KeMemoryBarrier();
+        ULONG headSlot = a->IrqRead % RTL_NUMBER_OF(a->IrqRecords);
+        if (*(volatile ULONGLONG *)a->Hardware.Memory.Cpu < a->IrqRecords[headSlot].HardwareFence) {
+            return;
+        }
+    }
     BOOLEAN result = FALSE;
     NTSTATUS status = a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, PollAtInterrupt, a, 0, &result);
     if (!NT_SUCCESS(status)) InterlockedExchange(&a->Failed, status);
@@ -302,8 +309,13 @@ static NTSTATUS IssueHardwareJob(QCDX_ADAPTER *a, QCDX_JOB *job) {
     job->IrqTicket = a->IrqWrite;
     job->HasIrqTicket = TRUE;
 
-    BOOLEAN result = FALSE;
-    a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, QcdxInterruptComplete, a, 0, &result);
+    KeMemoryBarrier();
+    if (!a->Hardware.Memory.Cpu || a->IrqRead == a->IrqWrite) return STATUS_SUCCESS;
+    ULONG headSlot = a->IrqRead % RTL_NUMBER_OF(a->IrqRecords);
+    if (*(volatile ULONGLONG *)a->Hardware.Memory.Cpu >= a->IrqRecords[headSlot].HardwareFence) {
+        BOOLEAN result = FALSE;
+        a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, QcdxInterruptComplete, a, 0, &result);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -328,8 +340,13 @@ static NTSTATUS IssueDeferredFenceOrNop(QCDX_ADAPTER *a, QCDX_JOB *job) {
     job->IrqTicket = a->IrqWrite;
     job->HasIrqTicket = TRUE;
 
-    BOOLEAN result = FALSE;
-    a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, QcdxInterruptComplete, a, 0, &result);
+    KeMemoryBarrier();
+    if (!a->Hardware.Memory.Cpu || a->IrqRead == a->IrqWrite) return STATUS_SUCCESS;
+    ULONG headSlot = a->IrqRead % RTL_NUMBER_OF(a->IrqRecords);
+    if (*(volatile ULONGLONG *)a->Hardware.Memory.Cpu >= a->IrqRecords[headSlot].HardwareFence) {
+        BOOLEAN result = FALSE;
+        a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, QcdxInterruptComplete, a, 0, &result);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -386,9 +403,14 @@ VOID QcdxWaitGpuIdleForUnmap(QCDX_ADAPTER *a) {
         if (!busy) break;
 
         KeSetEvent(&a->Wake, IO_NO_INCREMENT, FALSE);
-        LARGE_INTEGER delay;
-        delay.QuadPart = -2000; /* 200 us or wake immediately on GPU IRQ */
-        KeWaitForSingleObject(&a->Hardware.Event, Executive, KernelMode, FALSE, &delay);
+        if (a->Hardware.Memory.Cpu &&
+            *(volatile ULONGLONG *)a->Hardware.Memory.Cpu >= a->Hardware.Submitted) {
+            KeStallExecutionProcessor(25);
+        } else {
+            LARGE_INTEGER delay;
+            delay.QuadPart = -2000; /* 200 us or wake immediately on GPU IRQ */
+            KeWaitForSingleObject(&a->Hardware.Event, Executive, KernelMode, FALSE, &delay);
+        }
     }
     if (!a->Stopping && !a->Failed && a->Hardware.Online) {
         (VOID)GpuRestoreDefaultRoot(&a->Hardware, 0);
@@ -416,6 +438,7 @@ static PLARGE_INTEGER WorkerTimeout(QCDX_ADAPTER *a, PLARGE_INTEGER timeout) {
 
 VOID QcdxWorker(PVOID context) {
     QCDX_ADAPTER *a = context;
+    KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY - 1);
     for (;;) {
         LARGE_INTEGER timeout;
         KeWaitForSingleObject(&a->Wake, Executive, KernelMode, FALSE,
@@ -443,6 +466,7 @@ VOID QcdxWorker(PVOID context) {
 
         if (a->Hardware.Online && !a->Failed && !a->Stopping) {
             GpuGovern(&a->Hardware);
+            if (a->TraceFaultCount == 0) QcdxUbwcGuardTick(a);
         }
 
         InterlockedExchange(&a->WorkerBusy, 1);
@@ -580,6 +604,7 @@ VOID QcdxWorker(PVOID context) {
                 QcdxPublishFence(&a->Completed[job->Node], job->Fence);
                 RtlZeroMemory(&a->Notify, sizeof(a->Notify));
                 a->Notify.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
+                a->Notify.Flags.EvaluateLegacyMonitoredFences = 1;
                 a->Notify.DmaCompleted.SubmissionFenceId = job->Fence;
                 a->Notify.DmaCompleted.NodeOrdinal = job->Node;
                 SignalDxgk(a);

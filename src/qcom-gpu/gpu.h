@@ -38,6 +38,7 @@ typedef struct {
     ULONGLONG LastSubmitTime,PendingSince,PendingCompleted,RaisedAt;
 #ifdef QCDX_KM_8750
     ULONG KgslRegFix;
+    ULONG RefRegInit; /* 1 = reference SM8750 0x8E06 RMW + TPL1 bicubic table (EnableRefRegInit) */
 #endif
 } GPU;
 VOID GpuInitialize(GPU *gpu,GPU_SYNCHRONIZE synchronize,PVOID host);

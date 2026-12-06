@@ -21,7 +21,10 @@ static BOOLEAN QcdxRotationSupported(D3DKMDT_VIDPN_PRESENT_PATH_ROTATION r) {
 }
 
 static BOOLEAN QcdxDisplayFormatSupported(D3DDDIFORMAT fmt) {
-    return fmt == D3DDDIFMT_X8R8G8B8 || fmt == D3DDDIFMT_A8R8G8B8;
+    return fmt == D3DDDIFMT_X8R8G8B8 ||
+           fmt == D3DDDIFMT_A8R8G8B8 ||
+           fmt == D3DDDIFMT_A8B8G8R8 ||
+           fmt == D3DDDIFMT_X8B8G8R8;
 }
 
 static NTSTATUS QcdxDisplayLayout(const DXGK_DISPLAY_INFORMATION *d, SIZE_T *bytes) {
@@ -144,6 +147,7 @@ VOID QcdxDisplayStop(QCDX_ADAPTER *a) {
     if (!a) return;
     InterlockedExchange(&a->VsyncEnabled, 0);
     InterlockedExchange(&a->FlipPending, 0);
+    (VOID)QcdxDpuStop(a);
     a->Visible = FALSE;
     a->DisplayActive = FALSE;
     ExWaitForRundownProtectionRelease(&a->ScanoutAccess);
@@ -223,6 +227,8 @@ NTSTATUS APIENTRY QcdxControlInterrupt(HANDLE adapter, const DXGK_INTERRUPT_TYPE
     if (type == DXGK_INTERRUPT_CRTC_VSYNC || type == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY) {
         if (a && a->DisplayActive) {
             InterlockedExchange(&a->VsyncEnabled, enable ? 1 : 0);
+            QcdxDpuEnableVsync(a, enable);
+            QcdxWakeVsync(a);
             if (enable) QcdxWakeDisplay(a);
         }
         return STATUS_SUCCESS;
@@ -263,54 +269,60 @@ static BOOLEAN SnapshotScanoutAtIrql(PVOID context) {
     return TRUE;
 }
 
+static VOID QcdxDisplayCopyScanout(QCDX_ADAPTER *a) {
+    if (!a || !a->DisplayActive || !a->Framebuffer) return;
+    if (!InterlockedExchange(&a->FlipPending, 0)) return;
+    if (ExAcquireRundownProtection(&a->ScanoutAccess)) {
+        QCDX_SCANOUT_SNAPSHOT snap = {0};
+        snap.Adapter = a;
+        BOOLEAN syncOk = FALSE;
+        if (!NT_SUCCESS(a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, SnapshotScanoutAtIrql, &snap, 0, &syncOk))) {
+            SnapshotScanoutAtIrql(&snap);
+        }
+        if (snap.Segment == 1u) {
+            PUCHAR source = snap.Cpu ? snap.Cpu : (a->Memory.Segment.Cpu + (SIZE_T)snap.Offset);
+            if (source && snap.Pitch >= a->DisplayInfo.Width * 4u && snap.Offset <= a->Memory.Segment.Size &&
+                (ULONGLONG)snap.Pitch * a->DisplayInfo.Height <= a->Memory.Segment.Size - snap.Offset) {
+                SIZE_T rowBytes = (SIZE_T)a->DisplayInfo.Width * 4u;
+                if (a->DisplayInfo.Pitch == rowBytes && snap.Pitch == rowBytes) {
+                    RtlCopyMemory(a->Framebuffer, source, rowBytes * a->DisplayInfo.Height);
+                } else {
+                    for (ULONG y = 0; y < a->DisplayInfo.Height; y++) {
+                        RtlCopyMemory(a->Framebuffer + (SIZE_T)y * a->DisplayInfo.Pitch,
+                                      source + (SIZE_T)y * snap.Pitch,
+                                      rowBytes);
+                    }
+                }
+                KeMemoryBarrier();
+            }
+        } else if (snap.Segment == 2u && snap.Pitch >= a->DisplayInfo.Width * 4u && snap.Bytes) {
+            PVOID map = NULL;
+            PMDL mdl = NULL;
+            if (NT_SUCCESS(QcdxMapSharedCpu(a, snap.Offset, snap.Bytes, &map, &mdl)) && map) {
+                PUCHAR source = (PUCHAR)map;
+                SIZE_T rowBytes = (SIZE_T)a->DisplayInfo.Width * 4u;
+                if (a->DisplayInfo.Pitch == rowBytes && snap.Pitch == rowBytes) {
+                    RtlCopyMemory(a->Framebuffer, source, rowBytes * a->DisplayInfo.Height);
+                } else {
+                    for (ULONG y = 0; y < a->DisplayInfo.Height; y++) {
+                        RtlCopyMemory(a->Framebuffer + (SIZE_T)y * a->DisplayInfo.Pitch,
+                                      source + (SIZE_T)y * snap.Pitch,
+                                      rowBytes);
+                    }
+                }
+                KeMemoryBarrier();
+                MmUnmapLockedPages(map, mdl);
+                IoFreeMdl(mdl);
+            }
+        }
+        ExReleaseRundownProtection(&a->ScanoutAccess);
+    }
+}
+
 VOID QcdxDisplayPumpScanout(QCDX_ADAPTER *a, BOOLEAN tick) {
     if (!a || !a->DisplayActive || !a->Framebuffer) return;
-    if ((tick || !a->VsyncEnabled) && InterlockedExchange(&a->FlipPending, 0)) {
-        if (ExAcquireRundownProtection(&a->ScanoutAccess)) {
-            QCDX_SCANOUT_SNAPSHOT snap = {0};
-            snap.Adapter = a;
-            BOOLEAN syncOk = FALSE;
-            if (!NT_SUCCESS(a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, SnapshotScanoutAtIrql, &snap, 0, &syncOk))) {
-                SnapshotScanoutAtIrql(&snap);
-            }
-            if (snap.Segment == 1u) {
-                PUCHAR source = snap.Cpu ? snap.Cpu : (a->Memory.Segment.Cpu + (SIZE_T)snap.Offset);
-                if (source && snap.Pitch >= a->DisplayInfo.Width * 4u && snap.Offset <= a->Memory.Segment.Size &&
-                    (ULONGLONG)snap.Pitch * a->DisplayInfo.Height <= a->Memory.Segment.Size - snap.Offset) {
-                    SIZE_T rowBytes = (SIZE_T)a->DisplayInfo.Width * 4u;
-                    if (a->DisplayInfo.Pitch == rowBytes && snap.Pitch == rowBytes) {
-                        RtlCopyMemory(a->Framebuffer, source, rowBytes * a->DisplayInfo.Height);
-                    } else {
-                        for (ULONG y = 0; y < a->DisplayInfo.Height; y++) {
-                            RtlCopyMemory(a->Framebuffer + (SIZE_T)y * a->DisplayInfo.Pitch,
-                                          source + (SIZE_T)y * snap.Pitch,
-                                          rowBytes);
-                        }
-                    }
-                    KeMemoryBarrier();
-                }
-            } else if (snap.Segment == 2u && snap.Pitch >= a->DisplayInfo.Width * 4u && snap.Bytes) {
-                PVOID map = NULL;
-                PMDL mdl = NULL;
-                if (NT_SUCCESS(QcdxMapSharedCpu(a, snap.Offset, snap.Bytes, &map, &mdl)) && map) {
-                    PUCHAR source = (PUCHAR)map;
-                    SIZE_T rowBytes = (SIZE_T)a->DisplayInfo.Width * 4u;
-                    if (a->DisplayInfo.Pitch == rowBytes && snap.Pitch == rowBytes) {
-                        RtlCopyMemory(a->Framebuffer, source, rowBytes * a->DisplayInfo.Height);
-                    } else {
-                        for (ULONG y = 0; y < a->DisplayInfo.Height; y++) {
-                            RtlCopyMemory(a->Framebuffer + (SIZE_T)y * a->DisplayInfo.Pitch,
-                                          source + (SIZE_T)y * snap.Pitch,
-                                          rowBytes);
-                        }
-                    }
-                    KeMemoryBarrier();
-                    MmUnmapLockedPages(map, mdl);
-                    IoFreeMdl(mdl);
-                }
-            }
-            ExReleaseRundownProtection(&a->ScanoutAccess);
-        }
+    if (tick || !a->VsyncEnabled) {
+        QcdxDisplayCopyScanout(a);
     }
     if (tick && a->ScanoutPitch) {
         BOOLEAN result = FALSE;
@@ -319,37 +331,144 @@ VOID QcdxDisplayPumpScanout(QCDX_ADAPTER *a, BOOLEAN tick) {
     }
 }
 
-VOID QcdxDisplayWorker(PVOID context) {
+static VOID QcdxVsyncTimerCallback(PEX_TIMER timer, PVOID context) {
+    UNREFERENCED_PARAMETER(timer);
     QCDX_ADAPTER *a = context;
-    ULONGLONG vsyncPeriod = 166667ULL; /* 60 Hz */
-    ULONGLONG nextVsync = KeQueryInterruptTime() + vsyncPeriod;
+    KeSetEvent(&a->VsyncWake, IO_NO_INCREMENT, FALSE);
+}
+
+static VOID QcdxScanoutTimerCallback(PEX_TIMER timer, PVOID context) {
+    UNREFERENCED_PARAMETER(timer);
+    QCDX_ADAPTER *a = context;
+    KeSetEvent(&a->DisplayWake, IO_NO_INCREMENT, FALSE);
+}
+
+VOID QcdxVsyncWorker(PVOID context) {
+    QCDX_ADAPTER *a = context;
+    KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
+
+    PEX_TIMER timer = ExAllocateTimer(QcdxVsyncTimerCallback, a, EX_TIMER_HIGH_RESOLUTION);
+    EXT_SET_PARAMETERS params;
+    ExInitializeSetTimerParameters(&params);
+    params.NoWakeTolerance = 0;
+
+    ULONGLONG nextVsync = 0;
+    BOOLEAN timerArmed = FALSE;
+
     for (;;) {
         if (a->Stopping) break;
-        ULONG hz = a->RefreshRate ? a->RefreshRate : 60u;
-        vsyncPeriod = (10000000ULL + hz / 2u) / hz;
-        ULONGLONG now = KeQueryInterruptTime();
-        if (nextVsync > now + vsyncPeriod) nextVsync = now + vsyncPeriod;
+        BOOLEAN active = a->DisplayActive && !QcdxDpuEnabled(a) && a->VsyncEnabled && !a->Stopping;
+        if (!active) {
+            if (timer && timerArmed) {
+                ExCancelTimer(timer, NULL);
+                timerArmed = FALSE;
+            }
+            nextVsync = 0;
+            KeWaitForSingleObject(&a->VsyncWake, Executive, KernelMode, FALSE, NULL);
+            continue;
+        }
 
-        LARGE_INTEGER timeout;
-        PLARGE_INTEGER pTimeout = NULL;
-        if (a->DisplayActive && a->VsyncEnabled && !a->Stopping) {
-            ULONGLONG toVsync = (nextVsync > now) ? (nextVsync - now) : 0ULL;
-            timeout.QuadPart = -(LONGLONG)toVsync;
-            pTimeout = &timeout;
-        } else if (a->FlipPending && !a->Stopping) {
-            timeout.QuadPart = 0;
-            pTimeout = &timeout;
+        ULONG hz = a->RefreshRate ? a->RefreshRate : 60u;
+        ULONGLONG period = (10000000ULL + hz / 2u) / hz;
+        ULONGLONG now = KeQueryInterruptTime();
+        if (!nextVsync || nextVsync > now + period) {
+            nextVsync = now + period;
         }
-        if (!pTimeout || timeout.QuadPart != 0) {
-            KeWaitForSingleObject(&a->DisplayWake, Executive, KernelMode, FALSE, pTimeout);
-        }
-        if (a->Stopping) break;
-        if (a->DisplayActive) {
+
+        if (now < nextVsync) {
+            ULONGLONG toVsync = nextVsync - now;
+            if (timer) {
+                ExSetTimer(timer, -(LONGLONG)toVsync, 0, &params);
+                timerArmed = TRUE;
+                KeWaitForSingleObject(&a->VsyncWake, Executive, KernelMode, FALSE, NULL);
+            } else {
+                LARGE_INTEGER timeout;
+                timeout.QuadPart = -(LONGLONG)toVsync;
+                KeWaitForSingleObject(&a->VsyncWake, Executive, KernelMode, FALSE, &timeout);
+            }
+            if (a->Stopping) break;
             now = KeQueryInterruptTime();
-            BOOLEAN tick = (a->VsyncEnabled != 0) && (now >= nextVsync);
-            if (tick) nextVsync = now + vsyncPeriod;
-            QcdxDisplayPumpScanout(a, tick);
+            if (now < nextVsync) {
+                continue;
+            }
         }
+
+        timerArmed = FALSE;
+        nextVsync += period;
+        if (nextVsync <= now) {
+            nextVsync = now + period;
+        }
+
+        if (a->DisplayActive && !QcdxDpuEnabled(a) && a->VsyncEnabled &&
+            a->ScanoutPitch && !a->Stopping) {
+            BOOLEAN result = FALSE;
+            NTSTATUS status = a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, QcdxNotifyVsync, a, 0, &result);
+            if (!NT_SUCCESS(status)) InterlockedExchange(&a->Failed, status);
+        }
+    }
+
+    if (timer) {
+        ExDeleteTimer(timer, TRUE, TRUE, NULL);
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+VOID QcdxDisplayWorker(PVOID context) {
+    QCDX_ADAPTER *a = context;
+    PEX_TIMER paceTimer = ExAllocateTimer(QcdxScanoutTimerCallback, a, EX_TIMER_HIGH_RESOLUTION);
+    EXT_SET_PARAMETERS params;
+    ExInitializeSetTimerParameters(&params);
+    params.NoWakeTolerance = 0;
+
+    ULONGLONG nextCopy = 0;
+    BOOLEAN timerArmed = FALSE;
+
+    for (;;) {
+        if (a->Stopping) break;
+        QcdxDpuWork(a);
+
+        if (a->DisplayActive && !a->Stopping && a->FlipPending) {
+            if (QcdxDpuEnabled(a)) {
+                QcdxDisplayCopyScanout(a);
+                continue;
+            }
+            ULONG scanoutHz = a->GopScanoutHz ? a->GopScanoutHz : 60u;
+            ULONGLONG copyPeriod = (10000000ULL + scanoutHz / 2u) / scanoutHz;
+            ULONGLONG now = KeQueryInterruptTime();
+            if (now >= nextCopy) {
+                if (paceTimer && timerArmed) {
+                    ExCancelTimer(paceTimer, NULL);
+                    timerArmed = FALSE;
+                }
+                nextCopy = now + copyPeriod;
+                QcdxDisplayCopyScanout(a);
+                continue;
+            }
+            ULONGLONG waitTime = nextCopy - now;
+            if (paceTimer) {
+                if (!timerArmed) {
+                    ExSetTimer(paceTimer, -(LONGLONG)waitTime, 0, &params);
+                    timerArmed = TRUE;
+                }
+                KeWaitForSingleObject(&a->DisplayWake, Executive, KernelMode, FALSE, NULL);
+                if (KeQueryInterruptTime() >= nextCopy) timerArmed = FALSE;
+            } else {
+                LARGE_INTEGER timeout;
+                timeout.QuadPart = -(LONGLONG)waitTime;
+                KeWaitForSingleObject(&a->DisplayWake, Executive, KernelMode, FALSE, &timeout);
+            }
+            continue;
+        }
+
+        if (paceTimer && timerArmed) {
+            ExCancelTimer(paceTimer, NULL);
+            timerArmed = FALSE;
+        }
+        KeWaitForSingleObject(&a->DisplayWake, Executive, KernelMode, FALSE, NULL);
+    }
+
+    if (paceTimer) {
+        ExDeleteTimer(paceTimer, TRUE, TRUE, NULL);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -563,6 +682,25 @@ static NTSTATUS APIENTRY CommitVidPn(HANDLE adapter, const DXGKARG_COMMITVIDPN *
     return status;
 }
 
+static __inline BOOLEAN QcdxAllocIsUbwc(const QCDX_ALLOCATION *alloc) {
+    if (!alloc) return FALSE;
+    return (alloc->Info.subresources[0].ubwcFlagPitch != 0u) ||
+           (((alloc->Info.flags0 & 1u) != 0u) && ((alloc->Info.tileUbwcFlags & 2u) != 0u));
+}
+
+static __inline BOOLEAN QcdxAllocIsTiled(const QCDX_ALLOCATION *alloc) {
+    if (!alloc) return FALSE;
+    /*
+     * Match official qcdxkm8480.sys (0x1406f4b70..0x1406f4bb8) and qcdx11arm64xum.dll
+     * (0x180170618..0x180170740):
+     *   - bit 0 (0x01) = Macrotile, bit 1 (0x02) = UBWC (when flags0 bit 0 is set)
+     *   - bit 3 (0x08) = RenderTarget, bit 4 (0x10) = ShaderResource in DX11 (NOT Macrotile!)
+     *   - ubwcFlagPitch (+0x108) > 0 identifies an active UBWC metadata flag plane in DX11/DX12.
+     */
+    return QcdxAllocIsUbwc(alloc) ||
+           (((alloc->Info.flags0 & 1u) != 0u) && ((alloc->Info.tileUbwcFlags & 3u) != 0u));
+}
+
 static NTSTATUS APIENTRY SetVidPnSourceAddress(HANDLE adapter, const DXGKARG_SETVIDPNSOURCEADDRESS *p) {
     QCDX_ADAPTER *a = adapter;
     if (!a || !p || p->VidPnSourceId || !a->Framebuffer || !a->Memory.Segment.Cpu) {
@@ -575,12 +713,13 @@ static NTSTATUS APIENTRY SetVidPnSourceAddress(HANDLE adapter, const DXGKARG_SET
     ULONG maxPitch = minPitch * 4u;
     ULONG pitch = (minPitch + 255u) & ~255u;
     ULONG dataOffset = 0u;
+    ULONG metaOffset = 0u;
+    ULONG metaPitch = 0u;
+    BOOLEAN isTiled = FALSE;
+    BOOLEAN isUbwc = FALSE;
     if (alloc) {
-        /*
-         * Verified from official qcdxkm8480.sys sub_1406F3B00 (lines 271 & 312):
-         *   +0xEC (subresources[0].depth) is the actual row pitch in bytes!
-         *   +0xFC (subresources[0].pitchBytes) is plane/slice size in qcdx11arm64xum.
-         */
+        isUbwc = QcdxAllocIsUbwc(alloc);
+        isTiled = QcdxAllocIsTiled(alloc);
         ULONG candPitch = alloc->Info.subresources[0].depth;
         if (candPitch < minPitch || candPitch > maxPitch) {
             candPitch = alloc->Info.subresources[0].pitchBytes;
@@ -588,17 +727,36 @@ static NTSTATUS APIENTRY SetVidPnSourceAddress(HANDLE adapter, const DXGKARG_SET
         if (candPitch >= minPitch && candPitch <= maxPitch) {
             pitch = candPitch;
         }
-        SIZE_T tmpBytes = (SIZE_T)pitch * a->DisplayInfo.Height;
         ULONG candOff = alloc->Info.subresources[0].offsetBytes;
-        if (candOff && (ULONGLONG)candOff + tmpBytes <= alloc->AlignedSize) {
-            dataOffset = candOff;
+        if (isUbwc) {
+            metaPitch = alloc->Info.subresources[0].ubwcFlagPitch;
+            uint32_t rawFlagOff = alloc->Info.subresources[0].ubwcFlagOffset;
+            uint32_t computedMeta = (rawFlagOff == 0u && candOff > 0u)
+                                    ? 0u : (uint32_t)(candOff + rawFlagOff);
+            if ((ULONGLONG)candOff < alloc->AlignedSize &&
+                (ULONGLONG)computedMeta < alloc->AlignedSize) {
+                dataOffset = candOff;
+                metaOffset = computedMeta;
+            }
+        } else if (isTiled) {
+            if (candOff && (ULONGLONG)candOff < alloc->AlignedSize) {
+                dataOffset = candOff;
+            }
+        } else {
+            SIZE_T tmpBytes = (SIZE_T)pitch * a->DisplayInfo.Height;
+            if (candOff && (ULONGLONG)candOff + tmpBytes <= alloc->AlignedSize) {
+                dataOffset = candOff;
+            }
         }
     }
     SIZE_T bytes = (SIZE_T)pitch * a->DisplayInfo.Height;
     ULONGLONG offset = (ULONGLONG)p->PrimaryAddress.QuadPart;
     if (p->PrimarySegment == 1u) {
         if (offset >= QCDX_SEGMENT_ADDRESS) offset -= QCDX_SEGMENT_ADDRESS;
-        if (offset > a->Memory.Segment.Size || (ULONGLONG)dataOffset + bytes > a->Memory.Segment.Size - offset) {
+        ULONGLONG reqEnd = isTiled
+                           ? (alloc ? alloc->AlignedSize : ((ULONGLONG)dataOffset + bytes))
+                           : ((ULONGLONG)dataOffset + bytes);
+        if (offset > a->Memory.Segment.Size || reqEnd > a->Memory.Segment.Size - offset) {
             QcdxTraceRecord(a, 0xF1u, (p->PrimarySegment << 16) | (pitch & 0xFFFFu),
                             (uint32_t)(offset & 0xFFFFFFFFULL), (uint32_t)a->Memory.Segment.Size,
                             STATUS_INVALID_PARAMETER);
@@ -607,14 +765,47 @@ static NTSTATUS APIENTRY SetVidPnSourceAddress(HANDLE adapter, const DXGKARG_SET
         a->ScanoutSegment = 1u;
         a->ScanoutOffset = offset + dataOffset;
         a->ScanoutBytes = bytes;
-        a->ScanoutCpu = a->Memory.Segment.Cpu + (SIZE_T)(offset + dataOffset);
+        a->ScanoutCpu = isTiled ? NULL : (a->Memory.Segment.Cpu + (SIZE_T)(offset + dataOffset));
+
+        if (QcdxDpuEnabled(a)) {
+            ULONGLONG segPhys = a->Memory.Segment.Physical + offset;
+            QCDX_DPU_FLIP flip;
+            RtlZeroMemory(&flip, sizeof(flip));
+            flip.Physical = segPhys + dataOffset;
+            flip.MetaPhysical = segPhys + metaOffset;
+            flip.WddmAddress = (ULONGLONG)p->PrimaryAddress.QuadPart;
+            flip.Pitch = pitch;
+            flip.MetaPitch = metaPitch;
+            flip.Format = alloc ? alloc->Info.format : (ULONG)a->DisplayInfo.ColorFormat;
+            flip.TileUbwcFlags = alloc ? alloc->Info.tileUbwcFlags : 0u;
+            flip.IsTiled = isTiled;
+            flip.IsUbwc = isUbwc;
+            if (NT_SUCCESS(QcdxDpuQueue(a, &flip))) {
+                a->ScanoutPitch = pitch;
+                if (!a->ScanoutAddress) {
+                    a->ScanoutAddress = (ULONGLONG)p->PrimaryAddress.QuadPart;
+                }
+                return STATUS_SUCCESS;
+            }
+        }
+        if (isTiled) {
+            /* Cannot CPU-copy a Macrotiled or UBWC surface to linear UEFI GOP */
+            QcdxTraceRecord(a, 0xF1u, 0x5BC00000u | (metaPitch & 0xFFFFu),
+                            dataOffset, metaOffset, STATUS_NOT_SUPPORTED);
+            return STATUS_INVALID_PARAMETER;
+        }
+        QcdxDpuRestoreRegisters(a);
+        InterlockedIncrement64(&a->GopFallbackCount);
     } else if (p->PrimarySegment == 2u) {
+        if (isTiled) return STATUS_INVALID_PARAMETER;
         if (offset >= QCDX_SHARED_ADDRESS) offset -= QCDX_SHARED_ADDRESS;
         if (offset > a->Memory.Shared.Bytes || (ULONGLONG)dataOffset + bytes > a->Memory.Shared.Bytes - offset) {
             QcdxTraceRecord(a, 0xF1u, (p->PrimarySegment << 16) | (pitch & 0xFFFFu),
                             (uint32_t)(offset & 0xFFFFFFFFULL), dataOffset, STATUS_INVALID_PARAMETER);
             return STATUS_INVALID_PARAMETER;
         }
+        QcdxDpuRestoreRegisters(a);
+        InterlockedIncrement64(&a->GopFallbackCount);
         a->ScanoutSegment = 2u;
         a->ScanoutOffset = offset + dataOffset;
         a->ScanoutBytes = bytes;
@@ -627,8 +818,6 @@ static NTSTATUS APIENTRY SetVidPnSourceAddress(HANDLE adapter, const DXGKARG_SET
     a->ScanoutPitch = pitch;
     a->ScanoutAddress = (ULONGLONG)p->PrimaryAddress.QuadPart;
     InterlockedExchange(&a->FlipPending, 1);
-    QcdxTraceRecord(a, 0xF1u, (p->PrimarySegment << 16) | (pitch & 0xFFFFu),
-                    (uint32_t)(offset & 0xFFFFFFFFULL), dataOffset, STATUS_SUCCESS);
     QcdxWakeDisplay(a);
     return STATUS_SUCCESS;
 }
@@ -713,10 +902,48 @@ static NTSTATUS APIENTRY OverlaySupport2(HANDLE adapter, DXGKARG_CHECKMULTIPLANE
 }
 
 static NTSTATUS APIENTRY OverlaySupport3(HANDLE adapter, DXGKARG_CHECKMULTIPLANEOVERLAYSUPPORT3 *p) {
-    UNREFERENCED_PARAMETER(adapter);
-    if (!p) return STATUS_INVALID_PARAMETER;
+    QCDX_ADAPTER *a = adapter;
+    if (!a || !p) return STATUS_INVALID_PARAMETER;
     p->Supported = FALSE;
     p->ReturnInfo.Value = 0;
+    if (!a->DisplayActive || p->PostCompositionCount) return STATUS_SUCCESS;
+    if (!p->PlaneCount) {
+        p->Supported = TRUE;
+        return STATUS_SUCCESS;
+    }
+    if (p->PlaneCount > 1u || !p->ppPlanes || !p->ppPlanes[0]) return STATUS_SUCCESS;
+    const DXGK_MULTIPLANE_OVERLAY_PLANE_WITH_SOURCE2 *plane = p->ppPlanes[0];
+    if (plane->VidPnSourceId || plane->LayerIndex) return STATUS_SUCCESS;
+    const QCDX_ALLOCATION *alloc = plane->hAllocation;
+    if (alloc) {
+        if (alloc->SegmentId != 1u) return STATUS_SUCCESS;
+        if (alloc->Info.subresources[0].width != a->DisplayInfo.Width ||
+            alloc->Info.subresources[0].height != a->DisplayInfo.Height) {
+            return STATUS_SUCCESS;
+        }
+        BOOLEAN isUbwc = QcdxAllocIsUbwc(alloc);
+        BOOLEAN isTiled = QcdxAllocIsTiled(alloc);
+        if (isUbwc && !QcdxDpuUbwcActive(a)) return STATUS_SUCCESS;
+        if (isTiled && !QcdxDpuEnabled(a)) return STATUS_SUCCESS;
+    }
+    const DXGK_MULTIPLANE_OVERLAY_ATTRIBUTES3 *attr = &plane->PlaneAttributes;
+    if ((attr->Flags.Value & 0x3u) != 0u || (attr->Blend.Value & 0x1u) != 0u) return STATUS_SUCCESS;
+    if (attr->Rotation != D3DDDI_ROTATION_IDENTITY) return STATUS_SUCCESS;
+    LONG w = (LONG)a->DisplayInfo.Width;
+    LONG h = (LONG)a->DisplayInfo.Height;
+    if (attr->SrcRect.left != 0 || attr->SrcRect.top != 0 ||
+        attr->SrcRect.right != w || attr->SrcRect.bottom != h) {
+        return STATUS_SUCCESS;
+    }
+    if (attr->DstRect.left != 0 || attr->DstRect.top != 0 ||
+        attr->DstRect.right != w || attr->DstRect.bottom != h) {
+        return STATUS_SUCCESS;
+    }
+    if (attr->ClipRect.left > 0 || attr->ClipRect.top > 0 ||
+        attr->ClipRect.right < w || attr->ClipRect.bottom < h) {
+        return STATUS_SUCCESS;
+    }
+    p->Supported = TRUE;
     return STATUS_SUCCESS;
 }
 
@@ -807,6 +1034,7 @@ static NTSTATUS APIENTRY SystemDisplayEnable(PVOID context, D3DDDI_VIDEO_PRESENT
     if (!a || (target && target != D3DDDI_ID_UNINITIALIZED) || !a->Framebuffer) {
         return STATUS_DEVICE_NOT_READY;
     }
+    QcdxDpuRestoreRegisters(a);
     *width = a->DisplayInfo.Width;
     *height = a->DisplayInfo.Height;
     *format = a->DisplayInfo.ColorFormat;
@@ -835,6 +1063,9 @@ static NTSTATUS ResolvePresentSurface(QCDX_ADAPTER *a, const DXGK_ALLOCATIONLIST
     QCDX_ALLOCATION *alloc = info->hDeviceSpecificAllocation;
     if (!alloc || rect->left < 0 || rect->top < 0 || rect->right <= rect->left || rect->bottom <= rect->top) {
         return STATUS_INVALID_PARAMETER;
+    }
+    if (QcdxAllocIsTiled(alloc)) {
+        return STATUS_NOT_SUPPORTED;
     }
     ULONG bpp = alloc->Info.bpp ? alloc->Info.bpp : 4u;
     ULONG w = alloc->Info.subresources[0].width;
@@ -967,7 +1198,7 @@ NTSTATUS QcdxExecutePresent(QCDX_ADAPTER *a, QCDX_DMA *dma) {
     }
     KeMemoryBarrier();
 
-    if (a->DisplayActive && a->Framebuffer && !dma->DstSharedMap &&
+    if (a->DisplayActive && a->Framebuffer && !QcdxDpuEnabled(a) && !dma->DstSharedMap &&
         dma->Destination == a->ScanoutCpu && bpp == 4u) {
         InterlockedExchange(&a->FlipPending, 1);
         QcdxWakeDisplay(a);
