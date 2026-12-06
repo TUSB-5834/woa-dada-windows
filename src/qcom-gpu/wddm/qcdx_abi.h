@@ -1057,6 +1057,29 @@ QCT_STATIC_ASSERT(sizeof(qct_escape_dada_dpu_info_t) == 464u,
                   "qct_escape_dada_dpu_info_t must be 464 bytes");
 QCT_STATIC_ASSERT(offsetof(qct_escape_dada_dpu_info_t, pipes) == 0x0D0, "dpuinfo.pipes");
 
+#define QCT_ESCAPE_DADA_THERMAL_INFO        0x0000DD89u
+
+typedef struct qct_escape_dada_thermal_info {
+    qct_escape_header_t hdr;               /* +0x00: 64 bytes */
+    int32_t             gpuTempDeciC;      /* +0x40: max(tsens2 1..8) in 0.1 C, MINLONG if N/A */
+    int32_t             cpuTempDeciC;      /* +0x44: max(tsens0 1..14, tsens1 1..6) in 0.1 C */
+    int32_t             cpuPerfTempDeciC;  /* +0x48: max(tsens0 1..14) 6 perf cores */
+    int32_t             cpuPrimeTempDeciC; /* +0x4C: max(tsens1 1..6) 2 prime cores */
+    uint32_t            gpuUtilPct;        /* +0x50: GMU hardware busy % (0..100) */
+    uint32_t            coolingBand;       /* +0x54: current step_wise band (0..13) */
+    uint32_t            llccStatus;        /* +0x58: bit0=GPU, bit1=GPUHTW, bit2=GBIF */
+    uint32_t            llccHwInfo;        /* +0x5C: LLCC_COMMON_HW_INFO */
+    uint32_t            clxStatus;         /* +0x60: bit0=CLX feat21, bit1=CLX tbl8, bit2=ACD setval */
+    uint32_t            perfIndex;         /* +0x64: current OPP index (1..14) */
+    uint32_t            perfCount;         /* +0x68: total OPP entries + 1 */
+    uint32_t            reserved;          /* +0x6C */
+} qct_escape_dada_thermal_info_t;
+
+QCT_STATIC_ASSERT(sizeof(qct_escape_dada_thermal_info_t) == 112u,
+                  "qct_escape_dada_thermal_info_t must be 112 bytes");
+QCT_STATIC_ASSERT(offsetof(qct_escape_dada_thermal_info_t, gpuTempDeciC) == 0x40, "therm.gpuTempDeciC");
+QCT_STATIC_ASSERT(offsetof(qct_escape_dada_thermal_info_t, cpuTempDeciC) == 0x44, "therm.cpuTempDeciC");
+
 #ifdef __cplusplus
 }
 #endif

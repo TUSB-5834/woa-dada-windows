@@ -7,6 +7,7 @@ static BOOLEAN QcdxIsEscapeSupported(uint32_t escapeCode) {
     case QCT_ESCAPE_GET_SECUREMEM_IN_USE:
     case QCT_ESCAPE_DADA_DUMP_TRACE:
     case QCT_ESCAPE_DADA_DPU_INFO:
+    case QCT_ESCAPE_DADA_THERMAL_INFO:
     case QCT_ESCAPE_GFX_NULL_0:
     case QCT_ESCAPE_GFX_NULL_1:
     case QCT_ESCAPE_READ_CALIBRATED_TIMESTAMPS:
@@ -86,6 +87,29 @@ static NTSTATUS QcdxHandleMiniportEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size,
         RtlZeroMemory((uint8_t *)info + sizeof(qct_escape_header_t),
                       sizeof(*info) - sizeof(qct_escape_header_t));
         QcdxDpuFillInfo(a, info);
+        hdr->status = 0u;
+        return STATUS_SUCCESS;
+    }
+
+    case QCT_ESCAPE_DADA_THERMAL_INFO: {
+        if (size < sizeof(qct_escape_dada_thermal_info_t)) return STATUS_SUCCESS;
+        qct_escape_dada_thermal_info_t *t = (qct_escape_dada_thermal_info_t *)buf;
+        RtlZeroMemory((uint8_t *)t + sizeof(qct_escape_header_t),
+                      sizeof(*t) - sizeof(qct_escape_header_t));
+        LONG gpuT = a->Hardware.Thermal ? GpuTemperature(&a->Hardware) : MINLONG;
+        LONG perfT = MINLONG, primeT = MINLONG;
+        LONG cpuT = GpuCpuTemperature(&a->Hardware, &perfT, &primeT);
+        t->gpuTempDeciC = (int32_t)gpuT;
+        t->cpuTempDeciC = (int32_t)cpuT;
+        t->cpuPerfTempDeciC = (int32_t)perfT;
+        t->cpuPrimeTempDeciC = (int32_t)primeT;
+        t->gpuUtilPct = (uint32_t)a->Hardware.GpuUtilPct;
+        t->coolingBand = (uint32_t)a->Hardware.CoolingBand;
+        t->llccStatus = (uint32_t)a->Hardware.LlccStatus;
+        t->llccHwInfo = (uint32_t)a->Hardware.LlccHwInfo;
+        t->clxStatus = (uint32_t)a->Hardware.ClxStatus;
+        t->perfIndex = (uint32_t)a->Hardware.PerfIndex;
+        t->perfCount = (uint32_t)a->Hardware.PerfCount;
         hdr->status = 0u;
         return STATUS_SUCCESS;
     }

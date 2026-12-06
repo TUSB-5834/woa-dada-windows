@@ -27,6 +27,9 @@ VOID GpuUnbind(GPU *g) {
     if(g->Rsc)MmUnmapIoSpace(g->Rsc,0x10000);
     if(g->Db)MmUnmapIoSpace(g->Db,0x20000);
     if(g->Thermal)MmUnmapIoSpace(g->Thermal,4096);
+#ifdef QCDX_KM_8750
+    for(ULONG i=0;i<2;i++)if(g->CpuThermal[i]){MmUnmapIoSpace(g->CpuThermal[i],4096);g->CpuThermal[i]=NULL;}
+#endif
     g->Registers=g->Gcc=g->Rsc=g->Db=g->Thermal=NULL;
 }
 NTSTATUS GpuBind(GPU *g,PHYSICAL_ADDRESS registers,ULONG length) {
@@ -38,6 +41,10 @@ NTSTATUS GpuBind(GPU *g,PHYSICAL_ADDRESS registers,ULONG length) {
     p.QuadPart=0x16520000;g->Rsc=MmMapIoSpaceEx(p,0x10000,PAGE_READWRITE|PAGE_NOCACHE);
     p.QuadPart=0x81C60000;g->Db=MmMapIoSpaceEx(p,0x20000,PAGE_READONLY|PAGE_NOCACHE);
     p.QuadPart=0x0C22A000;g->Thermal=MmMapIoSpaceEx(p,4096,PAGE_READONLY|PAGE_NOCACHE);
+#ifdef QCDX_KM_8750
+    p.QuadPart=0x0C228000;g->CpuThermal[0]=MmMapIoSpaceEx(p,4096,PAGE_READONLY|PAGE_NOCACHE);
+    p.QuadPart=0x0C229000;g->CpuThermal[1]=MmMapIoSpaceEx(p,4096,PAGE_READONLY|PAGE_NOCACHE);
+#endif
     if(!g->Registers || !g->Gcc || !g->Rsc || !g->Db || !g->Thermal){GpuUnbind(g);return STATUS_INSUFFICIENT_RESOURCES;}
     g->Stage=1;return STATUS_SUCCESS;
 }

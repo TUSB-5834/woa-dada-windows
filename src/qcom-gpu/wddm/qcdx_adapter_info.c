@@ -153,7 +153,7 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
             DXGK_ADAPTER_PERFDATACAPS *c = q->pOutputData;
             RtlZeroMemory(c, sizeof(*c));
             c->TemperatureMax = 1250;
-            c->TemperatureWarning = 940;
+            c->TemperatureWarning = 1050;
             return STATUS_SUCCESS;
         }
         if (q->OutputDataSize < sizeof(DXGK_ADAPTER_PERFDATA)) return STATUS_BUFFER_TOO_SMALL;

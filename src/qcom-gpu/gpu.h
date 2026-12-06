@@ -39,6 +39,12 @@ typedef struct {
 #ifdef QCDX_KM_8750
     ULONG KgslRegFix;
     ULONG RefRegInit; /* 1 = reference SM8750 0x8E06 RMW + TPL1 bicubic table (EnableRefRegInit) */
+    ULONGLONG CoolingLast;
+    PUCHAR CpuThermal[2]; /* TSENS0 (0x0C228000) + TSENS1 (0x0C229000) read-only */
+    ULONG GpuUtilPct;
+    ULONG LlccStatus;     /* bit0=GPU slice9, bit1=GPUHTW slice11, bit2=GBIF SCACHE */
+    ULONG LlccHwInfo;
+    ULONG ClxStatus;      /* bit0=CLX feat21, bit1=CLX tbl8, bit2=ACD setval 0x70 */
 #endif
 } GPU;
 VOID GpuInitialize(GPU *gpu,GPU_SYNCHRONIZE synchronize,PVOID host);
@@ -86,6 +92,9 @@ VOID GpuGmuStop(GPU *gpu);
 NTSTATUS GpuSetFrequency(GPU *gpu,ULONG index);
 VOID GpuGovern(GPU *gpu);
 LONG GpuTemperature(GPU *gpu);
+#ifdef QCDX_KM_8750
+LONG GpuCpuTemperature(GPU *gpu,LONG *perfMaxOut,LONG *primeMaxOut);
+#endif
 static __forceinline ULONG Gr(GPU *g,ULONG word) { return GpuRead(g->Registers,word*4); }
 static __forceinline VOID Gw(GPU *g,ULONG word,ULONG value) { GpuWrite(g->Registers,word*4,value); }
 static __forceinline VOID Gw64(GPU *g,ULONG word,ULONGLONG value) { Gw(g,word,(ULONG)value);Gw(g,word+1,(ULONG)(value>>32)); }

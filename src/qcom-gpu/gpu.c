@@ -265,6 +265,58 @@ static NTSTATUS Buffers(GPU *g) {
 #endif
     return status;
 }
+#ifdef QCDX_KM_8750
+static BOOLEAN LlccActivateSliceV6(PUCHAR bcast,PUCHAR bcastAnd,ULONG sid,ULONG maxCapKiB,ULONG numBanks,BOOLEAN wrScid) {
+    ULONG a=0x41000u+64u*sid;
+    GpuWrite(bcast,a+0x00u,0u);
+    GpuWrite(bcast,a+0x08u,0xFFFFFFFFu);
+    GpuWrite(bcast,a+0x10u,(1u<<8)|(1u<<12));
+    GpuWrite(bcast,a+0x14u,((maxCapKiB*1024u)/numBanks)>>6);
+    if(wrScid && sid<32u) {
+        ULONG bit=1u<<sid;
+        GpuWrite(bcast,0x42080u,GpuRead(bcast,0x42080u)|bit);
+        GpuWrite(bcast,0x42088u,GpuRead(bcast,0x42088u)|bit);
+    }
+    ULONG base=sid*0x1000u;
+    if((GpuRead(bcast,base+0x04u)&0x03u)==0x01u)return TRUE;
+    /* ACT_CTRL_OPCODE_ACTIVATE (1) << 1 | ACT_CTRL_ACT_TRIG (1) = 3, then clear TRIG -> 2 */
+    GpuWrite(bcast,base+0x00u,3u);
+    GpuWrite(bcast,base+0x00u,2u);
+    NTSTATUS s1=GpuPoll(bcastAnd,base+0x04u,0x10u,0x10u,2000);
+    NTSTATUS s2=NT_SUCCESS(s1)?GpuPoll(bcast,base+0x04u,0x02u,0u,2000):s1;
+    GpuWrite(bcast,base+0x08u,1u);
+    return NT_SUCCESS(s2)?TRUE:FALSE;
+}
+static VOID ActivateGpuLlcc(GPU *g) {
+    g->LlccStatus=0;g->LlccHwInfo=0;
+    PHYSICAL_ADDRESS pb,pa;
+    pb.QuadPart=0x26800000ULL;pa.QuadPart=0x26C00000ULL;
+    PUCHAR bcast=MmMapIoSpaceEx(pb,0x70000u,PAGE_READWRITE|PAGE_NOCACHE);
+    PUCHAR bcastAnd=MmMapIoSpaceEx(pa,0x20000u,PAGE_READONLY|PAGE_NOCACHE);
+    if(bcast && bcastAnd) {
+        ULONG hwInfo=GpuRead(bcast,0x64000u);
+        g->LlccHwInfo=hwInfo;
+        if(hwInfo!=MAXULONG && hwInfo>=0x06000000u && hwInfo<0x10000000u) {
+            ULONG banks=(GpuRead(bcast,0x6400Cu)>>28)&0xFu;
+            if(!banks)banks=4u;
+            /* SM8750 sm8750_data: LLCC_GPU (sid=9, 5632 KiB) + LLCC_GPUHTW (sid=11, 512 KiB). */
+            if(LlccActivateSliceV6(bcast,bcastAnd,9u,5632u,banks,TRUE)) {
+                g->LlccStatus|=1u;
+                /* Match Android msm_kgsl.ko gen8_start (0x52188..0x521c4): 6-bit scid=9 in GBIF_SCACHE_CNTL1/0. */
+                Pipe(g,0);
+                Gw(g,0x3C02u,0x09249249u);
+                Gw(g,0x3C01u,0x02492500u);
+                g->LlccStatus|=4u;
+            }
+            if(LlccActivateSliceV6(bcast,bcastAnd,11u,512u,banks,FALSE)) {
+                g->LlccStatus|=2u;
+            }
+        }
+    }
+    if(bcastAnd)MmUnmapIoSpace(bcastAnd,0x20000u);
+    if(bcast)MmUnmapIoSpace(bcast,0x70000u);
+}
+#endif
 static NTSTATUS Core(GPU *g) {
 
     Gw(g,REG_A6XX_GMU_HOST2GMU_INTR_SET,1u<<30);
@@ -321,6 +373,9 @@ static NTSTATUS Core(GPU *g) {
     for(ULONG p=1;p<=2;p++){Pipe(g,p);Gw(g,REG_A8XX_GRAS_NC_MODE_CNTL,0x60);}
     Pipe(g,1);Gw(g,REG_A8XX_RB_CCU_NC_MODE_CNTL,6);Gw(g,REG_A8XX_RB_CMP_NC_MODE_CNTL,0x20006);
 #ifdef QCDX_KM_8750
+    ActivateGpuLlcc(g);
+#endif
+#ifdef QCDX_KM_8750
     for(ULONG p=1;p<=7;p++) {
         if(p==3)continue;
         Pipe(g,p);Gw(g,REG_A8XX_CP_APRIV_CNTL_PIPE,p==1?0x6F:0xF);
@@ -355,7 +410,12 @@ static NTSTATUS Core(GPU *g) {
     status=Idle(g);if(!NT_SUCCESS(status))return status;
     Pipe(g,1);Gw(g,REG_A8XX_RB_GC_GMEM_PROTECT,0x0C000000);Pipe(g,0);
     Gw(g,REG_A8XX_RBBM_CGC_0_PC,0x702);
+#ifdef QCDX_KM_8750
+    /* Match stock Xiaomi 15 Android gen8_ao_hwcg_regs (msm_kgsl.ko .rodata+0x13200). */
+    Gw(g,0x23B09,0x20000);Gw(g,0x23B0A,0x10111);Gw(g,0x23B0B,0x5555);
+#else
     Gw(g,0x23B09,0);Gw(g,0x23B0A,0x110111);Gw(g,0x23B0B,0x55555);
+#endif
     Gw(g,REG_A8XX_RBBM_CLOCK_CNTL_GLOBAL,1);Gw(g,REG_A8XX_RBBM_CGC_GLOBAL_LOAD_CMD,1);Gw(g,REG_A8XX_RBBM_CGC_P2S_TRIG_CMD,1);
     status=GpuPoll(g->Registers,REG_A8XX_RBBM_CGC_P2S_STATUS*4,1,1,100);
     if(!NT_SUCCESS(status))return status;

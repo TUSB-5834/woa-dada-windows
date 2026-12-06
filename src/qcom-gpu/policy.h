@@ -2,39 +2,26 @@
 
 #ifdef QCDX_KM_8750
 /*
- * Smooth 7-band thermal ladder for Adreno 830 (SM8750) using real low-voltage OPPs
- * from perf-table.h (734 / 660 / 525 / 389 / 160 MHz). Eliminates the abrupt 4.1x
- * 660 -> 160 MHz cliff at 108 C that caused sawtooth 160 <-> 832 MHz throttling
- * during sustained 1+ minute stress loads while preserving the hard 160 MHz floor.
+ * Android-aligned closed-loop step_wise thermal governor for Adreno 830 (SM8750).
+ * Matches Xiaomi 15 stock Android thermal_zone23..30 (gpuss-0..7):
+ *   - Passive target: 105.0 C (1050 deci-C), step down 1 OPP level per 250 ms
+ *     across all 14 hardware OPPs (1100 -> 1050 -> 967 -> 900 -> 832 -> ... -> 160 MHz).
+ *   - Recovery hysteresis: <= 101.5 C steps up 1 OPP level per 250 ms; <= 90.0 C resets to 0.
+ *   - Rapid protection: >= 110.0 C steps down 2 levels per interval;
+ *     >= 115.0 C clamps immediately to minimum OPP (160 MHz), safely below SM8750
+ *     120 C hot / 125 C critical hardware thresholds.
  */
-static inline ULONG GpuCoolingBand(ULONG band,int temperature) {
-    if(temperature>=1130)return 7;
-    if(band>=7)return temperature<=1060?6u:7u;
-    if(temperature>=1100)return 6;
-    if(band==6)return temperature<=1040?5u:6u;
-    if(temperature>=1070)return 5;
-    if(band==5)return temperature<=1010?4u:5u;
-    if(temperature>=1040)return 4;
-    if(band==4)return temperature<=980?3u:4u;
-    if(temperature>=1010)return 3;
-    if(band==3)return temperature<=950?2u:3u;
-    if(temperature>=980)return 2;
-    if(band==2)return temperature<=920?1u:2u;
-    if(temperature>=940)return 1;
-    if(band==1)return temperature<=880?0u:1u;
-    return 0;
-}
-static inline ULONG GpuCoolingKhz(ULONG band) {
-    switch(band) {
-        case 0: return 0;
-        case 1: return 967000;
-        case 2: return 832000;
-        case 3: return 734000;
-        case 4: return 660000;
-        case 5: return 525000;
-        case 6: return 389000;
-        default: return 160000;
-    }
+static inline ULONG GpuStepWiseCooling(ULONG band,ULONG maxBand,int temperature,
+                                       ULONGLONG now,ULONGLONG *lastStep) {
+    if(!maxBand)return 0;
+    if(band>maxBand)band=maxBand;
+    if(temperature>=1150){*lastStep=now;return maxBand;}
+    if(temperature<=900){*lastStep=now;return 0;}
+    if(*lastStep && now>=*lastStep && (now-*lastStep)<2500000ULL)return band;
+    if(temperature>=1100){*lastStep=now;return (band+2u<maxBand)?(band+2u):maxBand;}
+    if(temperature>=1050){*lastStep=now;return (band<maxBand)?(band+1u):maxBand;}
+    if(temperature<=1015 && band>0u){*lastStep=now;return band-1u;}
+    return band;
 }
 #else
 static inline ULONG GpuCoolingBand(ULONG band,int temperature) {
@@ -72,7 +59,11 @@ static inline ULONG GpuResponsiveDemand(const ULONG *khz,
     ULONG current,ULONG busy,ULONG ceiling,
     int slowPending,int holdRaised) {
     if(current>ceiling)return ceiling;
+#ifdef QCDX_KM_8750
+    ULONG target=GpuChooseLevel(khz,ceiling,160000);
+#else
     ULONG target=GpuChooseLevel(khz,ceiling,342000);
+#endif
     if(busy>2 || slowPending) {
 #ifdef QCDX_KM_8750
         ULONG demand=(slowPending || busy>=65)?khz[current]*2:khz[current]*busy/50;
