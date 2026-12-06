@@ -133,6 +133,15 @@ NTSTATUS QcdxDisplayStart(QCDX_ADAPTER *a, PHYSICAL_ADDRESS fallbackFb, ULONG fa
     a->AddedPanelDispAhb = FALSE;
     a->Brightness = 50u;
     a->PanelDbv = 1378u;
+    a->HbmActive = FALSE;
+    a->DcDimmingActive = TRUE;
+    a->EffectivePeakNits = 600u;
+    a->ColorConfig = NULL;
+    a->ColorAppliedGeneration = 0u;
+    a->LastColorPollTime = 0ULL;
+    a->LastColorStatusValid = FALSE;
+    RtlZeroMemory(&a->LastColorStatus, sizeof(a->LastColorStatus));
+    InterlockedExchange(&a->PanelSyncPending, 0);
     a->PanelGcc = NULL;
     a->PanelClocks = NULL;
     KeInitializeMutex(&a->DisplayPowerLock, 0);
@@ -200,6 +209,13 @@ NTSTATUS QcdxDisplayStart(QCDX_ADAPTER *a, PHYSICAL_ADDRESS fallbackFb, ULONG fa
     a->FramebufferSize = fbSize;
     a->Visible = TRUE;
     a->DisplayActive = TRUE;
+    {
+        DADA_COLOR_CONFIG *cfg = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*cfg), QCDX_TAG);
+        if (cfg) {
+            DadaColorInitDefault(cfg);
+            a->ColorConfig = cfg;
+        }
+    }
     return STATUS_SUCCESS;
 }
 
@@ -305,29 +321,87 @@ static NTSTATUS QcdxPanelEnsureReadyLocked(QCDX_ADAPTER *a) {
     if (NT_SUCCESS(status)) {
         ULONG dbv = (response[0] >> 8) & 0xFFFFu;
         if (dbv < 25u) dbv = 25u;
-        if (dbv > 2731u) dbv = 2731u;
+        if (dbv > 6143u) dbv = 6143u;
+        ULONG sdrDbv = (dbv > 2731u) ? 2731u : dbv;
         a->PanelDbv = dbv;
-        a->Brightness = (UCHAR)min(100u, ((dbv - 25u) * 100u + 1353u) / 2706u);
+        a->HbmActive = (dbv > 2731u);
+        a->Brightness = (UCHAR)min(100u, ((sdrDbv - 25u) * 100u + 1353u) / 2706u);
+        a->EffectivePeakNits = a->HbmActive
+            ? (600u + ((dbv - 2731u) * 1000u) / (6143u - 2731u))
+            : max(100u, (600u * sdrDbv) / 2731u);
         a->PanelReady = TRUE;
     }
     return status;
 }
 
-static NTSTATUS QcdxPanelApplyBrightnessLocked(QCDX_ADAPTER *a, ULONG dbv) {
-    if (dbv < 25u) dbv = 25u;
-    if (dbv > 2731u) dbv = 2731u;
+static ULONG QcdxComputeTargetDbv(const QCDX_ADAPTER *a, UCHAR brightness,
+                                  BOOLEAN *allowHbm, ULONG *peakNitsOut) {
+    ULONG sdrDbv = QcdxBacklightDbv(brightness);
+    ULONG flags = (a && a->ColorConfig && a->ColorAppliedGeneration)
+                  ? a->ColorConfig->Flags
+                  : DADA_COLOR_FLAG_DITHER;
+    *allowHbm = FALSE;
+    if ((flags & DADA_COLOR_FLAG_VIDEO_HBM) && a && a->ColorConfig && a->ColorConfig->VideoBoostPct) {
+        ULONG pct = min(a->ColorConfig->VideoBoostPct, 100u);
+        ULONG extra = ((5200u - 2731u) * pct + 50u) / 100u;
+        ULONG dbv = sdrDbv + extra;
+        if (dbv > 5200u) dbv = 5200u;
+        *allowHbm = (dbv > 2731u);
+        if (peakNitsOut) {
+            *peakNitsOut = 600u + ((dbv > 2731u ? (dbv - 2731u) : 0u) * 1000u) / (6143u - 2731u);
+        }
+        return dbv;
+    }
+    if (peakNitsOut) *peakNitsOut = max(100u, (600u * sdrDbv) / 2731u);
+    return sdrDbv;
+}
+
+static NTSTATUS QcdxPanelApplyStateLocked(QCDX_ADAPTER *a, UCHAR brightnessOverride,
+                                          BOOLEAN useOverride, BOOLEAN forceDc) {
+    if (!a || !a->PanelOn || a->Stopping) return STATUS_DEVICE_NOT_READY;
+    NTSTATUS status = QcdxPanelEnsureReadyLocked(a);
+    if (!NT_SUCCESS(status)) return status;
+
+    UCHAR effBrightness = useOverride ? brightnessOverride : a->Brightness;
+    BOOLEAN allowHbm = FALSE;
+    ULONG peakNits = 600u;
+    ULONG dbv = QcdxComputeTargetDbv(a, effBrightness, &allowHbm, &peakNits);
+
     ULONG response[4] = {0}, irq = 0, previous = 0;
-    NTSTATUS status = STATUS_DEVICE_NOT_READY;
     LARGE_INTEGER retryDelay;
     retryDelay.QuadPart = -50000LL; /* 5 ms */
+    status = STATUS_DEVICE_NOT_READY;
     for (ULONG attempt = 0; attempt < 6u; attempt++) {
-        status = DadaPanelBrightness(dbv, response, &irq, &previous);
+        status = DadaPanelBrightnessEx(dbv, allowHbm, response, &irq, &previous);
         if (status != STATUS_DEVICE_BUSY) break;
         KeDelayExecutionThread(KernelMode, FALSE, &retryDelay);
     }
     if (NT_SUCCESS(status)) {
         a->PanelDbv = dbv;
+        a->Brightness = effBrightness;
+        a->HbmActive = (dbv > 2731u);
+        a->EffectivePeakNits = peakNits;
     }
+
+    BOOLEAN wantDc = a->DcDimmingActive;
+    if (a->ColorConfig && a->ColorAppliedGeneration) {
+        wantDc = (a->ColorConfig->Flags & DADA_COLOR_FLAG_DC_DIM) ? TRUE : FALSE;
+    }
+    if (forceDc || wantDc != a->DcDimmingActive) {
+        ULONG dcIrq = 0;
+        ULONG physHz = a->PhysicalRefreshRate ? a->PhysicalRefreshRate : 120u;
+        NTSTATUS dcSt = DadaPanelSetDcDimmingForRate(wantDc, physHz, &dcIrq);
+        if (NT_SUCCESS(dcSt)) {
+            a->DcDimmingActive = wantDc;
+        }
+    }
+
+    QcdxTraceRecord(a, 0xFAu,
+                    ((a->PanelDbv & 0xFFFFu) << 16) | ((ULONG)a->Brightness << 8) |
+                    ((a->HbmActive ? 2u : 0u) | (a->DcDimmingActive ? 1u : 0u)),
+                    a->EffectivePeakNits,
+                    a->ColorAppliedGeneration,
+                    status);
     return status;
 }
 
@@ -340,7 +414,7 @@ static NTSTATUS QcdxPanelApplyRateLocked(QCDX_ADAPTER *a, ULONG hz, BOOLEAN isLt
         QcdxDpuPreparePanelOff(a);
     }
     ULONG completed = 0, irq = 0;
-    status = DadaPanelSetRateSkip(hz, &completed, &irq);
+    status = DadaPanelSetRateSkipEx(hz, a->DcDimmingActive, &completed, &irq);
     if (NT_SUCCESS(status)) {
         QcdxDpuSetPhysicalRate(a, hz);
         a->PhysicalRefreshRate = hz;
@@ -519,9 +593,10 @@ NTSTATUS QcdxDisplaySetPower(QCDX_ADAPTER *a, ULONG uid, BOOLEAN on) {
                 a->LtpoActive = FALSE;
                 InterlockedExchange64(&a->LastFlipTime, (LONG64)KeQueryInterruptTime());
                 if (NT_SUCCESS(pwrSt)) {
-                    (VOID)QcdxPanelApplyBrightnessLocked(a, a->PanelDbv);
+                    (VOID)QcdxPanelApplyStateLocked(a, a->Brightness, TRUE, TRUE);
                     ULONG targetHz = DadaRateSupported(a->RefreshRate) ? a->RefreshRate : 120u;
                     (VOID)QcdxPanelApplyRateLocked(a, targetHz, FALSE, FALSE);
+                    InterlockedExchange(&a->PanelSyncPending, 1);
                 }
                 KeMemoryBarrier();
                 QcdxDpuNotifyPanelOn(a);
@@ -572,17 +647,150 @@ static NTSTATUS QcdxBrightnessSet(PVOID context, UCHAR brightness) {
     if (!a->DisplayActive || a->Stopping) return STATUS_DEVICE_NOT_READY;
     KeWaitForSingleObject(&a->DisplayPowerLock, Executive, KernelMode, FALSE, NULL);
     NTSTATUS status = STATUS_SUCCESS;
-    a->Brightness = brightness;
-    ULONG dbv = QcdxBacklightDbv(brightness);
-    a->PanelDbv = dbv;
     if (a->PanelOn) {
-        status = QcdxPanelEnsureReadyLocked(a);
-        if (NT_SUCCESS(status)) {
-            status = QcdxPanelApplyBrightnessLocked(a, dbv);
-        }
+        status = QcdxPanelApplyStateLocked(a, brightness, TRUE, FALSE);
+    } else {
+        a->Brightness = brightness;
+        BOOLEAN allowHbm = FALSE;
+        ULONG peakNits = 600u;
+        a->PanelDbv = QcdxComputeTargetDbv(a, brightness, &allowHbm, &peakNits);
+        a->HbmActive = (a->PanelDbv > 2731u);
+        a->EffectivePeakNits = peakNits;
     }
     KeReleaseMutex(&a->DisplayPowerLock, FALSE);
+    InterlockedExchange(&a->PanelSyncPending, 1);
+    QcdxWakeDisplay(a);
     return status;
+}
+
+static VOID QcdxWriteColorStatusFile(QCDX_ADAPTER *a) {
+    DADA_COLOR_STATUS st;
+    RtlZeroMemory(&st, sizeof(st));
+    st.Magic = DADA_STATUS_MAGIC;
+    st.Version = DADA_COLOR_VERSION;
+    st.AppliedGeneration = a->ColorAppliedGeneration;
+    st.Reserved0 = 0u;
+    st.ScanoutFormat = (ULONG)a->DisplayInfo.ColorFormat;
+    st.Reserved1 = 80u;
+    st.BrightnessPct = a->Brightness;
+    st.PanelDbv = a->PanelDbv;
+    st.HbmActive = a->HbmActive ? 1u : 0u;
+    st.DcDimmingActive = a->DcDimmingActive ? 1u : 0u;
+    st.ActiveFlags = a->ColorConfig ? a->ColorConfig->Flags : 0u;
+    st.EffectivePeakNits = a->EffectivePeakNits;
+    st.ColorPreset = a->ColorConfig ? a->ColorConfig->ColorPreset : 0u;
+    st.VideoStyle = a->ColorConfig ? a->ColorConfig->VideoStyle : 0u;
+    st.ComputeActive = 0u;
+    st.ComputeFaults = 0u;
+    if (a->LastColorStatusValid && RtlEqualMemory(&st, &a->LastColorStatus, sizeof(st))) {
+        return;
+    }
+
+    UNICODE_STRING dirPath = RTL_CONSTANT_STRING(L"\\??\\C:\\ProgramData\\Xiaomi15Display");
+    OBJECT_ATTRIBUTES dirAttr;
+    HANDLE dirHandle = NULL;
+    IO_STATUS_BLOCK iosb;
+    InitializeObjectAttributes(&dirAttr, &dirPath, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    if (NT_SUCCESS(ZwCreateFile(&dirHandle, FILE_LIST_DIRECTORY | SYNCHRONIZE, &dirAttr, &iosb, NULL,
+                                FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                FILE_OPEN_IF, FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0))) {
+        ZwClose(dirHandle);
+    }
+
+    UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\??\\C:\\ProgramData\\Xiaomi15Display\\status.bin");
+    OBJECT_ATTRIBUTES attr;
+    HANDLE file = NULL;
+    InitializeObjectAttributes(&attr, &path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    NTSTATUS status = ZwCreateFile(&file, FILE_WRITE_DATA | SYNCHRONIZE, &attr, &iosb, NULL,
+                                   FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                   FILE_OVERWRITE_IF, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+    if (NT_SUCCESS(status)) {
+        status = ZwWriteFile(file, NULL, NULL, NULL, &iosb, &st, sizeof(st), NULL, NULL);
+        ZwClose(file);
+        if (NT_SUCCESS(status)) {
+            a->LastColorStatus = st;
+            a->LastColorStatusValid = TRUE;
+        }
+    }
+}
+
+static VOID QcdxColorPoll(QCDX_ADAPTER *a, ULONGLONG *nextWaitOut) {
+    if (nextWaitOut) *nextWaitOut = 0ULL;
+    if (!a || !a->DisplayActive || !a->ColorConfig || a->Stopping || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+
+    ULONGLONG now = KeQueryInterruptTime();
+    if (a->DisplayStartTime && now >= a->DisplayStartTime &&
+        (now - a->DisplayStartTime) < 150000000ULL) {
+        /* 15 s cold-boot guard: defer config.bin file/DSI I/O until desktop startup completes. */
+        if (nextWaitOut) {
+            ULONGLONG rem = 150000000ULL - (now - a->DisplayStartTime);
+            if (rem < 1000000ULL) rem = 1000000ULL;
+            *nextWaitOut = rem;
+        }
+        return;
+    }
+
+    BOOLEAN panelPending = InterlockedExchange(&a->PanelSyncPending, 0) != 0;
+    ULONGLONG pollInterval = a->LtpoActive ? 5000000ULL : 2500000ULL; /* 500 ms idle / 250 ms active */
+    if (!panelPending && a->LastColorPollTime && now >= a->LastColorPollTime &&
+        (now - a->LastColorPollTime) < pollInterval) {
+        if (nextWaitOut) {
+            ULONGLONG rem = pollInterval - (now - a->LastColorPollTime);
+            if (rem < 500000ULL) rem = 500000ULL;
+            *nextWaitOut = rem;
+        }
+        return;
+    }
+    a->LastColorPollTime = now;
+    if (nextWaitOut) *nextWaitOut = pollInterval;
+
+    BOOLEAN configChanged = FALSE;
+    UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\??\\C:\\ProgramData\\Xiaomi15Display\\config.bin");
+    OBJECT_ATTRIBUTES attr;
+    HANDLE file = NULL;
+    IO_STATUS_BLOCK iosb;
+    InitializeObjectAttributes(&attr, &path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    NTSTATUS status = ZwCreateFile(&file, FILE_READ_DATA | SYNCHRONIZE, &attr, &iosb, NULL,
+                                   FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                   FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+    if (NT_SUCCESS(status)) {
+        ULONG hdr[4] = {0};
+        LARGE_INTEGER off;
+        off.QuadPart = 0;
+        status = ZwReadFile(file, NULL, NULL, NULL, &iosb, hdr, sizeof(hdr), &off, NULL);
+        if (NT_SUCCESS(status) && iosb.Information == sizeof(hdr) &&
+            hdr[0] == DADA_COLOR_MAGIC && hdr[1] == DADA_COLOR_VERSION &&
+            hdr[2] != a->ColorAppliedGeneration) {
+            DADA_COLOR_CONFIG *tmp = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*tmp), QCDX_TAG);
+            if (tmp) {
+                off.QuadPart = 0;
+                status = ZwReadFile(file, NULL, NULL, NULL, &iosb, tmp, sizeof(*tmp), &off, NULL);
+                if (NT_SUCCESS(status) && iosb.Information == sizeof(*tmp) &&
+                    tmp->Magic == DADA_COLOR_MAGIC && tmp->Version == DADA_COLOR_VERSION) {
+                    if (tmp->VideoBoostPct > 100u) tmp->VideoBoostPct = 100u;
+                    RtlCopyMemory(a->ColorConfig, tmp, sizeof(*tmp));
+                    KeMemoryBarrier();
+                    a->ColorAppliedGeneration = tmp->Generation;
+                    configChanged = TRUE;
+                }
+                ExFreePoolWithTag(tmp, QCDX_TAG);
+            }
+        }
+        ZwClose(file);
+    }
+
+    if (configChanged) {
+        KeWaitForSingleObject(&a->DisplayPowerLock, Executive, KernelMode, FALSE, NULL);
+        if (a->PanelOn && !a->Stopping) {
+            (VOID)QcdxPanelApplyStateLocked(a, 0u, FALSE, FALSE);
+        }
+        KeReleaseMutex(&a->DisplayPowerLock, FALSE);
+    }
+    if (configChanged || panelPending || !a->LastColorStatusValid) {
+        QcdxWriteColorStatusFile(a);
+    }
 }
 
 NTSTATUS QcdxBrightnessInterface(PVOID context, PQUERY_INTERFACE query) {
@@ -612,7 +820,7 @@ VOID QcdxDisplayStop(QCDX_ADAPTER *a) {
         KeWaitForSingleObject(&a->DisplayPowerLock, Executive, KernelMode, FALSE, NULL);
         if (a->PanelReady && a->PanelOn && a->PhysicalRefreshRate != 120u) {
             ULONG completed = 0, irq = 0;
-            if (NT_SUCCESS(DadaPanelSetRateSkip(120u, &completed, &irq))) {
+            if (NT_SUCCESS(DadaPanelSetRateSkipEx(120u, a->DcDimmingActive, &completed, &irq))) {
                 a->PhysicalRefreshRate = 120u;
                 a->LtpoActive = FALSE;
             }
@@ -620,6 +828,11 @@ VOID QcdxDisplayStop(QCDX_ADAPTER *a) {
         KeReleaseMutex(&a->DisplayPowerLock, FALSE);
     }
     QcdxPanelStop(a);
+    if (a->ColorConfig) {
+        DADA_COLOR_CONFIG *cfg = a->ColorConfig;
+        a->ColorConfig = NULL;
+        ExFreePoolWithTag(cfg, QCDX_TAG);
+    }
     (VOID)QcdxDpuStop(a);
     a->Visible = FALSE;
     a->DisplayActive = FALSE;
@@ -935,6 +1148,9 @@ VOID QcdxDisplayWorker(PVOID context) {
         ULONGLONG ltpoWait = 0ULL;
         QcdxDisplayLtpoTick(a, &ltpoWait);
         if (a->Stopping) break;
+        ULONGLONG colorWait = 0ULL;
+        QcdxColorPoll(a, &colorWait);
+        if (a->Stopping) break;
         QcdxDpuWork(a);
 
         if (a->DisplayActive && !a->Stopping && a->FlipPending) {
@@ -974,9 +1190,13 @@ VOID QcdxDisplayWorker(PVOID context) {
             ExCancelTimer(paceTimer, NULL);
             timerArmed = FALSE;
         }
-        if (ltpoWait > 0ULL) {
+        ULONGLONG idleWait = ltpoWait;
+        if (colorWait > 0ULL && (!idleWait || colorWait < idleWait)) {
+            idleWait = colorWait;
+        }
+        if (idleWait > 0ULL) {
             LARGE_INTEGER timeout;
-            timeout.QuadPart = -(LONGLONG)ltpoWait;
+            timeout.QuadPart = -(LONGLONG)idleWait;
             KeWaitForSingleObject(&a->DisplayWake, Executive, KernelMode, FALSE, &timeout);
         } else {
             KeWaitForSingleObject(&a->DisplayWake, Executive, KernelMode, FALSE, NULL);

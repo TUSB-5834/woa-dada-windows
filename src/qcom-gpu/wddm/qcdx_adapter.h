@@ -6,6 +6,7 @@
 #include "qcdx_abi.h"
 #include "memory-layout.h"
 #include "fence-order.h"
+#include "color-config.h"
 
 #define QCDX_TAG 'XDCQ'
 #define QCDX_NODE_COUNT 2u
@@ -221,6 +222,15 @@ struct QCDX_ADAPTER {
     BOOLEAN AddedPanelDispAhb;
     UCHAR Brightness;
     ULONG PanelDbv;
+    BOOLEAN HbmActive;
+    BOOLEAN DcDimmingActive;
+    ULONG EffectivePeakNits;
+    DADA_COLOR_CONFIG *ColorConfig;
+    ULONG ColorAppliedGeneration;
+    ULONGLONG LastColorPollTime;
+    BOOLEAN LastColorStatusValid;
+    DADA_COLOR_STATUS LastColorStatus;
+    volatile LONG PanelSyncPending;
     PUCHAR PanelGcc;
     PUCHAR PanelClocks;
     KMUTEX DisplayPowerLock;
@@ -435,8 +445,12 @@ VOID QcdxDpuFillInfo(QCDX_ADAPTER *adapter, qct_escape_dada_dpu_info_t *out);
 NTSTATUS DadaPanelPower(BOOLEAN on);
 NTSTATUS DadaPanelRead(UCHAR command, PULONG response, PULONG irq);
 NTSTATUS DadaPanelBrightness(ULONG dbv, PULONG response, PULONG irq, PULONG previous);
+NTSTATUS DadaPanelBrightnessEx(ULONG dbv, BOOLEAN allowHbm, PULONG response, PULONG irq, PULONG previous);
+NTSTATUS DadaPanelSetDcDimming(BOOLEAN enable, PULONG irq);
+NTSTATUS DadaPanelSetDcDimmingForRate(BOOLEAN enable, ULONG hz, PULONG irq);
 NTSTATUS DadaPanelSetRateFast(ULONG hz, PULONG completed, PULONG irq);
 NTSTATUS DadaPanelSetRateSkip(ULONG hz, PULONG completed, PULONG irq);
+NTSTATUS DadaPanelSetRateSkipEx(ULONG hz, BOOLEAN dcDimming, PULONG completed, PULONG irq);
 NTSTATUS DadaPanelSetAutoLtpo(ULONG minHz, PULONG completed, PULONG irq);
 NTSTATUS DadaMeasureTe(PULONG out);
 

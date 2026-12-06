@@ -149,6 +149,19 @@ NTSTATUS DadaPanelBrightness(ULONG dbv, PULONG response, PULONG irq, PULONG prev
     return DadaPanelBrightnessEx(dbv, FALSE, response, irq, previous);
 }
 
+static NTSTATUS TransferRetry(PUCHAR base, ULONG type, const UCHAR *data, ULONG length,
+                              BOOLEAN lp, PULONG irq) {
+    LARGE_INTEGER retryDelay;
+    retryDelay.QuadPart = -10000LL; /* 1 ms */
+    NTSTATUS status = STATUS_DEVICE_BUSY;
+    for (ULONG attempt = 0; attempt < 16u; attempt++) {
+        status = Transfer(base, type, data, length, lp, irq);
+        if (status != STATUS_DEVICE_BUSY) break;
+        KeDelayExecutionThread(KernelMode, FALSE, &retryDelay);
+    }
+    return status;
+}
+
 NTSTATUS DadaPanelSetDcDimming(BOOLEAN enable, PULONG irq) {
     if (KeGetCurrentIrql() != PASSIVE_LEVEL || !irq) return STATUS_INVALID_PARAMETER;
     PHYSICAL_ADDRESS p;
@@ -162,16 +175,22 @@ NTSTATUS DadaPanelSetDcDimming(BOOLEAN enable, PULONG irq) {
     return status;
 }
 
-static NTSTATUS TransferRetry(PUCHAR base, ULONG type, const UCHAR *data, ULONG length,
-                              BOOLEAN lp, PULONG irq) {
-    LARGE_INTEGER retryDelay;
-    retryDelay.QuadPart = -10000LL; /* 1 ms */
-    NTSTATUS status = STATUS_DEVICE_BUSY;
-    for (ULONG attempt = 0; attempt < 16u; attempt++) {
-        status = Transfer(base, type, data, length, lp, irq);
-        if (status != STATUS_DEVICE_BUSY) break;
-        KeDelayExecutionThread(KernelMode, FALSE, &retryDelay);
-    }
+/*
+ * Rate-aware DC dimming control for Xiaomi 15 O3 DDIC (active-panel.dts):
+ *   120/60/40/30/24/10/1 Hz family: 0x6c = 0x02 (DC ON) / 0x00 (DC OFF)
+ *   90 Hz family:                   0x6c = 0x03 (DC ON) / 0x01 (DC OFF)
+ * Uses LP mode + busy retry matching DT mi,mdss-dsi-dc-{on,off}-command-state = "dsi_lp_mode".
+ */
+NTSTATUS DadaPanelSetDcDimmingForRate(BOOLEAN enable, ULONG hz, PULONG irq) {
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !irq) return STATUS_INVALID_PARAMETER;
+    PHYSICAL_ADDRESS p;
+    p.QuadPart = 0xae94000;
+    PUCHAR base = MmMapIoSpaceEx(p, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
+    if (!base) return STATUS_INSUFFICIENT_RESOURCES;
+    UCHAR val = ((hz == 90u) ? (UCHAR)0x01u : (UCHAR)0x00u) | (enable ? (UCHAR)0x02u : (UCHAR)0x00u);
+    UCHAR cmd[] = {0x6c, val};
+    NTSTATUS status = TransferRetry(base, 0x15, cmd, sizeof(cmd), TRUE, irq);
+    MmUnmapIoSpace(base, 0x1000);
     return status;
 }
 
@@ -204,40 +223,56 @@ NTSTATUS DadaPanelSetRateFast(ULONG hz, PULONG completed, PULONG irq) {
  * Extended manual-skip rate switch for Xiaomi 15 O3 DDIC (mdss_dsi_o3_42_0d_0a_dsc_cmd):
  * Supports standard DT fixed rates (24/30/40/60/90/120 Hz) plus LTPO idle skip floors
  * 10 Hz (skip = 0x0b = 11 -> 120/12) and 1 Hz (skip = 0x77 = 119 -> 120/120), matching
- * the skip encoding in active-panel.dts timing@auto_120_to_{10,1}hz.
+ * the skip encoding in active-panel.dts timing@auto_120_to_{10,1}hz, while preserving
+ * the active DC dimming state in register 0x6c bit 1 across every switch.
  */
-NTSTATUS DadaPanelSetRateSkip(ULONG hz, PULONG completed, PULONG irq) {
+NTSTATUS DadaPanelSetRateSkipEx(ULONG hz, BOOLEAN dcDimming, PULONG completed, PULONG irq) {
     if (KeGetCurrentIrql() != PASSIVE_LEVEL || !completed || !irq)
         return STATUS_INVALID_PARAMETER;
+    UCHAR reg6c = ((hz == 90u) ? (UCHAR)0x01u : (UCHAR)0x00u) | (dcDimming ? (UCHAR)0x02u : (UCHAR)0x00u);
+    DADA_MODE_COMMAND commands[7];
+    ULONG count = 0;
     if (DadaRateSupported(hz)) {
-        return DadaPanelSetRateFast(hz, completed, irq);
-    }
-    if (hz != 10u && hz != 1u) {
+        count = DadaRateCommands(hz, commands);
+        if (!count) return STATUS_INVALID_PARAMETER;
+        for (ULONG i = 0; i < count; i++) {
+            if (commands[i].Length >= 2u && commands[i].Data[0] == 0x6cu) {
+                commands[i].Data[1] = reg6c;
+            }
+        }
+    } else if (hz == 10u || hz == 1u) {
+        UCHAR skip = (hz == 10u) ? (UCHAR)0x0bu : (UCHAR)0x77u;
+        DADA_MODE_COMMAND ext[] = {
+            {0x39, 3, {0xf0, 0xaa, 0x1b, 0}},
+            {0x15, 2, {0xd0, 0x00, 0, 0}},
+            {0x15, 2, {0x75, 0x00, 0, 0}},
+            {0x15, 2, {0x6c, reg6c, 0, 0}},
+            {0x39, 4, {0x71, 0x01, skip, 0x00}},
+            {0x39, 3, {0xf0, 0xaa, 0x10, 0}},
+            {0x15, 2, {0xcf, 0x16, 0, 0}}
+        };
+        count = RTL_NUMBER_OF(ext);
+        for (ULONG i = 0; i < count; i++) commands[i] = ext[i];
+    } else {
         return STATUS_INVALID_PARAMETER;
     }
-    UCHAR skip = (hz == 10u) ? (UCHAR)0x0bu : (UCHAR)0x77u;
-    DADA_MODE_COMMAND commands[] = {
-        {0x39, 3, {0xf0, 0xaa, 0x1b, 0}},
-        {0x15, 2, {0xd0, 0x00, 0, 0}},
-        {0x15, 2, {0x75, 0x00, 0, 0}},
-        {0x15, 2, {0x6c, 0x02, 0, 0}},
-        {0x39, 4, {0x71, 0x01, skip, 0x00}},
-        {0x39, 3, {0xf0, 0xaa, 0x10, 0}},
-        {0x15, 2, {0xcf, 0x16, 0, 0}}
-    };
     PHYSICAL_ADDRESS p;
     p.QuadPart = 0xae94000;
     PUCHAR base = MmMapIoSpaceEx(p, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
     if (!base) return STATUS_INSUFFICIENT_RESOURCES;
     *completed = 0;
     NTSTATUS status = STATUS_SUCCESS;
-    for (ULONG i = 0; i < RTL_NUMBER_OF(commands); i++) {
+    for (ULONG i = 0; i < count; i++) {
         status = TransferRetry(base, commands[i].Type, commands[i].Data, commands[i].Length, TRUE, irq);
         if (!NT_SUCCESS(status)) break;
         (*completed)++;
     }
     MmUnmapIoSpace(base, 0x1000);
     return status;
+}
+
+NTSTATUS DadaPanelSetRateSkip(ULONG hz, PULONG completed, PULONG irq) {
+    return DadaPanelSetRateSkipEx(hz, TRUE, completed, irq);
 }
 
 /*
