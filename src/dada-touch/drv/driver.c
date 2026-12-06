@@ -71,6 +71,7 @@ typedef struct {
     DTH_STATE tap;
     WDFIOTARGET haptics;
     ULONGLONG haptics_retry_after_ms;
+    DADA_SMMU_STAGE1_STATE stage1;
 } DADA_CONTEXT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DADA_CONTEXT, DadaContext);
 typedef struct { WDFDEVICE target; } DADA_DIAG_CONTEXT;
@@ -203,7 +204,7 @@ NTSTATUS DadaPrepare(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST resources)
     if (found != RTL_NUMBER_OF(Bases)) return STATUS_DEVICE_CONFIGURATION_ERROR;
     for (ULONG i = 0; i < found; i++) {
         PHYSICAL_ADDRESS address; address.QuadPart = Bases[i];
-        d->mapped[i] = MmMapIoSpaceEx(address, Sizes[i], (i == 5 || i == 8 ? PAGE_READONLY : PAGE_READWRITE) | PAGE_NOCACHE);
+        d->mapped[i] = MmMapIoSpaceEx(address, Sizes[i], (i == 5 ? PAGE_READONLY : PAGE_READWRITE) | PAGE_NOCACHE);
         if (!d->mapped[i]) {
             for (ULONG j = 0; j < i; j++) MmUnmapIoSpace(d->mapped[j], Sizes[j]);
             return STATUS_INSUFFICIENT_RESOURCES;
@@ -410,6 +411,10 @@ NTSTATUS DadaStop(WDFDEVICE device, WDF_POWER_DEVICE_STATE next)
     WdfWaitLockRelease(d->lock);
     return status;
 }
+static uint32_t broker_read(void *cookie, uint32_t offset);
+static void broker_write(void *cookie, uint32_t offset, uint32_t value);
+static void broker_write64(void *cookie, uint32_t offset, uint64_t value);
+
 NTSTATUS DadaRelease(WDFDEVICE device, WDFCMRESLIST resources)
 {
     UNREFERENCED_PARAMETER(resources);
@@ -417,6 +422,15 @@ NTSTATUS DadaRelease(WDFDEVICE device, WDFCMRESLIST resources)
     NTSTATUS status = DadaStop(device, WdfPowerDeviceD3Final);
     if (!NT_SUCCESS(status)) return status;
     WdfWaitLockAcquire(d->lock, NULL);
+    if (d->stage1.active && d->mapped_count == 9) {
+        PLATFORM_LOCK_GUARD guard = {0};
+        if (NT_SUCCESS(PlatformLockAcquire(&guard, TRUE))) {
+            DADA_SMMU_STAGE1_REQ off_req = { sizeof(off_req), DADA_SMMU_BROKER_VERSION, 0u, d->stage1.orig_smr & 0x7fffu, 0u, 0u, 0u, 0u, 0ULL };
+            DADA_SMMU_STAGE1_REPLY off_rep;
+            (VOID)DsbConfigureStage1(&off_rep, &d->stage1, &off_req, d, broker_read, broker_write, broker_write64, 0x100000);
+            (VOID)PlatformLockRelease(&guard);
+        }
+    }
     for (ULONG i = 0; i < d->mapped_count; i++) { MmUnmapIoSpace(d->mapped[i], Sizes[i]); d->mapped[i] = NULL; }
     d->mapped_count = 0; WdfWaitLockRelease(d->lock); return STATUS_SUCCESS;
 }
@@ -465,8 +479,15 @@ static uint32_t broker_read(void *cookie, uint32_t offset)
 static void broker_write(void *cookie, uint32_t offset, uint32_t value)
 {
     DADA_CONTEXT *d = cookie;
-    if (offset >= 0x1000 || (offset & 3)) return;
-    WRITE_REGISTER_ULONG((volatile ULONG *)((PUCHAR)d->mapped[6] + offset), value);
+    if (offset >= 0x100000 || (offset & 3)) return;
+    PUCHAR base = offset < 0x1000 ? d->mapped[6] : d->mapped[8];
+    WRITE_REGISTER_ULONG((volatile ULONG *)(base + (offset < 0x1000 ? offset : offset - 0x1000)), value);
+}
+static void broker_write64(void *cookie, uint32_t offset, uint64_t value)
+{
+    DADA_CONTEXT *d = cookie;
+    if (offset + 8u > 0x100000u || (offset & 7u) || offset < 0x1000u) return;
+    WRITE_REGISTER_ULONG64((volatile ULONG64 *)((PUCHAR)d->mapped[8] + (offset - 0x1000u)), value);
 }
 static int broker_configure(DADA_CONTEXT *d, DSB_REPLY *reply)
 {
@@ -584,6 +605,80 @@ static void broker_camera_request(WDFQUEUE queue, WDFREQUEST request, size_t inp
     WdfRequestSetInformation(request, sizeof(*reply)); WdfRequestComplete(request, status);
 }
 
+static int broker_route_configure(DADA_CONTEXT *d, const DADA_SMMU_ROUTE_REQ *in, DADA_SMMU_ROUTE_REPLY *reply)
+{
+    __try { return DsbSetRoute(reply, in->sid, in->s2cr, d, broker_read, broker_write, 0x100000); }
+    __except(EXCEPTION_EXECUTE_HANDLER) { reply->route_reason = DSB_IO_ERROR; return DSB_IO_ERROR; }
+}
+static void broker_route_request(WDFQUEUE queue, WDFREQUEST request, size_t input)
+{
+    if (WdfRequestGetRequestorMode(request) != KernelMode) {
+        WdfRequestComplete(request, STATUS_ACCESS_DENIED); return;
+    }
+    DADA_SMMU_ROUTE_REQ *in; DADA_SMMU_ROUTE_REPLY *reply;
+    NTSTATUS status = WdfRequestRetrieveInputBuffer(request, sizeof(*in), (PVOID *)&in, NULL);
+    if (!NT_SUCCESS(status)) { WdfRequestComplete(request, status); return; }
+    if (input != sizeof(*in) || in->size != sizeof(*in) || in->version != DADA_SMMU_BROKER_VERSION) {
+        WdfRequestComplete(request, STATUS_INVALID_PARAMETER); return;
+    }
+    status = WdfRequestRetrieveOutputBuffer(request, sizeof(*reply), (PVOID *)&reply, NULL);
+    if (!NT_SUCCESS(status)) { WdfRequestComplete(request, status); return; }
+    RtlZeroMemory(reply, sizeof(*reply));
+    reply->size = sizeof(*reply); reply->version = DADA_SMMU_BROKER_VERSION;
+    DADA_CONTEXT *d = DadaContext(DadaDiagContext(WdfIoQueueGetDevice(queue))->target);
+    WdfWaitLockAcquire(d->lock, NULL);
+    if (d->mapped_count != 9 || d->stopping || !d->spi.SmmuReady) status = STATUS_DEVICE_NOT_READY;
+    else {
+        PLATFORM_LOCK_GUARD guard = {0}; status = PlatformLockAcquire(&guard, TRUE);
+        if (NT_SUCCESS(status)) {
+            int result = broker_route_configure(d, in, reply);
+            status = result == DSB_OK ? STATUS_SUCCESS : STATUS_DEVICE_CONFIGURATION_ERROR;
+            NTSTATUS released = PlatformLockRelease(&guard);
+            if (NT_SUCCESS(status)) status = released;
+        }
+    }
+    WdfWaitLockRelease(d->lock);
+    DadaTrace(604, status);
+    WdfRequestSetInformation(request, sizeof(*reply)); WdfRequestComplete(request, status);
+}
+
+static int broker_stage1_configure(DADA_CONTEXT *d, const DADA_SMMU_STAGE1_REQ *in, DADA_SMMU_STAGE1_REPLY *reply)
+{
+    __try { return DsbConfigureStage1(reply, &d->stage1, in, d, broker_read, broker_write, broker_write64, 0x100000); }
+    __except(EXCEPTION_EXECUTE_HANDLER) { reply->route_reason = DSB_IO_ERROR; return DSB_IO_ERROR; }
+}
+static void broker_stage1_request(WDFQUEUE queue, WDFREQUEST request, size_t input)
+{
+    if (WdfRequestGetRequestorMode(request) != KernelMode) {
+        WdfRequestComplete(request, STATUS_ACCESS_DENIED); return;
+    }
+    DADA_SMMU_STAGE1_REQ *in; DADA_SMMU_STAGE1_REPLY *reply;
+    NTSTATUS status = WdfRequestRetrieveInputBuffer(request, sizeof(*in), (PVOID *)&in, NULL);
+    if (!NT_SUCCESS(status)) { WdfRequestComplete(request, status); return; }
+    if (input != sizeof(*in) || in->size != sizeof(*in) || in->version != DADA_SMMU_BROKER_VERSION) {
+        WdfRequestComplete(request, STATUS_INVALID_PARAMETER); return;
+    }
+    status = WdfRequestRetrieveOutputBuffer(request, sizeof(*reply), (PVOID *)&reply, NULL);
+    if (!NT_SUCCESS(status)) { WdfRequestComplete(request, status); return; }
+    RtlZeroMemory(reply, sizeof(*reply));
+    reply->size = sizeof(*reply); reply->version = DADA_SMMU_BROKER_VERSION;
+    DADA_CONTEXT *d = DadaContext(DadaDiagContext(WdfIoQueueGetDevice(queue))->target);
+    WdfWaitLockAcquire(d->lock, NULL);
+    if (d->mapped_count != 9 || d->stopping || !d->spi.SmmuReady) status = STATUS_DEVICE_NOT_READY;
+    else {
+        PLATFORM_LOCK_GUARD guard = {0}; status = PlatformLockAcquire(&guard, TRUE);
+        if (NT_SUCCESS(status)) {
+            int result = broker_stage1_configure(d, in, reply);
+            status = result == DSB_OK ? STATUS_SUCCESS : STATUS_DEVICE_CONFIGURATION_ERROR;
+            NTSTATUS released = PlatformLockRelease(&guard);
+            if (NT_SUCCESS(status)) status = released;
+        }
+    }
+    WdfWaitLockRelease(d->lock);
+    DadaTrace(605, status);
+    WdfRequestSetInformation(request, sizeof(*reply)); WdfRequestComplete(request, status);
+}
+
 VOID DadaSnapshot(WDFQUEUE queue, WDFREQUEST request, size_t output, size_t input, ULONG code)
 {
     UNREFERENCED_PARAMETER(output);
@@ -591,6 +686,8 @@ VOID DadaSnapshot(WDFQUEUE queue, WDFREQUEST request, size_t output, size_t inpu
     if (code == DADA_SMMU_FASTRPC_IOCTL) { broker_pair_request(queue, request, input, FALSE); return; }
     if (code == DADA_SMMU_AUDIO_IOCTL) { broker_pair_request(queue, request, input, TRUE); return; }
     if (code == DADA_SMMU_CAMERA_IOCTL) { broker_camera_request(queue, request, input); return; }
+    if (code == DADA_SMMU_SET_ROUTE_IOCTL) { broker_route_request(queue, request, input); return; }
+    if (code == DADA_SMMU_STAGE1_IOCTL) { broker_stage1_request(queue, request, input); return; }
     if (code != DADA_TOUCH_SNAPSHOT_IOCTL || input) { WdfRequestComplete(request, STATUS_INVALID_DEVICE_REQUEST); return; }
     DADA_TOUCH_SNAPSHOT *result;
     NTSTATUS status = WdfRequestRetrieveOutputBuffer(request, sizeof(*result), (PVOID *)&result, NULL);

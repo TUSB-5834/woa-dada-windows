@@ -11,9 +11,21 @@ static uint32_t read_register(void *cookie, uint32_t offset)
 }
 static void write_register(void *cookie, uint32_t offset, uint32_t value)
 {
-    (void)cookie; assert(!(offset & 3));
-    assert(offset >= 0x800 && offset < 0x1000); /* Context banks stay read-only. */
-    writes++; if (offset != drop) memory[offset / 4] = value;
+    (void)cookie; assert(!(offset & 3) && offset < sizeof(memory));
+    writes++;
+    if (offset != drop) {
+        if ((offset & 0xfffu) == 0x58u && offset >= 0x2000u) memory[offset / 4] &= ~value;
+        else memory[offset / 4] = value;
+    }
+}
+static void write_register64(void *cookie, uint32_t offset, uint64_t value)
+{
+    (void)cookie; assert(!(offset & 7u) && offset + 8u <= sizeof(memory));
+    writes++;
+    if (offset != drop) {
+        memory[offset / 4u] = (uint32_t)(value & 0xffffffffu);
+        memory[offset / 4u + 1u] = (uint32_t)(value >> 32);
+    }
 }
 static void reset(void)
 {
@@ -102,5 +114,36 @@ int main(void)
     reset(); memory[0x20 / 4] = 16; drop = 0x83c;
     assert(DsbConfigureCamera(&cam, NULL, read_register, write_register, sizeof(memory)) == DSB_IO_ERROR);
     for (uint32_t s = 10; s < 16; s++) assert(!(memory[(0x800 + s * 4) / 4] & 0x80000000u));
-    puts("SMMU broker tests passed: WLAN + FastRPC cb@3 + Audio cb@1 + Camera ISP/ICP physical bypass, overlap rejection, bounds, idempotence and rollback");
+
+    /* Stage-1 LPAE CB attach/detach picks unused HLOS bank >= 8, sets TCR2=0x00038071, rejects 0x1C08, and restores cleanly. */
+    reset();
+    memory[0x20 / 4] = 32;
+    memory[0x24 / 4] = (3u << 28) | 112u; /* cb_base = 0x10000, 112 HLOS banks */
+    assert(DsbConfigureCamera(&cam, NULL, read_register, write_register, sizeof(memory)) == DSB_OK);
+    DADA_SMMU_STAGE1_STATE s1 = { 0 };
+    DADA_SMMU_STAGE1_REQ s1req = { sizeof(s1req), DADA_SMMU_BROKER_VERSION, 1u, 0x1C00u, 0x0008u, 1u, 0x0A5F0027u, 0x0080351Cu, 0x88001000ULL };
+    DADA_SMMU_STAGE1_REPLY s1rep;
+    assert(DsbConfigureStage1(&s1rep, &s1, &s1req, NULL, read_register, write_register, write_register64, sizeof(memory)) == DSB_BAD_CONFIG);
+    s1req.sid = 0x1C08u;
+    s1req.smr_mask = 0u;
+    assert(DsbConfigureStage1(&s1rep, &s1, &s1req, NULL, read_register, write_register, write_register64, sizeof(memory)) == DSB_CONFLICT);
+    s1req.sid = 0x1C00u;
+    s1req.smr_mask = 0x0300u;
+    assert(DsbConfigureStage1(&s1rep, &s1, &s1req, NULL, read_register, write_register, write_register64, sizeof(memory)) == DSB_OK);
+    assert(s1.active == 1u && s1rep.bank == 63u && s1rep.cb_offset == 0x4F000u);
+    assert(memory[(0x1000u + 63u * 4u) / 4u] == 0x0001F300u);
+    assert(memory[(0x1800u + 63u * 4u) / 4u] == 0x00000001u);
+    assert(memory[(0x4F000u + 0x10u) / 4u] == 0x00038071u);
+    assert(memory[(0x4F000u + 0x20u) / 4u] == 0x88001000u);
+    assert(memory[(0x800u + s1rep.slot * 4u) / 4u] == 0x80001C00u);
+    assert(memory[(0xC00u + s1rep.slot * 4u) / 4u] == 0x0000033Fu);
+    memory[(0x4F000u + 0x58u) / 4u] = 0x00000002u;
+    s1req.enable = 0u;
+    assert(DsbConfigureStage1(&s1rep, &s1, &s1req, NULL, read_register, write_register, write_register64, sizeof(memory)) == DSB_OK);
+    assert(s1.active == 0u && s1rep.cb_fsr == 0x00000002u);
+    assert(memory[(0x4F000u + 0x00u) / 4u] == 0u);
+    assert(memory[(0x800u + s1rep.slot * 4u) / 4u] == 0x80001C00u);
+    assert(memory[(0xC00u + s1rep.slot * 4u) / 4u] == 0u);
+
+    puts("SMMU broker tests passed: WLAN + FastRPC cb@3 + Audio cb@1 + Camera ISP/ICP bypass & Stage-1 LPAE CB, overlap rejection, bounds, idempotence and rollback");
 }
