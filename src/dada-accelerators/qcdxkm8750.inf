@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=Display
 ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=12/06/2026,31.0.8750.74
+DriverVer=12/06/2026,31.0.8750.77
 CatalogFile=qcdxkm8750.cat
 PnpLockdown=1
 
@@ -75,6 +75,10 @@ HKR,Parameters,EnableUnifiedDisplay,0x00010003,1
 ; 0 = Force UEFI GOP CPU-copy scanout; 2 = Read-only DPU/SMMU telemetry probe.
 HKR,Parameters,EnableDpuDirectScanout,0x00010003,1
 HKR,Parameters,EnableDpuUbwc,0x00010003,0
+; LTPO idle refresh auto-downclocking (supports 60/40/30/24/10/1 Hz idle floors).
+HKR,Parameters,EnableLtpoIdle,0x00010003,0
+HKR,Parameters,LtpoIdleHz,0x00010003,24
+HKR,Parameters,LtpoIdleDelayMs,0x00010003,1500
 
 [DestinationDirs]
 DriverFiles=13

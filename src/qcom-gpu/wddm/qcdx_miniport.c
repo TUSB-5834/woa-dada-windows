@@ -626,10 +626,32 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
         if (gopScanoutHz > 120u) gopScanoutHz = 120u;
     }
     a->GopScanoutHz = gopScanoutHz;
+    QcdxReloadLtpoConfig(a);
 
     *context = a;
     DadaRenderRecord(DadaRenderAddComplete, STATUS_SUCCESS);
     return STATUS_SUCCESS;
+}
+
+VOID QcdxReloadLtpoConfig(QCDX_ADAPTER *a) {
+    if (!a || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    ULONG enableLtpo = 0u;
+    (VOID)QcdxReadServiceDwordParam(L"EnableLtpoIdle", &enableLtpo);
+    a->LtpoEnabled = (enableLtpo != 0u);
+    ULONG ltpoIdleHz = 24u;
+    if (QcdxReadServiceDwordParam(L"LtpoIdleHz", &ltpoIdleHz)) {
+        if (ltpoIdleHz != 1u && ltpoIdleHz != 10u && ltpoIdleHz != 24u &&
+            ltpoIdleHz != 30u && ltpoIdleHz != 40u && ltpoIdleHz != 60u) {
+            ltpoIdleHz = 24u;
+        }
+    }
+    a->LtpoIdleHz = ltpoIdleHz;
+    ULONG ltpoDelayMs = 1500u;
+    if (QcdxReadServiceDwordParam(L"LtpoIdleDelayMs", &ltpoDelayMs)) {
+        if (ltpoDelayMs < 500u) ltpoDelayMs = 500u;
+        if (ltpoDelayMs > 10000u) ltpoDelayMs = 10000u;
+    }
+    a->LtpoIdleDelayMs = ltpoDelayMs;
 }
 
 VOID QcdxUbwcGuardTick(QCDX_ADAPTER *a) {

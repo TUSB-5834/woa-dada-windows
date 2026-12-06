@@ -162,13 +162,26 @@ NTSTATUS DadaPanelSetDcDimming(BOOLEAN enable, PULONG irq) {
     return status;
 }
 
+static NTSTATUS TransferRetry(PUCHAR base, ULONG type, const UCHAR *data, ULONG length,
+                              BOOLEAN lp, PULONG irq) {
+    LARGE_INTEGER retryDelay;
+    retryDelay.QuadPart = -10000LL; /* 1 ms */
+    NTSTATUS status = STATUS_DEVICE_BUSY;
+    for (ULONG attempt = 0; attempt < 16u; attempt++) {
+        status = Transfer(base, type, data, length, lp, irq);
+        if (status != STATUS_DEVICE_BUSY) break;
+        KeDelayExecutionThread(KernelMode, FALSE, &retryDelay);
+    }
+    return status;
+}
+
 static NTSTATUS Rate(PUCHAR base, ULONG hz, PULONG completed, PULONG irq) {
     DADA_MODE_COMMAND commands[7];
     ULONG count = DadaRateCommands(hz, commands);
     if (!count) return STATUS_INVALID_PARAMETER;
     *completed = 0;
     for (ULONG i = 0; i < count; i++) {
-        NTSTATUS status = Transfer(base, commands[i].Type, commands[i].Data, commands[i].Length, TRUE, irq);
+        NTSTATUS status = TransferRetry(base, commands[i].Type, commands[i].Data, commands[i].Length, TRUE, irq);
         if (!NT_SUCCESS(status)) return status;
         (*completed)++;
     }
@@ -183,6 +196,96 @@ NTSTATUS DadaPanelSetRateFast(ULONG hz, PULONG completed, PULONG irq) {
     PUCHAR base = MmMapIoSpaceEx(p, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
     if (!base) return STATUS_INSUFFICIENT_RESOURCES;
     NTSTATUS status = Rate(base, hz, completed, irq);
+    MmUnmapIoSpace(base, 0x1000);
+    return status;
+}
+
+/*
+ * Extended manual-skip rate switch for Xiaomi 15 O3 DDIC (mdss_dsi_o3_42_0d_0a_dsc_cmd):
+ * Supports standard DT fixed rates (24/30/40/60/90/120 Hz) plus LTPO idle skip floors
+ * 10 Hz (skip = 0x0b = 11 -> 120/12) and 1 Hz (skip = 0x77 = 119 -> 120/120), matching
+ * the skip encoding in active-panel.dts timing@auto_120_to_{10,1}hz.
+ */
+NTSTATUS DadaPanelSetRateSkip(ULONG hz, PULONG completed, PULONG irq) {
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !completed || !irq)
+        return STATUS_INVALID_PARAMETER;
+    if (DadaRateSupported(hz)) {
+        return DadaPanelSetRateFast(hz, completed, irq);
+    }
+    if (hz != 10u && hz != 1u) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    UCHAR skip = (hz == 10u) ? (UCHAR)0x0bu : (UCHAR)0x77u;
+    DADA_MODE_COMMAND commands[] = {
+        {0x39, 3, {0xf0, 0xaa, 0x1b, 0}},
+        {0x15, 2, {0xd0, 0x00, 0, 0}},
+        {0x15, 2, {0x75, 0x00, 0, 0}},
+        {0x15, 2, {0x6c, 0x02, 0, 0}},
+        {0x39, 4, {0x71, 0x01, skip, 0x00}},
+        {0x39, 3, {0xf0, 0xaa, 0x10, 0}},
+        {0x15, 2, {0xcf, 0x16, 0, 0}}
+    };
+    PHYSICAL_ADDRESS p;
+    p.QuadPart = 0xae94000;
+    PUCHAR base = MmMapIoSpaceEx(p, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
+    if (!base) return STATUS_INSUFFICIENT_RESOURCES;
+    *completed = 0;
+    NTSTATUS status = STATUS_SUCCESS;
+    for (ULONG i = 0; i < RTL_NUMBER_OF(commands); i++) {
+        status = TransferRetry(base, commands[i].Type, commands[i].Data, commands[i].Length, TRUE, irq);
+        if (!NT_SUCCESS(status)) break;
+        (*completed)++;
+    }
+    MmUnmapIoSpace(base, 0x1000);
+    return status;
+}
+
+/*
+ * Stock Xiaomi 15 DDIC hardware ADFR/auto-LTPO mode from active-panel.dts:
+ *   minHz == 10: timing@auto_120_to_10hz_index_09 (d5/d7=0b, d2=02 01 03 04 0b 07 09 0b..., d0=11)
+ *   minHz == 1:  timing@auto_120_to_1hz_index_05  (d5/d7=77, d2=04 01 03 04 0b 0b 0b 0b 0b 00 0e e0 00, d0=11)
+ */
+NTSTATUS DadaPanelSetAutoLtpo(ULONG minHz, PULONG completed, PULONG irq) {
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !completed || !irq || (minHz != 10u && minHz != 1u))
+        return STATUS_INVALID_PARAMETER;
+    static const UCHAR c71[] = {0x71, 0x00};
+    static const UCHAR c75[] = {0x75, 0x01};
+    static const UCHAR p1b[] = {0xf0, 0xaa, 0x1b};
+    static const UCHAR c65[] = {0x65, 0x0c};
+    static const UCHAR d5_10[] = {0xd5, 0x0b, 0x0b, 0x0b, 0x0b};
+    static const UCHAR d7_10[] = {0xd7, 0x0b, 0x0b, 0x0b, 0x0b};
+    static const UCHAR d2_10[] = {0xd2, 0x02, 0x01, 0x03, 0x04, 0x0b, 0x07, 0x09, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00};
+    static const UCHAR d5_1[] = {0xd5, 0x77, 0x77, 0x77, 0x77};
+    static const UCHAR d7_1[] = {0xd7, 0x77, 0x77, 0x77, 0x77};
+    static const UCHAR d2_1[] = {0xd2, 0x04, 0x01, 0x03, 0x04, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x00, 0x0e, 0xe0, 0x00};
+    static const UCHAR cd0[] = {0xd0, 0x11};
+    static const UCHAR p10[] = {0xf0, 0xaa, 0x10};
+    static const UCHAR ccf[] = {0xcf, 0x09};
+
+    const struct { ULONG Type; const UCHAR *Data; ULONG Length; } seq[] = {
+        {0x15, c71, sizeof(c71)},
+        {0x15, c75, sizeof(c75)},
+        {0x39, p1b, sizeof(p1b)},
+        {0x15, c65, sizeof(c65)},
+        {0x39, (minHz == 1u) ? d5_1 : d5_10, 5u},
+        {0x15, c65, sizeof(c65)},
+        {0x39, (minHz == 1u) ? d7_1 : d7_10, 5u},
+        {0x39, (minHz == 1u) ? d2_1 : d2_10, 14u},
+        {0x15, cd0, sizeof(cd0)},
+        {0x39, p10, sizeof(p10)},
+        {0x15, ccf, sizeof(ccf)},
+    };
+    PHYSICAL_ADDRESS p;
+    p.QuadPart = 0xae94000;
+    PUCHAR base = MmMapIoSpaceEx(p, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
+    if (!base) return STATUS_INSUFFICIENT_RESOURCES;
+    *completed = 0;
+    NTSTATUS status = STATUS_SUCCESS;
+    for (ULONG i = 0; i < RTL_NUMBER_OF(seq); i++) {
+        status = TransferRetry(base, seq[i].Type, seq[i].Data, seq[i].Length, TRUE, irq);
+        if (!NT_SUCCESS(status)) break;
+        (*completed)++;
+    }
     MmUnmapIoSpace(base, 0x1000);
     return status;
 }

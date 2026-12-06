@@ -146,6 +146,8 @@ typedef struct {
     ULONGLONG LastEdge;
     ULONGLONG Period;
     ULONGLONG PollBegin;
+    ULONGLONG PrevSlowPeriod;
+    ULONGLONG SlowPeriodHoldUntil;
 } QCDX_DPU;
 
 static ULONG DpuRead(QCDX_DPU *d, ULONG offset) {
@@ -701,7 +703,18 @@ static BOOLEAN AdvanceTransaction(PVOID context) {
         }
         d->TxSync = DpuRead(d, d->Intf + 0x288u);
         d->TxAuto = DpuRead(d, d->Intf + 0x2B4u);
-        d->TxDeadline = now + 500000ULL;
+        {
+            ULONG physHz = d->Adapter->PhysicalRefreshRate ? d->Adapter->PhysicalRefreshRate : 24u;
+            ULONGLONG physPeriod = (10000000ULL + physHz / 2u) / physHz;
+            ULONGLONG refPeriod = (d->Period > physPeriod) ? d->Period : physPeriod;
+            if (now < d->SlowPeriodHoldUntil && d->PrevSlowPeriod > refPeriod) {
+                refPeriod = d->PrevSlowPeriod;
+            }
+            ULONGLONG budget = refPeriod * 3ULL + 2000000ULL;
+            if (budget < 600000ULL) budget = 600000ULL;
+            if (budget > 35000000ULL) budget = 35000000ULL;
+            d->TxDeadline = now + budget;
+        }
         d->TxGated = TRUE;
         /* Prepare commit: gate automatic kickoff until atomic SSPP + CTL_FLUSH completes */
         DpuWrite(d, d->Intf + 0x288u, d->TxSync & ~(1u << 20));
@@ -793,8 +806,17 @@ static VOID DpuTimerPoll(PEX_TIMER timer, PVOID context) {
         ULONG edgeDelta = (delta < 0x8000u) ? delta : 0u;
         if (d->LastEdge && delta && delta < 8u) {
             ULONGLONG period = (now - d->LastEdge) / delta;
-            if (period >= 60000ULL && period <= 400000ULL) {
-                d->Period = (d->Period * 3ULL + period) / 4ULL;
+            if (period >= 60000ULL && period <= 12000000ULL) {
+                ULONGLONG diff = (period > d->Period) ? (period - d->Period) : (d->Period - period);
+                if (diff * 4ULL > d->Period) {
+                    d->Period = period;
+                } else {
+                    d->Period = (d->Period * 3ULL + period) / 4ULL;
+                }
+                if (d->SlowPeriodHoldUntil && period <= d->Period * 2ULL && period < d->PrevSlowPeriod / 2ULL) {
+                    d->PrevSlowPeriod = 0ULL;
+                    d->SlowPeriodHoldUntil = 0ULL;
+                }
             }
         }
         d->LastEdge = now;
@@ -810,6 +832,7 @@ static VOID DpuTimerPoll(PEX_TIMER timer, PVOID context) {
     ULONGLONG wait = 1500ULL;
     if (d->LastEdge && now < d->LastEdge + d->Period && d->LastEdge + d->Period - now > 8000ULL) {
         wait = d->LastEdge + d->Period - now - 8000ULL;
+        if (wait > 500000ULL) wait = 500000ULL;
     }
     if ((!d->Vsync && d->Applied == ReadAcquire64(&d->Queued)) ||
         (d->LastEdge && now - d->LastEdge > d->Period * 2ULL) ||
@@ -1198,7 +1221,7 @@ NTSTATUS QcdxDpuInitialize(QCDX_ADAPTER *a) {
 
     /* Prove live hardware frame & TE edge counters before enabling DPU backend */
     ULONG initial = ReadTxFrame(d);
-    ULONGLONG deadline = PreciseTime() + 500000ULL;
+    ULONGLONG deadline = PreciseTime() + 1500000ULL;
     LARGE_INTEGER pause;
     pause.QuadPart = -10000LL;
     do {
@@ -1213,7 +1236,7 @@ NTSTATUS QcdxDpuInitialize(QCDX_ADAPTER *a) {
     DpuWrite(d, d->Intf + 0x808u, 8u);
     ULONG edges = 0u;
     ULONGLONG firstEdge = 0ULL, secondEdge = 0ULL;
-    deadline = PreciseTime() + 500000ULL;
+    deadline = PreciseTime() + 1500000ULL;
     do {
         KeDelayExecutionThread(KernelMode, FALSE, &pause);
         if (DpuRead(d, d->Intf + 0x804u) & 8u) {
@@ -1228,7 +1251,7 @@ NTSTATUS QcdxDpuInitialize(QCDX_ADAPTER *a) {
         status = STATUS_IO_TIMEOUT;
         goto failed;
     }
-    if (secondEdge > firstEdge && (secondEdge - firstEdge) >= 60000ULL && (secondEdge - firstEdge) <= 200000ULL) {
+    if (secondEdge > firstEdge && (secondEdge - firstEdge) >= 60000ULL && (secondEdge - firstEdge) <= 500000ULL) {
         d->Period = secondEdge - firstEdge;
     }
 
@@ -1352,6 +1375,44 @@ VOID QcdxDpuNotifyPanelOn(QCDX_ADAPTER *a) {
     QCDX_DPU *d = a->Dpu;
     if (d && d->Enabled && !d->Stopping && d->Timer) {
         ExSetTimer(d->Timer, -1500LL, 0, NULL);
+    }
+    KeReleaseSpinLock(&a->QueueLock, old);
+}
+
+VOID QcdxDpuSetPhysicalRate(QCDX_ADAPTER *a, ULONG hz) {
+    if (!a || !hz) return;
+    ULONGLONG newPeriod = (10000000ULL + hz / 2u) / hz;
+    KIRQL old;
+    KeAcquireSpinLock(&a->QueueLock, &old);
+    QCDX_DPU *d = a->Dpu;
+    if (d && !d->Stopping) {
+        ULONGLONG now = PreciseTime();
+        ULONGLONG slowRef = d->Period;
+        if (now < d->SlowPeriodHoldUntil && d->PrevSlowPeriod > slowRef) {
+            slowRef = d->PrevSlowPeriod;
+        }
+        if (newPeriod > slowRef) {
+            slowRef = newPeriod;
+        }
+        /*
+         * MIPI command-mode 0x71 skip updates latch on the NEXT panel TE edge, which
+         * can still be up to one full slowRef period away (e.g. 100 ms at 10 Hz or
+         * 1000 ms at 1 Hz). Hold a safe deadline floor across the transition and
+         * extend any already in-flight transaction so DPU never hits STATUS_IO_TIMEOUT.
+         */
+        d->PrevSlowPeriod = slowRef;
+        d->SlowPeriodHoldUntil = now + slowRef * 2ULL + 2000000ULL;
+        d->Period = newPeriod;
+        d->LastEdge = 0ULL;
+        d->PollBegin = now;
+        if (d->TxState == 1u || d->TxState == 2u) {
+            ULONGLONG ext = now + slowRef * 3ULL + 2000000ULL;
+            if (ext > d->TxDeadline) d->TxDeadline = ext;
+        }
+        if (d->Enabled && d->Timer &&
+            (d->Vsync || d->TxState || ReadAcquire64(&d->Queued) > ReadAcquire64(&d->Applied))) {
+            ExSetTimer(d->Timer, -1500LL, 0, NULL);
+        }
     }
     KeReleaseSpinLock(&a->QueueLock, old);
 }

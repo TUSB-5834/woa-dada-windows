@@ -12,6 +12,10 @@
  */
 
 #include "qcdx_adapter.h"
+#include "../../dada-display/rates.h"
+#include "../../dada-display/dod/target-mode.h"
+
+static const ULONG QcdxSupportedRates[DADA_RATE_COUNT] = {24u, 30u, 40u, 60u, 90u, 120u};
 
 static BOOLEAN QcdxRotationSupported(D3DKMDT_VIDPN_PRESENT_PATH_ROTATION r) {
     return r == D3DKMDT_VPPR_IDENTITY ||
@@ -38,21 +42,58 @@ static NTSTATUS QcdxDisplayLayout(const DXGK_DISPLAY_INFORMATION *d, SIZE_T *byt
     return STATUS_SUCCESS;
 }
 
-static D3DKMDT_VIDEO_SIGNAL_INFO QcdxDisplaySignal(const QCDX_ADAPTER *a) {
-    ULONG hz = a->RefreshRate ? a->RefreshRate : 60u;
+static D3DKMDT_VIDEO_SIGNAL_INFO QcdxDisplaySignalForRate(const QCDX_ADAPTER *a, ULONG hz) {
+    if (!DadaRateSupported(hz)) hz = 120u;
     D3DKMDT_VIDEO_SIGNAL_INFO s;
     RtlZeroMemory(&s, sizeof(s));
     s.VideoStandard = D3DKMDT_VSS_OTHER;
-    s.TotalSize.cx = a->DisplayInfo.Width;
-    s.TotalSize.cy = a->DisplayInfo.Height;
-    s.ActiveSize = s.TotalSize;
+    s.ActiveSize.cx = a->DisplayInfo.Width;
+    s.ActiveSize.cy = a->DisplayInfo.Height;
+    if (a->DisplayInfo.Width == 1200u && a->DisplayInfo.Height == 2670u) {
+        /* Match Xiaomi 15 EDID/DT active+blanking timings (1264x2760). */
+        s.TotalSize.cx = 1264u;
+        s.TotalSize.cy = 2760u;
+    } else {
+        s.TotalSize = s.ActiveSize;
+    }
     s.VSyncFreq.Numerator = hz;
     s.VSyncFreq.Denominator = 1u;
-    s.HSyncFreq.Numerator = a->DisplayInfo.Height * hz;
+    s.HSyncFreq.Numerator = s.TotalSize.cy * hz;
     s.HSyncFreq.Denominator = 1u;
-    s.PixelRate = (SIZE_T)a->DisplayInfo.Width * a->DisplayInfo.Height * hz;
+    s.PixelRate = (SIZE_T)s.TotalSize.cx * s.TotalSize.cy * hz;
     s.ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
+    s.AdditionalSignalInfo.VSyncFreqDivider = 0u;
     return s;
+}
+
+static ULONG QcdxSignalRate(const QCDX_ADAPTER *a, const D3DKMDT_VIDEO_SIGNAL_INFO *s) {
+    if (!a || !s ||
+        s->ActiveSize.cx != a->DisplayInfo.Width ||
+        s->ActiveSize.cy != a->DisplayInfo.Height ||
+        s->ScanLineOrdering != D3DDDI_VSSLO_PROGRESSIVE ||
+        !s->VSyncFreq.Denominator) {
+        return 0u;
+    }
+    if (s->VSyncFreq.Numerator == D3DKMDT_FREQUENCY_NOTSPECIFIED &&
+        s->VSyncFreq.Denominator == D3DKMDT_FREQUENCY_NOTSPECIFIED) {
+        return 120u;
+    }
+    for (ULONG i = 0; i < DADA_RATE_COUNT; i++) {
+        if ((UINT64)s->VSyncFreq.Denominator * QcdxSupportedRates[i] == (UINT64)s->VSyncFreq.Numerator) {
+            return QcdxSupportedRates[i];
+        }
+    }
+    /* Accept EDID-quantized refresh rates within +/- 1.5 Hz of a supported rate. */
+    ULONGLONG num = s->VSyncFreq.Numerator;
+    ULONGLONG den = s->VSyncFreq.Denominator;
+    for (ULONG i = 0; i < DADA_RATE_COUNT; i++) {
+        ULONGLONG lo = den * (QcdxSupportedRates[i] * 100ULL - 150ULL);
+        ULONGLONG hi = den * (QcdxSupportedRates[i] * 100ULL + 150ULL);
+        if (num * 100ULL >= lo && num * 100ULL <= hi) {
+            return QcdxSupportedRates[i];
+        }
+    }
+    return 0u;
 }
 
 static BOOLEAN QcdxPathSupport(D3DKMDT_VIDPN_PRESENT_PATH *path,
@@ -98,6 +139,13 @@ NTSTATUS QcdxDisplayStart(QCDX_ADAPTER *a, PHYSICAL_ADDRESS fallbackFb, ULONG fa
     a->Framebuffer = NULL;
     a->FramebufferSize = 0;
     a->RefreshRate = 120u;
+    a->PhysicalRefreshRate = 120u;
+    a->RefreshSynced = FALSE;
+    a->LtpoActive = FALSE;
+    InterlockedExchange(&a->LtpoWakePending, 0);
+    InterlockedExchange(&a->LtpoTransitions, 0);
+    a->DisplayStartTime = KeQueryInterruptTime();
+    InterlockedExchange64(&a->LastFlipTime, (LONG64)a->DisplayStartTime);
     a->ScanoutOffset = 0;
     a->ScanoutPitch = 0;
     a->ScanoutSegment = 0;
@@ -283,6 +331,142 @@ static NTSTATUS QcdxPanelApplyBrightnessLocked(QCDX_ADAPTER *a, ULONG dbv) {
     return status;
 }
 
+static NTSTATUS QcdxPanelApplyRateLocked(QCDX_ADAPTER *a, ULONG hz, BOOLEAN isLtpo, BOOLEAN drainDpu) {
+    if (!a || !a->PanelOn || a->Stopping) return STATUS_DEVICE_NOT_READY;
+    if (!DadaRateSupported(hz) && hz != 10u && hz != 1u) return STATUS_INVALID_PARAMETER;
+    NTSTATUS status = QcdxPanelEnsureReadyLocked(a);
+    if (!NT_SUCCESS(status)) return status;
+    if (drainDpu) {
+        QcdxDpuPreparePanelOff(a);
+    }
+    ULONG completed = 0, irq = 0;
+    status = DadaPanelSetRateSkip(hz, &completed, &irq);
+    if (NT_SUCCESS(status)) {
+        QcdxDpuSetPhysicalRate(a, hz);
+        a->PhysicalRefreshRate = hz;
+        a->RefreshSynced = TRUE;
+        a->LtpoActive = (hz != a->RefreshRate);
+        if (isLtpo) {
+            InterlockedIncrement(&a->LtpoTransitions);
+        }
+    }
+    QcdxTraceRecord(a, 0xF9u,
+                    (a->RefreshRate << 16) | (hz & 0xFFFFu),
+                    ((a->LtpoActive ? 1u : 0u) << 24) |
+                    ((ULONG)InterlockedCompareExchange(&a->LtpoTransitions, 0, 0) & 0xFFFFFFu),
+                    completed, status);
+    return status;
+}
+
+static NTSTATUS QcdxDisplaySetTargetRate(QCDX_ADAPTER *a, ULONG hz) {
+    if (!a || !DadaRateSupported(hz)) return STATUS_INVALID_PARAMETER;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+    QcdxReloadLtpoConfig(a);
+    InterlockedExchange64(&a->LastFlipTime, (LONG64)KeQueryInterruptTime());
+
+    KeWaitForSingleObject(&a->DisplayPowerLock, Executive, KernelMode, FALSE, NULL);
+    a->RefreshRate = hz;
+    NTSTATUS status = STATUS_SUCCESS;
+    if (!a->PanelOn) {
+        a->RefreshSynced = FALSE;
+        a->LtpoActive = FALSE;
+        a->PhysicalRefreshRate = hz;
+    } else if (!a->RefreshSynced && hz == 120u) {
+        /*
+         * UEFI already initializes the panel at 120 Hz. Match DadaRateActionSyncOnly:
+         * defer all DSI panel I/O until an explicit non-120 Hz switch or post-boot LTPO.
+         */
+        a->PhysicalRefreshRate = 120u;
+        a->RefreshSynced = TRUE;
+        a->LtpoActive = FALSE;
+        status = STATUS_SUCCESS;
+    } else if (a->RefreshSynced && a->PhysicalRefreshRate == hz) {
+        a->LtpoActive = FALSE;
+        status = STATUS_SUCCESS;
+    } else {
+        status = QcdxPanelApplyRateLocked(a, hz, FALSE, TRUE);
+    }
+    KeReleaseMutex(&a->DisplayPowerLock, FALSE);
+
+    if (NT_SUCCESS(status)) {
+        QcdxWakeVsync(a);
+        QcdxWakeDisplay(a);
+    }
+    return status;
+}
+
+static VOID QcdxDisplayLtpoTick(QCDX_ADAPTER *a, ULONGLONG *nextWaitOut) {
+    if (nextWaitOut) *nextWaitOut = 0ULL;
+    if (!a || !a->DisplayActive || a->Stopping || !a->PanelOn || !a->LtpoEnabled || !a->RefreshSynced) {
+        return;
+    }
+
+    BOOLEAN wakeReq = InterlockedExchange(&a->LtpoWakePending, 0) != 0;
+    ULONG targetHz = DadaRateSupported(a->RefreshRate) ? a->RefreshRate : 120u;
+    ULONG idleHz = a->LtpoIdleHz;
+    if (!idleHz || targetHz <= idleHz) {
+        if (a->PhysicalRefreshRate != targetHz) {
+            KeWaitForSingleObject(&a->DisplayPowerLock, Executive, KernelMode, FALSE, NULL);
+            if (a->PanelOn && !a->Stopping && a->RefreshSynced) {
+                (VOID)QcdxPanelApplyRateLocked(a, targetHz, TRUE, FALSE);
+            }
+            KeReleaseMutex(&a->DisplayPowerLock, FALSE);
+        }
+        return;
+    }
+
+    ULONGLONG now = KeQueryInterruptTime();
+    if (a->DisplayStartTime && now >= a->DisplayStartTime &&
+        (now - a->DisplayStartTime) < 200000000ULL) {
+        /* 20 s boot grace period: never touch DSI refresh rates during OS boot/logon. */
+        if (nextWaitOut) {
+            ULONGLONG rem = 200000000ULL - (now - a->DisplayStartTime);
+            if (rem < 500000ULL) rem = 500000ULL;
+            *nextWaitOut = rem;
+        }
+        return;
+    }
+    ULONGLONG lastFlip = (ULONGLONG)InterlockedCompareExchange64(&a->LastFlipTime, 0, 0);
+    ULONGLONG delay100ns = (ULONGLONG)a->LtpoIdleDelayMs * 10000ULL;
+    ULONG desiredHz = targetHz;
+    if (!wakeReq && lastFlip && now >= lastFlip && (now - lastFlip) >= delay100ns) {
+        desiredHz = idleHz;
+    } else if (nextWaitOut) {
+        ULONGLONG elapsed = (lastFlip && now >= lastFlip) ? (now - lastFlip) : 0ULL;
+        ULONGLONG rem = (elapsed < delay100ns) ? (delay100ns - elapsed) : 500000ULL;
+        if (rem < 500000ULL) rem = 500000ULL; /* >= 50 ms */
+        *nextWaitOut = rem;
+    }
+
+    if (desiredHz == a->PhysicalRefreshRate) return;
+
+    KeWaitForSingleObject(&a->DisplayPowerLock, Executive, KernelMode, FALSE, NULL);
+    if (a->PanelOn && !a->Stopping && a->LtpoEnabled && a->RefreshSynced) {
+        targetHz = DadaRateSupported(a->RefreshRate) ? a->RefreshRate : 120u;
+        now = KeQueryInterruptTime();
+        lastFlip = (ULONGLONG)InterlockedCompareExchange64(&a->LastFlipTime, 0, 0);
+        BOOLEAN wakeAgain = InterlockedExchange(&a->LtpoWakePending, 0) != 0;
+        if (wakeReq || wakeAgain || targetHz <= idleHz || !lastFlip || now < lastFlip || (now - lastFlip) < delay100ns) {
+            desiredHz = targetHz;
+            if (nextWaitOut && targetHz > idleHz) {
+                ULONGLONG elapsed = (lastFlip && now >= lastFlip) ? (now - lastFlip) : 0ULL;
+                ULONGLONG rem = (elapsed < delay100ns) ? (delay100ns - elapsed) : 500000ULL;
+                if (rem < 500000ULL) rem = 500000ULL;
+                *nextWaitOut = rem;
+            }
+        } else {
+            desiredHz = idleHz;
+            if (nextWaitOut) *nextWaitOut = 0ULL;
+        }
+        if (desiredHz != a->PhysicalRefreshRate) {
+            /* Drain DPU when stepping down to idle; wake immediately without waiting on slow TE. */
+            BOOLEAN drain = (desiredHz < a->PhysicalRefreshRate);
+            (VOID)QcdxPanelApplyRateLocked(a, desiredHz, TRUE, drain);
+        }
+    }
+    KeReleaseMutex(&a->DisplayPowerLock, FALSE);
+}
+
 NTSTATUS QcdxDisplaySetPower(QCDX_ADAPTER *a, ULONG uid, BOOLEAN on) {
     if (!a || !a->DisplayActive) return STATUS_SUCCESS;
     if (uid && uid != DISPLAY_ADAPTER_HW_ID) return STATUS_SUCCESS;
@@ -318,6 +502,10 @@ NTSTATUS QcdxDisplaySetPower(QCDX_ADAPTER *a, ULONG uid, BOOLEAN on) {
                     a->Visible = TRUE;
                     KeMemoryBarrier();
                     QcdxDpuNotifyPanelOn(a);
+                } else {
+                    a->RefreshSynced = FALSE;
+                    a->LtpoActive = FALSE;
+                    a->PhysicalRefreshRate = a->RefreshRate ? a->RefreshRate : 120u;
                 }
             } else {
                 NTSTATUS pwrSt = STATUS_DEVICE_BUSY;
@@ -326,11 +514,15 @@ NTSTATUS QcdxDisplaySetPower(QCDX_ADAPTER *a, ULONG uid, BOOLEAN on) {
                     if (pwrSt != STATUS_DEVICE_BUSY) break;
                     KeDelayExecutionThread(KernelMode, FALSE, &retryDelay);
                 }
-                if (NT_SUCCESS(pwrSt)) {
-                    (VOID)QcdxPanelApplyBrightnessLocked(a, a->PanelDbv);
-                }
                 a->PanelOn = TRUE;
                 a->Visible = TRUE;
+                a->LtpoActive = FALSE;
+                InterlockedExchange64(&a->LastFlipTime, (LONG64)KeQueryInterruptTime());
+                if (NT_SUCCESS(pwrSt)) {
+                    (VOID)QcdxPanelApplyBrightnessLocked(a, a->PanelDbv);
+                    ULONG targetHz = DadaRateSupported(a->RefreshRate) ? a->RefreshRate : 120u;
+                    (VOID)QcdxPanelApplyRateLocked(a, targetHz, FALSE, FALSE);
+                }
                 KeMemoryBarrier();
                 QcdxDpuNotifyPanelOn(a);
                 InterlockedExchange(&a->FlipPending, 1);
@@ -363,11 +555,11 @@ static NTSTATUS QcdxBrightnessLevels(PVOID context, ULONG bytes, PUCHAR count, P
 static NTSTATUS QcdxBrightnessGet(PVOID context, PUCHAR brightness) {
     QCDX_ADAPTER *a = context;
     if (!a || !brightness) return STATUS_INVALID_PARAMETER;
-    if (!a->PanelReady && a->DisplayActive && !a->Stopping && KeGetCurrentIrql() == PASSIVE_LEVEL) {
-        KeWaitForSingleObject(&a->DisplayPowerLock, Executive, KernelMode, FALSE, NULL);
-        (VOID)QcdxPanelEnsureReadyLocked(a);
-        KeReleaseMutex(&a->DisplayPowerLock, FALSE);
-    }
+    /*
+     * Never initiate DSI / DISPCC clock I/O inside GetPossibleBrightness / GetBrightness
+     * during early boot (matches dada_adreno & dada_display). Panel readiness and DBV
+     * sync happen lazily on explicit brightness/rate/power commands.
+     */
     *brightness = a->Brightness;
     return STATUS_SUCCESS;
 }
@@ -415,6 +607,18 @@ VOID QcdxDisplayStop(QCDX_ADAPTER *a) {
     if (!a) return;
     InterlockedExchange(&a->VsyncEnabled, 0);
     InterlockedExchange(&a->FlipPending, 0);
+    /* Restore panel to 120 Hz before teardown so BasicDisplay / hot-reload never inherits 1..24 Hz. */
+    if (a->PanelReady && a->PanelOn && a->PhysicalRefreshRate != 120u && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        KeWaitForSingleObject(&a->DisplayPowerLock, Executive, KernelMode, FALSE, NULL);
+        if (a->PanelReady && a->PanelOn && a->PhysicalRefreshRate != 120u) {
+            ULONG completed = 0, irq = 0;
+            if (NT_SUCCESS(DadaPanelSetRateSkip(120u, &completed, &irq))) {
+                a->PhysicalRefreshRate = 120u;
+                a->LtpoActive = FALSE;
+            }
+        }
+        KeReleaseMutex(&a->DisplayPowerLock, FALSE);
+    }
     QcdxPanelStop(a);
     (VOID)QcdxDpuStop(a);
     a->Visible = FALSE;
@@ -728,6 +932,9 @@ VOID QcdxDisplayWorker(PVOID context) {
 
     for (;;) {
         if (a->Stopping) break;
+        ULONGLONG ltpoWait = 0ULL;
+        QcdxDisplayLtpoTick(a, &ltpoWait);
+        if (a->Stopping) break;
         QcdxDpuWork(a);
 
         if (a->DisplayActive && !a->Stopping && a->FlipPending) {
@@ -767,7 +974,13 @@ VOID QcdxDisplayWorker(PVOID context) {
             ExCancelTimer(paceTimer, NULL);
             timerArmed = FALSE;
         }
-        KeWaitForSingleObject(&a->DisplayWake, Executive, KernelMode, FALSE, NULL);
+        if (ltpoWait > 0ULL) {
+            LARGE_INTEGER timeout;
+            timeout.QuadPart = -(LONGLONG)ltpoWait;
+            KeWaitForSingleObject(&a->DisplayWake, Executive, KernelMode, FALSE, &timeout);
+        } else {
+            KeWaitForSingleObject(&a->DisplayWake, Executive, KernelMode, FALSE, NULL);
+        }
     }
 
     if (paceTimer) {
@@ -828,7 +1041,18 @@ static NTSTATUS SourceModes(QCDX_ADAPTER *a, D3DKMDT_HVIDPN h, const DXGK_VIDPN_
     return status;
 }
 
-static NTSTATUS TargetModes(QCDX_ADAPTER *a, D3DKMDT_HVIDPN h, const DXGK_VIDPN_INTERFACE *v) {
+static NTSTATUS QcdxVidPnInterface(QCDX_ADAPTER *a, D3DKMDT_HVIDPN h,
+                                   const DXGK_VIDPN_INTERFACE **v, BOOLEAN *isV2) {
+    /*
+     * Stay on DXGK_VIDPN_INTERFACE_VERSION_V1 (same as verified .74 and dada-display/dod/modes.c):
+     * qcdx_display does not register DxgkDdiSetTimingsFromVidPn, and V1 leaves the factory
+     * MinimumVSyncFreq sentinel untouched via DadaInitializeTargetModeV1.
+     */
+    if (isV2) *isV2 = FALSE;
+    return a->Dxgk.DxgkCbQueryVidPnInterface(h, DXGK_VIDPN_INTERFACE_VERSION_V1, v);
+}
+
+static NTSTATUS TargetModes(QCDX_ADAPTER *a, D3DKMDT_HVIDPN h, const DXGK_VIDPN_INTERFACE *v, BOOLEAN isV2) {
     D3DKMDT_HVIDPNTARGETMODESET set;
     const DXGK_VIDPNTARGETMODESET_INTERFACE *i;
     NTSTATUS acquired = v->pfnAcquireTargetModeSet(h, 0, &set, &i);
@@ -836,8 +1060,8 @@ static NTSTATUS TargetModes(QCDX_ADAPTER *a, D3DKMDT_HVIDPN h, const DXGK_VIDPN_
         const D3DKMDT_VIDPN_TARGET_MODE *pinned = NULL;
         NTSTATUS pinnedStatus = i->pfnAcquirePinnedModeInfo(set, &pinned);
         if (NT_SUCCESS(pinnedStatus) && pinned) {
-            BOOLEAN valid = pinned->VideoSignalInfo.ActiveSize.cx == a->DisplayInfo.Width &&
-                            pinned->VideoSignalInfo.ActiveSize.cy == a->DisplayInfo.Height;
+            ULONG hz = QcdxSignalRate(a, &pinned->VideoSignalInfo);
+            BOOLEAN valid = (hz != 0u);
             i->pfnReleaseModeInfo(set, pinned);
             v->pfnReleaseTargetModeSet(h, set);
             return valid ? STATUS_SUCCESS : STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET_MODE;
@@ -849,14 +1073,28 @@ static NTSTATUS TargetModes(QCDX_ADAPTER *a, D3DKMDT_HVIDPN h, const DXGK_VIDPN_
     NTSTATUS status = v->pfnCreateNewTargetModeSet(h, 0, &set, &i);
     if (!NT_SUCCESS(status)) return status;
 
-    D3DKMDT_VIDPN_TARGET_MODE *m = NULL;
-    status = i->pfnCreateNewModeInfo(set, &m);
-    if (NT_SUCCESS(status)) {
-        m->VideoSignalInfo = QcdxDisplaySignal(a);
-        m->WireFormatAndPreference.Value = 0;
-        m->Preference = D3DKMDT_MP_PREFERRED;
+    for (ULONG n = 0; NT_SUCCESS(status) && n < DADA_RATE_COUNT; n++) {
+        D3DKMDT_VIDPN_TARGET_MODE *m = NULL;
+        status = i->pfnCreateNewModeInfo(set, &m);
+        if (!NT_SUCCESS(status)) break;
+        D3DKMDT_MODE_PREFERENCE pref = (QcdxSupportedRates[n] == 120u)
+                                       ? D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED;
+        /* Preserve factory-initialized MinimumVSyncFreq tail on V1 VidPnInterface (avoids 0x113/7). */
+        DadaInitializeTargetModeV1(m, QcdxDisplaySignalForRate(a, QcdxSupportedRates[n]), pref);
+        if (isV2) {
+            m->MinimumVSyncFreq.Numerator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+            m->MinimumVSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+        }
         status = i->pfnAddMode(set, m);
-        if (!NT_SUCCESS(status)) i->pfnReleaseModeInfo(set, m);
+        if (status == STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET) {
+            i->pfnReleaseModeInfo(set, m);
+            status = STATUS_SUCCESS;
+            continue;
+        }
+        if (!NT_SUCCESS(status)) {
+            i->pfnReleaseModeInfo(set, m);
+            break;
+        }
     }
     if (NT_SUCCESS(status)) status = v->pfnAssignTargetModeSet(h, 0, set);
     if (!NT_SUCCESS(status)) v->pfnReleaseTargetModeSet(h, set);
@@ -871,7 +1109,8 @@ static NTSTATUS APIENTRY IsSupportedVidPn(HANDLE adapter, DXGKARG_ISSUPPORTEDVID
         return STATUS_SUCCESS;
     }
     const DXGK_VIDPN_INTERFACE *v;
-    NTSTATUS status = a->Dxgk.DxgkCbQueryVidPnInterface(p->hDesiredVidPn, DXGK_VIDPN_INTERFACE_VERSION_V1, &v);
+    BOOLEAN isV2 = FALSE;
+    NTSTATUS status = QcdxVidPnInterface(a, p->hDesiredVidPn, &v, &isV2);
     if (!NT_SUCCESS(status)) return status;
     D3DKMDT_HVIDPNTOPOLOGY topology;
     const DXGK_VIDPNTOPOLOGY_INTERFACE *t;
@@ -906,11 +1145,12 @@ static NTSTATUS APIENTRY RecommendFunctionalVidPn(HANDLE adapter, const DXGKARG_
 static NTSTATUS APIENTRY EnumVidPnCofuncModality(HANDLE adapter, const DXGKARG_ENUMVIDPNCOFUNCMODALITY *p) {
     QCDX_ADAPTER *a = adapter;
     const DXGK_VIDPN_INTERFACE *v;
-    NTSTATUS status = a->Dxgk.DxgkCbQueryVidPnInterface(p->hConstrainingVidPn, DXGK_VIDPN_INTERFACE_VERSION_V1, &v);
+    BOOLEAN isV2 = FALSE;
+    NTSTATUS status = QcdxVidPnInterface(a, p->hConstrainingVidPn, &v, &isV2);
     if (!NT_SUCCESS(status)) return status;
     if (p->EnumPivotType != D3DKMDT_EPT_VIDPNSOURCE) status = SourceModes(a, p->hConstrainingVidPn, v);
     if (NT_SUCCESS(status) && p->EnumPivotType != D3DKMDT_EPT_VIDPNTARGET) {
-        status = TargetModes(a, p->hConstrainingVidPn, v);
+        status = TargetModes(a, p->hConstrainingVidPn, v, isV2);
     }
     if (NT_SUCCESS(status)) {
         D3DKMDT_HVIDPNTOPOLOGY topology;
@@ -936,7 +1176,8 @@ static NTSTATUS APIENTRY CommitVidPn(HANDLE adapter, const DXGKARG_COMMITVIDPN *
         return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE;
     }
     const DXGK_VIDPN_INTERFACE *v;
-    NTSTATUS status = a->Dxgk.DxgkCbQueryVidPnInterface(p->hFunctionalVidPn, DXGK_VIDPN_INTERFACE_VERSION_V1, &v);
+    BOOLEAN isV2 = FALSE;
+    NTSTATUS status = QcdxVidPnInterface(a, p->hFunctionalVidPn, &v, &isV2);
     if (!NT_SUCCESS(status)) return status;
     D3DKMDT_HVIDPNTOPOLOGY topology;
     const DXGK_VIDPNTOPOLOGY_INTERFACE *t;
@@ -977,12 +1218,35 @@ static NTSTATUS APIENTRY CommitVidPn(HANDLE adapter, const DXGKARG_COMMITVIDPN *
         i->pfnReleaseModeInfo(set, m);
     }
     v->pfnReleaseSourceModeSet(p->hFunctionalVidPn, set);
-    if (NT_SUCCESS(status)) {
-        a->ScanoutPitch = committedStride;
-        a->Visible = TRUE;
-        QcdxWakeWorker(a);
+    if (!NT_SUCCESS(status)) return status;
+
+    ULONG targetHz = a->RefreshRate ? a->RefreshRate : 120u;
+    D3DKMDT_HVIDPNTARGETMODESET targets;
+    const DXGK_VIDPNTARGETMODESET_INTERFACE *ti;
+    status = v->pfnAcquireTargetModeSet(p->hFunctionalVidPn, 0, &targets, &ti);
+    if (!NT_SUCCESS(status)) return status;
+    const D3DKMDT_VIDPN_TARGET_MODE *target = NULL;
+    status = ti->pfnAcquirePinnedModeInfo(targets, &target);
+    if (NT_SUCCESS(status) && target) {
+        targetHz = QcdxSignalRate(a, &target->VideoSignalInfo);
+        ti->pfnReleaseModeInfo(targets, target);
+    } else if (status == STATUS_GRAPHICS_MODE_NOT_PINNED && !target) {
+        status = STATUS_SUCCESS;
     }
-    return status;
+    v->pfnReleaseTargetModeSet(p->hFunctionalVidPn, targets);
+    if (!NT_SUCCESS(status)) return status;
+    if (!targetHz) return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET_MODE;
+
+    /* Apply physical panel rate; fall back gracefully if DSI is temporarily unavailable. */
+    NTSTATUS rateStatus = QcdxDisplaySetTargetRate(a, targetHz);
+    if (!NT_SUCCESS(rateStatus) && targetHz != 120u) {
+        return rateStatus;
+    }
+
+    a->ScanoutPitch = committedStride;
+    a->Visible = TRUE;
+    QcdxWakeWorker(a);
+    return STATUS_SUCCESS;
 }
 
 static __inline BOOLEAN QcdxAllocIsUbwc(const QCDX_ALLOCATION *alloc) {
@@ -1017,6 +1281,11 @@ static NTSTATUS APIENTRY SetVidPnSourceAddress(HANDLE adapter, const DXGKARG_SET
         if (a) QcdxTraceRecord(a, 0xF1u, p ? p->VidPnSourceId : 0xDEADu,
                                p ? p->PrimarySegment : 0u, 1u, STATUS_INVALID_PARAMETER);
         return STATUS_INVALID_PARAMETER;
+    }
+    InterlockedExchange64(&a->LastFlipTime, (LONG64)KeQueryInterruptTime());
+    if (a->LtpoActive) {
+        InterlockedExchange(&a->LtpoWakePending, 1);
+        QcdxWakeDisplay(a);
     }
     QCDX_ALLOCATION *alloc = p->hAllocation;
     ULONG minPitch = a->DisplayInfo.Width * 4u;
@@ -1300,20 +1569,30 @@ static NTSTATUS APIENTRY RecommendMonitorModes(HANDLE adapter, const DXGKARG_REC
     QCDX_ADAPTER *a = adapter;
     if (!a || !p || p->VideoPresentTargetId) return STATUS_INVALID_PARAMETER;
     const DXGK_MONITORSOURCEMODESET_INTERFACE *i = p->pMonitorSourceModeSetInterface;
-    D3DKMDT_MONITOR_SOURCE_MODE *m = NULL;
-    NTSTATUS status = i->pfnCreateNewModeInfo(p->hMonitorSourceModeSet, &m);
-    if (!NT_SUCCESS(status)) return status;
-    m->VideoSignalInfo = QcdxDisplaySignal(a);
-    m->Origin = D3DKMDT_MCO_DRIVER;
-    m->Preference = D3DKMDT_MP_PREFERRED;
-    m->ColorBasis = D3DKMDT_CB_SRGB;
-    m->ColorCoeffDynamicRanges.FirstChannel = 8;
-    m->ColorCoeffDynamicRanges.SecondChannel = 8;
-    m->ColorCoeffDynamicRanges.ThirdChannel = 8;
-    m->ColorCoeffDynamicRanges.FourthChannel = 8;
-    status = i->pfnAddMode(p->hMonitorSourceModeSet, m);
-    if (!NT_SUCCESS(status)) i->pfnReleaseModeInfo(p->hMonitorSourceModeSet, m);
-    return status;
+    for (ULONG n = 0; n < DADA_RATE_COUNT; n++) {
+        D3DKMDT_MONITOR_SOURCE_MODE *m = NULL;
+        NTSTATUS status = i->pfnCreateNewModeInfo(p->hMonitorSourceModeSet, &m);
+        if (!NT_SUCCESS(status)) return status;
+        m->VideoSignalInfo = QcdxDisplaySignalForRate(a, QcdxSupportedRates[n]);
+        m->Origin = D3DKMDT_MCO_DRIVER;
+        m->Preference = (QcdxSupportedRates[n] == 120u)
+                        ? D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED;
+        m->ColorBasis = D3DKMDT_CB_SRGB;
+        m->ColorCoeffDynamicRanges.FirstChannel = 8;
+        m->ColorCoeffDynamicRanges.SecondChannel = 8;
+        m->ColorCoeffDynamicRanges.ThirdChannel = 8;
+        m->ColorCoeffDynamicRanges.FourthChannel = 8;
+        status = i->pfnAddMode(p->hMonitorSourceModeSet, m);
+        if (status == STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET) {
+            i->pfnReleaseModeInfo(p->hMonitorSourceModeSet, m);
+            continue;
+        }
+        if (!NT_SUCCESS(status)) {
+            i->pfnReleaseModeInfo(p->hMonitorSourceModeSet, m);
+            return status;
+        }
+    }
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS APIENTRY QueryVidPnHWCapability(HANDLE adapter, DXGKARG_QUERYVIDPNHWCAPABILITY *p) {

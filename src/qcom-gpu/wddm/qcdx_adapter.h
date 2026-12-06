@@ -233,6 +233,16 @@ struct QCDX_ADAPTER {
     ULONG ScanoutSegment;
     SIZE_T ScanoutBytes;
     ULONG RefreshRate;
+    ULONG PhysicalRefreshRate;
+    BOOLEAN RefreshSynced;
+    BOOLEAN LtpoEnabled;
+    BOOLEAN LtpoActive;
+    ULONG LtpoIdleHz;
+    ULONG LtpoIdleDelayMs;
+    volatile LONG LtpoWakePending;
+    volatile LONG LtpoTransitions;
+    volatile LONG64 LastFlipTime;
+    ULONGLONG DisplayStartTime;
     ULONG GopScanoutHz;
     PUCHAR ScanoutCpu;
     EX_RUNDOWN_REF ScanoutAccess;
@@ -370,6 +380,7 @@ static __forceinline VOID QcdxTraceRecord(QCDX_ADAPTER *a, uint32_t event, uint3
 
 /* qcdx_miniport.c */
 VOID QcdxUbwcGuardTick(QCDX_ADAPTER *a);
+VOID QcdxReloadLtpoConfig(QCDX_ADAPTER *a);
 
 /* qcdx_adapter_info.c */
 NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTERINFO *args);
@@ -417,12 +428,17 @@ VOID QcdxDpuEnableVsync(QCDX_ADAPTER *adapter, BOOLEAN enabled);
 VOID QcdxDpuWork(QCDX_ADAPTER *adapter);
 VOID QcdxDpuPreparePanelOff(QCDX_ADAPTER *adapter);
 VOID QcdxDpuNotifyPanelOn(QCDX_ADAPTER *adapter);
+VOID QcdxDpuSetPhysicalRate(QCDX_ADAPTER *adapter, ULONG hz);
 VOID QcdxDpuFillInfo(QCDX_ADAPTER *adapter, qct_escape_dada_dpu_info_t *out);
 
-/* dada-display/command.c */
+/* dada-display/command.c & te.c */
 NTSTATUS DadaPanelPower(BOOLEAN on);
 NTSTATUS DadaPanelRead(UCHAR command, PULONG response, PULONG irq);
 NTSTATUS DadaPanelBrightness(ULONG dbv, PULONG response, PULONG irq, PULONG previous);
+NTSTATUS DadaPanelSetRateFast(ULONG hz, PULONG completed, PULONG irq);
+NTSTATUS DadaPanelSetRateSkip(ULONG hz, PULONG completed, PULONG irq);
+NTSTATUS DadaPanelSetAutoLtpo(ULONG minHz, PULONG completed, PULONG irq);
+NTSTATUS DadaMeasureTe(PULONG out);
 
 /* qcdx_display.c */
 NTSTATUS QcdxDisplayStart(QCDX_ADAPTER *adapter, PHYSICAL_ADDRESS fallbackFb, ULONG fallbackFbLen);
