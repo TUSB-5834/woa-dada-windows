@@ -596,6 +596,9 @@ NTSTATUS QcdxDisplaySetPower(QCDX_ADAPTER *a, ULONG uid, BOOLEAN on) {
                     (VOID)QcdxPanelApplyStateLocked(a, a->Brightness, TRUE, TRUE);
                     ULONG targetHz = DadaRateSupported(a->RefreshRate) ? a->RefreshRate : 120u;
                     (VOID)QcdxPanelApplyRateLocked(a, targetHz, FALSE, FALSE);
+                    if (a->ColorConfig && a->ColorAppliedGeneration) {
+                        QcdxDpuApplyColor(a, a->ColorConfig);
+                    }
                     InterlockedExchange(&a->PanelSyncPending, 1);
                 }
                 KeMemoryBarrier();
@@ -680,7 +683,7 @@ static VOID QcdxWriteColorStatusFile(QCDX_ADAPTER *a) {
     st.EffectivePeakNits = a->EffectivePeakNits;
     st.ColorPreset = a->ColorConfig ? a->ColorConfig->ColorPreset : 0u;
     st.VideoStyle = a->ColorConfig ? a->ColorConfig->VideoStyle : 0u;
-    st.ComputeActive = 0u;
+    st.ComputeActive = QcdxDpuColorActive(a) ? 1u : 0u;
     st.ComputeFaults = 0u;
     if (a->LastColorStatusValid && RtlEqualMemory(&st, &a->LastColorStatus, sizeof(st))) {
         return;
@@ -787,6 +790,7 @@ static VOID QcdxColorPoll(QCDX_ADAPTER *a, ULONGLONG *nextWaitOut) {
             (VOID)QcdxPanelApplyStateLocked(a, 0u, FALSE, FALSE);
         }
         KeReleaseMutex(&a->DisplayPowerLock, FALSE);
+        QcdxDpuApplyColor(a, a->ColorConfig);
     }
     if (configChanged || panelPending || !a->LastColorStatusValid) {
         QcdxWriteColorStatusFile(a);

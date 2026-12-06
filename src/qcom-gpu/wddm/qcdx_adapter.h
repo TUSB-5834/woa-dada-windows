@@ -439,6 +439,8 @@ VOID QcdxDpuWork(QCDX_ADAPTER *adapter);
 VOID QcdxDpuPreparePanelOff(QCDX_ADAPTER *adapter);
 VOID QcdxDpuNotifyPanelOn(QCDX_ADAPTER *adapter);
 VOID QcdxDpuSetPhysicalRate(QCDX_ADAPTER *adapter, ULONG hz);
+VOID QcdxDpuApplyColor(QCDX_ADAPTER *adapter, const DADA_COLOR_CONFIG *cfg);
+BOOLEAN QcdxDpuColorActive(QCDX_ADAPTER *adapter);
 VOID QcdxDpuFillInfo(QCDX_ADAPTER *adapter, qct_escape_dada_dpu_info_t *out);
 
 /* dada-display/command.c & te.c */

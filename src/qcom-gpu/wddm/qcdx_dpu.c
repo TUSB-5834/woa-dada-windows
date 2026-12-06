@@ -95,20 +95,50 @@ typedef struct {
     ULONG Mask;
 } QCDX_DPU_CTL;
 
+#define QCDX_DPU_GC_WORDS 512u /* 1024 x 10-bit entries packed 2 per DWORD */
+#define QCDX_DPU_REGDMA_PHYS  0x0AF80000ULL
+#define QCDX_DPU_REGDMA_BYTES 0x7000u
+#define QCDX_DPU_LUTDMA_BYTES 0x8000u /* 32 KiB physically contiguous non-cached DMA buffer */
+
+typedef struct {
+    BOOLEAN GamutEnable;
+    BOOLEAN PccEnable;
+    BOOLEAN GcEnable;
+    BOOLEAN DitherEnable;
+    ULONG PccM[9];                       /* Row-major 3x3 S3.15 18-bit two's complement */
+    ULONG GamutLower[DADA_LUT3D_ENTRIES]; /* 17x17x17 12-bit C0 (Red), idx = b*289 + g*17 + r */
+    ULONG GamutUpper[DADA_LUT3D_ENTRIES]; /* 17x17x17 12-bit (C2<<16)|C1 = (Green<<16)|Blue */
+    ULONG GcC0[QCDX_DPU_GC_WORDS];       /* Green 10-bit LUT */
+    ULONG GcC1[QCDX_DPU_GC_WORDS];       /* Blue  10-bit LUT */
+    ULONG GcC2[QCDX_DPU_GC_WORDS];       /* Red   10-bit LUT */
+    ULONG Generation;
+} QCDX_DPU_COLOR;
+
 typedef struct {
     QCDX_ADAPTER *Adapter;
     QCDX_DPU_PLATFORM Platform;
     PUCHAR Mdss;
     PUCHAR Registers;
+    PUCHAR RegDma;
     PUCHAR Smmu;
     PUCHAR Gcc;
     PUCHAR Dispcc;
+    PVOID LutDmaVa;
+    ULONGLONG LutDmaPa;
+    ULONG RegDmaClkOrig;
+    BOOLEAN RegDmaClkForced;
+    BOOLEAN RegDmaInited;
+    ULONG LastLutDmaTrace;
+    ULONG LastGamutOpRead;
+    ULONG LastPccOpRead;
+    ULONG LastDsppFlushRead;
     ULONG ClockAdded;
     PEX_TIMER Timer;
     QCDX_DPU_PIPE Pipes[10];
     ULONG PipeCount;
     QCDX_DPU_CTL Ctls[6];
     ULONG CtlCount;
+    ULONG ActiveMixers;
     ULONG Intf;
     ULONG Frame;
     ULONG AutoRefresh;
@@ -116,6 +146,11 @@ typedef struct {
     ULONG OrigMdssUbwcCtrl2;
     ULONG OrigMdssUbwcPred;
     BOOLEAN MdssUbwcUpdated;
+    BOOLEAN ColorProgrammed;
+    BOOLEAN ColorActive;
+    volatile LONG ColorDirty;
+    QCDX_DPU_COLOR *PendingColor;
+    QCDX_DPU_COLOR *RetiredColor;
     BOOLEAN Restored;
     BOOLEAN ActiveIsGop;
     BOOLEAN ActiveIsTiled;
@@ -580,6 +615,251 @@ static ULONG ComputeDpu12UbwcStatic(ULONG qctFormat, ULONG origUbwcStatic44) {
     return lowBits | 0xC0000000u;
 }
 
+static BOOLEAN ProgramGamutLutDma(QCDX_DPU *d, const QCDX_DPU_COLOR *c, PULONG outTrace) {
+    if (outTrace) *outTrace = 0u;
+    if (!d || !d->RegDma || !d->LutDmaVa || !d->LutDmaPa || d->LutDmaPa > MAXULONG ||
+        !d->CtlCount || !c) {
+        return FALSE;
+    }
+
+    /*
+     * Verified against Xiaomi 15 SM8750 DT (qcom,sde-reg-dma-version=0x30000,
+     * regdma_phys=0x0AF80000 size 0x7000, clk-ctrl=0x2bc bit 20), Xiaomi 15 Android
+     * msm_drm.ko (init_v3, kick_off_v1, write_decode_sel, write_block_lut_reg,
+     * reg_dmav2_setup_dspp_3d_gamutv43), and SM8750 qcdxkm8750.sys (0x1400f8180..0x1400f87dc):
+     *   - GAMUT v4.3 (0x00040003) loads its 17x17x17 12-bit 3D LUT via REG_DMA v3.0
+     *     BLOCK_LUT_WRITE (op=6, header 0x60000001 / 0x000604CD, 4916 x 3 x uint16 << 4).
+     *   - DECODE_SEL (0x18180114) broadcasts simultaneously to DSPP0 (BIT17) and DSPP1 (BIT18).
+     *   - Unsecure MDSS/REG_DMA shares SMMU SID 0x800/0x802 (identity/bypass on UEFI).
+     */
+    if (!d->RegDmaClkForced) {
+        ULONG clk = DpuRead(d, 0x2BCu);
+        if (clk != MAXULONG && !(clk & (1u << 20))) {
+            d->RegDmaClkOrig = clk;
+            DpuWrite(d, 0x2BCu, clk | (1u << 20));
+            KeMemoryBarrier();
+            d->RegDmaClkForced = TRUE;
+        }
+    }
+    if (!d->RegDmaInited) {
+        WRITE_REGISTER_ULONG((PULONG)(d->RegDma + 0x0004u), 1u);
+        WRITE_REGISTER_ULONG((PULONG)(d->RegDma + 0x0804u), 1u);
+        WRITE_REGISTER_ULONG((PULONG)(d->RegDma + 0x0118u), 0x07070909u);
+        WRITE_REGISTER_ULONG((PULONG)(d->RegDma + 0x0918u), 0x0F0F0000u);
+        KeMemoryBarrier();
+        d->RegDmaInited = TRUE;
+    }
+
+    ULONG dsppMask = 0u;
+    if (d->ActiveMixers & 1u) dsppMask |= (1u << 17); /* DSPP_0 = 0x00020000 */
+    if (d->ActiveMixers & 2u) dsppMask |= (1u << 18); /* DSPP_1 = 0x00040000 */
+    if (!dsppMask) return FALSE;
+
+    ULONG *cmd = (ULONG *)d->LutDmaVa;
+    cmd[0] = 0x18180114u; /* REG_DMA v3.0 DECODE_SEL */
+    cmd[1] = dsppMask;
+    cmd[2] = 0x60000001u; /* BLOCK_LUT_WRITE opcode=6, write=1 */
+    cmd[3] = 0x000604CDu; /* tbl_id=6 (3D GAMUT), 1229 entries x 4 banks = 4916 entries */
+
+    USHORT *lut16 = (USHORT *)&cmd[4];
+    for (ULONG i = 0; i < DADA_LUT3D_ENTRIES; i++) {
+        lut16[i * 3u + 0u] = (USHORT)((c->GamutLower[i] & 0xFFFu) << 4);        /* out.R << 4 */
+        lut16[i * 3u + 1u] = (USHORT)(((c->GamutUpper[i] >> 16) & 0xFFFu) << 4); /* out.G << 4 */
+        lut16[i * 3u + 2u] = (USHORT)((c->GamutUpper[i] & 0xFFFu) << 4);         /* out.B << 4 */
+    }
+    for (ULONG i = DADA_LUT3D_ENTRIES; i < 4916u; i++) {
+        lut16[i * 3u + 0u] = 0u;
+        lut16[i * 3u + 1u] = 0u;
+        lut16[i * 3u + 2u] = 0u;
+    }
+
+    ULONG off = 4u + (4916u * 3u) / 2u; /* 7378 DWORDs */
+    /* Match write_block_lut_reg (msm_drm.ko 0x11f48c): 3 zero NOP DWORDs after LUT payload */
+    cmd[off++] = 0u;
+    cmd[off++] = 0u;
+    cmd[off++] = 0u;
+    /* SINGLE_REG_WRITE to DSPP + 0x1000 (GAMUT_OP_MODE = 1) */
+    cmd[off++] = 0x10001000u;
+    cmd[off++] = 1u;
+    /* Total = 7383 DWORDs = 29,532 bytes (< 32 KiB) */
+
+    ULONG ctlBase = d->Ctls[0].Base;
+    ULONG ctlIdx = (ctlBase >= 0x15000u) ? ((ctlBase - 0x15000u) / 0x1000u) : 0u;
+    if (ctlIdx >= 6u) ctlIdx = 0u;
+    ULONG qBase = 0x1000u + ctlIdx * 0x1000u;
+    ULONG intrStatusOff = qBase + 0x44u;
+    ULONG intrClearOff = qBase + 0x48u;
+    ULONG resetOff = qBase + 0x54u;
+
+    KeMemoryBarrier();
+    WRITE_REGISTER_ULONG((PULONG)(d->RegDma + qBase + 0x00u), (ULONG)d->LutDmaPa);
+    WRITE_REGISTER_ULONG((PULONG)(d->RegDma + qBase + 0x04u), 0x01400000u | (off & 0x3FFFu));
+    KeMemoryBarrier();
+    WRITE_REGISTER_ULONG((PULONG)(d->RegDma + intrClearOff), 0x8u);
+    KeMemoryBarrier();
+    DpuWrite(d, ctlBase + 0xD4u, 1u);
+    KeMemoryBarrier();
+
+    ULONG st = 0u;
+    BOOLEAN done = FALSE;
+    for (ULONG iter = 0; iter < 200u; iter++) {
+        st = READ_REGISTER_ULONG((PULONG)(d->RegDma + intrStatusOff));
+        if (st != MAXULONG && (st & 0x8u)) {
+            done = TRUE;
+            break;
+        }
+        KeStallExecutionProcessor(10);
+    }
+
+    if (done) {
+        WRITE_REGISTER_ULONG((PULONG)(d->RegDma + intrClearOff), 0x8u);
+        KeMemoryBarrier();
+        if (outTrace) *outTrace = 0x00010000u | (st & 0xFFFFu);
+        return TRUE;
+    }
+
+    /* Reset queue cleanly before falling back to AHB */
+    ULONG errSt = READ_REGISTER_ULONG((PULONG)(d->RegDma + 0x001Cu));
+    WRITE_REGISTER_ULONG((PULONG)(d->RegDma + resetOff), 1u);
+    KeMemoryBarrier();
+    KeStallExecutionProcessor(10);
+    WRITE_REGISTER_ULONG((PULONG)(d->RegDma + resetOff), 0u);
+    KeMemoryBarrier();
+    if (outTrace) *outTrace = 0x80000000u | ((errSt & 0x7FFFu) << 16) | (st & 0xFFFFu);
+    return FALSE;
+}
+
+static VOID ProgramDsppColorHardware(QCDX_DPU *d, const QCDX_DPU_COLOR *c, BOOLEAN disableAll) {
+    if (!d || !d->Registers || d->Platform.HwVersion != 0xC0000000u || !d->ActiveMixers) {
+        return;
+    }
+    /*
+     * SM8750 DPU 12.0 DSPP / PingPong hardware offsets (verified against Xiaomi 15
+     * Android DT, msm_drm.ko, libsdm-color.so, and SM8750 qcdxkm8750.sys):
+     *   DSPP_0 = 0x54000, DSPP_1 = 0x56000 (step 0x2000)
+     *     GAMUT = dspp + 0x1000 (v4.3 0x00040003: LUTDMA op=6 primary, AHB fallback;
+     *             OP_MODE=+0x00, TABLE_SEL=+0x04, LOWER_COLOR=+0x08 C0/R,
+     *             UPPER_COLOR=+0x0C (C2/G<<16)|C1/B; 4 banks: 1229,1228,1228,1228 = 4913)
+     *     PCC   = dspp + 0x1700 (v6.0: EN=+0x00, C=+0x04/+0x08/+0x0C,
+     *             R_in col=+0x10(R_r)/+0x14(G_r)/+0x18(B_r),
+     *             G_in col=+0x1C(R_g)/+0x20(G_g)/+0x24(B_g),
+     *             B_in col=+0x28(R_b)/+0x2C(G_b)/+0x30(B_b),
+     *             quadratic/cubic=+0x34..+0x84)
+     *     GC    = dspp + 0x17C0 (v2.0: EN=+0x00, C0/G=+0x04/idx+0x08, C1/B=+0x0C/idx+0x10,
+     *             C2/R=+0x14/idx+0x18, SWAP=+0x1C; 512 DWORDs = 1024x10-bit packed 2/DWORD)
+     *   PP_0    = 0x69000, PP_1 = 0x6A000 (step 0x1000)
+     *     DITHER = pp + 0xE0 (EN=+0x00, BITDEPTH=+0x04, MATRIX=+0x08..+0x14)
+     *   CTL_DSPP_n_FLUSH(n) = ctl + 0x13C + n*4 (dspp_sub_blk_flush_tbl in Xiaomi 15 msm_drm.ko:
+     *     BIT(2)=IGC, BIT(3)=GAMUT, BIT(4)=PCC, BIT(5)=GC)
+     *   CTL_FLUSH DSPP_IDX  = BIT(29)
+     */
+    static const ULONG kBayerRows[4] = { 0x5D7Fu, 0x91B3u, 0x6E4Cu, 0xA280u };
+    static const ULONG kGamutBankCounts[4] = { 1229u, 1228u, 1228u, 1228u };
+    BOOLEAN gamutEn = (!disableAll && c && c->GamutEnable);
+    BOOLEAN pccEn = (!disableAll && c && c->PccEnable);
+    BOOLEAN gcEn = (!disableAll && c && c->GcEnable);
+    BOOLEAN ditherEn = (!disableAll && c && c->DitherEnable);
+
+    BOOLEAN gamutLoadedViaDma = FALSE;
+    ULONG lutDmaTrace = 0u;
+    if (gamutEn) {
+        gamutLoadedViaDma = ProgramGamutLutDma(d, c, &lutDmaTrace);
+    }
+
+    for (ULONG m = 0; m < 2u; m++) {
+        if (!(d->ActiveMixers & (1u << m))) continue;
+        ULONG dspp = 0x54000u + m * 0x2000u;
+        ULONG gamut = dspp + 0x1000u;
+        ULONG pcc = dspp + 0x1700u;
+        ULONG gc = dspp + 0x17C0u;
+        ULONG dither = 0x69000u + m * 0x1000u + 0xE0u;
+
+        if (gamutEn) {
+            if (!gamutLoadedViaDma) {
+                for (ULONG bank = 0; bank < 4u; bank++) {
+                    DpuWrite(d, gamut + 0x04u, 0x1000u << bank);
+                    ULONG cnt = kGamutBankCounts[bank];
+                    for (ULONG j = 0; j < cnt; j++) {
+                        ULONG flatIdx = bank + (j << 2);
+                        DpuWrite(d, gamut + 0x0Cu, c->GamutUpper[flatIdx]);
+                        DpuWrite(d, gamut + 0x08u, c->GamutLower[flatIdx]);
+                    }
+                }
+                DpuWrite(d, gamut + 0x00u, 1u); /* enable=1, map_en=0, mode=0 (17x17x17) */
+            }
+        } else {
+            DpuWrite(d, gamut + 0x00u, 0u);
+        }
+
+        if (pccEn) {
+            DpuWrite(d, pcc + 0x04u, 0u);
+            DpuWrite(d, pcc + 0x08u, 0u);
+            DpuWrite(d, pcc + 0x0Cu, 0u);
+            /* Column-major: R_in column (+0x10..+0x18), G_in (+0x1C..+0x24), B_in (+0x28..+0x30) */
+            DpuWrite(d, pcc + 0x10u, c->PccM[0]); /* R_out <- R_in */
+            DpuWrite(d, pcc + 0x14u, c->PccM[3]); /* G_out <- R_in */
+            DpuWrite(d, pcc + 0x18u, c->PccM[6]); /* B_out <- R_in */
+            DpuWrite(d, pcc + 0x1Cu, c->PccM[1]); /* R_out <- G_in */
+            DpuWrite(d, pcc + 0x20u, c->PccM[4]); /* G_out <- G_in */
+            DpuWrite(d, pcc + 0x24u, c->PccM[7]); /* B_out <- G_in */
+            DpuWrite(d, pcc + 0x28u, c->PccM[2]); /* R_out <- B_in */
+            DpuWrite(d, pcc + 0x2Cu, c->PccM[5]); /* G_out <- B_in */
+            DpuWrite(d, pcc + 0x30u, c->PccM[8]); /* B_out <- B_in */
+            for (ULONG off = 0x34u; off <= 0x84u; off += 4u) {
+                DpuWrite(d, pcc + off, 0u);
+            }
+            DpuWrite(d, pcc + 0x00u, 1u);
+        } else {
+            DpuWrite(d, pcc + 0x00u, 0u);
+        }
+
+        if (gcEn) {
+            DpuWrite(d, gc + 0x08u, 0u);
+            DpuWrite(d, gc + 0x10u, 0u);
+            DpuWrite(d, gc + 0x18u, 0u);
+            for (ULONG i = 0; i < QCDX_DPU_GC_WORDS; i++) {
+                DpuWrite(d, gc + 0x04u, c->GcC0[i]);
+                DpuWrite(d, gc + 0x0Cu, c->GcC1[i]);
+                DpuWrite(d, gc + 0x14u, c->GcC2[i]);
+            }
+            DpuWrite(d, gc + 0x1Cu, 1u);
+            DpuWrite(d, gc + 0x00u, 1u);
+        } else {
+            DpuWrite(d, gc + 0x00u, 0u);
+        }
+
+        if (ditherEn) {
+            DpuWrite(d, dither + 0x04u, 0xAAu); /* 8-bit c0/c1/c2/c3 */
+            for (ULONG i = 0; i < 4u; i++) {
+                DpuWrite(d, dither + 0x08u + i * 4u, kBayerRows[i]);
+            }
+            DpuWrite(d, dither + 0x00u, 1u);
+        } else {
+            DpuWrite(d, dither + 0x00u, 0u);
+        }
+    }
+
+    /* Verified against Xiaomi 15 msm_drm.ko dspp_sub_blk_flush_tbl: BIT(3)=GAMUT, BIT(4)=PCC, BIT(5)=GC */
+    ULONG subFlush = (1u << 3) | (1u << 4) | (1u << 5);
+    for (ULONG i = 0; i < d->CtlCount; i++) {
+        for (ULONG m = 0; m < 2u; m++) {
+            if (d->ActiveMixers & (1u << m)) {
+                DpuWrite(d, d->Ctls[i].Base + 0x13Cu + m * 4u, subFlush);
+            }
+        }
+    }
+    d->LastLutDmaTrace = lutDmaTrace;
+    d->LastGamutOpRead = DpuRead(d, 0x55000u);
+    d->LastPccOpRead = DpuRead(d, 0x55700u);
+    d->LastDsppFlushRead = d->CtlCount ? DpuRead(d, d->Ctls[0].Base + 0x13Cu) : 0u;
+    if (d->Adapter) {
+        QcdxTraceRecord(d->Adapter, 0xFCu, d->LastLutDmaTrace, d->LastGamutOpRead,
+                        d->LastPccOpRead, (NTSTATUS)d->LastDsppFlushRead);
+    }
+    d->ColorProgrammed = !disableAll;
+    d->ColorActive = (gamutEn || pccEn || gcEn || ditherEn);
+}
+
 static VOID ProgramFlipPipes(QCDX_DPU *d, const QCDX_DPU_FLIP *flip) {
     for (ULONG i = 0; i < d->PipeCount; i++) {
         const QCDX_DPU_PIPE *p = &d->Pipes[i];
@@ -740,9 +1020,22 @@ static BOOLEAN AdvanceTransaction(PVOID context) {
             return TRUE;
         }
         ProgramFlipPipes(d, &d->TxFlip);
+        BOOLEAN flushDspp = FALSE;
+        if (InterlockedExchange(&d->ColorDirty, 0) != 0 &&
+            d->PendingColor &&
+            d->Platform.HwVersion == 0xC0000000u && d->ActiveMixers) {
+            QCDX_DPU_COLOR *c = d->PendingColor;
+            d->PendingColor = NULL;
+            ProgramDsppColorHardware(d, c, FALSE);
+            if (!d->RetiredColor) {
+                d->RetiredColor = c;
+            }
+            flushDspp = TRUE;
+        }
         KeMemoryBarrier();
         for (ULONG i = 0; i < d->CtlCount; i++) {
-            DpuWrite(d, d->Ctls[i].Base + 0x18u, d->Ctls[i].Mask);
+            ULONG mask = d->Ctls[i].Mask | (flushDspp ? (1u << 29) : 0u);
+            DpuWrite(d, d->Ctls[i].Base + 0x18u, mask);
         }
         d->TxFrameStart = ReadTxFrame(d);
         RestoreTxGate(d);
@@ -950,6 +1243,18 @@ VOID QcdxDpuRestoreRegisters(QCDX_ADAPTER *a) {
         KeMemoryBarrier();
         d->MdssUbwcUpdated = FALSE;
     }
+    if (d->ColorProgrammed && d->ActiveMixers) {
+        ProgramDsppColorHardware(d, NULL, TRUE);
+        KeMemoryBarrier();
+        for (ULONG i = 0; i < d->CtlCount; i++) {
+            DpuWrite(d, d->Ctls[i].Base + 0x18u, d->Ctls[i].Mask | (1u << 29));
+        }
+    }
+    if (d->RegDmaClkForced && d->Registers) {
+        DpuWrite(d, 0x2BCu, d->RegDmaClkOrig);
+        KeMemoryBarrier();
+        d->RegDmaClkForced = FALSE;
+    }
     ProgramInheritedGopPipes(d);
     FlushCtls(d);
 }
@@ -1097,11 +1402,23 @@ NTSTATUS QcdxDpuInitialize(QCDX_ADAPTER *a) {
     d->Mdss = MmMapIoSpaceEx(p, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
     p.QuadPart = 0xAE01000;
     d->Registers = MmMapIoSpaceEx(p, QCDX_DPU_REGISTER_BYTES, PAGE_READWRITE | PAGE_NOCACHE);
+    p.QuadPart = (LONGLONG)QCDX_DPU_REGDMA_PHYS;
+    d->RegDma = MmMapIoSpaceEx(p, QCDX_DPU_REGDMA_BYTES, PAGE_READWRITE | PAGE_NOCACHE);
     p.QuadPart = 0x15000000;
     d->Smmu = MmMapIoSpaceEx(p, 0x1000, PAGE_READONLY | PAGE_NOCACHE);
     if (!d->Mdss || !d->Registers || !d->Smmu) {
         status = STATUS_INSUFFICIENT_RESOURCES;
         goto failed;
+    }
+    if (d->RegDma) {
+        PHYSICAL_ADDRESS low = {0}, high = {0}, boundary = {0};
+        high.QuadPart = 0xFFFFFFFFLL;
+        d->LutDmaVa = MmAllocateContiguousMemorySpecifyCache(
+            QCDX_DPU_LUTDMA_BYTES, low, high, boundary, MmNonCached);
+        if (d->LutDmaVa) {
+            RtlZeroMemory(d->LutDmaVa, QCDX_DPU_LUTDMA_BYTES);
+            d->LutDmaPa = (ULONGLONG)MmGetPhysicalAddress(d->LutDmaVa).QuadPart;
+        }
     }
     d->OrigMdssUbwcCtrl2 = READ_REGISTER_ULONG((PULONG)(d->Mdss + 0x150u));
     d->OrigMdssUbwcPred = READ_REGISTER_ULONG((PULONG)(d->Mdss + 0x154u));
@@ -1198,6 +1515,7 @@ NTSTATUS QcdxDpuInitialize(QCDX_ADAPTER *a) {
         status = STATUS_NOT_SUPPORTED;
         goto failed;
     }
+    d->ActiveMixers = mixers;
     d->PpMask = 1u << 8;
 
     for (ULONG i = 0; i < 4u; i++) {
@@ -1347,6 +1665,20 @@ NTSTATUS QcdxDpuStop(QCDX_ADAPTER *a) {
     (VOID)ReleaseClocks(d);
     (VOID)RestoreAhb(&d->Platform);
     (VOID)SynchronizeStop(a, d, TRUE);
+    if (d->PendingColor) {
+        ExFreePoolWithTag(d->PendingColor, QCDX_TAG);
+        d->PendingColor = NULL;
+    }
+    if (d->RetiredColor) {
+        ExFreePoolWithTag(d->RetiredColor, QCDX_TAG);
+        d->RetiredColor = NULL;
+    }
+    if (d->LutDmaVa) {
+        MmFreeContiguousMemorySpecifyCache(d->LutDmaVa, QCDX_DPU_LUTDMA_BYTES, MmNonCached);
+        d->LutDmaVa = NULL;
+        d->LutDmaPa = 0ULL;
+    }
+    if (d->RegDma) MmUnmapIoSpace(d->RegDma, QCDX_DPU_REGDMA_BYTES);
     if (d->Mdss) MmUnmapIoSpace(d->Mdss, PAGE_SIZE);
     if (d->Registers) MmUnmapIoSpace(d->Registers, QCDX_DPU_REGISTER_BYTES);
     if (d->Smmu) MmUnmapIoSpace(d->Smmu, 0x1000);
@@ -1415,6 +1747,296 @@ VOID QcdxDpuSetPhysicalRate(QCDX_ADAPTER *a, ULONG hz) {
         }
     }
     KeReleaseSpinLock(&a->QueueLock, old);
+}
+
+static LONG FloatBitsToQ15(ULONG bits) {
+    ULONG sign = bits >> 31;
+    LONG exp = (LONG)((bits >> 23) & 0xFFu) - 127;
+    ULONG mant = bits & 0x7FFFFFu;
+    if (exp == 128) return sign ? -131072 : 131071;
+    if (exp == -127) return 0;
+    mant |= 0x800000u;
+    LONG shift = exp - 8;
+    LONGLONG mag;
+    if (shift >= 0) {
+        if (shift > 10) mag = 131072LL;
+        else mag = ((LONGLONG)mant) << shift;
+    } else {
+        LONG rshift = -shift;
+        if (rshift >= 32) mag = 0;
+        else mag = ((LONGLONG)mant + (1LL << (rshift - 1))) >> rshift;
+    }
+    LONGLONG v = sign ? -mag : mag;
+    if (v > 131071LL) v = 131071LL;
+    if (v < -131072LL) v = -131072LL;
+    return (LONG)v;
+}
+
+static __inline ULONG ClampQ15ToS3_15(LONGLONG v) {
+    if (v > 131071LL) v = 131071LL;
+    if (v < -131072LL) v = -131072LL;
+    return ((ULONG)(LONG)v) & 0x3FFFFu;
+}
+
+static __inline VOID UnpackLut3D(ULONG packed, ULONG *r, ULONG *g, ULONG *b) {
+    *r = (packed >> 20) & 1023u;
+    *g = (packed >> 10) & 1023u;
+    *b = packed & 1023u;
+}
+
+static ULONG EvalIgc10(const ULONG igc[DADA_IGC_ENTRIES], ULONG x10) {
+    /* x10 in 0..1023 -> map onto 0..256 grid (x10 * 256 / 1023) */
+    ULONG pos256 = (x10 * 256u * 256u + 511u) / 1023u; /* 8.8 fixed point in 0..256*256 */
+    ULONG idx = pos256 >> 8;
+    ULONG frac = pos256 & 0xFFu;
+    if (idx >= 256u) {
+        ULONG v = igc[256u];
+        return (v * 1023u + 32767u) / 65535u;
+    }
+    ULONG y0 = igc[idx];
+    ULONG y1 = igc[idx + 1u];
+    ULONG y = y0 + (((LONG)(y1 - y0) * (LONG)frac) / 256);
+    if ((LONG)y < 0) y = 0u;
+    if (y > 65535u) y = 65535u;
+    return (y * 1023u + 32767u) / 65535u;
+}
+
+static VOID SampleLut3DTrilinear12(const ULONG lut[DADA_LUT3D_ENTRIES],
+                                     ULONG posR, ULONG posG, ULONG posB,
+                                     ULONG *outR12, ULONG *outG12, ULONG *outB12) {
+    /* posR/G/B in 8.8 fixed point over [0, 16*256] */
+    ULONG r0 = posR >> 8, fr = posR & 0xFFu;
+    ULONG g0 = posG >> 8, fg = posG & 0xFFu;
+    ULONG b0 = posB >> 8, fb = posB & 0xFFu;
+    if (r0 >= 16u) { r0 = 15u; fr = 256u; }
+    if (g0 >= 16u) { g0 = 15u; fg = 256u; }
+    if (b0 >= 16u) { b0 = 15u; fb = 256u; }
+
+    ULONG base = r0 * 289u + g0 * 17u + b0;
+    ULONG c[8][3];
+    static const ULONG kOff[8] = { 0u, 1u, 17u, 18u, 289u, 290u, 306u, 307u };
+    for (ULONG i = 0; i < 8u; i++) {
+        UnpackLut3D(lut[base + kOff[i]], &c[i][0], &c[i][1], &c[i][2]);
+    }
+    ULONG res[3];
+    for (ULONG ch = 0; ch < 3u; ch++) {
+        ULONG c00 = (c[0][ch] * (256u - fb) + c[1][ch] * fb + 128u) >> 8;
+        ULONG c01 = (c[2][ch] * (256u - fb) + c[3][ch] * fb + 128u) >> 8;
+        ULONG c10 = (c[4][ch] * (256u - fb) + c[5][ch] * fb + 128u) >> 8;
+        ULONG c11 = (c[6][ch] * (256u - fb) + c[7][ch] * fb + 128u) >> 8;
+        ULONG c0  = (c00 * (256u - fg) + c01 * fg + 128u) >> 8;
+        ULONG c1  = (c10 * (256u - fg) + c11 * fg + 128u) >> 8;
+        ULONG v10 = (c0 * (256u - fr) + c1 * fr + 128u) >> 8;
+        if (v10 > 1023u) v10 = 1023u;
+        res[ch] = (v10 * 4095u + 511u) / 1023u;
+    }
+    *outR12 = res[0];
+    *outG12 = res[1];
+    *outB12 = res[2];
+}
+
+static VOID BuildDpuColorFromConfig(const DADA_COLOR_CONFIG *cfg, QCDX_DPU_COLOR *out) {
+    RtlZeroMemory(out, sizeof(*out));
+    if (!cfg) return;
+    out->Generation = cfg->Generation;
+    out->DitherEnable = (cfg->Flags & DADA_COLOR_FLAG_DITHER) ? TRUE : FALSE;
+
+    BOOLEAN useLut3d = (cfg->Flags & DADA_COLOR_FLAG_LUT3D) ? TRUE : FALSE;
+    BOOLEAN useIgc = (cfg->Flags & DADA_COLOR_FLAG_IGC) ? TRUE : FALSE;
+    BOOLEAN useMat = (cfg->Flags & DADA_COLOR_FLAG_MATRIX) ? TRUE : FALSE;
+
+    /* Decode SdrMatrix in Q15 (1.0 = 32768) */
+    LONG sm[9] = {
+        32768, 0, 0,
+        0, 32768, 0,
+        0, 0, 32768
+    };
+    BOOLEAN nonIdentMat = FALSE;
+    if (useMat) {
+        sm[0] = FloatBitsToQ15(cfg->SdrMatrix[0]);
+        sm[1] = FloatBitsToQ15(cfg->SdrMatrix[1]);
+        sm[2] = FloatBitsToQ15(cfg->SdrMatrix[2]);
+        sm[3] = FloatBitsToQ15(cfg->SdrMatrix[4]);
+        sm[4] = FloatBitsToQ15(cfg->SdrMatrix[5]);
+        sm[5] = FloatBitsToQ15(cfg->SdrMatrix[6]);
+        sm[6] = FloatBitsToQ15(cfg->SdrMatrix[8]);
+        sm[7] = FloatBitsToQ15(cfg->SdrMatrix[9]);
+        sm[8] = FloatBitsToQ15(cfg->SdrMatrix[10]);
+        for (ULONG i = 0; i < 9u; i++) {
+            LONG target = (i == 0u || i == 4u || i == 8u) ? 32768 : 0;
+            LONG diff = sm[i] - target;
+            if (diff < -4 || diff > 4) {
+                nonIdentMat = TRUE;
+            }
+        }
+    }
+
+    if (useLut3d) {
+        /*
+         * Exact match to dada_scanout.comp: IGC -> 17x17x17 Lut3D -> SdrMatrix,
+         * baked into SM8750 DPU 12.0 native 17x17x17 12-bit hardware 3D GAMUT LUT.
+         * Verified against Xiaomi 15 qdcm_o3_42_0d_0a.json, libqdcm-json-mode-parser.so,
+         * libsdm-color.so (ConvertGamutCoeff), and msm_drm.ko (reg_dmav2_setup_dspp_3d_gamutv43):
+         *   flatIdx = b * 289 + g * 17 + r (R fastest stride 1, G middle stride 17, B slowest stride 289)
+         *   LOWER_COLOR (c0 / LUTDMA[0]) = r12, UPPER_COLOR ((c2<<16)|c1 / LUTDMA[1,2]) = (g12<<16)|b12
+         */
+        ULONG igcPos16[17];
+        for (ULONG k = 0; k < 17u; k++) {
+            if (useIgc) {
+                ULONG y16 = cfg->IgcLut[k * 16u];
+                if (y16 > 65535u) y16 = 65535u;
+                igcPos16[k] = (y16 * (16u * 256u) + 32767u) / 65535u;
+            } else {
+                igcPos16[k] = k * 256u;
+            }
+        }
+
+        BOOLEAN nonIdentGamut = FALSE;
+        for (ULONG r = 0; r < 17u; r++) {
+            ULONG refR12 = (r * 4095u + 8u) / 16u;
+            for (ULONG g = 0; g < 17u; g++) {
+                ULONG refG12 = (g * 4095u + 8u) / 16u;
+                for (ULONG b = 0; b < 17u; b++) {
+                    ULONG refB12 = (b * 4095u + 8u) / 16u;
+                    ULONG r12, g12, b12;
+                    if (useIgc) {
+                        SampleLut3DTrilinear12(cfg->Lut3D, igcPos16[r], igcPos16[g], igcPos16[b],
+                                               &r12, &g12, &b12);
+                    } else {
+                        ULONG r10, g10, b10;
+                        UnpackLut3D(cfg->Lut3D[r * 289u + g * 17u + b], &r10, &g10, &b10);
+                        r12 = (r10 * 4095u + 511u) / 1023u;
+                        g12 = (g10 * 4095u + 511u) / 1023u;
+                        b12 = (b10 * 4095u + 511u) / 1023u;
+                    }
+                    if (nonIdentMat) {
+                        LONGLONG nr = ((LONGLONG)sm[0] * (LONGLONG)r12 + (LONGLONG)sm[1] * (LONGLONG)g12 + (LONGLONG)sm[2] * (LONGLONG)b12 + 16384LL) >> 15;
+                        LONGLONG ng = ((LONGLONG)sm[3] * (LONGLONG)r12 + (LONGLONG)sm[4] * (LONGLONG)g12 + (LONGLONG)sm[5] * (LONGLONG)b12 + 16384LL) >> 15;
+                        LONGLONG nb = ((LONGLONG)sm[6] * (LONGLONG)r12 + (LONGLONG)sm[7] * (LONGLONG)g12 + (LONGLONG)sm[8] * (LONGLONG)b12 + 16384LL) >> 15;
+                        r12 = (nr < 0LL) ? 0u : ((nr > 4095LL) ? 4095u : (ULONG)nr);
+                        g12 = (ng < 0LL) ? 0u : ((ng > 4095LL) ? 4095u : (ULONG)ng);
+                        b12 = (nb < 0LL) ? 0u : ((nb > 4095LL) ? 4095u : (ULONG)nb);
+                    }
+                    if ((r12 > refR12 + 8u) || (refR12 > r12 + 8u) ||
+                        (g12 > refG12 + 8u) || (refG12 > g12 + 8u) ||
+                        (b12 > refB12 + 8u) || (refB12 > b12 + 8u)) {
+                        nonIdentGamut = TRUE;
+                    }
+                    ULONG flatIdx = b * 289u + g * 17u + r;
+                    out->GamutLower[flatIdx] = r12 & 0xFFFu;
+                    out->GamutUpper[flatIdx] = ((g12 & 0xFFFu) << 16) | (b12 & 0xFFFu);
+                }
+            }
+        }
+        out->GamutEnable = nonIdentGamut;
+        out->PccEnable = FALSE;
+        out->GcEnable = FALSE;
+        return;
+    }
+
+    /* Preset 0 (no 3D LUT): exact hardware PCC 3x3 matrix + exact 1024-entry 10-bit GC LUT */
+    if (nonIdentMat) {
+        for (ULONG i = 0; i < 9u; i++) {
+            out->PccM[i] = ClampQ15ToS3_15(sm[i]);
+        }
+        out->PccEnable = TRUE;
+    }
+
+    if (useIgc) {
+        BOOLEAN nonIdentGc = FALSE;
+        for (ULONG pair = 0; pair < QCDX_DPU_GC_WORDS; pair++) {
+            ULONG y0 = EvalIgc10(cfg->IgcLut, pair * 2u);
+            ULONG y1 = EvalIgc10(cfg->IgcLut, pair * 2u + 1u);
+            if ((y0 > pair * 2u + 2u) || (pair * 2u > y0 + 2u) ||
+                (y1 > pair * 2u + 3u) || (pair * 2u + 1u > y1 + 2u)) {
+                nonIdentGc = TRUE;
+            }
+            ULONG packed = (y0 & 0x3FFu) | ((y1 & 0x3FFu) << 16);
+            out->GcC0[pair] = packed; /* C0 = Green */
+            out->GcC1[pair] = packed; /* C1 = Blue */
+            out->GcC2[pair] = packed; /* C2 = Red */
+        }
+        out->GcEnable = nonIdentGc;
+    }
+}
+
+typedef struct {
+    QCDX_DPU *Dpu;
+    QCDX_DPU_COLOR *Color;
+    QCDX_DPU_COLOR *OldPending;
+    QCDX_DPU_COLOR *OldRetired;
+} QCDX_STAGE_COLOR_CTX;
+
+static BOOLEAN StageDpuColorAtIrql(PVOID context) {
+    QCDX_STAGE_COLOR_CTX *ctx = context;
+    QCDX_DPU *d = ctx->Dpu;
+    if (!d || d->Stopping || !d->Enabled) return FALSE;
+    ctx->OldPending = d->PendingColor;
+    ctx->OldRetired = d->RetiredColor;
+    d->PendingColor = ctx->Color;
+    d->RetiredColor = NULL;
+    InterlockedExchange(&d->ColorDirty, 1);
+    return TRUE;
+}
+
+VOID QcdxDpuApplyColor(QCDX_ADAPTER *a, const DADA_COLOR_CONFIG *cfg) {
+    if (!a || !cfg || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    QCDX_DPU *d = a->Dpu;
+    if (!d || !d->Enabled || d->Stopping || d->Platform.HwVersion != 0xC0000000u || !d->ActiveMixers) {
+        return;
+    }
+    QCDX_DPU_COLOR *tmp = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*tmp), QCDX_TAG);
+    if (!tmp) return;
+    BuildDpuColorFromConfig(cfg, tmp);
+
+    ULONG traceFlags = ((tmp->GamutEnable ? 8u : 0u) | (tmp->PccEnable ? 4u : 0u) |
+                        (tmp->GcEnable ? 2u : 0u) | (tmp->DitherEnable ? 1u : 0u)) |
+                       ((d->ActiveMixers & 0xFFu) << 8) | ((tmp->Generation & 0xFFFFu) << 16);
+    ULONG traceP0 = tmp->GamutEnable ? tmp->GamutLower[16u] : tmp->PccM[0];          /* pure R corner */
+    ULONG traceP4 = tmp->GamutEnable ? tmp->GamutUpper[16u * 17u] : tmp->PccM[4];    /* pure G corner */
+    ULONG traceP8 = tmp->GamutEnable ? tmp->GamutUpper[16u * 289u] : tmp->PccM[8];   /* pure B corner */
+
+    QCDX_STAGE_COLOR_CTX ctx = { d, tmp, NULL, NULL };
+    BOOLEAN staged = FALSE;
+    (VOID)a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, StageDpuColorAtIrql, &ctx, 0, &staged);
+
+    if (ctx.OldPending) {
+        ExFreePoolWithTag(ctx.OldPending, QCDX_TAG);
+    }
+    if (ctx.OldRetired) {
+        ExFreePoolWithTag(ctx.OldRetired, QCDX_TAG);
+    }
+    if (!staged) {
+        ExFreePoolWithTag(tmp, QCDX_TAG);
+        return;
+    }
+
+    KIRQL old;
+    KeAcquireSpinLock(&a->QueueLock, &old);
+    if (d->Enabled && !d->Stopping) {
+        /* If desktop is static, re-queue the current committed flip so DSPP flushes immediately */
+        LONG64 q = ReadAcquire64(&d->Queued);
+        LONG64 ap = ReadAcquire64(&d->Applied);
+        if (!(q & 1) && q <= ap && d->LastCommittedFlip.Physical != 0ULL) {
+            InterlockedIncrement64(&d->Queued);
+            d->PendingFlip = d->LastCommittedFlip;
+            KeMemoryBarrier();
+            InterlockedIncrement64(&d->Queued);
+        }
+        if (d->Timer) {
+            ExSetTimer(d->Timer, -1500LL, 0, NULL);
+        }
+    }
+    KeReleaseSpinLock(&a->QueueLock, old);
+
+    QcdxTraceRecord(a, 0xFBu, traceFlags, traceP0, traceP4, (NTSTATUS)traceP8);
+}
+
+BOOLEAN QcdxDpuColorActive(QCDX_ADAPTER *a) {
+    if (!a) return FALSE;
+    QCDX_DPU *d = a->Dpu;
+    if (!d || !d->Enabled || d->Stopping) return FALSE;
+    return d->ColorActive ? TRUE : FALSE;
 }
 
 VOID QcdxDpuFillInfo(QCDX_ADAPTER *a, qct_escape_dada_dpu_info_t *out) {
