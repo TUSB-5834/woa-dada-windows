@@ -320,6 +320,7 @@ struct QCDX_ADAPTER {
     ULONG Completed[QCDX_NODE_COUNT];
     ULONG Preemption[QCDX_NODE_COUNT];
     ULONG LastSubmitted[QCDX_NODE_COUNT];
+    ULONGLONG LastThermalCfgPoll;
     DXGKARGCB_NOTIFY_INTERRUPT_DATA Notify;
 };
 
@@ -391,6 +392,7 @@ static __forceinline VOID QcdxTraceRecord(QCDX_ADAPTER *a, uint32_t event, uint3
 /* qcdx_miniport.c */
 VOID QcdxUbwcGuardTick(QCDX_ADAPTER *a);
 VOID QcdxReloadLtpoConfig(QCDX_ADAPTER *a);
+VOID QcdxReloadGpuThermalConfig(QCDX_ADAPTER *a);
 
 /* qcdx_adapter_info.c */
 NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTERINFO *args);

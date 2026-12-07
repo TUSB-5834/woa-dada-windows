@@ -28,7 +28,8 @@ static BOOLEAN QcdxDisplayFormatSupported(D3DDDIFORMAT fmt) {
     return fmt == D3DDDIFMT_X8R8G8B8 ||
            fmt == D3DDDIFMT_A8R8G8B8 ||
            fmt == D3DDDIFMT_A8B8G8R8 ||
-           fmt == D3DDDIFMT_X8B8G8R8;
+           fmt == D3DDDIFMT_X8B8G8R8 ||
+           fmt == D3DDDIFMT_A2B10G10R10;
 }
 
 static NTSTATUS QcdxDisplayLayout(const DXGK_DISPLAY_INFORMATION *d, SIZE_T *bytes) {
@@ -1236,7 +1237,13 @@ static NTSTATUS SourceModes(QCDX_ADAPTER *a, D3DKMDT_HVIDPN h, const DXGK_VIDPN_
     NTSTATUS status = v->pfnCreateNewSourceModeSet(h, 0, &set, &i);
     if (!NT_SUCCESS(status)) return status;
 
-    static const D3DDDIFORMAT formats[] = { D3DDDIFMT_A8R8G8B8, D3DDDIFMT_X8R8G8B8 };
+    static const D3DDDIFORMAT formats[] = {
+        D3DDDIFMT_A8R8G8B8,
+        D3DDDIFMT_X8R8G8B8,
+        D3DDDIFMT_A8B8G8R8,
+        D3DDDIFMT_X8B8G8R8,
+        D3DDDIFMT_A2B10G10R10,
+    };
     for (ULONG k = 0; k < RTL_NUMBER_OF(formats); k++) {
         D3DKMDT_VIDPN_SOURCE_MODE *m = NULL;
         status = i->pfnCreateNewModeInfo(set, &m);

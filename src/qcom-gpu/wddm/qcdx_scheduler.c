@@ -465,6 +465,11 @@ VOID QcdxWorker(PVOID context) {
         }
 
         if (a->Hardware.Online && !a->Failed && !a->Stopping) {
+            ULONGLONG now = KeQueryInterruptTime();
+            if (!a->LastThermalCfgPoll || now - a->LastThermalCfgPoll >= 20000000ULL) {
+                a->LastThermalCfgPoll = now;
+                QcdxReloadGpuThermalConfig(a);
+            }
             GpuGovern(&a->Hardware);
             if (a->TraceFaultCount == 0) QcdxUbwcGuardTick(a);
         }

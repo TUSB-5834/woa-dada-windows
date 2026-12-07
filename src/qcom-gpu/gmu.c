@@ -190,11 +190,13 @@ static NTSTATUS Configure(GPU *g) {
         g->PerfKhz[index]=opp->Khz;g->PerfBw[index]=opp->Bandwidth;
         if(opp->Acd){acd[2]|=1u<<index;acd[5+acd[4]++]=opp->Acd;}
     }
-    g->MaxKhz=g->FixedKhz=g->DownSamples=g->CoolingBand=0;
 #ifdef QCDX_KM_8750
+    g->DownSamples=g->CoolingBand=0;
     g->CoolingLast=0;
     g->GpuUtilPct=0;
     g->ClxStatus=0;
+#else
+    g->MaxKhz=g->FixedKhz=g->DownSamples=g->CoolingBand=0;
 #endif
     perf[3]=g->PerfCount;ULONG at=5+g->PerfCount*3;
     perf[at++]=2;perf[at++]=2;perf[at++]=0;perf[at++]=0;perf[at++]=cx;perf[at++]=500000;
@@ -289,7 +291,16 @@ static VOID GovernLocked(GPU *g) {
 #ifdef QCDX_KM_8750
     if(temperature!=MINLONG) {
         ULONG maxBand=g->PerfCount>2?g->PerfCount-2:0;
-        g->CoolingBand=GpuStepWiseCooling(g->CoolingBand,maxBand,temperature,now,&g->CoolingLast);
+        ULONG targetDeciC=g->ThermalTargetDeciC?g->ThermalTargetDeciC:1100u;
+        ULONG emergDeciC=g->ThermalEmergDeciC?g->ThermalEmergDeciC:1180u;
+        ULONG floorBand=maxBand;
+        if(g->ThermalFloorKhz) {
+            ULONG floorIdx=GpuChooseLevel(g->PerfKhz,g->PerfCount-1,g->ThermalFloorKhz);
+            floorBand=(g->PerfCount-1>floorIdx)?(g->PerfCount-1-floorIdx):0u;
+            if(floorBand>maxBand)floorBand=maxBand;
+        }
+        g->CoolingBand=GpuStepWiseCooling(g->CoolingBand,maxBand,floorBand,temperature,
+                                          (int)targetDeciC,(int)emergDeciC,now,&g->CoolingLast);
     }
     ULONG thermalMax=(g->PerfCount-1>g->CoolingBand)?(g->PerfCount-1-g->CoolingBand):1u;
     if(maximum>thermalMax)maximum=thermalMax;
@@ -308,11 +319,20 @@ static VOID GovernLocked(GPU *g) {
     else if(!g->PendingSince || completed!=g->PendingCompleted)g->PendingSince=now;
     g->PendingCompleted=completed;
     BOOLEAN slow=pending && g->PendingSince && now-g->PendingSince>=200000;
+#ifdef QCDX_KM_8750
+    BOOLEAN active=pending || (lastSubmit && now>=lastSubmit && (now-lastSubmit)<2500000ULL);
+    BOOLEAN hold=g->RaisedAt && now>=g->RaisedAt && (now-g->RaisedAt)<1000000ULL && active;
+    ULONG target=g->FixedKhz?GpuChooseLevel(g->PerfKhz,maximum,g->FixedKhz):
+        GpuResponsiveDemand(g->PerfKhz,g->PerfIndex,utilization,maximum,slow,hold);
+    target=g->FixedKhz?target:
+        GpuDelayDown8750(target,g->PerfIndex,utilization,maximum,active,&g->DownSamples);
+#else
     BOOLEAN hold=g->RaisedAt && now-g->RaisedAt<1000000 &&
         (pending || (lastSubmit && now-lastSubmit<=2000000));
     ULONG target=g->FixedKhz?GpuChooseLevel(g->PerfKhz,maximum,g->FixedKhz):
         GpuResponsiveDemand(g->PerfKhz,g->PerfIndex,utilization,maximum,slow,hold);
     target=GpuDelayDown(target,g->PerfIndex,utilization,maximum,&g->DownSamples);
+#endif
     if(target!=g->PerfIndex) {
         ULONG previous=g->PerfIndex;
         NTSTATUS status=GpuSetFrequency(g,target);

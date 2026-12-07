@@ -45,6 +45,9 @@ typedef struct {
     ULONG LlccStatus;     /* bit0=GPU slice9, bit1=GPUHTW slice11, bit2=GBIF SCACHE */
     ULONG LlccHwInfo;
     ULONG ClxStatus;      /* bit0=CLX feat21, bit1=CLX tbl8, bit2=ACD setval 0x70 */
+    ULONG ThermalFloorKhz;    /* Floor below emergency temp (default 832000 kHz = 832 MHz) */
+    ULONG ThermalTargetDeciC; /* Passive step-down start (default 1100 = 110.0 C) */
+    ULONG ThermalEmergDeciC;  /* Emergency override below 120 C hot / 125 C crit (default 1180) */
 #endif
 } GPU;
 VOID GpuInitialize(GPU *gpu,GPU_SYNCHRONIZE synchronize,PVOID host);

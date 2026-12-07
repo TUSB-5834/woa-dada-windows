@@ -627,6 +627,7 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     }
     a->GopScanoutHz = gopScanoutHz;
     QcdxReloadLtpoConfig(a);
+    QcdxReloadGpuThermalConfig(a);
 
     *context = a;
     DadaRenderRecord(DadaRenderAddComplete, STATUS_SUCCESS);
@@ -652,6 +653,38 @@ VOID QcdxReloadLtpoConfig(QCDX_ADAPTER *a) {
         if (ltpoDelayMs > 10000u) ltpoDelayMs = 10000u;
     }
     a->LtpoIdleDelayMs = ltpoDelayMs;
+}
+
+VOID QcdxReloadGpuThermalConfig(QCDX_ADAPTER *a) {
+    if (!a || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    ULONG floorKhz = 832000u; /* Sustained >=832 MHz floor below emergency temp; 0 = unlimited step-down */
+    if (QcdxReadServiceDwordParam(L"GpuThermalFloorKhz", &floorKhz)) {
+        if (floorKhz > 1200000u) floorKhz = 1200000u;
+    }
+    a->Hardware.ThermalFloorKhz = floorKhz;
+
+    ULONG targetC = 110u; /* Passive step-down trigger (C) */
+    if (QcdxReadServiceDwordParam(L"GpuThermalTargetC", &targetC)) {
+        if (targetC < 85u) targetC = 85u;
+        if (targetC > 116u) targetC = 116u;
+    }
+    a->Hardware.ThermalTargetDeciC = targetC * 10u;
+
+    ULONG emergC = 118u; /* Hard safety override (always <= 120 C, below 125 C SM8750 critical) */
+    if (QcdxReadServiceDwordParam(L"GpuThermalEmergC", &emergC)) {
+        if (emergC > 120u) emergC = 120u;
+    }
+    if (emergC < targetC + 2u) emergC = (targetC + 2u <= 120u) ? (targetC + 2u) : 120u;
+    a->Hardware.ThermalEmergDeciC = emergC * 10u;
+
+    ULONG maxKhz = 0u;
+    (VOID)QcdxReadServiceDwordParam(L"MaxGpuKhz", &maxKhz);
+    a->Hardware.MaxKhz = maxKhz;
+
+    ULONG fixedKhz = 0u;
+    (VOID)QcdxReadServiceDwordParam(L"FixedGpuKhz", &fixedKhz);
+    if (maxKhz && fixedKhz > maxKhz) fixedKhz = maxKhz;
+    a->Hardware.FixedKhz = fixedKhz;
 }
 
 VOID QcdxUbwcGuardTick(QCDX_ADAPTER *a) {

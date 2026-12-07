@@ -1081,10 +1081,12 @@ static VOID DpuTimerPoll(PEX_TIMER timer, PVOID context) {
     QCDX_DPU *d = context;
     if (d->Stopping || !d->Enabled) return;
 
+    LONG64 prevApplied = ReadAcquire64(&d->Applied);
     BOOLEAN advanced = FALSE;
     (VOID)d->Adapter->Dxgk.DxgkCbSynchronizeExecution(
         d->Adapter->Dxgk.DeviceHandle, AdvanceTransaction, d, 0, &advanced);
     if (!d->Enabled || d->Stopping) return;
+    BOOLEAN txCompleted = (ReadAcquire64(&d->Applied) > prevApplied);
 
     ULONGLONG now = PreciseTime();
     d->CurTxFrame = ReadTxFrame(d);
@@ -1119,6 +1121,10 @@ static VOID DpuTimerPoll(PEX_TIMER timer, PVOID context) {
             (VOID)d->Adapter->Dxgk.DxgkCbSynchronizeExecution(
                 d->Adapter->Dxgk.DeviceHandle, NotifyVsyncAtIrql, d, 0, &result);
         }
+    } else if (txCompleted && d->Vsync && d->Adapter->ScanoutPitch) {
+        BOOLEAN result = FALSE;
+        (VOID)d->Adapter->Dxgk.DxgkCbSynchronizeExecution(
+            d->Adapter->Dxgk.DeviceHandle, NotifyVsyncAtIrql, d, 0, &result);
     }
 
     now = PreciseTime();

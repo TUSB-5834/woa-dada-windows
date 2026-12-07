@@ -2,25 +2,36 @@
 
 #ifdef QCDX_KM_8750
 /*
- * Android-aligned closed-loop step_wise thermal governor for Adreno 830 (SM8750).
- * Matches Xiaomi 15 stock Android thermal_zone23..30 (gpuss-0..7):
- *   - Passive target: 105.0 C (1050 deci-C), step down 1 OPP level per 250 ms
- *     across all 14 hardware OPPs (1100 -> 1050 -> 967 -> 900 -> 832 -> ... -> 160 MHz).
- *   - Recovery hysteresis: <= 101.5 C steps up 1 OPP level per 250 ms; <= 90.0 C resets to 0.
- *   - Rapid protection: >= 110.0 C steps down 2 levels per interval;
- *     >= 115.0 C clamps immediately to minimum OPP (160 MHz), safely below SM8750
- *     120 C hot / 125 C critical hardware thresholds.
+ * Closed-loop step_wise thermal governor for Adreno 830 (SM8750, hot=120 C / crit=125 C).
+ *   - Passive target (default 110.0 C / 1100 deci-C): steps down 1 OPP per 250 ms,
+ *     holding at or above floorBand (default 832 MHz OPP) while temperature < emergDeciC.
+ *   - Recovery hysteresis: <= target-3.5 C steps up 1 OPP per 250 ms; <= 90.0 C resets to 0.
+ *   - Emergency protection: >= emergDeciC (default 118.0 C) overrides floorBand and steps
+ *     down 2 OPPs per 250 ms; >= emergDeciC+3.0 C (121.0 C) clamps immediately to 160 MHz,
+ *     safely below SM8750 125 C critical hardware shutdown.
  */
-static inline ULONG GpuStepWiseCooling(ULONG band,ULONG maxBand,int temperature,
+static inline ULONG GpuStepWiseCooling(ULONG band,ULONG maxBand,ULONG floorBand,
+                                       int temperature,int targetDeciC,int emergDeciC,
                                        ULONGLONG now,ULONGLONG *lastStep) {
     if(!maxBand)return 0;
+    if(floorBand>maxBand)floorBand=maxBand;
     if(band>maxBand)band=maxBand;
-    if(temperature>=1150){*lastStep=now;return maxBand;}
+    int critDeciC=emergDeciC+50;
+    if(critDeciC>1230)critDeciC=1230;
+    int hystDeciC=targetDeciC-35;
+    if(temperature>=critDeciC){*lastStep=now;return maxBand;}
     if(temperature<=900){*lastStep=now;return 0;}
     if(*lastStep && now>=*lastStep && (now-*lastStep)<2500000ULL)return band;
-    if(temperature>=1100){*lastStep=now;return (band+2u<maxBand)?(band+2u):maxBand;}
-    if(temperature>=1050){*lastStep=now;return (band<maxBand)?(band+1u):maxBand;}
-    if(temperature<=1015 && band>0u){*lastStep=now;return band-1u;}
+    if(temperature>=emergDeciC){*lastStep=now;return (band+1u<maxBand)?(band+1u):maxBand;}
+    if(band>floorBand) {
+        if(temperature<=emergDeciC-15){*lastStep=now;return band-1u;}
+        return band;
+    }
+    if(temperature>=targetDeciC){
+        *lastStep=now;
+        return (band<floorBand)?(band+1u):floorBand;
+    }
+    if(temperature<=hystDeciC && band>0u){*lastStep=now;return band-1u;}
     return band;
 }
 #else
@@ -54,6 +65,28 @@ static inline ULONG GpuDelayDown(ULONG target,ULONG current,ULONG busy,ULONG cei
     if(target<current && busy>2 && current<=ceiling && ++*samples<2)return current;
     *samples=0;return target;
 }
+#ifdef QCDX_KM_8750
+/*
+ * Inter-frame hysteresis for 3D workloads (e.g. DX12 exclusive fullscreen double-buffering):
+ * while the GPU has received submits within the last 250 ms (`active != 0`), never cliff-drop
+ * from 1100 MHz straight to 160 MHz on a single 20 ms CPU-bound frame gap. Require 8 low-busy
+ * samples (~160 ms) and step down smoothly by 1 OPP; when truly idle (`!active`), drop cleanly
+ * to 160 MHz to preserve desktop idle power. Thermal ceilings (`current > ceiling`) apply at once.
+ */
+static inline ULONG GpuDelayDown8750(ULONG target,ULONG current,ULONG busy,ULONG ceiling,
+                                     int active,ULONG *samples) {
+    if(target<current && current<=ceiling) {
+        if(active) {
+            if(++*samples<8u)return current;
+            *samples=0;
+            return (current>1u && target<current-1u)?(current-1u):target;
+        }
+        if(busy>2u && ++*samples<2u)return current;
+    }
+    *samples=0;
+    return target;
+}
+#endif
 /* Thermal/admin ceilings override the 342 MHz floor and pending-work boost. */
 static inline ULONG GpuResponsiveDemand(const ULONG *khz,
     ULONG current,ULONG busy,ULONG ceiling,
@@ -66,7 +99,10 @@ static inline ULONG GpuResponsiveDemand(const ULONG *khz,
 #endif
     if(busy>2 || slowPending) {
 #ifdef QCDX_KM_8750
-        ULONG demand=(slowPending || busy>=65)?khz[current]*2:khz[current]*busy/50;
+        ULONG demand;
+        if(slowPending || busy>=80)demand=khz[ceiling];
+        else if(busy>=55)demand=khz[current]*2;
+        else demand=khz[current]*busy/45;
 #else
         ULONG demand=(slowPending || busy>=80)?khz[current]*2:khz[current]*busy/70;
 #endif
