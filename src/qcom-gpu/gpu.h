@@ -42,8 +42,10 @@ typedef struct {
     ULONGLONG CoolingLast;
     PUCHAR CpuThermal[2]; /* TSENS0 (0x0C228000) + TSENS1 (0x0C229000) read-only */
     ULONG GpuUtilPct;
-    ULONG LlccStatus;     /* bit0=GPU slice9, bit1=GPUHTW slice11, bit2=GBIF SCACHE */
+    ULONG LlccStatus;     /* bit0=GPU slice9, bit1=GPUHTW slice11, bit2=GBIF SCACHE, bit3=HTW TCR, bit4=LLCC PTE, bit5=Contig64K */
     ULONG LlccHwInfo;
+    ULONG EnableHtwLlcc;  /* 1 = SMMU CB_TCR ORGN0=01 (Outer WB-RWA -> 512 KiB LLCC_GPUHTW) */
+    ULONG HtwLlccActive;  /* 1 = active in SMMU hardware */
     ULONG ClxStatus;      /* bit0=CLX feat21, bit1=CLX tbl8, bit2=ACD setval 0x70 */
     ULONG ThermalFloorKhz;    /* Floor below emergency temp (default 832000 kHz = 832 MHz) */
     ULONG ThermalTargetDeciC; /* Passive step-down start (default 1100 = 110.0 C) */

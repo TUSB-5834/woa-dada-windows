@@ -105,7 +105,10 @@ static NTSTATUS QcdxHandleMiniportEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size,
         t->cpuPrimeTempDeciC = (int32_t)primeT;
         t->gpuUtilPct = (uint32_t)a->Hardware.GpuUtilPct;
         t->coolingBand = (uint32_t)a->Hardware.CoolingBand;
-        t->llccStatus = (uint32_t)a->Hardware.LlccStatus;
+        t->llccStatus = (uint32_t)a->Hardware.LlccStatus |
+                        (a->Hardware.HtwLlccActive ? 0x08u : 0u) |
+                        (a->EnableGpuLlccPte ? 0x10u : 0u) |
+                        (a->EnableContig64kPte ? 0x20u : 0u);
         t->llccHwInfo = (uint32_t)a->Hardware.LlccHwInfo;
         t->clxStatus = (uint32_t)a->Hardware.ClxStatus;
         t->perfIndex = (uint32_t)a->Hardware.PerfIndex;

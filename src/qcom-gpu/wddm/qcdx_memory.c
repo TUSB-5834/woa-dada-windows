@@ -36,7 +36,8 @@ static __inline VOID QcdxFlushPageTable(PVOID table) {
 }
 
 /* WDDM level 0 is the leaf; SMMU stage-1 uses 4K, 512-entry tables (39-bit VA). */
-static __inline BOOLEAN QcdxGpuPte(const DXGK_PTE *p, ULONG level, ULONGLONG physical, PULONGLONG out) {
+static __inline BOOLEAN QcdxGpuPte(const DXGK_PTE *p, ULONG level, ULONGLONG physical,
+                                   BOOLEAN useLlcc, BOOLEAN contig64k, PULONGLONG out) {
     if (level > 2 || p->LargePage || p->PhysicalAdapterIndex ||
         p->PageTablePageSize != DXGK_PTE_PAGE_TABLE_PAGE_4KB) {
         return FALSE;
@@ -64,9 +65,15 @@ static __inline BOOLEAN QcdxGpuPte(const DXGK_PTE *p, ULONG level, ULONGLONG phy
                (p->ReadOnly ? 0x4000000000000000ULL : 0ULL) |
                (p->NoExecute ? 0x1800000000000000ULL : 0ULL);
     } else {
-        *out = physical | 0xE43ULL |
-               (p->CacheCoherent ? 4ULL : 0ULL) |
+        /*
+         * MAIR0: Attr0=0x44 (NC/NC), Attr1=0xFF (IWB/OWB), Attr2=0xF4 (Outer WB-RWA / Inner NC).
+         * Non-coherent Segment 2 buffers use Attr2 (0xE4B) to hit the 5.5 MiB LLCC_GPU slice
+         * without CPU L1/L2 snoop overhead, while Segment 1 DPU scanout stays on Attr0 (0xE43).
+         */
+        ULONGLONG attr = p->CacheCoherent ? 4ULL : (useLlcc ? 8ULL : 0ULL);
+        *out = physical | 0xE43ULL | attr |
                (p->ReadOnly ? 0x80ULL : 0ULL) |
+               (contig64k ? 0x0010000000000000ULL : 0ULL) |
                (p->NoExecute ? 0x60000000000000ULL : 0ULL);
     }
     return TRUE;
@@ -815,10 +822,46 @@ static NTSTATUS UpdatePageTableLocked(QCDX_ADAPTER *a, const DXGK_BUILDPAGINGBUF
 
     ULONG startSlot = p->StartIndex * stride;
     ULONG totalSlots = p->NumPageTableEntries * stride;
+    BOOLEAN llccAllowed = (a->EnableGpuLlccPte != 0u) && (p->PageTableLevel == 0);
     for (ULONG i = 0; i < p->NumPageTableEntries; i++) {
         const DXGK_PTE *entry = pteBase + (p->Flags.Repeat ? 0 : i);
-        for (ULONG sub = 0; sub < stride; sub++) {
-            ULONG slotOffset = i * stride + sub;
+        BOOLEAN useLlcc = llccAllowed && (entry->Segment == 2u);
+        if (stride == 16u) {
+            ULONG baseSlotOffset = i * 16u;
+            ULONG baseSlot = startSlot + baseSlotOffset;
+            ULONGLONG phys[16];
+            for (ULONG sub = 0; sub < 16u; sub++) {
+                phys[sub] = 0;
+                if (entry->Valid) {
+                    if (entry->Zero) {
+                        phys[sub] = a->Memory.ZeroPagePhys;
+                    } else {
+                        ULONGLONG pfn = entry->PageAddress + sub;
+                        if (pfn >> 32) return STATUS_NOT_SUPPORTED;
+                        NTSTATUS status = QcdxPhysicalAddress(a, (ULONG)entry->Segment, pfn << 12, &phys[sub]);
+                        if (!NT_SUCCESS(status)) return status;
+                    }
+                }
+            }
+            BOOLEAN contig64k = (a->EnableContig64kPte != 0u) &&
+                                entry->Valid && !entry->Zero &&
+                                ((baseSlot & 15u) == 0u) &&
+                                ((phys[0] & 0xFFFFULL) == 0ULL);
+            if (contig64k) {
+                for (ULONG sub = 1u; sub < 16u; sub++) {
+                    if (phys[sub] != phys[0] + (ULONGLONG)sub * PAGE_SIZE) {
+                        contig64k = FALSE;
+                        break;
+                    }
+                }
+            }
+            for (ULONG sub = 0; sub < 16u; sub++) {
+                if (!QcdxGpuPte(entry, 0u, phys[sub], useLlcc, contig64k, entries + baseSlotOffset + sub)) {
+                    return STATUS_NOT_SUPPORTED;
+                }
+            }
+        } else {
+            ULONG slotOffset = i;
             ULONG slot = startSlot + slotOffset;
             if (root && slot >= 1 && slot < 4) {
                 if (entry->Valid && !entry->Zero) return STATUS_CONFLICTING_ADDRESSES;
@@ -832,13 +875,13 @@ static NTSTATUS UpdatePageTableLocked(QCDX_ADAPTER *a, const DXGK_BUILDPAGINGBUF
                              : (p->PageTableLevel == 1) ? a->Memory.ZeroL0Phys
                                                         : a->Memory.ZeroL1Phys;
                 } else {
-                    ULONGLONG pfn = entry->PageAddress + sub;
+                    ULONGLONG pfn = entry->PageAddress;
                     if (pfn >> 32) return STATUS_NOT_SUPPORTED;
                     NTSTATUS status = QcdxPhysicalAddress(a, (ULONG)entry->Segment, pfn << 12, &physical);
                     if (!NT_SUCCESS(status)) return status;
                 }
             }
-            if (!QcdxGpuPte(entry, p->PageTableLevel, physical, entries + slotOffset)) {
+            if (!QcdxGpuPte(entry, p->PageTableLevel, physical, useLlcc, FALSE, entries + slotOffset)) {
                 return STATUS_NOT_SUPPORTED;
             }
         }
@@ -852,6 +895,19 @@ static NTSTATUS UpdatePageTableLocked(QCDX_ADAPTER *a, const DXGK_BUILDPAGINGBUF
     }
     KeMemoryBarrier();
     volatile ULONGLONG *table = (PULONGLONG)p->PageTableAddress.CpuVirtual;
+    if (!p->Flags.Use64KBPages && p->PageTableLevel == 0) {
+        ULONG firstGroup = startSlot & ~15u;
+        ULONG lastGroup = (startSlot + totalSlots - 1u) & ~15u;
+        for (ULONG grp = firstGroup; grp <= lastGroup; grp += 16u) {
+            if (grp < startSlot || grp + 16u > startSlot + totalSlots) {
+                for (ULONG g = grp; g < grp + 16u; g++) {
+                    if (g < startSlot || g >= startSlot + totalSlots) {
+                        table[g] &= ~0x0010000000000000ULL;
+                    }
+                }
+            }
+        }
+    }
     for (ULONG s = 0; s < totalSlots; s++) {
         ULONG slot = startSlot + s;
         table[slot] = (root && slot >= 1 && slot < 4) ? global[slot] : entries[s];

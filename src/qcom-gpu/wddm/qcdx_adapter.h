@@ -321,6 +321,8 @@ struct QCDX_ADAPTER {
     ULONG Preemption[QCDX_NODE_COUNT];
     ULONG LastSubmitted[QCDX_NODE_COUNT];
     ULONGLONG LastThermalCfgPoll;
+    ULONG EnableGpuLlccPte;
+    ULONG EnableContig64kPte;
     DXGKARGCB_NOTIFY_INTERRUPT_DATA Notify;
 };
 

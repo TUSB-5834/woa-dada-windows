@@ -620,6 +620,9 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     ULONG refRegInit = 0;
     (VOID)QcdxReadServiceDwordParam(L"EnableRefRegInit", &refRegInit);
     a->Hardware.RefRegInit = refRegInit ? 1u : 0u;
+    ULONG enableHtwLlcc = 1u;
+    (VOID)QcdxReadServiceDwordParam(L"EnableHtwLlcc", &enableHtwLlcc);
+    a->Hardware.EnableHtwLlcc = enableHtwLlcc ? 1u : 0u;
     ULONG gopScanoutHz = 60u;
     if (QcdxReadServiceDwordParam(L"GopScanoutHz", &gopScanoutHz)) {
         if (gopScanoutHz < 15u) gopScanoutHz = 15u;
@@ -685,6 +688,14 @@ VOID QcdxReloadGpuThermalConfig(QCDX_ADAPTER *a) {
     (VOID)QcdxReadServiceDwordParam(L"FixedGpuKhz", &fixedKhz);
     if (maxKhz && fixedKhz > maxKhz) fixedKhz = maxKhz;
     a->Hardware.FixedKhz = fixedKhz;
+
+    ULONG enableGpuLlccPte = 1u;
+    (VOID)QcdxReadServiceDwordParam(L"EnableGpuLlccPte", &enableGpuLlccPte);
+    a->EnableGpuLlccPte = enableGpuLlccPte ? 1u : 0u;
+
+    ULONG enableContig64kPte = 1u;
+    (VOID)QcdxReadServiceDwordParam(L"EnableContig64kPte", &enableContig64kPte);
+    a->EnableContig64kPte = enableContig64kPte ? 1u : 0u;
 }
 
 VOID QcdxUbwcGuardTick(QCDX_ADAPTER *a) {
