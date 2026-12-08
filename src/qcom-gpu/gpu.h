@@ -50,6 +50,12 @@ typedef struct {
     ULONG ThermalFloorKhz;    /* Floor below emergency temp (default 832000 kHz = 832 MHz) */
     ULONG ThermalTargetDeciC; /* Passive step-down start (default 1100 = 110.0 C) */
     ULONG ThermalEmergDeciC;  /* Emergency override below 120 C hot / 125 C crit (default 1180) */
+    ULONG SmmuActlrOrMask;    /* Opt-in CB0 ACTLR OR mask (default 0 = hardware reset) */
+    ULONG SmmuActlrOrig;      /* Observed CB0 ACTLR reset value */
+    ULONG SmmuActlrCur;       /* Active CB0 ACTLR value */
+    volatile LONG64 FreqResidency[GPU_PERF_LEVELS]; /* 19.2 MHz ticks per OPP */
+    volatile LONG64 PowerActiveTicks; /* 19.2 MHz busy ticks */
+    volatile LONG64 PowerIdleTicks;   /* 19.2 MHz idle ticks */
 #endif
 } GPU;
 VOID GpuInitialize(GPU *gpu,GPU_SYNCHRONIZE synchronize,PVOID host);
@@ -99,6 +105,7 @@ VOID GpuGovern(GPU *gpu);
 LONG GpuTemperature(GPU *gpu);
 #ifdef QCDX_KM_8750
 LONG GpuCpuTemperature(GPU *gpu,LONG *perfMaxOut,LONG *primeMaxOut);
+NTSTATUS GpuPerfCounterWriteSelect(GPU *gpu,ULONG pipe,ULONG selReg,ULONG countable);
 #endif
 static __forceinline ULONG Gr(GPU *g,ULONG word) { return GpuRead(g->Registers,word*4); }
 static __forceinline VOID Gw(GPU *g,ULONG word,ULONG value) { GpuWrite(g->Registers,word*4,value); }

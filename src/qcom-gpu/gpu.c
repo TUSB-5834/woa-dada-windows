@@ -316,6 +316,19 @@ static VOID ActivateGpuLlcc(GPU *g) {
     if(bcastAnd)MmUnmapIoSpace(bcastAnd,0x20000u);
     if(bcast)MmUnmapIoSpace(bcast,0x70000u);
 }
+NTSTATUS GpuPerfCounterWriteSelect(GPU *g,ULONG pipe,ULONG selReg,ULONG countable) {
+    if(!g || !selReg || pipe>1u || KeGetCurrentIrql()>PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
+    KeWaitForSingleObject(&g->PowerLock,Executive,KernelMode,FALSE,NULL);
+    NTSTATUS status=STATUS_DEVICE_NOT_READY;
+    if(g->Online && g->Registers && !g->Fault) {
+        if(pipe)Pipe(g,pipe);
+        Gw(g,selReg,countable);
+        if(pipe)Pipe(g,0);
+        status=STATUS_SUCCESS;
+    }
+    KeReleaseMutex(&g->PowerLock,FALSE);
+    return status;
+}
 #endif
 static NTSTATUS Core(GPU *g) {
 

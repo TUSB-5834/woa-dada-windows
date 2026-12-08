@@ -284,6 +284,12 @@ static VOID GovernLocked(GPU *g) {
     ULONG utilization=delta>=ticks?100:(ULONG)(delta*100/ticks);
 #ifdef QCDX_KM_8750
     g->GpuUtilPct=utilization;
+    if(g->PerfIndex<GPU_PERF_LEVELS) {
+        InterlockedExchangeAdd64(&g->FreqResidency[g->PerfIndex],(LONG64)ticks);
+    }
+    ULONGLONG busyTicks=delta<ticks?delta:ticks;
+    InterlockedExchangeAdd64(&g->PowerActiveTicks,(LONG64)busyTicks);
+    InterlockedExchangeAdd64(&g->PowerIdleTicks,(LONG64)(ticks-busyTicks));
 #endif
     LONG temperature=GpuTemperature(g);
     ULONG maximum=g->PerfCount-1;

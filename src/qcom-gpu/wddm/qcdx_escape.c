@@ -10,6 +10,8 @@ static BOOLEAN QcdxIsEscapeSupported(uint32_t escapeCode) {
     case QCT_ESCAPE_DADA_THERMAL_INFO:
     case QCT_ESCAPE_GFX_NULL_0:
     case QCT_ESCAPE_GFX_NULL_1:
+    case QCT_ESCAPE_PERFCOUNTER_SELECT:
+    case QCT_ESCAPE_PERFCOUNTER_DESELECT:
     case QCT_ESCAPE_READ_CALIBRATED_TIMESTAMPS:
     case QCT_ESCAPE_GET_GPU_STATIC_INFO:
     case QCT_ESCAPE_GET_GPU_FREQUENCY:
@@ -191,6 +193,40 @@ static NTSTATUS QcdxHandleMiniportEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size,
     }
 }
 
+typedef struct {
+    ULONG Group;
+    ULONG Count;
+    ULONG LoBase;
+    ULONG SelBase;
+    ULONG Pipe;
+} QCDX_PERFCTR_GROUP_DESC;
+
+/* Adreno 830 (SM8750 Gen8) perf counter register table verified against stock kgsl gen8_perfcounter_groups. */
+static const QCDX_PERFCTR_GROUP_DESC kAdreno830PerfGroups[] = {
+    {  0u, 14u, 0x01B0u, 0x08D0u, 0u }, /* CP */
+    {  1u,  4u, 0x01CCu, 0x0441u, 0u }, /* RBBM */
+    {  2u,  8u, 0x01D4u, 0x9E30u, 1u }, /* PC */
+    {  4u,  6u, 0x01F4u, 0xAE60u, 1u }, /* HLSQ */
+    {  6u,  4u, 0x0216u, 0x8710u, 1u }, /* TSE */
+    {  7u,  4u, 0x021Eu, 0x8720u, 1u }, /* RAS */
+    {  8u, 24u, 0x0226u, 0x0E20u, 0u }, /* UCHE */
+    {  9u, 12u, 0x0256u, 0xB620u, 1u }, /* TP */
+    { 10u, 24u, 0x026Eu, 0xAE80u, 1u }, /* SP */
+    { 11u,  8u, 0x029Eu, 0x8E10u, 1u }, /* RB */
+    { 23u,  2u, 0x02AEu, 0x0CD8u, 0u }, /* VSC */
+    { 24u,  5u, 0x020Cu, 0x8E18u, 1u }, /* CCU */
+    { 25u,  4u, 0x02B2u, 0x8730u, 1u }, /* LRZ */
+    { 27u,  1u, 0x08E7u, 0x0000u, 0u }, /* ALWAYSON (read-only 19.2 MHz) */
+    { 43u,  4u, 0x02C2u, 0x8F10u, 1u }, /* UFC */
+};
+
+static const QCDX_PERFCTR_GROUP_DESC *QcdxFindPerfGroup(ULONG group) {
+    for (ULONG i = 0; i < RTL_NUMBER_OF(kAdreno830PerfGroups); i++) {
+        if (kAdreno830PerfGroups[i].Group == group) return &kAdreno830PerfGroups[i];
+    }
+    return NULL;
+}
+
 static NTSTATUS QcdxHandleEngineEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size, qct_escape_header_t *hdr) {
     if (QCT_ESCAPE_ENGINE_INDEX(hdr->escapeCode) != 0u) {
         hdr->status = 1u;
@@ -202,6 +238,86 @@ static NTSTATUS QcdxHandleEngineEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size, q
     case QCT_ESCAPE_GFX_NULL_1:
         hdr->status = 0u;
         return STATUS_SUCCESS;
+
+    case QCT_ESCAPE_PERFCOUNTER_SELECT: {
+        if (size < QCT_ESCAPE_PERFCOUNTER_SELECT_SIZE) return STATUS_SUCCESS;
+        qct_escape_perfcounter_select_t *esc = (qct_escape_perfcounter_select_t *)buf;
+        if ((esc->inStructSize && esc->inStructSize < 12u) ||
+            (esc->outStructSize && esc->outStructSize < 12u)) {
+            return STATUS_SUCCESS;
+        }
+        const QCDX_PERFCTR_GROUP_DESC *desc = QcdxFindPerfGroup(esc->group);
+        if (!desc || !a->Hardware.Online || KeGetCurrentIrql() > PASSIVE_LEVEL) {
+            return STATUS_SUCCESS;
+        }
+        KeWaitForSingleObject(&a->PerfCtrLock, Executive, KernelMode, FALSE, NULL);
+        ULONG chosenReg = MAXULONG;
+        ULONG freeSlot = MAXULONG;
+        ULONG usedMask = 0u;
+        for (ULONG i = 0; i < RTL_NUMBER_OF(a->PerfCtrSlots); i++) {
+            if (a->PerfCtrSlots[i].RefCount == 0u) {
+                if (freeSlot == MAXULONG) freeSlot = i;
+                continue;
+            }
+            if (a->PerfCtrSlots[i].Group == esc->group) {
+                if (a->PerfCtrSlots[i].Countable == esc->countable) {
+                    a->PerfCtrSlots[i].RefCount++;
+                    chosenReg = a->PerfCtrSlots[i].RegIndex;
+                    break;
+                }
+                if (a->PerfCtrSlots[i].RegIndex < 32u) {
+                    usedMask |= (1u << a->PerfCtrSlots[i].RegIndex);
+                }
+            }
+        }
+        if (chosenReg == MAXULONG && freeSlot != MAXULONG) {
+            for (ULONG r = 0; r < desc->Count && r < 32u; r++) {
+                if (!(usedMask & (1u << r))) {
+                    NTSTATUS st = desc->SelBase
+                                  ? GpuPerfCounterWriteSelect(&a->Hardware, desc->Pipe,
+                                                              desc->SelBase + r, esc->countable)
+                                  : STATUS_SUCCESS;
+                    if (NT_SUCCESS(st)) {
+                        a->PerfCtrSlots[freeSlot].Group = esc->group;
+                        a->PerfCtrSlots[freeSlot].Countable = esc->countable;
+                        a->PerfCtrSlots[freeSlot].RegIndex = r;
+                        a->PerfCtrSlots[freeSlot].RefCount = 1u;
+                        chosenReg = r;
+                    }
+                    break;
+                }
+            }
+        }
+        KeReleaseMutex(&a->PerfCtrLock, FALSE);
+        if (chosenReg != MAXULONG) {
+            esc->outRegLo = desc->LoBase + chosenReg * 2u;
+            esc->outRegHi = desc->LoBase + chosenReg * 2u + 1u;
+            hdr->status = 0u;
+        }
+        return STATUS_SUCCESS;
+    }
+
+    case QCT_ESCAPE_PERFCOUNTER_DESELECT: {
+        if (size < QCT_ESCAPE_PERFCOUNTER_DESELECT_SIZE) return STATUS_SUCCESS;
+        qct_escape_perfcounter_deselect_t *esc = (qct_escape_perfcounter_deselect_t *)buf;
+        if (esc->inStructSize && esc->inStructSize < 12u) return STATUS_SUCCESS;
+        if (KeGetCurrentIrql() > PASSIVE_LEVEL) return STATUS_SUCCESS;
+        KeWaitForSingleObject(&a->PerfCtrLock, Executive, KernelMode, FALSE, NULL);
+        for (ULONG i = 0; i < RTL_NUMBER_OF(a->PerfCtrSlots); i++) {
+            if (a->PerfCtrSlots[i].RefCount > 0u &&
+                a->PerfCtrSlots[i].Group == esc->group &&
+                a->PerfCtrSlots[i].Countable == esc->countable) {
+                a->PerfCtrSlots[i].RefCount--;
+                if (a->PerfCtrSlots[i].RefCount == 0u) {
+                    RtlZeroMemory(&a->PerfCtrSlots[i], sizeof(a->PerfCtrSlots[i]));
+                }
+                break;
+            }
+        }
+        KeReleaseMutex(&a->PerfCtrLock, FALSE);
+        hdr->status = 0u;
+        return STATUS_SUCCESS;
+    }
 
     case QCT_ESCAPE_READ_CALIBRATED_TIMESTAMPS: {
         if (size < QCT_ESCAPE_READ_CALIBRATED_TIMESTAMPS_SIZE) return STATUS_SUCCESS;
@@ -278,7 +394,7 @@ static NTSTATUS QcdxHandleEngineEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size, q
 
         esc->maxOrLastFreqKhz = curKhz;
         esc->curFreqKhz = curKhz;
-        esc->throttleFlags = 0u;
+        esc->throttleFlags = a->Hardware.CoolingBand ? 1u : 0u;
         hdr->status = 0u;
         return STATUS_SUCCESS;
     }
@@ -310,7 +426,16 @@ static NTSTATUS QcdxHandleEngineEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size, q
             hdr->status = 0u;
         } else if (numLevels == count) {
             esc->outNumLevels = count;
-            RtlZeroMemory(esc->timeInState, (SIZE_T)count * sizeof(esc->timeInState[0]));
+            ULONG outIdx = 0u;
+            if (a->Hardware.PerfCount > 1u) {
+                for (ULONG i = 1u; i < a->Hardware.PerfCount && outIdx < count; i++) {
+                    if (a->Hardware.PerfKhz[i]) {
+                        LONG64 ticks = InterlockedCompareExchange64(&a->Hardware.FreqResidency[i], 0, 0);
+                        esc->timeInState[outIdx++] = ticks > 0 ? (uint64_t)ticks : 0ULL;
+                    }
+                }
+            }
+            while (outIdx < count) esc->timeInState[outIdx++] = 0ULL;
             hdr->status = 0u;
         }
         return STATUS_SUCCESS;
@@ -327,6 +452,12 @@ static NTSTATUS QcdxHandleEngineEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size, q
         esc->totalTimestamp = gpuTs;
         esc->outPowerStateCount = QCT_ESCAPE_GPU_POWER_STATE_COUNT;
         RtlZeroMemory(esc->states, sizeof(esc->states));
+        LONG64 activeTicks = InterlockedCompareExchange64(&a->Hardware.PowerActiveTicks, 0, 0);
+        LONG64 idleTicks = InterlockedCompareExchange64(&a->Hardware.PowerIdleTicks, 0, 0);
+        esc->states[0].activeTime = activeTicks > 0 ? (uint64_t)activeTicks : 0ULL;
+        esc->states[0].residency  = esc->states[0].activeTime;
+        esc->states[1].activeTime = idleTicks > 0 ? (uint64_t)idleTicks : 0ULL;
+        esc->states[1].residency  = esc->states[1].activeTime;
         hdr->status = 0u;
         return STATUS_SUCCESS;
     }

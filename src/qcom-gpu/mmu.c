@@ -129,6 +129,14 @@ static NTSTATUS MmuStartLocked(GPU *g) {
         GpuWrite(cb,0x38,0xFF44);GpuWrite(cb,0x3C,0);
 #endif
         GpuWrite(cb,0x58,0xFFFFFFFF);
+#ifdef QCDX_KM_8750
+        if(i==0) {
+            ULONG actlr=GpuRead(cb,4);
+            g->SmmuActlrOrig=actlr;
+            if(g->SmmuActlrOrMask)GpuWrite(cb,4,actlr|g->SmmuActlrOrMask);
+            g->SmmuActlrCur=GpuRead(cb,4);
+        }
+#endif
         GpuWrite(cb,0,0x1167);
     }
     g->LastRoot=0;

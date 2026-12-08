@@ -212,7 +212,7 @@ static BOOLEAN QcdxSyncUmdRegistryTree(PCWSTR qcomRoot, PCWSTR driversRoot,
     }
     /*
      * Enable qcvkarm64xum.dll's automatic high-vertex-to-texture-ratio DirectRender punt
-     * (A8xSettings+0x196c, hash 0xbf4e2477, default 0 = disabled) at threshold "1".
+     * (QglSettings+0x9064, hash 0xbf4e2477, default 0 = disabled) at threshold "1".
      * Heavy-geometry textured workloads (e.g. FurMark 2's 128 shells x 240k indices = 10.24M tris)
      * otherwise stay in Concurrent Binning, repeatedly overflowing and reallocating visibility
      * streams (1 -> 4 -> 8 -> 17 -> 34 MiB) and running ~40-50% slower than OpenGL-on-D3D12,
@@ -550,6 +550,7 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     KeInitializeDpc(&a->DisplayWakeDpc, DisplayWakeDpcRoutine, a);
     KeInitializeDpc(&a->VsyncWakeDpc, VsyncWakeDpcRoutine, a);
     ExInitializeRundownProtection(&a->ScanoutAccess);
+    KeInitializeMutex(&a->PerfCtrLock, 0);
     for (ULONG i = 0; i < QCDX_QUEUE_DEPTH; i++) {
         InsertTailList(&a->Free, &a->Jobs[i].Entry);
     }
@@ -623,6 +624,9 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     ULONG enableHtwLlcc = 1u;
     (VOID)QcdxReadServiceDwordParam(L"EnableHtwLlcc", &enableHtwLlcc);
     a->Hardware.EnableHtwLlcc = enableHtwLlcc ? 1u : 0u;
+    ULONG smmuActlrOr = 0u;
+    (VOID)QcdxReadServiceDwordParam(L"SmmuActlrOrMask", &smmuActlrOr);
+    a->Hardware.SmmuActlrOrMask = smmuActlrOr;
     ULONG gopScanoutHz = 60u;
     if (QcdxReadServiceDwordParam(L"GopScanoutHz", &gopScanoutHz)) {
         if (gopScanoutHz < 15u) gopScanoutHz = 15u;

@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=Display
 ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=12/08/2026,31.0.8750.88
+DriverVer=12/08/2026,31.0.8750.90
 CatalogFile=qcdxkm8750.cat
 PnpLockdown=1
 
@@ -37,7 +37,10 @@ HKR,,OpenGLDriverNameWow
 HKR,,UserModeDriverName,0x00010002,"<>","qcdx11arm64xum","qcdx11arm64xum","qcdx12arm64xum"
 HKR,,UserModeDriverNameWow,0x00010002,"<>","qcdx11x86um","qcdx11x86um","qcdx12x86um"
 HKR,,UserModeDriverCompilerWow,0x00000002,"qcdx12x86um"
+HKR,,GpuStatisticsDriverName,0x00000002,"qcdxsdarm64x"
 HKR,,GpuStatisticsDriverNameWow,0x00000002,"qcdxsdx86"
+HKR,,VulkanDriverName,0x00000002,"C:\Dada\M3\vulkan\qcvk_icd_arm64x.json"
+HKR,,OpenCLDriverName,0x00000002,"C:\Dada\M3\vulkan\OpenCL_adreno"
 HKR,,InstalledDisplayDrivers,0x00010002,"qcdx11arm64xum","qcdx11arm64xum","qcdx11arm64xum","qcdx12arm64xum"
 ; Adreno 830 (SM8750, a8xx_gen1) UMD baseline settings; UBWC 5.0 (0x8fc519b3) is dynamically
 ; managed in KMD QcdxEnsureUmdRegistryDefaults based on ChipIdOverride (0x70D500 vs 0x70D600).
@@ -45,7 +48,8 @@ HKLM,SOFTWARE\QCOM\Drivers\Dx11UMD,0xf0181c04,0x00010001,0
 HKLM,SOFTWARE\QCOM\Drivers\Dx11UMD,0xdc994e62,0x00010001,0
 HKLM,SOFTWARE\WOW6432Node\QCOM\Drivers\Dx11UMD,0xf0181c04,0x00010001,0
 HKLM,SOFTWARE\WOW6432Node\QCOM\Drivers\Dx11UMD,0xdc994e62,0x00010001,0
-; Adreno 830 (39-bit SMMUv2) DX12 UMD settings: disable 48-bit Glymur VA partitions (0xdb692cfd)
+; Adreno 830 (39-bit SMMUv2) DX12 UMD settings: disable 48-bit Glymur VA partitions on 32.0.181.0
+; UMDs (0xdb692cfd; harmless no-op on 32.0.141.0 where this hash is absent).
 HKLM,SOFTWARE\QCOM\Drivers\Dx12UMD,0xdb692cfd,0x00010001,0
 HKLM,SOFTWARE\WOW6432Node\QCOM\Drivers\Dx12UMD,0xdb692cfd,0x00010001,0
 

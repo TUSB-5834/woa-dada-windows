@@ -323,6 +323,13 @@ struct QCDX_ADAPTER {
     ULONGLONG LastThermalCfgPoll;
     ULONG EnableGpuLlccPte;
     ULONG EnableContig64kPte;
+    KMUTEX PerfCtrLock;
+    struct {
+        ULONG Group;
+        ULONG Countable;
+        ULONG RegIndex;
+        ULONG RefCount;
+    } PerfCtrSlots[64];
     DXGKARGCB_NOTIFY_INTERRUPT_DATA Notify;
 };
 
