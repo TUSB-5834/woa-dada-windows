@@ -492,6 +492,7 @@ QCT_STATIC_ASSERT(offsetof(qct_escape_header_t, status) == 0x14, "esc.status");
 #define QCT_ESCAPE_GET_CALIBRATED_TIMESTAMPS_SIZE       QCT_ESCAPE_READ_CALIBRATED_TIMESTAMPS_SIZE
 #define QCT_ESCAPE_PERFCOUNTER_SELECT_SIZE              120u
 #define QCT_ESCAPE_PERFCOUNTER_DESELECT_SIZE            112u
+#define QCT_ESCAPE_PERFCOUNTER_READ_SIZE                120u
 #define QCT_ESCAPE_GET_GPU_STATIC_INFO_MIN_SIZE         104u
 #define QCT_ESCAPE_GET_GPU_FREQUENCY_SIZE               112u
 #define QCT_ESCAPE_GET_GPU_FREQUENCY_INFO_MIN_SIZE      104u
@@ -628,6 +629,29 @@ QCT_STATIC_ASSERT(offsetof(qct_escape_perfcounter_deselect_t, inStructSize) == 0
 QCT_STATIC_ASSERT(offsetof(qct_escape_perfcounter_deselect_t, group) == 0x44, "pcdesel.group");
 QCT_STATIC_ASSERT(offsetof(qct_escape_perfcounter_deselect_t, countable) == 0x48, "pcdesel.countable");
 QCT_STATIC_ASSERT(offsetof(qct_escape_perfcounter_deselect_t, outStructSize) == 0x5C, "pcdesel.outStructSize");
+
+typedef struct qct_escape_perfcounter_read {
+    qct_escape_header_t header;     /* +0x00: escapeCode=0x10000004, subCommand=2 */
+    uint32_t inStructSize;          /* +0x40: 24 */
+    uint32_t group;                 /* +0x44: KGSL_PERFCOUNTER_GROUP_* */
+    uint32_t countable;             /* +0x48: hardware countable id */
+    uint32_t flags;                 /* +0x4C: bit0=1 skips redundant 0x44C/0x5EB flush */
+    uint32_t inReserved[3];         /* +0x50..+0x5B */
+    uint32_t outStructSize;         /* +0x5C: 24 */
+    uint32_t outValueLo;            /* +0x60: counter value low 32 bits */
+    uint32_t outValueHi;            /* +0x64: counter value high 32 bits */
+    uint32_t outReserved[4];        /* +0x68..+0x77 */
+} qct_escape_perfcounter_read_t;
+
+QCT_STATIC_ASSERT(sizeof(qct_escape_perfcounter_read_t) == QCT_ESCAPE_PERFCOUNTER_READ_SIZE,
+                  "qct_escape_perfcounter_read_t must be 120 bytes");
+QCT_STATIC_ASSERT(offsetof(qct_escape_perfcounter_read_t, inStructSize) == 0x40, "pcread.inStructSize");
+QCT_STATIC_ASSERT(offsetof(qct_escape_perfcounter_read_t, group) == 0x44, "pcread.group");
+QCT_STATIC_ASSERT(offsetof(qct_escape_perfcounter_read_t, countable) == 0x48, "pcread.countable");
+QCT_STATIC_ASSERT(offsetof(qct_escape_perfcounter_read_t, flags) == 0x4C, "pcread.flags");
+QCT_STATIC_ASSERT(offsetof(qct_escape_perfcounter_read_t, outStructSize) == 0x5C, "pcread.outStructSize");
+QCT_STATIC_ASSERT(offsetof(qct_escape_perfcounter_read_t, outValueLo) == 0x60, "pcread.outValueLo");
+QCT_STATIC_ASSERT(offsetof(qct_escape_perfcounter_read_t, outValueHi) == 0x64, "pcread.outValueHi");
 
 typedef struct qct_escape_gpu_static_info {
     qct_escape_header_t header; /* +0x00 */

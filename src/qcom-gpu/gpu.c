@@ -92,8 +92,13 @@ NTSTATUS GpuSubmitRootBatch(GPU *g,const GPU_IB *entries,ULONG count,ULONGLONG r
     BOOLEAN changed=root!=(g->LastRoot?g->LastRoot:defaultRoot);
     BOOLEAN switched=(!g->LastContextValid || cookie!=g->LastContextCookie);
     GPU_U32 contextWords[GPU_PAGETABLE_PREAMBLE_MAX_WORDS];
+#ifdef QCDX_KM_8750
+    ULONG n=changed?GpuBuildPageTablePreambleEx(contextWords,RTL_NUMBER_OF(contextWords),g->Memory.Address,(ULONG)g->Submitted,root,g->PerfCtrActiveCount==0):
+        switched?GpuBuildContextPreamble(contextWords,RTL_NUMBER_OF(contextWords),g->Memory.Address,(ULONG)g->Submitted):0;
+#else
     ULONG n=changed?GpuBuildPageTablePreamble(contextWords,RTL_NUMBER_OF(contextWords),g->Memory.Address,(ULONG)g->Submitted,root):
         switched?GpuBuildContextPreamble(contextWords,RTL_NUMBER_OF(contextWords),g->Memory.Address,(ULONG)g->Submitted):0;
+#endif
     if((changed || switched) && !n){KeReleaseSpinLock(&g->RingLock,old);return STATUS_INVALID_PARAMETER;}
 #ifdef QCDX_KM_8750
     ULONG restore=0u;
@@ -218,7 +223,7 @@ NTSTATUS GpuRestoreDefaultRoot(GPU *g,ULONGLONG targetRoot) {
         KeReleaseSpinLock(&g->RingLock,old);return STATUS_SUCCESS;
     }
     GPU_U32 restoreWords[GPU_PAGETABLE_PREAMBLE_MAX_WORDS];
-    ULONG n=GpuBuildPageTablePreamble(restoreWords,RTL_NUMBER_OF(restoreWords),g->Memory.Address,(ULONG)g->Submitted,defaultRoot);
+    ULONG n=GpuBuildPageTablePreambleEx(restoreWords,RTL_NUMBER_OF(restoreWords),g->Memory.Address,(ULONG)g->Submitted,defaultRoot,g->PerfCtrActiveCount==0);
     ULONG read=Gr(g,REG_A6XX_CP_RB_RPTR)&8191;
     ULONG space=(read-g->WriteIndex-1)&8191;
     if(!n || space<n+48u || g->Submitted>=MAXULONG-1) {
@@ -321,9 +326,39 @@ NTSTATUS GpuPerfCounterWriteSelect(GPU *g,ULONG pipe,ULONG selReg,ULONG countabl
     KeWaitForSingleObject(&g->PowerLock,Executive,KernelMode,FALSE,NULL);
     NTSTATUS status=STATUS_DEVICE_NOT_READY;
     if(g->Online && g->Registers && !g->Fault) {
+        Pipe(g,0);
+        Gw(g,0x0460u,1u); /* RBBM_PERFCTR_CNTL */
+        Gw(g,0x0500u,1u); /* RBBM_SLICE_PERFCTR_CNTL */
         if(pipe)Pipe(g,pipe);
         Gw(g,selReg,countable);
+        if(selReg>=0x0441u && selReg<=0x0444u)Gw(g,0x05E0u+(selReg-0x0441u),countable);
+        else if(selReg>=0x9E30u && selReg<=0x9E3Fu)Gw(g,0x9F00u+(selReg-0x9E30u),countable);
         if(pipe)Pipe(g,0);
+        status=STATUS_SUCCESS;
+    }
+    KeReleaseMutex(&g->PowerLock,FALSE);
+    return status;
+}
+NTSTATUS GpuPerfCounterRead(GPU *g,ULONG regLo,BOOLEAN doFlush,PULONG outLo,PULONG outHi) {
+    if(!g || !regLo || !outLo || !outHi || KeGetCurrentIrql()>PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
+    KeWaitForSingleObject(&g->PowerLock,Executive,KernelMode,FALSE,NULL);
+    NTSTATUS status=STATUS_DEVICE_NOT_READY;
+    if(g->Online && g->Registers && !g->Fault) {
+        Pipe(g,0);
+        if(regLo==0x08E7u) {
+            ULONG hi1=Gr(g,0x08E8u),lo=Gr(g,0x08E7u),hi2=Gr(g,0x08E8u);
+            if(hi1!=hi2){lo=Gr(g,0x08E7u);hi1=hi2;}
+            *outLo=lo;*outHi=hi1;
+        } else {
+            if(doFlush) {
+                Gw(g,0x044Cu,1u); /* RBBM_PERFCTR_FLUSH_HOST_CMD */
+                Gw(g,0x05EBu,1u); /* RBBM_SLICE_PERFCTR_FLUSH_HOST_CMD */
+                KeMemoryBarrier();
+                (VOID)GpuPoll(g->Registers,0x01A1u*4u,1u,1u,200u);
+            }
+            *outLo=Gr(g,regLo);
+            *outHi=Gr(g,regLo+1u);
+        }
         status=STATUS_SUCCESS;
     }
     KeReleaseMutex(&g->PowerLock,FALSE);
@@ -340,6 +375,10 @@ static NTSTATUS Core(GPU *g) {
     Pipe(g,0);Gw(g,REG_A6XX_GBIF_HALT,0);Gw(g,REG_A8XX_RBBM_GBIF_HALT,0);
     Gw(g,REG_A6XX_RBBM_SECVID_TSB_CNTL,0);Gw64(g,REG_A6XX_RBBM_SECVID_TSB_TRUSTED_BASE,0);Gw(g,REG_A6XX_RBBM_SECVID_TSB_TRUSTED_SIZE,0);
     Gw(g,REG_A8XX_RBBM_PERFCTR_GPU_BUSY_MASKED,MAXULONG);
+#ifdef QCDX_KM_8750
+    Gw(g,0x0460u,1u); /* RBBM_PERFCTR_CNTL (matches stock gen8_start) */
+    Gw(g,0x0500u,1u); /* RBBM_SLICE_PERFCTR_CNTL */
+#endif
     for(ULONG i=0;i<RTL_NUMBER_OF(GpuRegisters);i++)for(ULONG p=0;p<3;p++)if(GpuRegisters[i].Pipes&(1u<<p)) {
         if(GpuRegisters[i].Register==REG_A8XX_RB_GC_GMEM_PROTECT)continue;
 #ifdef QCDX_KM_8750

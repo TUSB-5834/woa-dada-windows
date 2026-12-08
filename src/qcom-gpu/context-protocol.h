@@ -29,21 +29,29 @@ static inline GPU_U32 GpuContextRegisterPacket(GPU_U32 reg) {
     GPU_U32 parity=reg;parity^=parity>>16;parity^=parity>>8;parity^=parity>>4;parity^=parity>>2;parity^=parity>>1;
     return 0x40000001u|(reg<<8)|((~parity&1)<<27);
 }
-static inline unsigned GpuBuildPageTablePreamble(GPU_U32 *out,unsigned capacity,
-    GPU_U64 fenceAddress,GPU_U32 previous,GPU_U64 root) {
+static inline unsigned GpuBuildPageTablePreambleEx(GPU_U32 *out,unsigned capacity,
+    GPU_U64 fenceAddress,GPU_U32 previous,GPU_U64 root,int clearPerfCtr) {
     unsigned required=previous?GPU_PAGETABLE_PREAMBLE_MAX_WORDS:GPU_PAGETABLE_PREAMBLE_MAX_WORDS-5;
     if(!out || capacity<required || !root || (root&4095) || (root>>44))return 0;
     unsigned at=GpuBuildContextPreamble(out,capacity,fenceAddress,previous);if(!at)return 0;
     out[at++]=GpuContextPacket(0x46,1);out[at++]=0x26; /* LRZ cache flush */
     out[at++]=GpuContextPacket(0x17,1);out[at++]=0x80000001u;
-    out[at++]=GpuContextRegisterPacket(0x449);out[at++]=1;
-    out[at++]=GpuContextRegisterPacket(0x5e8);out[at++]=1;
+    if(clearPerfCtr) {
+        out[at++]=GpuContextRegisterPacket(0x449);out[at++]=1;
+        out[at++]=GpuContextRegisterPacket(0x5e8);out[at++]=1;
+    }
     out[at++]=GpuContextPacket(0x53,4);out[at++]=(GPU_U32)root;out[at++]=(GPU_U32)(root>>32);out[at++]=0;out[at++]=0;
     out[at++]=GpuContextPacket(0x17,1);out[at++]=0x80000001u;
     out[at++]=GpuContextPacket(0x46,1);out[at++]=0x33; /* A7xx/A8xx UCHE invalidate */
-    out[at++]=GpuContextPacket(0x3c,6);out[at++]=3;out[at++]=0x19f;out[at++]=0;out[at++]=1;out[at++]=1;out[at++]=0;
+    if(clearPerfCtr) {
+        out[at++]=GpuContextPacket(0x3c,6);out[at++]=3;out[at++]=0x19f;out[at++]=0;out[at++]=1;out[at++]=1;out[at++]=0;
+    }
 #ifdef QCDX_KM_8750
     out[at++]=GpuContextPacket(0x17,1);out[at++]=0x80000003u; /* Restore SYNC_THREADS | BOTH (qcdxkm8480 0x140043bc8) */
 #endif
     return at;
+}
+static inline unsigned GpuBuildPageTablePreamble(GPU_U32 *out,unsigned capacity,
+    GPU_U64 fenceAddress,GPU_U32 previous,GPU_U64 root) {
+    return GpuBuildPageTablePreambleEx(out,capacity,fenceAddress,previous,root,1);
 }

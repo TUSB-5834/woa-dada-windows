@@ -56,6 +56,7 @@ typedef struct {
     volatile LONG64 FreqResidency[GPU_PERF_LEVELS]; /* 19.2 MHz ticks per OPP */
     volatile LONG64 PowerActiveTicks; /* 19.2 MHz busy ticks */
     volatile LONG64 PowerIdleTicks;   /* 19.2 MHz idle ticks */
+    volatile LONG   PerfCtrActiveCount; /* Active selected perf counters (skips TTBR0 SRAM clear) */
 #endif
 } GPU;
 VOID GpuInitialize(GPU *gpu,GPU_SYNCHRONIZE synchronize,PVOID host);
@@ -106,6 +107,7 @@ LONG GpuTemperature(GPU *gpu);
 #ifdef QCDX_KM_8750
 LONG GpuCpuTemperature(GPU *gpu,LONG *perfMaxOut,LONG *primeMaxOut);
 NTSTATUS GpuPerfCounterWriteSelect(GPU *gpu,ULONG pipe,ULONG selReg,ULONG countable);
+NTSTATUS GpuPerfCounterRead(GPU *gpu,ULONG regLo,BOOLEAN doFlush,PULONG outLo,PULONG outHi);
 #endif
 static __forceinline ULONG Gr(GPU *g,ULONG word) { return GpuRead(g->Registers,word*4); }
 static __forceinline VOID Gw(GPU *g,ULONG word,ULONG value) { GpuWrite(g->Registers,word*4,value); }

@@ -12,6 +12,7 @@ static BOOLEAN QcdxIsEscapeSupported(uint32_t escapeCode) {
     case QCT_ESCAPE_GFX_NULL_1:
     case QCT_ESCAPE_PERFCOUNTER_SELECT:
     case QCT_ESCAPE_PERFCOUNTER_DESELECT:
+    case QCT_ESCAPE_PERFCOUNTER_READ:
     case QCT_ESCAPE_READ_CALIBRATED_TIMESTAMPS:
     case QCT_ESCAPE_GET_GPU_STATIC_INFO:
     case QCT_ESCAPE_GET_GPU_FREQUENCY:
@@ -282,6 +283,7 @@ static NTSTATUS QcdxHandleEngineEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size, q
                         a->PerfCtrSlots[freeSlot].Countable = esc->countable;
                         a->PerfCtrSlots[freeSlot].RegIndex = r;
                         a->PerfCtrSlots[freeSlot].RefCount = 1u;
+                        InterlockedIncrement(&a->Hardware.PerfCtrActiveCount);
                         chosenReg = r;
                     }
                     break;
@@ -310,12 +312,53 @@ static NTSTATUS QcdxHandleEngineEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size, q
                 a->PerfCtrSlots[i].RefCount--;
                 if (a->PerfCtrSlots[i].RefCount == 0u) {
                     RtlZeroMemory(&a->PerfCtrSlots[i], sizeof(a->PerfCtrSlots[i]));
+                    if (a->Hardware.PerfCtrActiveCount > 0) {
+                        InterlockedDecrement(&a->Hardware.PerfCtrActiveCount);
+                    }
                 }
                 break;
             }
         }
         KeReleaseMutex(&a->PerfCtrLock, FALSE);
         hdr->status = 0u;
+        return STATUS_SUCCESS;
+    }
+
+    case QCT_ESCAPE_PERFCOUNTER_READ: {
+        if (size < QCT_ESCAPE_PERFCOUNTER_READ_SIZE) return STATUS_SUCCESS;
+        qct_escape_perfcounter_read_t *esc = (qct_escape_perfcounter_read_t *)buf;
+        if ((esc->inStructSize && esc->inStructSize < 12u) ||
+            (esc->outStructSize && esc->outStructSize < 12u)) {
+            return STATUS_SUCCESS;
+        }
+        const QCDX_PERFCTR_GROUP_DESC *desc = QcdxFindPerfGroup(esc->group);
+        if (!desc || !a->Hardware.Online || KeGetCurrentIrql() > PASSIVE_LEVEL) {
+            return STATUS_SUCCESS;
+        }
+        ULONG regLo = 0u;
+        if (desc->SelBase == 0u) {
+            regLo = desc->LoBase; /* ALWAYSON */
+        } else {
+            KeWaitForSingleObject(&a->PerfCtrLock, Executive, KernelMode, FALSE, NULL);
+            for (ULONG i = 0; i < RTL_NUMBER_OF(a->PerfCtrSlots); i++) {
+                if (a->PerfCtrSlots[i].RefCount > 0u &&
+                    a->PerfCtrSlots[i].Group == esc->group &&
+                    a->PerfCtrSlots[i].Countable == esc->countable) {
+                    regLo = desc->LoBase + a->PerfCtrSlots[i].RegIndex * 2u;
+                    break;
+                }
+            }
+            KeReleaseMutex(&a->PerfCtrLock, FALSE);
+        }
+        if (regLo) {
+            ULONG valLo = 0u, valHi = 0u;
+            BOOLEAN doFlush = (esc->flags & 1u) == 0u;
+            if (NT_SUCCESS(GpuPerfCounterRead(&a->Hardware, regLo, doFlush, &valLo, &valHi))) {
+                esc->outValueLo = valLo;
+                esc->outValueHi = valHi;
+                hdr->status = 0u;
+            }
+        }
         return STATUS_SUCCESS;
     }
 
