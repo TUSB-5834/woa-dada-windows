@@ -700,6 +700,10 @@ VOID QcdxReloadGpuThermalConfig(QCDX_ADAPTER *a) {
     ULONG enableContig64kPte = 1u;
     (VOID)QcdxReadServiceDwordParam(L"EnableContig64kPte", &enableContig64kPte);
     a->EnableContig64kPte = enableContig64kPte ? 1u : 0u;
+
+    ULONG enableFastCtxSwitch = 1u;
+    (VOID)QcdxReadServiceDwordParam(L"EnableFastCtxSwitch", &enableFastCtxSwitch);
+    a->Hardware.EnableFastCtxSwitch = enableFastCtxSwitch ? 1u : 0u;
 }
 
 VOID QcdxUbwcGuardTick(QCDX_ADAPTER *a) {

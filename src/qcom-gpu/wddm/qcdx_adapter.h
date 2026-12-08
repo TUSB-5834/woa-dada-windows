@@ -335,6 +335,8 @@ struct QCDX_ADAPTER {
     volatile LONG SchedUnmapDrainCnt;
     volatile LONG SchedTlbFlushCnt;
     volatile LONG SchedCpuBarrierStallCnt;
+    volatile LONG TlbInFlight;
+    volatile LONG TlbDirtyNonFlushed;
     DXGKARGCB_NOTIFY_INTERRUPT_DATA Notify;
 };
 

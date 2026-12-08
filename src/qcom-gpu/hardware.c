@@ -3,6 +3,9 @@
 
 VOID GpuInitialize(GPU *g,GPU_SYNCHRONIZE synchronize,PVOID host) {
     RtlZeroMemory(g,sizeof(*g));g->Synchronize=synchronize;g->Host=host;
+#ifdef QCDX_KM_8750
+    g->EnableFastCtxSwitch=1u;
+#endif
     KeInitializeEvent(&g->Event,SynchronizationEvent,FALSE);KeInitializeSpinLock(&g->RingLock);
     KeInitializeMutex(&g->MappingLock,0);
     KeInitializeMutex(&g->PowerLock,0);
@@ -12,6 +15,9 @@ ULONG GpuRead(PUCHAR base,ULONG offset) {
 }
 VOID GpuWrite(PUCHAR base,ULONG offset,ULONG value) {
     WRITE_REGISTER_ULONG((PULONG)(base+offset),value);
+}
+VOID GpuWrite64(PUCHAR base,ULONG offset,ULONGLONG value) {
+    WRITE_REGISTER_ULONG64((PULONG64)(base+offset),value);
 }
 NTSTATUS GpuPoll(PUCHAR base,ULONG offset,ULONG mask,ULONG value,ULONG timeout) {
     ULONGLONG end=KeQueryInterruptTime()+(ULONGLONG)timeout*10;

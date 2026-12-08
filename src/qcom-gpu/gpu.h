@@ -60,6 +60,7 @@ typedef struct {
     volatile LONG   SubSameCtx;         /* Submits reusing same context & TTBR0 */
     volatile LONG   SubSwitchedSameProc;/* Submits switching context within same TTBR0 */
     volatile LONG   SubChangedProc;     /* Submits switching TTBR0 (cross-process) */
+    ULONG           EnableFastCtxSwitch;/* 1 = skip CP_WAIT_TIMESTAMP on same-TTBR0 ctx switch & SYNC_THREADS on same-ctx */
 #endif
 } GPU;
 VOID GpuInitialize(GPU *gpu,GPU_SYNCHRONIZE synchronize,PVOID host);
@@ -70,6 +71,7 @@ VOID GpuDpc(GPU *gpu);
 NTSTATUS GpuTimestamp(GPU *gpu,PULONGLONG counter);
 ULONG GpuRead(PUCHAR base,ULONG offset);
 VOID GpuWrite(PUCHAR base,ULONG offset,ULONG value);
+VOID GpuWrite64(PUCHAR base,ULONG offset,ULONGLONG value);
 NTSTATUS GpuPoll(PUCHAR base,ULONG offset,ULONG mask,ULONG value,ULONG timeout);
 NTSTATUS GpuAllocate(GPU_BO *bo,ULONG size);
 NTSTATUS GpuAllocateCached(GPU_BO *bo,ULONG size);
@@ -78,6 +80,7 @@ NTSTATUS GpuMap(GPU *gpu,ULONG vm,GPU_BO *bo,ULONGLONG address);
 VOID GpuUnmap(GPU *gpu,ULONG vm,GPU_BO *bo);
 NTSTATUS GpuMapRange(GPU *gpu,ULONG vm,ULONGLONG address,ULONGLONG size,GPU_BO *bo,ULONGLONG offset,BOOLEAN zero,BOOLEAN flush);
 NTSTATUS GpuFlushMappings(GPU *gpu,ULONG vm);
+NTSTATUS GpuFlushVaRange(GPU *gpu,ULONG vm,ULONGLONG startVa,ULONGLONG bytes);
 NTSTATUS GpuMmuStart(GPU *gpu);
 VOID GpuMmuStop(GPU *gpu);
 NTSTATUS GpuPower(GPU *gpu,BOOLEAN enable);

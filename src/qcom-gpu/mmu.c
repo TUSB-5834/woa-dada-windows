@@ -42,11 +42,33 @@ static NTSTATUS Tables(GPU_VM *vm) {
     RtlZeroMemory(b->Cpu,b->Size);vm->Used=1;
     return STATUS_SUCCESS;
 }
-static NTSTATUS Flush(GPU *g,ULONG vm) {
+static NTSTATUS FlushVaRangeLocked(GPU *g,ULONG vm,ULONGLONG startVa,ULONGLONG bytes) {
     PUCHAR cb=g->Registers+0xA0000+g->CbBase+g->Vm[vm].Bank*4096;
     KeMemoryBarrier();
+#ifdef QCDX_KM_8750
+    if(bytes && startVa<0x8000000000ULL && bytes<=0x8000000000ULL-startVa) {
+        ULONGLONG alignedStart=startVa&~4095ULL;
+        ULONGLONG alignedEnd=(startVa+bytes+4095ULL)&~4095ULL;
+        ULONGLONG pages=(alignedEnd-alignedStart)>>12;
+        if(pages>=1ULL && pages<=32ULL) {
+            /* ARMv8 SMMUv2 AArch64 Stage-1 TLBIVA (CB + 0x600):
+             * bits [63:48] = ASID (0), bits [43:0] = VA[55:12]. */
+            for(ULONGLONG va=alignedStart;va<alignedEnd;va+=4096ULL) {
+                GpuWrite64(cb,0x600,(va>>12)&0xFFFFFFFFFFFULL);
+            }
+            GpuWrite(cb,0x7F0,0);
+            return GpuPoll(cb,0x7F4,1,0,10000);
+        }
+    }
+#else
+    UNREFERENCED_PARAMETER(startVa);
+    UNREFERENCED_PARAMETER(bytes);
+#endif
     GpuWrite(cb,0x610,0);GpuWrite(cb,0x7F0,0);
     return GpuPoll(cb,0x7F4,1,0,10000);
+}
+static NTSTATUS Flush(GPU *g,ULONG vm) {
+    return FlushVaRangeLocked(g,vm,0ULL,0ULL);
 }
 static NTSTATUS MapRangeLocked(GPU *g,ULONG vm,ULONGLONG address,ULONGLONG size,GPU_BO *bo,ULONGLONG offset,BOOLEAN zero,BOOLEAN flush) {
     if(vm>1 || !size || ((address|size|offset)&4095) || !address || address>=GPU_VA_END || size>GPU_VA_END-address ||
@@ -177,6 +199,12 @@ NTSTATUS GpuFlushMappings(GPU *g,ULONG vm) {
     if(vm>1 || KeGetCurrentIrql()>APC_LEVEL)return STATUS_INVALID_PARAMETER;
     KeWaitForSingleObject(&g->MappingLock,Executive,KernelMode,FALSE,NULL);
     NTSTATUS status=g->Registers && g->Vm[vm].Tables.Mdl?Flush(g,vm):STATUS_DEVICE_NOT_READY;
+    KeReleaseMutex(&g->MappingLock,FALSE);return status;
+}
+NTSTATUS GpuFlushVaRange(GPU *g,ULONG vm,ULONGLONG startVa,ULONGLONG bytes) {
+    if(vm>1 || KeGetCurrentIrql()>APC_LEVEL)return STATUS_INVALID_PARAMETER;
+    KeWaitForSingleObject(&g->MappingLock,Executive,KernelMode,FALSE,NULL);
+    NTSTATUS status=g->Registers && g->Vm[vm].Tables.Mdl?FlushVaRangeLocked(g,vm,startVa,bytes):STATUS_DEVICE_NOT_READY;
     KeReleaseMutex(&g->MappingLock,FALSE);return status;
 }
 NTSTATUS GpuMap(GPU *g,ULONG vm,GPU_BO *bo,ULONGLONG address) {

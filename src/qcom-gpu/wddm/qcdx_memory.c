@@ -455,6 +455,7 @@ NTSTATUS QcdxCopyKernelMappings(QCDX_ADAPTER *a, ULONGLONG physical) {
         for (ULONG i = 1; i < 4; i++) root[i] = global[i];
         KeMemoryBarrier();
         QcdxFlushPageTable(root);
+        InterlockedExchange(&a->TlbDirtyNonFlushed, 1);
     }
     KeReleaseMutex(&a->Hardware.MappingLock, FALSE);
 
@@ -976,6 +977,8 @@ static NTSTATUS UpdatePageTable(QCDX_ADAPTER *a, const DXGK_BUILDPAGINGBUFFER_UP
      * 64KB ARMv8 PTE_CONT group (Break-Before-Make for live sibling 4KB pages).
      */
     if (breakingContig) QcdxWaitGpuIdleForUnmap(a);
+    BOOLEAN needFlush = replacing || breakingContig;
+    if (needFlush) InterlockedIncrement(&a->TlbInFlight);
     QCDX_PROCESS *process = p->hProcess;
     if (process) KeWaitForSingleObject(&process->Lock, Executive, KernelMode, FALSE, NULL);
     NTSTATUS status = UpdatePageTableLocked(a, p);
@@ -985,9 +988,19 @@ static NTSTATUS UpdatePageTable(QCDX_ADAPTER *a, const DXGK_BUILDPAGINGBUFFER_UP
         else if (p->Flags.InitialUpdate || !process->Root) process->Root = physical;
     }
     if (process) KeReleaseMutex(&process->Lock, FALSE);
-    if (NT_SUCCESS(status) && (replacing || breakingContig)) {
-        InterlockedIncrement(&a->SchedTlbFlushCnt);
-        (VOID)GpuFlushMappings(&a->Hardware, 0);
+    if (needFlush) {
+        if (NT_SUCCESS(status)) {
+            ULONGLONG flushVa = 0ULL;
+            ULONGLONG flushBytes = 0ULL;
+            if (!breakingContig && p->PageTableLevel == 0 && p->FirstPteVirtualAddress) {
+                ULONGLONG pageSize = p->Flags.Use64KBPages ? 65536ULL : 4096ULL;
+                flushVa = p->FirstPteVirtualAddress;
+                flushBytes = (ULONGLONG)p->NumPageTableEntries * pageSize;
+            }
+            InterlockedIncrement(&a->SchedTlbFlushCnt);
+            (VOID)GpuFlushVaRange(&a->Hardware, 0, flushVa, flushBytes);
+        }
+        InterlockedDecrement(&a->TlbInFlight);
     }
     return status;
 }
@@ -1009,9 +1022,21 @@ NTSTATUS APIENTRY QcdxBuildPagingBuffer(HANDLE adapter, DXGKARG_BUILDPAGINGBUFFE
         NTSTATUS status = UpdatePageTable(a, &p->UpdatePageTable);
         if (!NT_SUCCESS(status)) return status;
     } else if (p->Operation == DXGK_OPERATION_FLUSH_TLB) {
-        InterlockedIncrement(&a->SchedTlbFlushCnt);
-        NTSTATUS status = GpuFlushMappings(&a->Hardware, 0);
-        if (!NT_SUCCESS(status)) return status;
+        /*
+         * UpdatePageTable synchronously executes GpuFlushVaRange (TLBIVA/TLBIASID + TLBSYNC)
+         * whenever any previously-valid PTE is replaced or unmapped, and ARMv8 SMMUv2 never
+         * caches invalid PTEs (InvalidTlbEntriesNotCached = 1). Skip redundant back-to-back
+         * FLUSH_TLB unless another UpdatePageTable is in flight or non-flushed mappings changed.
+         */
+        if (InterlockedCompareExchange(&a->TlbInFlight, 0, 0) != 0 ||
+            InterlockedExchange(&a->TlbDirtyNonFlushed, 0) != 0) {
+            ULONGLONG startVa = p->FlushTlb.StartVirtualAddress;
+            ULONGLONG endVa = p->FlushTlb.EndVirtualAddress;
+            ULONGLONG bytes = (endVa > startVa) ? (endVa - startVa) : 0ULL;
+            InterlockedIncrement(&a->SchedTlbFlushCnt);
+            NTSTATUS status = GpuFlushVaRange(&a->Hardware, 0, startVa, bytes);
+            if (!NT_SUCCESS(status)) return status;
+        }
         dma->Operation = QcdxDmaNop;
     } else if (p->Operation == DXGK_OPERATION_MAP_APERTURE_SEGMENT) {
         if (p->MapApertureSegment.SegmentId != 2) return STATUS_INVALID_PARAMETER;
@@ -1021,6 +1046,7 @@ NTSTATUS APIENTRY QcdxBuildPagingBuffer(HANDLE adapter, DXGKARG_BUILDPAGINGBUFFE
     } else if (p->Operation == DXGK_OPERATION_UNMAP_APERTURE_SEGMENT) {
         if (p->UnmapApertureSegment.SegmentId != 2) return STATUS_INVALID_PARAMETER;
         QcdxWaitGpuIdleForUnmap(a);
+        InterlockedExchange(&a->TlbDirtyNonFlushed, 1);
         NTSTATUS status = QcdxSharedUnmap(a, p->UnmapApertureSegment.OffsetInPages, p->UnmapApertureSegment.NumberOfPages);
         if (!NT_SUCCESS(status)) return status;
     } else if (p->Operation == DXGK_OPERATION_NOTIFY_RESIDENCY) {

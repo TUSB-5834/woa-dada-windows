@@ -97,7 +97,7 @@ NTSTATUS GpuSubmitRootBatch(GPU *g,const GPU_IB *entries,ULONG count,ULONGLONG r
     else if(switched)InterlockedIncrement(&g->SubSwitchedSameProc);
     else InterlockedIncrement(&g->SubSameCtx);
     ULONG n=changed?GpuBuildPageTablePreambleEx(contextWords,RTL_NUMBER_OF(contextWords),g->Memory.Address,(ULONG)g->Submitted,root,g->PerfCtrActiveCount==0):
-        switched?GpuBuildContextPreamble(contextWords,RTL_NUMBER_OF(contextWords),g->Memory.Address,(ULONG)g->Submitted):0;
+        switched?GpuBuildContextPreamble(contextWords,RTL_NUMBER_OF(contextWords),g->EnableFastCtxSwitch?0ULL:g->Memory.Address,g->EnableFastCtxSwitch?0u:(ULONG)g->Submitted):0;
 #else
     ULONG n=changed?GpuBuildPageTablePreamble(contextWords,RTL_NUMBER_OF(contextWords),g->Memory.Address,(ULONG)g->Submitted,root):
         switched?GpuBuildContextPreamble(contextWords,RTL_NUMBER_OF(contextWords),g->Memory.Address,(ULONG)g->Submitted):0;
@@ -112,7 +112,7 @@ NTSTATUS GpuSubmitRootBatch(GPU *g,const GPU_IB *entries,ULONG count,ULONGLONG r
     if(root!=defaultRoot && !restore){KeReleaseSpinLock(&g->RingLock,old);return STATUS_INVALID_PARAMETER;}
 #endif
 #ifdef QCDX_KM_8750
-    Emit(g,Packet(CP_THREAD_CONTROL,1));Emit(g,0x80000003u);
+    Emit(g,Packet(CP_THREAD_CONTROL,1));Emit(g,g->EnableFastCtxSwitch?3u:0x80000003u);
     Emit(g,Packet(CP_SET_MARKER,1));Emit(g,0x101u);
     for(ULONG i=0;i<n;i++)Emit(g,contextWords[i]);
     if(switched || changed) {
@@ -167,13 +167,16 @@ NTSTATUS GpuSubmitRootBatch(GPU *g,const GPU_IB *entries,ULONG count,ULONGLONG r
         Emit(g,Packet(CP_EVENT_WRITE,1));Emit(g,0x1Fu);
         Emit(g,Packet(CP_THREAD_CONTROL,1));Emit(g,3u);
     }
+    BOOLEAN ctxSaveDirty=(changed || !g->LastRoot);
     g->LastRoot=root;
     Emit(g,Packet(CP_THREAD_CONTROL,1));Emit(g,3u);
     if(g->CtxSave.Mdl && g->CtxSave.Cpu && g->CtxSave.Address) {
-        ((PULONG)g->CtxSave.Cpu)[0]=0x241350D5u;
-        ((PULONG)g->CtxSave.Cpu)[1]=0u;
-        ((PULONGLONG)(g->CtxSave.Cpu+8))[0]=root;
-        KeMemoryBarrier();
+        if(ctxSaveDirty) {
+            ((PULONG)g->CtxSave.Cpu)[0]=0x241350D5u;
+            ((PULONG)g->CtxSave.Cpu)[1]=0u;
+            ((PULONGLONG)(g->CtxSave.Cpu+8))[0]=root;
+            KeMemoryBarrier();
+        }
         ULONGLONG smmuVa=g->CtxSave.Address;
         ULONGLONG privVa=g->CtxSave.Address+0x004000ULL;
         ULONGLONG nonPrivVa=g->CtxSave.Address+0x190000ULL;
