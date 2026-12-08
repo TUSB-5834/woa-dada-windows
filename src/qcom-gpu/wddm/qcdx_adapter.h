@@ -330,6 +330,11 @@ struct QCDX_ADAPTER {
         ULONG RegIndex;
         ULONG RefCount;
     } PerfCtrSlots[64];
+    volatile LONG SchedUpdatePtCnt;
+    volatile LONG SchedUpdatePtReplaceCnt;
+    volatile LONG SchedUnmapDrainCnt;
+    volatile LONG SchedTlbFlushCnt;
+    volatile LONG SchedCpuBarrierStallCnt;
     DXGKARGCB_NOTIFY_INTERRUPT_DATA Notify;
 };
 

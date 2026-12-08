@@ -378,6 +378,7 @@ static NTSTATUS ExecuteCpuJob(QCDX_ADAPTER *a, QCDX_DMA *dma) {
 
 VOID QcdxWaitGpuIdleForUnmap(QCDX_ADAPTER *a) {
     if (!a || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    InterlockedIncrement(&a->SchedUnmapDrainCnt);
     ULONGLONG deadline = KeQueryInterruptTime() + 2500000ULL; /* 250 ms safety cap */
     while (KeQueryInterruptTime() < deadline) {
         if (a->Stopping || a->Failed || !a->Hardware.Online) break;
@@ -412,9 +413,7 @@ VOID QcdxWaitGpuIdleForUnmap(QCDX_ADAPTER *a) {
             KeWaitForSingleObject(&a->Hardware.Event, Executive, KernelMode, FALSE, &delay);
         }
     }
-    if (!a->Stopping && !a->Failed && a->Hardware.Online) {
-        (VOID)GpuRestoreDefaultRoot(&a->Hardware, 0);
-    }
+    /* DestroyProcess calls GpuRestoreDefaultRoot explicitly; do not force a TTBR0 thrash on live unmaps. */
 }
 
 static PLARGE_INTEGER WorkerTimeout(QCDX_ADAPTER *a, PLARGE_INTEGER timeout) {
@@ -507,6 +506,7 @@ VOID QcdxWorker(PVOID context) {
             BOOLEAN canDeferCpu = (job->Dma.Operation == QcdxDmaSignalFence ||
                                    job->Dma.Operation == QcdxDmaNop);
             if (gpuBusy && !IsHardwareJob(&job->Dma) && !canDeferCpu) {
+                InterlockedIncrement(&a->SchedCpuBarrierStallCnt);
                 ExInterlockedInsertHeadList(&a->Pending, entry, &a->QueueLock);
                 break;
             }
@@ -542,6 +542,7 @@ VOID QcdxWorker(PVOID context) {
                 if (NT_SUCCESS(issued) &&
                     (job->Dma.FlushTlb || InterlockedExchange(&a->PendingTlbFlush, 0) != 0)) {
                     failStage = 2u;
+                    InterlockedIncrement(&a->SchedTlbFlushCnt);
                     issued = GpuFlushMappings(&a->Hardware, 0);
                 }
                 if (NT_SUCCESS(issued) && job->Dma.IbCount) {

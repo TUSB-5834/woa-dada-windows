@@ -1144,6 +1144,24 @@ QCT_STATIC_ASSERT(sizeof(qct_escape_dada_thermal_info_t) == 112u,
 QCT_STATIC_ASSERT(offsetof(qct_escape_dada_thermal_info_t, gpuTempDeciC) == 0x40, "therm.gpuTempDeciC");
 QCT_STATIC_ASSERT(offsetof(qct_escape_dada_thermal_info_t, cpuTempDeciC) == 0x44, "therm.cpuTempDeciC");
 
+#define QCT_ESCAPE_DADA_SCHED_STATS         0x0000DD8Au
+
+typedef struct qct_escape_dada_sched_stats {
+    qct_escape_header_t hdr;                 /* +0x00: 64 bytes */
+    uint32_t            subSameCtx;          /* +0x40 */
+    uint32_t            subSwitchedSameProc; /* +0x44 */
+    uint32_t            subChangedProc;      /* +0x48 */
+    uint32_t            unmapDrainCnt;       /* +0x4C */
+    uint32_t            tlbFlushCnt;         /* +0x50 */
+    uint32_t            cpuBarrierStallCnt;  /* +0x54 */
+    uint32_t            updatePtCnt;         /* +0x58 */
+    uint32_t            updatePtReplaceCnt;  /* +0x5C */
+} qct_escape_dada_sched_stats_t;
+
+QCT_STATIC_ASSERT(sizeof(qct_escape_dada_sched_stats_t) == 96u,
+                  "qct_escape_dada_sched_stats_t must be 96 bytes");
+QCT_STATIC_ASSERT(offsetof(qct_escape_dada_sched_stats_t, subSameCtx) == 0x40, "sched.subSameCtx");
+
 #ifdef __cplusplus
 }
 #endif

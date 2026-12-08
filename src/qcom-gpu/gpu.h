@@ -57,6 +57,9 @@ typedef struct {
     volatile LONG64 PowerActiveTicks; /* 19.2 MHz busy ticks */
     volatile LONG64 PowerIdleTicks;   /* 19.2 MHz idle ticks */
     volatile LONG   PerfCtrActiveCount; /* Active selected perf counters (skips TTBR0 SRAM clear) */
+    volatile LONG   SubSameCtx;         /* Submits reusing same context & TTBR0 */
+    volatile LONG   SubSwitchedSameProc;/* Submits switching context within same TTBR0 */
+    volatile LONG   SubChangedProc;     /* Submits switching TTBR0 (cross-process) */
 #endif
 } GPU;
 VOID GpuInitialize(GPU *gpu,GPU_SYNCHRONIZE synchronize,PVOID host);

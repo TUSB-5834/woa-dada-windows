@@ -939,9 +939,43 @@ static BOOLEAN PageTableHasExistingValidPte(const DXGK_BUILDPAGINGBUFFER_UPDATEP
     return FALSE;
 }
 
+static BOOLEAN PageTableBreaksContig64k(const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *p) {
+    if (p->Flags.Use64KBPages || p->PageTableLevel != 0 ||
+        p->UpdateMode != DXGK_PAGETABLEUPDATE_CPU_VIRTUAL || !p->PageTableAddress.CpuVirtual ||
+        ((ULONG_PTR)p->PageTableAddress.CpuVirtual & 4095) ||
+        !p->NumPageTableEntries || p->StartIndex >= 512u ||
+        p->NumPageTableEntries > 512u - p->StartIndex) {
+        return FALSE;
+    }
+    const volatile ULONGLONG *table = (const volatile ULONGLONG *)p->PageTableAddress.CpuVirtual;
+    ULONG startSlot = p->StartIndex;
+    ULONG totalSlots = p->NumPageTableEntries;
+    ULONG firstGroup = startSlot & ~15u;
+    ULONG lastGroup = (startSlot + totalSlots - 1u) & ~15u;
+    for (ULONG grp = firstGroup; grp <= lastGroup; grp += 16u) {
+        if (grp < startSlot || grp + 16u > startSlot + totalSlots) {
+            for (ULONG g = grp; g < grp + 16u; g++) {
+                if (g < startSlot || g >= startSlot + totalSlots) {
+                    if (table[g] & 0x0010000000000000ULL) return TRUE;
+                }
+            }
+        }
+    }
+    return FALSE;
+}
+
 static NTSTATUS UpdatePageTable(QCDX_ADAPTER *a, const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *p) {
+    InterlockedIncrement(&a->SchedUpdatePtCnt);
     BOOLEAN replacing = PageTableHasExistingValidPte(p);
-    if (replacing) QcdxWaitGpuIdleForUnmap(a);
+    BOOLEAN breakingContig = PageTableBreaksContig64k(p);
+    if (replacing) InterlockedIncrement(&a->SchedUpdatePtReplaceCnt);
+    /*
+     * Under WDDM 2.x DXGK_PAGETABLEUPDATE_CPU_VIRTUAL, dxgmms2 guarantees all GPU
+     * references to any VA being unmapped/overwritten have retired before invoking
+     * DxgkDdiBuildPagingBuffer(UPDATE_PAGE_TABLE). Only drain GPU if breaking an active
+     * 64KB ARMv8 PTE_CONT group (Break-Before-Make for live sibling 4KB pages).
+     */
+    if (breakingContig) QcdxWaitGpuIdleForUnmap(a);
     QCDX_PROCESS *process = p->hProcess;
     if (process) KeWaitForSingleObject(&process->Lock, Executive, KernelMode, FALSE, NULL);
     NTSTATUS status = UpdatePageTableLocked(a, p);
@@ -951,9 +985,9 @@ static NTSTATUS UpdatePageTable(QCDX_ADAPTER *a, const DXGK_BUILDPAGINGBUFFER_UP
         else if (p->Flags.InitialUpdate || !process->Root) process->Root = physical;
     }
     if (process) KeReleaseMutex(&process->Lock, FALSE);
-    if (NT_SUCCESS(status)) {
-        InterlockedExchange(&a->PendingTlbFlush, 1);
-        if (replacing) (VOID)GpuFlushMappings(&a->Hardware, 0);
+    if (NT_SUCCESS(status) && (replacing || breakingContig)) {
+        InterlockedIncrement(&a->SchedTlbFlushCnt);
+        (VOID)GpuFlushMappings(&a->Hardware, 0);
     }
     return status;
 }
@@ -975,9 +1009,10 @@ NTSTATUS APIENTRY QcdxBuildPagingBuffer(HANDLE adapter, DXGKARG_BUILDPAGINGBUFFE
         NTSTATUS status = UpdatePageTable(a, &p->UpdatePageTable);
         if (!NT_SUCCESS(status)) return status;
     } else if (p->Operation == DXGK_OPERATION_FLUSH_TLB) {
+        InterlockedIncrement(&a->SchedTlbFlushCnt);
         NTSTATUS status = GpuFlushMappings(&a->Hardware, 0);
         if (!NT_SUCCESS(status)) return status;
-        dma->Operation = QcdxDmaFlushTlb;
+        dma->Operation = QcdxDmaNop;
     } else if (p->Operation == DXGK_OPERATION_MAP_APERTURE_SEGMENT) {
         if (p->MapApertureSegment.SegmentId != 2) return STATUS_INVALID_PARAMETER;
         NTSTATUS status = QcdxSharedMap(a, p->MapApertureSegment.OffsetInPages, p->MapApertureSegment.NumberOfPages,

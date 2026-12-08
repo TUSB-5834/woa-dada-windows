@@ -94,7 +94,10 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
         c->ReadOnlyMemorySupported = 1;
         c->NoExecuteMemorySupported = 1;
         c->CacheCoherentMemorySupported = 1;
-        c->PageTableUpdateRequireAddressSpaceIdle = 1;
+        /* Match official qcdxkm8750.sys (0x1400a141c -> 0x407): ARMv8 SMMUv2 supports atomic
+           64-bit PTE updates without draining the address space and never caches invalid PTEs. */
+        c->PageTableUpdateRequireAddressSpaceIdle = 0;
+        c->InvalidTlbEntriesNotCached = 1;
         c->PageTableUpdateMode = DXGK_PAGETABLEUPDATE_CPU_VIRTUAL;
         c->VirtualAddressBitCount = 39;
         c->PageTableLevelCount = 3;

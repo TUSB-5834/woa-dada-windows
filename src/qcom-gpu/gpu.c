@@ -93,6 +93,9 @@ NTSTATUS GpuSubmitRootBatch(GPU *g,const GPU_IB *entries,ULONG count,ULONGLONG r
     BOOLEAN switched=(!g->LastContextValid || cookie!=g->LastContextCookie);
     GPU_U32 contextWords[GPU_PAGETABLE_PREAMBLE_MAX_WORDS];
 #ifdef QCDX_KM_8750
+    if(changed)InterlockedIncrement(&g->SubChangedProc);
+    else if(switched)InterlockedIncrement(&g->SubSwitchedSameProc);
+    else InterlockedIncrement(&g->SubSameCtx);
     ULONG n=changed?GpuBuildPageTablePreambleEx(contextWords,RTL_NUMBER_OF(contextWords),g->Memory.Address,(ULONG)g->Submitted,root,g->PerfCtrActiveCount==0):
         switched?GpuBuildContextPreamble(contextWords,RTL_NUMBER_OF(contextWords),g->Memory.Address,(ULONG)g->Submitted):0;
 #else

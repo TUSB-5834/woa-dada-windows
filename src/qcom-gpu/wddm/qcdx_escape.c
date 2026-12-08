@@ -8,6 +8,7 @@ static BOOLEAN QcdxIsEscapeSupported(uint32_t escapeCode) {
     case QCT_ESCAPE_DADA_DUMP_TRACE:
     case QCT_ESCAPE_DADA_DPU_INFO:
     case QCT_ESCAPE_DADA_THERMAL_INFO:
+    case QCT_ESCAPE_DADA_SCHED_STATS:
     case QCT_ESCAPE_GFX_NULL_0:
     case QCT_ESCAPE_GFX_NULL_1:
     case QCT_ESCAPE_PERFCOUNTER_SELECT:
@@ -116,6 +117,21 @@ static NTSTATUS QcdxHandleMiniportEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size,
         t->clxStatus = (uint32_t)a->Hardware.ClxStatus;
         t->perfIndex = (uint32_t)a->Hardware.PerfIndex;
         t->perfCount = (uint32_t)a->Hardware.PerfCount;
+        hdr->status = 0u;
+        return STATUS_SUCCESS;
+    }
+
+    case QCT_ESCAPE_DADA_SCHED_STATS: {
+        if (size < sizeof(qct_escape_dada_sched_stats_t)) return STATUS_SUCCESS;
+        qct_escape_dada_sched_stats_t *s = (qct_escape_dada_sched_stats_t *)buf;
+        s->subSameCtx = (uint32_t)InterlockedCompareExchange(&a->Hardware.SubSameCtx, 0, 0);
+        s->subSwitchedSameProc = (uint32_t)InterlockedCompareExchange(&a->Hardware.SubSwitchedSameProc, 0, 0);
+        s->subChangedProc = (uint32_t)InterlockedCompareExchange(&a->Hardware.SubChangedProc, 0, 0);
+        s->unmapDrainCnt = (uint32_t)InterlockedCompareExchange(&a->SchedUnmapDrainCnt, 0, 0);
+        s->tlbFlushCnt = (uint32_t)InterlockedCompareExchange(&a->SchedTlbFlushCnt, 0, 0);
+        s->cpuBarrierStallCnt = (uint32_t)InterlockedCompareExchange(&a->SchedCpuBarrierStallCnt, 0, 0);
+        s->updatePtCnt = (uint32_t)InterlockedCompareExchange(&a->SchedUpdatePtCnt, 0, 0);
+        s->updatePtReplaceCnt = (uint32_t)InterlockedCompareExchange(&a->SchedUpdatePtReplaceCnt, 0, 0);
         hdr->status = 0u;
         return STATUS_SUCCESS;
     }
