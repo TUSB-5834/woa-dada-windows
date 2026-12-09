@@ -1,5 +1,5 @@
 #pragma once
-#define DXGKDDI_INTERFACE_VERSION 0xE003
+#define DXGKDDI_INTERFACE_VERSION 0x11007
 #include "../gpu.h"
 #include <dispmprt.h>
 #include <ntstrsafe.h>
@@ -34,8 +34,8 @@ typedef struct QCDX_SHARED_BLOCK QCDX_SHARED_BLOCK;
 typedef struct {
     PEPROCESS Owner;
     ULONGLONG Root;
-    ULONGLONG KernelMappedRoot;
-    LONG KernelMappedGen;
+    volatile ULONGLONG KernelMappedRoot;
+    volatile LONG KernelMappedGen;
     KMUTEX Lock;
     BOOLEAN Reserved;
     BOOLEAN System;
@@ -140,34 +140,46 @@ typedef enum {
 typedef struct {
     ULONG Operation;
     ULONG Bytes;
-    ULONG Value;
-    ULONG IbCount;
-    BOOLEAN FlushTlb;
-    BOOLEAN HasTimestampVa;
-    BOOLEAN SrcSharedMap;
-    BOOLEAN DstSharedMap;
+    QCDX_CONTEXT *Context;
     PVOID Source;
     PVOID Destination;
     PMDL SourceMdl;
     PMDL DestinationMdl;
-    ULONGLONG SrcShared;
-    ULONGLONG DstShared;
-    SIZE_T SrcBytes;
-    SIZE_T DstBytes;
-    ULONG SrcPitch;
-    ULONG DstPitch;
-    ULONG SrcOffset;
-    ULONG DstOffset;
-    ULONG PresentCount;
-    ULONG PresentWidth;
-    ULONG PresentHeight;
-    ULONGLONG MonitoredFenceValue;
-    ULONGLONG RootPhysical;
-    ULONGLONG TimestampGpuVa;
-    QCDX_CONTEXT *Context;
-    GPU_IB Ibs[QCDX_MAX_IBS];
-    RECT PresentRects[32];
+    union {
+        struct {
+            ULONGLONG RootPhysical;
+            ULONGLONG TimestampGpuVa;
+            GPU_IB Ibs[QCDX_MAX_IBS];
+            ULONG IbCount;
+            BOOLEAN FlushTlb;
+            BOOLEAN HasTimestampVa;
+            UCHAR ReservedVirt[2];
+        };
+        struct {
+            ULONGLONG MonitoredFenceValue;
+            ULONG Value;
+            ULONG ReservedCpu;
+        };
+        struct {
+            ULONGLONG SrcShared;
+            ULONGLONG DstShared;
+            SIZE_T SrcBytes;
+            SIZE_T DstBytes;
+            ULONG SrcPitch;
+            ULONG DstPitch;
+            ULONG SrcOffset;
+            ULONG DstOffset;
+            ULONG PresentCount;
+            ULONG PresentWidth;
+            ULONG PresentHeight;
+            BOOLEAN SrcSharedMap;
+            BOOLEAN DstSharedMap;
+            UCHAR ReservedPresent[2];
+            RECT PresentRects[32];
+        };
+    };
 } QCDX_DMA;
+C_ASSERT(sizeof(QCDX_DMA) <= QCDX_DMA_BYTES);
 
 typedef struct {
     LIST_ENTRY Entry;
@@ -195,6 +207,7 @@ struct QCDX_ADAPTER {
     BOOLEAN EnableUnifiedDisplay;
     ULONG EnableDpuDirectScanout;
     BOOLEAN EnableDpuUbwc;
+    BOOLEAN EnableDirectSubmit;
     NTSTATUS DpuInitStatus;
     PVOID Dpu;
     ULONG GopResourceLength;

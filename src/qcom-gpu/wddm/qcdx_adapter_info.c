@@ -60,26 +60,36 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
         c->HighestAcceptableAddress.QuadPart = 0xFFFFFFFFFFFULL;
         c->MemoryManagementCaps.VirtualAddressingSupported = 1;
         c->MemoryManagementCaps.GpuMmuSupported = 1;
+        c->MemoryManagementCaps.CrossAdapterResource = 1;
+        c->MemoryManagementCaps.CrossAdapterResourceTexture = 1;
         /* WDDM 2.0+ ADAPTER_RENDER::CreateRenderCore requires FlipOnVSyncMmIo even in Render-Only mode */
-        c->MemoryManagementCaps.NonCpuVisiblePrimary = 1;
+        c->MemoryManagementCaps.NonCpuVisiblePrimary = 0;
+        c->MemoryManagementCaps.SectionBackedPrimary = 1;
         c->FlipCaps.FlipOnVSyncMmIo = 1;
         if (a->DisplayActive) {
+            c->FlipCaps.FlipOnVSyncWithNoWait = 1;
+            c->FlipCaps.FlipOnVSyncMmIo = 1;
             c->FlipCaps.FlipInterval = 1;
             c->FlipCaps.FlipImmediateMmIo = 1;
             c->FlipCaps.FlipIndependent = 1;
             c->MaxQueuedFlipOnVSync = 1;
+            c->MaxHwQueuedFlips = 0;
             c->SupportSmoothRotation = TRUE;
         }
         c->MaxAllocationListSlotId = 127;
         c->SchedulingCaps.MultiEngineAware = 1;
         c->SchedulingCaps.PreemptionAware = 1;
         c->SchedulingCaps.CancelCommandAware = 1;
+        c->SchedulingCaps.VSyncPowerSaveAware = 0;
+        c->SchedulingCaps.NativeGpuFence = 0;
         c->GpuEngineTopology.NbAsymetricProcessingNodes = QCDX_NODE_COUNT;
-        c->WDDMVersion = DXGKDDI_WDDMv2_9;
+        c->WDDMVersion = DXGKDDI_WDDMv3_2;
         c->PreemptionCaps.GraphicsPreemptionGranularity = D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
         c->PreemptionCaps.ComputePreemptionGranularity = D3DKMDT_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY;
         c->SupportNonVGA = TRUE;
         c->SupportPerEngineTDR = TRUE;
+        c->SupportDirectFlip = FALSE;
+        c->MiscCaps.IndependentVidPnVSyncControl = a->DisplayActive ? 1 : 0;
         return STATUS_SUCCESS;
     }
 
@@ -123,7 +133,21 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
         if (q->OutputDataSize < sizeof(DXGK_WDDMDEVICECAPS)) return STATUS_BUFFER_TOO_SMALL;
         DXGK_WDDMDEVICECAPS *c = q->pOutputData;
         RtlZeroMemory(c, sizeof(*c));
-        c->WDDMVersion = DXGKDDI_WDDMv2_9;
+        c->WDDMVersion = DXGKDDI_WDDMv3_2;
+        return STATUS_SUCCESS;
+    }
+
+    if (q->Type == DXGKQAITYPE_NATIVE_FENCE_CAPS) {
+        if (q->OutputDataSize < sizeof(DXGK_NATIVE_FENCE_CAPS)) return STATUS_BUFFER_TOO_SMALL;
+        DXGK_NATIVE_FENCE_CAPS *c = q->pOutputData;
+        RtlZeroMemory(c, sizeof(*c));
+        return STATUS_SUCCESS;
+    }
+
+    if (q->Type == DXGKQAITYPE_DIRTYBITTRACKINGCAPS) {
+        if (q->OutputDataSize < sizeof(DXGK_DIRTY_BIT_TRACKING_CAPS)) return STATUS_BUFFER_TOO_SMALL;
+        DXGK_DIRTY_BIT_TRACKING_CAPS *c = q->pOutputData;
+        RtlZeroMemory(c, sizeof(*c));
         return STATUS_SUCCESS;
     }
 
@@ -208,6 +232,7 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
         DXGK_SEGMENTDESCRIPTOR4 *aperture = (PVOID)((PUCHAR)s->pSegmentDescriptor + s->SegmentDescriptorStride);
         RtlZeroMemory(aperture, sizeof(*aperture));
         aperture->Flags.Aperture = 1;
+        aperture->Flags.CpuVisible = 1;
         aperture->Flags.CacheCoherent = 1;
         aperture->BaseAddress.QuadPart = QCDX_SHARED_ADDRESS;
         aperture->Size = a->Memory.Shared.Bytes;
@@ -358,7 +383,7 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
                           QCT_ADAPTER_FEATURE_BIT15 |
                           QCT_ADAPTER_FEATURE_BIT17 |
                           QCT_ADAPTER_FEATURE_BIT18;
-        p->wddmVersion = 290u;
+        p->wddmVersion = 320u;
         p->extraFlags = 0u;
 
         if (a->RegistryPathAnsi[0]) {

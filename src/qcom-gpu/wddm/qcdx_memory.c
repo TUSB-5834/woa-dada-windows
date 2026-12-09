@@ -619,17 +619,17 @@ NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION 
 
         /*
          * Match official qcdxkm8480.sys DxKmDdiCreateAllocation FlagsWddm2 semantics:
-         *   - CpuVisible = 1 by default unless allocFlags bit 9 (non-CPU-visible) is set.
+         *   - Non-primary allocations (Segment 2 Aperture) have CpuVisible = 1 unless allocFlags bit 9 is set.
          *   - Cached = 1 when !(allocFlags & 1) and (allocFlags & 0x80) (libgsluser cache bit).
-         *   - AccessedPhysically = 1 only for non-GPUVA allocations (NOT NonCpuVisible primaries).
+         *   - AccessedPhysically = 1 for non-GPUVA allocations and Segment 1 primaries.
          *   - HardwareProtected (allocFlags bit 14) clears CpuVisible & Cached.
          */
         info->FlagsWddm2.Value &= ~0x0007C3FFu;
-        info->FlagsWddm2.CpuVisible = ((req.allocFlags & (1u << 9)) == 0u) ? 1 : 0;
+        info->FlagsWddm2.CpuVisible = (!isPrimary && (req.allocFlags & (1u << 9)) == 0u) ? 1 : 0;
         if (req.allocFlags & (1u << 1)) info->FlagsWddm2.Overlay = 1;
         if (req.allocFlags & (1u << 5)) info->FlagsWddm2.Capture = 1;
         if (req.flags0 & (1u << 3)) info->FlagsWddm2.HistoryBuffer = 1;
-        if (!isGpuVaAlloc && !(isPrimary && !info->FlagsWddm2.CpuVisible)) {
+        if (!isGpuVaAlloc && !isPrimary) {
             info->FlagsWddm2.AccessedPhysically = 1;
         }
         if (!isPrimary && (req.allocFlags & 1u) == 0u && (req.allocFlags & (1u << 7)) != 0u &&
@@ -642,20 +642,20 @@ NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION 
             info->FlagsWddm2.HardwareProtected = 1;
         }
 
+        BOOLEAN primaryCpuVisible = FALSE;
         if (isPrimary) {
+            /*
+             * WDDM 3.0+ dxgmms2!VIDMM_GLOBAL::CreateOneAllocation rejects CpuVisible == 1
+             * unless SupportedWriteSegmentSet contains an Aperture or ReservedSysMem segment.
+             * Keep non-shared, non-bit9 primaries CpuVisible = 1 while including Segment 2
+             * (CpuVisible Aperture) in SupportedRead/WriteSegmentSet (3), and keep Shared
+             * (allocFlags bit 4) / bit 9 primaries CpuVisible = 0.
+             */
+            primaryCpuVisible = ((req.allocFlags & ((1u << 9) | (1u << 4))) == 0u) ? TRUE : FALSE;
             info->FlagsWddm2.AccessedPhysically = 1;
             info->FlagsWddm2.ExplicitResidencyNotification = 1;
-            if ((req.allocFlags & (1u << 9)) != 0u ||
-                (req.allocFlags & (1u << 4)) != 0u) {
-                /*
-                 * Match official qcdxkm8480.sys & WDDM 2.x dxgmms2 invariant:
-                 * "Shared allocations in a memory segment cannot be CPU visible".
-                 */
-                info->FlagsWddm2.CpuVisible = 0;
-                info->FlagsWddm2.Cached = 0;
-            } else {
-                info->FlagsWddm2.CpuVisible = 1;
-            }
+            info->FlagsWddm2.CpuVisible = primaryCpuVisible ? 1 : 0;
+            info->FlagsWddm2.Cached = 0;
         }
 
         /*
@@ -665,8 +665,14 @@ NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION 
         allocation->SegmentId = isPrimary ? 1u : 2u;
         info->PreferredSegment.Value = 0;
         info->PreferredSegment.SegmentId0 = isPrimary ? 1 : 2;
-        info->SupportedReadSegmentSet = isPrimary ? 1 : 2;
-        info->SupportedWriteSegmentSet = isPrimary ? 1 : 2;
+        if (isPrimary && primaryCpuVisible) {
+            info->PreferredSegment.SegmentId1 = 2;
+            info->SupportedReadSegmentSet = 3;
+            info->SupportedWriteSegmentSet = 3;
+        } else {
+            info->SupportedReadSegmentSet = isPrimary ? 1 : 2;
+            info->SupportedWriteSegmentSet = isPrimary ? 1 : 2;
+        }
         info->EvictionSegmentSet = 0;
         if (isPrimary) {
             InterlockedIncrement(&a->Seg1AllocCount);

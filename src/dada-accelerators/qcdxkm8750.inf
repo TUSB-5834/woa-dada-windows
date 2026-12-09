@@ -83,6 +83,8 @@ HKR,Parameters,EnableDpuUbwc,0x00010003,0
 HKR,Parameters,EnableLtpoIdle,0x00010003,1
 HKR,Parameters,LtpoIdleHz,0x00010003,10
 HKR,Parameters,LtpoIdleDelayMs,0x00010003,1500
+; 1 = Enable DISPATCH_LEVEL direct GPU ring submission in QcdxSubmitCommandVirtual when kernel mappings and TLB are clean.
+HKR,Parameters,EnableDirectSubmit,0x00010003,1
 
 [DestinationDirs]
 DriverFiles=13

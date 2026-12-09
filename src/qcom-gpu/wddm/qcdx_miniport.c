@@ -613,6 +613,7 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     ULONG enableDpuUbwc = 0;
     (VOID)QcdxReadServiceDwordParam(L"EnableDpuUbwc", &enableDpuUbwc);
     a->EnableDpuUbwc = (enableDpuUbwc != 0) && (a->ChipIdOverride == QCT_CHIP_ID_ADRENO_830);
+    a->EnableDirectSubmit = TRUE;
     a->DpuInitStatus = STATUS_NOT_SUPPORTED;
     ULONG kgslRegFix = 0;
     if (QcdxReadServiceDwordParam(L"KgslRegFix", &kgslRegFix)) {
@@ -901,6 +902,31 @@ static NTSTATUS StartDevice(PVOID context, PDXGK_START_INFO start, PDXGKRNL_INTE
         (VOID)QcdxDpuInitialize(a);
     }
     if (NT_SUCCESS(status)) {
+        ULONG directSubmit = 1u;
+        (VOID)QcdxReadServiceDwordParam(L"EnableDirectSubmit", &directSubmit);
+        a->EnableDirectSubmit = (directSubmit != 0u);
+
+        if (dxgk->Size >= FIELD_OFFSET(DXGKRNL_INTERFACE, DxgkCbQueryFeatureSupport) + sizeof(PVOID) &&
+            dxgk->DxgkCbQueryFeatureSupport) {
+            DXGKARGCB_QUERYFEATURESUPPORT hwsch = {0};
+            hwsch.DeviceHandle = dxgk->DeviceHandle;
+            hwsch.FeatureId = DXGK_FEATURE_HWSCH;
+            hwsch.DriverSupportState = DXGK_FEATURE_SUPPORT_ALWAYS_OFF;
+            NTSTATUS hwschSt = dxgk->DxgkCbQueryFeatureSupport(&hwsch);
+
+            DXGKARGCB_QUERYFEATURESUPPORT nfence = {0};
+            nfence.DeviceHandle = dxgk->DeviceHandle;
+            nfence.FeatureId = DXGK_FEATURE_NATIVE_FENCE;
+            nfence.DriverSupportState = DXGK_FEATURE_SUPPORT_ALWAYS_OFF;
+            NTSTATUS nfenceSt = dxgk->DxgkCbQueryFeatureSupport(&nfence);
+
+            QcdxTraceRecord(a, QCT_TRACE_START_DEVICE, 0xFEAu,
+                            (hwsch.Enabled ? 1u : 0u) |
+                            (nfence.Enabled ? 2u : 0u) |
+                            (a->EnableDirectSubmit ? 4u : 0u),
+                            (uint32_t)hwschSt, nfenceSt);
+        }
+
         QcdxEnsureUmdRegistryDefaults(a, QcdxDpuUbwcActive(a));
         if (a->ChipIdOverride == QCT_CHIP_ID_ADRENO_830) {
             QcdxRegisterWow64RegRedirect();
@@ -1091,6 +1117,13 @@ static VOID UnloadDriver(VOID) {
 }
 
 static NTSTATUS QueryInterface(PVOID context, PQUERY_INTERFACE query) {
+    /* {94BB3993-C6C3-4DA7-8949-A1138232E759} GUID_DEVINTERFACE_DXGK_FEATURE_INTERFACE */
+    static const GUID kDxgkFeatureInterfaceGuid =
+        {0x94bb3993u, 0xc6c3u, 0x4da7u, {0x89u, 0x49u, 0xa1u, 0x13u, 0x82u, 0x32u, 0xe7u, 0x59u}};
+    if (query && query->InterfaceType &&
+        RtlEqualMemory(query->InterfaceType, &kDxgkFeatureInterfaceGuid, sizeof(kDxgkFeatureInterfaceGuid))) {
+        return STATUS_NOT_SUPPORTED;
+    }
     return QcdxBrightnessInterface(context, query);
 }
 
@@ -1160,16 +1193,18 @@ typedef struct {
     ULONG Reserved;
 } QCDX_TDR_DBG_HEADER;
 
-static NTSTATUS APIENTRY CollectDbgInfo(HANDLE adapter, const DXGKARG_COLLECTDBGINFO *p) {
-    QCDX_ADAPTER *a = adapter;
+static NTSTATUS QcdxPopulateDbgInfo(QCDX_ADAPTER *a, UINT reason, PVOID buffer, SIZE_T bufferSize) {
     const SIZE_T minHdr = FIELD_OFFSET(QCDX_TDR_DBG_HEADER, LastIbDwords);
-    if (!a || !p || !p->pBuffer || p->BufferSize < minHdr) {
+    if (!a || !buffer) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (bufferSize < minHdr) {
         return STATUS_BUFFER_TOO_SMALL;
     }
-    RtlZeroMemory(p->pBuffer, p->BufferSize);
-    QCDX_TDR_DBG_HEADER *hdr = (QCDX_TDR_DBG_HEADER *)p->pBuffer;
+    RtlZeroMemory(buffer, bufferSize);
+    QCDX_TDR_DBG_HEADER *hdr = (QCDX_TDR_DBG_HEADER *)buffer;
     RtlCopyMemory(hdr->Magic, "QCDXDBG6", 8);
-    hdr->Reason = p->Reason;
+    hdr->Reason = reason;
     hdr->Failed = (ULONG)a->Failed;
     hdr->LastUserFaultStatus = (ULONG)a->LastUserFaultStatus;
     hdr->LastFaultFsr = a->LastFaultFsr;
@@ -1254,14 +1289,14 @@ static NTSTATUS APIENTRY CollectDbgInfo(HANDLE adapter, const DXGKARG_COLLECTDBG
     hdr->LastIbRoot = a->LastIbRoot;
     hdr->LastIbWords = a->LastIbWords;
     hdr->LastIbCount = a->LastIbCount;
-    if (p->BufferSize >= sizeof(QCDX_TDR_DBG_HEADER)) {
+    if (bufferSize >= sizeof(QCDX_TDR_DBG_HEADER)) {
         RtlCopyMemory(hdr->LastIbDwords, a->LastIbDwords, sizeof(hdr->LastIbDwords));
         hdr->LastIb2Va = a->LastIb2Va;
         hdr->LastIb2Words = a->LastIb2Words;
         hdr->LastIb2Copied = a->LastIb2Copied;
         RtlCopyMemory(hdr->LastIb2Dwords, a->LastIb2Dwords, sizeof(hdr->LastIb2Dwords));
 
-        SIZE_T avail = p->BufferSize - sizeof(QCDX_TDR_DBG_HEADER);
+        SIZE_T avail = bufferSize - sizeof(QCDX_TDR_DBG_HEADER);
         ULONG maxEntries = (ULONG)(avail / sizeof(qct_dada_trace_entry_t));
         ULONG total = (ULONG)a->TraceSeq;
         ULONG count = min(total, min(maxEntries, (ULONG)QCT_DADA_TRACE_CAPACITY));
@@ -1272,10 +1307,39 @@ static NTSTATUS APIENTRY CollectDbgInfo(HANDLE adapter, const DXGKARG_COLLECTDBG
             dst[i] = a->TraceRing[(start + i) % QCT_DADA_TRACE_CAPACITY];
         }
     }
-    if (p->pExtension) {
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY CollectDbgInfo(HANDLE adapter, const DXGKARG_COLLECTDBGINFO *p) {
+    QCDX_ADAPTER *a = adapter;
+    const SIZE_T minHdr = FIELD_OFFSET(QCDX_TDR_DBG_HEADER, LastIbDwords);
+    if (!a || !p || !p->pBuffer) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (p->BufferSize < minHdr) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    NTSTATUS status = QcdxPopulateDbgInfo(a, p->Reason, p->pBuffer, p->BufferSize);
+    if (NT_SUCCESS(status) && p->pExtension) {
         p->pExtension->BucketingKey = a->LastFaultFsr ? a->LastFaultFsr : (ULONG)a->Failed;
     }
-    return STATUS_SUCCESS;
+    return status;
+}
+
+static NTSTATUS APIENTRY CollectDbgInfo2(HANDLE adapter, DXGKARG_COLLECTDBGINFO2 *p) {
+    QCDX_ADAPTER *a = adapter;
+    const SIZE_T minHdr = FIELD_OFFSET(QCDX_TDR_DBG_HEADER, LastIbDwords);
+    if (!a || !p || !p->pBuffer) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (p->BufferSize < minHdr) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    NTSTATUS status = QcdxPopulateDbgInfo(a, p->Reason, p->pBuffer, p->BufferSize);
+    if (NT_SUCCESS(status) && p->pExtension) {
+        p->pExtension->BucketingKey = a->LastFaultFsr ? a->LastFaultFsr : (ULONG)a->Failed;
+    }
+    return status;
 }
 
 static NTSTATUS APIENTRY StopCapture(HANDLE adapter, const DXGKARG_STOPCAPTURE *p) {
@@ -1446,7 +1510,8 @@ static VOID APIENTRY SetRootPageTable(HANDLE adapter, const DXGKARG_SETROOTPAGET
         LONG curGen = InterlockedCompareExchange(&a->KernelMapGen, 0, 0);
         if (curGen) {
             process->KernelMappedRoot = physical;
-            process->KernelMappedGen = curGen;
+            KeMemoryBarrier();
+            InterlockedExchange(&process->KernelMappedGen, curGen);
         }
         InterlockedExchange64((volatile LONG64 *)&process->Root, (LONG64)physical);
     }
@@ -1722,12 +1787,15 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT object, PUNICODE_STRING path) {
         DRIVER_INITIALIZATION_DATA Fields;
         UCHAR Storage[0x680];
     } registration;
-    C_ASSERT(DXGKDDI_INTERFACE_VERSION == 0xE003);
+    C_ASSERT(DXGKDDI_INTERFACE_VERSION == DXGKDDI_INTERFACE_VERSION_WDDM3_2);
+    C_ASSERT(DXGKDDI_INTERFACE_VERSION == 0x11007);
+    C_ASSERT(sizeof(DRIVER_INITIALIZATION_DATA) <= 0x680);
+    C_ASSERT(FIELD_OFFSET(DRIVER_INITIALIZATION_DATA, DxgkDdiCollectDbgInfo2) == 0x5F0);
     C_ASSERT(sizeof(registration) >= 0x680);
 
     RtlZeroMemory(&registration, sizeof(registration));
     PDRIVER_INITIALIZATION_DATA d = &registration.Fields;
-    d->Version = DXGKDDI_INTERFACE_VERSION;
+    d->Version = DXGKDDI_INTERFACE_VERSION_WDDM3_2;
     d->DxgkDdiAddDevice = AddDevice;
     d->DxgkDdiStartDevice = StartDevice;
     d->DxgkDdiStopDevice = StopDevice;
@@ -1743,6 +1811,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT object, PUNICODE_STRING path) {
     d->DxgkDdiUnload = UnloadDriver;
     d->DxgkDdiQueryInterface = QueryInterface;
     d->DxgkDdiCollectDbgInfo = CollectDbgInfo;
+    d->DxgkDdiCollectDbgInfo2 = CollectDbgInfo2;
     d->DxgkDdiStopCapture = StopCapture;
     d->DxgkDdiSetStablePowerState = SetStablePowerState;
     d->DxgkDdiCalibrateGpuClock = CalibrateGpuClock;

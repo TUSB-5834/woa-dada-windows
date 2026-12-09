@@ -531,12 +531,13 @@ VOID QcdxWorker(PVOID context) {
                 QCDX_PROCESS *proc = job->Dma.Context ? job->Dma.Context->AddressSpace : NULL;
                 LONG curMapGen = InterlockedCompareExchange(&a->KernelMapGen, 0, 0);
                 NTSTATUS issued = STATUS_SUCCESS;
-                if (!proc || proc->KernelMappedRoot != job->Dma.RootPhysical ||
-                    proc->KernelMappedGen != curMapGen) {
+                if (!proc || !curMapGen || proc->KernelMappedRoot != job->Dma.RootPhysical ||
+                    InterlockedCompareExchange(&proc->KernelMappedGen, 0, 0) != curMapGen) {
                     issued = QcdxCopyKernelMappings(a, job->Dma.RootPhysical);
                     if (NT_SUCCESS(issued) && proc) {
                         proc->KernelMappedRoot = job->Dma.RootPhysical;
-                        proc->KernelMappedGen = curMapGen;
+                        KeMemoryBarrier();
+                        InterlockedExchange(&proc->KernelMappedGen, curMapGen);
                     }
                 }
                 if (NT_SUCCESS(issued) &&
@@ -850,6 +851,56 @@ NTSTATUS APIENTRY QcdxSubmitCommandVirtual(HANDLE adapter, const DXGKARG_SUBMITC
         goto user_fail;
     }
     dma.Context = c;
+
+    if (a->EnableDirectSubmit && !p->Flags.Paging && !p->Flags.NullRendering &&
+        dma.Operation == QcdxDmaVirtualIbs && dma.IbCount > 0 &&
+        !InterlockedCompareExchange(&a->Stopping, 0, 0) &&
+        !InterlockedCompareExchange(&a->Failed, 0, 0) &&
+        !InterlockedCompareExchange(&a->PreemptPending, 0, 0) &&
+        !dma.FlushTlb && InterlockedCompareExchange(&a->PendingTlbFlush, 0, 0) == 0) {
+        QCDX_PROCESS *proc = c->AddressSpace;
+        LONG curMapGen = InterlockedCompareExchange(&a->KernelMapGen, 0, 0);
+        LONG procMapGen = proc ? InterlockedCompareExchange(&proc->KernelMappedGen, 0, 0) : 0;
+        KeMemoryBarrier();
+        if (proc && curMapGen && procMapGen == curMapGen && proc->KernelMappedRoot == root) {
+            KIRQL old;
+            KeAcquireSpinLock(&a->QueueLock, &old);
+            if (!a->Stopping && !a->Failed && !a->PreemptPending &&
+                InterlockedCompareExchange(&a->PendingTlbFlush, 0, 0) == 0 &&
+                IsListEmpty(&a->Pending) &&
+                !InterlockedCompareExchange(&a->WorkerBusy, 0, 0) &&
+                (a->IrqWrite - a->IrqRead < RTL_NUMBER_OF(a->IrqRecords)) &&
+                !IsListEmpty(&a->Free)) {
+                PLIST_ENTRY entry = RemoveHeadList(&a->Free);
+                QCDX_JOB *job = CONTAINING_RECORD(entry, QCDX_JOB, Entry);
+                job->Dynamic = FALSE;
+                job->HardwareFence = 0;
+                job->Fence = p->SubmissionFenceId;
+                job->Node = node;
+                job->IrqTicket = 0;
+                job->HasIrqTicket = FALSE;
+                job->Dma = dma;
+
+                a->LastIbVa = job->Dma.Ibs[0].Address;
+                a->LastIbRoot = job->Dma.RootPhysical;
+                a->LastIbWords = job->Dma.Ibs[0].Words;
+                a->LastIbCount = job->Dma.IbCount;
+
+                NTSTATUS issued = IssueHardwareJob(a, job);
+                if (NT_SUCCESS(issued)) {
+                    InsertTailList(&a->Inflight, &job->Entry);
+                    KeReleaseSpinLock(&a->QueueLock, old);
+                    InterlockedIncrement(&a->TraceSubmitCount);
+                    QcdxTraceRecord(a, QCT_TRACE_SUBMIT_VIRT,
+                                    ((node & 0xFFu) << 24) | (dma.IbCount & 0xFFFFu),
+                                    (uint32_t)dma.Ibs[0].Address, dma.Ibs[0].Words, STATUS_SUCCESS);
+                    return STATUS_SUCCESS;
+                }
+                InsertHeadList(&a->Free, &job->Entry);
+            }
+            KeReleaseSpinLock(&a->QueueLock, old);
+        }
+    }
 
     status = EnqueueJob(a, node, p->SubmissionFenceId, &dma);
     if (NT_SUCCESS(status)) {

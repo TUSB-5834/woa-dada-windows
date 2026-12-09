@@ -913,9 +913,16 @@ NTSTATUS APIENTRY QcdxUpdateMonitorLinkInfo(HANDLE adapter, DXGKARG_UPDATEMONITO
     return STATUS_SUCCESS;
 }
 
+static BOOLEAN QcdxIsCrtcVsyncInterrupt(DXGK_INTERRUPT_TYPE type) {
+    return type == DXGK_INTERRUPT_CRTC_VSYNC ||
+           type == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY ||
+           type == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2 ||
+           type == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY3;
+}
+
 NTSTATUS APIENTRY QcdxControlInterrupt(HANDLE adapter, const DXGK_INTERRUPT_TYPE type, BOOLEAN enable) {
     QCDX_ADAPTER *a = adapter;
-    if (type == DXGK_INTERRUPT_CRTC_VSYNC || type == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY) {
+    if (QcdxIsCrtcVsyncInterrupt(type)) {
         if (a && a->DisplayActive) {
             InterlockedExchange(&a->VsyncEnabled, enable ? 1 : 0);
             QcdxDpuEnableVsync(a, enable);
@@ -925,6 +932,27 @@ NTSTATUS APIENTRY QcdxControlInterrupt(HANDLE adapter, const DXGK_INTERRUPT_TYPE
         return STATUS_SUCCESS;
     }
     return STATUS_NOT_IMPLEMENTED;
+}
+
+static NTSTATUS APIENTRY ControlInterrupt2(HANDLE adapter, const DXGKARG_CONTROLINTERRUPT2 interruptControl) {
+    return QcdxControlInterrupt(adapter,
+                                interruptControl.InterruptType,
+                                interruptControl.InterruptState == DXGK_INTERRUPT_ENABLE);
+}
+
+static NTSTATUS APIENTRY ControlInterrupt3(HANDLE adapter, const DXGKARG_CONTROLINTERRUPT3 *p) {
+    QCDX_ADAPTER *a = adapter;
+    if (!a || !p) return STATUS_INVALID_PARAMETER;
+    if (p->VidPnSourceId) return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE;
+    if (!QcdxIsCrtcVsyncInterrupt(p->InterruptType)) return STATUS_NOT_IMPLEMENTED;
+    BOOLEAN enable = (p->InterruptState == DXGK_INTERRUPT_ENABLE) ? TRUE : FALSE;
+    if (a->DisplayActive) {
+        InterlockedExchange(&a->VsyncEnabled, enable ? 1 : 0);
+        QcdxDpuEnableVsync(a, enable);
+        QcdxWakeVsync(a);
+        if (enable) QcdxWakeDisplay(a);
+    }
+    return STATUS_SUCCESS;
 }
 
 BOOLEAN QcdxNotifyVsync(PVOID context) {
@@ -1275,11 +1303,15 @@ static NTSTATUS SourceModes(QCDX_ADAPTER *a, D3DKMDT_HVIDPN h, const DXGK_VIDPN_
 static NTSTATUS QcdxVidPnInterface(QCDX_ADAPTER *a, D3DKMDT_HVIDPN h,
                                    const DXGK_VIDPN_INTERFACE **v, BOOLEAN *isV2) {
     /*
-     * Stay on DXGK_VIDPN_INTERFACE_VERSION_V1 (same as verified .74 and dada-display/dod/modes.c):
-     * qcdx_display does not register DxgkDdiSetTimingsFromVidPn, and V1 leaves the factory
-     * MinimumVSyncFreq sentinel untouched via DadaInitializeTargetModeV1.
+     * Try DXGK_VIDPN_INTERFACE_VERSION_V2 first (paired with DxgkDdiSetTimingsFromVidPn
+     * and dada_adreno display.c) and fall back to V1 if the OS supplies a V1 VidPN.
      */
     if (isV2) *isV2 = FALSE;
+    NTSTATUS v2 = a->Dxgk.DxgkCbQueryVidPnInterface(h, DXGK_VIDPN_INTERFACE_VERSION_V2, v);
+    if (NT_SUCCESS(v2)) {
+        if (isV2) *isV2 = TRUE;
+        return v2;
+    }
     return a->Dxgk.DxgkCbQueryVidPnInterface(h, DXGK_VIDPN_INTERFACE_VERSION_V1, v);
 }
 
@@ -1312,6 +1344,7 @@ static NTSTATUS TargetModes(QCDX_ADAPTER *a, D3DKMDT_HVIDPN h, const DXGK_VIDPN_
                                        ? D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED;
         /* Preserve factory-initialized MinimumVSyncFreq tail on V1 VidPnInterface (avoids 0x113/7). */
         DadaInitializeTargetModeV1(m, QcdxDisplaySignalForRate(a, QcdxSupportedRates[n]), pref);
+        m->WireFormatAndPreference.Rgb = 0x07u; /* 6/8/10 bpc */
         if (isV2) {
             m->MinimumVSyncFreq.Numerator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
             m->MinimumVSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
@@ -1401,18 +1434,24 @@ static NTSTATUS APIENTRY EnumVidPnCofuncModality(HANDLE adapter, const DXGKARG_E
     return status;
 }
 
-static NTSTATUS APIENTRY CommitVidPn(HANDLE adapter, const DXGKARG_COMMITVIDPN *p) {
-    QCDX_ADAPTER *a = adapter;
-    if (p->AffectedVidPnSourceId && p->AffectedVidPnSourceId != D3DDDI_ID_ALL) {
-        return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE;
+static volatile LONG64 QcdxTimingChangeSeq = 0;
+
+static NTSTATUS QcdxApplyFunctionalVidPn(QCDX_ADAPTER *a, D3DKMDT_HVIDPN hFunctionalVidPn, BOOLEAN active) {
+    if (!a || !hFunctionalVidPn) {
+        if (a) {
+            a->Visible = FALSE;
+            a->ScanoutPitch = 0;
+            InterlockedExchange(&a->FlipPending, 0);
+        }
+        return STATUS_SUCCESS;
     }
     const DXGK_VIDPN_INTERFACE *v;
     BOOLEAN isV2 = FALSE;
-    NTSTATUS status = QcdxVidPnInterface(a, p->hFunctionalVidPn, &v, &isV2);
+    NTSTATUS status = QcdxVidPnInterface(a, hFunctionalVidPn, &v, &isV2);
     if (!NT_SUCCESS(status)) return status;
     D3DKMDT_HVIDPNTOPOLOGY topology;
     const DXGK_VIDPNTOPOLOGY_INTERFACE *t;
-    status = v->pfnGetTopology(p->hFunctionalVidPn, &topology, &t);
+    status = v->pfnGetTopology(hFunctionalVidPn, &topology, &t);
     if (!NT_SUCCESS(status)) return status;
     SIZE_T count = 0;
     status = t->pfnGetNumPaths(topology, &count);
@@ -1432,7 +1471,7 @@ static NTSTATUS APIENTRY CommitVidPn(HANDLE adapter, const DXGKARG_COMMITVIDPN *
 
     D3DKMDT_HVIDPNSOURCEMODESET set;
     const DXGK_VIDPNSOURCEMODESET_INTERFACE *i;
-    status = v->pfnAcquireSourceModeSet(p->hFunctionalVidPn, 0, &set, &i);
+    status = v->pfnAcquireSourceModeSet(hFunctionalVidPn, 0, &set, &i);
     if (!NT_SUCCESS(status)) return status;
     const D3DKMDT_VIDPN_SOURCE_MODE *m = NULL;
     status = i->pfnAcquirePinnedModeInfo(set, &m);
@@ -1448,13 +1487,13 @@ static NTSTATUS APIENTRY CommitVidPn(HANDLE adapter, const DXGKARG_COMMITVIDPN *
         }
         i->pfnReleaseModeInfo(set, m);
     }
-    v->pfnReleaseSourceModeSet(p->hFunctionalVidPn, set);
+    v->pfnReleaseSourceModeSet(hFunctionalVidPn, set);
     if (!NT_SUCCESS(status)) return status;
 
     ULONG targetHz = a->RefreshRate ? a->RefreshRate : 120u;
     D3DKMDT_HVIDPNTARGETMODESET targets;
     const DXGK_VIDPNTARGETMODESET_INTERFACE *ti;
-    status = v->pfnAcquireTargetModeSet(p->hFunctionalVidPn, 0, &targets, &ti);
+    status = v->pfnAcquireTargetModeSet(hFunctionalVidPn, 0, &targets, &ti);
     if (!NT_SUCCESS(status)) return status;
     const D3DKMDT_VIDPN_TARGET_MODE *target = NULL;
     status = ti->pfnAcquirePinnedModeInfo(targets, &target);
@@ -1464,7 +1503,7 @@ static NTSTATUS APIENTRY CommitVidPn(HANDLE adapter, const DXGKARG_COMMITVIDPN *
     } else if (status == STATUS_GRAPHICS_MODE_NOT_PINNED && !target) {
         status = STATUS_SUCCESS;
     }
-    v->pfnReleaseTargetModeSet(p->hFunctionalVidPn, targets);
+    v->pfnReleaseTargetModeSet(hFunctionalVidPn, targets);
     if (!NT_SUCCESS(status)) return status;
     if (!targetHz) return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET_MODE;
 
@@ -1475,8 +1514,73 @@ static NTSTATUS APIENTRY CommitVidPn(HANDLE adapter, const DXGKARG_COMMITVIDPN *
     }
 
     a->ScanoutPitch = committedStride;
-    a->Visible = TRUE;
-    QcdxWakeWorker(a);
+    if (active) {
+        a->Visible = TRUE;
+        QcdxWakeWorker(a);
+    } else {
+        a->Visible = FALSE;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY CommitVidPn(HANDLE adapter, const DXGKARG_COMMITVIDPN *p) {
+    QCDX_ADAPTER *a = adapter;
+    if (!a || !p || (p->AffectedVidPnSourceId && p->AffectedVidPnSourceId != D3DDDI_ID_ALL)) {
+        return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE;
+    }
+    return QcdxApplyFunctionalVidPn(a, p->hFunctionalVidPn, TRUE);
+}
+
+static NTSTATUS APIENTRY SetTimingsFromVidPn(HANDLE adapter, DXGKARG_SETTIMINGSFROMVIDPN *p) {
+    C_ASSERT(sizeof(DXGK_SET_TIMING_PATH_INFO) == 56);
+    C_ASSERT(FIELD_OFFSET(DXGK_SET_TIMING_PATH_INFO, OutputFlags) == 0x10);
+    C_ASSERT(FIELD_OFFSET(DXGK_SET_TIMING_PATH_INFO, TargetState) == 0x18);
+    C_ASSERT(FIELD_OFFSET(DXGK_SET_TIMING_PATH_INFO, DiagnosticInfo) == 0x30);
+    C_ASSERT(FIELD_OFFSET(DXGK_SET_TIMING_PATH_INFO, Reserved) == 0x33);
+
+    QCDX_ADAPTER *a = adapter;
+    if (!p) return STATUS_SUCCESS;
+    if (p->pResultsFlags) {
+        p->pResultsFlags->Value = 0u;
+    }
+    if (a) {
+        if (!p->PathCount || !p->hFunctionalVidPn) {
+            a->Visible = FALSE;
+            a->ScanoutPitch = 0;
+            InterlockedExchange(&a->FlipPending, 0);
+        } else {
+            BOOLEAN active = TRUE;
+            if (p->pSetTimingPathInfo) {
+                active = FALSE;
+                for (UINT idx = 0; idx < p->PathCount; idx++) {
+                    const DXGK_SET_TIMING_PATH_INFO *pi = &p->pSetTimingPathInfo[idx];
+                    if (pi->VidPnTargetId == 0u &&
+                        pi->Input.VidPnPathUpdates != 3u &&
+                        pi->Input.Active) {
+                        active = TRUE;
+                        break;
+                    }
+                }
+            }
+            (VOID)QcdxApplyFunctionalVidPn(a, p->hFunctionalVidPn, active);
+        }
+    }
+    if (p->pSetTimingPathInfo) {
+        for (UINT idx = 0; idx < p->PathCount; idx++) {
+            DXGK_SET_TIMING_PATH_INFO *pi = &p->pSetTimingPathInfo[idx];
+            /* Preserve VidPnTargetId (+0x00), Selected (+0x04..+0x0B), and InputFlags (+0x0C). */
+            pi->OutputFlags = 0u;
+            RtlZeroMemory(&pi->TargetState, sizeof(pi->TargetState));
+            pi->TargetState.ConnectionChangeId = (ULONGLONG)InterlockedIncrement64(&QcdxTimingChangeSeq);
+            pi->TargetState.TargetId = pi->VidPnTargetId & 0xFFFFFFu;
+            pi->TargetState.ConnectionStatus = 14u; /* LinkConfigurationSucceeded (0xE) */
+            pi->GlitchCause = 255u;    /* DXGK_GLITCH_CAUSE_NONE */
+            pi->GlitchEffect = 255u;   /* DXGK_GLITCH_EFFECT_SEAMLESS */
+            pi->GlitchDuration = 255u; /* DXGK_GLITCH_DURATION_NONE */
+            pi->Reserved = 0u;         /* +0x33 == 0 */
+        }
+    }
+    /* ADAPTER_DISPLAY::DdiSetTimingsFromVidPn accepts ONLY STATUS_SUCCESS or STATUS_NO_MEMORY. */
     return STATUS_SUCCESS;
 }
 
@@ -1708,7 +1812,16 @@ static NTSTATUS APIENTRY OverlayCaps(HANDLE adapter, DXGKARG_GETMULTIPLANEOVERLA
     if (!p || p->VidPnSourceId) return STATUS_INVALID_PARAMETER;
     p->MaxPlanes = p->MaxRGBPlanes = 1u;
     p->MaxYUVPlanes = 0u;
-    p->OverlayCaps.Value = 0;
+    p->OverlayCaps.Value = 0x31u; /* Rotation | StretchRGB | StretchYUV */
+    ULONG one = 0x3F800000u;
+    RtlCopyMemory(&p->MaxStretchFactor, &one, sizeof(one));
+    RtlCopyMemory(&p->MaxShrinkFactor, &one, sizeof(one));
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY GetPostCompositionCaps(HANDLE adapter, DXGKARG_GETPOSTCOMPOSITIONCAPS *p) {
+    UNREFERENCED_PARAMETER(adapter);
+    if (!p || p->VidPnSourceId) return STATUS_INVALID_PARAMETER;
     ULONG one = 0x3F800000u;
     RtlCopyMemory(&p->MaxStretchFactor, &one, sizeof(one));
     RtlCopyMemory(&p->MaxShrinkFactor, &one, sizeof(one));
@@ -1758,7 +1871,7 @@ static NTSTATUS APIENTRY OverlaySupport3(HANDLE adapter, DXGKARG_CHECKMULTIPLANE
     }
     const DXGK_MULTIPLANE_OVERLAY_ATTRIBUTES3 *attr = &plane->PlaneAttributes;
     if ((attr->Flags.Value & 0x3u) != 0u || (attr->Blend.Value & 0x1u) != 0u) return STATUS_SUCCESS;
-    if (attr->Rotation != D3DDDI_ROTATION_IDENTITY) return STATUS_SUCCESS;
+    if (attr->Rotation < D3DDDI_ROTATION_IDENTITY || attr->Rotation > D3DDDI_ROTATION_270) return STATUS_SUCCESS;
     LONG w = (LONG)a->DisplayInfo.Width;
     LONG h = (LONG)a->DisplayInfo.Height;
     if (attr->SrcRect.left != 0 || attr->SrcRect.top != 0 ||
@@ -1809,10 +1922,10 @@ static NTSTATUS APIENTRY RecommendMonitorModes(HANDLE adapter, const DXGKARG_REC
         m->Preference = (QcdxSupportedRates[n] == 120u)
                         ? D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED;
         m->ColorBasis = D3DKMDT_CB_SRGB;
-        m->ColorCoeffDynamicRanges.FirstChannel = 8;
-        m->ColorCoeffDynamicRanges.SecondChannel = 8;
-        m->ColorCoeffDynamicRanges.ThirdChannel = 8;
-        m->ColorCoeffDynamicRanges.FourthChannel = 8;
+        m->ColorCoeffDynamicRanges.FirstChannel = 10;
+        m->ColorCoeffDynamicRanges.SecondChannel = 10;
+        m->ColorCoeffDynamicRanges.ThirdChannel = 10;
+        m->ColorCoeffDynamicRanges.FourthChannel = 0;
         status = i->pfnAddMode(p->hMonitorSourceModeSet, m);
         if (status == STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET) {
             i->pfnReleaseModeInfo(p->hMonitorSourceModeSet, m);
@@ -1853,9 +1966,24 @@ static NTSTATUS APIENTRY SetPointerShape(HANDLE adapter, const DXGKARG_SETPOINTE
 }
 
 static NTSTATUS APIENTRY GetScanLine(HANDLE adapter, DXGKARG_GETSCANLINE *p) {
-    UNREFERENCED_PARAMETER(adapter);
-    if (!p || p->VidPnTargetId) return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET;
-    return STATUS_NOT_SUPPORTED;
+    QCDX_ADAPTER *a = adapter;
+    if (!a || !p || p->VidPnTargetId) return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET;
+    if (!a->DisplayActive) return STATUS_NOT_SUPPORTED;
+    ULONG hz = a->RefreshRate ? a->RefreshRate : 120u;
+    ULONGLONG period = 10000000ULL / hz;
+    if (!period) period = 83333ULL;
+    ULONGLONG activeWindow = (period * 96ULL) / 100ULL;
+    if (!activeWindow) activeWindow = period;
+    ULONGLONG phase = KeQueryInterruptTime() % period;
+    UINT height = a->DisplayInfo.Height ? a->DisplayInfo.Height : 2670u;
+    if (phase >= activeWindow) {
+        p->InVerticalBlank = TRUE;
+        p->ScanLine = 0u;
+    } else {
+        p->InVerticalBlank = FALSE;
+        p->ScanLine = (UINT)((phase * height) / activeWindow);
+    }
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS APIENTRY StopReleasePostDisplay(PVOID context, D3DDDI_VIDEO_PRESENT_TARGET_ID target,
@@ -2048,7 +2176,11 @@ NTSTATUS QcdxExecutePresent(QCDX_ADAPTER *a, QCDX_DMA *dma) {
 }
 
 VOID QcdxDisplayRegisterDdi(DRIVER_INITIALIZATION_DATA *d) {
+    C_ASSERT(FIELD_OFFSET(DRIVER_INITIALIZATION_DATA, DxgkDdiSetTimingsFromVidPn) == 0x3B8);
     d->DxgkDdiUpdateMonitorLinkInfo = QcdxUpdateMonitorLinkInfo;
+    d->DxgkDdiSetTimingsFromVidPn = SetTimingsFromVidPn;
+    d->DxgkDdiControlInterrupt2 = ControlInterrupt2;
+    d->DxgkDdiControlInterrupt3 = ControlInterrupt3;
     d->DxgkDdiSetPalette = SetPalette;
     d->DxgkDdiSetPointerPosition = SetPointerPosition;
     d->DxgkDdiSetPointerShape = SetPointerShape;
@@ -2062,6 +2194,7 @@ VOID QcdxDisplayRegisterDdi(DRIVER_INITIALIZATION_DATA *d) {
     d->DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay2 = OverlayAddress2;
     d->DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3 = OverlayAddress3;
     d->DxgkDdiGetMultiPlaneOverlayCaps = OverlayCaps;
+    d->DxgkDdiGetPostCompositionCaps = GetPostCompositionCaps;
     d->DxgkDdiCheckMultiPlaneOverlaySupport = OverlaySupport;
     d->DxgkDdiCheckMultiPlaneOverlaySupport2 = OverlaySupport2;
     d->DxgkDdiCheckMultiPlaneOverlaySupport3 = OverlaySupport3;
