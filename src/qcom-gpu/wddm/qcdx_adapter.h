@@ -10,7 +10,7 @@
 
 #define QCDX_TAG 'XDCQ'
 #define QCDX_NODE_COUNT 2u
-#define QCDX_QUEUE_DEPTH 64u
+#define QCDX_QUEUE_DEPTH 128u
 #define QCDX_MAX_IBS 64u
 #define QCDX_DMA_BYTES 0x4000u
 
@@ -175,11 +175,11 @@ typedef struct {
         struct {
             ULONGLONG RootPhysical;
             ULONGLONG TimestampGpuVa;
-            GPU_IB Ibs[QCDX_MAX_IBS];
             ULONG IbCount;
             BOOLEAN FlushTlb;
             BOOLEAN HasTimestampVa;
             UCHAR ReservedVirt[2];
+            GPU_IB Ibs[QCDX_MAX_IBS];
         };
         struct {
             ULONGLONG MonitoredFenceValue;

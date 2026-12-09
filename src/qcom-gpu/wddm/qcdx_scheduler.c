@@ -300,6 +300,7 @@ QCDX_JOB *QcdxTakePending(QCDX_ADAPTER *a) {
     KeAcquireSpinLock(&a->QueueLock, &old);
     PLIST_ENTRY entry = (!a->Stopping && !a->Failed && !IsListEmpty(&a->Pending))
                         ? RemoveHeadList(&a->Pending) : NULL;
+    InterlockedExchange(&a->WorkerBusy, entry ? 1 : 0);
     KeReleaseSpinLock(&a->QueueLock, old);
     return entry ? CONTAINING_RECORD(entry, QCDX_JOB, Entry) : NULL;
 }
@@ -555,13 +556,6 @@ VOID QcdxWorker(PVOID context) {
             if (a->TraceFaultCount == 0) QcdxUbwcGuardTick(a);
         }
 
-        InterlockedExchange(&a->WorkerBusy, 1);
-        {
-            KIRQL qOld;
-            KeAcquireSpinLock(&a->QueueLock, &qOld);
-            KeReleaseSpinLock(&a->QueueLock, qOld);
-        }
-
         for (;;) {
             if (a->Failed || a->Stopping) break;
             if (a->PreemptPending && !IsListEmpty(&a->Inflight)) break;
@@ -744,7 +738,12 @@ VOID QcdxWorker(PVOID context) {
             QcdxRecycleJob(a, job);
             if (a->Stopping || a->Failed) break;
         }
-        InterlockedExchange(&a->WorkerBusy, 0);
+        if (InterlockedCompareExchange(&a->WorkerBusy, 0, 0) != 0) {
+            KIRQL qOld;
+            KeAcquireSpinLock(&a->QueueLock, &qOld);
+            InterlockedExchange(&a->WorkerBusy, 0);
+            KeReleaseSpinLock(&a->QueueLock, qOld);
+        }
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -1174,11 +1173,49 @@ NTSTATUS APIENTRY QcdxSubmitCommandToHwQueue(HANDLE adapter, const DXGKARG_SUBMI
     ULONG privBytes = p->DmaBufferPrivateDataSize;
     uint32_t privMagic = (privBuf && privBytes >= sizeof(uint32_t)) ? *(const uint32_t *)privBuf : 0u;
 
-    /* 1. NullRendering */
+    /* 1. NullRendering -> fast deferred completion if possible */
     if (p->Flags.NullRendering) {
-        QCDX_DMA nop = {0};
+        QCDX_DMA nop;
+        RtlZeroMemory(&nop, FIELD_OFFSET(QCDX_DMA, Ibs));
         nop.Operation = QcdxDmaNop;
         nop.Context = c;
+        if (a->EnableDirectSubmit && !c->Suspended &&
+            !InterlockedCompareExchange(&a->Stopping, 0, 0) &&
+            !InterlockedCompareExchange(&a->Failed, 0, 0) &&
+            !InterlockedCompareExchange(&a->PreemptPending, 0, 0)) {
+            KIRQL old;
+            KeAcquireSpinLock(&a->QueueLock, &old);
+            if (!a->Stopping && !a->Failed && !a->PreemptPending &&
+                IsListEmpty(&a->Pending) &&
+                !InterlockedCompareExchange(&a->WorkerBusy, 0, 0) &&
+                (a->IrqWrite - a->IrqRead < RTL_NUMBER_OF(a->IrqRecords)) &&
+                !IsListEmpty(&a->Free)) {
+                PLIST_ENTRY entry = RemoveHeadList(&a->Free);
+                QCDX_JOB *job = CONTAINING_RECORD(entry, QCDX_JOB, Entry);
+                job->Dynamic = FALSE;
+                job->HardwareFence = 0;
+                job->Fence = 0u;
+                job->Node = node;
+                job->IrqTicket = 0;
+                job->HasIrqTicket = FALSE;
+                job->IsHwQueue = TRUE;
+                job->HwQueue = q;
+                job->ProgressFenceCpuVa = progCpuVa;
+                job->ProgressFenceId = progFenceId;
+                RtlCopyMemory(&job->Dma, &nop, FIELD_OFFSET(QCDX_DMA, Ibs));
+                InterlockedIncrement(&a->CpuBarriers);
+                NTSTATUS deferred = IssueDeferredFenceOrNop(a, job);
+                if (NT_SUCCESS(deferred)) {
+                    InsertTailList(&a->Inflight, &job->Entry);
+                    KeReleaseSpinLock(&a->QueueLock, old);
+                    InterlockedIncrement(&a->TraceHwQueueSubmitCount);
+                    return STATUS_SUCCESS;
+                }
+                InterlockedDecrement(&a->CpuBarriers);
+                InsertHeadList(&a->Free, &job->Entry);
+            }
+            KeReleaseSpinLock(&a->QueueLock, old);
+        }
         status = EnqueueJobEx(a, node, 0u, TRUE, q, progCpuVa, progFenceId, &nop);
         if (NT_SUCCESS(status)) {
             InterlockedIncrement(&a->TraceHwQueueSubmitCount);
@@ -1195,6 +1232,46 @@ NTSTATUS APIENTRY QcdxSubmitCommandToHwQueue(HANDLE adapter, const DXGKARG_SUBMI
         ULONG validCount = 0;
         while (validCount < maxCount && slice[validCount].KernelMagic == QCDX_KERNEL_DMA_MAGIC) {
             validCount++;
+        }
+        if (validCount == 1u &&
+            (slice[0].Operation == QcdxDmaSignalFence || slice[0].Operation == QcdxDmaNop) &&
+            a->EnableDirectSubmit && !c->Suspended &&
+            !InterlockedCompareExchange(&a->Stopping, 0, 0) &&
+            !InterlockedCompareExchange(&a->Failed, 0, 0) &&
+            !InterlockedCompareExchange(&a->PreemptPending, 0, 0)) {
+            KIRQL old;
+            KeAcquireSpinLock(&a->QueueLock, &old);
+            if (!a->Stopping && !a->Failed && !a->PreemptPending &&
+                IsListEmpty(&a->Pending) &&
+                !InterlockedCompareExchange(&a->WorkerBusy, 0, 0) &&
+                (a->IrqWrite - a->IrqRead < RTL_NUMBER_OF(a->IrqRecords)) &&
+                !IsListEmpty(&a->Free)) {
+                PLIST_ENTRY entry = RemoveHeadList(&a->Free);
+                QCDX_JOB *job = CONTAINING_RECORD(entry, QCDX_JOB, Entry);
+                job->Dynamic = FALSE;
+                job->HardwareFence = 0;
+                job->Fence = 0u;
+                job->Node = node;
+                job->IrqTicket = 0;
+                job->HasIrqTicket = FALSE;
+                job->IsHwQueue = TRUE;
+                job->HwQueue = q;
+                job->ProgressFenceCpuVa = progCpuVa;
+                job->ProgressFenceId = progFenceId;
+                RtlCopyMemory(&job->Dma, &slice[0], FIELD_OFFSET(QCDX_DMA, Ibs));
+                job->Dma.Context = c;
+                InterlockedIncrement(&a->CpuBarriers);
+                NTSTATUS deferred = IssueDeferredFenceOrNop(a, job);
+                if (NT_SUCCESS(deferred)) {
+                    InsertTailList(&a->Inflight, &job->Entry);
+                    KeReleaseSpinLock(&a->QueueLock, old);
+                    InterlockedIncrement(&a->TraceHwQueueSubmitCount);
+                    return STATUS_SUCCESS;
+                }
+                InterlockedDecrement(&a->CpuBarriers);
+                InsertHeadList(&a->Free, &job->Entry);
+            }
+            KeReleaseSpinLock(&a->QueueLock, old);
         }
         if (validCount > 0) {
             for (ULONG i = 0; i < validCount; i++) {
@@ -1219,7 +1296,7 @@ NTSTATUS APIENTRY QcdxSubmitCommandToHwQueue(HANDLE adapter, const DXGKARG_SUBMI
 
     /* 3. User-mode GPU submission (Qualcomm 0xCCAABBEE IB1 container or direct virtual IB) */
     QCDX_DMA dma;
-    RtlZeroMemory(&dma, sizeof(dma));
+    RtlZeroMemory(&dma, FIELD_OFFSET(QCDX_DMA, Ibs));
     dma.Context = c;
 
     if (privBuf && privBytes >= QCT_PRIVDATA_HEADER_SIZE && privMagic == QCT_PRIVDATA_MAGIC) {
@@ -1268,7 +1345,7 @@ NTSTATUS APIENTRY QcdxSubmitCommandToHwQueue(HANDLE adapter, const DXGKARG_SUBMI
 
     /* Fast path: DISPATCH_LEVEL direct submission to Adreno 830 CP RB0 with zero worker hop */
     if (a->EnableDirectSubmit && !c->Suspended &&
-        dma.Operation == QcdxDmaVirtualIbs && dma.IbCount > 0 &&
+        (dma.Operation == QcdxDmaNop || (dma.Operation == QcdxDmaVirtualIbs && dma.IbCount > 0)) &&
         !InterlockedCompareExchange(&a->Stopping, 0, 0) &&
         !InterlockedCompareExchange(&a->Failed, 0, 0) &&
         !InterlockedCompareExchange(&a->PreemptPending, 0, 0) &&
@@ -1277,7 +1354,8 @@ NTSTATUS APIENTRY QcdxSubmitCommandToHwQueue(HANDLE adapter, const DXGKARG_SUBMI
         LONG curMapGen = InterlockedCompareExchange(&a->KernelMapGen, 0, 0);
         LONG procMapGen = proc ? InterlockedCompareExchange(&proc->KernelMappedGen, 0, 0) : 0;
         KeMemoryBarrier();
-        if (proc && curMapGen && procMapGen == curMapGen && proc->KernelMappedRoot == dma.RootPhysical) {
+        if (dma.Operation == QcdxDmaNop ||
+            (proc && curMapGen && procMapGen == curMapGen && proc->KernelMappedRoot == dma.RootPhysical)) {
             KIRQL old;
             KeAcquireSpinLock(&a->QueueLock, &old);
             if (!a->Stopping && !a->Failed && !a->PreemptPending &&
@@ -1298,14 +1376,21 @@ NTSTATUS APIENTRY QcdxSubmitCommandToHwQueue(HANDLE adapter, const DXGKARG_SUBMI
                 job->HwQueue = q;
                 job->ProgressFenceCpuVa = progCpuVa;
                 job->ProgressFenceId = progFenceId;
-                job->Dma = dma;
+                RtlCopyMemory(&job->Dma, &dma,
+                              FIELD_OFFSET(QCDX_DMA, Ibs) + (SIZE_T)dma.IbCount * sizeof(GPU_IB));
 
-                a->LastIbVa = job->Dma.Ibs[0].Address;
-                a->LastIbRoot = job->Dma.RootPhysical;
-                a->LastIbWords = job->Dma.Ibs[0].Words;
-                a->LastIbCount = job->Dma.IbCount;
-
-                NTSTATUS issued = IssueHardwareJob(a, job);
+                NTSTATUS issued;
+                if (dma.Operation == QcdxDmaNop) {
+                    InterlockedIncrement(&a->CpuBarriers);
+                    issued = IssueDeferredFenceOrNop(a, job);
+                    if (!NT_SUCCESS(issued)) InterlockedDecrement(&a->CpuBarriers);
+                } else {
+                    a->LastIbVa = job->Dma.Ibs[0].Address;
+                    a->LastIbRoot = job->Dma.RootPhysical;
+                    a->LastIbWords = job->Dma.Ibs[0].Words;
+                    a->LastIbCount = job->Dma.IbCount;
+                    issued = IssueHardwareJob(a, job);
+                }
                 if (NT_SUCCESS(issued)) {
                     InsertTailList(&a->Inflight, &job->Entry);
                     KeReleaseSpinLock(&a->QueueLock, old);
