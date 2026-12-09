@@ -748,6 +748,11 @@ static VOID StopWorker(QCDX_ADAPTER *a) {
     QcdxRetire(a);
     while (a->IrqRead != a->IrqWrite) {
         ULONG slot = a->IrqRead % RTL_NUMBER_OF(a->IrqRecords);
+        if (a->IrqRecords[slot].ExtraFenceCpuVa) {
+            InterlockedExchange64(a->IrqRecords[slot].ExtraFenceCpuVa,
+                                  (LONG64)a->IrqRecords[slot].ExtraFenceValue);
+            a->IrqRecords[slot].ExtraFenceCpuVa = NULL;
+        }
         if (a->IrqRecords[slot].FenceCpuVa) {
             InterlockedExchange64(a->IrqRecords[slot].FenceCpuVa,
                                   (LONG64)a->IrqRecords[slot].FenceValue);
@@ -762,6 +767,10 @@ static VOID StopWorker(QCDX_ADAPTER *a) {
             job->Dma.Destination && (((ULONG_PTR)job->Dma.Destination & 7) == 0)) {
             InterlockedExchange64((volatile LONG64 *)job->Dma.Destination,
                                   (LONG64)job->Dma.MonitoredFenceValue);
+        }
+        if (job->IsHwQueue && job->ProgressFenceCpuVa) {
+            InterlockedExchange64(job->ProgressFenceCpuVa, (LONG64)job->ProgressFenceId);
+            job->ProgressFenceCpuVa = NULL;
         }
         QcdxFinishJob(job, TRUE);
         QcdxRecycleJob(a, job);
@@ -906,13 +915,21 @@ static NTSTATUS StartDevice(PVOID context, PDXGK_START_INFO start, PDXGKRNL_INTE
         (VOID)QcdxReadServiceDwordParam(L"EnableDirectSubmit", &directSubmit);
         a->EnableDirectSubmit = (directSubmit != 0u);
 
+        ULONG enableHwSched = 1u;
+        (VOID)QcdxReadServiceDwordParam(L"EnableWddm32HwSched", &enableHwSched);
+        a->EnableWddm32HwSched = (enableHwSched != 0u);
+        a->HwSchedActive = FALSE;
+
         if (dxgk->Size >= FIELD_OFFSET(DXGKRNL_INTERFACE, DxgkCbQueryFeatureSupport) + sizeof(PVOID) &&
             dxgk->DxgkCbQueryFeatureSupport) {
             DXGKARGCB_QUERYFEATURESUPPORT hwsch = {0};
             hwsch.DeviceHandle = dxgk->DeviceHandle;
             hwsch.FeatureId = DXGK_FEATURE_HWSCH;
-            hwsch.DriverSupportState = DXGK_FEATURE_SUPPORT_ALWAYS_OFF;
+            hwsch.DriverSupportState = a->EnableWddm32HwSched
+                                       ? DXGK_FEATURE_SUPPORT_STABLE
+                                       : DXGK_FEATURE_SUPPORT_ALWAYS_OFF;
             NTSTATUS hwschSt = dxgk->DxgkCbQueryFeatureSupport(&hwsch);
+            a->HwSchedActive = (a->EnableWddm32HwSched && NT_SUCCESS(hwschSt) && hwsch.Enabled) ? TRUE : FALSE;
 
             DXGKARGCB_QUERYFEATURESUPPORT nfence = {0};
             nfence.DeviceHandle = dxgk->DeviceHandle;
@@ -921,9 +938,10 @@ static NTSTATUS StartDevice(PVOID context, PDXGK_START_INFO start, PDXGKRNL_INTE
             NTSTATUS nfenceSt = dxgk->DxgkCbQueryFeatureSupport(&nfence);
 
             QcdxTraceRecord(a, QCT_TRACE_START_DEVICE, 0xFEAu,
-                            (hwsch.Enabled ? 1u : 0u) |
+                            (a->HwSchedActive ? 1u : 0u) |
                             (nfence.Enabled ? 2u : 0u) |
-                            (a->EnableDirectSubmit ? 4u : 0u),
+                            (a->EnableDirectSubmit ? 4u : 0u) |
+                            (a->EnableWddm32HwSched ? 8u : 0u),
                             (uint32_t)hwschSt, nfenceSt);
         }
 
@@ -994,8 +1012,14 @@ static BOOLEAN InterruptRoutine(PVOID context, ULONG message) {
         KeMemoryBarrier();
         if (a->IrqRead != a->IrqWrite) {
             ULONG slot = a->IrqRead % RTL_NUMBER_OF(a->IrqRecords);
-            InterlockedExchange64(&a->FaultFence,
-                                  ((LONG64)a->IrqRecords[slot].Node << 32) | a->IrqRecords[slot].Fence);
+            if (a->IrqRecords[slot].IsHwQueue) {
+                a->FaultHwQueue = a->IrqRecords[slot].HwQueue ? a->IrqRecords[slot].HwQueue->DxgkHandle : NULL;
+                a->FaultHwNode = a->IrqRecords[slot].Node;
+                InterlockedExchange64(&a->FaultHwFence, (LONG64)a->IrqRecords[slot].FenceValue);
+            } else {
+                InterlockedExchange64(&a->FaultFence,
+                                      ((LONG64)a->IrqRecords[slot].Node << 32) | a->IrqRecords[slot].Fence);
+            }
         }
     }
     if (handled) {
@@ -1039,6 +1063,8 @@ static NTSTATUS ResetToFence(QCDX_ADAPTER *a, ULONG aborted[QCDX_NODE_COUNT]) {
     QcdxFreezeFences(a, boundary);
     StopWorker(a);
     InterlockedExchange64(&a->FaultFence, 0);
+    InterlockedExchange64(&a->FaultHwFence, 0);
+    a->FaultHwQueue = NULL;
 
     PLATFORM_LOCK_GUARD gpuBootGuard = {0};
     (VOID)PlatformGpuMpssBootLockAcquire(&gpuBootGuard);
@@ -1555,9 +1581,11 @@ static NTSTATUS APIENTRY CreateContext(HANDLE device, DXGKARG_CREATECONTEXT *p) 
     c->Adapter = d->Adapter;
     c->Process = PsGetCurrentProcess();
     c->AddressSpace = d->Process;
+    c->DxgkHandle = p->hContext;
     c->Node = p->NodeOrdinal;
     c->Virtual = (p->Flags.VirtualAddressing != 0);
     c->System = (p->Flags.SystemContext != 0);
+    c->HwQueueSupported = (p->Flags.HwQueueSupported != 0);
     c->UmdApiType = priv.umdApiType;
     c->EnginePrivate = priv.enginePrivate;
     c->Priority = priv.priority;
@@ -1607,6 +1635,9 @@ static NTSTATUS APIENTRY DestroyContext(HANDLE context) {
     KIRQL old;
     KeAcquireSpinLock(&c->Adapter->ContextLock, &old);
     c->Closing = TRUE;
+    if (InterlockedExchange(&c->SuspendPending, 0) != 0) {
+        InterlockedDecrement(&c->Adapter->SuspendPendingCount);
+    }
     RemoveEntryList(&c->Entry);
     KeReleaseSpinLock(&c->Adapter->ContextLock, old);
 
@@ -1737,11 +1768,16 @@ static NTSTATUS APIENTRY PreemptCommand(HANDLE adapter, const DXGKARG_PREEMPTCOM
 }
 
 static NTSTATUS APIENTRY GetNodeMetadata(HANDLE adapter, UINT node, DXGKARG_GETNODEMETADATA *p) {
-    UNREFERENCED_PARAMETER(adapter);
+    QCDX_ADAPTER *a = adapter;
     if (!p || node >= QCDX_NODE_COUNT) return STATUS_INVALID_PARAMETER;
     RtlZeroMemory(p, sizeof(*p));
     p->EngineType = (node == 0) ? DXGK_ENGINE_TYPE_3D : DXGK_ENGINE_TYPE_OTHER;
     p->GpuMmuSupported = 1;
+    if (node == 0 && a && a->HwSchedActive) {
+        p->Flags.ContextSchedulingSupported = 1;
+        p->Flags.RingBufferFenceRelease = 0;
+        p->Flags.MaxInFlightHwQueueBuffers = 8;
+    }
     return RtlStringCchCopyW(p->FriendlyName, RTL_NUMBER_OF(p->FriendlyName),
                              (node == 0) ? L"Qualcomm Adreno 830" : L"Qualcomm Adreno 830 Paging");
 }
@@ -1779,6 +1815,19 @@ static NTSTATUS APIENTRY ResetEngine(HANDLE adapter, DXGKARG_RESETENGINE *p) {
     NTSTATUS status = ResetToFence(a, aborted);
     if (NT_SUCCESS(status)) p->LastAbortedFenceId = aborted[p->NodeOrdinal];
     return NT_SUCCESS(status) ? RestartFromTimeout(a) : status;
+}
+
+static NTSTATUS APIENTRY ResetHwEngine(HANDLE adapter, DXGKARG_RESETHWENGINE *p) {
+    QCDX_ADAPTER *a = adapter;
+    if (!a || !p || p->NodeOrdinal >= QCDX_NODE_COUNT || p->EngineOrdinal) return STATUS_INVALID_PARAMETER;
+    ULONG aborted[QCDX_NODE_COUNT] = {0};
+    return ResetToFence(a, aborted);
+}
+
+static NTSTATUS APIENTRY ResumeHwEngine(HANDLE adapter, DXGKARG_RESUMEHWENGINE *p) {
+    QCDX_ADAPTER *a = adapter;
+    if (!a || !p || p->NodeOrdinal >= QCDX_NODE_COUNT || p->EngineOrdinal) return STATUS_INVALID_PARAMETER;
+    return RestartFromTimeout(a);
 }
 
 DRIVER_INITIALIZE DriverEntry;
@@ -1848,6 +1897,19 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT object, PUNICODE_STRING path) {
     d->DxgkDdiQueryDependentEngineGroup = QueryDependentEngineGroup;
     d->DxgkDdiQueryEngineStatus = QueryEngineStatus;
     d->DxgkDdiResetEngine = ResetEngine;
+    d->DxgkDdiCreateHwQueue = QcdxCreateHwQueue;
+    d->DxgkDdiDestroyHwQueue = QcdxDestroyHwQueue;
+    d->DxgkDdiSubmitCommandToHwQueue = QcdxSubmitCommandToHwQueue;
+    d->DxgkDdiResetHwEngine = ResetHwEngine;
+    d->DxgkDdiSetSchedulingLogBuffer = QcdxSetSchedulingLogBuffer;
+    d->DxgkDdiSetupPriorityBands = QcdxSetupPriorityBands;
+    d->DxgkDdiNotifyFocusPresent = QcdxNotifyFocusPresent;
+    d->DxgkDdiSetContextSchedulingProperties = QcdxSetContextSchedulingProperties;
+    d->DxgkDdiSuspendContext = QcdxSuspendContext;
+    d->DxgkDdiResumeContext = QcdxResumeContext;
+    d->DxgkDdiResumeHwEngine = ResumeHwEngine;
+    d->DxgkDdiSignalMonitoredFence = QcdxSignalMonitoredFence;
+    d->DxgkDdiPresentToHwQueue = QcdxPresentToHwQueue;
 
     QcdxCaptureRegistryPath(path);
     ULONG enableDisplay = 1;

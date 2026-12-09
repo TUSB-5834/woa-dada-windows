@@ -2124,6 +2124,7 @@ NTSTATUS APIENTRY QcdxPresent(HANDLE context, DXGKARG_PRESENT *p) {
     if (srcBpp != dstBpp) return STATUS_NOT_SUPPORTED;
 
     dma->Operation = QcdxDmaPresent;
+    dma->KernelMagic = QCDX_KERNEL_DMA_MAGIC;
     dma->Bytes = srcBpp;
     dma->PresentWidth = (ULONG)(p->SrcRect.right - p->SrcRect.left);
     dma->PresentHeight = (ULONG)(p->SrcRect.bottom - p->SrcRect.top);
@@ -2139,6 +2140,12 @@ NTSTATUS APIENTRY QcdxPresent(HANDLE context, DXGKARG_PRESENT *p) {
     }
     p->MultipassOffset = 0;
     return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY QcdxPresentToHwQueue(HANDLE hHwQueue, DXGKARG_PRESENT *p) {
+    QCDX_HWQUEUE *q = hHwQueue;
+    if (!q || !q->Context || !p) return STATUS_INVALID_PARAMETER;
+    return QcdxPresent(q->Context, p);
 }
 
 NTSTATUS QcdxExecutePresent(QCDX_ADAPTER *a, QCDX_DMA *dma) {

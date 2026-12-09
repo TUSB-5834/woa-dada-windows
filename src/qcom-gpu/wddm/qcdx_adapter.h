@@ -28,8 +28,11 @@
 
 typedef struct QCDX_ADAPTER QCDX_ADAPTER;
 typedef struct QCDX_CONTEXT QCDX_CONTEXT;
+typedef struct QCDX_HWQUEUE QCDX_HWQUEUE;
 typedef struct QCDX_ALLOCATION QCDX_ALLOCATION;
 typedef struct QCDX_SHARED_BLOCK QCDX_SHARED_BLOCK;
+
+#define QCDX_KERNEL_DMA_MAGIC 0x51434B4Du /* "QCKM" */
 
 typedef struct {
     PEPROCESS Owner;
@@ -115,16 +118,37 @@ struct QCDX_CONTEXT {
     QCDX_ADAPTER *Adapter;
     PEPROCESS Process;
     QCDX_PROCESS *AddressSpace;
+    HANDLE DxgkHandle;          /* IN pCreateContext->hContext (runtime handle for HAGS callbacks) */
     EX_RUNDOWN_REF Jobs;
     LIST_ENTRY Entry;
     ULONG Node;
     ULONG UmdApiType;
     ULONG EnginePrivate;
     ULONG Priority;
+    ULONG PriorityBand;
+    INT InProcessPriority;
     BOOLEAN Virtual;
     BOOLEAN System;
+    BOOLEAN HwQueueSupported;
+    BOOLEAN Suspended;
     BOOLEAN Closing;
+    volatile LONG ActiveJobs;
+    volatile LONG SuspendPending;
+    ULONGLONG PendingSuspendFence;
     volatile LONG Faulted;
+};
+
+struct QCDX_HWQUEUE {
+    QCDX_ADAPTER *Adapter;
+    QCDX_CONTEXT *Context;
+    HANDLE DxgkHandle;          /* IN pCreateHwQueue->hHwQueue (runtime handle) */
+    D3DKMT_HANDLE ProgressFenceHandle;
+    PVOID ProgressFenceCpuVa;
+    D3DGPU_VIRTUAL_ADDRESS ProgressFenceGpuVa;
+    EX_RUNDOWN_REF Jobs;
+    volatile ULONGLONG LastSubmittedFence;
+    volatile ULONGLONG LastCompletedFence;
+    BOOLEAN Closing;
 };
 
 typedef enum {
@@ -140,6 +164,8 @@ typedef enum {
 typedef struct {
     ULONG Operation;
     ULONG Bytes;
+    ULONG KernelMagic;
+    ULONG ReservedHdr;
     QCDX_CONTEXT *Context;
     PVOID Source;
     PVOID Destination;
@@ -189,6 +215,11 @@ typedef struct {
     ULONG IrqTicket;
     BOOLEAN HasIrqTicket;
     BOOLEAN Dynamic;
+    BOOLEAN IsHwQueue;
+    UCHAR ReservedJob;
+    QCDX_HWQUEUE *HwQueue;
+    volatile LONG64 *ProgressFenceCpuVa;
+    ULONGLONG ProgressFenceId;
     QCDX_DMA Dma;
 } QCDX_JOB;
 
@@ -208,6 +239,8 @@ struct QCDX_ADAPTER {
     ULONG EnableDpuDirectScanout;
     BOOLEAN EnableDpuUbwc;
     BOOLEAN EnableDirectSubmit;
+    BOOLEAN EnableWddm32HwSched;
+    BOOLEAN HwSchedActive;
     NTSTATUS DpuInitStatus;
     PVOID Dpu;
     ULONG GopResourceLength;
@@ -308,13 +341,23 @@ struct QCDX_ADAPTER {
     LIST_ENTRY Contexts;
 
     volatile LONG64 FaultFence;
+    volatile LONG64 FaultHwFence;
+    HANDLE FaultHwQueue;
+    ULONG FaultHwNode;
+    volatile LONG SuspendPendingCount;
+    volatile LONG TraceHwQueueCount;
+    volatile LONG TraceHwQueueSubmitCount;
     struct {
         ULONGLONG HardwareFence;
         ULONG Fence;
         ULONG Node;
         QCDX_CONTEXT *Context;
+        QCDX_HWQUEUE *HwQueue;
+        BOOLEAN IsHwQueue;
         volatile LONG64 *FenceCpuVa;
         ULONGLONG FenceValue;
+        volatile LONG64 *ExtraFenceCpuVa;
+        ULONGLONG ExtraFenceValue;
     } IrqRecords[512];
     volatile ULONG IrqRead;
     volatile ULONG IrqWrite;
@@ -499,6 +542,7 @@ NTSTATUS QcdxDisplayDeviceDescriptor(QCDX_ADAPTER *adapter, ULONG child, PDXGK_D
 NTSTATUS APIENTRY QcdxUpdateMonitorLinkInfo(HANDLE adapter, DXGKARG_UPDATEMONITORLINKINFO *args);
 NTSTATUS APIENTRY QcdxControlInterrupt(HANDLE adapter, const DXGK_INTERRUPT_TYPE type, BOOLEAN enable);
 NTSTATUS APIENTRY QcdxPresent(HANDLE context, DXGKARG_PRESENT *args);
+NTSTATUS APIENTRY QcdxPresentToHwQueue(HANDLE hHwQueue, DXGKARG_PRESENT *args);
 NTSTATUS QcdxExecutePresent(QCDX_ADAPTER *adapter, QCDX_DMA *dma);
 VOID QcdxDisplayPumpScanout(QCDX_ADAPTER *adapter, BOOLEAN tick);
 VOID QcdxDisplayWorker(PVOID context);
@@ -520,3 +564,13 @@ NTSTATUS APIENTRY QcdxRender(HANDLE context, DXGKARG_RENDER *args);
 NTSTATUS APIENTRY QcdxPatch(HANDLE adapter, const DXGKARG_PATCH *args);
 NTSTATUS APIENTRY QcdxSubmitCommand(HANDLE adapter, const DXGKARG_SUBMITCOMMAND *args);
 NTSTATUS APIENTRY QcdxSubmitCommandVirtual(HANDLE adapter, const DXGKARG_SUBMITCOMMANDVIRTUAL *args);
+NTSTATUS APIENTRY QcdxCreateHwQueue(HANDLE hHwContext, DXGKARG_CREATEHWQUEUE *args);
+NTSTATUS APIENTRY QcdxDestroyHwQueue(HANDLE hHwQueue);
+NTSTATUS APIENTRY QcdxSubmitCommandToHwQueue(HANDLE adapter, const DXGKARG_SUBMITCOMMANDTOHWQUEUE *args);
+NTSTATUS APIENTRY QcdxSignalMonitoredFence(HANDLE context, DXGKARG_SIGNALMONITOREDFENCE *args);
+NTSTATUS APIENTRY QcdxSetupPriorityBands(HANDLE adapter, const DXGKARG_SETUPPRIORITYBANDS *args);
+NTSTATUS APIENTRY QcdxSetContextSchedulingProperties(HANDLE adapter, const DXGKARG_SETCONTEXTSCHEDULINGPROPERTIES *args);
+NTSTATUS APIENTRY QcdxSuspendContext(HANDLE adapter, const DXGKARG_SUSPENDCONTEXT *args);
+NTSTATUS APIENTRY QcdxResumeContext(HANDLE adapter, const DXGKARG_RESUMECONTEXT *args);
+NTSTATUS APIENTRY QcdxSetSchedulingLogBuffer(HANDLE adapter, const DXGKARG_SETSCHEDULINGLOGBUFFER *args);
+NTSTATUS APIENTRY QcdxNotifyFocusPresent(HANDLE adapter);

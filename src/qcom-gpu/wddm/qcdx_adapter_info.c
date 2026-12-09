@@ -81,6 +81,7 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
         c->SchedulingCaps.PreemptionAware = 1;
         c->SchedulingCaps.CancelCommandAware = 1;
         c->SchedulingCaps.VSyncPowerSaveAware = 0;
+        c->SchedulingCaps.HwQueuePacketCap = a->HwSchedActive ? 4u : 0u;
         c->SchedulingCaps.NativeGpuFence = 0;
         c->GpuEngineTopology.NbAsymetricProcessingNodes = QCDX_NODE_COUNT;
         c->WDDMVersion = DXGKDDI_WDDMv3_2;
@@ -297,7 +298,7 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
         p->engines[0].chipFamily = QCT_CHIP_FAMILY_A8X;
         p->engines[0].chipId = chipId;
         p->engines[0].chipRevId = chipRevId;
-        p->engines[0].engineFlags = 0; /* SubmitCommandVirtual path (no HwQueue scheduling) */
+        p->engines[0].engineFlags = a->HwSchedActive ? 1u : 0u; /* bit 0 = HwQueue scheduling active */
 
         p->adapterStructVersion = QCT_ADAPTER_STRUCT_VERSION;
         p->gmemSizeBytes = QCT_GMEM_SIZE_ADRENO_830;

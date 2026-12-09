@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=Display
 ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=12/08/2026,31.0.8750.94
+DriverVer=12/09/2026,32.0.8750.96
 CatalogFile=qcdxkm8750.cat
 PnpLockdown=1
 
@@ -22,18 +22,13 @@ PnpLockdown=1
 [Render.NT]
 FeatureScore=F8
 CopyFiles=DriverFiles
-DelReg=ClearLegacyUmd
 AddReg=QcdxUmdRegistry
-
-[ClearLegacyUmd]
-; Remove any stale third-party/Mesa OpenGL ICD keys (OpenGLOn12 uses D3D12 directly).
-HKR,,OpenGLDriverName
-HKR,,OpenGLDriverNameWow
 
 [QcdxUmdRegistry]
 ; dxgkrnl!DXGADAPTER::Initialize requires non-empty UserModeDriverName on non-ComputeOnly
 ; Display-class adapters (otherwise returns STATUS_OBJECT_NAME_NOT_FOUND 0xC0000034).
 ; Use NOCLOBBER (0x00010002 / 0x00000002) so custom path overrides on existing installs are preserved.
+HKR,,HwQueuedRenderPacketGroupLimitPerNode,0x00000001,00,00,00,04
 HKR,,UserModeDriverName,0x00010002,"<>","qcdx11arm64xum","qcdx11arm64xum","qcdx12arm64xum"
 HKR,,UserModeDriverNameWow,0x00010002,"<>","qcdx11x86um","qcdx11x86um","qcdx12x86um"
 HKR,,UserModeDriverCompilerWow,0x00000002,"qcdx12x86um"
@@ -85,6 +80,8 @@ HKR,Parameters,LtpoIdleHz,0x00010003,10
 HKR,Parameters,LtpoIdleDelayMs,0x00010003,1500
 ; 1 = Enable DISPATCH_LEVEL direct GPU ring submission in QcdxSubmitCommandVirtual when kernel mappings and TLB are clean.
 HKR,Parameters,EnableDirectSubmit,0x00010003,1
+; 1 = Enable WDDM 3.2 Hardware-Accelerated GPU Scheduling (HAGS / HwQueue) on Node 0 (set 0 to fall back to SWS).
+HKR,Parameters,EnableWddm32HwSched,0x00010003,1
 
 [DestinationDirs]
 DriverFiles=13
