@@ -48,7 +48,11 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
 
     if (q->Type == DXGKQAITYPE_DISPLAY_DRIVERCAPS_EXTENSION && a->DisplayActive) {
         if (q->OutputDataSize < sizeof(DXGK_DISPLAY_DRIVERCAPS_EXTENSION)) return STATUS_BUFFER_TOO_SMALL;
-        RtlZeroMemory(q->pOutputData, q->OutputDataSize);
+        DXGK_DISPLAY_DRIVERCAPS_EXTENSION *ext = q->pOutputData;
+        RtlZeroMemory(ext, q->OutputDataSize);
+        if (a->EnableLtpoVrr != 0u) {
+            ext->VirtualRefreshRateSupport = 1;
+        }
         return STATUS_SUCCESS;
     }
 
@@ -82,14 +86,24 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
         c->SchedulingCaps.CancelCommandAware = 1;
         c->SchedulingCaps.VSyncPowerSaveAware = 0;
         c->SchedulingCaps.HwQueuePacketCap = a->HwSchedActive ? 4u : 0u;
-        c->SchedulingCaps.NativeGpuFence = 0;
-        c->GpuEngineTopology.NbAsymetricProcessingNodes = QCDX_NODE_COUNT;
+        c->SchedulingCaps.NativeGpuFence = a->NativeGpuFenceActive ? 1u : 0u;
+        c->GpuEngineTopology.NbAsymetricProcessingNodes = QcdxActiveNodes(a);
         c->WDDMVersion = DXGKDDI_WDDMv3_2;
         c->PreemptionCaps.GraphicsPreemptionGranularity = D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
         c->PreemptionCaps.ComputePreemptionGranularity = D3DKMDT_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY;
         c->SupportNonVGA = TRUE;
         c->SupportPerEngineTDR = TRUE;
-        c->SupportDirectFlip = FALSE;
+        c->SupportDirectFlip = (a->DisplayActive && a->EnableDirectFlipMpo >= 1u) ? TRUE : FALSE;
+        if (a->DisplayActive && a->EnableDirectFlipMpo >= 2u && QcdxDpuEnabled(a)) {
+            c->MaxOverlayPlanes = 2u;
+            c->SupportMultiPlaneOverlay = TRUE;
+            c->SupportMultiPlaneOverlayImmediateFlip = TRUE;
+            c->MaxQueuedMultiPlaneOverlayFlipVSync = 1u;
+            if (c->MaxQueuedFlipOnVSync < 1u) {
+                c->MaxQueuedFlipOnVSync = 1u;
+            }
+            c->FlipCaps.FlipOnVSyncMmIo = 1;
+        }
         c->MiscCaps.IndependentVidPnVSyncControl = a->DisplayActive ? 1 : 0;
         return STATUS_SUCCESS;
     }
@@ -142,6 +156,12 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
         if (q->OutputDataSize < sizeof(DXGK_NATIVE_FENCE_CAPS)) return STATUS_BUFFER_TOO_SMALL;
         DXGK_NATIVE_FENCE_CAPS *c = q->pOutputData;
         RtlZeroMemory(c, sizeof(*c));
+        if (a->NativeGpuFenceActive) {
+            c->MonitoredValueStride = 8u;
+            c->MapToGpuSystemProcess = TRUE;
+            c->MinimumAddress = QCDX_USER_VA_BASE;
+            c->MaximumAddress = QCDX_USER_VA_END - 1ULL;
+        }
         return STATUS_SUCCESS;
     }
 
@@ -157,7 +177,7 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
         UINT packed = *(const UINT *)q->pInputData;
         UINT node = packed & 0xFFFFu;
         UINT phys = packed >> 16;
-        if (phys || node >= QCDX_NODE_COUNT) return STATUS_INVALID_PARAMETER;
+        if (phys || node >= QcdxActiveNodes(a)) return STATUS_INVALID_PARAMETER;
         const ULONG baseSize = (ULONG)FIELD_OFFSET(DXGK_NODE_PERFDATA, MaxTransitionLatency);
         if (q->OutputDataSize < baseSize) return STATUS_BUFFER_TOO_SMALL;
         ULONG maxKhz = 0;
@@ -203,7 +223,7 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
         if (!a->Dxgk.DeviceHandle) return STATUS_DEVICE_NOT_READY;
         DXGK_PHYSICALADAPTERCAPS *c = q->pOutputData;
         RtlZeroMemory(c, sizeof(*c));
-        c->NumExecutionNodes = QCDX_NODE_COUNT;
+        c->NumExecutionNodes = QcdxActiveNodes(a);
         c->DxgkPhysicalAdapterHandle = a->Dxgk.DeviceHandle;
         c->Flags.GpuMmuSupported = 1;
         c->PagingNodeIndex = 1;
@@ -295,15 +315,27 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
              */
             chipId = QCT_CHIP_ID_ADRENO_8440;
         }
-        p->engines[0].chipFamily = QCT_CHIP_FAMILY_A8X;
-        p->engines[0].chipId = chipId;
-        p->engines[0].chipRevId = chipRevId;
-        p->engines[0].engineFlags = a->HwSchedActive ? 1u : 0u; /* bit 0 = HwQueue scheduling active */
+        uint32_t engineFlags = (a->HwSchedActive ? QCT_ENGINE_FLAG_HW_SCHEDULING : 0u) |
+                               (a->NativeGpuFenceActive ? QCT_ENGINE_FLAG_NATIVE_FENCE : 0u);
+        if (a->EnableMultiNode) {
+            for (ULONG i = 0; i < 5u; i++) {
+                p->engines[i].chipFamily = QCT_CHIP_FAMILY_A8X;
+                p->engines[i].chipId = chipId;
+                p->engines[i].chipRevId = chipRevId;
+                p->engines[i].engineFlags = engineFlags;
+            }
+            p->activeEngineMask = 0x11u; /* bit0 = 3D Core, bit4 = Compute; keep bit1(VPE)/2(Rot)/3,6,7(VPU) off */
+        } else {
+            p->engines[0].chipFamily = QCT_CHIP_FAMILY_A8X;
+            p->engines[0].chipId = chipId;
+            p->engines[0].chipRevId = chipRevId;
+            p->engines[0].engineFlags = engineFlags; /* bit0 = HwSched, bit1 = NativeGpuFence */
+            p->activeEngineMask = 1u;
+        }
 
         p->adapterStructVersion = QCT_ADAPTER_STRUCT_VERSION;
         p->gmemSizeBytes = QCT_GMEM_SIZE_ADRENO_830;
         p->systemMemSizeMb = a->SystemMemSizeMb ? a->SystemMemSizeMb : 12288u;
-        p->activeEngineMask = 1u;
         /*
          * libgsluser_qcom.dll (0x1802b69b8) loads UMDRIVERPRIVATE+0x19C via 16-bit `ldrh`,
          * which truncates 32-bit A8xx SQE ucode version 0x01500081 below qcvkarm64xum.dll's
@@ -401,7 +433,7 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
 
     if (q->Type == DXGKQAITYPE_HISTORYBUFFERPRECISION) {
         if (q->InputDataSize && (!q->pInputData || q->InputDataSize != sizeof(UINT) ||
-                                 *(const UINT *)q->pInputData >= QCDX_NODE_COUNT)) {
+                                 *(const UINT *)q->pInputData >= QcdxActiveNodes(a))) {
             return STATUS_INVALID_PARAMETER;
         }
         if (q->OutputDataSize < sizeof(DXGKARG_HISTORYBUFFERPRECISION)) return STATUS_BUFFER_TOO_SMALL;
@@ -437,6 +469,43 @@ NTSTATUS APIENTRY QcdxStandardAllocation(HANDLE adapter, DXGKARG_GETSTANDARDALLO
     D3DDDIFORMAT format = D3DDDIFMT_X8R8G8B8;
     UINT *pitchOut = NULL;
     uint32_t resType = QCT_RESOURCE_TYPE_TEX2D;
+
+    if (adapter && ((QCDX_ADAPTER *)adapter)->NativeGpuFenceActive &&
+        p->StandardAllocationType == D3DKMDT_STANDARDALLOCATION_FENCESTORAGE &&
+        p->pCreateFenceStorageData) {
+        D3DKMDT_FENCESTORAGESURFACEDATA *fs = p->pCreateFenceStorageData;
+        RtlZeroMemory(&fs->AllocationInfo, sizeof(fs->AllocationInfo));
+        fs->AllocationInfo.Size = PAGE_SIZE;
+        fs->AllocationInfo.PitchAlignedSize = PAGE_SIZE;
+        fs->AllocationInfo.Alignment = PAGE_SIZE;
+        fs->AllocationInfo.SupportedReadSegmentSet = 2u;
+        fs->AllocationInfo.SupportedWriteSegmentSet = 2u;
+        fs->AllocationInfo.PreferredSegment.Value = 0u;
+        fs->AllocationInfo.PreferredSegment.SegmentId0 = 2u;
+        fs->AllocationInfo.Flags.CpuVisible = 1u;
+        fs->AllocationInfo.Flags.Cached = 1u;
+
+        info.size = QCT_ALLOC_MIN_SIZE;
+        info.allocationSize = PAGE_SIZE;
+        info.alignment = PAGE_SIZE;
+        info.numSubresources = 1u;
+        info.resourceType = QCT_RESOURCE_TYPE_BUFFER;
+        info.format = (uint32_t)D3DDDIFMT_UNKNOWN;
+        info.bpp = 1u;
+        info.mipLevels = 1u;
+        info.arraySize = 1u;
+        info.sampleCount = 1u;
+        info.cpuMemFlags = QCT_CPUMEM_FLAG_CPU_VISIBLE | QCT_CPUMEM_FLAG_CPU_CACHED | QCT_CPUMEM_FLAG_GPUVA_RESIDENT;
+        if (p->pAllocationPrivateDriverData && p->AllocationPrivateDriverDataSize < sizeof(info)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        p->AllocationPrivateDriverDataSize = sizeof(info);
+        p->ResourcePrivateDriverDataSize = 0;
+        if (p->pAllocationPrivateDriverData) {
+            RtlCopyMemory(p->pAllocationPrivateDriverData, &info, sizeof(info));
+        }
+        return STATUS_SUCCESS;
+    }
 
     if (p->StandardAllocationType == D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE && p->pCreateStagingSurfaceData) {
         D3DKMDT_STAGINGSURFACEDATA *s = p->pCreateStagingSurfaceData;

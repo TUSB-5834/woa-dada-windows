@@ -89,7 +89,8 @@ enum qct_chip_family {
 
 /* Engine Flags (qct_umdriverprivate_engine_t.engineFlags) */
 #define QCT_ENGINE_FLAG_HW_SCHEDULING       (1u << 0)
-#define QCT_ENGINE_FLAG_BIT1                (1u << 1)
+#define QCT_ENGINE_FLAG_NATIVE_FENCE        (1u << 1)
+#define QCT_ENGINE_FLAG_BIT1                QCT_ENGINE_FLAG_NATIVE_FENCE
 #define QCT_ENGINE_FLAG_BIT2                (1u << 2)
 
 /* Adapter featureFlags (+0x5AC) & hwFeatureBits (+0x3C4) */
@@ -451,6 +452,12 @@ enum qct_escape_code {
 };
 
 /* Compatibility aliases matching generic GPU_INFO numbering */
+#define QCT_ESCAPE_PERFCOUNTER_MULTISELECT      QCT_ESCAPE_PERFCOUNTER_QUERY
+#define QCT_ESCAPE_PERFCOUNTER_MULTIDESELECT    QCT_ESCAPE_PERFCOUNTER_CONFIG
+#define QCT_ESCAPE_POWERSTATE_GET_NUM_STATES    QCT_ESCAPE_POWER_STATE_0
+#define QCT_ESCAPE_POWERSTATE_GET_STATE_DESC    QCT_ESCAPE_POWER_STATE_1
+#define QCT_ESCAPE_POWERSTATE_BEGINREGION       QCT_ESCAPE_POWER_STATE_2
+#define QCT_ESCAPE_POWERSTATE_ENDREGION         QCT_ESCAPE_POWER_STATE_3
 #define QCT_ESCAPE_GET_CALIBRATED_TIMESTAMPS    QCT_ESCAPE_READ_CALIBRATED_TIMESTAMPS
 #define QCT_ESCAPE_GPU_INFO_0                   QCT_ESCAPE_GET_GPU_STATIC_INFO
 #define QCT_ESCAPE_GPU_INFO_1                   QCT_ESCAPE_GET_GPU_FREQUENCY
@@ -493,6 +500,20 @@ QCT_STATIC_ASSERT(offsetof(qct_escape_header_t, status) == 0x14, "esc.status");
 #define QCT_ESCAPE_PERFCOUNTER_SELECT_SIZE              120u
 #define QCT_ESCAPE_PERFCOUNTER_DESELECT_SIZE            112u
 #define QCT_ESCAPE_PERFCOUNTER_READ_SIZE                120u
+#define QCT_ESCAPE_PERFCOUNTER_MULTISELECT_ENTRY_SIZE   36u
+#define QCT_ESCAPE_PERFCOUNTER_MULTISELECT_MIN_SIZE     104u
+#define QCT_ESCAPE_PERFCOUNTER_MULTIDESELECT_ENTRY_SIZE 24u
+#define QCT_ESCAPE_PERFCOUNTER_MULTIDESELECT_MIN_SIZE   92u
+#define QCT_ESCAPE_POWERSTATE_GET_NUM_STATES_SIZE       80u
+#define QCT_ESCAPE_POWERSTATE_GET_STATE_DESC_SIZE       1120u
+#define QCT_ESCAPE_POWERSTATE_BEGINREGION_SIZE          1104u
+#define QCT_ESCAPE_POWERSTATE_ENDREGION_SIZE            1108u
+#define QCT_ESCAPE_POWERSTATE_NAME_LEN                  20u
+#define QCT_ESCAPE_POWERSTATE_MSG_LEN                   1024u
+
+#define QCT_ESCAPE_SUBCMD_PERFCOUNTER_SELECT            2u
+#define QCT_ESCAPE_SUBCMD_PERFCOUNTER_MULTISELECT       0x10000005u
+#define QCT_ESCAPE_SUBCMD_PERFCOUNTER_MULTIDESELECT     0x10000006u
 #define QCT_ESCAPE_GET_GPU_STATIC_INFO_MIN_SIZE         104u
 #define QCT_ESCAPE_GET_GPU_FREQUENCY_SIZE               112u
 #define QCT_ESCAPE_GET_GPU_FREQUENCY_INFO_MIN_SIZE      104u
@@ -652,6 +673,107 @@ QCT_STATIC_ASSERT(offsetof(qct_escape_perfcounter_read_t, flags) == 0x4C, "pcrea
 QCT_STATIC_ASSERT(offsetof(qct_escape_perfcounter_read_t, outStructSize) == 0x5C, "pcread.outStructSize");
 QCT_STATIC_ASSERT(offsetof(qct_escape_perfcounter_read_t, outValueLo) == 0x60, "pcread.outValueLo");
 QCT_STATIC_ASSERT(offsetof(qct_escape_perfcounter_read_t, outValueHi) == 0x64, "pcread.outValueHi");
+
+typedef struct qct_escape_perfcounter_multiselect_entry {
+    uint32_t group;                 /* +0x00: KGSL_PERFCOUNTER_GROUP_* */
+    uint32_t countable;             /* +0x04: hardware countable id */
+    uint32_t status;                /* +0x08: 1 = selected/valid, 0 = failed */
+    uint32_t outRegLo;              /* +0x0C: lower 32-bit counter MMIO register dword offset */
+    uint32_t outRegHi;              /* +0x10: upper 32-bit counter MMIO register dword offset */
+    uint32_t reserved[4];           /* +0x14..+0x23 */
+} qct_escape_perfcounter_multiselect_entry_t;
+
+QCT_STATIC_ASSERT(sizeof(qct_escape_perfcounter_multiselect_entry_t) == QCT_ESCAPE_PERFCOUNTER_MULTISELECT_ENTRY_SIZE,
+                  "qct_escape_perfcounter_multiselect_entry_t must be 36 bytes");
+
+typedef struct qct_escape_perfcounter_multiselect {
+    qct_escape_header_t header;     /* +0x00: escapeCode=0x10000005, subCommand=0x10000005 */
+    uint32_t count;                 /* +0x40: number of entries */
+    qct_escape_perfcounter_multiselect_entry_t entries[1]; /* +0x44: count entries */
+} qct_escape_perfcounter_multiselect_t;
+
+QCT_STATIC_ASSERT(sizeof(qct_escape_perfcounter_multiselect_t) == QCT_ESCAPE_PERFCOUNTER_MULTISELECT_MIN_SIZE,
+                  "qct_escape_perfcounter_multiselect_t must be 104 bytes");
+QCT_STATIC_ASSERT(offsetof(qct_escape_perfcounter_multiselect_t, count) == 0x40, "pcmultisel.count");
+QCT_STATIC_ASSERT(offsetof(qct_escape_perfcounter_multiselect_t, entries) == 0x44, "pcmultisel.entries");
+
+typedef struct qct_escape_perfcounter_multideselect_entry {
+    uint32_t group;                 /* +0x00: KGSL_PERFCOUNTER_GROUP_* */
+    uint32_t countable;             /* +0x04: hardware countable id */
+    uint32_t reserved[4];           /* +0x08..+0x17 */
+} qct_escape_perfcounter_multideselect_entry_t;
+
+QCT_STATIC_ASSERT(sizeof(qct_escape_perfcounter_multideselect_entry_t) == QCT_ESCAPE_PERFCOUNTER_MULTIDESELECT_ENTRY_SIZE,
+                  "qct_escape_perfcounter_multideselect_entry_t must be 24 bytes");
+
+typedef struct qct_escape_perfcounter_multideselect {
+    qct_escape_header_t header;     /* +0x00: escapeCode=0x10000006, subCommand=0x10000006 */
+    uint32_t count;                 /* +0x40: number of entries */
+    qct_escape_perfcounter_multideselect_entry_t entries[1]; /* +0x44: count entries */
+} qct_escape_perfcounter_multideselect_t;
+
+QCT_STATIC_ASSERT(sizeof(qct_escape_perfcounter_multideselect_t) == QCT_ESCAPE_PERFCOUNTER_MULTIDESELECT_MIN_SIZE,
+                  "qct_escape_perfcounter_multideselect_t must be 92 bytes");
+QCT_STATIC_ASSERT(offsetof(qct_escape_perfcounter_multideselect_t, count) == 0x40, "pcmultidesel.count");
+QCT_STATIC_ASSERT(offsetof(qct_escape_perfcounter_multideselect_t, entries) == 0x44, "pcmultidesel.entries");
+
+typedef struct qct_escape_powerstate_get_num_states {
+    qct_escape_header_t header;     /* +0x00: escapeCode=0x10000007 */
+    uint32_t inStructSize;          /* +0x40 */
+    uint32_t inReserved;            /* +0x44 */
+    uint32_t outStructSize;         /* +0x48 */
+    uint32_t numPowerStates;        /* +0x4C: number of power states */
+} qct_escape_powerstate_get_num_states_t;
+
+QCT_STATIC_ASSERT(sizeof(qct_escape_powerstate_get_num_states_t) == QCT_ESCAPE_POWERSTATE_GET_NUM_STATES_SIZE,
+                  "qct_escape_powerstate_get_num_states_t must be 80 bytes");
+QCT_STATIC_ASSERT(offsetof(qct_escape_powerstate_get_num_states_t, numPowerStates) == 0x4C, "psnum.numPowerStates");
+
+typedef struct qct_escape_powerstate_get_state_desc {
+    qct_escape_header_t header;     /* +0x00: escapeCode=0x10000008 */
+    uint32_t inStructSize;          /* +0x40 */
+    uint32_t stateIndex;            /* +0x44: requested power state index */
+    uint32_t outStructSize;         /* +0x48 */
+    char     stateName[QCT_ESCAPE_POWERSTATE_NAME_LEN]; /* +0x4C..+0x5F: state name (non-empty when valid) */
+    char     stateDesc[QCT_ESCAPE_POWERSTATE_MSG_LEN];  /* +0x60..+0x45F: description or error text */
+} qct_escape_powerstate_get_state_desc_t;
+
+QCT_STATIC_ASSERT(sizeof(qct_escape_powerstate_get_state_desc_t) == QCT_ESCAPE_POWERSTATE_GET_STATE_DESC_SIZE,
+                  "qct_escape_powerstate_get_state_desc_t must be 1120 bytes");
+QCT_STATIC_ASSERT(offsetof(qct_escape_powerstate_get_state_desc_t, stateIndex) == 0x44, "psdesc.stateIndex");
+QCT_STATIC_ASSERT(offsetof(qct_escape_powerstate_get_state_desc_t, stateName) == 0x4C, "psdesc.stateName");
+QCT_STATIC_ASSERT(offsetof(qct_escape_powerstate_get_state_desc_t, stateDesc) == 0x60, "psdesc.stateDesc");
+
+typedef struct qct_escape_powerstate_beginregion {
+    qct_escape_header_t header;     /* +0x00: escapeCode=0x10000009 */
+    uint32_t inStructSize;          /* +0x40 */
+    uint32_t perfLevel;             /* +0x44: requested performance level */
+    uint32_t outStructSize;         /* +0x48 */
+    uint32_t overridden;            /* +0x4C: 1 if lock/override succeeded */
+    char     errMsg[QCT_ESCAPE_POWERSTATE_MSG_LEN]; /* +0x50..+0x44F */
+} qct_escape_powerstate_beginregion_t;
+
+QCT_STATIC_ASSERT(sizeof(qct_escape_powerstate_beginregion_t) == QCT_ESCAPE_POWERSTATE_BEGINREGION_SIZE,
+                  "qct_escape_powerstate_beginregion_t must be 1104 bytes");
+QCT_STATIC_ASSERT(offsetof(qct_escape_powerstate_beginregion_t, perfLevel) == 0x44, "psbegin.perfLevel");
+QCT_STATIC_ASSERT(offsetof(qct_escape_powerstate_beginregion_t, overridden) == 0x4C, "psbegin.overridden");
+QCT_STATIC_ASSERT(offsetof(qct_escape_powerstate_beginregion_t, errMsg) == 0x50, "psbegin.errMsg");
+
+typedef struct qct_escape_powerstate_endregion {
+    qct_escape_header_t header;     /* +0x00: escapeCode=0x1000000A */
+    uint32_t inStructSize;          /* +0x40 */
+    uint32_t inReserved;            /* +0x44 */
+    uint32_t outStructSize;         /* +0x48 */
+    uint32_t result;                /* +0x4C: 1 if region ended */
+    uint32_t powerStateSustained;   /* +0x50: 1 if power level sustained (not overridden), 0 if overridden */
+    char     errMsg[QCT_ESCAPE_POWERSTATE_MSG_LEN]; /* +0x54..+0x453 */
+} qct_escape_powerstate_endregion_t;
+
+QCT_STATIC_ASSERT(sizeof(qct_escape_powerstate_endregion_t) == QCT_ESCAPE_POWERSTATE_ENDREGION_SIZE,
+                  "qct_escape_powerstate_endregion_t must be 1108 bytes");
+QCT_STATIC_ASSERT(offsetof(qct_escape_powerstate_endregion_t, result) == 0x4C, "psend.result");
+QCT_STATIC_ASSERT(offsetof(qct_escape_powerstate_endregion_t, powerStateSustained) == 0x50, "psend.powerStateSustained");
+QCT_STATIC_ASSERT(offsetof(qct_escape_powerstate_endregion_t, errMsg) == 0x54, "psend.errMsg");
 
 typedef struct qct_escape_gpu_static_info {
     qct_escape_header_t header; /* +0x00 */
@@ -1115,10 +1237,12 @@ typedef struct qct_escape_dada_dpu_info {
     uint32_t                  lastPitch;        /* +0x0C8 */
     uint32_t                  lastMetaPitch;    /* +0x0CC */
     qct_dada_dpu_pipe_info_t  pipes[QCT_DADA_DPU_MAX_PIPES]; /* +0x0D0: 256 bytes */
+    uint64_t                  directFlips;      /* +0x1D0: Phase 2 DirectFlip commits */
+    uint64_t                  mpoFlips;         /* +0x1D8: Phase 2 multi-plane MPO commits */
 } qct_escape_dada_dpu_info_t;
 
-QCT_STATIC_ASSERT(sizeof(qct_escape_dada_dpu_info_t) == 464u,
-                  "qct_escape_dada_dpu_info_t must be 464 bytes");
+QCT_STATIC_ASSERT(sizeof(qct_escape_dada_dpu_info_t) == 480u,
+                  "qct_escape_dada_dpu_info_t must be 480 bytes");
 QCT_STATIC_ASSERT(offsetof(qct_escape_dada_dpu_info_t, pipes) == 0x0D0, "dpuinfo.pipes");
 
 #define QCT_ESCAPE_DADA_THERMAL_INFO        0x0000DD89u

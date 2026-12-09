@@ -546,6 +546,7 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     InitializeListHead(&a->Free);
     InitializeListHead(&a->Inflight);
     InitializeListHead(&a->Contexts);
+    InitializeListHead(&a->NativeFences);
     KeInitializeDpc(&a->WakeDpc, WakeDpcRoutine, a);
     KeInitializeDpc(&a->DisplayWakeDpc, DisplayWakeDpcRoutine, a);
     KeInitializeDpc(&a->VsyncWakeDpc, VsyncWakeDpcRoutine, a);
@@ -613,6 +614,23 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     ULONG enableDpuUbwc = 0;
     (VOID)QcdxReadServiceDwordParam(L"EnableDpuUbwc", &enableDpuUbwc);
     a->EnableDpuUbwc = (enableDpuUbwc != 0) && (a->ChipIdOverride == QCT_CHIP_ID_ADRENO_830);
+    ULONG enableDirectFlipMpo = 0;
+    (VOID)QcdxReadServiceDwordParam(L"EnableDirectFlipMpo", &enableDirectFlipMpo);
+    a->EnableDirectFlipMpo = (enableDirectFlipMpo > 2u) ? 2u : enableDirectFlipMpo;
+    ULONG enableLtpoVrr = 0;
+    (VOID)QcdxReadServiceDwordParam(L"EnableLtpoVrr", &enableLtpoVrr);
+    a->EnableLtpoVrr = (enableLtpoVrr != 0u) ? 1u : 0u;
+    ULONG enableMultiNode = 0;
+    (VOID)QcdxReadServiceDwordParam(L"EnableMultiNode", &enableMultiNode);
+    a->EnableMultiNode = (enableMultiNode != 0u) ? 1u : 0u;
+    a->ActiveNodeCount = a->EnableMultiNode ? QCDX_MAX_NODES : QCDX_BASE_NODE_COUNT;
+    ULONG enableNativeGpuFence = 0;
+    (VOID)QcdxReadServiceDwordParam(L"EnableNativeGpuFence", &enableNativeGpuFence);
+    a->EnableNativeGpuFence = (enableNativeGpuFence != 0u) ? 1u : 0u;
+    a->NativeGpuFenceActive = FALSE;
+    ULONG enableGgpmCounters = 0;
+    (VOID)QcdxReadServiceDwordParam(L"EnableGgpmCounters", &enableGgpmCounters);
+    a->EnableGgpmCounters = (enableGgpmCounters != 0u) ? 1u : 0u;
     a->EnableDirectSubmit = TRUE;
     a->DpuInitStatus = STATUS_NOT_SUPPORTED;
     ULONG kgslRegFix = 0;
@@ -934,14 +952,18 @@ static NTSTATUS StartDevice(PVOID context, PDXGK_START_INFO start, PDXGKRNL_INTE
             DXGKARGCB_QUERYFEATURESUPPORT nfence = {0};
             nfence.DeviceHandle = dxgk->DeviceHandle;
             nfence.FeatureId = DXGK_FEATURE_NATIVE_FENCE;
-            nfence.DriverSupportState = DXGK_FEATURE_SUPPORT_ALWAYS_OFF;
+            nfence.DriverSupportState = a->EnableNativeGpuFence
+                                        ? DXGK_FEATURE_SUPPORT_STABLE
+                                        : DXGK_FEATURE_SUPPORT_ALWAYS_OFF;
             NTSTATUS nfenceSt = dxgk->DxgkCbQueryFeatureSupport(&nfence);
+            a->NativeGpuFenceActive = (a->EnableNativeGpuFence && NT_SUCCESS(nfenceSt) && nfence.Enabled) ? TRUE : FALSE;
 
             QcdxTraceRecord(a, QCT_TRACE_START_DEVICE, 0xFEAu,
                             (a->HwSchedActive ? 1u : 0u) |
-                            (nfence.Enabled ? 2u : 0u) |
+                            (a->NativeGpuFenceActive ? 2u : 0u) |
                             (a->EnableDirectSubmit ? 4u : 0u) |
-                            (a->EnableWddm32HwSched ? 8u : 0u),
+                            (a->EnableWddm32HwSched ? 8u : 0u) |
+                            (a->EnableMultiNode ? 16u : 0u),
                             (uint32_t)hwschSt, nfenceSt);
         }
 
@@ -1033,8 +1055,13 @@ static VOID DpcRoutine(PVOID context) {
     QCDX_ADAPTER *a = context;
     GpuDpc(&a->Hardware);
     KeSetEvent(&a->Wake, IO_NO_INCREMENT, FALSE);
-    if (InterlockedExchange(&a->SchedulerDpcPending, 0)) {
+    BOOLEAN schedPending = (InterlockedExchange(&a->SchedulerDpcPending, 0) != 0);
+    BOOLEAN nfPending = (InterlockedExchange(&a->NativeFenceDpcPending, 0) != 0);
+    if (schedPending || nfPending) {
         a->Dxgk.DxgkCbNotifyDpc(a->Dxgk.DeviceHandle);
+    }
+    if (nfPending) {
+        QcdxNativeFenceDpcNotify(a);
     }
 }
 
@@ -1058,8 +1085,8 @@ static NTSTATUS QueryDeviceDescriptor(PVOID context, ULONG child, PDXGK_DEVICE_D
     return QcdxDisplayDeviceDescriptor((QCDX_ADAPTER *)context, child, descriptor);
 }
 
-static NTSTATUS ResetToFence(QCDX_ADAPTER *a, ULONG aborted[QCDX_NODE_COUNT]) {
-    ULONG boundary[QCDX_NODE_COUNT];
+static NTSTATUS ResetToFence(QCDX_ADAPTER *a, ULONG aborted[QCDX_MAX_NODES]) {
+    ULONG boundary[QCDX_MAX_NODES] = {0};
     QcdxFreezeFences(a, boundary);
     StopWorker(a);
     InterlockedExchange64(&a->FaultFence, 0);
@@ -1083,7 +1110,8 @@ static NTSTATUS ResetToFence(QCDX_ADAPTER *a, ULONG aborted[QCDX_NODE_COUNT]) {
     PlatformLockRelease(&gpuBootGuard);
 
     if (NT_SUCCESS(status)) {
-        for (ULONG node = 0; node < QCDX_NODE_COUNT; node++) {
+        ULONG nodes = QcdxActiveNodes(a);
+        for (ULONG node = 0; node < nodes; node++) {
             a->Completed[node] = aborted[node] = boundary[node];
         }
         InterlockedExchange(&a->PendingTlbFlush, 1);
@@ -1118,7 +1146,7 @@ static NTSTATUS SetPowerState(PVOID context, ULONG uid, DEVICE_POWER_STATE state
     }
     NTSTATUS status = STATUS_SUCCESS;
     if (!a->Thread) {
-        ULONG aborted[QCDX_NODE_COUNT];
+        ULONG aborted[QCDX_MAX_NODES] = {0};
         status = ResetToFence(a, aborted);
         if (NT_SUCCESS(status)) status = StartWorker(a);
     }
@@ -1166,8 +1194,8 @@ typedef struct {
     ULONG TraceFaultCount;
     ULONG ScanoutSegment;
     ULONG ScanoutPitch;
-    ULONG Completed[QCDX_NODE_COUNT];
-    ULONG LastSubmitted[QCDX_NODE_COUNT];
+    ULONG Completed[QCDX_MAX_NODES];
+    ULONG LastSubmitted[QCDX_MAX_NODES];
     ULONG HwSubmitted;
     ULONG HwFenceBr;
     ULONG HwFenceBv;
@@ -1241,7 +1269,7 @@ static NTSTATUS QcdxPopulateDbgInfo(QCDX_ADAPTER *a, UINT reason, PVOID buffer, 
     hdr->TraceFaultCount = (ULONG)a->TraceFaultCount;
     hdr->ScanoutSegment = a->ScanoutSegment;
     hdr->ScanoutPitch = a->ScanoutPitch;
-    for (ULONG n = 0; n < QCDX_NODE_COUNT; n++) {
+    for (ULONG n = 0; n < QcdxActiveNodes(a); n++) {
         hdr->Completed[n] = a->Completed[n];
         hdr->LastSubmitted[n] = a->LastSubmitted[n];
     }
@@ -1382,7 +1410,7 @@ static VOID APIENTRY SetStablePowerState(HANDLE adapter, const DXGKARG_SETSTABLE
 static NTSTATUS APIENTRY CalibrateGpuClock(HANDLE adapter, UINT32 node, UINT32 engine,
                                            DXGKARG_CALIBRATEGPUCLOCK *p) {
     QCDX_ADAPTER *a = adapter;
-    if (node >= QCDX_NODE_COUNT || engine || !p) return STATUS_INVALID_PARAMETER;
+    if (node >= QcdxActiveNodes(a) || engine || !p) return STATUS_INVALID_PARAMETER;
     LARGE_INTEGER freq = {0};
     LARGE_INTEGER before = KeQueryPerformanceCounter(&freq);
     ULONGLONG counter = 0;
@@ -1555,7 +1583,7 @@ fail:
 
 static NTSTATUS APIENTRY CreateContext(HANDLE device, DXGKARG_CREATECONTEXT *p) {
     QCDX_DEVICE *d = device;
-    if (!d || !p || p->NodeOrdinal >= QCDX_NODE_COUNT || p->EngineAffinity > 1) {
+    if (!d || !p || p->NodeOrdinal >= QcdxActiveNodes(d->Adapter) || p->EngineAffinity > 1) {
         return STATUS_INVALID_PARAMETER;
     }
     if (p->Flags.VirtualAddressing && !p->Flags.SystemContext &&
@@ -1753,14 +1781,14 @@ static NTSTATUS APIENTRY DescribeAllocation(HANDLE adapter, DXGKARG_DESCRIBEALLO
 
 static NTSTATUS APIENTRY QueryCurrentFence(HANDLE adapter, DXGKARG_QUERYCURRENTFENCE *p) {
     QCDX_ADAPTER *a = adapter;
-    if (!p || p->NodeOrdinal >= QCDX_NODE_COUNT || p->EngineOrdinal) return STATUS_INVALID_PARAMETER;
+    if (!p || p->NodeOrdinal >= QcdxActiveNodes(a) || p->EngineOrdinal) return STATUS_INVALID_PARAMETER;
     p->CurrentFence = a->Completed[p->NodeOrdinal];
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS APIENTRY PreemptCommand(HANDLE adapter, const DXGKARG_PREEMPTCOMMAND *p) {
     QCDX_ADAPTER *a = adapter;
-    if (!p || p->NodeOrdinal >= QCDX_NODE_COUNT || p->EngineOrdinal) return STATUS_INVALID_PARAMETER;
+    if (!p || p->NodeOrdinal >= QcdxActiveNodes(a) || p->EngineOrdinal) return STATUS_INVALID_PARAMETER;
     a->Preemption[p->NodeOrdinal] = p->PreemptionFenceId;
     InterlockedOr(&a->PreemptPending, 1L << p->NodeOrdinal);
     KeSetEvent(&a->Wake, IO_NO_INCREMENT, FALSE);
@@ -1769,10 +1797,29 @@ static NTSTATUS APIENTRY PreemptCommand(HANDLE adapter, const DXGKARG_PREEMPTCOM
 
 static NTSTATUS APIENTRY GetNodeMetadata(HANDLE adapter, UINT node, DXGKARG_GETNODEMETADATA *p) {
     QCDX_ADAPTER *a = adapter;
-    if (!p || node >= QCDX_NODE_COUNT) return STATUS_INVALID_PARAMETER;
+    if (!p || node >= QcdxActiveNodes(a)) return STATUS_INVALID_PARAMETER;
     RtlZeroMemory(p, sizeof(*p));
-    p->EngineType = (node == 0) ? DXGK_ENGINE_TYPE_3D : DXGK_ENGINE_TYPE_OTHER;
     p->GpuMmuSupported = 1;
+    if (a && a->EnableMultiNode) {
+        static const struct {
+            DXGK_ENGINE_TYPE Type;
+            PCWSTR Name;
+            BOOLEAN SupportsContextSched;
+        } kMultiNodeMeta[QCDX_MAX_NODES] = {
+            { DXGK_ENGINE_TYPE_3D,               L"Adreno 830 3D",    TRUE  },
+            { DXGK_ENGINE_TYPE_OTHER,            L"Paging",           FALSE },
+            { DXGK_ENGINE_TYPE_OTHER,            L"Compute",          TRUE  },
+            { DXGK_ENGINE_TYPE_VIDEO_PROCESSING, L"Video Processing", TRUE  },
+        };
+        p->EngineType = kMultiNodeMeta[node].Type;
+        if (a->HwSchedActive && kMultiNodeMeta[node].SupportsContextSched) {
+            p->Flags.ContextSchedulingSupported = 1;
+            p->Flags.RingBufferFenceRelease = 0;
+            p->Flags.MaxInFlightHwQueueBuffers = 8;
+        }
+        return RtlStringCchCopyW(p->FriendlyName, RTL_NUMBER_OF(p->FriendlyName), kMultiNodeMeta[node].Name);
+    }
+    p->EngineType = (node == 0) ? DXGK_ENGINE_TYPE_3D : DXGK_ENGINE_TYPE_OTHER;
     if (node == 0 && a && a->HwSchedActive) {
         p->Flags.ContextSchedulingSupported = 1;
         p->Flags.RingBufferFenceRelease = 0;
@@ -1783,7 +1830,7 @@ static NTSTATUS APIENTRY GetNodeMetadata(HANDLE adapter, UINT node, DXGKARG_GETN
 }
 
 static NTSTATUS APIENTRY ResetFromTimeout(HANDLE adapter) {
-    ULONG aborted[QCDX_NODE_COUNT] = {0};
+    ULONG aborted[QCDX_MAX_NODES] = {0};
     return ResetToFence(adapter, aborted);
 }
 
@@ -1794,15 +1841,15 @@ static NTSTATUS APIENTRY RestartFromTimeout(HANDLE adapter) {
 }
 
 static NTSTATUS APIENTRY QueryDependentEngineGroup(HANDLE adapter, DXGKARG_QUERYDEPENDENTENGINEGROUP *p) {
-    UNREFERENCED_PARAMETER(adapter);
-    if (!p || p->NodeOrdinal >= QCDX_NODE_COUNT || p->EngineOrdinal) return STATUS_INVALID_PARAMETER;
-    p->DependentNodeOrdinalMask = (1u << QCDX_NODE_COUNT) - 1u;
+    QCDX_ADAPTER *a = adapter;
+    if (!p || p->NodeOrdinal >= QcdxActiveNodes(a) || p->EngineOrdinal) return STATUS_INVALID_PARAMETER;
+    p->DependentNodeOrdinalMask = (1u << QcdxActiveNodes(a)) - 1u;
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS APIENTRY QueryEngineStatus(HANDLE adapter, DXGKARG_QUERYENGINESTATUS *p) {
     QCDX_ADAPTER *a = adapter;
-    if (!p || p->NodeOrdinal >= QCDX_NODE_COUNT || p->EngineOrdinal) return STATUS_INVALID_PARAMETER;
+    if (!p || p->NodeOrdinal >= QcdxActiveNodes(a) || p->EngineOrdinal) return STATUS_INVALID_PARAMETER;
     p->EngineStatus.Value = 0;
     p->EngineStatus.Responsive = !a->Failed;
     return STATUS_SUCCESS;
@@ -1810,8 +1857,8 @@ static NTSTATUS APIENTRY QueryEngineStatus(HANDLE adapter, DXGKARG_QUERYENGINEST
 
 static NTSTATUS APIENTRY ResetEngine(HANDLE adapter, DXGKARG_RESETENGINE *p) {
     QCDX_ADAPTER *a = adapter;
-    if (!p || p->NodeOrdinal >= QCDX_NODE_COUNT || p->EngineOrdinal) return STATUS_INVALID_PARAMETER;
-    ULONG aborted[QCDX_NODE_COUNT] = {0};
+    if (!p || p->NodeOrdinal >= QcdxActiveNodes(a) || p->EngineOrdinal) return STATUS_INVALID_PARAMETER;
+    ULONG aborted[QCDX_MAX_NODES] = {0};
     NTSTATUS status = ResetToFence(a, aborted);
     if (NT_SUCCESS(status)) p->LastAbortedFenceId = aborted[p->NodeOrdinal];
     return NT_SUCCESS(status) ? RestartFromTimeout(a) : status;
@@ -1819,14 +1866,14 @@ static NTSTATUS APIENTRY ResetEngine(HANDLE adapter, DXGKARG_RESETENGINE *p) {
 
 static NTSTATUS APIENTRY ResetHwEngine(HANDLE adapter, DXGKARG_RESETHWENGINE *p) {
     QCDX_ADAPTER *a = adapter;
-    if (!a || !p || p->NodeOrdinal >= QCDX_NODE_COUNT || p->EngineOrdinal) return STATUS_INVALID_PARAMETER;
-    ULONG aborted[QCDX_NODE_COUNT] = {0};
+    if (!a || !p || p->NodeOrdinal >= QcdxActiveNodes(a) || p->EngineOrdinal) return STATUS_INVALID_PARAMETER;
+    ULONG aborted[QCDX_MAX_NODES] = {0};
     return ResetToFence(a, aborted);
 }
 
 static NTSTATUS APIENTRY ResumeHwEngine(HANDLE adapter, DXGKARG_RESUMEHWENGINE *p) {
     QCDX_ADAPTER *a = adapter;
-    if (!a || !p || p->NodeOrdinal >= QCDX_NODE_COUNT || p->EngineOrdinal) return STATUS_INVALID_PARAMETER;
+    if (!a || !p || p->NodeOrdinal >= QcdxActiveNodes(a) || p->EngineOrdinal) return STATUS_INVALID_PARAMETER;
     return RestartFromTimeout(a);
 }
 
@@ -1916,6 +1963,18 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT object, PUNICODE_STRING path) {
     (VOID)QcdxReadServiceDwordParam(L"EnableUnifiedDisplay", &enableDisplay);
     if (enableDisplay != 0) {
         QcdxDisplayRegisterDdi(d);
+    }
+    ULONG enableNativeFence = 0;
+    (VOID)QcdxReadServiceDwordParam(L"EnableNativeGpuFence", &enableNativeFence);
+    if (enableNativeFence != 0) {
+        d->DxgkDdiCreateNativeFence = QcdxCreateNativeFence;
+        d->DxgkDdiDestroyNativeFence = QcdxDestroyNativeFence;
+        d->DxgkDdiOpenNativeFence = QcdxOpenNativeFence;
+        d->DxgkDdiCloseNativeFence = QcdxCloseNativeFence;
+        d->DxgkDdiUpdateMonitoredValues = QcdxUpdateMonitoredValues;
+        d->DxgkDdiUpdateCurrentValuesFromCpu = QcdxUpdateCurrentValuesFromCpu;
+        d->DxgkDdiSetNativeFenceLogBuffer = QcdxSetNativeFenceLogBuffer;
+        d->DxgkDdiUpdateNativeFenceLogs = QcdxUpdateNativeFenceLogs;
     }
     DadaGpuDriverObject = object;
     DadaRenderOpenTrace(object);

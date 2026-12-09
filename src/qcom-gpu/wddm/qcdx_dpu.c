@@ -139,6 +139,15 @@ typedef struct {
     QCDX_DPU_CTL Ctls[6];
     ULONG CtlCount;
     ULONG ActiveMixers;
+    ULONG OrigLmStage1Op[2];
+    ULONG OrigLmStage1Sel[2];
+    ULONG OrigLmStage1Const[2];
+    ULONG OrigCtlActive[6];
+    ULONG OrigCtlFetchActive[6];
+    ULONG LastFlushMask[6];
+    BOOLEAN OverlayPipesValid;
+    BOOLEAN ActiveHasOverlay;
+    BOOLEAN OverlayNeedsFlush;
     ULONG Intf;
     ULONG Frame;
     ULONG AutoRefresh;
@@ -163,6 +172,8 @@ typedef struct {
     volatile LONG64 Applied;
     volatile LONG64 TiledFlipCount;
     volatile LONG64 UbwcFlipCount;
+    volatile LONG64 DirectFlipCount;
+    volatile LONG64 MpoFlipCount;
     volatile LONG64 TeEdgeCount;
     volatile LONG LastFlipMode;
     volatile LONG LatchedUbwcErr;
@@ -503,10 +514,45 @@ static NTSTATUS ReleaseClocks(QCDX_DPU *d) {
     return STATUS_SUCCESS;
 }
 
+#define DPU_CTL_OVERLAY_FLUSH_MASK ((1u << 2) | (1u << 18) | (1u << 6) | (1u << 7) | (1u << 17))
+#define DPU_CTL_OVERLAY_ACTIVE_MASK ((1u << 18) | (1u << 19))
+
+static BOOLEAN IsNv12OverlayFormat(ULONG fmt) {
+    return (fmt == 103u || fmt == 0x3231564Eu);
+}
+
+static BOOLEAN IsYuy2OverlayFormat(ULONG fmt) {
+    return (fmt == 107u || fmt == D3DDDIFMT_YUY2);
+}
+
+static VOID UnstageOverlayHardware(QCDX_DPU *d, BOOLEAN restoreOrig) {
+    if (!d || !d->OverlayPipesValid) return;
+    static const ULONG lmBases[2] = {0x44000u, 0x45000u};
+    for (ULONG m = 0; m < 2u; m++) {
+        if (!(d->ActiveMixers & (1u << m))) continue;
+        DpuWrite(d, lmBases[m] + 0x70u, d->OrigLmStage1Op[m]);
+        DpuWrite(d, lmBases[m] + 0x74u, restoreOrig ? d->OrigLmStage1Sel[m] : 0x0000C0C0u);
+        DpuWrite(d, lmBases[m] + 0x78u, d->OrigLmStage1Const[m]);
+    }
+    for (ULONG i = 0; i < d->CtlCount; i++) {
+        DpuWrite(d, d->Ctls[i].Base + 0x12Cu, d->OrigCtlActive[i]);
+        DpuWrite(d, d->Ctls[i].Base + 0x0FCu, d->OrigCtlFetchActive[i]);
+    }
+    if (restoreOrig) {
+        for (ULONG m = 0; m < 2u; m++) {
+            ULONG base = PipeDescriptions[2u + m].Base;
+            DpuWrite(d, base + 0xA04u, 0u);
+            DpuWrite(d, base + 0x1A00u, 0u);
+        }
+    }
+}
+
 static VOID FlushCtls(QCDX_DPU *d) {
     KeMemoryBarrier();
     for (ULONG i = 0; i < d->CtlCount; i++) {
-        DpuWrite(d, d->Ctls[i].Base + 0x18u, d->Ctls[i].Mask);
+        ULONG mask = d->Ctls[i].Mask | (d->OverlayNeedsFlush ? DPU_CTL_OVERLAY_FLUSH_MASK : 0u);
+        d->LastFlushMask[i] = mask;
+        DpuWrite(d, d->Ctls[i].Base + 0x18u, mask);
     }
     if (!d->AutoRefresh) {
         for (ULONG i = 0; i < d->CtlCount; i++) {
@@ -517,7 +563,8 @@ static VOID FlushCtls(QCDX_DPU *d) {
 
 static BOOLEAN FlushComplete(QCDX_DPU *d) {
     for (ULONG i = 0; i < d->CtlCount; i++) {
-        if (DpuRead(d, d->Ctls[i].Base + 0x18u) & d->Ctls[i].Mask) return FALSE;
+        ULONG waitMask = d->LastFlushMask[i] ? d->LastFlushMask[i] : d->Ctls[i].Mask;
+        if (DpuRead(d, d->Ctls[i].Base + 0x18u) & waitMask) return FALSE;
     }
     return TRUE;
 }
@@ -548,6 +595,11 @@ static VOID ProgramInheritedGopPipes(QCDX_DPU *d) {
         DpuWrite(d, p->Base + 0x44u, p->OrigUbwcStatic44);
         DpuWrite(d, p->Base + 0x48u, p->OrigFetchConfig48);
     }
+    if (d->ActiveHasOverlay || d->OverlayNeedsFlush) {
+        UnstageOverlayHardware(d, TRUE);
+        d->OverlayNeedsFlush = TRUE;
+    }
+    d->ActiveHasOverlay = FALSE;
     d->ActiveIsGop = TRUE;
     d->ActiveIsTiled = FALSE;
     d->ActiveIsUbwc = FALSE;
@@ -860,6 +912,252 @@ static VOID ProgramDsppColorHardware(QCDX_DPU *d, const QCDX_DPU_COLOR *c, BOOLE
     d->ColorActive = (gamutEn || pccEn || gcEn || ditherEn);
 }
 
+static VOID ComputeOverlayFormatRegs(ULONG fmt, BOOLEAN isTiled, BOOLEAN isUbwc,
+                                     PULONG outFmt, PULONG outUnpack,
+                                     PBOOLEAN outYuv, PBOOLEAN outAlpha,
+                                     PULONG outHsub, PULONG outVsub) {
+    ULONG srcFmt = 0x000237FFu;
+    ULONG unpack = 0x03020001u;
+    BOOLEAN isYuv = FALSE;
+    BOOLEAN hasAlpha = TRUE;
+    ULONG hsub = 1u, vsub = 1u;
+
+    if (IsNv12OverlayFormat(fmt)) {
+        srcFmt = 0x0192923Fu;
+        unpack = 0x00000201u;
+        isYuv = TRUE;
+        hasAlpha = FALSE;
+        hsub = 2u;
+        vsub = 2u;
+    } else if (IsYuy2OverlayFormat(fmt)) {
+        srcFmt = 0x0082B23Fu;
+        unpack = 0x02000100u;
+        isYuv = TRUE;
+        hasAlpha = FALSE;
+        hsub = 2u;
+        vsub = 1u;
+    } else if (fmt == 24u || fmt == D3DDDIFMT_A2B10G10R10 || fmt == D3DDDIFMT_A2R10G10B10) {
+        srcFmt = 0x000277FFu;
+        unpack = (fmt == D3DDDIFMT_A2R10G10B10) ? 0x03020001u : 0x03010002u;
+    } else if (fmt == 28u || fmt == 29u || fmt == D3DDDIFMT_A8B8G8R8) {
+        srcFmt = 0x000237FFu;
+        unpack = 0x03010002u;
+    } else if (fmt == 33u || fmt == D3DDDIFMT_X8B8G8R8) {
+        srcFmt = 0x000236FFu;
+        unpack = 0x03010002u;
+        hasAlpha = FALSE;
+    } else if (fmt == 88u || fmt == D3DDDIFMT_X8R8G8B8) {
+        srcFmt = 0x000236FFu;
+        unpack = 0x03020001u;
+        hasAlpha = FALSE;
+    }
+
+    if (!isYuv && isTiled) {
+        srcFmt |= 0x80020000u;
+        if (isUbwc) {
+            unpack = 0x03010002u;
+        }
+    }
+
+    *outFmt = srcFmt;
+    *outUnpack = unpack;
+    *outYuv = isYuv;
+    *outAlpha = hasAlpha;
+    *outHsub = hsub;
+    *outVsub = vsub;
+}
+
+static VOID ProgramOverlayCsc10(QCDX_DPU *d, ULONG base, BOOLEAN enable) {
+    if (!enable) {
+        DpuWrite(d, base + 0x1A00u, 0u);
+        return;
+    }
+    /* dpu_csc10_YUV2RGB_601L packed 10-bit coefficients (dpu_hw_csc_setup) */
+    DpuWrite(d, base + 0x1A04u, 0x00000254u); /* mv[0..1] */
+    DpuWrite(d, base + 0x1A08u, 0x02540331u); /* mv[2..3] */
+    DpuWrite(d, base + 0x1A0Cu, 0x1E601F37u); /* mv[4..5] */
+    DpuWrite(d, base + 0x1A10u, 0x04090254u); /* mv[6..7] */
+    DpuWrite(d, base + 0x1A14u, 0x00000000u); /* mv[8] */
+    DpuWrite(d, base + 0x1A18u, 0x004003ACu); /* pre_lv[0..1]: (0x40 << 16) | 0x3ac */
+    DpuWrite(d, base + 0x1A1Cu, 0x004003C0u); /* pre_lv[2..3]: (0x40 << 16) | 0x3c0 */
+    DpuWrite(d, base + 0x1A20u, 0x004003C0u); /* pre_lv[4..5]: (0x40 << 16) | 0x3c0 */
+    DpuWrite(d, base + 0x1A24u, 0x000003FFu); /* post_lv[0..1]: (0 << 16) | 0x3ff */
+    DpuWrite(d, base + 0x1A28u, 0x000003FFu); /* post_lv[2..3]: (0 << 16) | 0x3ff */
+    DpuWrite(d, base + 0x1A2Cu, 0x000003FFu); /* post_lv[4..5]: (0 << 16) | 0x3ff */
+    DpuWrite(d, base + 0x1A30u, 0x0000FFC0u); /* pre_bv[0]: -64 */
+    DpuWrite(d, base + 0x1A34u, 0x0000FE00u); /* pre_bv[1]: -512 */
+    DpuWrite(d, base + 0x1A38u, 0x0000FE00u); /* pre_bv[2]: -512 */
+    DpuWrite(d, base + 0x1A3Cu, 0u);          /* post_bv[0] */
+    DpuWrite(d, base + 0x1A40u, 0u);          /* post_bv[1] */
+    DpuWrite(d, base + 0x1A44u, 0u);          /* post_bv[2] */
+    DpuWrite(d, base + 0x1A00u, 0x00000003u); /* VIG_CSC_10_EN | VIG_CSC_10_SRC_DATAFMT */
+}
+
+static VOID ProgramOverlayScaler3(QCDX_DPU *d, ULONG base,
+                                  ULONG srcW, ULONG srcH, ULONG dstW, ULONG dstH,
+                                  ULONG hsub, ULONG vsub,
+                                  BOOLEAN isYuv, BOOLEAN hasAlpha, BOOLEAN enable) {
+    /* Clear/program SW_PIX_EXT */
+    ULONG srcSz = (srcH << 16) | srcW;
+    ULONG uvSz = ((srcH / vsub) << 16) | (srcW / hsub);
+    DpuWrite(d, base + 0x100u, 0u);
+    DpuWrite(d, base + 0x104u, 0u);
+    DpuWrite(d, base + 0x108u, srcSz);
+    DpuWrite(d, base + 0x110u, 0u);
+    DpuWrite(d, base + 0x114u, 0u);
+    DpuWrite(d, base + 0x118u, uvSz);
+    DpuWrite(d, base + 0x120u, 0u);
+    DpuWrite(d, base + 0x124u, 0u);
+    DpuWrite(d, base + 0x128u, srcSz);
+
+    if (!enable) {
+        DpuWrite(d, base + 0xA04u, 0u);
+        return;
+    }
+
+    ULONG stepYH = (ULONG)(((ULONGLONG)srcW << 21) / dstW);
+    ULONG stepYV = (ULONG)(((ULONGLONG)srcH << 21) / dstH);
+    ULONG stepUvH = stepYH / hsub;
+    ULONG stepUvV = stepYV / vsub;
+
+    DpuWrite(d, base + 0xA10u, stepYH);
+    DpuWrite(d, base + 0xA14u, stepYV);
+    DpuWrite(d, base + 0xA18u, stepUvH);
+    DpuWrite(d, base + 0xA1Cu, stepUvV);
+    DpuWrite(d, base + 0xA20u, 0x02040204u);
+    DpuWrite(d, base + 0xA40u, srcSz);
+    DpuWrite(d, base + 0xA44u, uvSz);
+    DpuWrite(d, base + 0xA48u, (dstH << 16) | dstW);
+    DpuWrite(d, base + 0xA90u, 0u);
+    DpuWrite(d, base + 0xA94u, 0u);
+    DpuWrite(d, base + 0xA98u, 0u);
+    DpuWrite(d, base + 0xA9Cu, 0u);
+
+    ULONG scalerOp = (1u << 0) | (3u << 16) | (1u << 31);
+    if (isYuv) {
+        scalerOp |= (1u << 12) | (3u << 24);
+    }
+    if (hasAlpha) {
+        scalerOp |= (1u << 10) | (1u << 29);
+    }
+    DpuWrite(d, base + 0xA04u, scalerOp);
+}
+
+static VOID ProgramOverlayPipes(QCDX_DPU *d, const QCDX_DPU_FLIP *flip) {
+    static const ULONG lmBases[2] = {0x44000u, 0x45000u};
+    ULONG leftW = (d->PipeCount >= 2u && d->Pipes[0].OrigOutSize)
+                  ? (d->Pipes[0].OrigOutSize & 0xFFFFu)
+                  : (d->Adapter->DisplayInfo.Width / 2u);
+    if (!leftW || leftW >= d->Adapter->DisplayInfo.Width) {
+        leftW = d->Adapter->DisplayInfo.Width / 2u;
+    }
+
+    ULONG dstX0 = flip->OverlayDstX;
+    ULONG dstX1 = dstX0 + flip->OverlayDstWidth;
+    BOOLEAN useHalf[2];
+    useHalf[0] = (dstX0 < leftW) && ((d->ActiveMixers & 1u) != 0u);
+    useHalf[1] = (dstX1 > leftW) && ((d->ActiveMixers & 2u) != 0u);
+
+    ULONG srcFmt = 0u, unpack = 0u, hsub = 1u, vsub = 1u;
+    BOOLEAN isYuv = FALSE, hasAlpha = FALSE;
+    ComputeOverlayFormatRegs(flip->OverlayFormat, flip->OverlayIsTiled, flip->OverlayIsUbwc,
+                             &srcFmt, &unpack, &isYuv, &hasAlpha, &hsub, &vsub);
+    BOOLEAN isNv12 = IsNv12OverlayFormat(flip->OverlayFormat);
+
+    ULONG ubwcStatic = ComputeDpu12UbwcStatic(flip->OverlayFormat,
+                                              d->PipeCount ? d->Pipes[0].OrigUbwcStatic44 : 0u);
+    ULONG fetchCfg = (d->PipeCount && d->Pipes[0].OrigFetchConfig48 &&
+                      d->Pipes[0].OrigFetchConfig48 != MAXULONG)
+                     ? d->Pipes[0].OrigFetchConfig48 : 0x00000087u;
+
+    ULONG activeOverlayBits = 0u;
+    for (ULONG m = 0; m < 2u; m++) {
+        if (!(d->ActiveMixers & (1u << m))) continue;
+        if (!useHalf[m]) {
+            DpuWrite(d, lmBases[m] + 0x74u, 0x0000C0C0u);
+            DpuWrite(d, lmBases[m] + 0x70u, d->OrigLmStage1Op[m]);
+            DpuWrite(d, lmBases[m] + 0x78u, d->OrigLmStage1Const[m]);
+            continue;
+        }
+
+        ULONG base = PipeDescriptions[2u + m].Base;
+        activeOverlayBits |= PipeDescriptions[2u + m].Active;
+
+        ULONG hDstX0 = (m == 0u) ? dstX0 : (dstX0 > leftW ? dstX0 : leftW);
+        ULONG hDstX1 = (m == 0u) ? (dstX1 < leftW ? dstX1 : leftW) : dstX1;
+        ULONG hDstW = hDstX1 - hDstX0;
+        ULONG hDstH = flip->OverlayDstHeight;
+        ULONG lmLocalX = (m == 0u) ? hDstX0 : (hDstX0 - leftW);
+        ULONG hDstY = flip->OverlayDstY;
+
+        ULONG hSrcX = flip->OverlaySrcX;
+        ULONG hSrcW = flip->OverlaySrcWidth;
+        if (useHalf[0] && useHalf[1]) {
+            ULONG splitSrcOff = (ULONG)(((ULONGLONG)(leftW - dstX0) * flip->OverlaySrcWidth) / flip->OverlayDstWidth);
+            if (hsub > 1u) splitSrcOff &= ~(hsub - 1u);
+            if (splitSrcOff < hsub) {
+                splitSrcOff = hsub;
+            }
+            if (splitSrcOff + hsub > flip->OverlaySrcWidth && flip->OverlaySrcWidth >= hsub * 2u) {
+                splitSrcOff = flip->OverlaySrcWidth - hsub;
+            }
+            if (m == 0u) {
+                hSrcW = (splitSrcOff <= flip->OverlaySrcWidth) ? splitSrcOff : flip->OverlaySrcWidth;
+            } else {
+                if (splitSrcOff >= flip->OverlaySrcWidth) {
+                    splitSrcOff = (flip->OverlaySrcWidth > hsub) ? (flip->OverlaySrcWidth - hsub) : 0u;
+                }
+                hSrcX = flip->OverlaySrcX + splitSrcOff;
+                hSrcW = flip->OverlaySrcWidth - splitSrcOff;
+            }
+        }
+        ULONG hSrcY = flip->OverlaySrcY;
+        ULONG hSrcH = flip->OverlaySrcHeight;
+        BOOLEAN needScaler = isYuv || (hSrcW != hDstW) || (hSrcH != hDstH);
+
+        ULONG opMode = flip->OverlayIsUbwc ? 0x80000001u : (flip->OverlayIsTiled ? 0x80000000u : 0u);
+        if (needScaler) {
+            opMode |= 0x80000000u; /* SW_PIX_EXT_OVERRIDE */
+        }
+
+        DpuWrite(d, base + 0x00u, (hSrcH << 16) | hSrcW);
+        DpuWrite(d, base + 0x04u, (flip->OverlaySurfaceHeight << 16) | flip->OverlaySurfaceWidth);
+        DpuWrite(d, base + 0x08u, (hSrcY << 16) | hSrcX);
+        DpuWrite(d, base + 0x0Cu, (hDstH << 16) | hDstW);
+        DpuWrite(d, base + 0x10u, (hDstY << 16) | lmLocalX);
+        DpuWrite(d, base + 0x14u, (ULONG)flip->OverlayPhysical);
+        DpuWrite(d, base + 0x18u, isNv12 ? (ULONG)flip->OverlayPlane1Physical : 0u);
+        DpuWrite(d, base + 0x1Cu, flip->OverlayIsUbwc ? (ULONG)flip->OverlayMetaPhysical : 0u);
+        DpuWrite(d, base + 0x24u,
+                 (flip->OverlayPitch & 0xFFFFu) |
+                 (isNv12 ? ((flip->OverlayPlane1Pitch & 0xFFFFu) << 16) : 0u));
+        DpuWrite(d, base + 0x28u, flip->OverlayIsUbwc ? (flip->OverlayMetaPitch & 0xFFFFu) : 0u);
+        DpuWrite(d, base + 0x48u, fetchCfg);
+        DpuWrite(d, base + 0x44u, ubwcStatic);
+        DpuWrite(d, base + 0x170u, 0u);
+        DpuWrite(d, base + 0x30u, srcFmt);
+        DpuWrite(d, base + 0x34u, unpack);
+        DpuWrite(d, base + 0x38u, opMode);
+        if (flip->OverlayIsUbwc) {
+            DpuWrite(d, base + 0x138u, 0x80000000u);
+        }
+
+        ProgramOverlayCsc10(d, base, isYuv);
+        ProgramOverlayScaler3(d, base, hSrcW, hSrcH, hDstW, hDstH, hsub, vsub, isYuv, hasAlpha, needScaler);
+
+        ULONG blendOp = (flip->OverlayAlphaBlend && hasAlpha) ? 0x00000600u : 0x00000100u;
+        blendOp |= (d->OrigLmStage1Op[m] & 0x40000000u);
+        DpuWrite(d, lmBases[m] + 0x70u, blendOp);
+        DpuWrite(d, lmBases[m] + 0x74u, 0x0000C000u | (0x42u + m));
+        DpuWrite(d, lmBases[m] + 0x78u, 0x03FF0000u);
+    }
+
+    for (ULONG i = 0; i < d->CtlCount; i++) {
+        DpuWrite(d, d->Ctls[i].Base + 0x12Cu, d->OrigCtlActive[i] | activeOverlayBits);
+        DpuWrite(d, d->Ctls[i].Base + 0x0FCu, d->OrigCtlFetchActive[i] | activeOverlayBits);
+    }
+}
+
 static VOID ProgramFlipPipes(QCDX_DPU *d, const QCDX_DPU_FLIP *flip) {
     for (ULONG i = 0; i < d->PipeCount; i++) {
         const QCDX_DPU_PIPE *p = &d->Pipes[i];
@@ -926,6 +1224,17 @@ static VOID ProgramFlipPipes(QCDX_DPU *d, const QCDX_DPU_FLIP *flip) {
             DpuWrite(d, p->Base + 0x38u, opMode);
         }
     }
+    if (flip->HasOverlay && d->OverlayPipesValid) {
+        ProgramOverlayPipes(d, flip);
+        d->ActiveHasOverlay = TRUE;
+        d->OverlayNeedsFlush = TRUE;
+    } else if (d->ActiveHasOverlay) {
+        UnstageOverlayHardware(d, FALSE);
+        d->ActiveHasOverlay = FALSE;
+        d->OverlayNeedsFlush = TRUE;
+    } else {
+        d->OverlayNeedsFlush = FALSE;
+    }
     d->ActiveIsGop = FALSE;
     d->ActiveIsTiled = flip->IsTiled;
     d->ActiveIsUbwc = flip->IsUbwc;
@@ -936,6 +1245,12 @@ static VOID CompleteTx(QCDX_DPU *d) {
     InterlockedExchange64((volatile LONG64 *)&d->Adapter->ScanoutAddress, (LONG64)d->TxFlip.WddmAddress);
     InterlockedExchange64((volatile LONG64 *)&d->Adapter->PresentedAddress, (LONG64)d->TxFlip.WddmAddress);
     InterlockedExchange64(&d->Applied, d->TxSequence);
+    if (d->TxFlip.IsDirectFlip) {
+        InterlockedIncrement64(&d->DirectFlipCount);
+    }
+    if (d->TxFlip.HasOverlay) {
+        InterlockedIncrement64(&d->MpoFlipCount);
+    }
     if (d->TxFlip.IsUbwc) {
         InterlockedIncrement64(&d->UbwcFlipCount);
         InterlockedIncrement64(&d->TiledFlipCount);
@@ -1034,7 +1349,10 @@ static BOOLEAN AdvanceTransaction(PVOID context) {
         }
         KeMemoryBarrier();
         for (ULONG i = 0; i < d->CtlCount; i++) {
-            ULONG mask = d->Ctls[i].Mask | (flushDspp ? (1u << 29) : 0u);
+            ULONG mask = d->Ctls[i].Mask |
+                         (flushDspp ? (1u << 29) : 0u) |
+                         (d->OverlayNeedsFlush ? DPU_CTL_OVERLAY_FLUSH_MASK : 0u);
+            d->LastFlushMask[i] = mask;
             DpuWrite(d, d->Ctls[i].Base + 0x18u, mask);
         }
         d->TxFrameStart = ReadTxFrame(d);
@@ -1208,6 +1526,35 @@ NTSTATUS QcdxDpuQueue(QCDX_ADAPTER *a, const QCDX_DPU_FLIP *flip) {
     } else if (!flip->IsTiled) {
         if ((ULONGLONG)flip->Pitch * a->DisplayInfo.Height > MAXULONG - flip->Physical) {
             return STATUS_INVALID_PARAMETER;
+        }
+    }
+    if (flip->HasOverlay) {
+        if (!d->OverlayPipesValid || !flip->OverlayPhysical || flip->OverlayPhysical > MAXULONG ||
+            !flip->OverlayPitch || flip->OverlayPitch > 0xFFFFu ||
+            !flip->OverlaySrcWidth || !flip->OverlaySrcHeight ||
+            !flip->OverlayDstWidth || !flip->OverlayDstHeight ||
+            !flip->OverlaySurfaceWidth || !flip->OverlaySurfaceHeight ||
+            flip->OverlaySrcX + flip->OverlaySrcWidth > flip->OverlaySurfaceWidth ||
+            flip->OverlaySrcY + flip->OverlaySrcHeight > flip->OverlaySurfaceHeight ||
+            flip->OverlayDstX + flip->OverlayDstWidth > a->DisplayInfo.Width ||
+            flip->OverlayDstY + flip->OverlayDstHeight > a->DisplayInfo.Height) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        if (IsNv12OverlayFormat(flip->OverlayFormat)) {
+            if (!flip->OverlayPlane1Physical || flip->OverlayPlane1Physical > MAXULONG ||
+                !flip->OverlayPlane1Pitch || flip->OverlayPlane1Pitch > 0xFFFFu ||
+                flip->OverlayIsTiled) {
+                return STATUS_INVALID_PARAMETER;
+            }
+        } else if (IsYuy2OverlayFormat(flip->OverlayFormat)) {
+            if (flip->OverlayIsTiled) {
+                return STATUS_INVALID_PARAMETER;
+            }
+        } else if (flip->OverlayIsUbwc) {
+            if (!a->EnableDpuUbwc || !flip->OverlayMetaPhysical || flip->OverlayMetaPhysical > MAXULONG ||
+                !flip->OverlayMetaPitch || flip->OverlayMetaPitch > 0xFFFFu) {
+                return STATUS_NOT_SUPPORTED;
+            }
         }
     }
 
@@ -1515,6 +1862,8 @@ NTSTATUS QcdxDpuInitialize(QCDX_ADAPTER *a) {
 
     ULONG mixers = 0u;
     for (ULONG i = 0; i < d->CtlCount; i++) {
+        d->OrigCtlActive[i] = DpuRead(d, d->Ctls[i].Base + 0x12Cu);
+        d->OrigCtlFetchActive[i] = DpuRead(d, d->Ctls[i].Base + 0x0FCu);
         mixers |= DpuRead(d, d->Ctls[i].Base + 0x130u);
     }
     if (!(mixers & 1u) || (mixers & ~3u)) {
@@ -1523,6 +1872,19 @@ NTSTATUS QcdxDpuInitialize(QCDX_ADAPTER *a) {
     }
     d->ActiveMixers = mixers;
     d->PpMask = 1u << 8;
+    if (d->Platform.HwVersion == 0xC0000000u && d->PipeCount >= 1u) {
+        static const ULONG lmBases[2] = {0x44000u, 0x45000u};
+        BOOLEAN vigOk = TRUE;
+        for (ULONG m = 0; m < 2u; m++) {
+            d->OrigLmStage1Op[m] = DpuRead(d, lmBases[m] + 0x70u);
+            d->OrigLmStage1Sel[m] = DpuRead(d, lmBases[m] + 0x74u);
+            d->OrigLmStage1Const[m] = DpuRead(d, lmBases[m] + 0x78u);
+            if (DpuRead(d, PipeDescriptions[2u + m].Base + 0x30u) == MAXULONG) {
+                vigOk = FALSE;
+            }
+        }
+        d->OverlayPipesValid = vigOk;
+    }
 
     for (ULONG i = 0; i < 4u; i++) {
         if (intfs & (1u << i)) {
@@ -2051,6 +2413,8 @@ VOID QcdxDpuFillInfo(QCDX_ADAPTER *a, qct_escape_dada_dpu_info_t *out) {
     out->segmentSize = a->Memory.Segment.Size;
     out->dpuInitStatus = (int32_t)a->DpuInitStatus;
     out->gopFallbacks = (uint64_t)ReadAcquire64(&a->GopFallbackCount);
+    out->directFlips = (uint64_t)ReadAcquire64(&a->DirectFlipCount);
+    out->mpoFlips = (uint64_t)ReadAcquire64(&a->MpoFlipCount);
 
     KIRQL old;
     KeAcquireSpinLock(&a->QueueLock, &old);
@@ -2071,6 +2435,12 @@ VOID QcdxDpuFillInfo(QCDX_ADAPTER *a, qct_escape_dada_dpu_info_t *out) {
         out->queuedFlips = (uint64_t)(ReadAcquire64(&d->Queued) >> 1);
         out->appliedFlips = (uint64_t)(ReadAcquire64(&d->Applied) >> 1);
         out->ubwcFlips = (uint64_t)ReadAcquire64(&d->UbwcFlipCount);
+        {
+            uint64_t dpuDirect = (uint64_t)ReadAcquire64(&d->DirectFlipCount);
+            uint64_t dpuMpo = (uint64_t)ReadAcquire64(&d->MpoFlipCount);
+            if (dpuDirect > out->directFlips) out->directFlips = dpuDirect;
+            if (dpuMpo > out->mpoFlips) out->mpoFlips = dpuMpo;
+        }
         out->teEdges = (uint64_t)ReadAcquire64(&d->TeEdgeCount);
         out->lastFlipMode = (uint32_t)InterlockedCompareExchange(&d->LastFlipMode, 0, 0);
         {

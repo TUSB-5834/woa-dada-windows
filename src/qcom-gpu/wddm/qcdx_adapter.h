@@ -9,7 +9,8 @@
 #include "color-config.h"
 
 #define QCDX_TAG 'XDCQ'
-#define QCDX_NODE_COUNT 2u
+#define QCDX_BASE_NODE_COUNT 2u
+#define QCDX_MAX_NODES 4u
 #define QCDX_QUEUE_DEPTH 128u
 #define QCDX_MAX_IBS 64u
 #define QCDX_DMA_BYTES 0x4000u
@@ -242,6 +243,21 @@ struct QCDX_ADAPTER {
     BOOLEAN EnableWddm32HwSched;
     BOOLEAN HwSchedActive;
     NTSTATUS DpuInitStatus;
+    ULONG EnableDirectFlipMpo;
+    ULONG EnableLtpoVrr;
+    ULONG EnableMultiNode;
+    ULONG EnableNativeGpuFence;
+    ULONG EnableGgpmCounters;
+    ULONG ActiveNodeCount;
+    BOOLEAN NativeGpuFenceActive;
+    BOOLEAN GgpmPowerRegionActive;
+    BOOLEAN GgpmPowerRegionOverridden;
+    ULONG GgpmPowerOverrideLevel;
+    ULONG GgpmPowerState;
+    ULONG GgpmPrevFixedKhz;
+    ULONG GgpmPowerRegionTargetKhz;
+    volatile LONG64 DirectFlipCount;
+    volatile LONG64 MpoFlipCount;
     PVOID Dpu;
     ULONG GopResourceLength;
     volatile LONG Seg1AllocCount;
@@ -373,9 +389,15 @@ struct QCDX_ADAPTER {
     volatile LONG Generation;
     volatile LONG CpuBarriers;
     volatile LONG LastTemperature;
-    ULONG Completed[QCDX_NODE_COUNT];
-    ULONG Preemption[QCDX_NODE_COUNT];
-    ULONG LastSubmitted[QCDX_NODE_COUNT];
+    ULONG Completed[QCDX_MAX_NODES];
+    ULONG Preemption[QCDX_MAX_NODES];
+    ULONG LastSubmitted[QCDX_MAX_NODES];
+    volatile LONG64 NodeSubmitCount[QCDX_MAX_NODES];
+    volatile LONG64 NodeCompleteCount[QCDX_MAX_NODES];
+    LIST_ENTRY NativeFences;
+    HANDLE NativeFenceNotifyArray[32];
+    volatile LONG64 NativeFenceSignaledCount;
+    volatile LONG NativeFenceDpcPending;
     ULONGLONG LastThermalCfgPoll;
     ULONG EnableGpuLlccPte;
     ULONG EnableContig64kPte;
@@ -400,6 +422,41 @@ typedef struct {
     QCDX_ADAPTER *Adapter;
     QCDX_PROCESS *Process;
 } QCDX_DEVICE;
+
+#define QCDX_NATIVE_FENCE_MAGIC       0x4E464E43u /* 'NFNC' */
+#define QCDX_LOCAL_NATIVE_FENCE_MAGIC 0x4C464E43u /* 'LFNC' */
+
+typedef struct {
+    LIST_ENTRY Entry;
+    ULONG Magic;
+    D3DDDI_NATIVEFENCE_TYPE Type;
+    QCDX_ADAPTER *Adapter;
+    HANDLE OsGlobalHandle;
+    D3DGPU_VIRTUAL_ADDRESS CurrentValueSystemProcessGpuVa;
+    D3DGPU_VIRTUAL_ADDRESS MonitoredValueSystemProcessGpuVa;
+    volatile LONG64 *CurrentCpuVa;
+    volatile LONG64 *MonitoredCpuVa;
+    volatile LONG64 LastKnownCurrent;
+    volatile LONG64 MonitoredValue;
+    volatile LONG64 LastNotifiedMonitored;
+    volatile LONG RefCount;
+    BOOLEAN Active;
+} QCDX_NATIVE_FENCE;
+
+typedef struct {
+    ULONG Magic;
+    ULONG Reserved;
+    QCDX_NATIVE_FENCE *Global;
+    HANDLE OsLocalHandle;
+    HANDLE DeviceHandle;
+    D3DGPU_VIRTUAL_ADDRESS CurrentValueGpuVa;
+    D3DGPU_VIRTUAL_ADDRESS MonitoredValueGpuVa;
+} QCDX_LOCAL_NATIVE_FENCE;
+
+static __forceinline ULONG QcdxActiveNodes(const QCDX_ADAPTER *a) {
+    if (!a || a->ActiveNodeCount < QCDX_BASE_NODE_COUNT) return QCDX_BASE_NODE_COUNT;
+    return (a->ActiveNodeCount <= QCDX_MAX_NODES) ? a->ActiveNodeCount : QCDX_MAX_NODES;
+}
 
 static __forceinline ULONG QcdxPublishFence(volatile ULONG *field, ULONG fence) {
     LONG previous = InterlockedCompareExchange((volatile LONG *)field, 0, 0);
@@ -487,6 +544,7 @@ NTSTATUS APIENTRY QcdxDestroyAllocation(HANDLE adapter, const DXGKARG_DESTROYALL
 NTSTATUS APIENTRY QcdxBuildPagingBuffer(HANDLE adapter, DXGKARG_BUILDPAGINGBUFFER *args);
 
 /* qcdx_escape.c */
+BOOLEAN QcdxIsEscapeSupported(const QCDX_ADAPTER *adapter, uint32_t escapeCode);
 NTSTATUS APIENTRY QcdxEscape(HANDLE adapter, const DXGKARG_ESCAPE *args);
 
 /* qcdx_dpu.c */
@@ -500,6 +558,29 @@ typedef struct {
     ULONG TileUbwcFlags;    /* QCTALLOCATIONINFO.tileUbwcFlags */
     BOOLEAN IsTiled;        /* TRUE = Adreno 4KB Macrotile (compressed or uncompressed) */
     BOOLEAN IsUbwc;         /* TRUE = hardware UBWC Macrotile scanout */
+    BOOLEAN IsDirectFlip;   /* TRUE = DirectFlip / MPO flip request */
+    BOOLEAN HasOverlay;     /* TRUE = Plane 1 overlay active on ViG2/ViG3 */
+    ULONGLONG OverlayPhysical;     /* Plane 1 Y / RGB physical address (< 4 GiB) */
+    ULONGLONG OverlayPlane1Physical; /* Plane 1 UV physical address for NV12 (< 4 GiB) */
+    ULONGLONG OverlayMetaPhysical; /* Plane 1 UBWC flag buffer physical address */
+    ULONG OverlayPitch;            /* Plane 1 Y / RGB stride in bytes */
+    ULONG OverlayPlane1Pitch;      /* Plane 1 UV stride in bytes (NV12) */
+    ULONG OverlayMetaPitch;        /* Plane 1 UBWC flag stride in bytes */
+    ULONG OverlayFormat;           /* Plane 1 DXGI / D3DDDIFORMAT / FOURCC */
+    ULONG OverlaySrcX;             /* Plane 1 source crop X */
+    ULONG OverlaySrcY;             /* Plane 1 source crop Y */
+    ULONG OverlaySrcWidth;         /* Plane 1 source crop width */
+    ULONG OverlaySrcHeight;        /* Plane 1 source crop height */
+    ULONG OverlaySurfaceWidth;     /* Plane 1 allocation full width */
+    ULONG OverlaySurfaceHeight;    /* Plane 1 allocation full height */
+    ULONG OverlayDstX;             /* Plane 1 destination X in [0..1200) */
+    ULONG OverlayDstY;             /* Plane 1 destination Y in [0..2670) */
+    ULONG OverlayDstWidth;         /* Plane 1 destination width */
+    ULONG OverlayDstHeight;        /* Plane 1 destination height */
+    ULONG OverlayTileUbwcFlags;    /* Plane 1 tileUbwcFlags */
+    BOOLEAN OverlayAlphaBlend;     /* TRUE = premultiplied alpha blend on LM stage 1 */
+    BOOLEAN OverlayIsTiled;        /* TRUE = Plane 1 Adreno Macrotile */
+    BOOLEAN OverlayIsUbwc;         /* TRUE = Plane 1 UBWC scanout */
 } QCDX_DPU_FLIP;
 
 NTSTATUS QcdxDpuInitialize(QCDX_ADAPTER *adapter);
@@ -556,7 +637,7 @@ VOID QcdxFinishJob(QCDX_JOB *job, BOOLEAN signal);
 VOID QcdxRecycleJob(QCDX_ADAPTER *adapter, QCDX_JOB *job);
 VOID QcdxRetire(QCDX_ADAPTER *adapter);
 BOOLEAN QcdxInterruptComplete(PVOID context);
-VOID QcdxFreezeFences(QCDX_ADAPTER *adapter, ULONG boundaries[QCDX_NODE_COUNT]);
+VOID QcdxFreezeFences(QCDX_ADAPTER *adapter, ULONG boundaries[QCDX_MAX_NODES]);
 QCDX_JOB *QcdxTakePending(QCDX_ADAPTER *adapter);
 VOID QcdxWorker(PVOID context);
 VOID QcdxWaitGpuIdleForUnmap(QCDX_ADAPTER *adapter);
@@ -574,3 +655,14 @@ NTSTATUS APIENTRY QcdxSuspendContext(HANDLE adapter, const DXGKARG_SUSPENDCONTEX
 NTSTATUS APIENTRY QcdxResumeContext(HANDLE adapter, const DXGKARG_RESUMECONTEXT *args);
 NTSTATUS APIENTRY QcdxSetSchedulingLogBuffer(HANDLE adapter, const DXGKARG_SETSCHEDULINGLOGBUFFER *args);
 NTSTATUS APIENTRY QcdxNotifyFocusPresent(HANDLE adapter);
+NTSTATUS APIENTRY QcdxCreateNativeFence(HANDLE adapter, DXGKARG_CREATENATIVEFENCE *args);
+NTSTATUS APIENTRY QcdxDestroyNativeFence(DXGKARG_DESTROYNATIVEFENCE *args);
+NTSTATUS APIENTRY QcdxOpenNativeFence(HANDLE adapter, DXGKARG_OPENNATIVEFENCE *args);
+NTSTATUS APIENTRY QcdxCloseNativeFence(HANDLE adapter, DXGKARG_CLOSENATIVEFENCE *args);
+NTSTATUS APIENTRY QcdxUpdateMonitoredValues(const DXGKARG_UPDATEMONITOREDVALUES *args);
+NTSTATUS APIENTRY QcdxUpdateCurrentValuesFromCpu(const DXGKARG_UPDATECURRENTVALUESFROMCPU *args);
+NTSTATUS APIENTRY QcdxSetNativeFenceLogBuffer(const DXGKARG_SETNATIVEFENCELOGBUFFER *args);
+NTSTATUS APIENTRY QcdxUpdateNativeFenceLogs(const DXGKARG_UPDATENATIVEFENCELOGS *args);
+NTSTATUS QcdxNotifyNativeFenceResidency(QCDX_ADAPTER *adapter,
+                                        const DXGK_BUILDPAGINGBUFFER_NOTIFY_FENCE_RESIDENCY *info);
+VOID QcdxNativeFenceDpcNotify(QCDX_ADAPTER *adapter);
