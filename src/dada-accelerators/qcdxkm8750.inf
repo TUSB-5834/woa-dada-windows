@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=Display
 ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=12/09/2026,32.0.8750.97
+DriverVer=12/09/2026,32.0.8750.98
 CatalogFile=qcdxkm8750.cat
 PnpLockdown=1
 
@@ -82,6 +82,17 @@ HKR,Parameters,LtpoIdleDelayMs,0x00010003,1500
 HKR,Parameters,EnableDirectSubmit,0x00010003,1
 ; 1 = Enable WDDM 3.2 Hardware-Accelerated GPU Scheduling (HAGS / HwQueue) on Node 0 (set 0 to fall back to SWS).
 HKR,Parameters,EnableWddm32HwSched,0x00010003,1
+; Phase 2-4 M3 feature gates (all default 0 for .97 baseline parity; enable individually for live testing).
+; EnableDirectFlipMpo: 0=off (.97 1-plane), 1=DirectFlip, 2=DirectFlip + 2-plane hardware MPO
+HKR,Parameters,EnableDirectFlipMpo,0x00010003,0
+; EnableMultiNode: 0=2 nodes (3D + Paging), 1=4 nodes (3D + Paging + Compute + Video Processing)
+HKR,Parameters,EnableMultiNode,0x00010003,0
+; EnableNativeGpuFence: 0=off (ALWAYS_OFF), 1=WDDM 3.2 NativeGpuFence enabled
+HKR,Parameters,EnableNativeGpuFence,0x00010003,0
+; EnableGgpmCounters: 0=.97 parity (0x10000002..0x10000004), 1=enable 0x10000005..0x1000000A
+HKR,Parameters,EnableGgpmCounters,0x00010003,0
+; EnableLtpoVrr: 0=idle/static LTPO, 1=VirtualRefreshRateSupport + dynamic 60/120Hz DRR/VRR
+HKR,Parameters,EnableLtpoVrr,0x00010003,0
 
 [DestinationDirs]
 DriverFiles=13
