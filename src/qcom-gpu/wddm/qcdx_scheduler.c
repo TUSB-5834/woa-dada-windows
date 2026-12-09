@@ -153,6 +153,49 @@ VOID QcdxRecycleJob(QCDX_ADAPTER *a, QCDX_JOB *job) {
     else ExInterlockedInsertTailList(&a->Free, &job->Entry, &a->QueueLock);
 }
 
+static VOID NotifySignaledNativeFencesDirql(QCDX_ADAPTER *a, BOOLEAN forceRescan) {
+    if (!a || !a->NativeGpuFenceActive) return;
+
+    ULONG nfCount = 0;
+    BOOLEAN overflow = FALSE;
+    for (PLIST_ENTRY e = a->NativeFences.Flink; e != &a->NativeFences; e = e->Flink) {
+        QCDX_NATIVE_FENCE *f = CONTAINING_RECORD(e, QCDX_NATIVE_FENCE, Entry);
+        if (!f->Active || !f->OsGlobalHandle) continue;
+        ULONGLONG cur = f->CurrentCpuVa
+                        ? (ULONGLONG)InterlockedCompareExchange64(f->CurrentCpuVa, 0, 0)
+                        : (ULONGLONG)InterlockedCompareExchange64(&f->LastKnownCurrent, 0, 0);
+        ULONGLONG mon = f->MonitoredCpuVa
+                        ? (ULONGLONG)InterlockedCompareExchange64(f->MonitoredCpuVa, 0, 0)
+                        : (ULONGLONG)InterlockedCompareExchange64(&f->MonitoredValue, 0, 0);
+        if (mon != MAXULONGLONG && cur >= mon &&
+            (ULONGLONG)InterlockedCompareExchange64(&f->LastNotifiedMonitored, 0, 0) != mon) {
+            if (nfCount < RTL_NUMBER_OF(a->NativeFenceNotifyArray)) {
+                InterlockedExchange64(&f->LastNotifiedMonitored, (LONG64)mon);
+                a->NativeFenceNotifyArray[nfCount++] = f->OsGlobalHandle;
+            } else {
+                overflow = TRUE;
+                break;
+            }
+        }
+    }
+    if (nfCount > 0 || forceRescan) {
+        DXGKARGCB_NOTIFY_INTERRUPT_DATA nfNotif = {0};
+        nfNotif.InterruptType = DXGK_INTERRUPT_NATIVE_FENCE_SIGNALED;
+        nfNotif.NativeFenceSignaled.NodeOrdinal = 0;
+        nfNotif.NativeFenceSignaled.EngineOrdinal = 0;
+        nfNotif.NativeFenceSignaled.SignaledNativeFenceCount = nfCount;
+        nfNotif.NativeFenceSignaled.pSignaledNativeFenceArray = nfCount ? a->NativeFenceNotifyArray : NULL;
+        a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle, &nfNotif);
+        if (nfCount > 0) {
+            InterlockedExchangeAdd64(&a->NativeFenceSignaledCount, (LONG64)nfCount);
+        } else {
+            InterlockedIncrement64(&a->NativeFenceSignaledCount);
+        }
+        InterlockedExchange(&a->NativeFenceDpcPending, overflow ? 2 : 1);
+        a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
+    }
+}
+
 BOOLEAN QcdxInterruptComplete(PVOID context) {
     QCDX_ADAPTER *a = context;
     if (!a->Hardware.Online || !a->Hardware.Memory.Cpu || a->Stopping || a->Failed) return TRUE;
@@ -177,6 +220,10 @@ BOOLEAN QcdxInterruptComplete(PVOID context) {
             KeMemoryBarrier();
         }
 
+        if (a->IrqRecords[slot].Node < QCDX_MAX_NODES) {
+            InterlockedIncrement64(&a->NodeCompleteCount[a->IrqRecords[slot].Node]);
+        }
+
         if (a->IrqRecords[slot].IsHwQueue) {
             DXGKARGCB_NOTIFY_INTERRUPT_DATA notification = {0};
             notification.InterruptType = DXGK_INTERRUPT_MONITORED_FENCE_SIGNALED;
@@ -197,6 +244,9 @@ BOOLEAN QcdxInterruptComplete(PVOID context) {
         InterlockedIncrement((volatile LONG *)&a->IrqRead);
         InterlockedExchange(&a->SchedulerDpcPending, 1);
         a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
+    }
+    if (a->NativeGpuFenceActive && !IsListEmpty(&a->NativeFences)) {
+        NotifySignaledNativeFencesDirql(a, FALSE);
     }
     return TRUE;
 }
@@ -230,14 +280,15 @@ static BOOLEAN FreezeAtInterrupt(PVOID context) {
     QCDX_FENCE_SNAPSHOT *snapshot = context;
     QCDX_ADAPTER *a = snapshot->Adapter;
     InterlockedExchange(&a->Stopping, 1);
-    for (ULONG node = 0; node < QCDX_NODE_COUNT; node++) {
+    ULONG nodes = QcdxActiveNodes(a);
+    for (ULONG node = 0; node < nodes; node++) {
         snapshot->Boundaries[node] = A830FenceLatest(a->LastSubmitted[node], a->Completed[node]);
         a->LastSubmitted[node] = snapshot->Boundaries[node];
     }
     return TRUE;
 }
 
-VOID QcdxFreezeFences(QCDX_ADAPTER *a, ULONG boundaries[QCDX_NODE_COUNT]) {
+VOID QcdxFreezeFences(QCDX_ADAPTER *a, ULONG boundaries[QCDX_MAX_NODES]) {
     QCDX_FENCE_SNAPSHOT snapshot = {a, boundaries};
     KIRQL old;
     KeAcquireSpinLock(&a->QueueLock, &old);
@@ -266,9 +317,11 @@ static BOOLEAN TakePreemption(QCDX_ADAPTER *a, PULONG node, PULONG fence) {
     KeAcquireSpinLock(&a->QueueLock, &old);
     BOOLEAN ready = a->PreemptPending && IsListEmpty(&a->Pending) && IsListEmpty(&a->Inflight);
     if (ready) {
-        for (*node = 0; *node < QCDX_NODE_COUNT; (*node)++) {
+        ULONG nodes = QcdxActiveNodes(a);
+        for (*node = 0; *node < nodes; (*node)++) {
             if (a->PreemptPending & (1L << *node)) break;
         }
+        if (*node >= nodes) *node = 0u;
         *fence = a->Preemption[*node];
         InterlockedAnd(&a->PreemptPending, ~(1L << *node));
     }
@@ -715,6 +768,9 @@ VOID QcdxWorker(PVOID context) {
                 break;
             }
 
+            if (job->Node < QCDX_MAX_NODES) {
+                InterlockedIncrement64(&a->NodeCompleteCount[job->Node]);
+            }
             if (job->IsHwQueue) {
                 if (job->ProgressFenceCpuVa) {
                     InterlockedExchange64(job->ProgressFenceCpuVa, (LONG64)job->ProgressFenceId);
@@ -808,14 +864,18 @@ NTSTATUS APIENTRY QcdxSubmitCommand(HANDLE adapter, const DXGKARG_SUBMITCOMMAND 
     QCDX_ADAPTER *a = adapter;
     ULONG node = p->hContext ? ((QCDX_CONTEXT *)p->hContext)->Node : p->NodeOrdinal;
 
+    ULONG nodes = QcdxActiveNodes(a);
     KIRQL publish;
     KeAcquireSpinLock(&a->QueueLock, &publish);
-    if (node < QCDX_NODE_COUNT) QcdxPublishFence(&a->LastSubmitted[node], p->SubmissionFenceId);
+    if (node < nodes) {
+        QcdxPublishFence(&a->LastSubmitted[node], p->SubmissionFenceId);
+        InterlockedIncrement64(&a->NodeSubmitCount[node]);
+    }
     KeReleaseSpinLock(&a->QueueLock, publish);
 
     /* Never return failing NTSTATUS from SubmitCommand (VidSch bugcheck 0x119). */
     NTSTATUS status = STATUS_INVALID_PARAMETER;
-    if (p->EngineOrdinal || node >= QCDX_NODE_COUNT) {
+    if (p->EngineOrdinal || node >= nodes) {
         goto fail;
     }
     UINT startOff = p->DmaBufferPrivateDataSubmissionStartOffset;
@@ -857,7 +917,7 @@ fail:
     InterlockedIncrement(&a->TraceFaultCount);
     QcdxTraceRecord(a, QCT_TRACE_SUBMIT_LEGACY, node, p->DmaBufferPrivateDataSubmissionStartOffset,
                     p->DmaBufferPrivateDataSubmissionEndOffset, status);
-    if (node < QCDX_NODE_COUNT) {
+    if (node < QcdxActiveNodes(a)) {
         QCDX_DMA nop = {0};
         nop.Operation = QcdxDmaNop;
         (VOID)EnqueueJob(a, node, p->SubmissionFenceId, &nop);
@@ -869,17 +929,21 @@ NTSTATUS APIENTRY QcdxSubmitCommandVirtual(HANDLE adapter, const DXGKARG_SUBMITC
     QCDX_ADAPTER *a = adapter;
     QCDX_CONTEXT *c = p->hContext;
     ULONG node = c ? c->Node : p->NodeOrdinal;
+    ULONG nodes = QcdxActiveNodes(a);
     uint32_t diag0 = p->DmaBufferPrivateDataSize;
     uint32_t diag1 = p->DmaBufferUmdPrivateDataSize;
 
     KIRQL publish;
     KeAcquireSpinLock(&a->QueueLock, &publish);
-    if (node < QCDX_NODE_COUNT) QcdxPublishFence(&a->LastSubmitted[node], p->SubmissionFenceId);
+    if (node < nodes) {
+        QcdxPublishFence(&a->LastSubmitted[node], p->SubmissionFenceId);
+        InterlockedIncrement64(&a->NodeSubmitCount[node]);
+    }
     KeReleaseSpinLock(&a->QueueLock, publish);
 
     /* Never return failing NTSTATUS or out-of-band FaultFence from SubmitCommandVirtual (VidSch bugcheck 0x119). */
     NTSTATUS status = STATUS_INVALID_PARAMETER;
-    if (p->EngineOrdinal || node >= QCDX_NODE_COUNT) goto adapter_fail;
+    if (p->EngineOrdinal || node >= nodes) goto adapter_fail;
 
     if (p->Flags.Paging || (c && (c->System || (c->AddressSpace && c->AddressSpace->System)))) {
         if (!c || c->Adapter != a) {
@@ -1057,7 +1121,7 @@ NTSTATUS APIENTRY QcdxSubmitCommandVirtual(HANDLE adapter, const DXGKARG_SUBMITC
 adapter_fail:
     InterlockedIncrement(&a->TraceFaultCount);
     QcdxTraceRecord(a, QCT_TRACE_SUBMIT_VIRT, 0xA0000000u | (node & 0xFFu), diag0, diag1, status);
-    if (node < QCDX_NODE_COUNT) {
+    if (node < QcdxActiveNodes(a)) {
         QCDX_DMA nop = {0};
         nop.Operation = QcdxDmaNop;
         (VOID)EnqueueJob(a, node, p->SubmissionFenceId, &nop);
@@ -1070,7 +1134,7 @@ user_fail:
     QcdxTraceRecord(a, QCT_TRACE_SUBMIT_VIRT,
                     0xE0000000u | ((c ? (c->UmdApiType & 0xFFu) : 0u) << 8) | (node & 0xFFu),
                     diag0, diag1, status);
-    if (node < QCDX_NODE_COUNT) {
+    if (node < QcdxActiveNodes(a)) {
         QCDX_DMA nop = {0};
         nop.Operation = QcdxDmaNop;
         (VOID)EnqueueJob(a, node, p->SubmissionFenceId, &nop);
@@ -1148,10 +1212,12 @@ NTSTATUS APIENTRY QcdxSubmitCommandToHwQueue(HANDLE adapter, const DXGKARG_SUBMI
     uint32_t diag1 = p->DmaBufferSize;
     NTSTATUS status = STATUS_INVALID_PARAMETER;
 
-    if (!q || !c || c->Adapter != a || node >= QCDX_NODE_COUNT) {
+    ULONG nodes = QcdxActiveNodes(a);
+    if (!q || !c || c->Adapter != a || node >= nodes) {
         status = STATUS_INVALID_HANDLE;
         goto fail_no_rundown;
     }
+    InterlockedIncrement64(&a->NodeSubmitCount[node]);
     if (q->Closing || c->Closing) {
         status = STATUS_DEVICE_REMOVED;
         goto fail_no_rundown;
@@ -1425,7 +1491,7 @@ fail_no_rundown:
     if (progCpuVa) {
         QCDX_DMA nop = {0};
         nop.Operation = QcdxDmaNop;
-        (VOID)EnqueueJobEx(a, node < QCDX_NODE_COUNT ? node : 0u, 0u, TRUE, NULL, progCpuVa, progFenceId, &nop);
+        (VOID)EnqueueJobEx(a, node < QcdxActiveNodes(a) ? node : 0u, 0u, TRUE, NULL, progCpuVa, progFenceId, &nop);
     }
     return STATUS_SUCCESS;
 }
@@ -1476,7 +1542,8 @@ NTSTATUS APIENTRY QcdxResumeContext(HANDLE adapter, const DXGKARG_RESUMECONTEXT 
 }
 
 NTSTATUS APIENTRY QcdxSetSchedulingLogBuffer(HANDLE adapter, const DXGKARG_SETSCHEDULINGLOGBUFFER *p) {
-    if (!adapter || !p || p->NodeOrdinal >= QCDX_NODE_COUNT || p->EngineOrdinal) {
+    QCDX_ADAPTER *a = adapter;
+    if (!a || !p || p->NodeOrdinal >= QcdxActiveNodes(a) || p->EngineOrdinal) {
         return STATUS_INVALID_PARAMETER;
     }
     return STATUS_SUCCESS;
@@ -1484,5 +1551,251 @@ NTSTATUS APIENTRY QcdxSetSchedulingLogBuffer(HANDLE adapter, const DXGKARG_SETSC
 
 NTSTATUS APIENTRY QcdxNotifyFocusPresent(HANDLE adapter) {
     if (!adapter) return STATUS_INVALID_PARAMETER;
+    return STATUS_SUCCESS;
+}
+
+typedef struct {
+    QCDX_ADAPTER *Adapter;
+    QCDX_NATIVE_FENCE *Fence;
+    BOOLEAN Insert;
+    BOOLEAN ForceRescan;
+} QCDX_NATIVE_FENCE_SYNC_CTX;
+
+static BOOLEAN NativeFenceListSync(PVOID context) {
+    QCDX_NATIVE_FENCE_SYNC_CTX *ctx = context;
+    if (ctx->Insert) {
+        InsertTailList(&ctx->Adapter->NativeFences, &ctx->Fence->Entry);
+    } else {
+        RemoveEntryList(&ctx->Fence->Entry);
+        InitializeListHead(&ctx->Fence->Entry);
+    }
+    return TRUE;
+}
+
+static BOOLEAN NativeFenceNotifySync(PVOID context) {
+    QCDX_NATIVE_FENCE_SYNC_CTX *ctx = context;
+    NotifySignaledNativeFencesDirql(ctx->Adapter, ctx->ForceRescan);
+    return TRUE;
+}
+
+typedef struct {
+    QCDX_ADAPTER *Adapter;
+    const DXGK_BUILDPAGINGBUFFER_NOTIFY_FENCE_RESIDENCY *Info;
+} QCDX_NATIVE_FENCE_RESIDENCY_CTX;
+
+static BOOLEAN NativeFenceResidencySync(PVOID context) {
+    QCDX_NATIVE_FENCE_RESIDENCY_CTX *ctx = context;
+    QCDX_ADAPTER *a = ctx->Adapter;
+    const DXGK_BUILDPAGINGBUFFER_NOTIFY_FENCE_RESIDENCY *info = ctx->Info;
+    if (!a || !info || !info->NumFences || !info->FenceResidencyInfo) return TRUE;
+
+    for (UINT i = 0; i < info->NumFences; i++) {
+        const DXGK_FENCE_RESIDENCY_INFO *ri = &info->FenceResidencyInfo[i];
+        QCDX_NATIVE_FENCE *target = (QCDX_NATIVE_FENCE *)ri->hGlobalNativeFence;
+        if (!target) continue;
+        for (PLIST_ENTRY e = a->NativeFences.Flink; e != &a->NativeFences; e = e->Flink) {
+            QCDX_NATIVE_FENCE *f = CONTAINING_RECORD(e, QCDX_NATIVE_FENCE, Entry);
+            if (f == target && f->Magic == QCDX_NATIVE_FENCE_MAGIC && f->Active) {
+                InterlockedExchangePointer((PVOID volatile *)&f->CurrentCpuVa,
+                                           ri->CurrentValueKernelCpuVa);
+                InterlockedExchangePointer((PVOID volatile *)&f->MonitoredCpuVa,
+                                           ri->MonitoredValueKernelCpuVa);
+                break;
+            }
+        }
+    }
+    if (a->NativeGpuFenceActive && !IsListEmpty(&a->NativeFences)) {
+        NotifySignaledNativeFencesDirql(a, FALSE);
+    }
+    return TRUE;
+}
+
+NTSTATUS QcdxNotifyNativeFenceResidency(QCDX_ADAPTER *a,
+                                        const DXGK_BUILDPAGINGBUFFER_NOTIFY_FENCE_RESIDENCY *info) {
+    if (!a || !info) return STATUS_INVALID_PARAMETER;
+    if (!info->NumFences) return STATUS_SUCCESS;
+    if (!info->FenceResidencyInfo) return STATUS_INVALID_PARAMETER;
+
+    QCDX_NATIVE_FENCE_RESIDENCY_CTX ctx = { a, info };
+    if (a->Dxgk.DxgkCbSynchronizeExecution && a->Dxgk.DeviceHandle) {
+        BOOLEAN result = FALSE;
+        (VOID)a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle,
+                                                 NativeFenceResidencySync, &ctx, 0, &result);
+    } else {
+        (VOID)NativeFenceResidencySync(&ctx);
+    }
+    return STATUS_SUCCESS;
+}
+
+VOID QcdxNativeFenceDpcNotify(QCDX_ADAPTER *a) {
+    if (!a) return;
+    KeSetEvent(&a->Wake, IO_NO_INCREMENT, FALSE);
+    if (a->NativeGpuFenceActive && !IsListEmpty(&a->NativeFences) &&
+        a->Dxgk.DxgkCbSynchronizeExecution && a->Dxgk.DeviceHandle) {
+        QCDX_NATIVE_FENCE_SYNC_CTX ctx = { a, NULL, FALSE, FALSE };
+        BOOLEAN result = FALSE;
+        (VOID)a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle,
+                                                 NativeFenceNotifySync, &ctx, 0, &result);
+    }
+}
+
+NTSTATUS APIENTRY QcdxCreateNativeFence(HANDLE adapter, DXGKARG_CREATENATIVEFENCE *p) {
+    QCDX_ADAPTER *a = adapter;
+    if (!a || !p) return STATUS_INVALID_PARAMETER;
+    if (!a->NativeGpuFenceActive) return STATUS_NOT_SUPPORTED;
+
+    QCDX_NATIVE_FENCE *f = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*f), QCDX_TAG);
+    if (!f) return STATUS_INSUFFICIENT_RESOURCES;
+
+    InitializeListHead(&f->Entry);
+    f->Magic = QCDX_NATIVE_FENCE_MAGIC;
+    f->Type = p->Type;
+    f->Adapter = a;
+    f->OsGlobalHandle = p->hGlobalNativeFence;
+    f->CurrentValueSystemProcessGpuVa = p->CurrentValueSystemProcessGpuVa;
+    f->MonitoredValueSystemProcessGpuVa = p->MonitoredValueSystemProcessGpuVa;
+    f->CurrentCpuVa = NULL;
+    f->MonitoredCpuVa = NULL;
+    f->LastKnownCurrent = 0;
+    f->MonitoredValue = -1LL;
+    f->LastNotifiedMonitored = -1LL;
+    f->RefCount = 1;
+    f->Active = TRUE;
+
+    QCDX_NATIVE_FENCE_SYNC_CTX ctx = { a, f, TRUE, FALSE };
+    if (a->Dxgk.DxgkCbSynchronizeExecution && a->Dxgk.DeviceHandle) {
+        BOOLEAN result = FALSE;
+        (VOID)a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, NativeFenceListSync, &ctx, 0, &result);
+    } else {
+        InsertTailList(&a->NativeFences, &f->Entry);
+    }
+
+    p->hGlobalNativeFence = (HANDLE)f;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY QcdxDestroyNativeFence(DXGKARG_DESTROYNATIVEFENCE *p) {
+    if (!p || !p->hGlobalNativeFence) return STATUS_INVALID_PARAMETER;
+    QCDX_NATIVE_FENCE *f = (QCDX_NATIVE_FENCE *)p->hGlobalNativeFence;
+    if (f->Magic != QCDX_NATIVE_FENCE_MAGIC) return STATUS_INVALID_HANDLE;
+
+    QCDX_ADAPTER *a = f->Adapter;
+    f->Active = FALSE;
+    if (a) {
+        QCDX_NATIVE_FENCE_SYNC_CTX ctx = { a, f, FALSE, FALSE };
+        if (a->Dxgk.DxgkCbSynchronizeExecution && a->Dxgk.DeviceHandle) {
+            BOOLEAN result = FALSE;
+            (VOID)a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, NativeFenceListSync, &ctx, 0, &result);
+        } else {
+            RemoveEntryList(&f->Entry);
+        }
+    }
+    if (InterlockedDecrement(&f->RefCount) <= 0) {
+        f->Magic = 0;
+        ExFreePoolWithTag(f, QCDX_TAG);
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY QcdxOpenNativeFence(HANDLE adapter, DXGKARG_OPENNATIVEFENCE *p) {
+    QCDX_ADAPTER *a = adapter;
+    if (!a || !p || !p->hGlobalNativeFence) return STATUS_INVALID_PARAMETER;
+    if (!a->NativeGpuFenceActive) return STATUS_NOT_SUPPORTED;
+
+    QCDX_NATIVE_FENCE *f = (QCDX_NATIVE_FENCE *)p->hGlobalNativeFence;
+    if (f->Magic != QCDX_NATIVE_FENCE_MAGIC || f->Adapter != a || !f->Active) {
+        return STATUS_INVALID_HANDLE;
+    }
+
+    QCDX_LOCAL_NATIVE_FENCE *lf = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*lf), QCDX_TAG);
+    if (!lf) return STATUS_INSUFFICIENT_RESOURCES;
+
+    lf->Magic = QCDX_LOCAL_NATIVE_FENCE_MAGIC;
+    lf->Global = f;
+    lf->OsLocalHandle = p->hLocalNativeFence;
+    lf->DeviceHandle = p->hDevice;
+    lf->CurrentValueGpuVa = p->CurrentValueGpuVa;
+    lf->MonitoredValueGpuVa = p->MonitoredValueGpuVa;
+    InterlockedIncrement(&f->RefCount);
+
+    p->hLocalNativeFence = (HANDLE)lf;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY QcdxCloseNativeFence(HANDLE adapter, DXGKARG_CLOSENATIVEFENCE *p) {
+    QCDX_ADAPTER *a = adapter;
+    if (!a || !p || !p->hLocalNativeFence) return STATUS_INVALID_PARAMETER;
+
+    QCDX_LOCAL_NATIVE_FENCE *lf = (QCDX_LOCAL_NATIVE_FENCE *)p->hLocalNativeFence;
+    if (lf->Magic != QCDX_LOCAL_NATIVE_FENCE_MAGIC) return STATUS_INVALID_HANDLE;
+
+    QCDX_NATIVE_FENCE *f = lf->Global;
+    lf->Magic = 0;
+    ExFreePoolWithTag(lf, QCDX_TAG);
+
+    if (f && f->Magic == QCDX_NATIVE_FENCE_MAGIC && InterlockedDecrement(&f->RefCount) <= 0) {
+        f->Magic = 0;
+        ExFreePoolWithTag(f, QCDX_TAG);
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY QcdxUpdateMonitoredValues(const DXGKARG_UPDATEMONITOREDVALUES *p) {
+    if (!p) return STATUS_INVALID_PARAMETER;
+    if (!p->NumFences) return STATUS_SUCCESS;
+    if (!p->NativeFenceArray || !p->UpdatedValueArray) return STATUS_INVALID_PARAMETER;
+
+    for (UINT i = 0; i < p->NumFences; i++) {
+        QCDX_NATIVE_FENCE *f = (QCDX_NATIVE_FENCE *)p->NativeFenceArray[i];
+        if (!f || f->Magic != QCDX_NATIVE_FENCE_MAGIC) continue;
+        ULONGLONG val = p->UpdatedValueArray[i];
+        if (p->MonitoredValueKernelCpuVa && p->MonitoredValueKernelCpuVa[i]) {
+            InterlockedExchangePointer((PVOID volatile *)&f->MonitoredCpuVa,
+                                       p->MonitoredValueKernelCpuVa[i]);
+            InterlockedExchange64((volatile LONG64 *)p->MonitoredValueKernelCpuVa[i], (LONG64)val);
+        }
+        InterlockedExchange64(&f->MonitoredValue, (LONG64)val);
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY QcdxUpdateCurrentValuesFromCpu(const DXGKARG_UPDATECURRENTVALUESFROMCPU *p) {
+    if (!p) return STATUS_INVALID_PARAMETER;
+    if (!p->NumFences) return STATUS_SUCCESS;
+    if (!p->NativeFenceArray || !p->UpdatedValueArray) return STATUS_INVALID_PARAMETER;
+
+    QCDX_ADAPTER *a = NULL;
+    for (UINT i = 0; i < p->NumFences; i++) {
+        QCDX_NATIVE_FENCE *f = (QCDX_NATIVE_FENCE *)p->NativeFenceArray[i];
+        if (!f || f->Magic != QCDX_NATIVE_FENCE_MAGIC) continue;
+        if (!a) a = f->Adapter;
+        ULONGLONG val = p->UpdatedValueArray[i];
+        if (p->CurrentValueKernelCpuVa && p->CurrentValueKernelCpuVa[i]) {
+            InterlockedExchangePointer((PVOID volatile *)&f->CurrentCpuVa,
+                                       p->CurrentValueKernelCpuVa[i]);
+            if (!p->Flags.NotificationOnly) {
+                InterlockedExchange64((volatile LONG64 *)p->CurrentValueKernelCpuVa[i], (LONG64)val);
+            }
+        }
+        if (!p->Flags.NotificationOnly) {
+            InterlockedExchange64(&f->LastKnownCurrent, (LONG64)val);
+        }
+    }
+
+    if (a && a->NativeGpuFenceActive && a->Dxgk.DxgkCbSynchronizeExecution && a->Dxgk.DeviceHandle) {
+        QCDX_NATIVE_FENCE_SYNC_CTX ctx = { a, NULL, FALSE, p->Flags.NotificationOnly || p->Flags.AlwaysSignaled };
+        BOOLEAN result = FALSE;
+        (VOID)a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, NativeFenceNotifySync, &ctx, 0, &result);
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY QcdxSetNativeFenceLogBuffer(const DXGKARG_SETNATIVEFENCELOGBUFFER *p) {
+    if (!p) return STATUS_INVALID_PARAMETER;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY QcdxUpdateNativeFenceLogs(const DXGKARG_UPDATENATIVEFENCELOGS *p) {
+    if (!p) return STATUS_INVALID_PARAMETER;
     return STATUS_SUCCESS;
 }

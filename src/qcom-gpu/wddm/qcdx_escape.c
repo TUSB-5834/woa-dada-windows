@@ -1,6 +1,6 @@
 #include "qcdx_adapter.h"
 
-static BOOLEAN QcdxIsEscapeSupported(uint32_t escapeCode) {
+BOOLEAN QcdxIsEscapeSupported(const QCDX_ADAPTER *a, uint32_t escapeCode) {
     switch (escapeCode) {
     case QCT_ESCAPE_GET_SUPPORTED_ESC:
     case QCT_ESCAPE_GET_ENGINE_VA_RESERVATION:
@@ -21,6 +21,13 @@ static BOOLEAN QcdxIsEscapeSupported(uint32_t escapeCode) {
     case QCT_ESCAPE_GET_GPU_POWER_INFO:
     case QCT_ESCAPE_GET_GPU_STATIC_INFO_V2:
         return TRUE;
+    case QCT_ESCAPE_PERFCOUNTER_MULTISELECT:
+    case QCT_ESCAPE_PERFCOUNTER_MULTIDESELECT:
+    case QCT_ESCAPE_POWERSTATE_GET_NUM_STATES:
+    case QCT_ESCAPE_POWERSTATE_GET_STATE_DESC:
+    case QCT_ESCAPE_POWERSTATE_BEGINREGION:
+    case QCT_ESCAPE_POWERSTATE_ENDREGION:
+        return (a && a->EnableGgpmCounters != 0u) ? TRUE : FALSE;
     default:
         return FALSE;
     }
@@ -149,7 +156,7 @@ static NTSTATUS QcdxHandleMiniportEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size,
         }
         RtlZeroMemory(esc->supported, sizeof(esc->supported));
         for (uint32_t i = 0; i < esc->numEscapes; i++) {
-            esc->supported[i] = QcdxIsEscapeSupported(esc->escapeCodes[i]) ? 1u : 0u;
+            esc->supported[i] = QcdxIsEscapeSupported(a, esc->escapeCodes[i]) ? 1u : 0u;
         }
         esc->outStatus = esc->numEscapes;
         hdr->status = 0u;
@@ -244,6 +251,73 @@ static const QCDX_PERFCTR_GROUP_DESC *QcdxFindPerfGroup(ULONG group) {
     return NULL;
 }
 
+static BOOLEAN QcdxPerfSelectLocked(QCDX_ADAPTER *a, ULONG group, ULONG countable,
+                                    ULONG *outRegLo, ULONG *outRegHi) {
+    const QCDX_PERFCTR_GROUP_DESC *desc = QcdxFindPerfGroup(group);
+    if (!desc || !a->Hardware.Online) return FALSE;
+
+    ULONG chosenReg = MAXULONG;
+    ULONG freeSlot = MAXULONG;
+    ULONG usedMask = 0u;
+    for (ULONG i = 0; i < RTL_NUMBER_OF(a->PerfCtrSlots); i++) {
+        if (a->PerfCtrSlots[i].RefCount == 0u) {
+            if (freeSlot == MAXULONG) freeSlot = i;
+            continue;
+        }
+        if (a->PerfCtrSlots[i].Group == group) {
+            if (a->PerfCtrSlots[i].Countable == countable) {
+                a->PerfCtrSlots[i].RefCount++;
+                chosenReg = a->PerfCtrSlots[i].RegIndex;
+                break;
+            }
+            if (a->PerfCtrSlots[i].RegIndex < 32u) {
+                usedMask |= (1u << a->PerfCtrSlots[i].RegIndex);
+            }
+        }
+    }
+    if (chosenReg == MAXULONG && freeSlot != MAXULONG) {
+        for (ULONG r = 0; r < desc->Count && r < 32u; r++) {
+            if (!(usedMask & (1u << r))) {
+                NTSTATUS st = desc->SelBase
+                              ? GpuPerfCounterWriteSelect(&a->Hardware, desc->Pipe,
+                                                          desc->SelBase + r, countable)
+                              : STATUS_SUCCESS;
+                if (NT_SUCCESS(st)) {
+                    a->PerfCtrSlots[freeSlot].Group = group;
+                    a->PerfCtrSlots[freeSlot].Countable = countable;
+                    a->PerfCtrSlots[freeSlot].RegIndex = r;
+                    a->PerfCtrSlots[freeSlot].RefCount = 1u;
+                    InterlockedIncrement(&a->Hardware.PerfCtrActiveCount);
+                    chosenReg = r;
+                }
+                break;
+            }
+        }
+    }
+    if (chosenReg == MAXULONG) return FALSE;
+    *outRegLo = desc->LoBase + chosenReg * 2u;
+    *outRegHi = desc->LoBase + chosenReg * 2u + 1u;
+    return TRUE;
+}
+
+static BOOLEAN QcdxPerfDeselectLocked(QCDX_ADAPTER *a, ULONG group, ULONG countable) {
+    for (ULONG i = 0; i < RTL_NUMBER_OF(a->PerfCtrSlots); i++) {
+        if (a->PerfCtrSlots[i].RefCount > 0u &&
+            a->PerfCtrSlots[i].Group == group &&
+            a->PerfCtrSlots[i].Countable == countable) {
+            a->PerfCtrSlots[i].RefCount--;
+            if (a->PerfCtrSlots[i].RefCount == 0u) {
+                RtlZeroMemory(&a->PerfCtrSlots[i], sizeof(a->PerfCtrSlots[i]));
+                if (a->Hardware.PerfCtrActiveCount > 0) {
+                    InterlockedDecrement(&a->Hardware.PerfCtrActiveCount);
+                }
+            }
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 static NTSTATUS QcdxHandleEngineEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size, qct_escape_header_t *hdr) {
     if (QCT_ESCAPE_ENGINE_INDEX(hdr->escapeCode) != 0u) {
         hdr->status = 1u;
@@ -263,53 +337,16 @@ static NTSTATUS QcdxHandleEngineEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size, q
             (esc->outStructSize && esc->outStructSize < 12u)) {
             return STATUS_SUCCESS;
         }
-        const QCDX_PERFCTR_GROUP_DESC *desc = QcdxFindPerfGroup(esc->group);
-        if (!desc || !a->Hardware.Online || KeGetCurrentIrql() > PASSIVE_LEVEL) {
+        if (!a->Hardware.Online || KeGetCurrentIrql() > PASSIVE_LEVEL) {
             return STATUS_SUCCESS;
         }
+        ULONG regLo = 0u, regHi = 0u;
         KeWaitForSingleObject(&a->PerfCtrLock, Executive, KernelMode, FALSE, NULL);
-        ULONG chosenReg = MAXULONG;
-        ULONG freeSlot = MAXULONG;
-        ULONG usedMask = 0u;
-        for (ULONG i = 0; i < RTL_NUMBER_OF(a->PerfCtrSlots); i++) {
-            if (a->PerfCtrSlots[i].RefCount == 0u) {
-                if (freeSlot == MAXULONG) freeSlot = i;
-                continue;
-            }
-            if (a->PerfCtrSlots[i].Group == esc->group) {
-                if (a->PerfCtrSlots[i].Countable == esc->countable) {
-                    a->PerfCtrSlots[i].RefCount++;
-                    chosenReg = a->PerfCtrSlots[i].RegIndex;
-                    break;
-                }
-                if (a->PerfCtrSlots[i].RegIndex < 32u) {
-                    usedMask |= (1u << a->PerfCtrSlots[i].RegIndex);
-                }
-            }
-        }
-        if (chosenReg == MAXULONG && freeSlot != MAXULONG) {
-            for (ULONG r = 0; r < desc->Count && r < 32u; r++) {
-                if (!(usedMask & (1u << r))) {
-                    NTSTATUS st = desc->SelBase
-                                  ? GpuPerfCounterWriteSelect(&a->Hardware, desc->Pipe,
-                                                              desc->SelBase + r, esc->countable)
-                                  : STATUS_SUCCESS;
-                    if (NT_SUCCESS(st)) {
-                        a->PerfCtrSlots[freeSlot].Group = esc->group;
-                        a->PerfCtrSlots[freeSlot].Countable = esc->countable;
-                        a->PerfCtrSlots[freeSlot].RegIndex = r;
-                        a->PerfCtrSlots[freeSlot].RefCount = 1u;
-                        InterlockedIncrement(&a->Hardware.PerfCtrActiveCount);
-                        chosenReg = r;
-                    }
-                    break;
-                }
-            }
-        }
+        BOOLEAN ok = QcdxPerfSelectLocked(a, esc->group, esc->countable, &regLo, &regHi);
         KeReleaseMutex(&a->PerfCtrLock, FALSE);
-        if (chosenReg != MAXULONG) {
-            esc->outRegLo = desc->LoBase + chosenReg * 2u;
-            esc->outRegHi = desc->LoBase + chosenReg * 2u + 1u;
+        if (ok) {
+            esc->outRegLo = regLo;
+            esc->outRegHi = regHi;
             hdr->status = 0u;
         }
         return STATUS_SUCCESS;
@@ -321,21 +358,203 @@ static NTSTATUS QcdxHandleEngineEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size, q
         if (esc->inStructSize && esc->inStructSize < 12u) return STATUS_SUCCESS;
         if (KeGetCurrentIrql() > PASSIVE_LEVEL) return STATUS_SUCCESS;
         KeWaitForSingleObject(&a->PerfCtrLock, Executive, KernelMode, FALSE, NULL);
-        for (ULONG i = 0; i < RTL_NUMBER_OF(a->PerfCtrSlots); i++) {
-            if (a->PerfCtrSlots[i].RefCount > 0u &&
-                a->PerfCtrSlots[i].Group == esc->group &&
-                a->PerfCtrSlots[i].Countable == esc->countable) {
-                a->PerfCtrSlots[i].RefCount--;
-                if (a->PerfCtrSlots[i].RefCount == 0u) {
-                    RtlZeroMemory(&a->PerfCtrSlots[i], sizeof(a->PerfCtrSlots[i]));
-                    if (a->Hardware.PerfCtrActiveCount > 0) {
-                        InterlockedDecrement(&a->Hardware.PerfCtrActiveCount);
-                    }
-                }
-                break;
+        (VOID)QcdxPerfDeselectLocked(a, esc->group, esc->countable);
+        KeReleaseMutex(&a->PerfCtrLock, FALSE);
+        hdr->status = 0u;
+        return STATUS_SUCCESS;
+    }
+
+    case QCT_ESCAPE_PERFCOUNTER_MULTISELECT: {
+        if (!a->EnableGgpmCounters) {
+            hdr->status = 1u;
+            return STATUS_NOT_SUPPORTED;
+        }
+        if (size < QCT_ESCAPE_PERFCOUNTER_MULTISELECT_MIN_SIZE) return STATUS_SUCCESS;
+        qct_escape_perfcounter_multiselect_t *esc = (qct_escape_perfcounter_multiselect_t *)buf;
+        ULONG hdrOff = (ULONG)offsetof(qct_escape_perfcounter_multiselect_t, entries);
+        ULONG maxEntries = (size - hdrOff) / sizeof(qct_escape_perfcounter_multiselect_entry_t);
+        if (!esc->count || esc->count > maxEntries || !a->Hardware.Online || KeGetCurrentIrql() > PASSIVE_LEVEL) {
+            return STATUS_SUCCESS;
+        }
+        KeWaitForSingleObject(&a->PerfCtrLock, Executive, KernelMode, FALSE, NULL);
+        ULONG okCount = 0u;
+        for (ULONG i = 0; i < esc->count; i++) {
+            qct_escape_perfcounter_multiselect_entry_t *ent = &esc->entries[i];
+            ULONG regLo = 0u, regHi = 0u;
+            if (QcdxPerfSelectLocked(a, ent->group, ent->countable, &regLo, &regHi)) {
+                ent->status = 1u;
+                ent->outRegLo = regLo;
+                ent->outRegHi = regHi;
+                okCount++;
+            } else {
+                ent->status = 0u;
+                ent->outRegLo = 0u;
+                ent->outRegHi = 0u;
             }
         }
         KeReleaseMutex(&a->PerfCtrLock, FALSE);
+        hdr->status = (okCount > 0u) ? 0u : 1u;
+        return STATUS_SUCCESS;
+    }
+
+    case QCT_ESCAPE_PERFCOUNTER_MULTIDESELECT: {
+        if (!a->EnableGgpmCounters) {
+            hdr->status = 1u;
+            return STATUS_NOT_SUPPORTED;
+        }
+        if (size < QCT_ESCAPE_PERFCOUNTER_MULTIDESELECT_MIN_SIZE) return STATUS_SUCCESS;
+        qct_escape_perfcounter_multideselect_t *esc = (qct_escape_perfcounter_multideselect_t *)buf;
+        ULONG hdrOff = (ULONG)offsetof(qct_escape_perfcounter_multideselect_t, entries);
+        ULONG maxEntries = (size - hdrOff) / sizeof(qct_escape_perfcounter_multideselect_entry_t);
+        if (!esc->count || esc->count > maxEntries || KeGetCurrentIrql() > PASSIVE_LEVEL) {
+            return STATUS_SUCCESS;
+        }
+        KeWaitForSingleObject(&a->PerfCtrLock, Executive, KernelMode, FALSE, NULL);
+        for (ULONG i = 0; i < esc->count; i++) {
+            (VOID)QcdxPerfDeselectLocked(a, esc->entries[i].group, esc->entries[i].countable);
+        }
+        KeReleaseMutex(&a->PerfCtrLock, FALSE);
+        hdr->status = 0u;
+        return STATUS_SUCCESS;
+    }
+
+    case QCT_ESCAPE_POWERSTATE_GET_NUM_STATES: {
+        if (!a->EnableGgpmCounters) {
+            hdr->status = 1u;
+            return STATUS_NOT_SUPPORTED;
+        }
+        if (size != QCT_ESCAPE_POWERSTATE_GET_NUM_STATES_SIZE) return STATUS_SUCCESS;
+        qct_escape_powerstate_get_num_states_t *esc = (qct_escape_powerstate_get_num_states_t *)buf;
+        ULONG freqs[GPU_PERF_LEVELS] = {0}, bws[GPU_PERF_LEVELS] = {0};
+        ULONG count = 0u, minK = 0u, maxK = 0u, curK = 0u;
+        QcdxGetPerfTable(a, freqs, bws, &count, &minK, &maxK, &curK);
+        esc->outStructSize = sizeof(esc->outStructSize) + sizeof(esc->numPowerStates);
+        esc->numPowerStates = count;
+        hdr->status = 0u;
+        return STATUS_SUCCESS;
+    }
+
+    case QCT_ESCAPE_POWERSTATE_GET_STATE_DESC: {
+        if (!a->EnableGgpmCounters) {
+            hdr->status = 1u;
+            return STATUS_NOT_SUPPORTED;
+        }
+        if (size != QCT_ESCAPE_POWERSTATE_GET_STATE_DESC_SIZE) return STATUS_SUCCESS;
+        qct_escape_powerstate_get_state_desc_t *esc = (qct_escape_powerstate_get_state_desc_t *)buf;
+        ULONG freqs[GPU_PERF_LEVELS] = {0}, bws[GPU_PERF_LEVELS] = {0};
+        ULONG count = 0u, minK = 0u, maxK = 0u, curK = 0u;
+        QcdxGetPerfTable(a, freqs, bws, &count, &minK, &maxK, &curK);
+        esc->outStructSize = (uint32_t)(sizeof(*esc) - offsetof(qct_escape_powerstate_get_state_desc_t, outStructSize));
+        RtlZeroMemory(esc->stateName, sizeof(esc->stateName));
+        RtlZeroMemory(esc->stateDesc, sizeof(esc->stateDesc));
+        if (esc->stateIndex >= count) {
+            (VOID)RtlStringCchPrintfA(esc->stateDesc, sizeof(esc->stateDesc),
+                                      "Requested index greater than available: QCT_ESCAPE_POWERSTATE_GET_STATE_DESC, %u.",
+                                      esc->stateIndex);
+            hdr->status = 1u;
+            return STATUS_SUCCESS;
+        }
+        (VOID)RtlStringCchPrintfA(esc->stateName, sizeof(esc->stateName), "%u MHz", freqs[esc->stateIndex] / 1000u);
+        (VOID)RtlStringCchPrintfA(esc->stateDesc, sizeof(esc->stateDesc),
+                                  "PerfLevel %u: %u KHz (BW %u MB/s)",
+                                  esc->stateIndex, freqs[esc->stateIndex], bws[esc->stateIndex]);
+        hdr->status = 0u;
+        return STATUS_SUCCESS;
+    }
+
+    case QCT_ESCAPE_POWERSTATE_BEGINREGION: {
+        if (!a->EnableGgpmCounters) {
+            hdr->status = 1u;
+            return STATUS_NOT_SUPPORTED;
+        }
+        if (size != QCT_ESCAPE_POWERSTATE_BEGINREGION_SIZE) return STATUS_SUCCESS;
+        qct_escape_powerstate_beginregion_t *esc = (qct_escape_powerstate_beginregion_t *)buf;
+        ULONG freqs[GPU_PERF_LEVELS] = {0}, bws[GPU_PERF_LEVELS] = {0};
+        ULONG count = 0u, minK = 0u, maxK = 0u, curK = 0u;
+        QcdxGetPerfTable(a, freqs, bws, &count, &minK, &maxK, &curK);
+        esc->outStructSize = (uint32_t)(sizeof(*esc) - offsetof(qct_escape_powerstate_beginregion_t, outStructSize));
+        esc->overridden = 0u;
+        RtlZeroMemory(esc->errMsg, sizeof(esc->errMsg));
+        if (esc->perfLevel >= count) {
+            (VOID)RtlStringCchCopyA(esc->errMsg, sizeof(esc->errMsg), "Invalid Performance Level selected.");
+            hdr->status = 1u;
+            return STATUS_SUCCESS;
+        }
+        if (!a->GgpmPowerRegionActive) {
+            a->GgpmPrevFixedKhz = a->Hardware.FixedKhz;
+        }
+        ULONG targetKhz = freqs[esc->perfLevel];
+        ULONG targetOpp = 0u;
+        for (ULONG idx = 1u; idx < a->Hardware.PerfCount; idx++) {
+            if (a->Hardware.PerfKhz[idx] == targetKhz) {
+                targetOpp = idx;
+                break;
+            }
+        }
+        BOOLEAN lockFailed = FALSE;
+        if (a->Hardware.Online && targetOpp != 0u && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+            KeWaitForSingleObject(&a->Hardware.PowerLock, Executive, KernelMode, FALSE, NULL);
+            a->Hardware.FixedKhz = targetKhz;
+            if (!NT_SUCCESS(GpuSetFrequency(&a->Hardware, targetOpp))) {
+                lockFailed = TRUE;
+            }
+            KeReleaseMutex(&a->Hardware.PowerLock, FALSE);
+        }
+        a->GgpmPowerRegionActive = TRUE;
+        a->GgpmPowerRegionOverridden = lockFailed;
+        a->GgpmPowerOverrideLevel = esc->perfLevel;
+        a->GgpmPowerState = esc->perfLevel;
+        a->GgpmPowerRegionTargetKhz = targetKhz;
+        esc->overridden = lockFailed ? 0u : 1u;
+        if (lockFailed) {
+            (VOID)RtlStringCchCopyA(esc->errMsg, sizeof(esc->errMsg),
+                                    "Selected performance level was overridden.");
+        }
+        hdr->status = lockFailed ? 1u : 0u;
+        return STATUS_SUCCESS;
+    }
+
+    case QCT_ESCAPE_POWERSTATE_ENDREGION: {
+        if (!a->EnableGgpmCounters) {
+            hdr->status = 1u;
+            return STATUS_NOT_SUPPORTED;
+        }
+        if (size != QCT_ESCAPE_POWERSTATE_ENDREGION_SIZE) return STATUS_SUCCESS;
+        qct_escape_powerstate_endregion_t *esc = (qct_escape_powerstate_endregion_t *)buf;
+        esc->outStructSize = (uint32_t)(sizeof(*esc) - offsetof(qct_escape_powerstate_endregion_t, outStructSize));
+        esc->result = 0u;
+        esc->powerStateSustained = 0u;
+        RtlZeroMemory(esc->errMsg, sizeof(esc->errMsg));
+        if (!a->GgpmPowerRegionActive) {
+            (VOID)RtlStringCchCopyA(esc->errMsg, sizeof(esc->errMsg),
+                                    "Target not in override mode. Cannot end what wasn't began");
+            hdr->status = 3u;
+            return STATUS_SUCCESS;
+        }
+        if (a->Hardware.Online && a->GgpmPowerRegionTargetKhz != 0u) {
+            ULONG curIdx = a->Hardware.PerfIndex;
+            ULONG curKhzNow = (curIdx > 0u && curIdx < a->Hardware.PerfCount)
+                              ? a->Hardware.PerfKhz[curIdx] : 0u;
+            if (curKhzNow != a->GgpmPowerRegionTargetKhz ||
+                a->Hardware.FixedKhz != a->GgpmPowerRegionTargetKhz) {
+                a->GgpmPowerRegionOverridden = TRUE;
+            }
+        }
+        if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+            KeWaitForSingleObject(&a->Hardware.PowerLock, Executive, KernelMode, FALSE, NULL);
+            a->Hardware.FixedKhz = a->GgpmPrevFixedKhz;
+            KeReleaseMutex(&a->Hardware.PowerLock, FALSE);
+        } else {
+            a->Hardware.FixedKhz = a->GgpmPrevFixedKhz;
+        }
+        a->GgpmPowerRegionActive = FALSE;
+        a->GgpmPowerRegionTargetKhz = 0u;
+        esc->result = 1u;
+        esc->powerStateSustained = a->GgpmPowerRegionOverridden ? 0u : 1u;
+        if (!esc->powerStateSustained) {
+            (VOID)RtlStringCchCopyA(esc->errMsg, sizeof(esc->errMsg),
+                                    "Selected performance overridden during the measurement period");
+        }
         hdr->status = 0u;
         return STATUS_SUCCESS;
     }

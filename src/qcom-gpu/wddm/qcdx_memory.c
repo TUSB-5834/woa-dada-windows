@@ -1018,6 +1018,9 @@ NTSTATUS APIENTRY QcdxBuildPagingBuffer(HANDLE adapter, DXGKARG_BUILDPAGINGBUFFE
     if (p->Operation == DXGK_OPERATION_UPDATE_PAGE_TABLE && !p->pDmaBuffer) {
         return UpdatePageTable(a, &p->UpdatePageTable);
     }
+    if (p->Operation == DXGK_OPERATION_NOTIFY_FENCE_RESIDENCY && !p->pDmaBuffer) {
+        return QcdxNotifyNativeFenceResidency(a, &p->NotifyFenceResidency);
+    }
     if (p->DmaSize < sizeof(ULONG)) return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
     if (p->DmaBufferPrivateDataSize < sizeof(QCDX_DMA)) return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
 
@@ -1165,6 +1168,12 @@ NTSTATUS APIENTRY QcdxBuildPagingBuffer(HANDLE adapter, DXGKARG_BUILDPAGINGBUFFE
             QcdxReleaseMappings(dma);
             return STATUS_INVALID_PARAMETER;
         }
+    } else if (p->Operation == DXGK_OPERATION_NOTIFY_FENCE_RESIDENCY) {
+        NTSTATUS status = QcdxNotifyNativeFenceResidency(a, &p->NotifyFenceResidency);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+        dma->Operation = QcdxDmaNop;
     } else {
         /*
          * Match official qcdxkm8480.sys (0x140711ccc -> 0x140712700): complete optional
