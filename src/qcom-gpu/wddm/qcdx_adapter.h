@@ -10,7 +10,7 @@
 
 #define QCDX_TAG 'XDCQ'
 #define QCDX_BASE_NODE_COUNT 2u
-#define QCDX_MAX_NODES 5u
+#define QCDX_MAX_NODES 8u
 #define QCDX_QUEUE_DEPTH 128u
 #define QCDX_MAX_IBS 64u
 #define QCDX_DMA_BYTES 0x4000u
@@ -65,11 +65,21 @@ typedef struct {
     QCDX_SHARED_MEMORY Shared;
 } QCDX_MEMORY;
 
+#define QCDX_VIDEO_VA_BASE    0x40000000ULL
+#define QCDX_VIDEO_VA_END     0x80000000ULL
+
 struct QCDX_ALLOCATION {
     qct_allocation_info_t Info;
     ULONGLONG AlignedSize;
     ULONGLONG TotalAlignedSize;
     ULONGLONG UniqueHandle;
+    ULONGLONG VideoVa;
+    ULONGLONG MappedGpuVa;
+    ULONGLONG MappedRoot;
+    SIZE_T VideoPageCount;
+    PPFN_NUMBER VideoPfns;
+    LIST_ENTRY VideoAllocEntry;
+    BOOLEAN VideoTracked;
     ULONG SegmentId;
     ULONG OutCpuMemFlags;
     D3DGPU_PHYSICAL_ADDRESS Resident;
@@ -160,9 +170,10 @@ typedef enum {
     QcdxDmaVirtualIbs = 7,
     QcdxDmaSignalFence = 8,
     QcdxDmaFlushTlb = 9,
+    QcdxDmaVideoSubmit = 10,
 } QCDX_DMA_OP;
 
-typedef struct {
+typedef struct QCDX_DMA {
     ULONG Operation;
     ULONG Bytes;
     ULONG KernelMagic;
@@ -172,6 +183,7 @@ typedef struct {
     PVOID Destination;
     PMDL SourceMdl;
     PMDL DestinationMdl;
+    PVOID VideoHeapPayload;
     union {
         struct {
             ULONGLONG RootPhysical;
@@ -204,9 +216,19 @@ typedef struct {
             UCHAR ReservedPresent[2];
             RECT PresentRects[32];
         };
+        struct {
+            ULONGLONG VideoRootPhysical;
+            ULONGLONG VideoIbVa;
+            ULONG VideoNode;
+            ULONG VideoPayloadBytes;
+            ULONG VideoIbWords;
+            ULONG VideoReserved;
+            UCHAR VideoInline[2048];
+        };
     };
 } QCDX_DMA;
 C_ASSERT(sizeof(QCDX_DMA) <= QCDX_DMA_BYTES);
+C_ASSERT(FIELD_OFFSET(QCDX_DMA, VideoHeapPayload) < FIELD_OFFSET(QCDX_DMA, Ibs));
 
 typedef struct {
     LIST_ENTRY Entry;
@@ -250,6 +272,10 @@ struct QCDX_ADAPTER {
     ULONG EnableGgpmCounters;
     ULONG EnableIrisVpu;
     PVOID IrisVpu;
+    EX_RUNDOWN_REF IrisVpuRundown;
+    KSPIN_LOCK VideoAllocLock;
+    LIST_ENTRY VideoAllocList;
+    ULONGLONG NextVideoVa;
     ULONG ActiveNodeCount;
     BOOLEAN NativeGpuFenceActive;
     BOOLEAN GgpmPowerRegionActive;
@@ -543,6 +569,14 @@ NTSTATUS QcdxPhysicalAddress(QCDX_ADAPTER *adapter, ULONG segment, ULONGLONG off
 NTSTATUS QcdxCopyKernelMappings(QCDX_ADAPTER *adapter, ULONGLONG root);
 NTSTATUS QcdxResolveGpuAddress(QCDX_ADAPTER *adapter, ULONGLONG root, ULONGLONG address, PULONGLONG physical);
 NTSTATUS QcdxMapSharedCpu(QCDX_ADAPTER *adapter, ULONGLONG address, SIZE_T bytes, PVOID *map, PMDL *mapping);
+NTSTATUS QcdxMapVideoVaCpu(QCDX_ADAPTER *adapter, ULONGLONG root, ULONGLONG videoVa, SIZE_T bytes, PVOID *map, PMDL *mapping);
+BOOLEAN QcdxQueryVideoAllocLayout(QCDX_ADAPTER *adapter, ULONGLONG videoVa,
+                                  BOOLEAN *outIsUbwc, ULONG *outPitch,
+                                  ULONG *outYScanlines, ULONG *outAllocBytes,
+                                  ULONG *outDbg0, ULONG *outDbg1);
+NTSTATUS QcdxMapUserGpuVaForVideo(QCDX_ADAPTER *adapter, ULONGLONG root, ULONGLONG address,
+                                  SIZE_T bytes, PVOID *map, PMDL *mapping,
+                                  PULONGLONG contigPhys32);
 VOID QcdxReleaseMappings(QCDX_DMA *dma);
 NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION *args);
 NTSTATUS APIENTRY QcdxDestroyAllocation(HANDLE adapter, const DXGKARG_DESTROYALLOCATION *args);

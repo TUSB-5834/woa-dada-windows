@@ -1,4 +1,5 @@
 #include "qcdx_adapter.h"
+#include "qcdx_iris_vpu.h"
 
 #define SHARED_BLOCK_PAGES 256u
 #define UNMAPPED_PFN ((PFN_NUMBER)-1)
@@ -493,6 +494,249 @@ static BOOLEAN QcdxValidateAllocationCrc(const uint8_t *raw, uint32_t privateDri
     return crc == expectedCrc;
 }
 
+static ULONGLONG QcdxTrackVideoAllocation(QCDX_ADAPTER *a, QCDX_ALLOCATION *allocation) {
+    if (!a || !allocation || !allocation->TotalAlignedSize ||
+        allocation->TotalAlignedSize > (QCDX_VIDEO_VA_END - QCDX_VIDEO_VA_BASE)) {
+        return 0ULL;
+    }
+    ULONGLONG span = (allocation->TotalAlignedSize + 0xFFFFULL) & ~0xFFFFULL;
+    if (!span || span > (QCDX_VIDEO_VA_END - QCDX_VIDEO_VA_BASE)) {
+        return 0ULL;
+    }
+
+    SIZE_T pageCount = (SIZE_T)(allocation->TotalAlignedSize / PAGE_SIZE);
+    PPFN_NUMBER pfns = NULL;
+    if (pageCount > 0 && pageCount <= (64u * 1024u)) {
+        pfns = ExAllocatePool2(POOL_FLAG_NON_PAGED, pageCount * sizeof(PFN_NUMBER), QCDX_TAG);
+    }
+
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&a->VideoAllocLock, &oldIrql);
+    ULONGLONG startCand = a->NextVideoVa;
+    if (startCand < QCDX_VIDEO_VA_BASE || startCand >= QCDX_VIDEO_VA_END) {
+        startCand = QCDX_VIDEO_VA_BASE;
+    }
+    ULONGLONG cand = startCand;
+    ULONGLONG chosen = 0ULL;
+    for (ULONG attempt = 0; attempt < 128u; attempt++) {
+        if (cand + span > QCDX_VIDEO_VA_END || cand + span < cand) {
+            cand = QCDX_VIDEO_VA_BASE;
+        }
+        BOOLEAN overlap = FALSE;
+        for (PLIST_ENTRY e = a->VideoAllocList.Flink; e != &a->VideoAllocList; e = e->Flink) {
+            QCDX_ALLOCATION *other = CONTAINING_RECORD(e, QCDX_ALLOCATION, VideoAllocEntry);
+            ULONGLONG oSpan = (other->TotalAlignedSize + 0xFFFFULL) & ~0xFFFFULL;
+            if (cand < other->VideoVa + oSpan && cand + span > other->VideoVa) {
+                overlap = TRUE;
+                cand = (other->VideoVa + oSpan + 0xFFFFULL) & ~0xFFFFULL;
+                break;
+            }
+        }
+        if (!overlap) {
+            chosen = cand;
+            a->NextVideoVa = (cand + span < QCDX_VIDEO_VA_END) ? (cand + span) : QCDX_VIDEO_VA_BASE;
+            allocation->VideoVa = chosen;
+            allocation->VideoPfns = pfns;
+            allocation->VideoPageCount = pfns ? pageCount : 0;
+            InsertTailList(&a->VideoAllocList, &allocation->VideoAllocEntry);
+            allocation->VideoTracked = TRUE;
+            pfns = NULL;
+            break;
+        }
+    }
+    KeReleaseSpinLock(&a->VideoAllocLock, oldIrql);
+    if (pfns) ExFreePoolWithTag(pfns, QCDX_TAG);
+    return chosen;
+}
+
+static VOID QcdxUntrackVideoAllocation(QCDX_ADAPTER *a, QCDX_ALLOCATION *allocation) {
+    if (!a || !allocation || !allocation->VideoTracked) return;
+    PPFN_NUMBER pfns = NULL;
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&a->VideoAllocLock, &oldIrql);
+    if (allocation->VideoTracked) {
+        RemoveEntryList(&allocation->VideoAllocEntry);
+        allocation->VideoTracked = FALSE;
+        allocation->VideoVa = 0ULL;
+        pfns = allocation->VideoPfns;
+        allocation->VideoPfns = NULL;
+        allocation->VideoPageCount = 0;
+    }
+    KeReleaseSpinLock(&a->VideoAllocLock, oldIrql);
+    if (pfns) ExFreePoolWithTag(pfns, QCDX_TAG);
+}
+
+static BOOLEAN QcdxIsTrackedVideoAllocLocked(QCDX_ADAPTER *a, PVOID hAlloc) {
+    if (!a || !hAlloc) return FALSE;
+    for (PLIST_ENTRY e = a->VideoAllocList.Flink; e != &a->VideoAllocList; e = e->Flink) {
+        QCDX_ALLOCATION *alloc = CONTAINING_RECORD(e, QCDX_ALLOCATION, VideoAllocEntry);
+        if ((PVOID)alloc == hAlloc) return TRUE;
+    }
+    return FALSE;
+}
+
+static PVOID SegmentCpu(QCDX_ADAPTER *a, ULONGLONG offset, SIZE_T bytes);
+
+NTSTATUS QcdxMapVideoVaCpu(QCDX_ADAPTER *a, ULONGLONG root, ULONGLONG videoVa, SIZE_T bytes, PVOID *map, PMDL *mapping) {
+    *map = NULL;
+    *mapping = NULL;
+    if (!a || !bytes || videoVa < QCDX_VIDEO_VA_BASE || videoVa >= QCDX_VIDEO_VA_END) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    D3DGPU_PHYSICAL_ADDRESS resident;
+    RtlZeroMemory(&resident, sizeof(resident));
+    ULONGLONG offInAlloc = 0ULL;
+    ULONGLONG mappedGpuVa = 0ULL;
+    ULONGLONG mappedRoot = 0ULL;
+    BOOLEAN found = FALSE;
+    ULONG pageOff = (ULONG)(videoVa & (PAGE_SIZE - 1));
+    SIZE_T pageCount = (pageOff + bytes + PAGE_SIZE - 1) / PAGE_SIZE;
+    PMDL pfnMdl = NULL;
+    BOOLEAN pfnsReady = FALSE;
+
+    if (pageCount > 0 && bytes <= GPU_MAX_BUFFER_SIZE) {
+        pfnMdl = IoAllocateMdl((PVOID)(ULONG_PTR)pageOff, (ULONG)bytes, FALSE, FALSE, NULL);
+    }
+
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&a->VideoAllocLock, &oldIrql);
+    for (PLIST_ENTRY e = a->VideoAllocList.Flink; e != &a->VideoAllocList; e = e->Flink) {
+        QCDX_ALLOCATION *alloc = CONTAINING_RECORD(e, QCDX_ALLOCATION, VideoAllocEntry);
+        if (videoVa >= alloc->VideoVa && videoVa < alloc->VideoVa + alloc->TotalAlignedSize) {
+            offInAlloc = videoVa - alloc->VideoVa;
+            if (bytes <= alloc->TotalAlignedSize - offInAlloc) {
+                resident = alloc->Resident;
+                mappedGpuVa = alloc->MappedGpuVa;
+                mappedRoot = alloc->MappedRoot;
+                found = TRUE;
+                SIZE_T firstPg = (SIZE_T)(offInAlloc / PAGE_SIZE);
+                if (pfnMdl && alloc->VideoPfns && firstPg + pageCount <= alloc->VideoPageCount) {
+                    PPFN_NUMBER dstPfns = MmGetMdlPfnArray(pfnMdl);
+                    BOOLEAN allValid = TRUE;
+                    for (SIZE_T k = 0; k < pageCount; k++) {
+                        PFN_NUMBER pfn = alloc->VideoPfns[firstPg + k];
+                        if (!pfn) {
+                            allValid = FALSE;
+                            break;
+                        }
+                        dstPfns[k] = pfn;
+                    }
+                    pfnsReady = allValid;
+                }
+            }
+            break;
+        }
+    }
+    KeReleaseSpinLock(&a->VideoAllocLock, oldIrql);
+
+    if (!found) {
+        if (pfnMdl) IoFreeMdl(pfnMdl);
+        return STATUS_NOT_FOUND;
+    }
+
+    if (resident.SegmentId == 2u) {
+        if (pfnMdl) IoFreeMdl(pfnMdl);
+        return QcdxMapSharedCpu(a, resident.SegmentOffset + offInAlloc, bytes, map, mapping);
+    }
+    if (resident.SegmentId == 1u) {
+        if (pfnMdl) IoFreeMdl(pfnMdl);
+        PVOID segCpu = SegmentCpu(a, resident.SegmentOffset + offInAlloc, bytes);
+        if (!segCpu) return STATUS_INVALID_ADDRESS;
+        *map = segCpu;
+        *mapping = NULL;
+        return STATUS_SUCCESS;
+    }
+    if (pfnsReady && pfnMdl) {
+        pfnMdl->MdlFlags |= MDL_PAGES_LOCKED;
+        PVOID cpu = NULL;
+        NTSTATUS mapSt = STATUS_INSUFFICIENT_RESOURCES;
+        __try {
+            cpu = MmMapLockedPagesSpecifyCache(pfnMdl, KernelMode, MmCached, NULL, FALSE,
+                                               NormalPagePriority | MdlMappingNoExecute);
+            if (cpu) mapSt = STATUS_SUCCESS;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            mapSt = GetExceptionCode();
+        }
+        if (NT_SUCCESS(mapSt) && cpu) {
+            *map = cpu;
+            *mapping = pfnMdl;
+            return STATUS_SUCCESS;
+        }
+        IoFreeMdl(pfnMdl);
+        return mapSt;
+    }
+    if (pfnMdl) IoFreeMdl(pfnMdl);
+
+    if (mappedGpuVa != 0ULL) {
+        ULONGLONG useRoot = mappedRoot ? mappedRoot : root;
+        if (useRoot) {
+            return QcdxMapUserGpuVaForVideo(a, useRoot, mappedGpuVa + offInAlloc, bytes, map, mapping, NULL);
+        }
+    }
+    return STATUS_DEVICE_NOT_READY;
+}
+
+BOOLEAN QcdxQueryVideoAllocLayout(QCDX_ADAPTER *a, ULONGLONG videoVa,
+                                  BOOLEAN *outIsUbwc, ULONG *outPitch,
+                                  ULONG *outYScanlines, ULONG *outAllocBytes,
+                                  ULONG *outDbg0, ULONG *outDbg1) {
+    if (!a || videoVa < QCDX_VIDEO_VA_BASE || videoVa >= QCDX_VIDEO_VA_END) {
+        return FALSE;
+    }
+    BOOLEAN found = FALSE;
+    BOOLEAN isUbwc = FALSE;
+    ULONG pitch = 0u, yScan = 0u, allocBytes = 0u, dbg0 = 0u, dbg1 = 0u;
+
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&a->VideoAllocLock, &oldIrql);
+    for (PLIST_ENTRY e = a->VideoAllocList.Flink; e != &a->VideoAllocList; e = e->Flink) {
+        QCDX_ALLOCATION *alloc = CONTAINING_RECORD(e, QCDX_ALLOCATION, VideoAllocEntry);
+        if (videoVa >= alloc->VideoVa && videoVa < alloc->VideoVa + alloc->TotalAlignedSize) {
+            const qct_subresource_info_t *sr = &alloc->Info.subresources[0];
+            ULONGLONG rem = alloc->TotalAlignedSize - (videoVa - alloc->VideoVa);
+            ULONG w = alloc->Info.primaryWidth ? alloc->Info.primaryWidth : sr->width;
+            ULONG h = alloc->Info.primaryHeight ? alloc->Info.primaryHeight : sr->height;
+            allocBytes = (rem <= MAXULONG) ? (ULONG)rem : MAXULONG;
+
+            isUbwc = (sr->ubwcFlagPitch != 0u && sr->planarOffset1 != 0u) ||
+                     (sr->planarFlagPitch1 != 0u) ||
+                     ((alloc->Info.tileUbwcFlags & 2u) != 0u);
+            if (isUbwc && sr->ubwcFlagPitch != 0u) {
+                /* For Adreno UBWC NV12/TP10 subresources[0]:
+                 *   ubwcFlagPitch (+0x108) = Y plane stride in bytes (e.g. 128)
+                 *   pitchBytes    (+0x0FC) = Y plane data size in bytes (stride * yScanlines)
+                 *   planarOffset1 (+0x110) = Y UBWC metadata buffer size (e.g. 0x1000) */
+                pitch = sr->ubwcFlagPitch;
+                yScan = (sr->pitchBytes >= pitch) ? (sr->pitchBytes / pitch) : sr->alignedHeight;
+            } else {
+                pitch = sr->pitchBytes;
+                yScan = sr->alignedHeight;
+                ULONGLONG effPitch = pitch ? (ULONGLONG)pitch : (((ULONGLONG)w + 127ULL) & ~127ULL);
+                ULONGLONG effScan  = yScan ? (ULONGLONG)yScan : (((ULONGLONG)h + 31ULL) & ~31ULL);
+                ULONGLONG linSz    = (effPitch * effScan * 3ULL) / 2ULL;
+                if (linSz > 0ULL && alloc->TotalAlignedSize >= linSz + 0x2000ULL) {
+                    isUbwc = TRUE;
+                }
+            }
+            dbg0 = ((pitch & 0xFFFFu) << 16) | (yScan & 0xFFFFu);
+            dbg1 = ((sr->planarOffset1 & 0xFFFFu) << 16) | (sr->ubwcFlagPitch & 0xFFFFu);
+            found = TRUE;
+            break;
+        }
+    }
+    KeReleaseSpinLock(&a->VideoAllocLock, oldIrql);
+
+    if (!found) return FALSE;
+    if (outIsUbwc) *outIsUbwc = isUbwc;
+    if (outPitch) *outPitch = pitch;
+    if (outYScanlines) *outYScanlines = yScan;
+    if (outAllocBytes) *outAllocBytes = allocBytes;
+    if (outDbg0) *outDbg0 = dbg0;
+    if (outDbg1) *outDbg1 = dbg1;
+    return TRUE;
+}
+
 NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION *p) {
     QCDX_ADAPTER *a = adapter;
     if (!a || !p) return STATUS_INVALID_PARAMETER;
@@ -586,6 +830,11 @@ NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION 
         allocation->SegmentId = isPrimary ? 1u : 2u;
         allocation->OutCpuMemFlags = isGpuVaAlloc ? QCT_CPUMEM_FLAG_GPUVA_RESIDENT : 0u;
 
+        BOOLEAN isVideoAlloc = (a->EnableIrisVpu >= 2u && !isPrimary && ((req.allocFlags & 4u) != 0u));
+        if (isVideoAlloc) {
+            (VOID)QcdxTrackVideoAllocation(a, allocation);
+        }
+
         /*
          * Write CRC-exempt size metadata back into dxgkrnl's stored private driver data
          * buffer so cross-API D3DKMTOpenResourceFromNtHandle sees +0x30 == alignedSize.
@@ -593,6 +842,10 @@ NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION 
         {
             qct_allocation_info_t *out = (qct_allocation_info_t *)info->pPrivateDriverData;
             out->reserved_020 = 0xFC000000ULL;
+            if (allocation->VideoVa != 0ULL &&
+                (req.cpuMemFlags & (QCT_CPUMEM_FLAG_SHAREABLE | QCT_CPUMEM_FLAG_SHARED_HANDLE)) == 0u) {
+                out->sharedPrivateHandle = allocation->VideoVa;
+            }
             out->totalMultiChunkSize = alignedSize;
             RtlCopyMemory(out->reserved_0b8, &totalAlignedSize, sizeof(uint64_t));
         }
@@ -635,6 +888,9 @@ NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION 
         if (!isPrimary && (req.allocFlags & 1u) == 0u && (req.allocFlags & (1u << 7)) != 0u &&
             (a->Hardware.KgslRegFix & 2u) == 0u) {
             info->FlagsWddm2.Cached = 1;
+        }
+        if (allocation->VideoTracked) {
+            info->FlagsWddm2.ExplicitResidencyNotification = 1;
         }
         if (req.allocFlags & (1u << 14)) {
             info->FlagsWddm2.CpuVisible = 0;
@@ -709,6 +965,7 @@ NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION 
         i--;
         QCDX_ALLOCATION *allocation = p->pAllocationInfo[i].hAllocation;
         if (allocation) {
+            QcdxUntrackVideoAllocation(a, allocation);
             if (allocation->SegmentId == 1u) {
                 InterlockedDecrement(&a->Seg1AllocCount);
                 InterlockedExchangeAdd64(&a->Seg1CurBytes, -(LONG64)allocation->AlignedSize);
@@ -730,6 +987,7 @@ NTSTATUS APIENTRY QcdxDestroyAllocation(HANDLE adapter, const DXGKARG_DESTROYALL
     for (ULONG i = 0; i < p->NumAllocations; i++) {
         QCDX_ALLOCATION *allocation = p->pAllocationList[i];
         if (allocation) {
+            QcdxUntrackVideoAllocation(a, allocation);
             if (a && allocation->SegmentId == 1u) {
                 InterlockedDecrement(&a->Seg1AllocCount);
                 InterlockedExchangeAdd64(&a->Seg1CurBytes, -(LONG64)allocation->AlignedSize);
@@ -743,6 +1001,10 @@ NTSTATUS APIENTRY QcdxDestroyAllocation(HANDLE adapter, const DXGKARG_DESTROYALL
 
 VOID QcdxReleaseMappings(QCDX_DMA *dma) {
     if (!dma) return;
+    if (dma->VideoHeapPayload) {
+        ExFreePoolWithTag(dma->VideoHeapPayload, QCDX_TAG);
+        dma->VideoHeapPayload = NULL;
+    }
     if (dma->SourceMdl) {
         if (dma->Source) MmUnmapLockedPages(dma->Source, dma->SourceMdl);
         IoFreeMdl(dma->SourceMdl);
@@ -806,6 +1068,74 @@ static NTSTATUS MapVirtualCpu(QCDX_ADAPTER *a, ULONGLONG address, SIZE_T bytes, 
     }
     if (NT_SUCCESS(status)) *mapping = mdl;
     else IoFreeMdl(mdl);
+    return status;
+}
+
+NTSTATUS QcdxMapUserGpuVaForVideo(QCDX_ADAPTER *a, ULONGLONG root, ULONGLONG address,
+                                  SIZE_T bytes, PVOID *map, PMDL *mapping,
+                                  PULONGLONG contigPhys32) {
+    *map = NULL;
+    *mapping = NULL;
+    if (contigPhys32) *contigPhys32 = 0ULL;
+    if (!a || !root || !bytes || bytes > GPU_MAX_BUFFER_SIZE ||
+        address >= QCDX_USER_VA_END || bytes > QCDX_USER_VA_END - address) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    ULONG offset = (ULONG)(address & 4095ULL);
+    SIZE_T pages = (offset + bytes + 4095) / PAGE_SIZE;
+    PMDL mdl = IoAllocateMdl((PVOID)(ULONG_PTR)offset, (ULONG)bytes, FALSE, FALSE, NULL);
+    if (!mdl) return STATUS_INSUFFICIENT_RESOURCES;
+
+    PPFN_NUMBER pfns = MmGetMdlPfnArray(mdl);
+    NTSTATUS status = STATUS_SUCCESS;
+    MEMORY_CACHING_TYPE cache = MmCached;
+    ULONGLONG firstPagePhys = 0ULL;
+    BOOLEAN isContig32 = TRUE;
+
+    for (SIZE_T i = 0; i < pages; i++) {
+        ULONGLONG physical = 0;
+        status = QcdxResolveGpuAddress(a, root, (address & ~4095ULL) + (ULONGLONG)i * PAGE_SIZE, &physical);
+        if (!NT_SUCCESS(status)) {
+            isContig32 = FALSE;
+            break;
+        }
+        if (i == 0) {
+            firstPagePhys = physical;
+            if (!QcdxIrisDmaWindowValidPure(physical + offset, bytes)) {
+                isContig32 = FALSE;
+            }
+        } else if (isContig32 && physical != firstPagePhys + (ULONGLONG)i * PAGE_SIZE) {
+            isContig32 = FALSE;
+        }
+        MEMORY_CACHING_TYPE type = (physical >= a->Memory.Segment.Physical &&
+                                    physical - a->Memory.Segment.Physical < a->Memory.Segment.Size)
+                                   ? MmWriteCombined : MmCached;
+        if (!i) cache = type;
+        else if (cache != type) {
+            status = STATUS_NOT_SUPPORTED;
+            break;
+        }
+        pfns[i] = (PFN_NUMBER)(physical >> 12);
+    }
+
+    if (NT_SUCCESS(status)) {
+        mdl->MdlFlags |= MDL_PAGES_LOCKED;
+        __try {
+            *map = MmMapLockedPagesSpecifyCache(mdl, KernelMode, cache, NULL, FALSE,
+                                                NormalPagePriority | MdlMappingNoExecute);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            status = GetExceptionCode();
+        }
+        if (!*map && NT_SUCCESS(status)) status = STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if (NT_SUCCESS(status)) {
+        *mapping = mdl;
+        if (contigPhys32) {
+            *contigPhys32 = isContig32 ? (firstPagePhys + offset) : 0ULL;
+        }
+    } else {
+        IoFreeMdl(mdl);
+    }
     return status;
 }
 
@@ -922,6 +1252,30 @@ static NTSTATUS UpdatePageTableLocked(QCDX_ADAPTER *a, const DXGK_BUILDPAGINGBUF
     KeMemoryBarrier();
     QcdxFlushPageTable(p->PageTableAddress.CpuVirtual);
     if (root) KeReleaseMutex(&a->Hardware.MappingLock, FALSE);
+
+    if (p->PageTableLevel == 0 && p->hAllocation && a->EnableIrisVpu >= 2u) {
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&a->VideoAllocLock, &oldIrql);
+        if (QcdxIsTrackedVideoAllocLocked(a, p->hAllocation)) {
+            QCDX_ALLOCATION *valloc = (QCDX_ALLOCATION *)p->hAllocation;
+            if (p->FirstPteVirtualAddress && p->FirstPteVirtualAddress >= p->AllocationOffsetInBytes) {
+                valloc->MappedGpuVa = p->FirstPteVirtualAddress - p->AllocationOffsetInBytes;
+            }
+            if (process && process->Root) {
+                valloc->MappedRoot = process->Root;
+            }
+            if (valloc->VideoPfns) {
+                SIZE_T basePg = (SIZE_T)(p->AllocationOffsetInBytes / PAGE_SIZE);
+                for (ULONG s = 0; s < totalSlots; s++) {
+                    if (basePg + s >= valloc->VideoPageCount) break;
+                    ULONGLONG phys = ((entries[s] & 3ULL) == 3ULL) ? (entries[s] & 0xFFFFFFFF000ULL) : 0ULL;
+                    if (phys == a->Memory.ZeroPagePhys) phys = 0ULL;
+                    valloc->VideoPfns[basePg + s] = (PFN_NUMBER)(phys >> 12);
+                }
+            }
+        }
+        KeReleaseSpinLock(&a->VideoAllocLock, oldIrql);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -1052,17 +1406,52 @@ NTSTATUS APIENTRY QcdxBuildPagingBuffer(HANDLE adapter, DXGKARG_BUILDPAGINGBUFFE
         NTSTATUS status = QcdxSharedMap(a, p->MapApertureSegment.OffsetInPages, p->MapApertureSegment.NumberOfPages,
                                         p->MapApertureSegment.pMdl, p->MapApertureSegment.MdlOffset);
         if (!NT_SUCCESS(status)) return status;
+        if (p->MapApertureSegment.hAllocation && a->EnableIrisVpu >= 2u) {
+            KIRQL oldIrql;
+            KeAcquireSpinLock(&a->VideoAllocLock, &oldIrql);
+            if (QcdxIsTrackedVideoAllocLocked(a, p->MapApertureSegment.hAllocation)) {
+                QCDX_ALLOCATION *allocation = (QCDX_ALLOCATION *)p->MapApertureSegment.hAllocation;
+                allocation->Resident.SegmentId = 2u;
+                allocation->Resident.SegmentOffset = (ULONGLONG)p->MapApertureSegment.OffsetInPages * PAGE_SIZE;
+                if (allocation->VideoPfns && p->MapApertureSegment.pMdl) {
+                    PPFN_NUMBER srcPfns = MmGetMdlPfnArray(p->MapApertureSegment.pMdl);
+                    SIZE_T cnt = p->MapApertureSegment.NumberOfPages;
+                    if (cnt > allocation->VideoPageCount) cnt = allocation->VideoPageCount;
+                    for (SIZE_T k = 0; k < cnt; k++) {
+                        allocation->VideoPfns[k] = srcPfns[p->MapApertureSegment.MdlOffset + k];
+                    }
+                }
+            }
+            KeReleaseSpinLock(&a->VideoAllocLock, oldIrql);
+        }
     } else if (p->Operation == DXGK_OPERATION_UNMAP_APERTURE_SEGMENT) {
         if (p->UnmapApertureSegment.SegmentId != 2) return STATUS_INVALID_PARAMETER;
         QcdxWaitGpuIdleForUnmap(a);
         InterlockedExchange(&a->TlbDirtyNonFlushed, 1);
+        if (p->UnmapApertureSegment.hAllocation && a->EnableIrisVpu >= 2u) {
+            KIRQL oldIrql;
+            KeAcquireSpinLock(&a->VideoAllocLock, &oldIrql);
+            if (QcdxIsTrackedVideoAllocLocked(a, p->UnmapApertureSegment.hAllocation)) {
+                QCDX_ALLOCATION *allocation = (QCDX_ALLOCATION *)p->UnmapApertureSegment.hAllocation;
+                RtlZeroMemory(&allocation->Resident, sizeof(allocation->Resident));
+            }
+            KeReleaseSpinLock(&a->VideoAllocLock, oldIrql);
+        }
         NTSTATUS status = QcdxSharedUnmap(a, p->UnmapApertureSegment.OffsetInPages, p->UnmapApertureSegment.NumberOfPages);
         if (!NT_SUCCESS(status)) return status;
     } else if (p->Operation == DXGK_OPERATION_NOTIFY_RESIDENCY) {
         QCDX_ALLOCATION *allocation = p->NotifyResidency.hAllocation;
         if (!allocation) return STATUS_INVALID_PARAMETER;
-        if (p->NotifyResidency.Resident) allocation->Resident = p->NotifyResidency.PhysicalAddress;
-        else RtlZeroMemory(&allocation->Resident, sizeof(allocation->Resident));
+        if (allocation->VideoTracked) {
+            KIRQL oldIrql;
+            KeAcquireSpinLock(&a->VideoAllocLock, &oldIrql);
+            if (p->NotifyResidency.Resident) allocation->Resident = p->NotifyResidency.PhysicalAddress;
+            else RtlZeroMemory(&allocation->Resident, sizeof(allocation->Resident));
+            KeReleaseSpinLock(&a->VideoAllocLock, oldIrql);
+        } else {
+            if (p->NotifyResidency.Resident) allocation->Resident = p->NotifyResidency.PhysicalAddress;
+            else RtlZeroMemory(&allocation->Resident, sizeof(allocation->Resident));
+        }
     } else if (p->Operation == DXGK_OPERATION_VIRTUAL_FILL) {
         QCDX_ALLOCATION *allocation = p->FillVirtual.hAllocation;
         ULONGLONG offset = p->FillVirtual.AllocationOffsetInBytes;

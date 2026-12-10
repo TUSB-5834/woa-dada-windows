@@ -31,7 +31,8 @@ BOOLEAN QcdxIsEscapeSupported(const QCDX_ADAPTER *a, uint32_t escapeCode) {
     case QCT_ESCAPE_POWERSTATE_ENDREGION:
         return (a && a->EnableGgpmCounters != 0u) ? TRUE : FALSE;
     default:
-        return FALSE;
+        return (QcdxIrisIsVedEscapeSupportedPure(a ? a->EnableIrisVpu : 0u, escapeCode) != 0)
+               ? TRUE : FALSE;
     }
 }
 
@@ -329,7 +330,12 @@ static BOOLEAN QcdxPerfDeselectLocked(QCDX_ADAPTER *a, ULONG group, ULONG counta
 }
 
 static NTSTATUS QcdxHandleEngineEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size, qct_escape_header_t *hdr) {
-    if (QCT_ESCAPE_ENGINE_INDEX(hdr->escapeCode) != 0u) {
+    uint32_t eng = QCT_ESCAPE_ENGINE_INDEX(hdr->escapeCode);
+    if (eng != 0u) {
+        if (a && a->EnableIrisVpu >= 2u &&
+            (eng == QCT_VED_NODE_DECODE || eng == QCT_VED_NODE_ENCODE)) {
+            return QcdxIrisHandleVedEscape(a, buf, size, hdr);
+        }
         hdr->status = 1u;
         return STATUS_SUCCESS;
     }

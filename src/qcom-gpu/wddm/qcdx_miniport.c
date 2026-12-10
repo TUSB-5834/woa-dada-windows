@@ -540,6 +540,7 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     GpuInitialize(&a->Hardware, Synchronize, a);
     KeInitializeSpinLock(&a->QueueLock);
     KeInitializeSpinLock(&a->ContextLock);
+    KeInitializeSpinLock(&a->VideoAllocLock);
     KeInitializeEvent(&a->Wake, SynchronizationEvent, FALSE);
     KeInitializeEvent(&a->DisplayWake, SynchronizationEvent, FALSE);
     KeInitializeEvent(&a->VsyncWake, SynchronizationEvent, FALSE);
@@ -548,6 +549,8 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     InitializeListHead(&a->Inflight);
     InitializeListHead(&a->Contexts);
     InitializeListHead(&a->NativeFences);
+    InitializeListHead(&a->VideoAllocList);
+    a->NextVideoVa = QCDX_VIDEO_VA_BASE;
     KeInitializeDpc(&a->WakeDpc, WakeDpcRoutine, a);
     KeInitializeDpc(&a->DisplayWakeDpc, DisplayWakeDpcRoutine, a);
     KeInitializeDpc(&a->VsyncWakeDpc, VsyncWakeDpcRoutine, a);
@@ -624,7 +627,6 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     ULONG enableMultiNode = 0;
     (VOID)QcdxReadServiceDwordParam(L"EnableMultiNode", &enableMultiNode);
     a->EnableMultiNode = (enableMultiNode != 0u) ? 1u : 0u;
-    a->ActiveNodeCount = a->EnableMultiNode ? QCDX_MAX_NODES : QCDX_BASE_NODE_COUNT;
     ULONG enableHwSchedInit = 1u;
     (VOID)QcdxReadServiceDwordParam(L"EnableWddm32HwSched", &enableHwSchedInit);
     a->EnableWddm32HwSched = (enableHwSchedInit != 0u);
@@ -638,6 +640,8 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     ULONG enableIrisVpu = 0;
     (VOID)QcdxReadServiceDwordParam(L"EnableIrisVpu", &enableIrisVpu);
     a->EnableIrisVpu = (enableIrisVpu > 2u) ? 2u : enableIrisVpu;
+    ExInitializeRundownProtection(&a->IrisVpuRundown);
+    a->ActiveNodeCount = QcdxIrisGetActiveNodesPure(a->EnableIrisVpu, a->EnableMultiNode);
     a->EnableDirectSubmit = TRUE;
     a->DpuInitStatus = STATUS_NOT_SUPPORTED;
     ULONG kgslRegFix = 0;
@@ -930,6 +934,7 @@ static NTSTATUS StartDevice(PVOID context, PDXGK_START_INFO start, PDXGKRNL_INTE
 
     status = GpuBind(&a->Hardware, registers, length);
     if (NT_SUCCESS(status)) status = GpuStart(&a->Hardware);
+    if (NT_SUCCESS(status)) ExReInitializeRundownProtection(&a->IrisVpuRundown);
 
     if (NT_SUCCESS(status)) DadaRenderRecord(DadaRenderMemory, STATUS_PENDING);
     if (NT_SUCCESS(status)) status = QcdxMemoryStart(a);
@@ -1877,10 +1882,14 @@ static NTSTATUS APIENTRY OpenAllocation(HANDLE device, const DXGKARG_OPENALLOCAT
             RtlZeroMemory(out->reserved_0b8 + 8, sizeof(uint64_t));
             if (p->Flags.Create) {
                 if ((out->cpuMemFlags & (QCT_CPUMEM_FLAG_SHAREABLE | QCT_CPUMEM_FLAG_SHARED_HANDLE)) == 0u) {
-                    out->sharedPrivateHandle = 0ULL;
+                    /* Match qcdxkm8480.sys 0x1406f70b0: return 32-bit VCM VideoVa at +0x28 for video allocs */
+                    out->sharedPrivateHandle = alloc->VideoVa;
                     out->crcTransient_0d8 = 0ULL;
                 }
                 out->cpuMemFlags = alloc->OutCpuMemFlags;
+            } else if (alloc->VideoVa != 0ULL && out->sharedPrivateHandle == 0ULL &&
+                       (out->cpuMemFlags & (QCT_CPUMEM_FLAG_SHAREABLE | QCT_CPUMEM_FLAG_SHARED_HANDLE)) == 0u) {
+                out->sharedPrivateHandle = alloc->VideoVa;
             }
             out->totalMultiChunkSize = alloc->AlignedSize;
             RtlCopyMemory(out->reserved_0b8, &alloc->TotalAlignedSize, sizeof(uint64_t));
@@ -1962,31 +1971,30 @@ static NTSTATUS APIENTRY GetNodeMetadata(HANDLE adapter, UINT node, DXGKARG_GETN
     if (!p || node >= QcdxActiveNodes(a)) return STATUS_INVALID_PARAMETER;
     RtlZeroMemory(p, sizeof(*p));
     p->GpuMmuSupported = 1;
-    if (a && a->EnableMultiNode) {
-        static const struct {
-            DXGK_ENGINE_TYPE Type;
-            PCWSTR Name;
-            BOOLEAN SupportsContextSched;
-        } kMultiNodeMeta[QCDX_MAX_NODES] = {
-            { DXGK_ENGINE_TYPE_3D,               L"Adreno 830 3D",    TRUE  },
-            { DXGK_ENGINE_TYPE_OTHER,            L"Paging",           FALSE },
-            { DXGK_ENGINE_TYPE_COPY,             L"Copy",             FALSE },
-            { DXGK_ENGINE_TYPE_VIDEO_PROCESSING, L"Video Processing", TRUE  },
-            { DXGK_ENGINE_TYPE_OTHER,            L"Compute",          TRUE  },
-        };
-        p->EngineType = kMultiNodeMeta[node].Type;
-        if (a->HwSchedActive && kMultiNodeMeta[node].SupportsContextSched) {
-            p->Flags.ContextSchedulingSupported = 1;
-            p->Flags.RingBufferFenceRelease = 0;
-            p->Flags.MaxInFlightHwQueueBuffers = 8;
-        }
-        return RtlStringCchCopyW(p->FriendlyName, RTL_NUMBER_OF(p->FriendlyName), kMultiNodeMeta[node].Name);
+    uint32_t enableIris = a ? a->EnableIrisVpu : 0u;
+    uint32_t enableMulti = a ? a->EnableMultiNode : 0u;
+    uint32_t engType = 0u, ctxSched = 0u;
+    if (!QcdxIrisGetNodeMetaPure(enableIris, enableMulti, node, &engType, &ctxSched, NULL)) {
+        return STATUS_INVALID_PARAMETER;
     }
-    p->EngineType = (node == 0) ? DXGK_ENGINE_TYPE_3D : DXGK_ENGINE_TYPE_OTHER;
-    if (node == 0 && a && a->HwSchedActive) {
+    p->EngineType = (DXGK_ENGINE_TYPE)engType;
+    if (a && a->HwSchedActive && ctxSched != 0u) {
         p->Flags.ContextSchedulingSupported = 1;
         p->Flags.RingBufferFenceRelease = 0;
         p->Flags.MaxInFlightHwQueueBuffers = 8;
+    }
+    if (enableIris >= 2u) {
+        static const PCWSTR kIrisNames[QCDX_MAX_NODES] = {
+            L"3D Core", L"Paging", L"HW Rotator", L"Video Engine 1",
+            L"Compute", L"Decryption", L"Video Engine 2", L"Video Engine 3"
+        };
+        return RtlStringCchCopyW(p->FriendlyName, RTL_NUMBER_OF(p->FriendlyName), kIrisNames[node]);
+    }
+    if (enableMulti) {
+        static const PCWSTR kMultiNames[5] = {
+            L"Adreno 830 3D", L"Paging", L"Copy", L"Video Processing", L"Compute"
+        };
+        return RtlStringCchCopyW(p->FriendlyName, RTL_NUMBER_OF(p->FriendlyName), kMultiNames[node]);
     }
     return RtlStringCchCopyW(p->FriendlyName, RTL_NUMBER_OF(p->FriendlyName),
                              (node == 0) ? L"Qualcomm Adreno 830" : L"Qualcomm Adreno 830 Paging");

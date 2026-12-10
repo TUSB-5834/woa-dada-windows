@@ -104,6 +104,8 @@ enum qct_chip_family {
 #define QCT_ADAPTER_FEATURE_BIT15           (1u << 15)
 #define QCT_ADAPTER_FEATURE_BIT17           (1u << 17)
 #define QCT_ADAPTER_FEATURE_BIT18           (1u << 18)
+#define QCT_ADAPTER_FEATURE_BIT19           (1u << 19) /* VideoSandboxingSupport */
+#define QCT_ADAPTER_FEATURE_BIT20           (1u << 20) /* EnableVideoIntBufferOptSupport */
 
 #define QCT_HW_FEATURE_BIT2                 (1u << 2)
 
@@ -1324,6 +1326,498 @@ QCT_STATIC_ASSERT(offsetof(qct_escape_dada_iris_info_t, scmResult) == 0x58, "iri
 QCT_STATIC_ASSERT(offsetof(qct_escape_dada_iris_info_t, queuePhys) == 0x98, "iris.queuePhys");
 QCT_STATIC_ASSERT(offsetof(qct_escape_dada_iris_info_t, fwVersion) == 0xA8, "iris.fwVersion");
 QCT_STATIC_ASSERT(offsetof(qct_escape_dada_iris_info_t, sfrText) == 0x108, "iris.sfrText");
+
+/* =========================================================================
+ * 10. Iris VPU35 Video Adapter Info, VedEscape (0x1N001001..2007), & VedCmd
+ * ========================================================================= */
+
+#define QCT_VED_NODE_DECODE                 3u
+#define QCT_VED_NODE_ENCODE                 6u
+#define QCT_VED_NODE_AV1E_RESERVED          7u
+
+#define QCT_ACTIVE_ENGINE_MASK_MULTINODE    0x11u /* bits 0 (3D), 4 (Compute) */
+#define QCT_ACTIVE_ENGINE_MASK_IRIS_VPU     0x59u /* bits 0 (3D), 3 (Video Dec), 4 (Compute), 6 (Video Enc) */
+
+#define QCT_VID_HW_VERSION_IRIS_VPU35       0x80100000u
+#define QCT_VID_CHIP_ID_SM8750              0x57u
+#define QCT_VID_CHIP_REV_SM8750             0x154u
+
+/* UMDRIVERPRIVATE +0x1A8 decCodecMask */
+#define QCT_VID_DEC_H264                    (1u << 0)  /* 0x001 */
+#define QCT_VID_DEC_VC1                     (1u << 2)  /* 0x004 */
+#define QCT_VID_DEC_MPEG2                   (1u << 3)  /* 0x008 */
+#define QCT_VID_DEC_HEVC_MAIN               (1u << 5)  /* 0x020 */
+#define QCT_VID_DEC_HEVC_MAIN10             (1u << 6)  /* 0x040 */
+#define QCT_VID_DEC_VP8                     (1u << 7)  /* 0x080 */
+#define QCT_VID_DEC_VP9_8BIT                (1u << 8)  /* 0x100 */
+#define QCT_VID_DEC_VP9_10BIT               (1u << 9)  /* 0x200 */
+#define QCT_VID_DEC_AV1_PROFILE0            (1u << 10) /* 0x400 */
+
+/* UMDRIVERPRIVATE +0x1AC / +0x1B4 color format masks */
+#define QCT_VID_COLOR_NV12                  (1u << 2)  /* 0x04 */
+#define QCT_VID_COLOR_NV12_UBWC             (1u << 3)  /* 0x08 */
+#define QCT_VID_COLOR_P010                  (1u << 4)  /* 0x10 */
+#define QCT_VID_COLOR_TP10_UBWC             (1u << 5)  /* 0x20 */
+
+/* UMDRIVERPRIVATE +0x1B0 encCodecMask (vpu35_4v.mbn has H.264/HEVC only; no AV1 encode) */
+#define QCT_VID_ENC_H264                    (1u << 0)  /* 0x01 */
+#define QCT_VID_ENC_HEVC                    (1u << 5)  /* 0x20 */
+
+typedef struct qct_video_common_caps {
+    uint16_t maxWidthMb;              /* +0x00 */
+    uint16_t maxHeightMb;             /* +0x02 */
+    uint8_t  minWidthMb;              /* +0x04 */
+    uint8_t  minHeightMb;             /* +0x05 */
+    uint16_t maxBitrateMbps;          /* +0x06 */
+    uint32_t maxMbPerSec;             /* +0x08 */
+    uint16_t maxHeightMbForFrameArea; /* +0x0C */
+    uint8_t  maxBFramesOrDepth;       /* +0x0E */
+    uint8_t  reserved;                /* +0x0F */
+} qct_video_common_caps_t;
+
+QCT_STATIC_ASSERT(sizeof(qct_video_common_caps_t) == 16u, "qct_video_common_caps_t must be 16 bytes");
+
+typedef struct qct_video_info2 {
+    uint32_t version;                          /* +0x000 (UMD +0x1A0) */
+    uint32_t hwVersion;                        /* +0x004 (UMD +0x1A4) */
+    uint32_t decCodecMask;                     /* +0x008 (UMD +0x1A8) */
+    uint32_t decColorMask;                     /* +0x00C (UMD +0x1AC) */
+    uint32_t encCodecMask;                     /* +0x010 (UMD +0x1B0) */
+    uint32_t encColorMask;                     /* +0x014 (UMD +0x1B4) */
+    qct_video_common_caps_t vc1_mpeg2_decCaps; /* +0x018 (UMD +0x1B8) */
+    qct_video_common_caps_t mpeg2_h263_encCaps;/* +0x028 (UMD +0x1C8) */
+    qct_video_common_caps_t h264_decCaps;      /* +0x038 (UMD +0x1D8) */
+    qct_video_common_caps_t h264_encCaps;      /* +0x048 (UMD +0x1E8) */
+    uint8_t  h264_encExtCaps[36];              /* +0x058 (UMD +0x1F8) */
+    qct_video_common_caps_t vc1_decCaps;       /* +0x07C (UMD +0x21C) */
+    qct_video_common_caps_t hevc_decCaps;      /* +0x08C (UMD +0x22C) */
+    uint8_t  hevc_decExtCaps[24];              /* +0x09C (UMD +0x23C) */
+    qct_video_common_caps_t hevc_encCaps;      /* +0x0B4 (UMD +0x254) */
+    uint8_t  hevc_encExtCaps[32];              /* +0x0C4 (UMD +0x264) */
+    qct_video_common_caps_t vp8_decCaps;       /* +0x0E4 (UMD +0x284) */
+    qct_video_common_caps_t vp9_decCaps;       /* +0x0F4 (UMD +0x294) */
+    uint8_t  vp9_ext[48];                      /* +0x104 (UMD +0x2A4) */
+    qct_video_common_caps_t av1_encCaps;       /* +0x134 (UMD +0x2D4) */
+    qct_video_common_caps_t av1_decCaps;       /* +0x144 (UMD +0x2E4) */
+    uint8_t  av1_decExtCaps[32];               /* +0x154 (UMD +0x2F4) */
+    uint32_t trailingZero;                     /* +0x174 (UMD +0x314) */
+} qct_video_info2_t;
+
+QCT_STATIC_ASSERT(sizeof(qct_video_info2_t) == 376u, "qct_video_info2_t must be 376 bytes");
+QCT_STATIC_ASSERT(offsetof(qct_video_info2_t, h264_decCaps) == 0x38u, "vid.h264_decCaps");
+QCT_STATIC_ASSERT(offsetof(qct_video_info2_t, h264_encCaps) == 0x48u, "vid.h264_encCaps");
+QCT_STATIC_ASSERT(offsetof(qct_video_info2_t, hevc_decCaps) == 0x8Cu, "vid.hevc_decCaps");
+QCT_STATIC_ASSERT(offsetof(qct_video_info2_t, hevc_encCaps) == 0xB4u, "vid.hevc_encCaps");
+QCT_STATIC_ASSERT(offsetof(qct_video_info2_t, vp8_decCaps) == 0xE4u, "vid.vp8_decCaps");
+QCT_STATIC_ASSERT(offsetof(qct_video_info2_t, vp9_decCaps) == 0xF4u, "vid.vp9_decCaps");
+QCT_STATIC_ASSERT(offsetof(qct_video_info2_t, av1_encCaps) == 0x134u, "vid.av1_encCaps");
+QCT_STATIC_ASSERT(offsetof(qct_video_info2_t, av1_decCaps) == 0x144u, "vid.av1_decCaps");
+QCT_STATIC_ASSERT(offsetof(qct_video_info2_t, trailingZero) == 0x174u, "vid.trailingZero");
+
+/* Normalized VedEscape codes (node nibble normalized to 0x13000000) */
+#define QCT_ESCAPE_VED_BASE                 0x13000000u
+#define QCT_ESCAPE_VED_SUBCODE_MASK         0x00FFFFFFu
+
+#define QCT_ESCAPE_VED_SET_DBG_INFO         0x13001001u
+#define QCT_ESCAPE_VED_SET_TIMESTAMP_STORE  0x13001002u
+#define QCT_ESCAPE_VED_ENC_GET_EXT_CAPS     0x13001003u
+#define QCT_ESCAPE_VED_SESSION_CREATE       0x13002001u
+#define QCT_ESCAPE_VED_SESSION_DESTROY      0x13002002u
+#define QCT_ESCAPE_VED_SESSION_SET_PROPERTY 0x13002003u
+#define QCT_ESCAPE_VED_SESSION_GET_PROPERTY 0x13002004u
+#define QCT_ESCAPE_VED_SESSION_SET_DBG_INFO 0x13002005u
+#define QCT_ESCAPE_VED_GET_NEXT_EVT         0x13002006u
+#define QCT_ESCAPE_VED_SESSION_POWER_IND    0x13002007u
+
+#define QCT_VED_API_MAJOR                   9u
+#define QCT_VED_API_MINOR                   0x0Du
+
+/* VedEscape buffer sizes */
+#define QCT_VED_ESC_SET_DBG_INFO_SIZE       0x100u
+#define QCT_VED_ESC_SET_TS_STORE_SIZE       0x100u
+#define QCT_VED_ESC_ENC_GET_EXT_CAPS_SIZE   0x228u
+#define QCT_VED_ESC_SESSION_CREATE_SIZE     0xC0u
+#define QCT_VED_ESC_SESSION_DESTROY_SIZE    0xC0u
+#define QCT_VED_ESC_PROP_BUF_REQMT_SIZE     0x108u
+#define QCT_VED_ESC_DEC_SESSION_DESC_SIZE   0x108u
+#define QCT_VED_ESC_DEC_DPB_INFO_SIZE       0x520u
+#define QCT_VED_ESC_DEC_YUV_CONFIG_SIZE     0xF0u
+#define QCT_VED_ESC_ENC_SESSION_DESC_SIZE   0x158u
+#define QCT_VED_ESC_ENC_FULL_CONFIG_SIZE    0x890u
+#define QCT_VED_ESC_SESSION_SET_DBG_SIZE    0x280u
+#define QCT_VED_ESC_GET_NEXT_EVT_SIZE       0x308u
+#define QCT_VED_ESC_POWER_IND_SIZE          0xC0u
+
+/* VedEscape property IDs (+0x80) */
+#define DX_VED_PROP_BUFFER_REQMT            0x1001u
+#define DX_VED_PROP_DEC_SESSION_DESC        0x2001u
+#define DX_VED_PROP_DEC_DPB_INFO            0x2002u
+#define DX_VED_PROP_DEC_YUV_CONFIG          0x2003u
+#define DX_VED_PROP_ENC_SESSION_DESC        0x4001u
+#define DX_VED_PROP_ENC_FULL_CONFIG         0x4002u
+
+/* VedEscape codec IDs */
+enum dx_ved_codec {
+    DX_VED_CODEC_H264       = 0u,
+    DX_VED_CODEC_MPEG4      = 3u,
+    DX_VED_CODEC_HEVC_8BIT  = 6u,
+    DX_VED_CODEC_HEVC_10BIT = 7u,
+    DX_VED_CODEC_VP8        = 8u,
+    DX_VED_CODEC_VP9_8BIT   = 9u,
+    DX_VED_CODEC_VP9_10BIT  = 10u,
+    DX_VED_CODEC_AV1        = 12u
+};
+
+/* VedEscape pixel formats */
+#define DX_VED_FMT_NV12                     1u
+#define DX_VED_FMT_NV21                     2u
+#define DX_VED_FMT_P010                     3u
+#define DX_VED_FMT_BITSTREAM                0x3Eu
+
+/* DX_VED_EVT_TYPE (+0x80 in VedEscGetNextEvt) */
+#define DX_VED_EVT_NONE                     0u
+#define DX_VED_EVT_SEQ_HDR_DONE             1u
+#define DX_VED_EVT_ENCODE_DONE              2u
+#define DX_VED_EVT_FLUSH_DONE               4u
+#define DX_VED_EVT_EOS_COMPLETE             6u
+#define DX_VED_EVT_FENCE_SIGNALED           9u
+#define DX_VED_EVT_FATAL_ERROR              0x80000000u
+
+typedef struct dx_ved_escape_preamble {
+    uint64_t sessionHandle;       /* +0x40 */
+    uint32_t reserved48;          /* +0x48 */
+    uint32_t majorVersion;        /* +0x4C: 9 */
+    uint32_t minorVersion;        /* +0x50: 0x0D */
+    uint32_t reserved54;          /* +0x54 */
+    uint32_t recommendedEngineId; /* +0x58 */
+    uint32_t flags;               /* +0x5C */
+    uint8_t  reserved60[32];      /* +0x60..+0x7F */
+} dx_ved_escape_preamble_t;
+
+QCT_STATIC_ASSERT(sizeof(dx_ved_escape_preamble_t) == 64u, "dx_ved_escape_preamble_t must be 64 bytes");
+
+typedef struct dx_ved_buffer_reqmt {
+    uint32_t pixelFormat;  /* +0x00 */
+    uint32_t alignment[2]; /* +0x04..+0x0B */
+    uint32_t size[2];      /* +0x0C..+0x13 */
+    uint32_t height[2];    /* +0x14..+0x1B */
+    uint32_t stride[2];    /* +0x1C..+0x23 */
+    uint32_t bufferCount;  /* +0x24 */
+    uint32_t flags;        /* +0x28 */
+    uint8_t  ext[0x54];    /* +0x2C..+0x7F */
+} dx_ved_buffer_reqmt_t;
+
+QCT_STATIC_ASSERT(sizeof(dx_ved_buffer_reqmt_t) == 0x80u, "dx_ved_buffer_reqmt_t must be 128 bytes");
+
+typedef struct dx_ved_esc_set_dbg_info {
+    qct_escape_header_t      header;   /* +0x00 */
+    dx_ved_escape_preamble_t preamble; /* +0x40 */
+    uint32_t                 dbgLevel; /* +0x80 */
+    uint32_t                 dbgFlags; /* +0x84 */
+    uint8_t                  reserved[0x78];
+} dx_ved_esc_set_dbg_info_t;
+
+QCT_STATIC_ASSERT(sizeof(dx_ved_esc_set_dbg_info_t) == QCT_VED_ESC_SET_DBG_INFO_SIZE,
+                  "dx_ved_esc_set_dbg_info_t must be 0x100 bytes");
+
+typedef struct dx_ved_esc_set_timestamp_store {
+    qct_escape_header_t      header;        /* +0x00 */
+    dx_ved_escape_preamble_t preamble;      /* +0x40 */
+    uint64_t                 reserved80;    /* +0x80 */
+    uint64_t                 timestampVa;   /* +0x88 */
+    uint32_t                 timestampSize; /* +0x90 */
+    uint32_t                 reserved94;    /* +0x94 */
+    uint8_t                  reserved98[0x68];
+} dx_ved_esc_set_timestamp_store_t;
+
+QCT_STATIC_ASSERT(sizeof(dx_ved_esc_set_timestamp_store_t) == QCT_VED_ESC_SET_TS_STORE_SIZE,
+                  "dx_ved_esc_set_timestamp_store_t must be 0x100 bytes");
+QCT_STATIC_ASSERT(offsetof(dx_ved_esc_set_timestamp_store_t, timestampVa) == 0x88u, "vedts.timestampVa");
+QCT_STATIC_ASSERT(offsetof(dx_ved_esc_set_timestamp_store_t, timestampSize) == 0x90u, "vedts.timestampSize");
+
+typedef struct dx_ved_esc_enc_get_ext_caps {
+    qct_escape_header_t      header;            /* +0x00 */
+    dx_ved_escape_preamble_t preamble;          /* +0x40 */
+    uint32_t                 width;             /* +0x80 */
+    uint32_t                 height;            /* +0x84 */
+    uint32_t                 codec;             /* +0x88 */
+    uint32_t                 flags;             /* +0x8C */
+    uint32_t                 tierOrRate;        /* +0x90 */
+    uint32_t                 fps;               /* +0x94 */
+    uint32_t                 customBlkSize;     /* +0x98 */
+    uint8_t                  reserved9c[0x68];  /* +0x9C..+0x103 */
+    uint32_t                 maxMbCount;        /* +0x104 */
+    uint32_t                 minQp;             /* +0x108 */
+    uint32_t                 maxQp;             /* +0x10C */
+    uint32_t                 maxBitrateOrTiles; /* +0x110 */
+    uint32_t                 bframeSupport;     /* +0x114 */
+    uint32_t                 sliceFlags;        /* +0x118 */
+    uint32_t                 extCaps0;          /* +0x11C */
+    uint32_t                 extCaps1;          /* +0x120 */
+    uint32_t                 outStatus;         /* +0x124 */
+    uint8_t                  reserved128[0x100];/* +0x128..+0x227 */
+} dx_ved_esc_enc_get_ext_caps_t;
+
+QCT_STATIC_ASSERT(sizeof(dx_ved_esc_enc_get_ext_caps_t) == QCT_VED_ESC_ENC_GET_EXT_CAPS_SIZE,
+                  "dx_ved_esc_enc_get_ext_caps_t must be 0x228 bytes");
+QCT_STATIC_ASSERT(offsetof(dx_ved_esc_enc_get_ext_caps_t, maxMbCount) == 0x104u, "encext.maxMbCount");
+QCT_STATIC_ASSERT(offsetof(dx_ved_esc_enc_get_ext_caps_t, outStatus) == 0x124u, "encext.outStatus");
+
+typedef struct dx_ved_esc_session_create {
+    qct_escape_header_t      header;        /* +0x00 */
+    dx_ved_escape_preamble_t preamble;      /* +0x40 */
+    uint32_t                 domainOrFlags; /* +0x80 */
+    uint32_t                 codecHint;     /* +0x84 */
+    uint8_t                  reserved88[0x38];
+} dx_ved_esc_session_create_t;
+
+QCT_STATIC_ASSERT(sizeof(dx_ved_esc_session_create_t) == QCT_VED_ESC_SESSION_CREATE_SIZE,
+                  "dx_ved_esc_session_create_t must be 0xC0 bytes");
+
+typedef struct dx_ved_esc_session_destroy {
+    qct_escape_header_t      header;   /* +0x00 */
+    dx_ved_escape_preamble_t preamble; /* +0x40 */
+    uint8_t                  reserved80[0x40];
+} dx_ved_esc_session_destroy_t;
+
+QCT_STATIC_ASSERT(sizeof(dx_ved_esc_session_destroy_t) == QCT_VED_ESC_SESSION_DESTROY_SIZE,
+                  "dx_ved_esc_session_destroy_t must be 0xC0 bytes");
+
+typedef struct dx_ved_esc_session_power_ind {
+    qct_escape_header_t      header;     /* +0x00 */
+    dx_ved_escape_preamble_t preamble;   /* +0x40 */
+    uint32_t                 fpsNum;     /* +0x80 */
+    uint32_t                 fpsDen;     /* +0x84 */
+    uint32_t                 powerFlags; /* +0x88 */
+    uint8_t                  reserved8c[0x34];
+} dx_ved_esc_session_power_ind_t;
+
+QCT_STATIC_ASSERT(sizeof(dx_ved_esc_session_power_ind_t) == QCT_VED_ESC_POWER_IND_SIZE,
+                  "dx_ved_esc_session_power_ind_t must be 0xC0 bytes");
+
+typedef struct dx_ved_esc_session_set_dbg_info {
+    qct_escape_header_t      header;       /* +0x00 */
+    dx_ved_escape_preamble_t preamble;     /* +0x40 */
+    char                     debugTag[128];/* +0x80 */
+    uint32_t                 debugFlag;    /* +0x100 */
+    uint8_t                  reserved104[0x17C];
+} dx_ved_esc_session_set_dbg_info_t;
+
+QCT_STATIC_ASSERT(sizeof(dx_ved_esc_session_set_dbg_info_t) == QCT_VED_ESC_SESSION_SET_DBG_SIZE,
+                  "dx_ved_esc_session_set_dbg_info_t must be 0x280 bytes");
+
+typedef struct dx_ved_esc_prop_hdr {
+    qct_escape_header_t      header;    /* +0x00 */
+    dx_ved_escape_preamble_t preamble;  /* +0x40 */
+    uint32_t                 propId;    /* +0x80 */
+    uint32_t                 propFlags; /* +0x84 */
+} dx_ved_esc_prop_hdr_t;
+
+QCT_STATIC_ASSERT(sizeof(dx_ved_esc_prop_hdr_t) == 0x88u, "dx_ved_esc_prop_hdr_t must be 0x88 bytes");
+
+typedef struct dx_ved_esc_prop_buf_reqmt {
+    qct_escape_header_t      header;    /* +0x00 */
+    dx_ved_escape_preamble_t preamble;  /* +0x40 */
+    uint32_t                 propId;    /* +0x80: 0x1001 */
+    uint32_t                 propFlags; /* +0x84 */
+    dx_ved_buffer_reqmt_t    reqmt;     /* +0x88..+0x107 */
+} dx_ved_esc_prop_buf_reqmt_t;
+
+QCT_STATIC_ASSERT(sizeof(dx_ved_esc_prop_buf_reqmt_t) == QCT_VED_ESC_PROP_BUF_REQMT_SIZE,
+                  "dx_ved_esc_prop_buf_reqmt_t must be 0x108 bytes");
+
+typedef struct dx_ved_esc_dec_session_desc {
+    qct_escape_header_t      header;           /* +0x00 */
+    dx_ved_escape_preamble_t preamble;         /* +0x40 */
+    uint32_t                 propId;           /* +0x80: 0x2001 */
+    uint32_t                 propFlags;        /* +0x84 */
+    uint32_t                 codecType;        /* +0x88 */
+    uint32_t                 width;            /* +0x8C */
+    uint32_t                 height;           /* +0x90 */
+    uint32_t                 pixelFormat;      /* +0x94 */
+    uint32_t                 profileOrBitrate; /* +0x98 */
+    uint32_t                 sessionFlags;     /* +0x9C */
+    uint8_t                  ext[0x68];        /* +0xA0..+0x107 */
+} dx_ved_esc_dec_session_desc_t;
+
+QCT_STATIC_ASSERT(sizeof(dx_ved_esc_dec_session_desc_t) == QCT_VED_ESC_DEC_SESSION_DESC_SIZE,
+                  "dx_ved_esc_dec_session_desc_t must be 0x108 bytes");
+
+typedef struct dx_ved_esc_dec_dpb_info {
+    qct_escape_header_t      header;           /* +0x00 */
+    dx_ved_escape_preamble_t preamble;         /* +0x40 */
+    uint32_t                 propId;           /* +0x80: 0x2002 */
+    uint32_t                 propFlags;        /* +0x84 */
+    uint32_t                 numDpbs;          /* +0x88 */
+    uint32_t                 dynamicBufModeOn; /* +0x8C */
+    uint8_t                  dpbData[0x490];   /* +0x90..+0x51F */
+} dx_ved_esc_dec_dpb_info_t;
+
+QCT_STATIC_ASSERT(sizeof(dx_ved_esc_dec_dpb_info_t) == QCT_VED_ESC_DEC_DPB_INFO_SIZE,
+                  "dx_ved_esc_dec_dpb_info_t must be 0x520 bytes");
+
+typedef struct dx_ved_esc_dec_yuv_config {
+    qct_escape_header_t      header;             /* +0x00 */
+    dx_ved_escape_preamble_t preamble;           /* +0x40 */
+    uint32_t                 propId;             /* +0x80: 0x2003 */
+    uint32_t                 propFlags;          /* +0x84 */
+    uint32_t                 pixelFormat;        /* +0x88 */
+    uint32_t                 compressedOrUbwc;   /* +0x8C */
+    uint32_t                 width;              /* +0x90 */
+    uint32_t                 height;             /* +0x94 */
+    uint8_t                  reserved98[0x58];   /* +0x98..+0xEF */
+} dx_ved_esc_dec_yuv_config_t;
+
+QCT_STATIC_ASSERT(sizeof(dx_ved_esc_dec_yuv_config_t) == QCT_VED_ESC_DEC_YUV_CONFIG_SIZE,
+                  "dx_ved_esc_dec_yuv_config_t must be 0xF0 bytes");
+
+typedef struct dx_ved_esc_enc_session_desc {
+    qct_escape_header_t      header;           /* +0x00 */
+    dx_ved_escape_preamble_t preamble;         /* +0x40 */
+    uint32_t                 propId;           /* +0x80: 0x4001 */
+    uint32_t                 propFlags;        /* +0x84 */
+    uint32_t                 codecType;        /* +0x88 */
+    uint32_t                 width;            /* +0x8C */
+    uint32_t                 height;           /* +0x90 */
+    uint32_t                 pixelFormat;      /* +0x94 */
+    uint8_t                  encParams[0xC0];  /* +0x98..+0x157 */
+} dx_ved_esc_enc_session_desc_t;
+
+QCT_STATIC_ASSERT(sizeof(dx_ved_esc_enc_session_desc_t) == QCT_VED_ESC_ENC_SESSION_DESC_SIZE,
+                  "dx_ved_esc_enc_session_desc_t must be 0x158 bytes");
+
+typedef struct dx_ved_port_reqmt_slot {
+    uint32_t              slotPropId;   /* +0x00 */
+    uint32_t              slotFlags;    /* +0x04 */
+    dx_ved_buffer_reqmt_t reqmt;        /* +0x08..+0x87 */
+    uint8_t               slotExt[0x80];/* +0x88..+0x107 */
+} dx_ved_port_reqmt_slot_t;
+
+QCT_STATIC_ASSERT(sizeof(dx_ved_port_reqmt_slot_t) == 0x108u,
+                  "dx_ved_port_reqmt_slot_t must be 0x108 bytes");
+
+typedef struct dx_ved_esc_enc_full_config {
+    qct_escape_header_t      header;          /* +0x00 */
+    dx_ved_escape_preamble_t preamble;        /* +0x40 */
+    uint32_t                 propId;          /* +0x80: 0x4002 */
+    uint32_t                 propFlags;       /* +0x84 */
+    uint8_t                  encConfig[0x3E8];/* +0x88..+0x46F */
+    dx_ved_port_reqmt_slot_t portReqmts[4];   /* +0x470..+0x88F */
+} dx_ved_esc_enc_full_config_t;
+
+QCT_STATIC_ASSERT(sizeof(dx_ved_esc_enc_full_config_t) == QCT_VED_ESC_ENC_FULL_CONFIG_SIZE,
+                  "dx_ved_esc_enc_full_config_t must be 0x890 bytes");
+
+typedef struct dx_ved_evt_encode_done {
+    uint32_t flags;            /* +0x00 (esc+0x88) */
+    uint32_t reserved04;       /* +0x04 (esc+0x8C) */
+    uint64_t outputBfr;        /* +0x08 (esc+0x90) */
+    uint8_t  reserved10[0x18]; /* +0x10..+0x27 */
+    uint32_t filledOffset;     /* +0x28 (esc+0xB0) */
+    uint32_t filledLen;        /* +0x2C (esc+0xB4) */
+    uint32_t reserved30;       /* +0x30 (esc+0xB8) */
+    uint32_t frameType;        /* +0x34 (esc+0xBC) */
+    uint64_t pts;              /* +0x38 (esc+0xC0) */
+    uint64_t dts;              /* +0x40 (esc+0xC8) */
+    uint8_t  reserved48[0x40]; /* +0x48..+0x87 */
+    uint64_t metaCookie;       /* +0x88 (esc+0x110) */
+    uint8_t  reserved90[0x78]; /* +0x90..+0x107 */
+    uint64_t inputBfr;         /* +0x108 (esc+0x190) */
+    uint8_t  reserved110[0x38];/* +0x110..+0x147 */
+    uint16_t ltrIdx;           /* +0x148 (esc+0x1D0) */
+    uint16_t refLtrMask;       /* +0x14A (esc+0x1D2) */
+    uint32_t reserved14c;      /* +0x14C (esc+0x1D4) */
+    uint64_t reconStatsCookie; /* +0x150 (esc+0x1D8) */
+    uint8_t  reserved158[0x38];/* +0x158..+0x18F */
+} dx_ved_evt_encode_done_t;
+
+QCT_STATIC_ASSERT(sizeof(dx_ved_evt_encode_done_t) == 0x190u, "dx_ved_evt_encode_done_t must be 0x190 bytes");
+QCT_STATIC_ASSERT(offsetof(dx_ved_evt_encode_done_t, outputBfr) == 0x08u, "evenc.outputBfr");
+QCT_STATIC_ASSERT(offsetof(dx_ved_evt_encode_done_t, filledLen) == 0x2Cu, "evenc.filledLen");
+QCT_STATIC_ASSERT(offsetof(dx_ved_evt_encode_done_t, inputBfr) == 0x108u, "evenc.inputBfr");
+
+typedef struct dx_ved_esc_get_next_evt {
+    qct_escape_header_t      header;           /* +0x00 */
+    dx_ved_escape_preamble_t preamble;         /* +0x40 */
+    uint32_t                 evtType;          /* +0x80 */
+    uint32_t                 evtFlags;         /* +0x84 */
+    uint8_t                  evtPayload[0x280];/* +0x88..+0x307 */
+} dx_ved_esc_get_next_evt_t;
+
+QCT_STATIC_ASSERT(sizeof(dx_ved_esc_get_next_evt_t) == QCT_VED_ESC_GET_NEXT_EVT_SIZE,
+                  "dx_ved_esc_get_next_evt_t must be 0x308 bytes");
+
+/* Video Engine Command Submission Structures */
+#define VED_CMD_START_SESSION               0x1001u
+#define VED_CMD_STOP_SESSION                0x1002u
+#define VED_CMD_PROCESS_FRAME               0x1003u
+#define VED_CMD_EOS_COMPLETE                0x1004u
+#define VED_CMD_FLUSH                       0x1005u
+#define VED_CMD_BATCH                       0x1008u
+#define VED_CMD_SET_INTERNAL_BUFFERS        0x1009u
+#define VED_CMD_QUERY_DECODE_STATS          0x100Au
+#define VED_CMD_QUERY_TIMESTAMP             0x100Cu
+#define VED_CMD_SET_PREDICATION             0x100Du
+#define VED_CMD_COPY_DATA                   0x100Eu
+#define VED_CMD_FRAME_META                  0x100Fu
+#define VED_CMD_SET_META_DATA               0x1010u
+
+typedef struct dx_ved_buf_desc {
+    uint64_t gpuVa;    /* +0x00 */
+    uint32_t offset;   /* +0x08 */
+    uint32_t size;     /* +0x0C */
+    uint32_t allocIdx; /* +0x10 */
+    uint32_t reserved; /* +0x14 */
+} dx_ved_buf_desc_t;
+
+QCT_STATIC_ASSERT(sizeof(dx_ved_buf_desc_t) == 24u, "dx_ved_buf_desc_t must be 24 bytes");
+
+typedef struct ved_cmd_hdr {
+    uint32_t major;         /* +0x00: 9 */
+    uint32_t minor;         /* +0x04: 0x0D */
+    uint32_t cmdId;         /* +0x08: 0x1001..0x1010 */
+    uint32_t cmdSize;       /* +0x0C */
+    uint64_t sessionHandle; /* +0x10 */
+    uint64_t reserved18;    /* +0x18 */
+} ved_cmd_hdr_t;
+
+QCT_STATIC_ASSERT(sizeof(ved_cmd_hdr_t) == 32u, "ved_cmd_hdr_t must be 32 bytes");
+
+typedef struct dx_ved_surface_list_hdr {
+    uint32_t flags;           /* +0x00 */
+    uint32_t cmdTypeOrCodec;  /* +0x04 */
+    uint64_t sessionHandle;   /* +0x08 */
+    uint32_t width;           /* +0x10 */
+    uint32_t height;          /* +0x14 */
+    uint32_t bitstreamBytes;  /* +0x18 */
+    uint32_t bitstreamOffset; /* +0x1C */
+    uint32_t surfaceCount;    /* +0x20 */
+    uint32_t reserved24[9];   /* +0x24..+0x47 */
+} dx_ved_surface_list_hdr_t;
+
+QCT_STATIC_ASSERT(sizeof(dx_ved_surface_list_hdr_t) == 0x48u,
+                  "dx_ved_surface_list_hdr_t must be 0x48 bytes");
+
+#define IRIS_DMA_WINDOW_BASE                0x80000000ULL
+#define IRIS_DMA_WINDOW_END                 0xE0000000ULL /* [0x80000000, 0xDFFFFFFF] */
+
+/* Verified VedCmd (qcdxkm8480.sys / qcdx12arm64xum.dll) command layouts */
+#define DX_VED_MAX_WIDTH                    8192u
+#define DX_VED_MAX_HEIGHT                   8192u
+#define DX_VED_BATCH_FIRST_CMD_OFF          0x44u  /* qcdx12 0x18013d478, qcdxkm8480 0x1400bc63c */
+#define DX_VED_DEC_MBS_W_MINUS1_OFF         0x40u
+#define DX_VED_DEC_MBS_H_MINUS1_OFF         0x42u
+#define DX_VED_DEC_CURR_PIC_IDX_OFF         0x44u
+#define DX_VED_DEC_BS_DESC_OFF              0x2D8u /* dx_ved_buf_desc_t */
+#define DX_VED_DEC_BS_FILLED_OFF            0x2F8u /* uint32_t */
+#define DX_VED_DEC_PIC_PARAMS_VALID_OFF     0x358u /* uint32_t bit 0 */
+#define DX_VED_DEC_PIC_PARAMS_OFF           0x360u /* codec PicParams */
+#define DX_VED_DEC_OPB_DESC_OFF             0x1360u/* dx_ved_buf_desc_t */
+#define DX_VED_PROCESS_FRAME_DEC_MIN_SIZE   0x1378u/* covers +0x1360 + sizeof(dx_ved_buf_desc_t) */
+#define DX_VED_PROCESS_FRAME_DEC_SIZE       0x14E0u/* full qcdxkm8480.sys 0x1003 decode command */
+#define DX_VED_PROCESS_FRAME_ENC_MIN_SIZE   0x98u
+#define DX_VED_QUERY_TIMESTAMP_SIZE         0x68u  /* qcdxkm8480 0x1400d2f38 */
+#define DX_VED_FRAME_META_SIZE              0x70u  /* qcdxkm8480 0x1400d6d10 */
 
 #ifdef __cplusplus
 }

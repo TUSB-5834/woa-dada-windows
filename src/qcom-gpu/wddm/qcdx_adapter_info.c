@@ -1,4 +1,5 @@
 #include "qcdx_adapter.h"
+#include "qcdx_iris_vpu.h"
 
 static ULONG QcdxFormatBpp(D3DDDIFORMAT format) {
     switch (format) {
@@ -226,7 +227,7 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
         c->NumExecutionNodes = QcdxActiveNodes(a);
         c->DxgkPhysicalAdapterHandle = a->Dxgk.DeviceHandle;
         c->Flags.GpuMmuSupported = 1;
-        c->PagingNodeIndex = 1;
+        c->PagingNodeIndex = QcdxIrisGetPagingNodePure(a->EnableIrisVpu);
         return STATUS_SUCCESS;
     }
 
@@ -317,21 +318,8 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
         }
         uint32_t engineFlags = (a->HwSchedActive ? QCT_ENGINE_FLAG_HW_SCHEDULING : 0u) |
                                (a->NativeGpuFenceActive ? QCT_ENGINE_FLAG_NATIVE_FENCE : 0u);
-        if (a->EnableMultiNode) {
-            for (ULONG i = 0; i < 5u; i++) {
-                p->engines[i].chipFamily = QCT_CHIP_FAMILY_A8X;
-                p->engines[i].chipId = chipId;
-                p->engines[i].chipRevId = chipRevId;
-                p->engines[i].engineFlags = engineFlags;
-            }
-            p->activeEngineMask = 0x11u; /* bit0 = 3D Core, bit4 = Compute; keep bit1(VPE)/2(Rot)/3,6,7(VPU) off */
-        } else {
-            p->engines[0].chipFamily = QCT_CHIP_FAMILY_A8X;
-            p->engines[0].chipId = chipId;
-            p->engines[0].chipRevId = chipRevId;
-            p->engines[0].engineFlags = engineFlags; /* bit0 = HwSched, bit1 = NativeGpuFence */
-            p->activeEngineMask = 1u;
-        }
+        QcdxIrisPopulateAdapterEnginesAndCapsPure(a->EnableIrisVpu, a->EnableMultiNode,
+                                                  chipId, chipRevId, engineFlags, p);
 
         p->adapterStructVersion = QCT_ADAPTER_STRUCT_VERSION;
         p->gmemSizeBytes = QCT_GMEM_SIZE_ADRENO_830;
@@ -351,8 +339,6 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
          * Advertise 1u only when native SM8750 DPU12 UBWC direct scanout is active.
          */
         p->displayCaps = QcdxDpuUbwcActive(a) ? 1u : 0u;
-
-        p->cuSimdInfo = 0x00001803u;
         p->gmemFlags = 0x11u;
         /*
          * libgsluser_qcom.dll (0x1802b6988) reads highest_bank_bit from UMDRIVERPRIVATE+0x36C

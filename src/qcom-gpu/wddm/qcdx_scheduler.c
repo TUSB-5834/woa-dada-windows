@@ -1,4 +1,5 @@
 #include "qcdx_adapter.h"
+#include "qcdx_iris_vpu.h"
 
 static BOOLEAN IsHardwareJob(const QCDX_DMA *dma) {
     return dma->Operation == QcdxDmaVirtualIbs;
@@ -31,14 +32,21 @@ static NTSTATUS ParsePrivDataSubmit(const QCDX_CONTEXT *ctx, const uint8_t *buf,
         return STATUS_INVALID_PARAMETER;
     }
 
+    BOOLEAN isVideoNode = (ctx->Adapter && ctx->Adapter->EnableIrisVpu >= 2u &&
+                           (ctx->Node == QCT_VED_NODE_DECODE || ctx->Node == QCT_VED_NODE_ENCODE));
+    ULONGLONG savedRoot = dma->RootPhysical;
+    BOOLEAN hasVideoSubmit = FALSE;
+
     ULONG offset = QCT_PRIVDATA_HEADER_SIZE;
     for (uint32_t bIdx = 0; bIdx < hdr->blockCount && offset < hdr->totalSize; bIdx++) {
         if (hdr->totalSize - offset < sizeof(qct_privdata_block_header_t)) {
+            QcdxReleaseMappings(dma);
             return STATUS_INVALID_PARAMETER;
         }
         const qct_privdata_block_header_t *blk = (const qct_privdata_block_header_t *)(buf + offset);
         if (blk->blockSize < sizeof(qct_privdata_block_header_t) ||
             blk->blockSize > hdr->totalSize - offset) {
+            QcdxReleaseMappings(dma);
             return STATUS_INVALID_PARAMETER;
         }
 
@@ -46,33 +54,79 @@ static NTSTATUS ParsePrivDataSubmit(const QCDX_CONTEXT *ctx, const uint8_t *buf,
             break;
         } else if (blk->blockId == QCT_PRIVDATA_BLOCK_METADATA) {
             if (blk->blockSize < sizeof(qct_privdata_metadata_block_t)) {
+                QcdxReleaseMappings(dma);
                 return STATUS_INVALID_PARAMETER;
             }
             const qct_privdata_metadata_block_t *meta = (const qct_privdata_metadata_block_t *)(buf + offset);
-            if (meta->clientHint > 6u) return STATUS_INVALID_PARAMETER;
+            if (meta->clientHint > 6u) {
+                QcdxReleaseMappings(dma);
+                return STATUS_INVALID_PARAMETER;
+            }
+        } else if (blk->blockId == QCT_PRIVDATA_BLOCK_HWL && isVideoNode) {
+            if (hasVideoSubmit) {
+                QcdxReleaseMappings(dma);
+                return STATUS_INVALID_PARAMETER;
+            }
+            ULONG videoBytes = blk->blockSize - (ULONG)sizeof(qct_privdata_block_header_t);
+            if (videoBytes > 0x10000u) {
+                QcdxReleaseMappings(dma);
+                return STATUS_INVALID_PARAMETER;
+            }
+            dma->VideoRootPhysical = savedRoot;
+            dma->VideoNode = ctx->Node;
+            dma->VideoPayloadBytes = videoBytes;
+            dma->VideoHeapPayload = NULL;
+            dma->VideoIbVa = 0ULL;
+            dma->VideoIbWords = 0u;
+            if (videoBytes > 0u) {
+                const uint8_t *videoPtr = buf + offset + sizeof(qct_privdata_block_header_t);
+                if (videoBytes <= sizeof(dma->VideoInline)) {
+                    RtlCopyMemory(dma->VideoInline, videoPtr, videoBytes);
+                } else {
+                    PVOID heapCopy = ExAllocatePool2(POOL_FLAG_NON_PAGED, videoBytes, QCDX_TAG);
+                    if (!heapCopy) {
+                        QcdxReleaseMappings(dma);
+                        return STATUS_INSUFFICIENT_RESOURCES;
+                    }
+                    RtlCopyMemory(heapCopy, videoPtr, videoBytes);
+                    dma->VideoHeapPayload = heapCopy;
+                }
+            }
+            hasVideoSubmit = TRUE;
         } else if (blk->blockId == QCT_PRIVDATA_BLOCK_HWL) {
             ULONG inner = sizeof(qct_privdata_block_header_t);
             while (inner < blk->blockSize) {
                 if (blk->blockSize - inner < sizeof(qct_privdata_block_header_t)) {
+                    QcdxReleaseMappings(dma);
                     return STATUS_INVALID_PARAMETER;
                 }
                 const uint8_t *innerPtr = buf + offset + inner;
                 const qct_privdata_block_header_t *iblk = (const qct_privdata_block_header_t *)innerPtr;
                 if (iblk->blockSize < sizeof(qct_privdata_block_header_t) ||
                     iblk->blockSize > blk->blockSize - inner) {
+                    QcdxReleaseMappings(dma);
                     return STATUS_INVALID_PARAMETER;
                 }
 
                 if (iblk->blockId == QCT_A8X_BLOCK_IB1_CHAINING) {
                     const ULONG hdrSz = (ULONG)FIELD_OFFSET(qct_a8x_ib1_chaining_block_t, entries);
-                    if (iblk->blockSize < hdrSz) return STATUS_INVALID_PARAMETER;
+                    if (iblk->blockSize < hdrSz) {
+                        QcdxReleaseMappings(dma);
+                        return STATUS_INVALID_PARAMETER;
+                    }
                     const qct_a8x_ib1_chaining_block_t *chain = (const qct_a8x_ib1_chaining_block_t *)innerPtr;
                     ULONG maxEntries = (iblk->blockSize - hdrSz) / sizeof(qct_ib1_cmdbuf_entry_t);
-                    if (chain->numCmdBuffers > maxEntries) return STATUS_INVALID_PARAMETER;
+                    if (chain->numCmdBuffers > maxEntries) {
+                        QcdxReleaseMappings(dma);
+                        return STATUS_INVALID_PARAMETER;
+                    }
 
                     BOOLEAN containerPacked = (chain->flags & QCT_IB1_CHAIN_FLAG_PACKED_OFFSET) != 0;
                     for (uint32_t e = 0; e < chain->numCmdBuffers; e++) {
-                        if (dma->IbCount >= QCDX_MAX_IBS) return STATUS_INSUFFICIENT_RESOURCES;
+                        if (dma->IbCount >= QCDX_MAX_IBS) {
+                            QcdxReleaseMappings(dma);
+                            return STATUS_INSUFFICIENT_RESOURCES;
+                        }
                         const qct_ib1_cmdbuf_entry_t *ent = &chain->entries[e];
                         ULONGLONG baseVa = ((ULONGLONG)ent->gpuVaHi << 32) | ent->gpuVaLo;
                         ULONGLONG ibVa;
@@ -92,6 +146,7 @@ static NTSTATUS ParsePrivDataSubmit(const QCDX_CONTEXT *ctx, const uint8_t *buf,
                             !QcdxValidUserGpuVaRange(ibVa, (ULONGLONG)words * 4ULL)) {
                             dma->Ibs[0].Address = ibVa;
                             dma->Ibs[0].Words = words;
+                            QcdxReleaseMappings(dma);
                             return STATUS_INVALID_USER_BUFFER;
                         }
                         dma->Ibs[dma->IbCount].Address = ibVa;
@@ -100,15 +155,18 @@ static NTSTATUS ParsePrivDataSubmit(const QCDX_CONTEXT *ctx, const uint8_t *buf,
                     }
                 } else if (iblk->blockId == QCT_A8X_BLOCK_TIMESTAMP) {
                     if (iblk->blockSize < sizeof(qct_a8x_timestamp_block_t)) {
+                        QcdxReleaseMappings(dma);
                         return STATUS_INVALID_PARAMETER;
                     }
                     const qct_a8x_timestamp_block_t *ts = (const qct_a8x_timestamp_block_t *)innerPtr;
                     if (ts->timestampDataSize != QCT_A8X_TIMESTAMP_DATA_SIZE) {
+                        QcdxReleaseMappings(dma);
                         return STATUS_INVALID_PARAMETER;
                     }
                     ULONGLONG tsVa = ((ULONGLONG)ts->timestampGpuVaHi << 32) | ts->timestampGpuVaLo;
                     if (tsVa) {
                         if ((tsVa & 7ULL) || !QcdxValidUserGpuVaRange(tsVa, QCT_A8X_TIMESTAMP_DATA_SIZE)) {
+                            QcdxReleaseMappings(dma);
                             return STATUS_INVALID_USER_BUFFER;
                         }
                         dma->HasTimestampVa = TRUE;
@@ -116,6 +174,7 @@ static NTSTATUS ParsePrivDataSubmit(const QCDX_CONTEXT *ctx, const uint8_t *buf,
                     }
                 } else if (iblk->blockId == QCT_A8X_BLOCK_TLB_FLUSH) {
                     if (iblk->blockSize < QCT_A8X_TLB_FLUSH_BLOCK_SIZE) {
+                        QcdxReleaseMappings(dma);
                         return STATUS_INVALID_PARAMETER;
                     }
                     dma->FlushTlb = TRUE;
@@ -128,6 +187,20 @@ static NTSTATUS ParsePrivDataSubmit(const QCDX_CONTEXT *ctx, const uint8_t *buf,
         offset += blk->blockSize;
     }
 
+    if (hasVideoSubmit || isVideoNode) {
+        dma->VideoRootPhysical = savedRoot;
+        dma->VideoNode = ctx->Node;
+        if (!hasVideoSubmit) {
+            dma->VideoHeapPayload = NULL;
+            dma->VideoPayloadBytes = 0u;
+            dma->VideoIbVa = 0ULL;
+            dma->VideoIbWords = 0u;
+            dma->Operation = QcdxDmaNop;
+        } else {
+            dma->Operation = QcdxDmaVideoSubmit;
+        }
+        return STATUS_SUCCESS;
+    }
     dma->Operation = dma->IbCount ? QcdxDmaVirtualIbs : QcdxDmaNop;
     return STATUS_SUCCESS;
 }
@@ -461,6 +534,9 @@ static NTSTATUS ExecuteCpuJob(QCDX_ADAPTER *a, QCDX_DMA *dma) {
     if (dma->Operation == QcdxDmaFlushTlb) {
         return GpuFlushMappings(&a->Hardware, 0);
     }
+    if (dma->Operation == QcdxDmaVideoSubmit) {
+        return QcdxIrisSubmitVideo(a, dma);
+    }
     return STATUS_INVALID_PARAMETER;
 }
 
@@ -655,6 +731,19 @@ VOID QcdxWorker(PVOID context) {
                 }
             }
 
+            if (job->Dma.Operation == QcdxDmaVirtualIbs &&
+                (job->Node == QCT_VED_NODE_DECODE || job->Node == QCT_VED_NODE_ENCODE)) {
+                QCDX_DMA videoDma = {0};
+                videoDma.Operation = QcdxDmaVideoSubmit;
+                videoDma.Context = job->Dma.Context;
+                videoDma.VideoRootPhysical = job->Dma.RootPhysical;
+                videoDma.VideoNode = job->Node;
+                videoDma.VideoIbVa = job->Dma.IbCount ? job->Dma.Ibs[0].Address : 0ULL;
+                videoDma.VideoIbWords = job->Dma.IbCount ? job->Dma.Ibs[0].Words : 0u;
+                (VOID)QcdxIrisSubmitVideo(a, &videoDma);
+                goto complete_job;
+            }
+
             if (job->Dma.Operation == QcdxDmaVirtualIbs) {
                 ULONG failStage = 1u;
                 QCDX_PROCESS *proc = job->Dma.Context ? job->Dma.Context->AddressSpace : NULL;
@@ -768,6 +857,7 @@ VOID QcdxWorker(PVOID context) {
                 break;
             }
 
+        complete_job:
             if (job->Node < QCDX_MAX_NODES) {
                 InterlockedIncrement64(&a->NodeCompleteCount[job->Node]);
             }
@@ -805,22 +895,185 @@ VOID QcdxWorker(PVOID context) {
 }
 
 NTSTATUS APIENTRY QcdxRender(HANDLE context, DXGKARG_RENDER *p) {
-    UNREFERENCED_PARAMETER(context);
-    if (!p || p->MultipassOffset || p->PatchLocationListInSize) return STATUS_INVALID_PARAMETER;
+    QCDX_CONTEXT *c = context;
+    if (!p || p->MultipassOffset) return STATUS_INVALID_PARAMETER;
     if (p->DmaBufferPrivateDataSize < sizeof(QCDX_DMA)) return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
     if (p->DmaSize < sizeof(ULONG)) return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
-    QCDX_DMA *dma = p->pDmaBufferPrivateData;
+
+    QCDX_ADAPTER *a = c ? c->Adapter : NULL;
+    BOOLEAN isVideoNode = (a && a->EnableIrisVpu >= 2u &&
+                           (c->Node == QCT_VED_NODE_DECODE || c->Node == QCT_VED_NODE_ENCODE));
+
+    if (!isVideoNode) {
+        if (p->PatchLocationListInSize) return STATUS_INVALID_PARAMETER;
+        QCDX_DMA *dma = p->pDmaBufferPrivateData;
+        RtlZeroMemory(dma, sizeof(*dma));
+        dma->Operation = QcdxDmaNop;
+        *(PULONG)p->pDmaBuffer = 0;
+        p->pDmaBuffer = (PUCHAR)p->pDmaBuffer + sizeof(ULONG);
+        p->pDmaBufferPrivateData = (PUCHAR)p->pDmaBufferPrivateData + sizeof(*dma);
+        return STATUS_SUCCESS;
+    }
+
+    ULONG cmdLen = p->CommandLength;
+    ULONG patchCnt = p->PatchLocationListInSize;
+    if (cmdLen > 0x10000u || (cmdLen > 0u && !p->pCommand)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (patchCnt > 0u && (!p->pPatchLocationListIn || !p->pPatchLocationListOut ||
+                          p->PatchLocationListOutSize < patchCnt)) {
+        return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+    }
+
+    ULONG alignedDma = (cmdLen + 3u) & ~3u;
+    if (alignedDma < sizeof(ULONG)) alignedDma = sizeof(ULONG);
+    if (alignedDma > p->DmaSize) {
+        return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+    }
+
+    QCDX_DMA *dma = (QCDX_DMA *)p->pDmaBufferPrivateData;
     RtlZeroMemory(dma, sizeof(*dma));
-    dma->Operation = QcdxDmaNop;
-    *(PULONG)p->pDmaBuffer = 0;
-    p->pDmaBuffer = (PUCHAR)p->pDmaBuffer + sizeof(ULONG);
+    dma->KernelMagic = QCDX_KERNEL_DMA_MAGIC;
+
+    ULONG firstWord = 0u;
+    if (cmdLen > 0u) {
+        PVOID heapCopy = NULL;
+        PUCHAR dstPayload = dma->VideoInline;
+        if (cmdLen > sizeof(dma->VideoInline)) {
+            heapCopy = ExAllocatePool2(POOL_FLAG_NON_PAGED, cmdLen, QCDX_TAG);
+            if (!heapCopy) return STATUS_INSUFFICIENT_RESOURCES;
+            dstPayload = (PUCHAR)heapCopy;
+        }
+        NTSTATUS copySt = STATUS_SUCCESS;
+        __try {
+            RtlCopyMemory(dstPayload, p->pCommand, cmdLen);
+            if (patchCnt > 0u) {
+                RtlCopyMemory(p->pPatchLocationListOut, p->pPatchLocationListIn,
+                              (SIZE_T)patchCnt * sizeof(D3DDDI_PATCHLOCATIONLIST));
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            copySt = GetExceptionCode();
+        }
+        if (!NT_SUCCESS(copySt)) {
+            if (heapCopy) ExFreePoolWithTag(heapCopy, QCDX_TAG);
+            return copySt;
+        }
+
+        /* Strip Qualcomm legacy 0x13579024..0x86420135 render header if present */
+        ULONG payloadOff = 0u;
+        if (cmdLen >= 0x5Cu && *(const uint32_t *)dstPayload == 0x13579024u) {
+            ULONG hdrSz = *(const uint32_t *)(dstPayload + 4u);
+            if (hdrSz >= 0x5Cu && hdrSz <= cmdLen &&
+                *(const uint32_t *)(dstPayload + hdrSz - 4u) == 0x86420135u) {
+                payloadOff = hdrSz;
+            }
+        }
+        ULONG payloadBytes = cmdLen - payloadOff;
+        if (payloadOff > 0u && payloadBytes > 0u) {
+            RtlMoveMemory(dstPayload, dstPayload + payloadOff, payloadBytes);
+        }
+        if (payloadBytes >= sizeof(ULONG)) {
+            firstWord = *(const ULONG *)dstPayload;
+        }
+        RtlCopyMemory(p->pDmaBuffer, dstPayload, payloadBytes);
+        if (alignedDma > payloadBytes) {
+            RtlZeroMemory((PUCHAR)p->pDmaBuffer + payloadBytes, alignedDma - payloadBytes);
+        }
+
+        dma->Operation = QcdxDmaVideoSubmit;
+        dma->VideoHeapPayload = heapCopy;
+        dma->VideoNode = c->Node;
+        dma->VideoPayloadBytes = payloadBytes;
+        if (c->AddressSpace) {
+            dma->VideoRootPhysical = (ULONGLONG)InterlockedCompareExchange64(
+                (volatile LONG64 *)&c->AddressSpace->Root, 0, 0);
+        }
+        if (patchCnt > 0u) {
+            p->pPatchLocationListOut = (D3DDDI_PATCHLOCATIONLIST *)p->pPatchLocationListOut + patchCnt;
+        }
+    } else {
+        dma->Operation = QcdxDmaNop;
+        *(PULONG)p->pDmaBuffer = 0;
+    }
+
+    p->pDmaBuffer = (PUCHAR)p->pDmaBuffer + alignedDma;
     p->pDmaBufferPrivateData = (PUCHAR)p->pDmaBufferPrivateData + sizeof(*dma);
+    QcdxTraceRecord(a, 0xF6u, c->Node, cmdLen, patchCnt, (NTSTATUS)firstWord);
     return STATUS_SUCCESS;
 }
 
 NTSTATUS APIENTRY QcdxPatch(HANDLE adapter, const DXGKARG_PATCH *p) {
-    UNREFERENCED_PARAMETER(adapter);
+    QCDX_ADAPTER *a = adapter;
     if (!p) return STATUS_INVALID_PARAMETER;
+    if (p->Flags.NullRendering || !p->PatchLocationListSubmissionLength || !p->pPatchLocationList) {
+        return STATUS_SUCCESS;
+    }
+
+    PUCHAR privPayload = NULL;
+    ULONG privPayloadBytes = 0u;
+    if (p->pDmaBufferPrivateData &&
+        p->DmaBufferPrivateDataSubmissionEndOffset >= p->DmaBufferPrivateDataSubmissionStartOffset + sizeof(QCDX_DMA) &&
+        p->DmaBufferPrivateDataSubmissionEndOffset <= p->DmaBufferPrivateDataSize) {
+        QCDX_DMA *dma = (QCDX_DMA *)((PUCHAR)p->pDmaBufferPrivateData + p->DmaBufferPrivateDataSubmissionStartOffset);
+        if (dma->KernelMagic == QCDX_KERNEL_DMA_MAGIC && dma->Operation == QcdxDmaVideoSubmit) {
+            privPayload = dma->VideoHeapPayload ? (PUCHAR)dma->VideoHeapPayload : dma->VideoInline;
+            privPayloadBytes = dma->VideoPayloadBytes;
+        }
+    }
+
+    for (UINT i = 0; i < p->PatchLocationListSubmissionLength; i++) {
+        UINT idx = p->PatchLocationListSubmissionStart + i;
+        if (idx >= p->PatchLocationListSize) break;
+        const D3DDDI_PATCHLOCATIONLIST *pl = &p->pPatchLocationList[idx];
+        ULONG drvId = pl->DriverId;
+        ULONG patchType = drvId & 3u;
+        ULONG segId = 0u;
+        ULONGLONG baseAddr = (ULONGLONG)p->DmaBufferPhysicalAddress.QuadPart;
+        if (p->pAllocationList && pl->AllocationIndex < p->AllocationListSize) {
+            segId = p->pAllocationList[pl->AllocationIndex].SegmentId;
+            if (p->pAllocationList[pl->AllocationIndex].PhysicalAddress.QuadPart != 0LL) {
+                baseAddr = (ULONGLONG)p->pAllocationList[pl->AllocationIndex].PhysicalAddress.QuadPart;
+            }
+        }
+        ULONGLONG addr = baseAddr + (ULONGLONG)pl->AllocationOffset;
+        if (a && privPayload) {
+            QcdxTraceRecord(a, 0xF7u, drvId, pl->PatchOffset,
+                            (pl->AllocationIndex & 0xFFFFu) | ((segId & 0xFFu) << 16),
+                            (NTSTATUS)(ULONG)addr);
+        }
+        if (patchType != 1u) continue;
+
+        ULONG srcShift = (drvId >> 2) & 0x3Fu;
+        ULONG dstShift = (drvId >> 8) & 0x3Fu;
+        ULONG bitWidth = (drvId >> 14) & 0x7Fu;
+        if (bitWidth == 0u || bitWidth > 64u) continue;
+
+        ULONG off = pl->PatchOffset & ~3u;
+
+        if (bitWidth < 32u && srcShift + bitWidth < 32u && dstShift + bitWidth < 32u) {
+            ULONG mask = ((1u << bitWidth) - 1u) << dstShift;
+            ULONG val = (((ULONG)addr >> srcShift) << dstShift) & mask;
+            if (p->pDmaBuffer && off + 4u <= p->DmaBufferSize) {
+                ULONG *dst = (ULONG *)((PUCHAR)p->pDmaBuffer + off);
+                *dst = (*dst & ~mask) | val;
+            }
+            if (privPayload && off + 4u <= privPayloadBytes) {
+                ULONG *dst = (ULONG *)(privPayload + off);
+                *dst = (*dst & ~mask) | val;
+            }
+        } else {
+            ULONGLONG mask = ((bitWidth == 64u) ? ~0ULL : ((1ULL << bitWidth) - 1ULL)) << dstShift;
+            ULONGLONG val = ((addr >> srcShift) << dstShift) & mask;
+            if (p->pDmaBuffer && off + 8u <= p->DmaBufferSize) {
+                ULONGLONG *dst = (ULONGLONG *)((PUCHAR)p->pDmaBuffer + off);
+                *dst = (*dst & ~mask) | val;
+            }
+            if (privPayload && off + 8u <= privPayloadBytes) {
+                ULONGLONG *dst = (ULONGLONG *)(privPayload + off);
+                *dst = (*dst & ~mask) | val;
+            }
+        }
+    }
     return STATUS_SUCCESS;
 }
 
@@ -903,13 +1156,25 @@ NTSTATUS APIENTRY QcdxSubmitCommand(HANDLE adapter, const DXGKARG_SUBMITCOMMAND 
         goto fail;
     }
 
+    QCDX_CONTEXT *ctx = (QCDX_CONTEXT *)p->hContext;
     for (ULONG i = 0; i < count; i++) {
         ULONG fence = (i + 1u == count) ? p->SubmissionFenceId : 0u;
+        if (slice[i].Operation == QcdxDmaVideoSubmit &&
+            slice[i].VideoRootPhysical == 0ULL && ctx && ctx->AddressSpace) {
+            slice[i].VideoRootPhysical = (ULONGLONG)InterlockedCompareExchange64(
+                (volatile LONG64 *)&ctx->AddressSpace->Root, 0, 0);
+        }
         status = EnqueueJob(a, node, fence, &slice[i]);
         if (!NT_SUCCESS(status)) {
             for (ULONG j = i; j < count; j++) QcdxReleaseMappings(&slice[j]);
             goto fail;
         }
+        /* Ownership of VideoHeapPayload transferred to job->Dma */
+        slice[i].VideoHeapPayload = NULL;
+    }
+    if (node == QCT_VED_NODE_DECODE || node == QCT_VED_NODE_ENCODE) {
+        QcdxTraceRecord(a, QCT_TRACE_SUBMIT_LEGACY, node, slice[0].Operation,
+                        slice[0].VideoPayloadBytes, STATUS_SUCCESS);
     }
     return STATUS_SUCCESS;
 
@@ -1017,15 +1282,39 @@ NTSTATUS APIENTRY QcdxSubmitCommandVirtual(HANDLE adapter, const DXGKARG_SUBMITC
     const uint8_t *privBuf = (const uint8_t *)p->pDmaBufferPrivateData;
     uint32_t privMagic = (privBuf && privBytes >= sizeof(uint32_t)) ? *(const uint32_t *)privBuf : 0u;
 
+    BOOLEAN isVideoNode = (a->EnableIrisVpu >= 2u &&
+                           (node == QCT_VED_NODE_DECODE || node == QCT_VED_NODE_ENCODE));
+
     if (p->Flags.NullRendering) {
         dma.Operation = QcdxDmaNop;
     } else if (privBuf && privBytes >= QCT_PRIVDATA_HEADER_SIZE &&
                (p->DmaBufferUmdPrivateDataSize >= QCT_PRIVDATA_HEADER_SIZE || privMagic == QCT_PRIVDATA_MAGIC)) {
         status = ParsePrivDataSubmit(c, privBuf, privBytes, &dma);
         if (!NT_SUCCESS(status)) {
-            diag0 = dma.Ibs[0].Address ? (uint32_t)dma.Ibs[0].Address : privMagic;
-            diag1 = dma.Ibs[0].Address ? (uint32_t)(dma.Ibs[0].Address >> 32) : privBytes;
+            if (isVideoNode) {
+                diag0 = privMagic;
+                diag1 = privBytes;
+            } else {
+                diag0 = dma.Ibs[0].Address ? (uint32_t)dma.Ibs[0].Address : privMagic;
+                diag1 = dma.Ibs[0].Address ? (uint32_t)(dma.Ibs[0].Address >> 32) : privBytes;
+            }
             goto user_fail;
+        }
+        if (isVideoNode && p->DmaBufferSize && p->DmaBufferVirtualAddress && dma.VideoIbVa == 0ULL) {
+            if ((p->DmaBufferSize & 3u) || p->DmaBufferSize / 4u > 0xFFFFFu ||
+                (p->DmaBufferVirtualAddress & 3ULL) ||
+                !QcdxValidUserGpuVaRange(p->DmaBufferVirtualAddress, p->DmaBufferSize)) {
+                diag0 = (uint32_t)p->DmaBufferVirtualAddress;
+                diag1 = (uint32_t)(p->DmaBufferVirtualAddress >> 32);
+                status = STATUS_INVALID_USER_BUFFER;
+                QcdxReleaseMappings(&dma);
+                goto user_fail;
+            }
+            dma.Operation = QcdxDmaVideoSubmit;
+            dma.VideoRootPhysical = root;
+            dma.VideoNode = node;
+            dma.VideoIbVa = p->DmaBufferVirtualAddress;
+            dma.VideoIbWords = p->DmaBufferSize / 4u;
         }
     } else if (p->DmaBufferSize && p->DmaBufferVirtualAddress) {
         if ((p->DmaBufferSize & 3u) || p->DmaBufferSize / 4u > 0xFFFFFu ||
@@ -1036,15 +1325,26 @@ NTSTATUS APIENTRY QcdxSubmitCommandVirtual(HANDLE adapter, const DXGKARG_SUBMITC
             status = STATUS_INVALID_USER_BUFFER;
             goto user_fail;
         }
-        dma.Operation = QcdxDmaVirtualIbs;
-        dma.IbCount = 1;
-        dma.Ibs[0].Address = p->DmaBufferVirtualAddress;
-        dma.Ibs[0].Words = p->DmaBufferSize / 4u;
+        if (isVideoNode) {
+            dma.Operation = QcdxDmaVideoSubmit;
+            dma.VideoRootPhysical = root;
+            dma.VideoNode = node;
+            dma.VideoPayloadBytes = 0u;
+            dma.VideoHeapPayload = NULL;
+            dma.VideoIbVa = p->DmaBufferVirtualAddress;
+            dma.VideoIbWords = p->DmaBufferSize / 4u;
+        } else {
+            dma.Operation = QcdxDmaVirtualIbs;
+            dma.IbCount = 1u;
+            dma.Ibs[0].Address = p->DmaBufferVirtualAddress;
+            dma.Ibs[0].Words = p->DmaBufferSize / 4u;
+        }
     } else {
         dma.Operation = QcdxDmaNop;
     }
 
     if (c->Closing || !ExAcquireRundownProtection(&c->Jobs)) {
+        QcdxReleaseMappings(&dma);
         status = STATUS_DEVICE_REMOVED;
         goto user_fail;
     }
@@ -1052,6 +1352,7 @@ NTSTATUS APIENTRY QcdxSubmitCommandVirtual(HANDLE adapter, const DXGKARG_SUBMITC
     dma.Context = c;
 
     if (a->EnableDirectSubmit && !p->Flags.Paging && !p->Flags.NullRendering &&
+        node != QCT_VED_NODE_DECODE && node != QCT_VED_NODE_ENCODE &&
         dma.Operation == QcdxDmaVirtualIbs && dma.IbCount > 0 &&
         !InterlockedCompareExchange(&a->Stopping, 0, 0) &&
         !InterlockedCompareExchange(&a->Failed, 0, 0) &&
@@ -1108,14 +1409,20 @@ NTSTATUS APIENTRY QcdxSubmitCommandVirtual(HANDLE adapter, const DXGKARG_SUBMITC
     status = EnqueueJob(a, node, p->SubmissionFenceId, &dma);
     if (NT_SUCCESS(status)) {
         InterlockedIncrement(&a->TraceSubmitCount);
-        uint32_t ibLo = dma.IbCount ? (uint32_t)dma.Ibs[0].Address : 0u;
-        uint32_t ibWords = dma.IbCount ? dma.Ibs[0].Words : privBytes;
+        uint32_t ibCnt = (dma.Operation == QcdxDmaVideoSubmit) ? (dma.VideoIbVa ? 1u : 0u) : dma.IbCount;
+        uint32_t ibLo = (dma.Operation == QcdxDmaVideoSubmit)
+                        ? (uint32_t)dma.VideoIbVa
+                        : (dma.IbCount ? (uint32_t)dma.Ibs[0].Address : 0u);
+        uint32_t ibWords = (dma.Operation == QcdxDmaVideoSubmit)
+                           ? (dma.VideoIbWords ? dma.VideoIbWords : dma.VideoPayloadBytes)
+                           : (dma.IbCount ? dma.Ibs[0].Words : privBytes);
         QcdxTraceRecord(a, QCT_TRACE_SUBMIT_VIRT,
-                        ((node & 0xFFu) << 24) | (dma.IbCount & 0xFFFFu),
+                        ((node & 0xFFu) << 24) | (ibCnt & 0xFFFFu),
                         ibLo, ibWords, STATUS_SUCCESS);
         return STATUS_SUCCESS;
     }
 
+    QcdxReleaseMappings(&dma);
     InterlockedDecrement(&c->ActiveJobs);
     ExReleaseRundownProtection(&c->Jobs);
 adapter_fail:
@@ -1364,6 +1671,8 @@ NTSTATUS APIENTRY QcdxSubmitCommandToHwQueue(HANDLE adapter, const DXGKARG_SUBMI
     QCDX_DMA dma;
     RtlZeroMemory(&dma, FIELD_OFFSET(QCDX_DMA, Ibs));
     dma.Context = c;
+    BOOLEAN isVideoNode = (a->EnableIrisVpu >= 2u &&
+                           (node == QCT_VED_NODE_DECODE || node == QCT_VED_NODE_ENCODE));
 
     if (privBuf && privBytes >= QCT_PRIVDATA_HEADER_SIZE && privMagic == QCT_PRIVDATA_MAGIC) {
         if (!c->Virtual || !c->AddressSpace) {
@@ -1378,9 +1687,30 @@ NTSTATUS APIENTRY QcdxSubmitCommandToHwQueue(HANDLE adapter, const DXGKARG_SUBMI
         dma.RootPhysical = root;
         status = ParsePrivDataSubmit(c, privBuf, privBytes, &dma);
         if (!NT_SUCCESS(status)) {
-            diag0 = dma.Ibs[0].Address ? (uint32_t)dma.Ibs[0].Address : privMagic;
-            diag1 = dma.Ibs[0].Address ? (uint32_t)(dma.Ibs[0].Address >> 32) : privBytes;
+            if (isVideoNode) {
+                diag0 = privMagic;
+                diag1 = privBytes;
+            } else {
+                diag0 = dma.Ibs[0].Address ? (uint32_t)dma.Ibs[0].Address : privMagic;
+                diag1 = dma.Ibs[0].Address ? (uint32_t)(dma.Ibs[0].Address >> 32) : privBytes;
+            }
             goto fail_release;
+        }
+        if (isVideoNode && p->DmaBufferSize && p->DmaBufferVirtualAddress && dma.VideoIbVa == 0ULL) {
+            if ((p->DmaBufferSize & 3u) || p->DmaBufferSize / 4u > 0xFFFFFu ||
+                (p->DmaBufferVirtualAddress & 3ULL) ||
+                !QcdxValidUserGpuVaRange(p->DmaBufferVirtualAddress, p->DmaBufferSize)) {
+                diag0 = (uint32_t)p->DmaBufferVirtualAddress;
+                diag1 = (uint32_t)(p->DmaBufferVirtualAddress >> 32);
+                status = STATUS_INVALID_USER_BUFFER;
+                QcdxReleaseMappings(&dma);
+                goto fail_release;
+            }
+            dma.Operation = QcdxDmaVideoSubmit;
+            dma.VideoRootPhysical = root;
+            dma.VideoNode = node;
+            dma.VideoIbVa = p->DmaBufferVirtualAddress;
+            dma.VideoIbWords = p->DmaBufferSize / 4u;
         }
     } else if (p->DmaBufferSize && p->DmaBufferVirtualAddress) {
         if (!c->Virtual || !c->AddressSpace) {
@@ -1400,17 +1730,28 @@ NTSTATUS APIENTRY QcdxSubmitCommandToHwQueue(HANDLE adapter, const DXGKARG_SUBMI
             status = STATUS_INVALID_USER_BUFFER;
             goto fail_release;
         }
-        dma.RootPhysical = root;
-        dma.Operation = QcdxDmaVirtualIbs;
-        dma.IbCount = 1;
-        dma.Ibs[0].Address = p->DmaBufferVirtualAddress;
-        dma.Ibs[0].Words = p->DmaBufferSize / 4u;
+        if (isVideoNode) {
+            dma.Operation = QcdxDmaVideoSubmit;
+            dma.VideoRootPhysical = root;
+            dma.VideoNode = node;
+            dma.VideoPayloadBytes = 0u;
+            dma.VideoHeapPayload = NULL;
+            dma.VideoIbVa = p->DmaBufferVirtualAddress;
+            dma.VideoIbWords = p->DmaBufferSize / 4u;
+        } else {
+            dma.RootPhysical = root;
+            dma.Operation = QcdxDmaVirtualIbs;
+            dma.IbCount = 1u;
+            dma.Ibs[0].Address = p->DmaBufferVirtualAddress;
+            dma.Ibs[0].Words = p->DmaBufferSize / 4u;
+        }
     } else {
         dma.Operation = QcdxDmaNop;
     }
 
     /* Fast path: DISPATCH_LEVEL direct submission to Adreno 830 CP RB0 with zero worker hop */
     if (a->EnableDirectSubmit && !c->Suspended &&
+        node != QCT_VED_NODE_DECODE && node != QCT_VED_NODE_ENCODE &&
         (dma.Operation == QcdxDmaNop || (dma.Operation == QcdxDmaVirtualIbs && dma.IbCount > 0)) &&
         !InterlockedCompareExchange(&a->Stopping, 0, 0) &&
         !InterlockedCompareExchange(&a->Failed, 0, 0) &&
@@ -1478,6 +1819,7 @@ NTSTATUS APIENTRY QcdxSubmitCommandToHwQueue(HANDLE adapter, const DXGKARG_SUBMI
     }
 
 fail_release:
+    QcdxReleaseMappings(&dma);
     InterlockedDecrement(&c->ActiveJobs);
     ExReleaseRundownProtection(&q->Jobs);
     ExReleaseRundownProtection(&c->Jobs);
