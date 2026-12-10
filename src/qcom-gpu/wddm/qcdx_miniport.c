@@ -624,6 +624,9 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     (VOID)QcdxReadServiceDwordParam(L"EnableMultiNode", &enableMultiNode);
     a->EnableMultiNode = (enableMultiNode != 0u) ? 1u : 0u;
     a->ActiveNodeCount = a->EnableMultiNode ? QCDX_MAX_NODES : QCDX_BASE_NODE_COUNT;
+    ULONG enableHwSchedInit = 1u;
+    (VOID)QcdxReadServiceDwordParam(L"EnableWddm32HwSched", &enableHwSchedInit);
+    a->EnableWddm32HwSched = (enableHwSchedInit != 0u);
     ULONG enableNativeGpuFence = 0;
     (VOID)QcdxReadServiceDwordParam(L"EnableNativeGpuFence", &enableNativeGpuFence);
     a->EnableNativeGpuFence = (enableNativeGpuFence != 0u) ? 1u : 0u;
@@ -940,23 +943,55 @@ static NTSTATUS StartDevice(PVOID context, PDXGK_START_INFO start, PDXGKRNL_INTE
 
         if (dxgk->Size >= FIELD_OFFSET(DXGKRNL_INTERFACE, DxgkCbQueryFeatureSupport) + sizeof(PVOID) &&
             dxgk->DxgkCbQueryFeatureSupport) {
-            DXGKARGCB_QUERYFEATURESUPPORT hwsch = {0};
-            hwsch.DeviceHandle = dxgk->DeviceHandle;
-            hwsch.FeatureId = DXGK_FEATURE_HWSCH;
-            hwsch.DriverSupportState = a->EnableWddm32HwSched
-                                       ? DXGK_FEATURE_SUPPORT_STABLE
-                                       : DXGK_FEATURE_SUPPORT_ALWAYS_OFF;
-            NTSTATUS hwschSt = dxgk->DxgkCbQueryFeatureSupport(&hwsch);
-            a->HwSchedActive = (a->EnableWddm32HwSched && NT_SUCCESS(hwschSt) && hwsch.Enabled) ? TRUE : FALSE;
+            NTSTATUS hwschSt = STATUS_NOT_SUPPORTED;
+            NTSTATUS nfenceSt = STATUS_NOT_SUPPORTED;
+            BOOLEAN usedFeatureSvc = FALSE;
 
-            DXGKARGCB_QUERYFEATURESUPPORT nfence = {0};
-            nfence.DeviceHandle = dxgk->DeviceHandle;
-            nfence.FeatureId = DXGK_FEATURE_NATIVE_FENCE;
-            nfence.DriverSupportState = a->EnableNativeGpuFence
-                                        ? DXGK_FEATURE_SUPPORT_STABLE
-                                        : DXGK_FEATURE_SUPPORT_ALWAYS_OFF;
-            NTSTATUS nfenceSt = dxgk->DxgkCbQueryFeatureSupport(&nfence);
-            a->NativeGpuFenceActive = (a->EnableNativeGpuFence && NT_SUCCESS(nfenceSt) && nfence.Enabled) ? TRUE : FALSE;
+            if (a->EnableNativeGpuFence && dxgk->DxgkCbQueryServices) {
+                DXGK_FEATURE_INTERFACE featIface = {0};
+                featIface.Size = sizeof(featIface);
+                featIface.Version = DXGK_FEATURE_INTERFACE_VERSION_1;
+                NTSTATUS svcSt = dxgk->DxgkCbQueryServices(dxgk->DeviceHandle, DxgkServicesFeature,
+                                                           (PINTERFACE)&featIface);
+                if (NT_SUCCESS(svcSt) && featIface.IsFeatureEnabled) {
+                    usedFeatureSvc = TRUE;
+                    DXGKARGCB_ISFEATUREENABLED2 hwFe = {0};
+                    hwFe.FeatureId = DXGK_FEATURE_HWSCH;
+                    hwschSt = featIface.IsFeatureEnabled(dxgk->DeviceHandle, &hwFe);
+                    a->HwSchedActive = (a->EnableWddm32HwSched && NT_SUCCESS(hwschSt) && hwFe.Result.Enabled)
+                                       ? TRUE : FALSE;
+
+                    DXGKARGCB_ISFEATUREENABLED2 nfFe = {0};
+                    nfFe.FeatureId = DXGK_FEATURE_NATIVE_FENCE;
+                    nfenceSt = featIface.IsFeatureEnabled(dxgk->DeviceHandle, &nfFe);
+                    a->NativeGpuFenceActive = (a->EnableNativeGpuFence && NT_SUCCESS(nfenceSt) && nfFe.Result.Enabled)
+                                              ? TRUE : FALSE;
+                }
+                if (NT_SUCCESS(svcSt) && featIface.InterfaceDereference) {
+                    featIface.InterfaceDereference(featIface.Context);
+                }
+            }
+
+            if (!usedFeatureSvc) {
+                DXGKARGCB_QUERYFEATURESUPPORT hwsch = {0};
+                hwsch.DeviceHandle = dxgk->DeviceHandle;
+                hwsch.FeatureId = DXGK_FEATURE_HWSCH;
+                hwsch.DriverSupportState = a->EnableWddm32HwSched
+                                           ? DXGK_FEATURE_SUPPORT_STABLE
+                                           : DXGK_FEATURE_SUPPORT_ALWAYS_OFF;
+                hwschSt = dxgk->DxgkCbQueryFeatureSupport(&hwsch);
+                a->HwSchedActive = (a->EnableWddm32HwSched && NT_SUCCESS(hwschSt) && hwsch.Enabled) ? TRUE : FALSE;
+
+                DXGKARGCB_QUERYFEATURESUPPORT nfence = {0};
+                nfence.DeviceHandle = dxgk->DeviceHandle;
+                nfence.FeatureId = DXGK_FEATURE_NATIVE_FENCE;
+                nfence.DriverSupportState = a->EnableNativeGpuFence
+                                            ? DXGK_FEATURE_SUPPORT_STABLE
+                                            : DXGK_FEATURE_SUPPORT_ALWAYS_OFF;
+                nfenceSt = dxgk->DxgkCbQueryFeatureSupport(&nfence);
+                a->NativeGpuFenceActive = (a->EnableNativeGpuFence && NT_SUCCESS(nfenceSt) && nfence.Enabled)
+                                          ? TRUE : FALSE;
+            }
 
             QcdxTraceRecord(a, QCT_TRACE_START_DEVICE, 0xFEAu,
                             (a->HwSchedActive ? 1u : 0u) |
@@ -1170,12 +1205,134 @@ static VOID UnloadDriver(VOID) {
     DadaRenderCloseTrace();
 }
 
+static VOID QcdxFeatureInterfaceNoop(PVOID ctx) {
+    (VOID)ctx;
+}
+
+typedef struct {
+    DXGK_FEATURE_ID FeatureId;
+    UINT32 InFlags;
+    UINT16 MinSupportedVersion;
+    UINT16 MaxSupportedVersion;
+    UINT32 OutFlags; /* bit0=SupportedByDriver, bit1=SupportedOnCurrentConfig, bit2=Experimental */
+} QCDX_QUERYFEATURESUPPORT2_ARG;
+
+typedef NTSTATUS (APIENTRY *PFN_QCDX_QUERYFEATURESUPPORT2)(IN_CONST_HANDLE hAdapter,
+                                                           QCDX_QUERYFEATURESUPPORT2_ARG *pArgs);
+
+typedef struct {
+    USHORT Size;
+    USHORT Version;
+    PVOID Context;
+    PINTERFACE_REFERENCE InterfaceReference;
+    PINTERFACE_DEREFERENCE InterfaceDereference;
+    PDXGKDDI_QUERYFEATURESUPPORT QueryFeatureSupport;
+    PDXGKDDI_QUERYFEATUREINTERFACE QueryFeatureInterface;
+    PFN_QCDX_QUERYFEATURESUPPORT2 QueryFeatureSupport2;
+} QCDX_DXGKDDI_FEATURE_INTERFACE_2;
+
+static VOID QcdxFillFeatureSupportCommon(const QCDX_ADAPTER *a, DXGK_FEATURE_ID featureId,
+                                         UINT16 *minVer, UINT16 *maxVer,
+                                         BOOLEAN *supportedByDriver, BOOLEAN *supportedOnCfg) {
+    *minVer = 0u;
+    *maxVer = 0u;
+    *supportedByDriver = FALSE;
+    *supportedOnCfg = FALSE;
+    if (featureId == DXGK_FEATURE_HWSCH) {
+        /* Official qcdxkm8480.sys (0x1402d57e0): Feature[0] min=1, max=1 */
+        *minVer = 1u;
+        *maxVer = 1u;
+        *supportedByDriver = a->EnableWddm32HwSched ? TRUE : FALSE;
+        *supportedOnCfg = a->EnableWddm32HwSched ? TRUE : FALSE;
+    } else if (featureId == DXGK_FEATURE_NATIVE_FENCE) {
+        /* Official qcdxkm8480.sys (0x14072fa18): Feature[37] drv=1, cfg=1; accept v0..v1 */
+        *minVer = 0u;
+        *maxVer = 1u;
+        *supportedByDriver = a->EnableNativeGpuFence ? TRUE : FALSE;
+        *supportedOnCfg = a->EnableNativeGpuFence ? TRUE : FALSE;
+    }
+}
+
+static NTSTATUS APIENTRY QcdxQueryFeatureSupport(IN_CONST_HANDLE hAdapter,
+                                                 INOUT_PDXGKARG_QUERYFEATURESUPPORT pArgs) {
+    QCDX_ADAPTER *a = hAdapter;
+    if (!a || !pArgs) return STATUS_INVALID_PARAMETER;
+
+    UINT16 minVer = 0u, maxVer = 0u;
+    BOOLEAN drv = FALSE, cfg = FALSE;
+    QcdxFillFeatureSupportCommon(a, pArgs->FeatureId, &minVer, &maxVer, &drv, &cfg);
+    pArgs->MinSupportedVersion = minVer;
+    pArgs->MaxSupportedVersion = maxVer;
+    pArgs->SupportedByDriver = drv;
+    pArgs->SupportedOnCurrentConfig = cfg;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY QcdxQueryFeatureSupport2(IN_CONST_HANDLE hAdapter,
+                                                  QCDX_QUERYFEATURESUPPORT2_ARG *pArgs) {
+    QCDX_ADAPTER *a = hAdapter;
+    if (!a || !pArgs) return STATUS_INVALID_PARAMETER;
+
+    UINT16 minVer = 0u, maxVer = 0u;
+    BOOLEAN drv = FALSE, cfg = FALSE;
+    QcdxFillFeatureSupportCommon(a, pArgs->FeatureId, &minVer, &maxVer, &drv, &cfg);
+    pArgs->MinSupportedVersion = minVer;
+    pArgs->MaxSupportedVersion = maxVer;
+    pArgs->OutFlags = (pArgs->OutFlags & ~7u) | (drv ? 1u : 0u) | (cfg ? 2u : 0u);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY QcdxQueryFeatureInterface(IN_CONST_HANDLE hAdapter,
+                                                   INOUT_PDXGKARG_QUERYFEATUREINTERFACE pArgs) {
+    (VOID)hAdapter;
+    (VOID)pArgs;
+    return STATUS_NOT_SUPPORTED;
+}
+
 static NTSTATUS QueryInterface(PVOID context, PQUERY_INTERFACE query) {
-    /* {94BB3993-C6C3-4DA7-8949-A1138232E759} GUID_DEVINTERFACE_DXGK_FEATURE_INTERFACE */
+    QCDX_ADAPTER *a = context;
+    /* {94BB3993-C6C3-4DA7-8949-A1138232E759} GUID_WDDM_INTERFACE_FEATURE */
     static const GUID kDxgkFeatureInterfaceGuid =
         {0x94bb3993u, 0xc6c3u, 0x4da7u, {0x89u, 0x49u, 0xa1u, 0x13u, 0x82u, 0x32u, 0xe7u, 0x59u}};
     if (query && query->InterfaceType &&
         RtlEqualMemory(query->InterfaceType, &kDxgkFeatureInterfaceGuid, sizeof(kDxgkFeatureInterfaceGuid))) {
+        if (!a || !a->EnableNativeGpuFence) {
+            return STATUS_NOT_SUPPORTED;
+        }
+        if (!query->Interface) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        if (query->Version == 2u) {
+            if (query->Size < sizeof(QCDX_DXGKDDI_FEATURE_INTERFACE_2)) {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            QCDX_DXGKDDI_FEATURE_INTERFACE_2 *fi2 = (QCDX_DXGKDDI_FEATURE_INTERFACE_2 *)query->Interface;
+            RtlZeroMemory(fi2, sizeof(*fi2));
+            fi2->Size = sizeof(*fi2);
+            fi2->Version = 2u;
+            fi2->Context = a;
+            fi2->InterfaceReference = QcdxFeatureInterfaceNoop;
+            fi2->InterfaceDereference = QcdxFeatureInterfaceNoop;
+            fi2->QueryFeatureSupport = QcdxQueryFeatureSupport;
+            fi2->QueryFeatureInterface = QcdxQueryFeatureInterface;
+            fi2->QueryFeatureSupport2 = QcdxQueryFeatureSupport2;
+            return STATUS_SUCCESS;
+        }
+        if (query->Version == DXGK_FEATURE_INTERFACE_VERSION_1) {
+            if (query->Size < sizeof(DXGKDDI_FEATURE_INTERFACE)) {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            DXGKDDI_FEATURE_INTERFACE *fi = (DXGKDDI_FEATURE_INTERFACE *)query->Interface;
+            RtlZeroMemory(fi, sizeof(*fi));
+            fi->Size = sizeof(DXGKDDI_FEATURE_INTERFACE);
+            fi->Version = DXGK_FEATURE_INTERFACE_VERSION_1;
+            fi->Context = a;
+            fi->InterfaceReference = QcdxFeatureInterfaceNoop;
+            fi->InterfaceDereference = QcdxFeatureInterfaceNoop;
+            fi->QueryFeatureSupport = QcdxQueryFeatureSupport;
+            fi->QueryFeatureInterface = QcdxQueryFeatureInterface;
+            return STATUS_SUCCESS;
+        }
         return STATUS_NOT_SUPPORTED;
     }
     return QcdxBrightnessInterface(context, query);
@@ -1808,8 +1965,9 @@ static NTSTATUS APIENTRY GetNodeMetadata(HANDLE adapter, UINT node, DXGKARG_GETN
         } kMultiNodeMeta[QCDX_MAX_NODES] = {
             { DXGK_ENGINE_TYPE_3D,               L"Adreno 830 3D",    TRUE  },
             { DXGK_ENGINE_TYPE_OTHER,            L"Paging",           FALSE },
-            { DXGK_ENGINE_TYPE_OTHER,            L"Compute",          TRUE  },
+            { DXGK_ENGINE_TYPE_COPY,             L"Copy",             FALSE },
             { DXGK_ENGINE_TYPE_VIDEO_PROCESSING, L"Video Processing", TRUE  },
+            { DXGK_ENGINE_TYPE_OTHER,            L"Compute",          TRUE  },
         };
         p->EngineType = kMultiNodeMeta[node].Type;
         if (a->HwSchedActive && kMultiNodeMeta[node].SupportsContextSched) {

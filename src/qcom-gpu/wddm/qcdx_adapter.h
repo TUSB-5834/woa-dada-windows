@@ -10,7 +10,7 @@
 
 #define QCDX_TAG 'XDCQ'
 #define QCDX_BASE_NODE_COUNT 2u
-#define QCDX_MAX_NODES 4u
+#define QCDX_MAX_NODES 5u
 #define QCDX_QUEUE_DEPTH 128u
 #define QCDX_MAX_IBS 64u
 #define QCDX_DMA_BYTES 0x4000u
@@ -298,6 +298,9 @@ struct QCDX_ADAPTER {
     KMUTEX DisplayPowerLock;
     volatile LONG FlipPending;
     volatile LONG VsyncEnabled;
+    volatile LONG VsyncInterruptType;
+    volatile LONG64 MpoPresentId[2];
+    volatile LONG MpoPlaneActive[2];
     ULONGLONG ScanoutOffset;
     ULONGLONG ScanoutAddress;
     ULONGLONG PresentedAddress;
@@ -581,6 +584,10 @@ typedef struct {
     BOOLEAN OverlayAlphaBlend;     /* TRUE = premultiplied alpha blend on LM stage 1 */
     BOOLEAN OverlayIsTiled;        /* TRUE = Plane 1 Adreno Macrotile */
     BOOLEAN OverlayIsUbwc;         /* TRUE = Plane 1 UBWC scanout */
+    ULONGLONG PresentId0;          /* MPO3 PresentId for LayerIndex 0 */
+    ULONGLONG PresentId1;          /* MPO3 PresentId for LayerIndex 1 */
+    BOOLEAN HasPresentId0;
+    BOOLEAN HasPresentId1;
 } QCDX_DPU_FLIP;
 
 NTSTATUS QcdxDpuInitialize(QCDX_ADAPTER *adapter);

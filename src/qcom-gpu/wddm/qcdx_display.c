@@ -953,6 +953,9 @@ NTSTATUS APIENTRY QcdxControlInterrupt(HANDLE adapter, const DXGK_INTERRUPT_TYPE
     QCDX_ADAPTER *a = adapter;
     if (QcdxIsCrtcVsyncInterrupt(type)) {
         if (a && a->DisplayActive) {
+            if (enable) {
+                InterlockedExchange(&a->VsyncInterruptType, (LONG)type);
+            }
             InterlockedExchange(&a->VsyncEnabled, enable ? 1 : 0);
             QcdxDpuEnableVsync(a, enable);
             QcdxWakeVsync(a);
@@ -976,6 +979,9 @@ static NTSTATUS APIENTRY ControlInterrupt3(HANDLE adapter, const DXGKARG_CONTROL
     if (!QcdxIsCrtcVsyncInterrupt(p->InterruptType)) return STATUS_NOT_IMPLEMENTED;
     BOOLEAN enable = (p->InterruptState == DXGK_INTERRUPT_ENABLE) ? TRUE : FALSE;
     if (a->DisplayActive) {
+        if (enable) {
+            InterlockedExchange(&a->VsyncInterruptType, (LONG)p->InterruptType);
+        }
         InterlockedExchange(&a->VsyncEnabled, enable ? 1 : 0);
         QcdxDpuEnableVsync(a, enable);
         QcdxWakeVsync(a);
@@ -988,6 +994,33 @@ BOOLEAN QcdxNotifyVsync(PVOID context) {
     QCDX_ADAPTER *a = context;
     DXGKARGCB_NOTIFY_INTERRUPT_DATA notification;
     RtlZeroMemory(&notification, sizeof(notification));
+    LONG vsyncType = InterlockedCompareExchange(&a->VsyncInterruptType, 0, 0);
+    if (vsyncType == (LONG)DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2) {
+        DXGK_MULTIPLANE_OVERLAY_VSYNC_INFO2 planes[2];
+        RtlZeroMemory(planes, sizeof(planes));
+        UINT planeCount = 0u;
+        if (InterlockedCompareExchange(&a->MpoPlaneActive[0], 0, 0) != 0) {
+            planes[planeCount].LayerIndex = 0u;
+            planes[planeCount].PresentId = (ULONGLONG)ReadAcquire64(&a->MpoPresentId[0]);
+            planes[planeCount].Flags.Value = 0u;
+            planeCount++;
+        }
+        if (InterlockedCompareExchange(&a->MpoPlaneActive[1], 0, 0) != 0) {
+            planes[planeCount].LayerIndex = 1u;
+            planes[planeCount].PresentId = (ULONGLONG)ReadAcquire64(&a->MpoPresentId[1]);
+            planes[planeCount].Flags.Value = 0u;
+            planeCount++;
+        }
+        notification.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2;
+        notification.Flags.ValidPhysicalAdapterMask = 1;
+        notification.CrtcVsyncWithMultiPlaneOverlay2.VidPnTargetId = 0u;
+        notification.CrtcVsyncWithMultiPlaneOverlay2.PhysicalAdapterMask = 1u;
+        notification.CrtcVsyncWithMultiPlaneOverlay2.MultiPlaneOverlayVsyncInfoCount = planeCount;
+        notification.CrtcVsyncWithMultiPlaneOverlay2.pMultiPlaneOverlayVsyncInfo = planeCount ? planes : NULL;
+        a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle, &notification);
+        InterlockedExchange(&a->SchedulerDpcPending, 1);
+        return a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
+    }
     notification.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
     notification.Flags.ValidPhysicalAdapterMask = 1;
     notification.CrtcVsync.PhysicalAdapterMask = 1;
@@ -1859,7 +1892,8 @@ static BOOLEAN QcdxExtractOverlayLayout(const QCDX_ADAPTER *a, const QCDX_ALLOCA
     return TRUE;
 }
 
-static NTSTATUS SetVidPnSourceAddressEx(HANDLE adapter, const DXGKARG_SETVIDPNSOURCEADDRESS *p, BOOLEAN isDirectFlip) {
+static NTSTATUS SetVidPnSourceAddressEx(HANDLE adapter, const DXGKARG_SETVIDPNSOURCEADDRESS *p,
+                                        BOOLEAN isDirectFlip, BOOLEAN hasPresentId, ULONGLONG presentId) {
     QCDX_ADAPTER *a = adapter;
     if (!a || !p || p->VidPnSourceId || !a->Framebuffer || !a->Memory.Segment.Cpu) {
         if (a) QcdxTraceRecord(a, 0xF1u, p ? p->VidPnSourceId : 0xDEADu,
@@ -1964,10 +1998,16 @@ static NTSTATUS SetVidPnSourceAddressEx(HANDLE adapter, const DXGKARG_SETVIDPNSO
             flip.IsTiled = isTiled;
             flip.IsUbwc = isUbwc;
             flip.IsDirectFlip = isDirectFlip;
+            flip.HasPresentId0 = hasPresentId;
+            flip.PresentId0 = presentId;
             if (NT_SUCCESS(QcdxDpuQueue(a, &flip))) {
                 a->ScanoutPitch = pitch;
                 if (!a->ScanoutAddress) {
                     a->ScanoutAddress = (ULONGLONG)p->PrimaryAddress.QuadPart;
+                }
+                if (hasPresentId && !InterlockedCompareExchange(&a->MpoPlaneActive[0], 0, 0)) {
+                    InterlockedExchange64(&a->MpoPresentId[0], (LONG64)presentId);
+                    InterlockedExchange(&a->MpoPlaneActive[0], 1);
                 }
                 if (isDirectFlip) {
                     InterlockedIncrement64(&a->DirectFlipCount);
@@ -2004,6 +2044,11 @@ static NTSTATUS SetVidPnSourceAddressEx(HANDLE adapter, const DXGKARG_SETVIDPNSO
     }
     a->ScanoutPitch = pitch;
     a->ScanoutAddress = (ULONGLONG)p->PrimaryAddress.QuadPart;
+    if (hasPresentId) {
+        InterlockedExchange64(&a->MpoPresentId[0], (LONG64)presentId);
+        InterlockedExchange(&a->MpoPlaneActive[0], 1);
+        InterlockedExchange(&a->MpoPlaneActive[1], 0);
+    }
     InterlockedExchange(&a->FlipPending, 1);
     QcdxWakeDisplay(a);
     if (isDirectFlip) {
@@ -2013,7 +2058,7 @@ static NTSTATUS SetVidPnSourceAddressEx(HANDLE adapter, const DXGKARG_SETVIDPNSO
 }
 
 static NTSTATUS APIENTRY SetVidPnSourceAddress(HANDLE adapter, const DXGKARG_SETVIDPNSOURCEADDRESS *p) {
-    return SetVidPnSourceAddressEx(adapter, p, FALSE);
+    return SetVidPnSourceAddressEx(adapter, p, FALSE, FALSE, 0ULL);
 }
 
 static NTSTATUS APIENTRY OverlayAddress(HANDLE adapter, const DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY *p) {
@@ -2047,8 +2092,19 @@ static NTSTATUS APIENTRY OverlayAddress3(HANDLE adapter, DXGKARG_SETVIDPNSOURCEA
     QCDX_ADAPTER *a = adapter;
     if (!a || !p) return STATUS_INVALID_PARAMETER;
     p->OutputFlags.Value = 0;
-    if (p->VidPnSourceId || p->pPostComposition) {
+    if (p->VidPnSourceId) {
+        QcdxTraceRecord(a, 0xF2u, p->VidPnSourceId, p->PlaneCount, 1u, STATUS_INVALID_PARAMETER);
         return STATUS_INVALID_PARAMETER;
+    }
+    if (p->pPostComposition) {
+        const DXGK_MULTIPLANE_OVERLAY_POST_COMPOSITION *pc = p->pPostComposition;
+        if (pc->Flags.Value != 0u ||
+            (pc->Rotation != 0 && pc->Rotation != D3DDDI_ROTATION_IDENTITY) ||
+            pc->SrcRect.left != pc->DstRect.left || pc->SrcRect.top != pc->DstRect.top ||
+            pc->SrcRect.right != pc->DstRect.right || pc->SrcRect.bottom != pc->DstRect.bottom) {
+            QcdxTraceRecord(a, 0xF2u, pc->Flags.Value, (uint32_t)pc->Rotation, 2u, STATUS_INVALID_PARAMETER);
+            return STATUS_INVALID_PARAMETER;
+        }
     }
 
     if (a->EnableLtpoVrr != 0u && p->Duration != 0u) {
@@ -2087,11 +2143,14 @@ static NTSTATUS APIENTRY OverlayAddress3(HANDLE adapter, DXGKARG_SETVIDPNSOURCEA
         addr.hAllocation = primary->hAllocation;
         addr.Flags.FlipImmediate = plane->InputFlags.FlipImmediate;
         addr.Flags.FlipOnNextVSync = plane->InputFlags.FlipOnNextVSync;
-        return SetVidPnSourceAddressEx(adapter, &addr, (a->EnableDirectFlipMpo >= 1u));
+        return SetVidPnSourceAddressEx(adapter, &addr, (a->EnableDirectFlipMpo >= 1u), TRUE, plane->PresentId);
     }
 
     if (p->PlaneCount > 2u ||
         (p->PlaneCount && (!p->ppPlanes || !p->ppPlanes[0] || p->ppPlanes[0]->LayerIndex))) {
+        QcdxTraceRecord(a, 0xF2u, p->PlaneCount,
+                        (p->PlaneCount && p->ppPlanes && p->ppPlanes[0]) ? p->ppPlanes[0]->LayerIndex : 0xFFFFu,
+                        3u, STATUS_INVALID_PARAMETER);
         return STATUS_INVALID_PARAMETER;
     }
     if (!p->PlaneCount) return STATUS_SUCCESS;
@@ -2115,7 +2174,7 @@ static NTSTATUS APIENTRY OverlayAddress3(HANDLE adapter, DXGKARG_SETVIDPNSOURCEA
         addr.hAllocation = primary0->hAllocation;
         addr.Flags.FlipImmediate = plane0->InputFlags.FlipImmediate;
         addr.Flags.FlipOnNextVSync = plane0->InputFlags.FlipOnNextVSync;
-        return SetVidPnSourceAddressEx(adapter, &addr, TRUE);
+        return SetVidPnSourceAddressEx(adapter, &addr, TRUE, TRUE, plane0->PresentId);
     }
 
     DXGK_MULTIPLANE_OVERLAY_PLANE3 *plane1 = p->ppPlanes[1];
@@ -2238,6 +2297,10 @@ static NTSTATUS APIENTRY OverlayAddress3(HANDLE adapter, DXGKARG_SETVIDPNSOURCEA
     flip.OverlayAlphaBlend = (attr1->Blend.Value & 1u) != 0u;
     flip.OverlayIsTiled = tiled1;
     flip.OverlayIsUbwc = ubwc1;
+    flip.HasPresentId0 = TRUE;
+    flip.PresentId0 = plane0->PresentId;
+    flip.HasPresentId1 = TRUE;
+    flip.PresentId1 = plane1->PresentId;
 
     InterlockedExchange64(&a->LastFlipTime, (LONG64)KeQueryInterruptTime());
     if (a->LtpoActive) {

@@ -1244,6 +1244,16 @@ static VOID CompleteTx(QCDX_DPU *d) {
     d->LastCommittedFlip = d->TxFlip;
     InterlockedExchange64((volatile LONG64 *)&d->Adapter->ScanoutAddress, (LONG64)d->TxFlip.WddmAddress);
     InterlockedExchange64((volatile LONG64 *)&d->Adapter->PresentedAddress, (LONG64)d->TxFlip.WddmAddress);
+    if (d->TxFlip.HasPresentId0) {
+        InterlockedExchange64(&d->Adapter->MpoPresentId[0], (LONG64)d->TxFlip.PresentId0);
+        InterlockedExchange(&d->Adapter->MpoPlaneActive[0], 1);
+    }
+    if (d->TxFlip.HasOverlay && d->TxFlip.HasPresentId1) {
+        InterlockedExchange64(&d->Adapter->MpoPresentId[1], (LONG64)d->TxFlip.PresentId1);
+        InterlockedExchange(&d->Adapter->MpoPlaneActive[1], 1);
+    } else if (d->TxFlip.HasPresentId0) {
+        InterlockedExchange(&d->Adapter->MpoPlaneActive[1], 0);
+    }
     InterlockedExchange64(&d->Applied, d->TxSequence);
     if (d->TxFlip.IsDirectFlip) {
         InterlockedIncrement64(&d->DirectFlipCount);
@@ -1382,16 +1392,7 @@ static BOOLEAN AdvanceTransaction(PVOID context) {
 
 static BOOLEAN NotifyVsyncAtIrql(PVOID context) {
     QCDX_DPU *d = context;
-    QCDX_ADAPTER *a = d->Adapter;
-    DXGKARGCB_NOTIFY_INTERRUPT_DATA n;
-    RtlZeroMemory(&n, sizeof(n));
-    n.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
-    n.Flags.ValidPhysicalAdapterMask = 1;
-    n.CrtcVsync.PhysicalAdapterMask = 1;
-    n.CrtcVsync.PhysicalAddress.QuadPart = (LONGLONG)a->ScanoutAddress;
-    a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle, &n);
-    InterlockedExchange(&a->SchedulerDpcPending, 1);
-    return a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
+    return QcdxNotifyVsync(d->Adapter);
 }
 
 static VOID DpuTimerPoll(PEX_TIMER timer, PVOID context) {
@@ -1434,7 +1435,10 @@ static VOID DpuTimerPoll(PEX_TIMER timer, PVOID context) {
         }
         d->LastEdge = now;
         d->Frame = frame;
-        if (d->Vsync && edgeDelta && d->Adapter->ScanoutPitch) {
+        if (d->Vsync && edgeDelta &&
+            (d->Adapter->ScanoutPitch ||
+             InterlockedCompareExchange(&d->Adapter->VsyncInterruptType, 0, 0) ==
+                 (LONG)DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2)) {
             BOOLEAN result = FALSE;
             (VOID)d->Adapter->Dxgk.DxgkCbSynchronizeExecution(
                 d->Adapter->Dxgk.DeviceHandle, NotifyVsyncAtIrql, d, 0, &result);
