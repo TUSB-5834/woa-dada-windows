@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=Display
 ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=12/10/2026,32.0.8750.101
+DriverVer=12/10/2026,32.0.8750.102
 CatalogFile=qcdxkm8750.cat
 PnpLockdown=1
 
@@ -93,6 +93,8 @@ HKR,Parameters,EnableNativeGpuFence,0x00010003,0
 HKR,Parameters,EnableGgpmCounters,0x00010003,0
 ; EnableLtpoVrr: 0=idle/static LTPO, 1=VirtualRefreshRateSupport + dynamic 60/120Hz DRR/VRR
 HKR,Parameters,EnableLtpoVrr,0x00010003,0
+; EnableIrisVpu: 0=off, 1=SM8750 Iris VPU35 on-demand PAS 9 + HFI Gen2 bring-up
+HKR,Parameters,EnableIrisVpu,0x00010003,0
 
 [DestinationDirs]
 DriverFiles=13

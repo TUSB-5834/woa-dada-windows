@@ -1,4 +1,5 @@
 #include "qcdx_adapter.h"
+#include "qcdx_iris_vpu.h"
 
 BOOLEAN QcdxIsEscapeSupported(const QCDX_ADAPTER *a, uint32_t escapeCode) {
     switch (escapeCode) {
@@ -9,6 +10,7 @@ BOOLEAN QcdxIsEscapeSupported(const QCDX_ADAPTER *a, uint32_t escapeCode) {
     case QCT_ESCAPE_DADA_DPU_INFO:
     case QCT_ESCAPE_DADA_THERMAL_INFO:
     case QCT_ESCAPE_DADA_SCHED_STATS:
+    case QCT_ESCAPE_DADA_IRIS_INFO:
     case QCT_ESCAPE_GFX_NULL_0:
     case QCT_ESCAPE_GFX_NULL_1:
     case QCT_ESCAPE_PERFCOUNTER_SELECT:
@@ -139,6 +141,14 @@ static NTSTATUS QcdxHandleMiniportEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size,
         s->cpuBarrierStallCnt = (uint32_t)InterlockedCompareExchange(&a->SchedCpuBarrierStallCnt, 0, 0);
         s->updatePtCnt = (uint32_t)InterlockedCompareExchange(&a->SchedUpdatePtCnt, 0, 0);
         s->updatePtReplaceCnt = (uint32_t)InterlockedCompareExchange(&a->SchedUpdatePtReplaceCnt, 0, 0);
+        hdr->status = 0u;
+        return STATUS_SUCCESS;
+    }
+
+    case QCT_ESCAPE_DADA_IRIS_INFO: {
+        if (size < sizeof(qct_escape_dada_iris_info_t)) return STATUS_SUCCESS;
+        qct_escape_dada_iris_info_t *iris = (qct_escape_dada_iris_info_t *)buf;
+        (VOID)QcdxIrisHandleInfoEscape(a, iris);
         hdr->status = 0u;
         return STATUS_SUCCESS;
     }

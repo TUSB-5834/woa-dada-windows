@@ -1286,6 +1286,45 @@ QCT_STATIC_ASSERT(sizeof(qct_escape_dada_sched_stats_t) == 96u,
                   "qct_escape_dada_sched_stats_t must be 96 bytes");
 QCT_STATIC_ASSERT(offsetof(qct_escape_dada_sched_stats_t, subSameCtx) == 0x40, "sched.subSameCtx");
 
+#define QCT_ESCAPE_DADA_IRIS_INFO           0x0000DD8Bu
+
+typedef struct qct_escape_dada_iris_info {
+    qct_escape_header_t hdr;           /* +0x000: 64 bytes */
+    uint32_t            action;        /* +0x040: IN: 0=query, 1=boot/init, 2=shutdown */
+    uint32_t            enabled;       /* +0x044: EnableIrisVpu reg value */
+    uint32_t            state;         /* +0x048: 0=off, 1=booting, 2=hfi_ready, 3=error */
+    uint32_t            lastStep;      /* +0x04C: bring-up step (0..99) */
+    int32_t             initStatus;    /* +0x050: NTSTATUS */
+    int32_t             scmStatus;     /* +0x054: last SMC x0 */
+    uint64_t            scmResult;     /* +0x058: last SMC x1 */
+    uint32_t            ctrlStatus;    /* +0x060: 0x0AA00000 + 0xA004C */
+    uint32_t            intrStatus;    /* +0x064: 0x0AA00000 + 0xB000C */
+    uint32_t            corePowerSt;   /* +0x068: 0x0AA00000 + 0xB0080 */
+    uint32_t            pllMode;       /* +0x06C: 0x0AAF0000 + 0x00000 */
+    uint32_t            mvs0cGdscr;    /* +0x070: 0x0AAF8034 */
+    uint32_t            mvs0Gdscr;     /* +0x074: 0x0AAF8068 */
+    uint32_t            smmuSlots[2];  /* +0x078: SID 0x1940, 0x1947 slots */
+    uint32_t            smmuReason;    /* +0x080: DSB_* */
+    uint32_t            hfiInitOk;     /* +0x084: 1 if HFI_CMD_INIT returned SUCCESS */
+    uint32_t            hfiMsgCount;   /* +0x088: MSGQ packets received */
+    uint32_t            hfiDbgCount;   /* +0x08C: DBGQ packets received */
+    uint32_t            lastMsgType;   /* +0x090: last MSGQ packet type */
+    uint32_t            lastMsgFlags;  /* +0x094: last MSGQ packet flags */
+    uint64_t            queuePhys;     /* +0x098: physical addr of HFI queue region */
+    uint32_t            fwBytes;       /* +0x0A0: loaded vpu35_4v.mbn bytes */
+    uint32_t            fwPhNum;       /* +0x0A4: ELF phdr count */
+    char                fwVersion[96]; /* +0x0A8: live HFI_PROP_IMAGE_VERSION string */
+    char                sfrText[64];   /* +0x108: SFR failure text if any */
+} qct_escape_dada_iris_info_t;
+
+QCT_STATIC_ASSERT(sizeof(qct_escape_dada_iris_info_t) == 328u,
+                  "qct_escape_dada_iris_info_t must be 328 bytes");
+QCT_STATIC_ASSERT(offsetof(qct_escape_dada_iris_info_t, action) == 0x40, "iris.action");
+QCT_STATIC_ASSERT(offsetof(qct_escape_dada_iris_info_t, scmResult) == 0x58, "iris.scmResult");
+QCT_STATIC_ASSERT(offsetof(qct_escape_dada_iris_info_t, queuePhys) == 0x98, "iris.queuePhys");
+QCT_STATIC_ASSERT(offsetof(qct_escape_dada_iris_info_t, fwVersion) == 0xA8, "iris.fwVersion");
+QCT_STATIC_ASSERT(offsetof(qct_escape_dada_iris_info_t, sfrText) == 0x108, "iris.sfrText");
+
 #ifdef __cplusplus
 }
 #endif

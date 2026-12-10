@@ -1,4 +1,5 @@
 #include "qcdx_adapter.h"
+#include "qcdx_iris_vpu.h"
 #include "../regs.h"
 #include "../../platform/lock.h"
 #include "../../dada-accelerators/gpu-render.h"
@@ -634,6 +635,9 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     ULONG enableGgpmCounters = 0;
     (VOID)QcdxReadServiceDwordParam(L"EnableGgpmCounters", &enableGgpmCounters);
     a->EnableGgpmCounters = (enableGgpmCounters != 0u) ? 1u : 0u;
+    ULONG enableIrisVpu = 0;
+    (VOID)QcdxReadServiceDwordParam(L"EnableIrisVpu", &enableIrisVpu);
+    a->EnableIrisVpu = (enableIrisVpu > 2u) ? 2u : enableIrisVpu;
     a->EnableDirectSubmit = TRUE;
     a->DpuInitStatus = STATUS_NOT_SUPPORTED;
     ULONG kgslRegFix = 0;
@@ -837,6 +841,7 @@ NTSTATUS QcdxStopDeviceInternal(QCDX_ADAPTER *a) {
     if (!a) return STATUS_SUCCESS;
     InterlockedExchange(&QcdxWow64RegRedirectActive, 0);
     StopWorker(a);
+    QcdxIrisShutdown(a);
     GpuStop(&a->Hardware);
     QcdxDisplayStop(a);
     QcdxMemoryStop(a);

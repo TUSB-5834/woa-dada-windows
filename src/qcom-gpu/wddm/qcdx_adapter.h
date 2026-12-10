@@ -248,6 +248,8 @@ struct QCDX_ADAPTER {
     ULONG EnableMultiNode;
     ULONG EnableNativeGpuFence;
     ULONG EnableGgpmCounters;
+    ULONG EnableIrisVpu;
+    PVOID IrisVpu;
     ULONG ActiveNodeCount;
     BOOLEAN NativeGpuFenceActive;
     BOOLEAN GgpmPowerRegionActive;
