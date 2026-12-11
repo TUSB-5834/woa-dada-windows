@@ -530,6 +530,17 @@ static VOID RegisterHardwareInfo(PDEVICE_OBJECT device) {
     ZwClose(key);
 }
 
+static BOOLEAN SyncExecDirql(PVOID host, GPU_DIRQL_ROUTINE routine, PVOID context) {
+    QCDX_ADAPTER *a = (QCDX_ADAPTER *)host;
+    if (!a || !routine) return FALSE;
+    if (a->Dxgk.DxgkCbSynchronizeExecution && a->Dxgk.DeviceHandle) {
+        BOOLEAN result = FALSE;
+        NTSTATUS st = a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, routine, context, 0, &result);
+        return NT_SUCCESS(st) ? result : FALSE;
+    }
+    return routine(context);
+}
+
 static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     DadaRenderRecord(DadaRenderAddDevice, STATUS_PENDING);
     QCDX_ADAPTER *a = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*a), QCDX_TAG);
@@ -538,6 +549,7 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     RegisterHardwareInfo(device);
 
     GpuInitialize(&a->Hardware, Synchronize, a);
+    a->Hardware.SyncExec = SyncExecDirql;
     KeInitializeSpinLock(&a->QueueLock);
     KeInitializeSpinLock(&a->ContextLock);
     KeInitializeSpinLock(&a->VideoAllocLock);
@@ -659,6 +671,21 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     ULONG smmuActlrOr = 0u;
     (VOID)QcdxReadServiceDwordParam(L"SmmuActlrOrMask", &smmuActlrOr);
     a->Hardware.SmmuActlrOrMask = smmuActlrOr;
+    ULONG enableMultiRing = 1u;
+    (VOID)QcdxReadServiceDwordParam(L"EnableMultiRing", &enableMultiRing);
+    a->Hardware.EnableMultiRing = enableMultiRing ? 1u : 0u;
+    ULONG preemptLevel = 1u;
+    (VOID)QcdxReadServiceDwordParam(L"PreemptLevel", &preemptLevel);
+    if (preemptLevel > 2u) preemptLevel = 2u;
+    a->Hardware.PreemptLevel = preemptLevel;
+    ULONG enableIb1ListMarker = 1u;
+    (VOID)QcdxReadServiceDwordParam(L"EnableIb1ListMarker", &enableIb1ListMarker);
+    a->Hardware.EnableIb1ListMarker = enableIb1ListMarker ? 1u : 0u;
+    ULONG preemptTimeoutMs = 2000u;
+    (VOID)QcdxReadServiceDwordParam(L"PreemptTimeoutMs", &preemptTimeoutMs);
+    if (preemptTimeoutMs < 200u) preemptTimeoutMs = 200u;
+    if (preemptTimeoutMs > 10000u) preemptTimeoutMs = 10000u;
+    a->Hardware.PreemptTimeoutMs = preemptTimeoutMs;
     ULONG gopScanoutHz = 60u;
     if (QcdxReadServiceDwordParam(L"GopScanoutHz", &gopScanoutHz)) {
         if (gopScanoutHz < 15u) gopScanoutHz = 15u;
@@ -783,19 +810,21 @@ static VOID StopWorker(QCDX_ADAPTER *a) {
     if (a->Hardware.Online) GpuStop(&a->Hardware);
 
     QcdxRetire(a);
-    while (a->IrqRead != a->IrqWrite) {
-        ULONG slot = a->IrqRead % RTL_NUMBER_OF(a->IrqRecords);
-        if (a->IrqRecords[slot].ExtraFenceCpuVa) {
-            InterlockedExchange64(a->IrqRecords[slot].ExtraFenceCpuVa,
-                                  (LONG64)a->IrqRecords[slot].ExtraFenceValue);
-            a->IrqRecords[slot].ExtraFenceCpuVa = NULL;
+    for (ULONG r = 0u; r < GPU_MAX_RINGS; r++) {
+        while (a->RingIrq[r].Read != a->RingIrq[r].Write) {
+            ULONG slot = a->RingIrq[r].Read % RTL_NUMBER_OF(a->RingIrq[r].Records);
+            if (a->RingIrq[r].Records[slot].ExtraFenceCpuVa) {
+                InterlockedExchange64(a->RingIrq[r].Records[slot].ExtraFenceCpuVa,
+                                      (LONG64)a->RingIrq[r].Records[slot].ExtraFenceValue);
+                a->RingIrq[r].Records[slot].ExtraFenceCpuVa = NULL;
+            }
+            if (a->RingIrq[r].Records[slot].FenceCpuVa) {
+                InterlockedExchange64(a->RingIrq[r].Records[slot].FenceCpuVa,
+                                      (LONG64)a->RingIrq[r].Records[slot].FenceValue);
+                a->RingIrq[r].Records[slot].FenceCpuVa = NULL;
+            }
+            a->RingIrq[r].Read++;
         }
-        if (a->IrqRecords[slot].FenceCpuVa) {
-            InterlockedExchange64(a->IrqRecords[slot].FenceCpuVa,
-                                  (LONG64)a->IrqRecords[slot].FenceValue);
-            a->IrqRecords[slot].FenceCpuVa = NULL;
-        }
-        a->IrqRead++;
     }
     PLIST_ENTRY entry;
     while ((entry = ExInterlockedRemoveHeadList(&a->Pending, &a->QueueLock))) {
@@ -1106,15 +1135,22 @@ static BOOLEAN InterruptRoutine(PVOID context, ULONG message) {
         QcdxTraceRecord(a, QCT_TRACE_GPU_FAULT,
                         preFsr ? preFsr : preRbbm, preFarLo, preFarHi, (NTSTATUS)a->Hardware.Fault);
         KeMemoryBarrier();
-        if (a->IrqRead != a->IrqWrite) {
-            ULONG slot = a->IrqRead % RTL_NUMBER_OF(a->IrqRecords);
-            if (a->IrqRecords[slot].IsHwQueue) {
-                a->FaultHwQueue = a->IrqRecords[slot].HwQueue ? a->IrqRecords[slot].HwQueue->DxgkHandle : NULL;
-                a->FaultHwNode = a->IrqRecords[slot].Node;
-                InterlockedExchange64(&a->FaultHwFence, (LONG64)a->IrqRecords[slot].FenceValue);
-            } else {
-                InterlockedExchange64(&a->FaultFence,
-                                      ((LONG64)a->IrqRecords[slot].Node << 32) | a->IrqRecords[slot].Fence);
+        ULONG curR = (a->Hardware.CurRing < GPU_MAX_RINGS) ? a->Hardware.CurRing : 0u;
+        for (ULONG pass = 0u; pass < GPU_MAX_RINGS; pass++) {
+            ULONG r = (curR + pass) % GPU_MAX_RINGS;
+            if (a->RingIrq[r].Read != a->RingIrq[r].Write) {
+                ULONG slot = a->RingIrq[r].Read % RTL_NUMBER_OF(a->RingIrq[r].Records);
+                if (a->RingIrq[r].Records[slot].IsHwQueue) {
+                    a->FaultHwQueue = a->RingIrq[r].Records[slot].HwQueue
+                                      ? a->RingIrq[r].Records[slot].HwQueue->DxgkHandle : NULL;
+                    a->FaultHwNode = a->RingIrq[r].Records[slot].Node;
+                    InterlockedExchange64(&a->FaultHwFence, (LONG64)a->RingIrq[r].Records[slot].FenceValue);
+                } else {
+                    InterlockedExchange64(&a->FaultFence,
+                                          ((LONG64)a->RingIrq[r].Records[slot].Node << 32) |
+                                          a->RingIrq[r].Records[slot].Fence);
+                }
+                break;
             }
         }
     }
@@ -1535,8 +1571,8 @@ static NTSTATUS QcdxPopulateDbgInfo(QCDX_ADAPTER *a, UINT reason, PVOID buffer, 
             hdr->SmmuFsrNow = GpuRead(m, a->Hardware.CbBase + 0x58);
         }
     }
-    hdr->IrqRead = a->IrqRead;
-    hdr->IrqWrite = a->IrqWrite;
+    hdr->IrqRead = a->RingIrq[0].Read;
+    hdr->IrqWrite = a->RingIrq[0].Write;
     hdr->WorkerFlags = (a->WorkerBusy ? 1u : 0u) |
                        (a->PreemptPending ? 2u : 0u) |
                        (IsListEmpty(&a->Pending) ? 4u : 0u) |
@@ -1829,6 +1865,8 @@ static NTSTATUS APIENTRY CreateContext(HANDLE device, DXGKARG_CREATECONTEXT *p) 
     c->UmdApiType = priv.umdApiType;
     c->EnginePrivate = priv.enginePrivate;
     c->Priority = priv.priority;
+    c->PriorityBand = 1u; /* Default DXGK_SCHEDULING_PRIORITY_BAND_NORMAL until SetContextSchedulingProperties */
+    c->InProcessPriority = 0;
 
     ObReferenceObject(c->Process);
     ExInitializeRundownProtection(&c->Jobs);
@@ -1883,6 +1921,11 @@ static NTSTATUS APIENTRY DestroyContext(HANDLE context) {
 
     ExWaitForRundownProtectionRelease(&c->Jobs);
     KeAcquireSpinLock(&c->Adapter->Hardware.RingLock, &old);
+    for (ULONG r = 0u; r < GPU_MAX_RINGS; r++) {
+        if (c->Adapter->Hardware.Rings[r].LastContextCookie == (ULONGLONG)c) {
+            c->Adapter->Hardware.Rings[r].LastContextValid = FALSE;
+        }
+    }
     if (c->Adapter->Hardware.LastContextCookie == (ULONGLONG)c) {
         c->Adapter->Hardware.LastContextValid = FALSE;
     }
@@ -2009,6 +2052,9 @@ static NTSTATUS APIENTRY PreemptCommand(HANDLE adapter, const DXGKARG_PREEMPTCOM
     InterlockedOr(&a->PreemptPending, 1L << p->NodeOrdinal);
     if (p->NodeOrdinal == QCT_VED_NODE_DECODE || p->NodeOrdinal == QCT_VED_NODE_ENCODE) {
         KeSetEvent(&a->VideoWake, IO_NO_INCREMENT, FALSE);
+    }
+    if (a->Hardware.NrRings > 1u) {
+        GpuPreemptRequestSync(&a->Hardware);
     }
     KeSetEvent(&a->Wake, IO_NO_INCREMENT, FALSE);
     return STATUS_SUCCESS;

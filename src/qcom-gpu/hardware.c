@@ -5,6 +5,11 @@ VOID GpuInitialize(GPU *g,GPU_SYNCHRONIZE synchronize,PVOID host) {
     RtlZeroMemory(g,sizeof(*g));g->Synchronize=synchronize;g->Host=host;
 #ifdef QCDX_KM_8750
     g->EnableFastCtxSwitch=1u;
+    g->EnableMultiRing=1u;
+    g->PreemptLevel=1u;
+    g->PreemptTimeoutMs=2000u;
+    g->NrRings=1u;
+    g->NextRing=GPU_MAX_RINGS;
 #endif
     KeInitializeEvent(&g->Event,SynchronizationEvent,FALSE);KeInitializeSpinLock(&g->RingLock);
     KeInitializeMutex(&g->MappingLock,0);
@@ -61,7 +66,12 @@ BOOLEAN GpuInterrupt(GPU *g,ULONG index) {
     if(index==0) {
         if(g->Stage<6)return FALSE;
         value=Gr(g,REG_A8XX_RBBM_INT_0_STATUS);
-        if(value){Gw(g,REG_A8XX_RBBM_INT_CLEAR_CMD,value);}
+        if(value){
+            Gw(g,REG_A8XX_RBBM_INT_CLEAR_CMD,value);
+#ifdef QCDX_KM_8750
+            if(g->NrRings>1u)GpuPreemptHandleRbbmIntDirql(g,value);
+#endif
+        }
     } else if(index==1) {
         if(g->Stage<4)return FALSE;
         value=Gr(g,REG_A6XX_GMU_GMU2HOST_INTR_INFO)&3;

@@ -10,6 +10,7 @@ BOOLEAN QcdxIsEscapeSupported(const QCDX_ADAPTER *a, uint32_t escapeCode) {
     case QCT_ESCAPE_DADA_DPU_INFO:
     case QCT_ESCAPE_DADA_THERMAL_INFO:
     case QCT_ESCAPE_DADA_SCHED_STATS:
+    case QCT_ESCAPE_DADA_PREEMPT_STATS:
     case QCT_ESCAPE_DADA_IRIS_INFO:
     case QCT_ESCAPE_GFX_NULL_0:
     case QCT_ESCAPE_GFX_NULL_1:
@@ -142,6 +143,38 @@ static NTSTATUS QcdxHandleMiniportEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size,
         s->cpuBarrierStallCnt = (uint32_t)InterlockedCompareExchange(&a->SchedCpuBarrierStallCnt, 0, 0);
         s->updatePtCnt = (uint32_t)InterlockedCompareExchange(&a->SchedUpdatePtCnt, 0, 0);
         s->updatePtReplaceCnt = (uint32_t)InterlockedCompareExchange(&a->SchedUpdatePtReplaceCnt, 0, 0);
+        hdr->status = 0u;
+        return STATUS_SUCCESS;
+    }
+
+    case QCT_ESCAPE_DADA_PREEMPT_STATS: {
+        if (size < sizeof(qct_escape_dada_preempt_stats_t)) return STATUS_SUCCESS;
+        qct_escape_dada_preempt_stats_t *p = (qct_escape_dada_preempt_stats_t *)buf;
+        p->enableMultiRing = a->Hardware.EnableMultiRing;
+        p->nrRings = a->Hardware.NrRings ? a->Hardware.NrRings : 1u;
+        p->preemptLevel = a->Hardware.PreemptLevel;
+        p->curRing = a->Hardware.CurRing;
+        p->preemptState = (uint32_t)InterlockedCompareExchange(&a->Hardware.PreemptState, 0, 0);
+        if (a->Hardware.EnableMultiRing && a->Hardware.PreemptLevel >= 1u) {
+            p->gfxPreemptGranularity = (uint32_t)D3DKMDT_GRAPHICS_PREEMPTION_PRIMITIVE_BOUNDARY;
+            p->computePreemptGranularity = (uint32_t)D3DKMDT_COMPUTE_PREEMPTION_DISPATCH_BOUNDARY;
+        } else {
+            p->gfxPreemptGranularity = (uint32_t)D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
+            p->computePreemptGranularity = (uint32_t)D3DKMDT_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY;
+        }
+        p->preemptTimeoutMs = a->Hardware.PreemptTimeoutMs;
+        for (ULONG r = 0u; r < GPU_MAX_RINGS; r++) {
+            p->ringSubmitCount[r] = (uint64_t)InterlockedCompareExchange64(&a->Hardware.Rings[r].SubmitCount, 0, 0);
+            p->ringCompletedFence[r] = GpuRingCompletedFence(&a->Hardware, r);
+        }
+        p->preemptTriggerCount = (uint64_t)InterlockedCompareExchange64(&a->Hardware.PreemptTriggerCount, 0, 0);
+        p->preemptCompleteCount = (uint64_t)InterlockedCompareExchange64(&a->Hardware.PreemptCompleteCount, 0, 0);
+        p->preemptFaultCount = (uint64_t)InterlockedCompareExchange64(&a->Hardware.PreemptFaultCount, 0, 0);
+        p->preemptTimeoutCount = (uint64_t)InterlockedCompareExchange64(&a->Hardware.PreemptTimeoutCount, 0, 0);
+        p->preemptTotalUs = (uint64_t)InterlockedCompareExchange64(&a->Hardware.PreemptTotal100ns, 0, 0) / 10ULL;
+        p->preemptMaxUs = (uint64_t)InterlockedCompareExchange64(&a->Hardware.PreemptMax100ns, 0, 0) / 10ULL;
+        p->lastPreemptUs = (uint64_t)InterlockedCompareExchange64(&a->Hardware.LastPreempt100ns, 0, 0) / 10ULL;
+        p->reserved = 0ULL;
         hdr->status = 0u;
         return STATUS_SUCCESS;
     }

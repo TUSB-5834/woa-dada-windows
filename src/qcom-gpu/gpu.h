@@ -1,6 +1,7 @@
 #pragma once
 #include <ntifs.h>
 #include "uapi.h"
+#include "preempt-protocol.h"
 
 #define GPU_TAG '083G'
 #define GPU_WINDOW 0xE0000
@@ -12,12 +13,49 @@ typedef struct { GPU_BO Tables; ULONG Used,Bank; } GPU_VM;
 typedef struct { GPU_BO *Buffer; ULONG Offset,Words; } GPU_COMMAND;
 typedef struct { ULONGLONG Address; ULONG Words; } GPU_IB;
 typedef VOID (*GPU_SYNCHRONIZE)(PVOID context);
+typedef BOOLEAN (*GPU_DIRQL_ROUTINE)(PVOID context);
+typedef BOOLEAN (*GPU_SYNC_EXEC)(PVOID host,GPU_DIRQL_ROUTINE routine,PVOID context);
+#ifdef QCDX_KM_8750
+typedef struct {
+    GPU_BO Ring;
+    GPU_BO PreemptRecord;
+    GPU_BO SmmuInfo;
+    volatile LONG WriteIndex;
+    ULONG HwWptr;
+    volatile LONG64 Submitted;
+    BOOLEAN LastContextValid;
+    ULONGLONG LastContextCookie;
+    ULONGLONG LastRoot;
+    volatile LONG64 SubmitCount;
+} GPU_RING;
+#endif
 typedef struct {
     PUCHAR Registers,Gcc,Rsc,Db,Thermal;
     GPU_VM Vm[2];
     GPU_BO Cache,Dummy,Debug,Log,Hfi,Sqe,Aqe,Ring,Memory,Prr;
 #ifdef QCDX_KM_8750
     GPU_BO CtxSave;
+    GPU_BO PreemptPostamble;
+    GPU_BO PwrupReglist;
+    GPU_RING Rings[GPU_MAX_RINGS];
+    GPU_SYNC_EXEC SyncExec;
+    ULONG EnableMultiRing;
+    ULONG PreemptLevel;
+    ULONG EnableIb1ListMarker;
+    ULONG PreemptTimeoutMs;
+    ULONG NrRings;
+    volatile ULONG CurRing;
+    volatile ULONG NextRing;
+    volatile LONG PreemptState;
+    BOOLEAN PostambleEnabled;
+    ULONGLONG PreemptTriggerTime;
+    volatile LONG64 PreemptTriggerCount;
+    volatile LONG64 PreemptCompleteCount;
+    volatile LONG64 PreemptFaultCount;
+    volatile LONG64 PreemptTimeoutCount;
+    volatile LONG64 PreemptTotal100ns;
+    volatile LONG64 PreemptMax100ns;
+    volatile LONG64 LastPreempt100ns;
 #endif
     KEVENT Event;
     GPU_SYNCHRONIZE Synchronize;
@@ -101,7 +139,29 @@ NTSTATUS GpuSubmitBatch(GPU *gpu,const GPU_COMMAND *entries,ULONG count);
 NTSTATUS GpuSubmitContextBatch(GPU *gpu,const GPU_COMMAND *entries,ULONG count,ULONGLONG cookie);
 NTSTATUS GpuSubmitRootBatch(GPU *gpu,const GPU_IB *entries,ULONG count,ULONGLONG root,ULONGLONG cookie);
 #ifdef QCDX_KM_8750
+NTSTATUS GpuSubmitRootBatchRing(GPU *gpu,ULONG ring,const GPU_IB *entries,ULONG count,ULONGLONG root,ULONGLONG cookie,PULONGLONG outFence);
 NTSTATUS GpuRestoreDefaultRoot(GPU *gpu,ULONGLONG targetRoot);
+VOID GpuPreemptHandleRbbmIntDirql(GPU *gpu,ULONG rbbmIntStatus);
+VOID GpuPreemptRequestSync(GPU *gpu);
+VOID GpuPreemptCheckTimeout(GPU *gpu);
+static __forceinline ULONGLONG GpuRingCompletedFence(const GPU *g,ULONG ring) {
+    if(!g || !g->Memory.Cpu || ring>=GPU_MAX_RINGS)return 0ULL;
+    return *(volatile ULONGLONG *)(g->Memory.Cpu+GpuRingFenceOff(ring));
+}
+static __forceinline ULONGLONG GpuRingSubmittedFence(const GPU *g,ULONG ring) {
+    if(!g || ring>=GPU_MAX_RINGS)return 0ULL;
+    if(g->NrRings<=1u)return (ring==0u)?g->Submitted:0ULL;
+    return (ULONGLONG)InterlockedCompareExchange64((volatile LONG64 *)&g->Rings[ring].Submitted,0,0);
+}
+static __forceinline BOOLEAN GpuAllRingsIdle(const GPU *g) {
+    if(!g || !g->Memory.Cpu)return TRUE;
+    ULONG n=(g->NrRings>1u && g->NrRings<=GPU_MAX_RINGS)?g->NrRings:1u;
+    for(ULONG r=0u;r<n;r++) {
+        if(GpuRingCompletedFence(g,r)<GpuRingSubmittedFence(g,r))return FALSE;
+    }
+    if(n>1u && InterlockedCompareExchange((volatile LONG *)&g->PreemptState,0,0)!=GPU_PREEMPT_NONE)return FALSE;
+    return TRUE;
+}
 #endif
 NTSTATUS GpuWait(GPU *gpu,ULONGLONG fence,ULONGLONG timeout);
 VOID GpuSmc(ULONGLONG *registers);

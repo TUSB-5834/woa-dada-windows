@@ -1288,6 +1288,35 @@ QCT_STATIC_ASSERT(sizeof(qct_escape_dada_sched_stats_t) == 96u,
                   "qct_escape_dada_sched_stats_t must be 96 bytes");
 QCT_STATIC_ASSERT(offsetof(qct_escape_dada_sched_stats_t, subSameCtx) == 0x40, "sched.subSameCtx");
 
+#define QCT_ESCAPE_DADA_PREEMPT_STATS       0x0000DD8Cu
+
+typedef struct qct_escape_dada_preempt_stats {
+    qct_escape_header_t hdr;                       /* +0x00: 64 bytes */
+    uint32_t            enableMultiRing;           /* +0x40 */
+    uint32_t            nrRings;                   /* +0x44 */
+    uint32_t            preemptLevel;              /* +0x48 */
+    uint32_t            curRing;                   /* +0x4C */
+    uint32_t            preemptState;              /* +0x50 */
+    uint32_t            gfxPreemptGranularity;     /* +0x54 */
+    uint32_t            computePreemptGranularity; /* +0x58 */
+    uint32_t            preemptTimeoutMs;          /* +0x5C */
+    uint64_t            ringSubmitCount[4];        /* +0x60..+0x7F */
+    uint64_t            ringCompletedFence[4];     /* +0x80..+0x9F */
+    uint64_t            preemptTriggerCount;       /* +0xA0 */
+    uint64_t            preemptCompleteCount;      /* +0xA8 */
+    uint64_t            preemptFaultCount;         /* +0xB0 */
+    uint64_t            preemptTimeoutCount;       /* +0xB8 */
+    uint64_t            preemptTotalUs;            /* +0xC0 */
+    uint64_t            preemptMaxUs;              /* +0xC8 */
+    uint64_t            lastPreemptUs;             /* +0xD0 */
+    uint64_t            reserved;                  /* +0xD8 */
+} qct_escape_dada_preempt_stats_t;
+
+QCT_STATIC_ASSERT(sizeof(qct_escape_dada_preempt_stats_t) == 224u,
+                  "qct_escape_dada_preempt_stats_t must be 224 bytes");
+QCT_STATIC_ASSERT(offsetof(qct_escape_dada_preempt_stats_t, ringSubmitCount) == 0x60, "preempt.ringSubmitCount");
+QCT_STATIC_ASSERT(offsetof(qct_escape_dada_preempt_stats_t, preemptTriggerCount) == 0xA0, "preempt.triggerCount");
+
 #define QCT_ESCAPE_DADA_IRIS_INFO           0x0000DD8Bu
 
 typedef struct qct_escape_dada_iris_info {

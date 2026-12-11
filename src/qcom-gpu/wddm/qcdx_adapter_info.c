@@ -90,8 +90,13 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
         c->SchedulingCaps.NativeGpuFence = a->NativeGpuFenceActive ? 1u : 0u;
         c->GpuEngineTopology.NbAsymetricProcessingNodes = QcdxActiveNodes(a);
         c->WDDMVersion = DXGKDDI_WDDMv3_2;
-        c->PreemptionCaps.GraphicsPreemptionGranularity = D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
-        c->PreemptionCaps.ComputePreemptionGranularity = D3DKMDT_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY;
+        if (a->Hardware.EnableMultiRing && a->Hardware.PreemptLevel >= 1u) {
+            c->PreemptionCaps.GraphicsPreemptionGranularity = D3DKMDT_GRAPHICS_PREEMPTION_PRIMITIVE_BOUNDARY;
+            c->PreemptionCaps.ComputePreemptionGranularity = D3DKMDT_COMPUTE_PREEMPTION_DISPATCH_BOUNDARY;
+        } else {
+            c->PreemptionCaps.GraphicsPreemptionGranularity = D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
+            c->PreemptionCaps.ComputePreemptionGranularity = D3DKMDT_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY;
+        }
         c->SupportNonVGA = TRUE;
         c->SupportPerEngineTDR = TRUE;
         c->SupportDirectFlip = (a->DisplayActive && a->EnableDirectFlipMpo >= 1u) ? TRUE : FALSE;

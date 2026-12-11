@@ -165,6 +165,8 @@ struct QCDX_HWQUEUE {
     EX_RUNDOWN_REF Jobs;
     volatile ULONGLONG LastSubmittedFence;
     volatile ULONGLONG LastCompletedFence;
+    volatile ULONG LastRing;
+    volatile ULONGLONG LastRingFence;
     BOOLEAN Closing;
 };
 
@@ -255,6 +257,7 @@ typedef struct QCDX_JOB {
     ULONGLONG HardwareFence;
     ULONG Fence;
     ULONG Node;
+    ULONG RingId;
     ULONG IrqTicket;
     BOOLEAN HasIrqTicket;
     BOOLEAN Dynamic;
@@ -419,19 +422,21 @@ struct QCDX_ADAPTER {
     volatile LONG TraceHwQueueCount;
     volatile LONG TraceHwQueueSubmitCount;
     struct {
-        ULONGLONG HardwareFence;
-        ULONG Fence;
-        ULONG Node;
-        QCDX_CONTEXT *Context;
-        QCDX_HWQUEUE *HwQueue;
-        BOOLEAN IsHwQueue;
-        volatile LONG64 *FenceCpuVa;
-        ULONGLONG FenceValue;
-        volatile LONG64 *ExtraFenceCpuVa;
-        ULONGLONG ExtraFenceValue;
-    } IrqRecords[512];
-    volatile ULONG IrqRead;
-    volatile ULONG IrqWrite;
+        struct {
+            ULONGLONG HardwareFence;
+            ULONG Fence;
+            ULONG Node;
+            QCDX_CONTEXT *Context;
+            QCDX_HWQUEUE *HwQueue;
+            BOOLEAN IsHwQueue;
+            volatile LONG64 *FenceCpuVa;
+            ULONGLONG FenceValue;
+            volatile LONG64 *ExtraFenceCpuVa;
+            ULONGLONG ExtraFenceValue;
+        } Records[256];
+        volatile ULONG Read;
+        volatile ULONG Write;
+    } RingIrq[GPU_MAX_RINGS];
     volatile LONG WorkerBusy;
     QCDX_JOB Jobs[QCDX_QUEUE_DEPTH];
     volatile LONG Stopping;

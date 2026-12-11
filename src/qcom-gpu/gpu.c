@@ -25,6 +25,195 @@ static NTSTATUS Idle(GPU *g) {
     Flush(g);
     return GpuPoll(g->Registers,REG_A6XX_CP_RB_RPTR*4,8191,g->WriteIndex&8191,1000000);
 }
+#ifdef QCDX_KM_8750
+static __forceinline GPU_BO *RingBo(GPU *g,ULONG ring) {
+    return (ring==0u)?&g->Ring:&g->Rings[ring].Ring;
+}
+static __forceinline VOID EmitRingWord(GPU *g,ULONG ring,PULONG w,ULONG value) {
+    ((PULONG)RingBo(g,ring)->Cpu)[(*w)++ & GPU_RING_MASK]=value;
+}
+static VOID EmitPseudoRegAndAmble(GPU *g,ULONG ring,PULONG w,ULONGLONG root,BOOLEAN updateScratch) {
+    ULONGLONG recVa=g->Rings[ring].PreemptRecord.Address;
+    ULONGLONG smmuScratchVa=recVa+GPU_PREEMPT_SMMU_SCRATCH_OFF;
+    ULONGLONG nonPrivVa=recVa+GPU_PREEMPT_NONPRIV_OFF;
+    ULONGLONG counterVa=recVa+GPU_PREEMPT_COUNTER_OFF;
+    ULONGLONG postVa=g->PreemptPostamble.Address;
+    if(updateScratch && g->Rings[ring].PreemptRecord.Cpu) {
+        PUCHAR sc=g->Rings[ring].PreemptRecord.Cpu+GPU_PREEMPT_SMMU_SCRATCH_OFF;
+        ((PULONG)sc)[0]=GPU_SMMU_INFO_MAGIC;
+        ((PULONG)sc)[1]=0u;
+        ((PULONGLONG)(sc+8))[0]=root?root:g->Vm[0].Tables.Physical;
+        KeMemoryBarrier();
+    }
+    if(postVa) {
+        EmitRingWord(g,ring,w,Packet(CP_THREAD_CONTROL,1u));EmitRingWord(g,ring,w,1u);
+        EmitRingWord(g,ring,w,Packet(CP_SET_AMBLE,3u));
+        EmitRingWord(g,ring,w,(ULONG)postVa);
+        EmitRingWord(g,ring,w,(ULONG)(postVa>>32));
+        EmitRingWord(g,ring,w,(GPU_PREEMPT_POSTAMBLE_DWORDS & 0xFFFFFu)|(GPU_AMBLE_TYPE_KMD<<20));
+    }
+    /* Emit CP_SET_PSEUDO_REG on BOTH (BR+BV) with valid non-zero addresses for all 4 slots,
+     * matching .151 single-ring compatibility with Qualcomm Windows D3D11/D3D12 DIRECT UMDs. */
+    EmitRingWord(g,ring,w,Packet(CP_THREAD_CONTROL,1u));EmitRingWord(g,ring,w,3u);
+    EmitRingWord(g,ring,w,Packet(CP_SET_PSEUDO_REG,12u));
+    EmitRingWord(g,ring,w,0u);EmitRingWord(g,ring,w,(ULONG)smmuScratchVa);EmitRingWord(g,ring,w,(ULONG)(smmuScratchVa>>32)&0x1FFFFu);
+    EmitRingWord(g,ring,w,1u);EmitRingWord(g,ring,w,(ULONG)recVa);EmitRingWord(g,ring,w,(ULONG)(recVa>>32)&0x1FFFFu);
+    EmitRingWord(g,ring,w,3u);EmitRingWord(g,ring,w,(ULONG)nonPrivVa);EmitRingWord(g,ring,w,(ULONG)(nonPrivVa>>32)&0x1FFFFu);
+    EmitRingWord(g,ring,w,4u);EmitRingWord(g,ring,w,(ULONG)counterVa);EmitRingWord(g,ring,w,(ULONG)(counterVa>>32)&0x1FFFFu);
+}
+static VOID EmitYield(GPU *g,ULONG ring,PULONG w) {
+    EmitRingWord(g,ring,w,Packet(CP_CONTEXT_SWITCH_YIELD,4u));
+    EmitRingWord(g,ring,w,0u);
+    EmitRingWord(g,ring,w,0u);
+    EmitRingWord(g,ring,w,1u);
+    EmitRingWord(g,ring,w,0u);
+}
+static BOOLEAN PreemptTriggerDirql(PVOID context) {
+    GPU *g=(GPU *)context;
+    if(!g || !g->Online || g->Fault || g->NrRings<=1u || !g->Memory.Cpu)return TRUE;
+    if(InterlockedCompareExchange(&g->PreemptState,0,0)!=GPU_PREEMPT_NONE)return TRUE;
+    KeMemoryBarrier();
+    ULONGLONG memFence[GPU_MAX_RINGS]={0};
+    ULONGLONG submitted[GPU_MAX_RINGS]={0};
+    ULONG rptr[GPU_MAX_RINGS]={0};
+    ULONG wptr[GPU_MAX_RINGS]={0};
+    ULONG n=g->NrRings;
+    if(n>GPU_MAX_RINGS)n=GPU_MAX_RINGS;
+    for(ULONG r=0u;r<n;r++) {
+        memFence[r]=*(volatile ULONGLONG *)(g->Memory.Cpu+GpuRingFenceOff(r));
+        submitted[r]=(ULONGLONG)InterlockedCompareExchange64(&g->Rings[r].Submitted,0,0);
+        rptr[r]=(*(volatile ULONG *)(g->Memory.Cpu+GpuRingRptrOff(r))) & GPU_RING_MASK;
+        wptr[r]=((ULONG)InterlockedCompareExchange(&g->Rings[r].WriteIndex,0,0)) & GPU_RING_MASK;
+    }
+    ULONG cur=g->CurRing;
+    if(cur>=n)cur=0u;
+    ULONG best=GpuSelectNextRingPure(n,cur,memFence,submitted,rptr,wptr);
+    if(best>=n || best==cur) {
+        if(wptr[cur]!=g->Rings[cur].HwWptr) {
+            KeMemoryBarrier();
+            Gw(g,REG_A6XX_CP_RB_WPTR,wptr[cur]);
+            g->Rings[cur].HwWptr=wptr[cur];
+        }
+        return TRUE;
+    }
+    /* Prepare target ring's SMMU_INFO (live TTBR0 from memstore) and PreemptRecord wptr */
+    ULONGLONG ttbr0=*(volatile ULONGLONG *)(g->Memory.Cpu+GpuRingTtbr0Off(best));
+    if(!ttbr0)ttbr0=g->Vm[0].Tables.Physical;
+    ULONG ctxIdr=*(volatile ULONG *)(g->Memory.Cpu+GpuRingCtxIdrOff(best));
+    GPU_SMMU_INFO *smmu=(GPU_SMMU_INFO *)g->Rings[best].SmmuInfo.Cpu;
+    GPU_PREEMPT_RECORD *rec=(GPU_PREEMPT_RECORD *)g->Rings[best].PreemptRecord.Cpu;
+    if(!smmu || !rec)return TRUE;
+    smmu->Ttbr0=ttbr0;
+    smmu->ContextIdr=ctxIdr;
+    rec->Wptr=wptr[best];
+    g->Rings[best].HwWptr=wptr[best];
+
+    BOOLEAN wantPostamble=(InterlockedCompareExchange(&g->PerfCtrActiveCount,0,0)==0);
+    if(g->PreemptPostamble.Cpu && wantPostamble!=g->PostambleEnabled) {
+        (VOID)GpuBuildPreemptPostamble((GPU_U32 *)g->PreemptPostamble.Cpu,
+                                       GPU_PREEMPT_POSTAMBLE_SIZE/4u,wantPostamble?1:0);
+        g->PostambleEnabled=wantPostamble;
+    }
+    KeMemoryBarrier();
+
+    /* Keep GX powered during preemption, program restore buffers, then trigger 0x08C0 */
+    Gw(g,REG_A8XX_GMU_PWR_COL_PREEMPT_KEEPALIVE,1u);
+    Gw64(g,REG_A8XX_CP_CONTEXT_SWITCH_SMMU_INFO,g->Rings[best].SmmuInfo.Address);
+    Gw64(g,REG_A8XX_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE,g->Rings[best].PreemptRecord.Address);
+    g->NextRing=best;
+    g->PreemptTriggerTime=KeQueryInterruptTime();
+    InterlockedExchange(&g->PreemptState,GPU_PREEMPT_TRIGGERED);
+    InterlockedIncrement64(&g->PreemptTriggerCount);
+
+    ULONG cntl=GpuBuildPreemptCntl(g->PreemptLevel,(g->PreemptLevel>=1u)?1:0,1);
+    KeMemoryBarrier();
+    Gw(g,REG_A8XX_CP_CONTEXT_SWITCH_CNTL,cntl);
+    return TRUE;
+}
+static VOID PreemptIrqDirql(GPU *g) {
+    if(InterlockedCompareExchange(&g->PreemptState,GPU_PREEMPT_TRIGGERED,GPU_PREEMPT_TRIGGERED)!=GPU_PREEMPT_TRIGGERED) {
+        return;
+    }
+    ULONG status=Gr(g,REG_A8XX_CP_CONTEXT_SWITCH_CNTL);
+    if(status & GPU_CTX_SW_CNTL_STOP) {
+        InterlockedIncrement64(&g->PreemptFaultCount);
+        InterlockedExchange(&g->PreemptState,GPU_PREEMPT_FAULTED);
+        Gw(g,REG_A8XX_GMU_PWR_COL_PREEMPT_KEEPALIVE,0u);
+        g->Fault=(ULONG)STATUS_DEVICE_HARDWARE_ERROR;
+        return;
+    }
+    ULONGLONG now=KeQueryInterruptTime();
+    ULONGLONG dt=(now>=g->PreemptTriggerTime)?(now-g->PreemptTriggerTime):0ULL;
+    InterlockedIncrement64(&g->PreemptCompleteCount);
+    InterlockedExchangeAdd64(&g->PreemptTotal100ns,(LONG64)dt);
+    InterlockedExchange64(&g->LastPreempt100ns,(LONG64)dt);
+    LONG64 prevMax=InterlockedCompareExchange64(&g->PreemptMax100ns,0,0);
+    while((LONG64)dt>prevMax) {
+        LONG64 seen=InterlockedCompareExchange64(&g->PreemptMax100ns,(LONG64)dt,prevMax);
+        if(seen==prevMax)break;
+        prevMax=seen;
+    }
+    ULONG next=g->NextRing;
+    if(next<g->NrRings)g->CurRing=next;
+    g->NextRing=GPU_MAX_RINGS;
+
+    ULONG cur=g->CurRing;
+    ULONG curW=((ULONG)InterlockedCompareExchange(&g->Rings[cur].WriteIndex,0,0)) & GPU_RING_MASK;
+    if(curW!=g->Rings[cur].HwWptr) {
+        KeMemoryBarrier();
+        Gw(g,REG_A6XX_CP_RB_WPTR,curW);
+        g->Rings[cur].HwWptr=curW;
+    }
+    InterlockedExchange(&g->PreemptState,GPU_PREEMPT_NONE);
+    Gw(g,REG_A8XX_GMU_PWR_COL_PREEMPT_KEEPALIVE,0u);
+
+    /* Re-evaluate immediately in case higher-priority work arrived or curRing drained */
+    (VOID)PreemptTriggerDirql(g);
+}
+VOID GpuPreemptHandleRbbmIntDirql(GPU *g,ULONG rbbmIntStatus) {
+    if(!g || !g->Online || g->NrRings<=1u)return;
+    if(rbbmIntStatus & A8XX_RBBM_INT_0_CP_SW) {
+        PreemptIrqDirql(g);
+    }
+    if(rbbmIntStatus & A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS) {
+        (VOID)PreemptTriggerDirql(g);
+    }
+}
+VOID GpuPreemptRequestSync(GPU *g) {
+    if(!g || !g->Online || g->Fault || g->NrRings<=1u)return;
+    if(g->SyncExec) {
+        (VOID)g->SyncExec(g->Host,PreemptTriggerDirql,g);
+    } else {
+        (VOID)PreemptTriggerDirql(g);
+    }
+}
+static BOOLEAN PreemptTimeoutDirql(PVOID context) {
+    GPU *g=(GPU *)context;
+    if(!g || !g->Online || g->Fault || g->NrRings<=1u)return TRUE;
+    if(InterlockedCompareExchange(&g->PreemptState,0,0)!=GPU_PREEMPT_TRIGGERED)return TRUE;
+    ULONGLONG limit100ns=(ULONGLONG)(g->PreemptTimeoutMs?g->PreemptTimeoutMs:2000u)*10000ULL;
+    ULONGLONG now=KeQueryInterruptTime();
+    if(now>=g->PreemptTriggerTime && (now-g->PreemptTriggerTime)>=limit100ns) {
+        InterlockedIncrement64(&g->PreemptTimeoutCount);
+        InterlockedExchange(&g->PreemptState,GPU_PREEMPT_FAULTED);
+        Gw(g,REG_A8XX_GMU_PWR_COL_PREEMPT_KEEPALIVE,0u);
+        g->Fault=(ULONG)STATUS_IO_TIMEOUT;
+    }
+    return TRUE;
+}
+VOID GpuPreemptCheckTimeout(GPU *g) {
+    if(!g || !g->Online || g->Fault || g->NrRings<=1u)return;
+    if(InterlockedCompareExchange(&g->PreemptState,0,0)!=GPU_PREEMPT_TRIGGERED)return;
+    ULONGLONG limit100ns=(ULONGLONG)(g->PreemptTimeoutMs?g->PreemptTimeoutMs:2000u)*10000ULL;
+    ULONGLONG now=KeQueryInterruptTime();
+    if(now<g->PreemptTriggerTime || (now-g->PreemptTriggerTime)<limit100ns)return;
+    if(g->SyncExec) {
+        (VOID)g->SyncExec(g->Host,PreemptTimeoutDirql,g);
+    } else {
+        (VOID)PreemptTimeoutDirql(g);
+    }
+}
+#endif
 NTSTATUS GpuWait(GPU *g,ULONGLONG fence,ULONGLONG timeout) {
     if(fence>g->Submitted || timeout>100000000)return STATUS_INVALID_PARAMETER;
     if(!fence)return STATUS_SUCCESS;
@@ -77,12 +266,172 @@ NTSTATUS GpuSubmitContextBatch(GPU *g,const GPU_COMMAND *entries,ULONG count,ULO
     }
     return GpuSubmitRootBatch(g,ibs,count,0,cookie);
 }
+#ifdef QCDX_KM_8750
+static NTSTATUS SubmitRootBatchMultiRing(GPU *g,ULONG ring,const GPU_IB *entries,ULONG count,
+                                         ULONGLONG root,ULONGLONG cookie,PULONGLONG outFence) {
+    if(ring>=g->NrRings || ring>=GPU_MAX_RINGS)return STATUS_INVALID_PARAMETER;
+    KIRQL old;KeAcquireSpinLock(&g->RingLock,&old);
+    GPU_RING *rb=&g->Rings[ring];
+    GPU_BO *rbo=RingBo(g,ring);
+    if(!g->Online || !rbo->Mdl || !rbo->Cpu || !g->Memory.Mdl || !g->Memory.Cpu ||
+       !rb->PreemptRecord.Cpu || !rb->SmmuInfo.Cpu) {
+        KeReleaseSpinLock(&g->RingLock,old);return STATUS_DEVICE_NOT_READY;
+    }
+    ULONG curW=(ULONG)rb->WriteIndex;
+    ULONG read=(*(volatile ULONG *)(g->Memory.Cpu+GpuRingRptrOff(ring))) & GPU_RING_MASK;
+    ULONG space=(read-curW-1u) & GPU_RING_MASK;
+    ULONGLONG defaultRoot=g->Vm[0].Tables.Physical;if(!root)root=defaultRoot;
+    if(!root || (root&4095) || (root>>44)){KeReleaseSpinLock(&g->RingLock,old);return STATUS_INVALID_PARAMETER;}
+    BOOLEAN changed=root!=(rb->LastRoot?rb->LastRoot:defaultRoot);
+    BOOLEAN switched=(!rb->LastContextValid || cookie!=rb->LastContextCookie);
+    ULONGLONG fenceAddr=g->Memory.Address+GpuRingFenceOff(ring);
+    ULONGLONG bvFenceAddr=g->Memory.Address+GpuRingBvFenceOff(ring);
+    ULONGLONG ttbrStoreAddr=g->Memory.Address+GpuRingTtbr0Off(ring);
+    ULONGLONG prevSub=(ULONGLONG)rb->Submitted;
+    GPU_U32 contextWords[GPU_PAGETABLE_PREAMBLE_MAX_WORDS];
+    if(changed)InterlockedIncrement(&g->SubChangedProc);
+    else if(switched)InterlockedIncrement(&g->SubSwitchedSameProc);
+    else InterlockedIncrement(&g->SubSameCtx);
+    ULONG n=changed?GpuBuildPageTablePreambleFull(contextWords,RTL_NUMBER_OF(contextWords),
+                                                  fenceAddr,(ULONG)prevSub,root,
+                                                  g->PerfCtrActiveCount==0,ttbrStoreAddr,(ULONG)cookie):
+        switched?GpuBuildContextPreamble(contextWords,RTL_NUMBER_OF(contextWords),
+                                         g->EnableFastCtxSwitch?0ULL:fenceAddr,
+                                         g->EnableFastCtxSwitch?0u:(ULONG)prevSub):0u;
+    if((changed || switched) && !n){KeReleaseSpinLock(&g->RingLock,old);return STATUS_INVALID_PARAMETER;}
+    if(space<4u*count+420u+n || prevSub>=MAXULONG-1u){KeReleaseSpinLock(&g->RingLock,old);return STATUS_DEVICE_BUSY;}
+
+    ULONG w=curW;
+    EmitRingWord(g,ring,&w,Packet(CP_THREAD_CONTROL,1u));
+    EmitRingWord(g,ring,&w,g->EnableFastCtxSwitch?3u:0x80000003u);
+    EmitRingWord(g,ring,&w,Packet(CP_SET_MARKER,1u));EmitRingWord(g,ring,&w,0x101u);
+    for(ULONG i=0;i<n;i++)EmitRingWord(g,ring,&w,contextWords[i]);
+    if(switched || changed) {
+        static const ULONG kBothZeroRegs[]={
+            0x8100u,
+            0x9805u,0x9806u,0x9807u,0x9808u,0x9809u,0x980Au,
+            0xA000u,
+            0xAB0Au,0xAB0Bu,0xAB0Cu,0xAB0Du,0xAB0Eu,0xAB0Fu,0xAB10u,0xAB11u,
+            0xAB12u,0xAB13u,0xAB14u,0xAB15u,0xAB16u,0xAB17u,0xAB18u,0xAB19u,
+            0xA800u,0xA81Cu,0xA81Du,0xA81Eu,0xA81Fu,0xA820u,0xA824u,0xA825u,
+            0xA834u,0xA835u,0xA836u,0xA837u,0xA838u,0xA83Du,
+            0xA85Cu,0xA85Du,0xA85Eu,0xA85Fu,0xA860u,0xA865u,
+            0xA88Du,0xA88Eu,0xA88Fu,0xA890u,0xA891u,0xA896u,
+        };
+        static const struct { ULONG Reg, Val; } kBothRestorePairs[]={
+            {0xB309u,0x000000ECu},
+            {0xAB00u,0x00000001u},
+            {0xB302u,0u},{0xB303u,0u},
+            {0x980Bu,0u},
+            {0x810Bu,0x00000002u},
+            {0x8204u,0u},
+            {0x820Au,0x00100010u},{0x820Bu,0x00000010u},
+            {0x8231u,0x30000000u},
+            {0x8824u,0u},{0x8825u,0u},{0x8826u,0u},
+            {0x88D8u,0u},{0x88D9u,0u},{0x88DCu,0u},{0x88DDu,0u},
+            {0x8903u,0u},{0x8904u,0u},
+            {0x930Fu,0x00000005u},{0x9B01u,0x00000005u},
+            {0x9B0Cu,0u},{0x9B15u,0xFFFFFFFFu},
+            {0xA009u,0u},{0xA090u,0u},
+            {0xA821u,0u},{0xA839u,0u},{0xA861u,0u},{0xA892u,0u},
+        };
+        static const ULONG kBrZeroRegs[]={
+            0xA980u,0xA983u,0xA984u,0xA985u,0xA986u,0xA987u,
+            0xA9A9u,0xA9AEu,0xA9B7u,0xA9B8u,
+        };
+        static const struct { ULONG Reg, Val; } kBrRestorePairs[]={
+            {0xB180u,0u},{0xB181u,0u},
+            {0xA988u,0u},{0xA99Eu,0u},
+            {0x8800u,0x30000000u},{0x8811u,0x00000040u},{0x8816u,0u},{0x88F1u,0u},
+            {0x90C1u,0u},{0x9B0Du,0u},
+        };
+        rb->LastContextCookie=cookie;rb->LastContextValid=TRUE;
+        EmitRingWord(g,ring,&w,Packet(CP_THREAD_CONTROL,1u));EmitRingWord(g,ring,&w,3u);
+        EmitRingWord(g,ring,&w,Packet(0x43u,3u));EmitRingWord(g,ring,&w,0x00040000u);EmitRingWord(g,ring,&w,0u);EmitRingWord(g,ring,&w,0u);
+        EmitRingWord(g,ring,&w,Packet(0x5Cu,2u*(RTL_NUMBER_OF(kBothZeroRegs)+RTL_NUMBER_OF(kBothRestorePairs))));
+        for(ULONG i=0;i<RTL_NUMBER_OF(kBothZeroRegs);i++){EmitRingWord(g,ring,&w,kBothZeroRegs[i]);EmitRingWord(g,ring,&w,0u);}
+        for(ULONG i=0;i<RTL_NUMBER_OF(kBothRestorePairs);i++){EmitRingWord(g,ring,&w,kBothRestorePairs[i].Reg);EmitRingWord(g,ring,&w,kBothRestorePairs[i].Val);}
+        EmitRingWord(g,ring,&w,Packet(CP_THREAD_CONTROL,1u));EmitRingWord(g,ring,&w,1u);
+        EmitRingWord(g,ring,&w,Packet(0x5Cu,2u*(RTL_NUMBER_OF(kBrZeroRegs)+RTL_NUMBER_OF(kBrRestorePairs))));
+        for(ULONG i=0;i<RTL_NUMBER_OF(kBrZeroRegs);i++){EmitRingWord(g,ring,&w,kBrZeroRegs[i]);EmitRingWord(g,ring,&w,0u);}
+        for(ULONG i=0;i<RTL_NUMBER_OF(kBrRestorePairs);i++){EmitRingWord(g,ring,&w,kBrRestorePairs[i].Reg);EmitRingWord(g,ring,&w,kBrRestorePairs[i].Val);}
+        EmitRingWord(g,ring,&w,Packet(CP_EVENT_WRITE,1u));EmitRingWord(g,ring,&w,0x1Fu);
+    }
+    BOOLEAN ctxSaveDirty=(changed || !rb->LastRoot);
+    rb->LastRoot=root;
+    /* Program KMD postamble (BR) and per-ring pseudo-regs (BOTH BR+BV).
+     * Optional RM6_IB1LIST_START/END markers (0x00D/0x00E) are gated by EnableIb1ListMarker
+     * so we can validate mid-IB1 drawcall/dispatch preemption without breaking D3D11/12 UMDs. */
+    EmitPseudoRegAndAmble(g,ring,&w,root,ctxSaveDirty);
+    BOOLEAN useIb1Marker=(g->EnableIb1ListMarker && g->PreemptLevel>=1u);
+    if(useIb1Marker) {
+        EmitRingWord(g,ring,&w,Packet(CP_THREAD_CONTROL,1u));EmitRingWord(g,ring,&w,3u);
+        EmitRingWord(g,ring,&w,Packet(CP_SET_MARKER,1u));EmitRingWord(g,ring,&w,0x00Du);
+    }
+    for(ULONG i=0;i<count;i++) {
+        const GPU_IB *s=entries+i;
+        EmitRingWord(g,ring,&w,Packet(CP_INDIRECT_BUFFER,3u));
+        EmitRingWord(g,ring,&w,(ULONG)s->Address);
+        EmitRingWord(g,ring,&w,(ULONG)(s->Address>>32));
+        EmitRingWord(g,ring,&w,s->Words);
+    }
+    if(useIb1Marker) {
+        EmitRingWord(g,ring,&w,Packet(CP_THREAD_CONTROL,1u));EmitRingWord(g,ring,&w,3u);
+        EmitRingWord(g,ring,&w,Packet(CP_SET_MARKER,1u));EmitRingWord(g,ring,&w,0x00Eu);
+    }
+    ULONGLONG newFence=prevSub+1ULL;
+    ULONG seq=(ULONG)newFence;
+    EmitRingWord(g,ring,&w,Packet(CP_THREAD_CONTROL,1u));EmitRingWord(g,ring,&w,1u);
+    EmitRingWord(g,ring,&w,Packet(CP_EVENT_WRITE,1u));EmitRingWord(g,ring,&w,0x18u);
+    EmitRingWord(g,ring,&w,Packet(CP_EVENT_WRITE,1u));EmitRingWord(g,ring,&w,0x19u);
+    EmitRingWord(g,ring,&w,Packet(CP_THREAD_CONTROL,1u));EmitRingWord(g,ring,&w,2u);
+    EmitRingWord(g,ring,&w,Packet(CP_EVENT_WRITE,4u));EmitRingWord(g,ring,&w,0x31u|(1u<<27));
+    EmitRingWord(g,ring,&w,(ULONG)bvFenceAddr);EmitRingWord(g,ring,&w,(ULONG)(bvFenceAddr>>32));EmitRingWord(g,ring,&w,seq);
+    EmitRingWord(g,ring,&w,Packet(CP_THREAD_CONTROL,1u));EmitRingWord(g,ring,&w,1u);
+    EmitRingWord(g,ring,&w,Packet(0x14u,4u));EmitRingWord(g,ring,&w,0u);
+    EmitRingWord(g,ring,&w,(ULONG)bvFenceAddr);EmitRingWord(g,ring,&w,(ULONG)(bvFenceAddr>>32));EmitRingWord(g,ring,&w,seq);
+    EmitRingWord(g,ring,&w,Packet(CP_EVENT_WRITE,4u));EmitRingWord(g,ring,&w,0x31u|(1u<<27)|(1u<<31));
+    EmitRingWord(g,ring,&w,(ULONG)fenceAddr);EmitRingWord(g,ring,&w,(ULONG)(fenceAddr>>32));EmitRingWord(g,ring,&w,seq);
+    EmitRingWord(g,ring,&w,Packet(CP_THREAD_CONTROL,1u));EmitRingWord(g,ring,&w,3u);
+    EmitYield(g,ring,&w);
+
+    KeMemoryBarrier();
+    InterlockedExchange(&rb->WriteIndex,(LONG)w);
+    InterlockedExchange64(&rb->Submitted,(LONG64)newFence);
+    InterlockedIncrement64(&rb->SubmitCount);
+    if(ring==0u){g->WriteIndex=w;g->Submitted=newFence;}
+    g->LastSubmitTime=KeQueryInterruptTime();
+    if(outFence)*outFence=newFence;
+    KeReleaseSpinLock(&g->RingLock,old);
+
+    GpuPreemptRequestSync(g);
+    return STATUS_SUCCESS;
+}
+NTSTATUS GpuSubmitRootBatchRing(GPU *g,ULONG ring,const GPU_IB *entries,ULONG count,ULONGLONG root,ULONGLONG cookie,PULONGLONG outFence) {
+    if(g->Fault)return (NTSTATUS)g->Fault;
+    if(!g->Online || !entries || !count || count>GPU_MAX_COMMANDS)return STATUS_INVALID_PARAMETER;
+    for(ULONG i=0;i<count;i++)if(!entries[i].Words || entries[i].Words>0xfffff ||
+        (entries[i].Address&3) || !entries[i].Address || entries[i].Address>=0x8000000000ULL ||
+        (ULONGLONG)entries[i].Words*4>0x8000000000ULL-entries[i].Address)return STATUS_INVALID_PARAMETER;
+    if(g->NrRings>1u) {
+        return SubmitRootBatchMultiRing(g,ring<g->NrRings?ring:0u,entries,count,root,cookie,outFence);
+    }
+    NTSTATUS st=GpuSubmitRootBatch(g,entries,count,root,cookie);
+    if(NT_SUCCESS(st) && outFence)*outFence=g->Submitted;
+    return st;
+}
+#endif
 NTSTATUS GpuSubmitRootBatch(GPU *g,const GPU_IB *entries,ULONG count,ULONGLONG root,ULONGLONG cookie) {
     if(g->Fault)return (NTSTATUS)g->Fault;
     if(!g->Online || !entries || !count || count>GPU_MAX_COMMANDS)return STATUS_INVALID_PARAMETER;
     for(ULONG i=0;i<count;i++)if(!entries[i].Words || entries[i].Words>0xfffff ||
         (entries[i].Address&3) || !entries[i].Address || entries[i].Address>=0x8000000000ULL ||
         (ULONGLONG)entries[i].Words*4>0x8000000000ULL-entries[i].Address)return STATUS_INVALID_PARAMETER;
+#ifdef QCDX_KM_8750
+    if(g->NrRings>1u) {
+        return SubmitRootBatchMultiRing(g,0u,entries,count,root,cookie,NULL);
+    }
+#endif
     KIRQL old;KeAcquireSpinLock(&g->RingLock,&old);
     if(!g->Online || !g->Ring.Mdl || !g->Ring.Cpu || !g->Memory.Mdl || !g->Memory.Cpu){KeReleaseSpinLock(&g->RingLock,old);return STATUS_DEVICE_NOT_READY;}
     ULONG read=Gr(g,REG_A6XX_CP_RB_RPTR)&8191;
@@ -218,8 +567,98 @@ NTSTATUS GpuSubmitRootBatch(GPU *g,const GPU_IB *entries,ULONG count,ULONGLONG r
     Fence(g);KeReleaseSpinLock(&g->RingLock,old);return STATUS_SUCCESS;
 }
 #ifdef QCDX_KM_8750
+static NTSTATUS WaitRingFence(GPU *g,ULONG ring,ULONGLONG fence,ULONGLONG timeout) {
+    if(!fence)return STATUS_SUCCESS;
+    if(!g->Memory.Cpu || ring>=GPU_MAX_RINGS)return STATUS_DEVICE_NOT_READY;
+    ULONGLONG end=KeQueryInterruptTime()+timeout;
+    do {
+        KeMemoryBarrier();
+        if(GpuRingCompletedFence(g,ring)>=fence)return STATUS_SUCCESS;
+        if(g->Fault)return (NTSTATUS)g->Fault;
+        LARGE_INTEGER delay;delay.QuadPart=-1000;
+        KeWaitForSingleObject(&g->Event,Executive,KernelMode,FALSE,&delay);
+    } while(KeQueryInterruptTime()<end);
+    return STATUS_IO_TIMEOUT;
+}
 NTSTATUS GpuRestoreDefaultRoot(GPU *g,ULONGLONG targetRoot) {
     if(!g || g->Fault)return g?(NTSTATUS)g->Fault:STATUS_INVALID_PARAMETER;
+    if(g->NrRings>1u) {
+        ULONGLONG waitFences[GPU_MAX_RINGS]={0};
+        BOOLEAN needSync=FALSE;
+        KIRQL old;KeAcquireSpinLock(&g->RingLock,&old);
+        if(!g->Online || !g->Ring.Mdl || !g->Ring.Cpu || !g->Memory.Mdl || !g->Memory.Cpu) {
+            KeReleaseSpinLock(&g->RingLock,old);return STATUS_SUCCESS;
+        }
+        ULONGLONG defaultRoot=g->Vm[0].Tables.Physical;
+        if(!defaultRoot){KeReleaseSpinLock(&g->RingLock,old);return STATUS_SUCCESS;}
+        ULONG cur=g->CurRing;
+        ULONG n=g->NrRings;if(n>GPU_MAX_RINGS)n=GPU_MAX_RINGS;
+        for(ULONG r=0u;r<n;r++) {
+            GPU_RING *rb=&g->Rings[r];
+            ULONGLONG liveTtbr=*(volatile ULONGLONG *)(g->Memory.Cpu+GpuRingTtbr0Off(r));
+            BOOLEAN matches=(!targetRoot && (rb->LastRoot!=defaultRoot || (liveTtbr && liveTtbr!=defaultRoot))) ||
+                            (targetRoot && (rb->LastRoot==targetRoot || liveTtbr==targetRoot));
+            if(!matches)continue;
+            /* Idle non-current rings are not active in SMMU; resetting memstore TTBR0 avoids unnecessary switches */
+            if(r!=cur && GpuRingCompletedFence(g,r)>=(ULONGLONG)rb->Submitted) {
+                rb->LastRoot=defaultRoot;rb->LastContextValid=FALSE;
+                *(volatile ULONGLONG *)(g->Memory.Cpu+GpuRingTtbr0Off(r))=defaultRoot;
+                *(volatile ULONG *)(g->Memory.Cpu+GpuRingCtxIdrOff(r))=0u;
+                continue;
+            }
+            GPU_U32 restoreWords[GPU_PAGETABLE_PREAMBLE_MAX_WORDS];
+            ULONGLONG fenceAddr=g->Memory.Address+GpuRingFenceOff(r);
+            ULONGLONG bvFenceAddr=g->Memory.Address+GpuRingBvFenceOff(r);
+            ULONGLONG ttbrStoreAddr=g->Memory.Address+GpuRingTtbr0Off(r);
+            ULONGLONG prevSub=(ULONGLONG)rb->Submitted;
+            ULONG nw=GpuBuildPageTablePreambleFull(restoreWords,RTL_NUMBER_OF(restoreWords),
+                                                   fenceAddr,(ULONG)prevSub,defaultRoot,
+                                                   g->PerfCtrActiveCount==0,ttbrStoreAddr,0u);
+            ULONG curW=(ULONG)rb->WriteIndex;
+            ULONG read=(*(volatile ULONG *)(g->Memory.Cpu+GpuRingRptrOff(r))) & GPU_RING_MASK;
+            ULONG space=(read-curW-1u) & GPU_RING_MASK;
+            if(!nw || space<nw+64u || prevSub>=MAXULONG-1u) {
+                KeReleaseSpinLock(&g->RingLock,old);return STATUS_DEVICE_BUSY;
+            }
+            ULONG w=curW;
+            EmitRingWord(g,r,&w,Packet(CP_THREAD_CONTROL,1u));EmitRingWord(g,r,&w,0x80000003u);
+            for(ULONG i=0;i<nw;i++)EmitRingWord(g,r,&w,restoreWords[i]);
+            rb->LastRoot=defaultRoot;rb->LastContextValid=FALSE;
+            ULONGLONG newFence=prevSub+1ULL;
+            ULONG seq=(ULONG)newFence;
+            EmitRingWord(g,r,&w,Packet(CP_THREAD_CONTROL,1u));EmitRingWord(g,r,&w,1u);
+            EmitRingWord(g,r,&w,Packet(CP_EVENT_WRITE,1u));EmitRingWord(g,r,&w,0x18u);
+            EmitRingWord(g,r,&w,Packet(CP_EVENT_WRITE,1u));EmitRingWord(g,r,&w,0x19u);
+            EmitRingWord(g,r,&w,Packet(CP_THREAD_CONTROL,1u));EmitRingWord(g,r,&w,2u);
+            EmitRingWord(g,r,&w,Packet(CP_EVENT_WRITE,4u));EmitRingWord(g,r,&w,0x31u|(1u<<27));
+            EmitRingWord(g,r,&w,(ULONG)bvFenceAddr);EmitRingWord(g,r,&w,(ULONG)(bvFenceAddr>>32));EmitRingWord(g,r,&w,seq);
+            EmitRingWord(g,r,&w,Packet(CP_THREAD_CONTROL,1u));EmitRingWord(g,r,&w,1u);
+            EmitRingWord(g,r,&w,Packet(0x14u,4u));EmitRingWord(g,r,&w,0u);
+            EmitRingWord(g,r,&w,(ULONG)bvFenceAddr);EmitRingWord(g,r,&w,(ULONG)(bvFenceAddr>>32));EmitRingWord(g,r,&w,seq);
+            EmitRingWord(g,r,&w,Packet(CP_EVENT_WRITE,4u));EmitRingWord(g,r,&w,0x31u|(1u<<27)|(1u<<31));
+            EmitRingWord(g,r,&w,(ULONG)fenceAddr);EmitRingWord(g,r,&w,(ULONG)(fenceAddr>>32));EmitRingWord(g,r,&w,seq);
+            EmitRingWord(g,r,&w,Packet(CP_THREAD_CONTROL,1u));EmitRingWord(g,r,&w,3u);
+            EmitYield(g,r,&w);
+            KeMemoryBarrier();
+            InterlockedExchange(&rb->WriteIndex,(LONG)w);
+            InterlockedExchange64(&rb->Submitted,(LONG64)newFence);
+            if(r==0u){g->WriteIndex=w;g->Submitted=newFence;}
+            g->LastSubmitTime=KeQueryInterruptTime();
+            waitFences[r]=newFence;
+            needSync=TRUE;
+        }
+        KeReleaseSpinLock(&g->RingLock,old);
+        if(needSync)GpuPreemptRequestSync(g);
+        if(KeGetCurrentIrql()==PASSIVE_LEVEL) {
+            for(ULONG r=0u;r<n;r++) {
+                if(waitFences[r]) {
+                    NTSTATUS wst=WaitRingFence(g,r,waitFences[r],2500000ULL);
+                    if(!NT_SUCCESS(wst))return wst;
+                }
+            }
+        }
+        return STATUS_SUCCESS;
+    }
     KIRQL old;KeAcquireSpinLock(&g->RingLock,&old);
     if(!g->Online || !g->Ring.Mdl || !g->Ring.Cpu || !g->Memory.Mdl || !g->Memory.Cpu) {
         KeReleaseSpinLock(&g->RingLock,old);return STATUS_SUCCESS;
@@ -271,8 +710,40 @@ static NTSTATUS Buffers(GPU *g) {
     if(NT_SUCCESS(status))status=GpuAllocate(&g->Ring,32768);
     if(NT_SUCCESS(status))status=GpuMap(g,0,&g->Ring,0x40040000);
 #ifdef QCDX_KM_8750
-    if(NT_SUCCESS(status))status=GpuAllocate(&g->CtxSave,0x200000u);
-    if(NT_SUCCESS(status))status=GpuMap(g,0,&g->CtxSave,0x40100000ULL);
+    g->NrRings=1u;
+    if(NT_SUCCESS(status) && g->EnableMultiRing) {
+        NTSTATUS mrStatus=GpuAllocate(&g->PreemptPostamble,GPU_PREEMPT_POSTAMBLE_SIZE);
+        if(NT_SUCCESS(mrStatus))mrStatus=GpuMap(g,0,&g->PreemptPostamble,GPU_PREEMPT_POSTAMBLE_VA);
+        if(NT_SUCCESS(mrStatus))mrStatus=GpuAllocate(&g->PwrupReglist,GPU_PWRUP_REGLIST_SIZE);
+        if(NT_SUCCESS(mrStatus))mrStatus=GpuMap(g,0,&g->PwrupReglist,GPU_PWRUP_REGLIST_VA);
+        for(ULONG r=0u;NT_SUCCESS(mrStatus) && r<GPU_MAX_RINGS;r++) {
+            if(r>0u) {
+                mrStatus=GpuAllocate(&g->Rings[r].Ring,GPU_RING_BYTES);
+                if(NT_SUCCESS(mrStatus))mrStatus=GpuMap(g,0,&g->Rings[r].Ring,GPU_RING_VA_BASE+r*GPU_RING_VA_STRIDE);
+            }
+            if(NT_SUCCESS(mrStatus))mrStatus=GpuAllocate(&g->Rings[r].SmmuInfo,GPU_SMMU_INFO_SIZE);
+            if(NT_SUCCESS(mrStatus))mrStatus=GpuMap(g,0,&g->Rings[r].SmmuInfo,GPU_SMMU_INFO_VA_BASE+r*GPU_SMMU_INFO_VA_STRIDE);
+            if(NT_SUCCESS(mrStatus))mrStatus=GpuAllocate(&g->Rings[r].PreemptRecord,GPU_PREEMPT_RECORD_ALLOC_SIZE);
+            if(NT_SUCCESS(mrStatus))mrStatus=GpuMap(g,0,&g->Rings[r].PreemptRecord,GPU_PREEMPT_RECORD_VA_BASE+r*GPU_PREEMPT_RECORD_VA_STRIDE);
+        }
+        if(NT_SUCCESS(mrStatus)) {
+            g->NrRings=GPU_MAX_RINGS;
+        } else {
+            /* Graceful fallback to single-ring RB0 mode if multi-ring allocation failed */
+            GpuUnmap(g,0,&g->PwrupReglist);GpuFree(&g->PwrupReglist);
+            GpuUnmap(g,0,&g->PreemptPostamble);GpuFree(&g->PreemptPostamble);
+            for(ULONG r=0u;r<GPU_MAX_RINGS;r++) {
+                if(r>0u){GpuUnmap(g,0,&g->Rings[r].Ring);GpuFree(&g->Rings[r].Ring);}
+                GpuUnmap(g,0,&g->Rings[r].SmmuInfo);GpuFree(&g->Rings[r].SmmuInfo);
+                GpuUnmap(g,0,&g->Rings[r].PreemptRecord);GpuFree(&g->Rings[r].PreemptRecord);
+            }
+            g->NrRings=1u;
+        }
+    }
+    if(NT_SUCCESS(status) && g->NrRings<=1u) {
+        status=GpuAllocate(&g->CtxSave,0x200000u);
+        if(NT_SUCCESS(status))status=GpuMap(g,0,&g->CtxSave,0x40100000ULL);
+    }
 #endif
     return status;
 }
@@ -370,6 +841,135 @@ NTSTATUS GpuPerfCounterRead(GPU *g,ULONG regLo,BOOLEAN doFlush,PULONG outLo,PULO
     KeReleaseMutex(&g->PowerLock,FALSE);
     return status;
 }
+static VOID PatchPwrupReglist(GPU *g) {
+    if(!g || g->NrRings<=1u || !g->PwrupReglist.Cpu)return;
+    /* Populate A8xx CP_ME_INIT power-up / preemption register restore list so SQE restores
+     * non-context GMEM/UCHE/SP/TPL1/GRAS/PC/VFD/RB registers after every hardware preemption. */
+    static const ULONG kIfpcPipe0Regs[]={
+        REG_A8XX_RBBM_NC_MODE_CNTL,
+        REG_A8XX_RBBM_SLICE_NC_MODE_CNTL,
+        REG_A8XX_CP_INTERRUPT_STATUS_MASK_GLOBAL,
+        0x0460u, /* RBBM_PERFCTR_CNTL */
+        0x0500u, /* RBBM_SLICE_PERFCTR_CNTL */
+    };
+    static const ULONG kPreemptPipe0Regs[]={
+        REG_A6XX_SP_NC_MODE_CNTL,
+        REG_A7XX_SP_CHICKEN_BITS_1,
+        REG_A7XX_SP_CHICKEN_BITS_2,
+        REG_A7XX_SP_CHICKEN_BITS_3,
+        REG_A6XX_SP_PERFCTR_SHADER_MASK,
+        REG_A6XX_UCHE_MODE_CNTL,
+        REG_A8XX_UCHE_VARB_IDLE_TIMEOUT,
+        REG_A8XX_UCHE_GBIF_GX_CONFIG,
+        0x0E04u, /* UCHE_CACHE_WAYS */
+        REG_A8XX_UCHE_CCHE_MODE_CNTL,
+        REG_A8XX_UCHE_CCHE_CACHE_WAYS,
+        REG_A8XX_UCHE_CCHE_GC_GMEM_RANGE_MIN, REG_A8XX_UCHE_CCHE_GC_GMEM_RANGE_MIN+1u,
+        REG_A8XX_UCHE_CCHE_TRAP_BASE,         REG_A8XX_UCHE_CCHE_TRAP_BASE+1u,
+        REG_A8XX_UCHE_CCHE_WRITE_THRU_BASE,   REG_A8XX_UCHE_CCHE_WRITE_THRU_BASE+1u,
+        REG_A8XX_UCHE_HW_DBG_CNTL,
+        REG_A8XX_UCHE_WRITE_THRU_BASE,        REG_A8XX_UCHE_WRITE_THRU_BASE+1u,
+        REG_A8XX_UCHE_TRAP_BASE,              REG_A8XX_UCHE_TRAP_BASE+1u,
+        REG_A8XX_VSC_KMD_DBG_ECO_CNTL,
+        REG_A7XX_SP_HLSQ_TIMEOUT_THRESHOLD_DP,
+        REG_A8XX_SP_HLSQ_GC_GMEM_RANGE_MIN,   REG_A8XX_SP_HLSQ_GC_GMEM_RANGE_MIN+1u,
+        REG_A6XX_TPL1_NC_MODE_CNTL,
+        REG_A6XX_TPL1_DBG_ECO_CNTL,
+        REG_A6XX_TPL1_DBG_ECO_CNTL1,
+        /* TPL1 bicubic filter weights 0xB606..0xB619 */
+        0xB606u,0xB607u,0xB608u,0xB609u,0xB60Au,
+        0xB60Bu,0xB60Cu,0xB60Du,0xB60Eu,0xB60Fu,
+        0xB610u,0xB611u,0xB612u,0xB613u,0xB614u,
+        0xB615u,0xB616u,0xB617u,0xB618u,0xB619u,
+    };
+    static const ULONG kAllPipes[]={1u,2u,4u,5u,6u,7u};
+    static const ULONG kAllPipeRegs[]={
+        REG_A8XX_CP_APRIV_CNTL_PIPE,
+        REG_A8XX_CP_HW_FAULT_STATUS_MASK_PIPE,
+        REG_A8XX_CP_INTERRUPT_STATUS_MASK_PIPE,
+    };
+    static const ULONG kBrBvPipes[]={1u,2u};
+    static const ULONG kBrBvRegs[]={
+        REG_A8XX_GRAS_NC_MODE_CNTL,
+        REG_A8XX_GRAS_DBG_ECO_CNTL,
+        REG_A8XX_VPC_FLATSHADE_MODE_CNTL,
+        REG_A8XX_PC_CHICKEN_BITS_1,
+        REG_A8XX_PC_CHICKEN_BITS_2,
+        REG_A8XX_PC_CHICKEN_BITS_3,
+        REG_A8XX_PC_CHICKEN_BITS_4,
+        REG_A6XX_PC_AUTO_VERTEX_STRIDE,
+        REG_A8XX_PC_VIS_STREAM_CNTL,
+        REG_A8XX_PC_CONTEXT_SWITCH_STABILIZE_CNTL_1,
+        REG_A8XX_VFD_CB_BV_THRESHOLD,
+        REG_A8XX_VFD_CB_BR_THRESHOLD,
+        REG_A8XX_VFD_CB_BUSY_REQ_CNT,
+        REG_A8XX_VFD_CB_LP_REQ_CNT,
+        REG_A7XX_VFD_DBG_ECO_CNTL,
+    };
+    static const ULONG kBrOnlyRegs[]={
+        REG_A7XX_RB_CCU_CNTL,
+        REG_A7XX_RB_CCU_DBG_ECO_CNTL,
+        REG_A8XX_RB_CCU_NC_MODE_CNTL,
+        REG_A8XX_RB_CMP_NC_MODE_CNTL,
+        REG_A8XX_RB_RESOLVE_PREFETCH_CNTL,
+        REG_A8XX_RB_CMP_DBG_ECO_CNTL,
+        REG_A8XX_RB_GC_GMEM_PROTECT,
+        REG_A6XX_RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE,
+    };
+    RtlZeroMemory(g->PwrupReglist.Cpu,GPU_PWRUP_REGLIST_SIZE);
+    GPU_PWRUP_REGLIST_HDR *hdr=(GPU_PWRUP_REGLIST_HDR *)g->PwrupReglist.Cpu;
+    GPU_U32 *out=(GPU_U32 *)(g->PwrupReglist.Cpu+sizeof(GPU_PWRUP_REGLIST_HDR));
+    ULONG maxWords=(GPU_PWRUP_REGLIST_SIZE-sizeof(GPU_PWRUP_REGLIST_HDR))/4u;
+    ULONG w=0u;
+    ULONG ifpcCnt=0u,preemptCnt=0u,dynCnt=0u;
+
+    Pipe(g,0);
+    for(ULONG i=0u;i<RTL_NUMBER_OF(kIfpcPipe0Regs) && w+2u<=maxWords && ifpcCnt<255u;i++) {
+        out[w++]=kIfpcPipe0Regs[i];
+        out[w++]=Gr(g,kIfpcPipe0Regs[i]);
+        ifpcCnt++;
+    }
+    for(ULONG i=0u;i<RTL_NUMBER_OF(kPreemptPipe0Regs) && w+2u<=maxWords && preemptCnt<255u;i++) {
+        out[w++]=kPreemptPipe0Regs[i];
+        out[w++]=Gr(g,kPreemptPipe0Regs[i]);
+        preemptCnt++;
+    }
+    for(ULONG pi=0u;pi<RTL_NUMBER_OF(kAllPipes);pi++) {
+        ULONG p=kAllPipes[pi];
+        Pipe(g,p);
+        for(ULONG i=0u;i<RTL_NUMBER_OF(kAllPipeRegs) && w+3u<=maxWords;i++) {
+            out[w++]=p<<12;
+            out[w++]=kAllPipeRegs[i];
+            out[w++]=Gr(g,kAllPipeRegs[i]);
+            dynCnt++;
+        }
+    }
+    for(ULONG pi=0u;pi<RTL_NUMBER_OF(kBrBvPipes);pi++) {
+        ULONG p=kBrBvPipes[pi];
+        Pipe(g,p);
+        for(ULONG i=0u;i<RTL_NUMBER_OF(kBrBvRegs) && w+3u<=maxWords;i++) {
+            out[w++]=p<<12;
+            out[w++]=kBrBvRegs[i];
+            out[w++]=Gr(g,kBrBvRegs[i]);
+            dynCnt++;
+        }
+    }
+    Pipe(g,1);
+    for(ULONG i=0u;i<RTL_NUMBER_OF(kBrOnlyRegs) && w+3u<=maxWords;i++) {
+        out[w++]=1u<<12;
+        out[w++]=kBrOnlyRegs[i];
+        out[w++]=Gr(g,kBrOnlyRegs[i]);
+        dynCnt++;
+    }
+    Pipe(g,0);
+    hdr->GpuReq=0u;
+    hdr->CpuReq=0u;
+    hdr->Turn=0u;
+    hdr->IfpcListLen=(unsigned char)ifpcCnt;
+    hdr->PreemptionListLen=(unsigned char)preemptCnt;
+    hdr->DynamicListLen=(unsigned short)dynCnt;
+    KeMemoryBarrier();
+}
 #endif
 static NTSTATUS Core(GPU *g) {
 
@@ -457,16 +1057,62 @@ static NTSTATUS Core(GPU *g) {
 #endif
     Gw64(g,REG_A6XX_CP_RB_BASE,g->Ring.Address);Gw(g,REG_A6XX_CP_RB_CNTL,0x20C);
     Gw64(g,REG_A6XX_CP_RB_RPTR_ADDR,g->Memory.Address+64);Gw64(g,REG_A8XX_CP_RB_RPTR_ADDR_BV,g->Memory.Address+68);
+#ifdef QCDX_KM_8750
+    if(g->NrRings>1u) {
+        /* Linux a8xx_gpu.c:725 + a8xx_preempt_hw_init: enable GMEM save/restore on PIPE_BR & init all 4 ring records */
+        Pipe(g,1);Gw(g,REG_A6XX_RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE,1u);Pipe(g,0);
+        ULONGLONG defaultRoot=g->Vm[0].Tables.Physical;
+        for(ULONG r=0u;r<g->NrRings;r++) {
+            *(volatile ULONGLONG *)(g->Memory.Cpu+GpuRingFenceOff(r))=0ULL;
+            *(volatile ULONGLONG *)(g->Memory.Cpu+GpuRingBvFenceOff(r))=0ULL;
+            *(volatile ULONG *)(g->Memory.Cpu+GpuRingRptrOff(r))=0u;
+            *(volatile ULONG *)(g->Memory.Cpu+GpuRingBvRptrOff(r))=0u;
+            *(volatile ULONGLONG *)(g->Memory.Cpu+GpuRingTtbr0Off(r))=defaultRoot;
+            *(volatile ULONG *)(g->Memory.Cpu+GpuRingCtxIdrOff(r))=0u;
+            GpuPreemptInitRecord((GPU_PREEMPT_RECORD *)g->Rings[r].PreemptRecord.Cpu,
+                                 RingBo(g,r)->Address,
+                                 g->Memory.Address+GpuRingRptrOff(r),
+                                 g->Memory.Address+GpuRingBvRptrOff(r));
+            GpuPreemptInitSmmuInfo((GPU_SMMU_INFO *)g->Rings[r].SmmuInfo.Cpu,defaultRoot);
+            g->Rings[r].WriteIndex=0;
+            g->Rings[r].HwWptr=0u;
+            g->Rings[r].Submitted=0;
+            g->Rings[r].LastRoot=0ULL;
+            g->Rings[r].LastContextValid=FALSE;
+            g->Rings[r].LastContextCookie=0ULL;
+        }
+        (VOID)GpuBuildPreemptPostamble((GPU_U32 *)g->PreemptPostamble.Cpu,
+                                       GPU_PREEMPT_POSTAMBLE_SIZE/4u,1);
+        g->PostambleEnabled=TRUE;
+        KeMemoryBarrier();
+        Gw64(g,REG_A8XX_CP_CONTEXT_SWITCH_SMMU_INFO,0ULL);
+        g->CurRing=0u;g->NextRing=GPU_MAX_RINGS;
+        InterlockedExchange(&g->PreemptState,GPU_PREEMPT_NONE);
+    }
+#endif
     g->WriteIndex=0;Gw(g,REG_A8XX_CP_SQE_CNTL,1);
     Emit(g,Packet(CP_THREAD_CONTROL,1));Emit(g,1u<<27);
+#ifdef QCDX_KM_8750
+    ULONGLONG pwrupVa=(g->NrRings>1u && g->PwrupReglist.Address)?g->PwrupReglist.Address:(g->Memory.Address+256ULL);
+    if(g->NrRings>1u && g->PwrupReglist.Cpu) {
+        RtlZeroMemory(g->PwrupReglist.Cpu,GPU_PWRUP_REGLIST_SIZE);
+        KeMemoryBarrier();
+    }
+    Emit(g,Packet(CP_ME_INIT,7));Emit(g,0x14B);Emit(g,3);Emit(g,0x20000000);Emit(g,2);
+    Emit(g,(ULONG)pwrupVa);Emit(g,(ULONG)(pwrupVa>>32));Emit(g,0x80000000);
+#else
     Emit(g,Packet(CP_ME_INIT,7));Emit(g,0x14B);Emit(g,3);Emit(g,0x20000000);Emit(g,2);
     Emit(g,(ULONG)g->Memory.Address+256);Emit(g,(ULONG)(g->Memory.Address>>32));Emit(g,0x80000000);
+#endif
 
     status=Idle(g);if(!NT_SUCCESS(status))return status;
     Emit(g,Packet(CP_SET_SECURE_MODE,1));Emit(g,0);
 
     status=Idle(g);if(!NT_SUCCESS(status))return status;
     Pipe(g,1);Gw(g,REG_A8XX_RB_GC_GMEM_PROTECT,0x0C000000);Pipe(g,0);
+#ifdef QCDX_KM_8750
+    PatchPwrupReglist(g);
+#endif
     Gw(g,REG_A8XX_RBBM_CGC_0_PC,0x702);
 #ifdef QCDX_KM_8750
     /* Match stock Xiaomi 15 Android gen8_ao_hwcg_regs (msm_kgsl.ko .rodata+0x13200). */
@@ -483,10 +1129,37 @@ static NTSTATUS Core(GPU *g) {
     Emit(g,Packet(CP_MEM_WRITE,3));Emit(g,(ULONG)g->Memory.Address+128);Emit(g,0);Emit(g,0x08308750);
     Fence(g);status=GpuWait(g,g->Submitted,10000000);
     if(NT_SUCCESS(status) && *(volatile ULONG *)(g->Memory.Cpu+128)!=0x08308750)status=STATUS_DEVICE_DATA_ERROR;
+#ifdef QCDX_KM_8750
+    if(NT_SUCCESS(status) && g->NrRings>1u) {
+        /* Linux a8xx_preempt_start (a8xx_gpu.c:473-491): program RB0 pseudo-regs + postamble & yield */
+        ULONG w=g->WriteIndex;
+        EmitRingWord(g,0u,&w,Packet(CP_THREAD_CONTROL,1u));EmitRingWord(g,0u,&w,1u);
+        EmitRingWord(g,0u,&w,Packet(CP_SET_PROTECTED_MODE,1u));EmitRingWord(g,0u,&w,0u);
+        EmitPseudoRegAndAmble(g,0u,&w,g->Vm[0].Tables.Physical,TRUE);
+        EmitYield(g,0u,&w);
+        g->WriteIndex=w;
+        status=Idle(g);
+        if(NT_SUCCESS(status)) {
+            g->Rings[0].WriteIndex=(LONG)g->WriteIndex;
+            g->Rings[0].HwWptr=g->WriteIndex & GPU_RING_MASK;
+            g->Rings[0].Submitted=(LONG64)g->Submitted;
+        }
+    }
+#endif
     return status;
 }
 static NTSTATUS StartLocked(GPU *g) {
-    KIRQL contextIrql;KeAcquireSpinLock(&g->RingLock,&contextIrql);g->LastContextValid=FALSE;g->LastContextCookie=g->LastRoot=0;KeReleaseSpinLock(&g->RingLock,contextIrql);
+    KIRQL contextIrql;KeAcquireSpinLock(&g->RingLock,&contextIrql);
+    g->LastContextValid=FALSE;g->LastContextCookie=g->LastRoot=0;
+#ifdef QCDX_KM_8750
+    for(ULONG r=0u;r<GPU_MAX_RINGS;r++) {
+        g->Rings[r].LastContextValid=FALSE;g->Rings[r].LastContextCookie=0ULL;g->Rings[r].LastRoot=0ULL;
+        g->Rings[r].WriteIndex=0;g->Rings[r].HwWptr=0u;g->Rings[r].Submitted=0;
+    }
+    g->CurRing=0u;g->NextRing=GPU_MAX_RINGS;
+    InterlockedExchange(&g->PreemptState,GPU_PREEMPT_NONE);
+#endif
+    KeReleaseSpinLock(&g->RingLock,contextIrql);
     g->Fault=0;g->Submitted=0;g->Sequence=0;g->GmuResetReleased=FALSE;
     g->LastSubmitTime=g->PendingSince=g->RaisedAt=0;
     g->Stage=1;
@@ -519,6 +1192,13 @@ static VOID StopLocked(GPU *g) {
        completion storage can be freed. Submit rechecks it inside RingLock. */
     KIRQL old;KeAcquireSpinLock(&g->RingLock,&old);g->Online=FALSE;KeReleaseSpinLock(&g->RingLock,old);
     if(g->Powered && g->Stage>=6) {
+#ifdef QCDX_KM_8750
+        if(g->NrRings>1u) {
+            Gw(g,REG_A8XX_GMU_PWR_COL_PREEMPT_KEEPALIVE,0u);
+            InterlockedExchange(&g->PreemptState,GPU_PREEMPT_NONE);
+            g->CurRing=0u;g->NextRing=GPU_MAX_RINGS;
+        }
+#endif
         Gw(g,REG_A8XX_CP_SQE_CNTL,3);Gw(g,REG_A6XX_GMU_HOST2GMU_INTR_SET,0x80000000);
         for(ULONG bit=1;bit<=2;bit++) {
             Gw(g,REG_A6XX_GBIF_HALT,bit);GpuPoll(g->Registers,0x3C46*4,bit,bit,10000);
@@ -530,7 +1210,13 @@ static VOID StopLocked(GPU *g) {
     if(g->Synchronize)g->Synchronize(g->Host);
     if(powered)GpuMmuStop(g);
 #ifdef QCDX_KM_8750
-    GPU_BO *internal[]={&g->Cache,&g->Dummy,&g->Debug,&g->Log,&g->Hfi,&g->Sqe,&g->Aqe,&g->Ring,&g->Memory,&g->CtxSave};
+    g->NrRings=1u;
+    GPU_BO *internal[]={&g->Cache,&g->Dummy,&g->Debug,&g->Log,&g->Hfi,&g->Sqe,&g->Aqe,&g->Ring,&g->Memory,&g->CtxSave,&g->PreemptPostamble,&g->PwrupReglist};
+    for(ULONG r=0u;r<GPU_MAX_RINGS;r++) {
+        if(r>0u)GpuFree(&g->Rings[r].Ring);
+        GpuFree(&g->Rings[r].SmmuInfo);
+        GpuFree(&g->Rings[r].PreemptRecord);
+    }
 #else
     GPU_BO *internal[]={&g->Cache,&g->Dummy,&g->Debug,&g->Log,&g->Hfi,&g->Sqe,&g->Aqe,&g->Ring,&g->Memory};
 #endif
