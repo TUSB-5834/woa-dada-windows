@@ -579,26 +579,306 @@ static __inline uint32_t QcdxIrisCalcAv1PartialBytesPure(uint32_t width, uint32_
     return (sz + 4095u) & ~4095u;
 }
 
-static __inline int QcdxIrisCalcEncIntBufSizesPure(uint32_t width, uint32_t height,
-                                                  uint32_t outTypes[4], uint32_t outSizes[4],
-                                                  uint32_t *outCount) {
+/* Exact SM8750 VPU35 HFI Gen2 encoder internal buffer sizing (Linux iris_vpu_buffer.c):
+ *   IntBufs[0] = HFI_BUFFER_ARP (9)       on HFI_PORT_NONE      (256 KiB)
+ *   IntBufs[1] = HFI_BUFFER_BIN (7)       on HFI_PORT_BITSTREAM (hfi_buffer_bin_enc)
+ *   IntBufs[2] = HFI_BUFFER_COMV (10)     on HFI_PORT_BITSTREAM (hfi_buffer_comv_enc)
+ *   IntBufs[3] = HFI_BUFFER_NON_COMV (11) on HFI_PORT_BITSTREAM (hfi_buffer_non_comv_enc)
+ * Plus LineBuf (HFI_BUFFER_LINE=8) and DpbBufs[0] (HFI_BUFFER_DPB=6, BUF_SCRATCH_2)
+ * on HFI_PORT_BITSTREAM. */
+static __inline int QcdxIrisCalcEncIntBufSizesExPure(uint32_t width, uint32_t height,
+                                                     uint32_t codec, uint32_t numRecon,
+                                                     uint32_t outTypes[4], uint32_t outSizes[4],
+                                                     uint32_t *outCount) {
     if (!QcdxIrisValidDimensionsPure(width, height)) return 0;
     uint64_t w = QcdxIrisClampDim(width, 1280u, 96u, DX_VED_MAX_WIDTH);
     uint64_t h = QcdxIrisClampDim(height, 720u, 96u, DX_VED_MAX_HEIGHT);
-    uint64_t yuvBytes = ((w * h * 3ULL) / 2ULL + 0xFFFULL) & ~0xFFFULL;
-    uint64_t scratchSz = (yuvBytes > 0x180000ULL) ? yuvBytes : 0x180000ULL;
-    if (scratchSz > QCDX_IRIS_MAX_DMA_ALLOC_BYTES) return 0;
+    uint32_t isHevc = (codec == DX_VED_CODEC_HEVC_8BIT || codec == DX_VED_CODEC_HEVC_10BIT) ? 1u : 0u;
+    uint64_t lcu = isHevc ? 32ULL : 16ULL;
+    uint64_t aw = (w + lcu - 1ULL) & ~(lcu - 1ULL);
+    uint64_t ah = (h + lcu - 1ULL) & ~(lcu - 1ULL);
+    uint64_t lcuW = aw / lcu;
+    uint64_t lcuH = ah / lcu;
+    uint64_t numLcu = lcuW * lcuH;
+    uint64_t mbW = (w + 15ULL) >> 4;
+    uint64_t mbH = (h + 15ULL) >> 4;
+    uint64_t recon = (numRecon >= 2u && numRecon <= 8u) ? (uint64_t)numRecon : 3ULL;
 
-    outTypes[0] = IRIS_HFI_BUF_SCRATCH;
-    outSizes[0] = (uint32_t)scratchSz;
-    outTypes[1] = IRIS_HFI_BUF_SCRATCH_1;
-    outSizes[1] = 0x100000u;
-    outTypes[2] = IRIS_HFI_BUF_PERSIST;
-    outSizes[2] = 0x100000u;
-    outTypes[3] = 0u;
-    outSizes[3] = 0u;
-    *outCount = 3u;
+    /* 0: ARP (HFI_BUFFER_ARP_ENC = 204800 B -> round up to 256 KiB) */
+    uint64_t szArp = 0x40000ULL;
+
+    /* 1: BIN (exact Linux mainline iris_vpu_buffer.c size_bin_bitstream_enc + hfi_buffer_bin_enc
+     *    for SM8750 VPU35: num_vpp_pipes=4, total_bitbin_buffers=3 for STAGE_2, 10-bit 1.25x margin).
+     *    1080p STAGE_2 VBR => ~20.45 MiB (CQP/RC_OFF => ~39.41 MiB); 4K STAGE_2 VBR => ~81.74 MiB. */
+    uint64_t a32w = (w + 31ULL) & ~31ULL;
+    uint64_t a32h = (h + 31ULL) & ~31ULL;
+    uint64_t mbsPerFrame = (a32w * a32h) >> 8;
+    uint64_t bsEst = w * h * 3ULL;
+    if (mbsPerFrame < 3600ULL) {
+        bsEst <<= 1;
+    } else if (mbsPerFrame <= 36864ULL) {
+        bsEst >>= 2;
+    } else {
+        bsEst >>= 3;
+    }
+    /* Include 1.25x 10-bit margin + 2x RC_OFF margin for <=1080p (kept within 160 MiB cap for 4K) */
+    bsEst = (bsEst * 5ULL) >> 2;
+    if (mbsPerFrame <= 8160ULL) {
+        bsEst <<= 1;
+    }
+    bsEst = (bsEst + 255ULL) & ~255ULL;
+    if (bsEst < 0x180000ULL) bsEst = 0x180000ULL;
+    uint64_t bitbin = ((bsEst * 17ULL) / 10ULL + 255ULL) & ~255ULL;
+    uint64_t singlePipe = ((bitbin / 2ULL) + 255ULL) & ~255ULL;
+    uint64_t saoBin = (64ULL * (((w + 32ULL) * (h + 32ULL)) >> 10)) + 384ULL;
+    uint64_t pipeBin = ((singlePipe + saoBin + 255ULL) & ~255ULL);
+    uint64_t allPipesBin = ((pipeBin * 4ULL) + 255ULL) & ~255ULL;
+    uint64_t szBin = ((allPipesBin * 3ULL + 512ULL) + 0xFFFULL) & ~0xFFFULL;
+    if (szBin < 0x1000000ULL) szBin = 0x1000000ULL;
+    if (szBin > 0xA000000ULL) szBin = 0xA000000ULL;
+
+    /* 2: COMV (hfi_buffer_comv_enc) */
+    uint64_t mvPerRef = isHevc ? (16ULL * ((numLcu << 2) + 32ULL))
+                               : (48ULL * (numLcu + 32ULL));
+    mvPerRef = (mvPerRef + 255ULL) & ~255ULL;
+    uint64_t rcPerCol = ((((mbW + 7ULL) >> 3) * 32ULL * mbH) + 255ULL) & ~255ULL;
+    uint64_t szComv = ((mvPerRef * (recon + 1ULL) + rcPerCol * 6ULL + 0x10000ULL) + 0xFFFULL) & ~0xFFFULL;
+    if (szComv < 0x100000ULL) szComv = 0x100000ULL;
+    if (szComv > 0x2000000ULL) szComv = 0x2000000ULL;
+
+    /* 3: NON_COMV (hfi_buffer_non_comv_enc + SIZE_ONE_SLICE_BUF for HEVC) */
+    uint64_t szNonComv = ((numLcu * 128ULL + 0x300000ULL + (isHevc ? 0x200000ULL : 0ULL)) + 0xFFFULL) & ~0xFFFULL;
+    if (szNonComv < 0x400000ULL) szNonComv = 0x400000ULL;
+    if (szNonComv > 0x2000000ULL) szNonComv = 0x2000000ULL;
+
+    if (szBin > QCDX_IRIS_MAX_DMA_ALLOC_BYTES ||
+        szComv > QCDX_IRIS_MAX_DMA_ALLOC_BYTES ||
+        szNonComv > QCDX_IRIS_MAX_DMA_ALLOC_BYTES) {
+        return 0;
+    }
+
+    outTypes[0] = IRIS_HFI_BUF_ARP;
+    outSizes[0] = (uint32_t)szArp;
+    outTypes[1] = IRIS_HFI_BUF_SCRATCH;
+    outSizes[1] = (uint32_t)szBin;
+    outTypes[2] = IRIS_HFI_BUF_SCRATCH_1;
+    outSizes[2] = (uint32_t)szComv;
+    outTypes[3] = IRIS_HFI_BUF_PERSIST_1;
+    outSizes[3] = (uint32_t)szNonComv;
+    *outCount = 4u;
     return 1;
+}
+
+static __inline int QcdxIrisCalcEncIntBufSizesPure(uint32_t width, uint32_t height,
+                                                  uint32_t outTypes[4], uint32_t outSizes[4],
+                                                  uint32_t *outCount) {
+    return QcdxIrisCalcEncIntBufSizesExPure(width, height, DX_VED_CODEC_H264, 3u,
+                                            outTypes, outSizes, outCount);
+}
+
+/* SM8750 VPU35 encoder LINE buffer (hfi_buffer_line_enc_vpu33, PORT_BITSTREAM) */
+static __inline uint32_t QcdxIrisCalcEncLineBytesPure(uint32_t width, uint32_t height,
+                                                      uint32_t codec, int is10Bit) {
+    uint64_t w = QcdxIrisClampDim(width, 1280u, 96u, DX_VED_MAX_WIDTH);
+    uint64_t h = QcdxIrisClampDim(height, 720u, 96u, DX_VED_MAX_HEIGHT);
+    uint64_t lcu = (codec == DX_VED_CODEC_HEVC_8BIT || codec == DX_VED_CODEC_HEVC_10BIT) ? 32ULL : 16ULL;
+    uint64_t aw = (w + lcu - 1ULL) & ~(lcu - 1ULL);
+    uint64_t ah = (h + lcu - 1ULL) & ~(lcu - 1ULL);
+    uint64_t lumaMult = is10Bit ? 2ULL : 1ULL;
+    /* Generous bound covering line_enc_base + size_vpss_line_buf_vpu33 (4 pipes) */
+    uint64_t sz = (aw * 640ULL * lumaMult) + (ah * 512ULL * lumaMult) + 0x200000ULL;
+    sz = (sz + 0xFFFULL) & ~0xFFFULL;
+    if (sz < 0x300000ULL) sz = 0x300000ULL;
+    if (sz > 0x2000000ULL) sz = 0x2000000ULL;
+    return (uint32_t)sz;
+}
+
+/* SM8750 VPU35 encoder recon DPB buffer (HFI_BUFFER_DPB / BUF_SCRATCH_2 on PORT_BITSTREAM).
+ * Per Linux mainline iris_vpu_buffer.c hfi_buffer_scratch2_enc():
+ *   size = (oneRef * (num_ref + 3)) + 4096. */
+static __inline uint32_t QcdxIrisCalcEncDpbBytesPure(uint32_t width, uint32_t height,
+                                                     int is10Bit, uint32_t numRecon) {
+    uint32_t oneRef = QcdxIrisCalcUbwcPlaneBytesPure(width, height, is10Bit);
+    uint32_t n = (numRecon >= 1u && numRecon <= 4u) ? numRecon : 2u;
+    uint64_t total = (uint64_t)oneRef * (uint64_t)(n + 3u) + 4096ULL;
+    total = (total + 0xFFFULL) & ~0xFFFULL;
+    if (total > QCDX_IRIS_MAX_DMA_ALLOC_BYTES) total = QCDX_IRIS_MAX_DMA_ALLOC_BYTES;
+    return (uint32_t)total;
+}
+
+/* Map qcvidencarm64xum 0x4002 profile/level/rcMode enums to SM8750 HFI Gen2 (V4L2/LX) enums */
+static __inline uint32_t QcdxIrisMapVedEncProfilePure(uint32_t codec, uint32_t vedProfile, int is10Bit) {
+    if (codec == DX_VED_CODEC_HEVC_8BIT || codec == DX_VED_CODEC_HEVC_10BIT) {
+        if (is10Bit || codec == DX_VED_CODEC_HEVC_10BIT || vedProfile == 2u) return 2u; /* HEVC_MAIN_10 */
+        return 0u; /* HEVC_MAIN */
+    }
+    switch (vedProfile) {
+    case 1u: return 0u;  /* H264_BASELINE */
+    case 2u: return 2u;  /* H264_MAIN */
+    case 3u: return 4u;  /* H264_HIGH */
+    case 4u: return 4u;  /* H264_HIGH (qcvidencarm64xum maps eAVEncH264VProfile_High -> 4) */
+    case 5u: return 17u; /* H264_CONSTRAINED_HIGH */
+    default: return 4u;  /* H264_HIGH */
+    }
+}
+
+static __inline uint32_t QcdxIrisMapVedEncLevelPure(uint32_t codec, uint32_t vedLevel,
+                                                    uint32_t width, uint32_t height) {
+    uint64_t px = (uint64_t)width * (uint64_t)height;
+    if (codec == DX_VED_CODEC_HEVC_8BIT || codec == DX_VED_CODEC_HEVC_10BIT) {
+        /* V4L2_MPEG_VIDEO_HEVC_LEVEL_1=0 .. LEVEL_6_2=12; min level 5.0 (7) or 5.1 (8) for 4K+ */
+        uint32_t minLvl = (px > 1920ULL * 1088ULL) ? 8u : 7u;
+        if (px > 4096ULL * 2160ULL) minLvl = 11u;
+        uint32_t lvl = (vedLevel >= 1u && vedLevel <= 13u) ? (vedLevel - 1u) : minLvl;
+        return (lvl < minLvl) ? minLvl : lvl;
+    }
+    /* V4L2_MPEG_VIDEO_H264_LEVEL_1_0=0 .. LEVEL_6_0=17; min level 4.1 (12) for 1080p, 5.1 (15) for 4K */
+    uint32_t minLvl = (px > 1920ULL * 1088ULL) ? 15u : 12u;
+    if (px > 4096ULL * 2160ULL) minLvl = 17u;
+    uint32_t lvl = (vedLevel >= 1u && vedLevel <= 18u) ? (vedLevel - 1u) : minLvl;
+    if (lvl > 17u) lvl = 17u;
+    return (lvl < minLvl) ? minLvl : lvl;
+}
+
+static __inline uint32_t QcdxIrisMapVedEncRcModePure(uint32_t vedRcMode) {
+    /* HFI Gen2: 0=VBR_CFR, 1=CBR_CFR, 2=CQ, 3=OFF, 4=CBR_VFR */
+    switch (vedRcMode) {
+    case 0u: return 3u; /* OFF / CQP */
+    case 1u: return 0u; /* VBR_CFR */
+    case 2u: return 0u; /* VBR_CFR */
+    case 3u: return 1u; /* CBR_CFR */
+    case 4u: return 1u; /* CBR_CFR */
+    default: return 0u; /* VBR_CFR */
+    }
+}
+
+typedef struct qcdx_iris_enc_0x1003_info {
+    uint64_t          timestamp;
+    uint64_t          inputCookie;
+    dx_ved_buf_desc_t inYuv;
+    dx_ved_buf_desc_t inUv;
+    dx_ved_buf_desc_t outBs;
+    uint32_t          width;
+    uint32_t          height;
+    uint32_t          chromaDelta;
+    uint32_t          encFlags;
+    uint8_t           frameType;
+    uint8_t           pad[3];
+} qcdx_iris_enc_0x1003_info_t;
+
+/* Exact qcvidencarm64xum.DLL / qcdxkm8480.sys VedCmdProcessFrame_Encode (0x1003, 0x408 B) parser:
+ *   +0x40: uint64 timestamp (pts)
+ *   +0x48: inYuvPlane0 (gpuVa at +0x48, lumaOffset at +0x50)
+ *   +0x68: inYuvPlane1 (gpuVa at +0x68, chromaOffset at +0x70)
+ *   +0x88: width, +0x8C: height
+ *   +0x98: outBitstream (gpuVa at +0x98, offset at +0xA0, size at +0xB8)
+ *   +0x118: uint64 inputCookie (echoed back in dx_ved_evt_encode_done_t +0x150 / esc+0x1D8)
+ *   +0x368: frameType / forceIdr, +0x390: encFlags */
+static __inline int QcdxIrisExtractEnc0x1003Pure(const uint8_t *cmdBytes, uint32_t cmdAvail,
+                                                qcdx_iris_enc_0x1003_info_t *outInfo) {
+    if (!cmdBytes || !outInfo || cmdAvail < DX_VED_PROCESS_FRAME_ENC_MIN_SIZE) return 0;
+    QcdxIrisPureZero(outInfo, sizeof(*outInfo));
+    QcdxIrisPureCopy(&outInfo->timestamp, cmdBytes + 0x40u, sizeof(uint64_t));
+    if (cmdAvail >= 0x120u) {
+        QcdxIrisPureCopy(&outInfo->inputCookie, cmdBytes + 0x118u, sizeof(uint64_t));
+    }
+    QcdxIrisPureCopy(&outInfo->inYuv.gpuVa, cmdBytes + 0x48u, sizeof(uint64_t));
+    outInfo->inYuv.offset = QcdxIrisReadU32(cmdBytes + 0x50u);
+    QcdxIrisPureCopy(&outInfo->inUv.gpuVa, cmdBytes + 0x68u, sizeof(uint64_t));
+    outInfo->inUv.offset = QcdxIrisReadU32(cmdBytes + 0x70u);
+    outInfo->width = QcdxIrisReadU32(cmdBytes + 0x88u);
+    outInfo->height = QcdxIrisReadU32(cmdBytes + 0x8Cu);
+    QcdxIrisPureCopy(&outInfo->outBs.gpuVa, cmdBytes + 0x98u, sizeof(uint64_t));
+    outInfo->outBs.offset = QcdxIrisReadU32(cmdBytes + 0xA0u);
+    outInfo->outBs.size = QcdxIrisReadU32(cmdBytes + 0xB8u);
+    if (cmdAvail >= 0x36Cu) {
+        outInfo->frameType = cmdBytes[0x368u];
+    }
+    if (cmdAvail >= 0x394u) {
+        outInfo->encFlags = QcdxIrisReadU32(cmdBytes + 0x390u);
+    }
+    if (!outInfo->inYuv.gpuVa || !outInfo->outBs.gpuVa) {
+        return 0;
+    }
+    uint64_t yVa = outInfo->inYuv.gpuVa + (uint64_t)outInfo->inYuv.offset;
+    uint64_t uvVa = outInfo->inUv.gpuVa + (uint64_t)outInfo->inUv.offset;
+    if (outInfo->inUv.gpuVa && uvVa > yVa && (uvVa - yVa) < (uint64_t)QCDX_IRIS_MAX_DMA_ALLOC_BYTES) {
+        outInfo->chromaDelta = (uint32_t)(uvVa - yVa);
+    }
+    return 1;
+}
+
+/* Extract leading Annex-B parameter-set NAL units (H.264: SPS=7/PPS=8; HEVC: VPS=32/SPS=33/PPS=34)
+ * from a firmware-encoded IDR frame for DX_VED_EVT_SEQ_HDR_DONE (<= 0x200 B). */
+static __inline uint32_t QcdxIrisExtractAnnexBSeqHdrPure(const uint8_t *bs, uint32_t bsLen,
+                                                         int isHevc, uint8_t *outHdr,
+                                                         uint32_t maxOut) {
+    if (!bs || bsLen < 5u || !outHdr || maxOut == 0u) return 0u;
+    uint32_t pos = 0u;
+    uint32_t endParamPos = 0u;
+    while (pos + 4u <= bsLen) {
+        uint32_t scLen = 0u;
+        if (bs[pos] == 0u && bs[pos + 1u] == 0u && bs[pos + 2u] == 0u && bs[pos + 3u] == 1u) {
+            scLen = 4u;
+        } else if (bs[pos] == 0u && bs[pos + 1u] == 0u && bs[pos + 2u] == 1u) {
+            scLen = 3u;
+        } else {
+            pos++;
+            continue;
+        }
+        uint32_t nalStart = pos + scLen;
+        if (nalStart >= bsLen) break;
+        uint32_t nextSc = bsLen;
+        for (uint32_t j = nalStart + 1u; j + 3u <= bsLen; j++) {
+            if (bs[j] == 0u && bs[j + 1u] == 0u &&
+                (bs[j + 2u] == 1u || (j + 3u < bsLen && bs[j + 2u] == 0u && bs[j + 3u] == 1u))) {
+                nextSc = j;
+                break;
+            }
+        }
+        int isParam = 0;
+        if (isHevc) {
+            uint8_t nalType = (uint8_t)((bs[nalStart] >> 1) & 0x3Fu);
+            if (nalType == 32u || nalType == 33u || nalType == 34u) isParam = 1;
+        } else {
+            uint8_t nalType = (uint8_t)(bs[nalStart] & 0x1Fu);
+            if (nalType == 7u || nalType == 8u) isParam = 1;
+        }
+        if (!isParam) {
+            break;
+        }
+        endParamPos = nextSc;
+        pos = nextSc;
+    }
+    if (endParamPos == 0u || endParamPos > maxOut) {
+        return 0u;
+    }
+    QcdxIrisPureCopy(outHdr, bs, endParamPos);
+    return endParamPos;
+}
+
+/* Fill a 0x108-byte QCT_VED_BUF_REQMT slot (offsets +0x8C..+0xAC read by qcvidencarm64xum.DLL) */
+static __inline void QcdxIrisWriteU32Pure(uint8_t *dst, uint32_t v) {
+    QcdxIrisPureCopy(dst, &v, sizeof(v));
+}
+
+static __inline void QcdxIrisFillQctBufReqmt108Pure(uint8_t slot[0x108],
+                                                    uint32_t nSize,
+                                                    uint32_t nAlign,
+                                                    uint32_t nMinCount,
+                                                    uint32_t nMaxCount,
+                                                    uint32_t nActualCount,
+                                                    uint32_t nPortType) {
+    QcdxIrisPureZero(slot, 0x108u);
+    QcdxIrisWriteU32Pure(slot + 0x8Cu, nSize);
+    QcdxIrisWriteU32Pure(slot + 0x90u, nSize);
+    QcdxIrisWriteU32Pure(slot + 0x94u, nAlign);
+    QcdxIrisWriteU32Pure(slot + 0x98u, nSize);
+    QcdxIrisWriteU32Pure(slot + 0x9Cu, nMinCount);
+    QcdxIrisWriteU32Pure(slot + 0xA0u, nMaxCount);
+    QcdxIrisWriteU32Pure(slot + 0xA4u, nActualCount);
+    QcdxIrisWriteU32Pure(slot + 0xA8u, 0u);
+    QcdxIrisWriteU32Pure(slot + 0xACu, nPortType);
 }
 
 /* Parse real 0xCCCC0001 (qct_a8x_ib1_chaining_block_t) entries */

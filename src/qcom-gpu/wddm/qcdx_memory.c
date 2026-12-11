@@ -647,12 +647,17 @@ NTSTATUS QcdxMapVideoVaCpu(QCDX_ADAPTER *a, ULONGLONG root, ULONGLONG videoVa, S
 
     if (!found) {
         if (pfnMdl) IoFreeMdl(pfnMdl);
+        QcdxTraceRecord(a, 0xF5u, (ULONG)videoVa, (ULONG)bytes, 0xDEAD0001u, STATUS_NOT_FOUND);
         return STATUS_NOT_FOUND;
     }
 
     if (resident.SegmentId == 2u) {
-        if (pfnMdl) IoFreeMdl(pfnMdl);
-        return QcdxMapSharedCpuEx(a, resident.SegmentOffset + offInAlloc, bytes, MmWriteCombined, map, mapping);
+        NTSTATUS segSt = QcdxMapSharedCpuEx(a, resident.SegmentOffset + offInAlloc, bytes, MmWriteCombined, map, mapping);
+        if (NT_SUCCESS(segSt)) {
+            if (pfnMdl) IoFreeMdl(pfnMdl);
+            return STATUS_SUCCESS;
+        }
+        /* Fall through to VideoPfns / mappedGpuVa if Aperture Segment 2 slot was unmapped */
     }
     if (resident.SegmentId == 1u) {
         if (pfnMdl) IoFreeMdl(pfnMdl);
@@ -691,6 +696,9 @@ NTSTATUS QcdxMapVideoVaCpu(QCDX_ADAPTER *a, ULONGLONG root, ULONGLONG videoVa, S
             return QcdxMapUserGpuVaForVideo(a, useRoot, mappedGpuVa + offInAlloc, bytes, map, mapping, NULL);
         }
     }
+    QcdxTraceRecord(a, 0xF5u, (ULONG)videoVa,
+                    ((resident.SegmentId & 0xFFu) << 24) | ((pfnsReady ? 1u : 0u) << 16) | (mappedGpuVa ? 1u : 0u),
+                    (ULONG)bytes, STATUS_DEVICE_NOT_READY);
     return STATUS_DEVICE_NOT_READY;
 }
 
@@ -740,9 +748,18 @@ BOOLEAN QcdxQueryVideoAllocLayout(QCDX_ADAPTER *a, ULONGLONG videoVa,
                       ((alloc->Info.tileUbwcFlags & 2u) != 0u));
             if (isP010Fmt) {
                 /* Per vpufix16 Patch 15 & 21b: Windows D3D11 DXGI_FORMAT_P010 decode
-                 * targets are ALWAYS Linear P010 (2 bytes/pixel), never TP10 UBWC. */
-                pitch = sr->pitchBytes;
-                yScan = sr->alignedHeight;
+                 * targets are ALWAYS Linear P010 (2 bytes/pixel), never TP10 UBWC.
+                 * Note: Adreno subresources[0].pitchBytes may carry Y-plane byte size
+                 * while ubwcFlagPitch carries actual row stride in bytes. */
+                if (w >= 64u && sr->pitchBytes > w * 8u &&
+                    sr->ubwcFlagPitch >= w * 2u && sr->ubwcFlagPitch <= w * 8u) {
+                    pitch = sr->ubwcFlagPitch;
+                    ULONG candScan = sr->pitchBytes / pitch;
+                    yScan = (candScan >= h && candScan <= (h + 128u) * 2u) ? candScan : sr->alignedHeight;
+                } else {
+                    pitch = sr->pitchBytes;
+                    yScan = sr->alignedHeight;
+                }
             } else if (isUbwc && sr->ubwcFlagPitch != 0u) {
                 /* For Adreno UBWC NV12 subresources[0]:
                  *   ubwcFlagPitch (+0x108) = Y plane stride in bytes (e.g. 128, 1920)
@@ -758,8 +775,15 @@ BOOLEAN QcdxQueryVideoAllocLayout(QCDX_ADAPTER *a, ULONGLONG videoVa,
                             ? sr->alignedHeight : 0u;
                 }
             } else {
-                pitch = sr->pitchBytes;
-                yScan = sr->alignedHeight;
+                if (w >= 64u && sr->pitchBytes > w * 4u &&
+                    sr->ubwcFlagPitch >= w && sr->ubwcFlagPitch <= w * 4u) {
+                    pitch = sr->ubwcFlagPitch;
+                    ULONG candScan = sr->pitchBytes / pitch;
+                    yScan = (candScan >= h && candScan <= (h + 128u) * 2u) ? candScan : sr->alignedHeight;
+                } else {
+                    pitch = sr->pitchBytes;
+                    yScan = sr->alignedHeight;
+                }
                 /* Only infer UBWC from oversized slice when bpp==1 (8-bit NV12) and
                  * pitch is NOT already 2x width (which indicates 10-bit P010). */
                 BOOLEAN looks10Bit = (alloc->Info.bpp >= 2u && alloc->Info.bpp != 8u) ||
@@ -835,7 +859,7 @@ NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION 
             break;
         }
 
-        ULONGLONG maxAllocCap = ((req.allocFlags & 4u) != 0u) ? 0xC0000000ULL : (ULONGLONG)GPU_BUFFER_LIMIT;
+        ULONGLONG maxAllocCap = ((req.allocFlags & 0x0Cu) != 0u) ? 0xC0000000ULL : (ULONGLONG)GPU_BUFFER_LIMIT;
         ULONGLONG limit = min(a->Memory.Shared.Bytes, maxAllocCap);
         if (!req.allocationSize || req.allocationSize > limit || req.extraTailSize > limit) {
             status = STATUS_INVALID_PARAMETER;
@@ -860,12 +884,11 @@ NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION 
 
         /*
          * Official Qualcomm UMDs (qcdx11arm64xum / qcdx12arm64xum / qcvkarm64xum) mark
-         * Primary scanout allocations with allocFlags bit 0 (0x1). Keep legacy bit 17
-         * accepted for compatibility. Place primaries in Segment 1 when unified display
-         * is active so SetVidPnSourceAddress / OverlayAddress3 can scan them out.
+         * Primary scanout allocations exclusively with allocFlags bit 0 (0x1).
+         * Bits 17/18/20/21 are NOT Primary — qcdx11arm64xum uses them for video encoder
+         * internal buffers (allocFlags 0x020288 / 0x040288 / 0x100288 / 0x200288).
          */
-        BOOLEAN isPrimary = a->DisplayActive &&
-                            (((req.allocFlags & 1u) != 0u) || ((req.allocFlags & (1u << 17)) != 0u));
+        BOOLEAN isPrimary = a->DisplayActive && ((req.allocFlags & 1u) != 0u);
         if (isPrimary && alignedSize > a->Memory.Segment.Size) {
             isPrimary = FALSE;
         }
@@ -885,7 +908,13 @@ NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION 
         allocation->SegmentId = isPrimary ? 1u : 2u;
         allocation->OutCpuMemFlags = isGpuVaAlloc ? QCT_CPUMEM_FLAG_GPUVA_RESIDENT : 0u;
 
-        BOOLEAN isVideoAlloc = (a->EnableIrisVpu >= 2u && !isPrimary && ((req.allocFlags & 4u) != 0u));
+        /*
+         * Track both Video Decode (allocFlags bit 2 = 0x4) and Video Encode
+         * (allocFlags bit 3 = 0x8, plus encoder internal buffer bits 17/18/20/21)
+         * so QcdxCreateAllocation assigns a non-zero VideoVa into sharedPrivateHandle (+0x28).
+         */
+        BOOLEAN isVideoAlloc = (a->EnableIrisVpu >= 2u && !isPrimary &&
+                                ((req.allocFlags & (0x0Cu | (1u << 17) | (1u << 18) | (1u << 20) | (1u << 21))) != 0u));
         if (isVideoAlloc) {
             (VOID)QcdxTrackVideoAllocation(a, allocation);
         }
@@ -945,6 +974,7 @@ NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION 
             info->FlagsWddm2.Cached = 1;
         }
         if (allocation->VideoTracked) {
+            info->FlagsWddm2.AccessedPhysically = 1;
             info->FlagsWddm2.ExplicitResidencyNotification = 1;
         }
         if (req.allocFlags & (1u << 14)) {

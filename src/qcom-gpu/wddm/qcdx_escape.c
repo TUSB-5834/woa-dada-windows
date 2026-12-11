@@ -827,7 +827,20 @@ NTSTATUS APIENTRY QcdxEscape(HANDLE adapter, const DXGKARG_ESCAPE *args) {
     }
     if (hdr->escapeCode != QCT_ESCAPE_DADA_DUMP_TRACE) {
         InterlockedIncrement(&a->TraceEscapeCount);
-        QcdxTraceRecord(a, QCT_TRACE_ESCAPE, hdr->escapeCode, args->PrivateDriverDataSize, hdr->status, status);
+        BOOLEAN isEmptyVedEvt = FALSE;
+        ULONG traceArg2 = hdr->status;
+        if (QCT_ESCAPE_TARGET(hdr->escapeCode) == QCT_ESCAPE_TARGET_ENGINE &&
+            (hdr->escapeCode & QCT_ESCAPE_VED_SUBCODE_MASK) == (QCT_ESCAPE_VED_GET_NEXT_EVT & QCT_ESCAPE_VED_SUBCODE_MASK) &&
+            args->PrivateDriverDataSize >= sizeof(dx_ved_esc_get_next_evt_t)) {
+            const dx_ved_esc_get_next_evt_t *evEsc = (const dx_ved_esc_get_next_evt_t *)args->pPrivateDriverData;
+            traceArg2 = evEsc->evtType;
+            if (evEsc->evtType == DX_VED_EVT_NONE && hdr->status == 0u && NT_SUCCESS(status)) {
+                isEmptyVedEvt = TRUE;
+            }
+        }
+        if (!isEmptyVedEvt) {
+            QcdxTraceRecord(a, QCT_TRACE_ESCAPE, hdr->escapeCode, args->PrivateDriverDataSize, traceArg2, status);
+        }
     }
     return status;
 }
