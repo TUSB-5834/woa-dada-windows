@@ -29,7 +29,7 @@ static VOID QcdxCaptureRegistryPath(PUNICODE_STRING path) {
     }
 }
 
-static BOOLEAN QcdxReadServiceDwordParam(PCWSTR valueName, PULONG outValue) {
+BOOLEAN QcdxReadServiceDwordParam(PCWSTR valueName, PULONG outValue) {
     if (!QcdxDriverRegPathWide[0] || !valueName || !outValue) return FALSE;
     WCHAR paramPath[300];
     if (!NT_SUCCESS(RtlStringCchCopyW(paramPath, RTL_NUMBER_OF(paramPath), QcdxDriverRegPathWide)) ||
@@ -544,7 +544,9 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     KeInitializeEvent(&a->Wake, SynchronizationEvent, FALSE);
     KeInitializeEvent(&a->DisplayWake, SynchronizationEvent, FALSE);
     KeInitializeEvent(&a->VsyncWake, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&a->VideoWake, SynchronizationEvent, FALSE);
     InitializeListHead(&a->Pending);
+    InitializeListHead(&a->VideoPending);
     InitializeListHead(&a->Free);
     InitializeListHead(&a->Inflight);
     InitializeListHead(&a->Contexts);
@@ -757,6 +759,12 @@ static VOID StopWorker(QCDX_ADAPTER *a) {
     KeSetEvent(&a->Wake, IO_NO_INCREMENT, FALSE);
     KeSetEvent(&a->DisplayWake, IO_NO_INCREMENT, FALSE);
     KeSetEvent(&a->VsyncWake, IO_NO_INCREMENT, FALSE);
+    KeSetEvent(&a->VideoWake, IO_NO_INCREMENT, FALSE);
+    if (a->VideoThread) {
+        ZwWaitForSingleObject(a->VideoThread, FALSE, NULL);
+        ZwClose(a->VideoThread);
+        a->VideoThread = NULL;
+    }
     if (a->VsyncThread) {
         ZwWaitForSingleObject(a->VsyncThread, FALSE, NULL);
         ZwClose(a->VsyncThread);
@@ -804,6 +812,15 @@ static VOID StopWorker(QCDX_ADAPTER *a) {
         QcdxFinishJob(job, TRUE);
         QcdxRecycleJob(a, job);
     }
+    while ((entry = ExInterlockedRemoveHeadList(&a->VideoPending, &a->QueueLock))) {
+        QCDX_JOB *job = CONTAINING_RECORD(entry, QCDX_JOB, Entry);
+        if (job->IsHwQueue && job->ProgressFenceCpuVa) {
+            InterlockedExchange64(job->ProgressFenceCpuVa, (LONG64)job->ProgressFenceId);
+            job->ProgressFenceCpuVa = NULL;
+        }
+        QcdxFinishJob(job, TRUE);
+        QcdxRecycleJob(a, job);
+    }
     KeMemoryBarrier();
 }
 
@@ -813,6 +830,12 @@ static NTSTATUS StartWorker(QCDX_ADAPTER *a) {
     InterlockedIncrement(&a->KernelMapGen);
     InterlockedExchange(&a->Stopping, 0);
     NTSTATUS status = PsCreateSystemThread(&a->Thread, SYNCHRONIZE, &attributes, NULL, NULL, QcdxWorker, a);
+    if (NT_SUCCESS(status) && a->EnableIrisVpu >= 2u) {
+        NTSTATUS vst = PsCreateSystemThread(&a->VideoThread, SYNCHRONIZE, &attributes, NULL, NULL, QcdxVideoWorker, a);
+        if (!NT_SUCCESS(vst)) {
+            a->VideoThread = NULL; /* Graceful fallback to shared QcdxWorker */
+        }
+    }
     if (NT_SUCCESS(status) && a->DisplayActive) {
         status = PsCreateSystemThread(&a->DisplayThread, SYNCHRONIZE, &attributes, NULL, NULL, QcdxDisplayWorker, a);
         if (NT_SUCCESS(status)) {
@@ -823,6 +846,12 @@ static NTSTATUS StartWorker(QCDX_ADAPTER *a) {
             KeSetEvent(&a->Wake, IO_NO_INCREMENT, FALSE);
             KeSetEvent(&a->DisplayWake, IO_NO_INCREMENT, FALSE);
             KeSetEvent(&a->VsyncWake, IO_NO_INCREMENT, FALSE);
+            KeSetEvent(&a->VideoWake, IO_NO_INCREMENT, FALSE);
+            if (a->VideoThread) {
+                ZwWaitForSingleObject(a->VideoThread, FALSE, NULL);
+                ZwClose(a->VideoThread);
+                a->VideoThread = NULL;
+            }
             if (a->VsyncThread) {
                 ZwWaitForSingleObject(a->VsyncThread, FALSE, NULL);
                 ZwClose(a->VsyncThread);
@@ -1611,7 +1640,13 @@ static NTSTATUS APIENTRY CreateDevice(HANDLE adapter, DXGKARG_CREATEDEVICE *p) {
 }
 
 static NTSTATUS APIENTRY DestroyDevice(HANDLE device) {
-    ExFreePoolWithTag(device, QCDX_TAG);
+    QCDX_DEVICE *d = device;
+    if (d) {
+        if (d->Adapter) {
+            QcdxIrisCleanupOwner(d->Adapter, d, NULL);
+        }
+        ExFreePoolWithTag(d, QCDX_TAG);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -1677,6 +1712,9 @@ static NTSTATUS APIENTRY DestroyProcess(HANDLE adapter, HANDLE handle) {
     QCDX_ADAPTER *a = adapter;
     QCDX_PROCESS *process = handle;
     if (process) {
+        if (a && process->Owner) {
+            QcdxIrisCleanupOwner(a, NULL, (PVOID)process->Owner);
+        }
         if (a && process->Root) {
             QcdxWaitGpuIdleForUnmap(a);
             (VOID)GpuRestoreDefaultRoot(&a->Hardware, process->Root);
@@ -1962,6 +2000,9 @@ static NTSTATUS APIENTRY PreemptCommand(HANDLE adapter, const DXGKARG_PREEMPTCOM
     if (!p || p->NodeOrdinal >= QcdxActiveNodes(a) || p->EngineOrdinal) return STATUS_INVALID_PARAMETER;
     a->Preemption[p->NodeOrdinal] = p->PreemptionFenceId;
     InterlockedOr(&a->PreemptPending, 1L << p->NodeOrdinal);
+    if (p->NodeOrdinal == QCT_VED_NODE_DECODE || p->NodeOrdinal == QCT_VED_NODE_ENCODE) {
+        KeSetEvent(&a->VideoWake, IO_NO_INCREMENT, FALSE);
+    }
     KeSetEvent(&a->Wake, IO_NO_INCREMENT, FALSE);
     return STATUS_SUCCESS;
 }

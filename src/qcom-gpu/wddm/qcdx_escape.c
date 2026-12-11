@@ -329,12 +329,12 @@ static BOOLEAN QcdxPerfDeselectLocked(QCDX_ADAPTER *a, ULONG group, ULONG counta
     return FALSE;
 }
 
-static NTSTATUS QcdxHandleEngineEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size, qct_escape_header_t *hdr) {
+static NTSTATUS QcdxHandleEngineEscape(QCDX_ADAPTER *a, PVOID ownerDevice, PVOID buf, ULONG size, qct_escape_header_t *hdr) {
     uint32_t eng = QCT_ESCAPE_ENGINE_INDEX(hdr->escapeCode);
     if (eng != 0u) {
         if (a && a->EnableIrisVpu >= 2u &&
             (eng == QCT_VED_NODE_DECODE || eng == QCT_VED_NODE_ENCODE)) {
-            return QcdxIrisHandleVedEscape(a, buf, size, hdr);
+            return QcdxIrisHandleVedEscape(a, ownerDevice, buf, size, hdr);
         }
         hdr->status = 1u;
         return STATUS_SUCCESS;
@@ -817,7 +817,7 @@ NTSTATUS APIENTRY QcdxEscape(HANDLE adapter, const DXGKARG_ESCAPE *args) {
         status = QcdxHandleMiniportEscape(a, args->pPrivateDriverData, args->PrivateDriverDataSize, hdr);
         break;
     case QCT_ESCAPE_TARGET_ENGINE:
-        status = QcdxHandleEngineEscape(a, args->pPrivateDriverData, args->PrivateDriverDataSize, hdr);
+        status = QcdxHandleEngineEscape(a, args->hDevice, args->pPrivateDriverData, args->PrivateDriverDataSize, hdr);
         break;
     case QCT_ESCAPE_TARGET_DISPLIB:
     default:

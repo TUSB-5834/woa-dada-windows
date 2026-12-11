@@ -221,7 +221,15 @@ VOID QcdxFinishJob(QCDX_JOB *job, BOOLEAN signal) {
 }
 
 VOID QcdxRecycleJob(QCDX_ADAPTER *a, QCDX_JOB *job) {
-    if (!IsHardwareJob(&job->Dma)) InterlockedDecrement(&a->CpuBarriers);
+    if (job->OnVideoQueue) {
+        job->OnVideoQueue = FALSE;
+        if (InterlockedDecrement(&a->VideoPendingCount) == 0 &&
+            InterlockedCompareExchange(&a->PreemptPending, 0, 0) != 0) {
+            KeSetEvent(&a->Wake, IO_NO_INCREMENT, FALSE);
+        }
+    } else if (!IsHardwareJob(&job->Dma)) {
+        InterlockedDecrement(&a->CpuBarriers);
+    }
     if (job->Dynamic) ExFreePoolWithTag(job, QCDX_TAG);
     else ExInterlockedInsertTailList(&a->Free, &job->Entry, &a->QueueLock);
 }
@@ -371,6 +379,29 @@ VOID QcdxFreezeFences(QCDX_ADAPTER *a, ULONG boundaries[QCDX_MAX_NODES]) {
     KeReleaseSpinLock(&a->QueueLock, old);
 }
 
+typedef struct {
+    QCDX_ADAPTER *Adapter;
+    const DXGKARGCB_NOTIFY_INTERRUPT_DATA *Data;
+} QCDX_NOTIFY_CTX;
+
+static BOOLEAN NotifyInterruptDataCallback(PVOID context) {
+    QCDX_NOTIFY_CTX *ctx = (QCDX_NOTIFY_CTX *)context;
+    QCDX_ADAPTER *a = ctx->Adapter;
+    a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle, (DXGKARGCB_NOTIFY_INTERRUPT_DATA *)ctx->Data);
+    InterlockedExchange(&a->SchedulerDpcPending, 1);
+    return a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
+}
+
+static VOID SignalDxgkData(QCDX_ADAPTER *a, const DXGKARGCB_NOTIFY_INTERRUPT_DATA *data) {
+    QCDX_NOTIFY_CTX ctx;
+    ctx.Adapter = a;
+    ctx.Data = data;
+    BOOLEAN result = FALSE;
+    NTSTATUS status = a->Dxgk.DxgkCbSynchronizeExecution(
+        a->Dxgk.DeviceHandle, NotifyInterruptDataCallback, &ctx, 0, &result);
+    if (!NT_SUCCESS(status)) InterlockedExchange(&a->Failed, status);
+}
+
 static BOOLEAN NotifyInterruptCallback(PVOID context) {
     QCDX_ADAPTER *a = context;
     a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle, &a->Notify);
@@ -385,18 +416,25 @@ static VOID SignalDxgk(QCDX_ADAPTER *a) {
 }
 
 static BOOLEAN TakePreemption(QCDX_ADAPTER *a, PULONG node, PULONG fence) {
-    if (!a->PreemptPending) return FALSE;
+    if (!InterlockedCompareExchange(&a->PreemptPending, 0, 0)) return FALSE;
     KIRQL old;
     KeAcquireSpinLock(&a->QueueLock, &old);
-    BOOLEAN ready = a->PreemptPending && IsListEmpty(&a->Pending) && IsListEmpty(&a->Inflight);
-    if (ready) {
-        ULONG nodes = QcdxActiveNodes(a);
-        for (*node = 0; *node < nodes; (*node)++) {
-            if (a->PreemptPending & (1L << *node)) break;
+    BOOLEAN ready = FALSE;
+    ULONG nodes = QcdxActiveNodes(a);
+    LONG pendingMask = InterlockedCompareExchange(&a->PreemptPending, 0, 0);
+    BOOLEAN gpuIdle = IsListEmpty(&a->Pending) && IsListEmpty(&a->Inflight);
+    BOOLEAN videoIdle = IsListEmpty(&a->VideoPending) &&
+                        (InterlockedCompareExchange(&a->VideoPendingCount, 0, 0) == 0);
+    for (ULONG n = 0u; n < nodes; n++) {
+        if (!(pendingMask & (1L << n))) continue;
+        BOOLEAN isVideoNode = (n == QCT_VED_NODE_DECODE || n == QCT_VED_NODE_ENCODE);
+        if (isVideoNode ? (videoIdle && gpuIdle) : gpuIdle) {
+            *node = n;
+            *fence = a->Preemption[n];
+            InterlockedAnd(&a->PreemptPending, ~(1L << n));
+            ready = TRUE;
+            break;
         }
-        if (*node >= nodes) *node = 0u;
-        *fence = a->Preemption[*node];
-        InterlockedAnd(&a->PreemptPending, ~(1L << *node));
     }
     KeReleaseSpinLock(&a->QueueLock, old);
     return ready;
@@ -530,6 +568,12 @@ static NTSTATUS ExecuteCpuJob(QCDX_ADAPTER *a, QCDX_DMA *dma) {
         RtlMoveMemory(dma->Destination, dma->Source, dma->Bytes);
         KeMemoryBarrier();
         return STATUS_SUCCESS;
+    }
+    if (dma->Operation == QcdxDmaChunkedFill) {
+        return QcdxExecuteChunkedFill(a, dma);
+    }
+    if (dma->Operation == QcdxDmaChunkedTransfer) {
+        return QcdxExecuteChunkedTransfer(a, dma);
     }
     if (dma->Operation == QcdxDmaFlushTlb) {
         return GpuFlushMappings(&a->Hardware, 0);
@@ -894,6 +938,81 @@ VOID QcdxWorker(PVOID context) {
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
+VOID QcdxCompleteVideoJob(QCDX_ADAPTER *a, QCDX_JOB *job) {
+    if (!a || !job) return;
+    if (job->Node < QCDX_MAX_NODES) {
+        InterlockedIncrement64(&a->NodeCompleteCount[job->Node]);
+    }
+    if (job->IsHwQueue) {
+        if (job->ProgressFenceCpuVa) {
+            InterlockedExchange64(job->ProgressFenceCpuVa, (LONG64)job->ProgressFenceId);
+            KeMemoryBarrier();
+        }
+        DXGKARGCB_NOTIFY_INTERRUPT_DATA notify;
+        RtlZeroMemory(&notify, sizeof(notify));
+        notify.InterruptType = DXGK_INTERRUPT_MONITORED_FENCE_SIGNALED;
+        notify.MonitoredFenceSignaled.NodeOrdinal = job->Node;
+        notify.MonitoredFenceSignaled.EngineOrdinal = 0;
+        SignalDxgkData(a, &notify);
+    } else if (job->Fence) {
+        QcdxPublishFence(&a->Completed[job->Node], job->Fence);
+        DXGKARGCB_NOTIFY_INTERRUPT_DATA notify;
+        RtlZeroMemory(&notify, sizeof(notify));
+        notify.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
+        notify.Flags.EvaluateLegacyMonitoredFences = 1;
+        notify.DmaCompleted.SubmissionFenceId = job->Fence;
+        notify.DmaCompleted.NodeOrdinal = job->Node;
+        SignalDxgkData(a, &notify);
+    }
+    QcdxFinishJob(job, TRUE);
+    QcdxRecycleJob(a, job);
+}
+
+VOID QcdxVideoWorker(PVOID context) {
+    QCDX_ADAPTER *a = context;
+    KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY - 1);
+    for (;;) {
+        KeWaitForSingleObject(&a->VideoWake, Executive, KernelMode, FALSE, NULL);
+        if (a->Stopping) break;
+
+        for (;;) {
+            if (a->Stopping) {
+                QcdxIrisDrainAllVideo(a);
+                break;
+            }
+            ULONG inFlight = 0u;
+            (VOID)QcdxIrisPollVideoCompletions(a, FALSE, &inFlight);
+
+            PLIST_ENTRY entry = ExInterlockedRemoveHeadList(&a->VideoPending, &a->QueueLock);
+            if (!entry) {
+                if (inFlight == 0u) break;
+                (VOID)QcdxIrisPollVideoCompletions(a, TRUE, &inFlight);
+                continue;
+            }
+            QCDX_JOB *job = CONTAINING_RECORD(entry, QCDX_JOB, Entry);
+            BOOLEAN deferred = FALSE;
+
+            if (!a->Failed) {
+                if (job->Dma.Operation == QcdxDmaVideoSubmit ||
+                    job->Dma.Operation == QcdxDmaVirtualIbs) {
+                    (VOID)QcdxIrisSubmitVideoAsync(a, job, &deferred);
+                } else {
+                    QcdxIrisDrainAllVideo(a);
+                    (VOID)ExecuteCpuJob(a, &job->Dma);
+                }
+            } else {
+                QcdxIrisDrainAllVideo(a);
+            }
+
+            if (!deferred) {
+                QcdxCompleteVideoJob(a, job);
+            }
+        }
+    }
+    QcdxIrisDrainAllVideo(a);
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
 NTSTATUS APIENTRY QcdxRender(HANDLE context, DXGKARG_RENDER *p) {
     QCDX_CONTEXT *c = context;
     if (!p || p->MultipassOffset) return STATUS_INVALID_PARAMETER;
@@ -1093,10 +1212,24 @@ static NTSTATUS EnqueueJobEx(QCDX_ADAPTER *a, ULONG node, ULONG fenceId,
     job->IrqTicket = 0;
     job->HasIrqTicket = FALSE;
     job->IsHwQueue = isHwQueue;
+    job->OnVideoQueue = FALSE;
     job->HwQueue = hwQueue;
     job->ProgressFenceCpuVa = progressCpuVa;
     job->ProgressFenceId = progressFenceId;
     job->Dma = *dma;
+
+    BOOLEAN routeVideo = (a->VideoThread != NULL) &&
+                         (node == QCT_VED_NODE_DECODE || node == QCT_VED_NODE_ENCODE);
+    if (routeVideo) {
+        job->OnVideoQueue = TRUE;
+        InterlockedIncrement(&a->VideoPendingCount);
+        KIRQL old;
+        KeAcquireSpinLock(&a->QueueLock, &old);
+        InsertTailList(&a->VideoPending, &job->Entry);
+        KeReleaseSpinLock(&a->QueueLock, old);
+        KeSetEvent(&a->VideoWake, IO_NO_INCREMENT, FALSE);
+        return STATUS_SUCCESS;
+    }
 
     if (!IsHardwareJob(&job->Dma)) InterlockedIncrement(&a->CpuBarriers);
 
@@ -1238,7 +1371,8 @@ NTSTATUS APIENTRY QcdxSubmitCommandVirtual(HANDLE adapter, const DXGKARG_SUBMITC
             const QCDX_DMA *dmaOp = &slice[i];
             if (dmaOp->Operation != QcdxDmaNop && dmaOp->Operation != QcdxDmaFill &&
                 dmaOp->Operation != QcdxDmaTransfer && dmaOp->Operation != QcdxDmaPresent &&
-                dmaOp->Operation != QcdxDmaSignalFence && dmaOp->Operation != QcdxDmaFlushTlb) {
+                dmaOp->Operation != QcdxDmaSignalFence && dmaOp->Operation != QcdxDmaFlushTlb &&
+                dmaOp->Operation != QcdxDmaChunkedFill && dmaOp->Operation != QcdxDmaChunkedTransfer) {
                 for (ULONG j = i; j < count; j++) QcdxReleaseMappings(&slice[j]);
                 goto adapter_fail;
             }

@@ -28,6 +28,7 @@
 #define IRIS_HFI_BUF_BIN                    1u  /* HFI_BUFFER_BITSTREAM (input) */
 #define IRIS_HFI_BUF_RAW                    2u  /* HFI_BUFFER_RAW (output) */
 #define IRIS_HFI_BUF_RAW_OPB                3u  /* HFI_BUFFER_METADATA */
+#define IRIS_HFI_BUF_PARTIAL_DATA           5u  /* HFI_BUFFER_PARTIAL_DATA (AV1 IBC) */
 #define IRIS_HFI_BUF_DPB                    6u  /* HFI_BUFFER_DPB */
 #define IRIS_HFI_BUF_SCRATCH                7u  /* HFI_BUFFER_BIN (internal bitstream scratch) */
 #define IRIS_HFI_BUF_LINE                   8u  /* HFI_BUFFER_LINE */
@@ -306,7 +307,99 @@ static __inline int QcdxIrisIsVedEscapeSupportedPure(uint32_t enableIrisVpu, uin
     }
 }
 
-#define QCDX_IRIS_MAX_DMA_ALLOC_BYTES (256u * 1024u * 1024u)
+#define QCDX_IRIS_MAX_DMA_ALLOC_BYTES (384u * 1024u * 1024u)
+#define QCDX_IRIS_VCM_IOVA_BASE       0x25800000u /* Strict lower bound: <0x25800000 triggers FW SYSERR */
+#define QCDX_IRIS_VCM_IOVA_END        0xFFE00000u /* 3,494 MiB (0xDA600000 B), matches vpufix16 Patch 17 */
+#define QCDX_IRIS_VCM_GUARD_BYTES     0x00001000u /* 4 KiB unmapped guard page between allocations */
+#define QCDX_IRIS_VCM_MAX_FREE        512u
+
+typedef struct qcdx_iris_vcm_range {
+    uint32_t base;
+    uint32_t size;
+} qcdx_iris_vcm_range_t;
+
+typedef struct qcdx_iris_vcm_alloc {
+    uint32_t              freeCount;
+    uint32_t              usedBytes;
+    uint32_t              peakBytes;
+    uint32_t              reserved;
+    qcdx_iris_vcm_range_t freeList[QCDX_IRIS_VCM_MAX_FREE];
+} qcdx_iris_vcm_alloc_t;
+
+static __inline void QcdxIrisVcmInitPure(qcdx_iris_vcm_alloc_t *vcm) {
+    if (!vcm) return;
+    QcdxIrisPureZero(vcm, sizeof(*vcm));
+    vcm->freeCount = 1u;
+    vcm->freeList[0].base = QCDX_IRIS_VCM_IOVA_BASE;
+    vcm->freeList[0].size = QCDX_IRIS_VCM_IOVA_END - QCDX_IRIS_VCM_IOVA_BASE;
+}
+
+static __inline uint32_t QcdxIrisVcmAllocPure(qcdx_iris_vcm_alloc_t *vcm, uint32_t bytes) {
+    if (!vcm || bytes == 0u || bytes > QCDX_IRIS_MAX_DMA_ALLOC_BYTES) return 0u;
+    uint64_t aligned = ((uint64_t)bytes + 0xFFFULL) & ~0xFFFULL;
+    uint64_t need = aligned + (uint64_t)QCDX_IRIS_VCM_GUARD_BYTES;
+    if (need > (uint64_t)(QCDX_IRIS_VCM_IOVA_END - QCDX_IRIS_VCM_IOVA_BASE)) return 0u;
+    uint32_t need32 = (uint32_t)need;
+
+    for (uint32_t i = 0u; i < vcm->freeCount; i++) {
+        if (vcm->freeList[i].size >= need32) {
+            uint32_t base = vcm->freeList[i].base;
+            if (vcm->freeList[i].size == need32) {
+                for (uint32_t j = i; j + 1u < vcm->freeCount; j++) {
+                    vcm->freeList[j] = vcm->freeList[j + 1u];
+                }
+                vcm->freeCount--;
+            } else {
+                vcm->freeList[i].base += need32;
+                vcm->freeList[i].size -= need32;
+            }
+            vcm->usedBytes += need32;
+            if (vcm->usedBytes > vcm->peakBytes) vcm->peakBytes = vcm->usedBytes;
+            return base;
+        }
+    }
+    return 0u;
+}
+
+static __inline int QcdxIrisVcmFreePure(qcdx_iris_vcm_alloc_t *vcm, uint32_t base, uint32_t bytes) {
+    if (!vcm || base < QCDX_IRIS_VCM_IOVA_BASE || bytes == 0u || (base & 0xFFFu)) return 0;
+    uint64_t aligned = ((uint64_t)bytes + 0xFFFULL) & ~0xFFFULL;
+    uint64_t span64 = aligned + (uint64_t)QCDX_IRIS_VCM_GUARD_BYTES;
+    if (span64 > (uint64_t)(QCDX_IRIS_VCM_IOVA_END - base)) return 0;
+    uint32_t span = (uint32_t)span64;
+
+    uint32_t pos = 0u;
+    while (pos < vcm->freeCount && vcm->freeList[pos].base < base) pos++;
+    if (pos > 0u && vcm->freeList[pos - 1u].base + vcm->freeList[pos - 1u].size > base) return 0;
+    if (pos < vcm->freeCount && base + span > vcm->freeList[pos].base) return 0;
+
+    int mergePrev = (pos > 0u && vcm->freeList[pos - 1u].base + vcm->freeList[pos - 1u].size == base);
+    int mergeNext = (pos < vcm->freeCount && base + span == vcm->freeList[pos].base);
+
+    if (mergePrev && mergeNext) {
+        vcm->freeList[pos - 1u].size += span + vcm->freeList[pos].size;
+        for (uint32_t j = pos; j + 1u < vcm->freeCount; j++) {
+            vcm->freeList[j] = vcm->freeList[j + 1u];
+        }
+        vcm->freeCount--;
+    } else if (mergePrev) {
+        vcm->freeList[pos - 1u].size += span;
+    } else if (mergeNext) {
+        vcm->freeList[pos].base = base;
+        vcm->freeList[pos].size += span;
+    } else {
+        if (vcm->freeCount >= QCDX_IRIS_VCM_MAX_FREE) return 0;
+        for (uint32_t j = vcm->freeCount; j > pos; j--) {
+            vcm->freeList[j] = vcm->freeList[j - 1u];
+        }
+        vcm->freeList[pos].base = base;
+        vcm->freeList[pos].size = span;
+        vcm->freeCount++;
+    }
+    if (vcm->usedBytes >= span) vcm->usedBytes -= span;
+    else vcm->usedBytes = 0u;
+    return 1;
+}
 
 static __inline int QcdxIrisCalcDecIntBufSizesPure(uint32_t width, uint32_t height,
                                                   uint32_t codec, uint32_t numDpbs,
@@ -315,8 +408,11 @@ static __inline int QcdxIrisCalcDecIntBufSizesPure(uint32_t width, uint32_t heig
     if (!QcdxIrisValidDimensionsPure(width, height)) return 0;
     uint64_t w = QcdxIrisClampDim(width, 1280u, 64u, DX_VED_MAX_WIDTH);
     uint64_t h = QcdxIrisClampDim(height, 720u, 64u, DX_VED_MAX_HEIGHT);
-    uint64_t mbW = (w + 15ULL) / 16ULL;
-    uint64_t mbH = (h + 15ULL) / 16ULL;
+    uint64_t codecAlign = (codec == DX_VED_CODEC_HEVC_8BIT || codec == DX_VED_CODEC_HEVC_10BIT) ? 31ULL : 15ULL;
+    uint64_t alignedW = (w + codecAlign) & ~codecAlign;
+    uint64_t alignedH = (h + codecAlign) & ~codecAlign;
+    uint64_t mbW = (alignedW + 15ULL) / 16ULL;
+    uint64_t mbH = (alignedH + 15ULL) / 16ULL;
     uint64_t dpbCnt = (numDpbs >= 4u && numDpbs <= 32u)
                       ? (uint64_t)numDpbs
                       : ((codec == DX_VED_CODEC_AV1) ? 11ULL : 8ULL);
@@ -335,25 +431,33 @@ static __inline int QcdxIrisCalcDecIntBufSizesPure(uint32_t width, uint32_t heig
         uint64_t colocSz = (((mbW * mbH) << 8) + 511ULL) & ~511ULL;
         szComv = ((colocSz * dpbCnt + 512ULL) + 0xFFFULL) & ~0xFFFULL;
     } else {
-        uint64_t sb64 = ((w + 63ULL) / 64ULL) * ((h + 63ULL) / 64ULL);
-        uint64_t sb128 = ((w + 127ULL) / 128ULL) * ((h + 127ULL) / 128ULL);
-        uint64_t a64 = sb64 * 0x400ULL;
-        uint64_t a128 = sb128 * 0x1600ULL;
+        /* Exact SM8750 iris_vpu_buffer.c hfi_buffer_comv_av1d:
+         * AV1D_SIZE_BSE_COL_MV_64x64 = 512, AV1D_SIZE_BSE_COL_MV_128x128 = 2816. */
+        uint64_t sb64 = ((alignedW + 63ULL) / 64ULL) * ((alignedH + 63ULL) / 64ULL);
+        uint64_t sb128 = ((alignedW + 127ULL) / 128ULL) * ((alignedH + 127ULL) / 128ULL);
+        uint64_t a64 = sb64 * 512ULL;
+        uint64_t a128 = sb128 * 2816ULL;
         uint64_t unit = (((a64 > a128) ? a64 : a128) + 255ULL) & ~255ULL;
         szComv = ((unit * 2ULL * dpbCnt + 0x200ULL) + 0xFFFULL) & ~0xFFFULL;
     }
     if (szComv > QCDX_IRIS_MAX_DMA_ALLOC_BYTES) szComv = QCDX_IRIS_MAX_DMA_ALLOC_BYTES;
     uint64_t szPersist = ((mbW * 256ULL * 4ULL + 0x100000ULL + 0x44000ULL) + 0xFFFULL) & ~0xFFFULL;
-    /* Match SM8750 Linux iris_vpu_buffer.c size_h264d_hw_bin_buffer:
+    if (codec == DX_VED_CODEC_AV1 && szPersist < 0x1D0000ULL) {
+        szPersist = 0x1D0000ULL;
+    }
+    /* Match SM8750 Linux iris_vpu_buffer.c size_h264d/h265d/av1d_hw_bin_buffer:
      * BIN_BUFFER_THRESHOLD = 1280 * 736, size_yuv = max(threshold, aw*ah) * 3/2,
-     * H264 hdr(1x) + res(3x) = 4 * size_yuv (min 0x564000 = 5.5 MiB for <=720p). */
-    uint64_t alignedW = (w + 15ULL) & ~15ULL;
-    uint64_t alignedH = (h + 15ULL) & ~15ULL;
+     * H264 hdr(1x)+res(3x) = 4*size_yuv; H265/AV1 hdr(2x)+res(2x) = 4*size_yuv. */
     uint64_t pxArea = alignedW * alignedH;
     const uint64_t binThresh = 1280ULL * 736ULL;
     uint64_t yuvBin = ((pxArea <= binThresh ? binThresh : pxArea) * 3ULL) >> 1;
     uint64_t binHdr = (((yuvBin / 4ULL) + 255ULL) & ~255ULL) * 4ULL;
     uint64_t binRes = ((((yuvBin * 3ULL) / 4ULL) + 255ULL) & ~255ULL) * 4ULL;
+    if (codec == DX_VED_CODEC_HEVC_8BIT || codec == DX_VED_CODEC_HEVC_10BIT ||
+        codec == DX_VED_CODEC_AV1) {
+        binHdr = ((((yuvBin * 2ULL) / 4ULL) + 255ULL) & ~255ULL) * 4ULL;
+        binRes = ((((yuvBin * 2ULL) / 4ULL) + 255ULL) & ~255ULL) * 4ULL;
+    }
     uint64_t szBin = (binHdr + binRes + 0xFFFULL) & ~0xFFFULL;
     if (szBin < 0x564000ULL) szBin = 0x564000ULL;
     if (szBin > QCDX_IRIS_MAX_DMA_ALLOC_BYTES) szBin = QCDX_IRIS_MAX_DMA_ALLOC_BYTES;
@@ -364,24 +468,115 @@ static __inline int QcdxIrisCalcDecIntBufSizesPure(uint32_t width, uint32_t heig
         return 0;
     }
 
+    if (codec == DX_VED_CODEC_VP9_8BIT || codec == DX_VED_CODEC_VP9_10BIT) {
+        /* Per vpufix16 (0x234ED4) & SM8750 iris_vpu_buffer.c: VP9 uses ONLY PERSIST (0x8D6F00) +
+         * BIN (SCRATCH) + LINE — NEVER COMV (SCRATCH_1) and NEVER NON_COMV (PERSIST_1)! */
+        uint64_t szVp9Persist = 0x8E0000ULL;
+        outTypes[0] = IRIS_HFI_BUF_PERSIST;
+        outSizes[0] = (uint32_t)szVp9Persist;
+        outTypes[1] = IRIS_HFI_BUF_SCRATCH;
+        outSizes[1] = (uint32_t)szBin;
+        outTypes[2] = 0u;
+        outSizes[2] = 0u;
+        outTypes[3] = 0u;
+        outSizes[3] = 0u;
+        *outCount = 2u;
+        return 1;
+    }
+
+    /* H.264 / HEVC / AV1: COMV + PERSIST + BIN (AV1 does NOT use NON_COMV/PERSIST_1 on Iris 3.5) */
     outTypes[0] = IRIS_HFI_BUF_SCRATCH_1;
     outSizes[0] = (uint32_t)szComv;
     outTypes[1] = IRIS_HFI_BUF_PERSIST;
     outSizes[1] = (uint32_t)szPersist;
     outTypes[2] = IRIS_HFI_BUF_SCRATCH;
     outSizes[2] = (uint32_t)szBin;
+    outTypes[3] = 0u;
+    outSizes[3] = 0u;
     *outCount = 3u;
-
-    if (codec == DX_VED_CODEC_VP9_8BIT || codec == DX_VED_CODEC_VP9_10BIT ||
-        codec == DX_VED_CODEC_AV1) {
-        outTypes[3] = IRIS_HFI_BUF_PERSIST_1;
-        outSizes[3] = 0x100000u;
-        *outCount = 4u;
-    } else {
-        outTypes[3] = 0u;
-        outSizes[3] = 0u;
-    }
     return 1;
+}
+
+/* Exact SM8750 Linux iris_vpu_buffer.c hfi_buffer_non_comv_h265d / h264d.
+ * VP9 and AV1 do NOT use NON_COMV (returns 0).
+ * For 4K HEVC (3840x2176) this yields ~0x220000 (2.13 MiB, > 0x200000!),
+ * preventing firmware HFI_ERROR_INSUFFICIENT_RESOURCES (0x04000005). */
+static __inline uint32_t QcdxIrisCalcDecNonComvBytesPure(uint32_t width, uint32_t height,
+                                                        uint32_t codec) {
+    if (codec != DX_VED_CODEC_H264 &&
+        codec != DX_VED_CODEC_HEVC_8BIT &&
+        codec != DX_VED_CODEC_HEVC_10BIT) {
+        return 0u;
+    }
+    uint64_t w = QcdxIrisClampDim(width, 1280u, 64u, DX_VED_MAX_WIDTH);
+    uint64_t h = QcdxIrisClampDim(height, 720u, 64u, DX_VED_MAX_HEIGHT);
+    uint64_t aw64 = (w + 63ULL) & ~63ULL;
+    uint64_t ah64 = (h + 63ULL) & ~63ULL;
+    uint64_t lcuUnits = (aw64 / 16ULL) * (ah64 / 16ULL);
+    uint64_t bseSlices = ((lcuUnits * 32ULL) + 255ULL) & ~255ULL;
+    if (bseSlices > 3601ULL) bseSlices = 3601ULL;
+    uint64_t szBse = 2ULL * bseSlices * 64ULL;
+    uint64_t vppSlices = (bseSlices + 3ULL) & ~3ULL;
+    uint64_t szVpp = 2ULL * vppSlices * 256ULL;
+    if (szVpp > (1ULL << 20)) szVpp = (1ULL << 20);
+    uint64_t sz = ((szBse + 255ULL) & ~255ULL) +
+                  ((szVpp + 255ULL) & ~255ULL) +
+                  (((32ULL * 20ULL * 22ULL * 4ULL) + 255ULL) & ~255ULL) +
+                  (((4ULL * lcuUnits) + 255ULL) & ~255ULL) +
+                  (((32ULL * 16384ULL) + 255ULL) & ~255ULL) +
+                  4096ULL;
+    sz = (sz + 0xFFFFULL) & ~0xFFFFULL;
+    if (sz < 0x200000ULL) sz = 0x200000ULL;
+    if (sz > 0x1000000ULL) sz = 0x1000000ULL;
+    return (uint32_t)sz;
+}
+
+/* Exact SM8750 UBWC plane size (NV12_UBWC for 8-bit, TP10_UBWC for 10-bit)
+ * matching Linux iris_vpu_buffer.c size_av1d_ibc_nv12_ubwc / size_av1d_ibc_tp10_ubwc. */
+static __inline uint32_t QcdxIrisCalcUbwcPlaneBytesPure(uint32_t width, uint32_t height, int is10Bit) {
+    uint64_t w = QcdxIrisClampDim(width, 1280u, 64u, DX_VED_MAX_WIDTH);
+    uint64_t h = QcdxIrisClampDim(height, 720u, 64u, DX_VED_MAX_HEIGHT);
+    uint64_t hw = (w + 1ULL) >> 1;
+    uint64_t hh = (h + 1ULL) >> 1;
+    uint64_t yData, uvData, yMeta, uvMeta;
+    if (is10Bit) {
+        uint64_t w192 = ((w + 191ULL) / 192ULL) * 192ULL;
+        uint64_t stride = (((w192 * 4ULL) / 3ULL) + 255ULL) & ~255ULL;
+        uint64_t yH = (h + 15ULL) & ~15ULL;
+        uint64_t uvH = (hh + 15ULL) & ~15ULL;
+        yData = (stride * yH + 4095ULL) & ~4095ULL;
+        uvData = (stride * uvH + 4095ULL) & ~4095ULL;
+        uint64_t ymW = (((w + 47ULL) / 48ULL) + 63ULL) & ~63ULL;
+        uint64_t ymH = (((h + 3ULL) / 4ULL) + 15ULL) & ~15ULL;
+        yMeta = (ymW * ymH + 4095ULL) & ~4095ULL;
+        uint64_t uvmW = (((hw + 23ULL) / 24ULL) + 63ULL) & ~63ULL;
+        uint64_t uvmH = (((hh + 3ULL) / 4ULL) + 15ULL) & ~15ULL;
+        uvMeta = (uvmW * uvmH + 4095ULL) & ~4095ULL;
+    } else {
+        uint64_t stride = (w + 127ULL) & ~127ULL;
+        uint64_t yH = (h + 31ULL) & ~31ULL;
+        uint64_t uvH = (hh + 31ULL) & ~31ULL;
+        yData = (stride * yH + 4095ULL) & ~4095ULL;
+        uvData = (stride * uvH + 4095ULL) & ~4095ULL;
+        uint64_t ymW = (((w + 31ULL) / 32ULL) + 63ULL) & ~63ULL;
+        uint64_t ymH = (((h + 7ULL) / 8ULL) + 15ULL) & ~15ULL;
+        yMeta = (ymW * ymH + 4095ULL) & ~4095ULL;
+        uint64_t uvmW = (((hw + 15ULL) / 16ULL) + 63ULL) & ~63ULL;
+        uint64_t uvmH = (((hh + 7ULL) / 8ULL) + 15ULL) & ~15ULL;
+        uvMeta = (uvmW * uvmH + 4095ULL) & ~4095ULL;
+    }
+    uint64_t total = yData + uvData + yMeta + uvMeta;
+    if (total > QCDX_IRIS_MAX_DMA_ALLOC_BYTES) total = QCDX_IRIS_MAX_DMA_ALLOC_BYTES;
+    return (uint32_t)total;
+}
+
+/* Exact SM8750 hfi_buffer_ibc_av1d (HFI_BUFFER_PARTIAL_DATA = 0x5, required on PORT_BITSTREAM
+ * before HFI_CMD_START(PORT_BITSTREAM) for AV1 sessions on vpu35_4v.mbn). */
+static __inline uint32_t QcdxIrisCalcAv1PartialBytesPure(uint32_t width, uint32_t height) {
+    uint32_t ibc8 = QcdxIrisCalcUbwcPlaneBytesPure(width, height, 0);
+    uint32_t ibc10 = QcdxIrisCalcUbwcPlaneBytesPure(width, height, 1);
+    uint32_t sz = (ibc10 > ibc8) ? ibc10 : ibc8;
+    return (sz + 4095u) & ~4095u;
 }
 
 static __inline int QcdxIrisCalcEncIntBufSizesPure(uint32_t width, uint32_t height,
@@ -470,12 +665,234 @@ static __inline int QcdxIrisParseBatchHeaderPure(const uint8_t *cmdBytes, uint32
     return 1;
 }
 
-/* Parse real Decode VED_CMD_PROCESS_FRAME (0x1003):
- *   - Input bitstream @ +0x2D8 (gpuVa/+0x2D8, baseOff/+0x2E0, allocSz/+0x2F8, dataSz/+0x2FC, dataOff/+0x300)
- *   - Output YUV: OPB @ +0x1360 when OPB enabled; otherwise current DPB/target slot
- *     @ +0x360 + (currPicIdx & 0x3F) * 0x40 (lumaGpuVa/+0x00, lumaOff/+0x08, chromaOff/+0x28),
- *     with fallback to +0x1448 when present.
- */
+typedef struct qcdx_iris_dec_0x1003_info {
+    dx_ved_buf_desc_t inBs;
+    dx_ved_buf_desc_t outYuv;
+    uint32_t          codec;           /* DX_VED_CODEC_* */
+    uint32_t          widthPx;
+    uint32_t          heightPx;
+    uint32_t          dpbTableValid;   /* bit 0 of dpbValid field */
+    uint32_t          opbEnabled;      /* OPB output active */
+    uint32_t          chromaDelta;     /* chromaOff - lumaOff when DPB slot provides both */
+    uint32_t          picParamsOff;    /* +0x40 */
+    uint32_t          picParamsLen;
+    uint32_t          qmatrixOff;      /* +0x178 (H.264) / +0x128 (HEVC) / 0 (VP9/AV1) */
+    uint32_t          qmatrixLen;
+    uint32_t          av1TilesOff;     /* +0x15D8 (DXVA_Tile_AV1[]) for AV1, else 0 */
+    uint32_t          av1NumTiles;     /* *(u32*)(cmdBytes + 0x15D4) for AV1, else 0 */
+    uint8_t           currPicIdx;
+    uint8_t           reserved[7];
+} qcdx_iris_dec_0x1003_info_t;
+
+/* Multi-codec VED_CMD_PROCESS_FRAME (0x1003) decoder command extractor.
+ * Supports H.264 (0x14E0), HEVC (0x1728), VP9 (0x1368), and AV1 (>= 0x15E8),
+ * plus session DPB[64] VA/chromaDelta caching for Frame 1+ when dpbValid == 0. */
+static __inline int QcdxIrisExtractDecode0x1003ExPure(const uint8_t *cmdBytes, uint32_t cmdAvail,
+                                                      uint32_t sessionCodec,
+                                                      uint64_t cachedDpbVa[64],
+                                                      uint32_t cachedDpbChromaDelta[64],
+                                                      qcdx_iris_dec_0x1003_info_t *outInfo) {
+    if (!cmdBytes || !outInfo || cmdAvail < sizeof(ved_cmd_hdr_t)) return 0;
+    QcdxIrisPureZero(outInfo, sizeof(*outInfo));
+
+    const ved_cmd_hdr_t *ch = (const ved_cmd_hdr_t *)cmdBytes;
+    if (ch->major != QCT_VED_API_MAJOR || ch->minor != QCT_VED_API_MINOR ||
+        ch->cmdId != VED_CMD_PROCESS_FRAME ||
+        ch->cmdSize < DX_VED_PROCESS_FRAME_DEC_MIN_SIZE || ch->cmdSize > cmdAvail) {
+        return 0;
+    }
+
+    uint32_t codec = sessionCodec;
+    if (ch->cmdSize == DX_VED_PROCESS_FRAME_DEC_VP9_SIZE) {
+        if (codec != DX_VED_CODEC_VP9_8BIT && codec != DX_VED_CODEC_VP9_10BIT) {
+            codec = DX_VED_CODEC_VP9_8BIT;
+        }
+    } else if (ch->cmdSize == DX_VED_PROCESS_FRAME_DEC_HEVC_SIZE) {
+        if (codec != DX_VED_CODEC_HEVC_8BIT && codec != DX_VED_CODEC_HEVC_10BIT) {
+            codec = DX_VED_CODEC_HEVC_8BIT;
+        }
+    } else if (ch->cmdSize == DX_VED_PROCESS_FRAME_DEC_H264_SIZE) {
+        codec = DX_VED_CODEC_H264;
+    } else if (ch->cmdSize >= DX_VED_PROCESS_FRAME_DEC_AV1_MIN && codec == DX_VED_CODEC_AV1) {
+        codec = DX_VED_CODEC_AV1;
+    }
+
+    uint32_t currPicOff = 0x44u;
+    uint32_t bsOff = 0x2D8u;
+    uint32_t dpbValidOff = 0x358u;
+    uint32_t dpbOff = 0x360u;
+    uint32_t opbOff = 0x1360u;
+    uint32_t opbEn0 = 0x1440u;
+    uint32_t opbEn1 = 0x13D0u;
+    uint32_t picLen = 0x138u;
+    uint32_t qmatOff = 0x178u;
+    uint32_t qmatLen = 0x100u;
+
+    if (codec == DX_VED_CODEC_HEVC_8BIT || codec == DX_VED_CODEC_HEVC_10BIT) {
+        if (ch->cmdSize < 0x1690u) return 0;
+        currPicOff  = 0x46u;
+        bsOff       = 0x520u;
+        dpbValidOff = 0x5A0u;
+        dpbOff      = 0x5A8u;
+        opbOff      = 0x15A8u;
+        opbEn0      = 0x1688u;
+        opbEn1      = 0x1618u;
+        picLen      = 0xE8u;
+        qmatOff     = 0x128u;
+        qmatLen     = 0x3E8u;
+    } else if (codec == DX_VED_CODEC_VP9_8BIT || codec == DX_VED_CODEC_VP9_10BIT) {
+        if (ch->cmdSize < DX_VED_PROCESS_FRAME_DEC_VP9_SIZE) return 0;
+        currPicOff  = 0x40u;
+        bsOff       = 0x160u;
+        dpbValidOff = 0x1E0u;
+        dpbOff      = 0x1E8u;
+        opbOff      = 0x11E8u;
+        opbEn0      = 0x12C8u;
+        opbEn1      = 0x1258u;
+        picLen      = 0x110u;
+        qmatOff     = 0u;
+        qmatLen     = 0u;
+    } else if (codec == DX_VED_CODEC_AV1) {
+        if (ch->cmdSize < DX_VED_PROCESS_FRAME_DEC_AV1_MIN) return 0;
+        currPicOff  = 0x50u;
+        bsOff       = 0x3D0u;
+        dpbValidOff = 0x450u;
+        dpbOff      = 0x458u;
+        opbOff      = 0x1458u;
+        opbEn0      = 0x1538u;
+        opbEn1      = 0x14C8u;
+        picLen      = 0x390u;
+        qmatOff     = 0u;
+        qmatLen     = 0u;
+    } else {
+        /* H.264 default (allow >= 0x1378 for minimal unit-test synthetic packets) */
+        if (ch->cmdSize < 0x1378u) return 0;
+    }
+
+    /* Input bitstream descriptor: +0x00 gpuVa, +0x08 baseOff, +0x20 allocSz, +0x24 dataSz, +0x28 dataOff */
+    QcdxIrisPureCopy(&outInfo->inBs, cmdBytes + bsOff, sizeof(outInfo->inBs));
+    uint32_t allocSz = QcdxIrisReadU32(cmdBytes + bsOff + 0x20u);
+    uint32_t dataSz  = (bsOff + 0x28u <= ch->cmdSize) ? QcdxIrisReadU32(cmdBytes + bsOff + 0x24u) : 0u;
+    uint32_t dataOff = (bsOff + 0x2Cu <= ch->cmdSize) ? QcdxIrisReadU32(cmdBytes + bsOff + 0x28u) : 0u;
+    if (dataSz != 0u) {
+        outInfo->inBs.offset += dataOff;
+        outInfo->inBs.size = dataSz;
+    } else if (allocSz != 0u) {
+        outInfo->inBs.size = allocSz;
+    }
+
+    uint8_t currPicRaw = cmdBytes[currPicOff];
+    uint8_t currPic = (uint8_t)(currPicRaw & 0x7Fu);
+    uint32_t dpbValid = QcdxIrisReadU32(cmdBytes + dpbValidOff) & 1u;
+
+    /* Update session DPB[64] cache whenever dpbValid == 1 (Frame 0 or DPB rebind) */
+    if (cachedDpbVa && dpbValid && (dpbOff + 64u * 0x40u <= ch->cmdSize)) {
+        for (uint32_t i = 0u; i < 64u; i++) {
+            uint32_t sOff = dpbOff + i * 0x40u;
+            uint64_t lVa = 0ULL;
+            QcdxIrisPureCopy(&lVa, cmdBytes + sOff, sizeof(lVa));
+            uint32_t lOff = QcdxIrisReadU32(cmdBytes + sOff + 0x08u);
+            uint32_t cOff = QcdxIrisReadU32(cmdBytes + sOff + 0x28u);
+            cachedDpbVa[i] = lVa ? (lVa + (uint64_t)lOff) : 0ULL;
+            if (cachedDpbChromaDelta) {
+                cachedDpbChromaDelta[i] = (lVa && cOff > lOff) ? (cOff - lOff) : 0u;
+            }
+        }
+    }
+
+    uint32_t opbEn = 0u;
+    if (opbEn0 + 4u <= ch->cmdSize && (QcdxIrisReadU32(cmdBytes + opbEn0) & 1u)) opbEn = 1u;
+    if (opbEn1 + 4u <= ch->cmdSize && (QcdxIrisReadU32(cmdBytes + opbEn1) & 1u)) opbEn = 1u;
+
+    /* Resolve output YUV: OPB descriptor when populated, else DPB[currPic], else cached DPB[currPic] */
+    QcdxIrisPureCopy(&outInfo->outYuv, cmdBytes + opbOff, sizeof(outInfo->outYuv));
+    if (outInfo->outYuv.gpuVa != 0ULL) {
+        opbEn = 1u;
+    } else {
+        uint32_t slotIdx = (uint32_t)(currPic & 0x3Fu);
+        uint32_t slotOff = dpbOff + slotIdx * 0x40u;
+        uint64_t lumaVa = 0ULL;
+        uint32_t lumaOff = 0u, chromaOff = 0u;
+        if (slotOff + 0x30u <= ch->cmdSize) {
+            QcdxIrisPureCopy(&lumaVa, cmdBytes + slotOff, sizeof(lumaVa));
+            lumaOff = QcdxIrisReadU32(cmdBytes + slotOff + 0x08u);
+            chromaOff = QcdxIrisReadU32(cmdBytes + slotOff + 0x28u);
+        }
+        if (lumaVa != 0ULL) {
+            uint32_t cDelta = (chromaOff > lumaOff) ? (chromaOff - lumaOff) : 0u;
+            outInfo->outYuv.gpuVa = lumaVa;
+            outInfo->outYuv.offset = lumaOff;
+            outInfo->outYuv.size = cDelta ? (cDelta + cDelta / 2u) : 0u;
+            outInfo->chromaDelta = cDelta;
+            if (cachedDpbVa && cachedDpbVa[slotIdx] == 0ULL) {
+                cachedDpbVa[slotIdx] = lumaVa + (uint64_t)lumaOff;
+                if (cachedDpbChromaDelta) cachedDpbChromaDelta[slotIdx] = cDelta;
+            }
+        } else if (cachedDpbVa && cachedDpbVa[slotIdx] != 0ULL) {
+            uint32_t cDelta = cachedDpbChromaDelta ? cachedDpbChromaDelta[slotIdx] : 0u;
+            outInfo->outYuv.gpuVa = cachedDpbVa[slotIdx];
+            outInfo->outYuv.offset = 0u;
+            outInfo->outYuv.size = cDelta ? (cDelta + cDelta / 2u) : 0u;
+            outInfo->chromaDelta = cDelta;
+        }
+    }
+    if (outInfo->outYuv.gpuVa == 0ULL && codec == DX_VED_CODEC_H264 && ch->cmdSize >= 0x1454u) {
+        uint64_t dstVa = 0ULL;
+        QcdxIrisPureCopy(&dstVa, cmdBytes + 0x1448u, sizeof(dstVa));
+        if (dstVa != 0ULL) {
+            outInfo->outYuv.gpuVa = dstVa;
+            outInfo->outYuv.offset = 0u;
+            outInfo->outYuv.size = 0u;
+        }
+    }
+
+    /* Strict rejection of missing input/output GPU VA: NEVER overwrite input bitstream! */
+    if (outInfo->inBs.gpuVa == 0ULL || outInfo->outYuv.gpuVa == 0ULL ||
+        (outInfo->outYuv.gpuVa + outInfo->outYuv.offset) == (outInfo->inBs.gpuVa + outInfo->inBs.offset)) {
+        return 0;
+    }
+
+    uint32_t wPx = 0u, hPx = 0u;
+    if (codec == DX_VED_CODEC_H264) {
+        uint16_t mbsW = QcdxIrisReadU16(cmdBytes + 0x40u);
+        uint16_t mbsH = QcdxIrisReadU16(cmdBytes + 0x42u);
+        wPx = ((uint32_t)mbsW + 1u) * 16u;
+        hPx = ((uint32_t)mbsH + 1u) * 16u;
+    } else if (codec == DX_VED_CODEC_HEVC_8BIT || codec == DX_VED_CODEC_HEVC_10BIT) {
+        uint16_t wCb = QcdxIrisReadU16(cmdBytes + 0x40u);
+        uint16_t hCb = QcdxIrisReadU16(cmdBytes + 0x42u);
+        uint32_t shift = (uint32_t)(cmdBytes[0x48u] & 7u) + 3u;
+        wPx = (uint32_t)wCb << shift;
+        hPx = (uint32_t)hCb << shift;
+    } else if (codec == DX_VED_CODEC_VP9_8BIT || codec == DX_VED_CODEC_VP9_10BIT) {
+        wPx = QcdxIrisReadU32(cmdBytes + 0x44u);
+        hPx = QcdxIrisReadU32(cmdBytes + 0x48u);
+    } else if (codec == DX_VED_CODEC_AV1) {
+        wPx = QcdxIrisReadU32(cmdBytes + 0x40u);
+        hPx = QcdxIrisReadU32(cmdBytes + 0x44u);
+        if (ch->cmdSize >= 0x15D8u) {
+            uint32_t nTiles = QcdxIrisReadU32(cmdBytes + 0x15D4u);
+            if (nTiles > 0u && nTiles <= ((ch->cmdSize - 0x15D8u) >> 4)) {
+                outInfo->av1TilesOff = 0x15D8u;
+                outInfo->av1NumTiles = nTiles;
+            }
+        }
+    }
+
+    outInfo->codec = codec;
+    outInfo->widthPx = wPx;
+    outInfo->heightPx = hPx;
+    outInfo->dpbTableValid = dpbValid;
+    outInfo->opbEnabled = opbEn;
+    outInfo->picParamsOff = 0x40u;
+    outInfo->picParamsLen = picLen;
+    outInfo->qmatrixOff = qmatOff;
+    outInfo->qmatrixLen = qmatLen;
+    outInfo->currPicIdx = currPicRaw;
+    return 1;
+}
+
+/* Compatibility wrapper for H.264 single-frame callers & existing unit tests */
 static __inline int QcdxIrisExtractDecode0x1003Pure(const uint8_t *cmdBytes, uint32_t cmdAvail,
                                                     dx_ved_buf_desc_t *outInBs,
                                                     dx_ved_buf_desc_t *outOpbYuv,
@@ -484,84 +901,32 @@ static __inline int QcdxIrisExtractDecode0x1003Pure(const uint8_t *cmdBytes, uin
                                                     uint8_t *outCurrPicIdx,
                                                     uint32_t *outPicParamsValid) {
     if (!cmdBytes || !outInBs || !outOpbYuv) return 0;
-    if (cmdAvail < sizeof(ved_cmd_hdr_t)) return 0;
-    const ved_cmd_hdr_t *ch = (const ved_cmd_hdr_t *)cmdBytes;
-    if (ch->major != QCT_VED_API_MAJOR || ch->minor != QCT_VED_API_MINOR ||
-        ch->cmdId != VED_CMD_PROCESS_FRAME ||
-        ch->cmdSize < DX_VED_PROCESS_FRAME_DEC_MIN_SIZE || ch->cmdSize > cmdAvail) {
+    qcdx_iris_dec_0x1003_info_t info;
+    if (!QcdxIrisExtractDecode0x1003ExPure(cmdBytes, cmdAvail, DX_VED_CODEC_H264, NULL, NULL, &info)) {
         return 0;
     }
-
-    QcdxIrisPureCopy(outInBs, cmdBytes + DX_VED_DEC_BS_DESC_OFF, sizeof(*outInBs));
-    uint32_t allocSz = QcdxIrisReadU32(cmdBytes + DX_VED_DEC_BS_FILLED_OFF);
-    uint32_t dataSz  = (ch->cmdSize >= DX_VED_DEC_BS_FILLED_OFF + 8u)
-                       ? QcdxIrisReadU32(cmdBytes + DX_VED_DEC_BS_FILLED_OFF + 4u) : 0u;
-    uint32_t dataOff = (ch->cmdSize >= DX_VED_DEC_BS_FILLED_OFF + 12u)
-                       ? QcdxIrisReadU32(cmdBytes + DX_VED_DEC_BS_FILLED_OFF + 8u) : 0u;
-    if (dataSz != 0u) {
-        outInBs->offset += dataOff;
-        outInBs->size = dataSz;
-    } else if (allocSz != 0u) {
-        outInBs->size = allocSz;
-    }
-
-    uint8_t currPic = (uint8_t)(cmdBytes[DX_VED_DEC_CURR_PIC_IDX_OFF] & 0x7Fu);
-
-    QcdxIrisPureCopy(outOpbYuv, cmdBytes + DX_VED_DEC_OPB_DESC_OFF, sizeof(*outOpbYuv));
-    if (outOpbYuv->gpuVa == 0ULL) {
-        /* Standard D3D11 DXVA single-output path: decode target sits in DPB slot [currPic] @ +0x360 */
-        uint32_t slotIdx = (uint32_t)(currPic & 0x3Fu);
-        uint32_t slotOff = DX_VED_DEC_PIC_PARAMS_OFF + slotIdx * 0x40u;
-        if (slotOff + 0x30u <= ch->cmdSize) {
-            uint64_t lumaVa = 0ULL;
-            QcdxIrisPureCopy(&lumaVa, cmdBytes + slotOff, sizeof(lumaVa));
-            if (lumaVa != 0ULL) {
-                uint32_t lumaOff = QcdxIrisReadU32(cmdBytes + slotOff + 0x08u);
-                uint32_t chromaOff = QcdxIrisReadU32(cmdBytes + slotOff + 0x28u);
-                outOpbYuv->gpuVa = lumaVa;
-                outOpbYuv->offset = lumaOff;
-                outOpbYuv->size = (chromaOff > lumaOff)
-                                  ? ((chromaOff - lumaOff) + (chromaOff - lumaOff) / 2u)
-                                  : 0u;
-                outOpbYuv->allocIdx = 0u;
-                outOpbYuv->reserved = 0u;
-            }
-        }
-    }
-    if (outOpbYuv->gpuVa == 0ULL && ch->cmdSize >= 0x1454u) {
-        uint64_t dstVa = 0ULL;
-        QcdxIrisPureCopy(&dstVa, cmdBytes + 0x1448u, sizeof(dstVa));
-        if (dstVa != 0ULL) {
-            outOpbYuv->gpuVa = dstVa;
-            outOpbYuv->offset = 0u;
-            outOpbYuv->size = 0u;
-            outOpbYuv->allocIdx = 0u;
-            outOpbYuv->reserved = 0u;
-        }
-    }
-
-    /* Strict rejection of missing input/output GPU VA: NEVER overwrite input bitstream! */
-    if (outInBs->gpuVa == 0ULL || outOpbYuv->gpuVa == 0ULL || outOpbYuv->gpuVa == outInBs->gpuVa) {
-        return 0;
-    }
-
-    uint16_t mbsWMinus1 = QcdxIrisReadU16(cmdBytes + DX_VED_DEC_MBS_W_MINUS1_OFF);
-    uint16_t mbsHMinus1 = QcdxIrisReadU16(cmdBytes + DX_VED_DEC_MBS_H_MINUS1_OFF);
-    if (outWidthPx) *outWidthPx = ((uint32_t)mbsWMinus1 + 1u) * 16u;
-    if (outHeightPx) *outHeightPx = ((uint32_t)mbsHMinus1 + 1u) * 16u;
-    if (outCurrPicIdx) *outCurrPicIdx = cmdBytes[DX_VED_DEC_CURR_PIC_IDX_OFF];
-    if (outPicParamsValid) *outPicParamsValid = (QcdxIrisReadU32(cmdBytes + DX_VED_DEC_PIC_PARAMS_VALID_OFF) & 1u);
+    *outInBs = info.inBs;
+    *outOpbYuv = info.outYuv;
+    if (outWidthPx) *outWidthPx = info.widthPx;
+    if (outHeightPx) *outHeightPx = info.heightPx;
+    if (outCurrPicIdx) *outCurrPicIdx = info.currPicIdx;
+    if (outPicParamsValid) *outPicParamsValid = info.dpbTableValid;
     return 1;
 }
 
 #ifndef QCDX_HOST_TEST
 typedef struct QCDX_ADAPTER QCDX_ADAPTER;
 typedef struct QCDX_DMA QCDX_DMA;
+typedef struct QCDX_JOB QCDX_JOB;
 
 VOID QcdxIrisPopulateAdapterVideoInfo(qct_video_info2_t *out);
 NTSTATUS QcdxIrisHandleInfoEscape(QCDX_ADAPTER *a, qct_escape_dada_iris_info_t *info);
-NTSTATUS QcdxIrisHandleVedEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size, qct_escape_header_t *hdr);
+NTSTATUS QcdxIrisHandleVedEscape(QCDX_ADAPTER *a, PVOID ownerDevice, PVOID buf, ULONG size, qct_escape_header_t *hdr);
 NTSTATUS QcdxIrisSubmitVideo(QCDX_ADAPTER *a, const QCDX_DMA *dma);
+NTSTATUS QcdxIrisSubmitVideoAsync(QCDX_ADAPTER *a, QCDX_JOB *job, BOOLEAN *deferredOut);
+ULONG QcdxIrisPollVideoCompletions(QCDX_ADAPTER *a, BOOLEAN waitShort, ULONG *inFlightOut);
+VOID QcdxIrisDrainAllVideo(QCDX_ADAPTER *a);
+VOID QcdxIrisCleanupOwner(QCDX_ADAPTER *a, PVOID ownerDevice, PVOID ownerProcess);
 VOID QcdxIrisShutdown(QCDX_ADAPTER *a);
 #endif
 

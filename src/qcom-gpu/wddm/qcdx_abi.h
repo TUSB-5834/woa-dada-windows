@@ -1801,20 +1801,24 @@ QCT_STATIC_ASSERT(sizeof(dx_ved_surface_list_hdr_t) == 0x48u,
 #define IRIS_DMA_WINDOW_BASE                0x80000000ULL
 #define IRIS_DMA_WINDOW_END                 0xE0000000ULL /* [0x80000000, 0xDFFFFFFF] */
 
-/* Verified VedCmd (qcdxkm8480.sys / qcdx12arm64xum.dll) command layouts */
+/* Verified VedCmd (qcdxkm8480.sys / qcdxkm8750 / qcdx11arm64xum.dll) command layouts */
 #define DX_VED_MAX_WIDTH                    8192u
 #define DX_VED_MAX_HEIGHT                   8192u
 #define DX_VED_BATCH_FIRST_CMD_OFF          0x44u  /* qcdx12 0x18013d478, qcdxkm8480 0x1400bc63c */
 #define DX_VED_DEC_MBS_W_MINUS1_OFF         0x40u
 #define DX_VED_DEC_MBS_H_MINUS1_OFF         0x42u
 #define DX_VED_DEC_CURR_PIC_IDX_OFF         0x44u
-#define DX_VED_DEC_BS_DESC_OFF              0x2D8u /* dx_ved_buf_desc_t */
-#define DX_VED_DEC_BS_FILLED_OFF            0x2F8u /* uint32_t */
-#define DX_VED_DEC_PIC_PARAMS_VALID_OFF     0x358u /* uint32_t bit 0 */
-#define DX_VED_DEC_PIC_PARAMS_OFF           0x360u /* codec PicParams */
-#define DX_VED_DEC_OPB_DESC_OFF             0x1360u/* dx_ved_buf_desc_t */
-#define DX_VED_PROCESS_FRAME_DEC_MIN_SIZE   0x1378u/* covers +0x1360 + sizeof(dx_ved_buf_desc_t) */
-#define DX_VED_PROCESS_FRAME_DEC_SIZE       0x14E0u/* full qcdxkm8480.sys 0x1003 decode command */
+#define DX_VED_DEC_BS_DESC_OFF              0x2D8u /* H.264 dx_ved_buf_desc_t */
+#define DX_VED_DEC_BS_FILLED_OFF            0x2F8u /* H.264 uint32_t */
+#define DX_VED_DEC_PIC_PARAMS_VALID_OFF     0x358u /* H.264 uint32_t bit 0 */
+#define DX_VED_DEC_PIC_PARAMS_OFF           0x360u /* H.264 DPB[64] */
+#define DX_VED_DEC_OPB_DESC_OFF             0x1360u/* H.264 OPB dx_ved_buf_desc_t */
+#define DX_VED_PROCESS_FRAME_DEC_MIN_SIZE   0x1368u/* covers VP9 (0x1368), H264 (0x14E0), AV1 (>=0x15E8), HEVC (0x1728) */
+#define DX_VED_PROCESS_FRAME_DEC_H264_SIZE  0x14E0u
+#define DX_VED_PROCESS_FRAME_DEC_HEVC_SIZE  0x1728u
+#define DX_VED_PROCESS_FRAME_DEC_VP9_SIZE   0x1368u
+#define DX_VED_PROCESS_FRAME_DEC_AV1_MIN    0x15E8u
+#define DX_VED_PROCESS_FRAME_DEC_SIZE       0x14E0u/* legacy alias for H.264 0x1003 decode command */
 #define DX_VED_PROCESS_FRAME_ENC_MIN_SIZE   0x98u
 #define DX_VED_QUERY_TIMESTAMP_SIZE         0x68u  /* qcdxkm8480 0x1400d2f38 */
 #define DX_VED_FRAME_META_SIZE              0x70u  /* qcdxkm8480 0x1400d6d10 */

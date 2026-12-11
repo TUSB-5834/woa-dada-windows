@@ -65,8 +65,14 @@ typedef struct {
     QCDX_SHARED_MEMORY Shared;
 } QCDX_MEMORY;
 
-#define QCDX_VIDEO_VA_BASE    0x40000000ULL
-#define QCDX_VIDEO_VA_END     0x80000000ULL
+#define QCDX_VIDEO_VA_BASE    0x80000000ULL
+#define QCDX_VIDEO_VA_END     0xFF000000ULL
+#define QCDX_MAX_MDL_BYTES    (15u * 1024u * 1024u) /* Keep IoAllocateMdl Mdl->Size <= 30768 < 32767 */
+
+#define QCDX_PAGING_SEG1      1u
+#define QCDX_PAGING_SEG2      2u
+#define QCDX_PAGING_VIRTUAL   3u
+#define QCDX_PAGING_MDL       4u
 
 struct QCDX_ALLOCATION {
     qct_allocation_info_t Info;
@@ -171,6 +177,8 @@ typedef enum {
     QcdxDmaSignalFence = 8,
     QcdxDmaFlushTlb = 9,
     QcdxDmaVideoSubmit = 10,
+    QcdxDmaChunkedFill = 11,
+    QcdxDmaChunkedTransfer = 12,
 } QCDX_DMA_OP;
 
 typedef struct QCDX_DMA {
@@ -217,6 +225,18 @@ typedef struct QCDX_DMA {
             RECT PresentRects[32];
         };
         struct {
+            ULONGLONG ChunkSrcAddr;
+            ULONGLONG ChunkDstAddr;
+            PMDL      ChunkSrcMdl;
+            PMDL      ChunkDstMdl;
+            SIZE_T    ChunkSrcMdlOff;
+            SIZE_T    ChunkDstMdlOff;
+            ULONG     ChunkFillValue;
+            UCHAR     ChunkSrcKind;
+            UCHAR     ChunkDstKind;
+            UCHAR     ChunkReserved[2];
+        };
+        struct {
             ULONGLONG VideoRootPhysical;
             ULONGLONG VideoIbVa;
             ULONG VideoNode;
@@ -230,7 +250,7 @@ typedef struct QCDX_DMA {
 C_ASSERT(sizeof(QCDX_DMA) <= QCDX_DMA_BYTES);
 C_ASSERT(FIELD_OFFSET(QCDX_DMA, VideoHeapPayload) < FIELD_OFFSET(QCDX_DMA, Ibs));
 
-typedef struct {
+typedef struct QCDX_JOB {
     LIST_ENTRY Entry;
     ULONGLONG HardwareFence;
     ULONG Fence;
@@ -239,7 +259,7 @@ typedef struct {
     BOOLEAN HasIrqTicket;
     BOOLEAN Dynamic;
     BOOLEAN IsHwQueue;
-    UCHAR ReservedJob;
+    BOOLEAN OnVideoQueue;
     QCDX_HWQUEUE *HwQueue;
     volatile LONG64 *ProgressFenceCpuVa;
     ULONGLONG ProgressFenceId;
@@ -374,9 +394,13 @@ struct QCDX_ADAPTER {
     HANDLE Thread;
     HANDLE DisplayThread;
     HANDLE VsyncThread;
+    HANDLE VideoThread;
     KEVENT Wake;
     KEVENT DisplayWake;
     KEVENT VsyncWake;
+    KEVENT VideoWake;
+    LIST_ENTRY VideoPending;
+    volatile LONG VideoPendingCount;
     KDPC WakeDpc;
     KDPC DisplayWakeDpc;
     KDPC VsyncWakeDpc;
@@ -568,7 +592,11 @@ NTSTATUS QcdxSharedUnmap(QCDX_ADAPTER *adapter, SIZE_T page, SIZE_T count);
 NTSTATUS QcdxPhysicalAddress(QCDX_ADAPTER *adapter, ULONG segment, ULONGLONG offset, PULONGLONG physical);
 NTSTATUS QcdxCopyKernelMappings(QCDX_ADAPTER *adapter, ULONGLONG root);
 NTSTATUS QcdxResolveGpuAddress(QCDX_ADAPTER *adapter, ULONGLONG root, ULONGLONG address, PULONGLONG physical);
+NTSTATUS QcdxMapSharedCpuEx(QCDX_ADAPTER *adapter, ULONGLONG address, SIZE_T bytes,
+                            MEMORY_CACHING_TYPE cache, PVOID *map, PMDL *mapping);
 NTSTATUS QcdxMapSharedCpu(QCDX_ADAPTER *adapter, ULONGLONG address, SIZE_T bytes, PVOID *map, PMDL *mapping);
+NTSTATUS QcdxExecuteChunkedFill(QCDX_ADAPTER *adapter, const QCDX_DMA *dma);
+NTSTATUS QcdxExecuteChunkedTransfer(QCDX_ADAPTER *adapter, const QCDX_DMA *dma);
 NTSTATUS QcdxMapVideoVaCpu(QCDX_ADAPTER *adapter, ULONGLONG root, ULONGLONG videoVa, SIZE_T bytes, PVOID *map, PMDL *mapping);
 BOOLEAN QcdxQueryVideoAllocLayout(QCDX_ADAPTER *adapter, ULONGLONG videoVa,
                                   BOOLEAN *outIsUbwc, ULONG *outPitch,
@@ -577,10 +605,15 @@ BOOLEAN QcdxQueryVideoAllocLayout(QCDX_ADAPTER *adapter, ULONGLONG videoVa,
 NTSTATUS QcdxMapUserGpuVaForVideo(QCDX_ADAPTER *adapter, ULONGLONG root, ULONGLONG address,
                                   SIZE_T bytes, PVOID *map, PMDL *mapping,
                                   PULONGLONG contigPhys32);
+NTSTATUS QcdxCopyVideoVaChunked(QCDX_ADAPTER *adapter, ULONGLONG root, ULONGLONG videoVa,
+                                PVOID hostBuf, SIZE_T totalBytes, BOOLEAN writeToVideo);
 VOID QcdxReleaseMappings(QCDX_DMA *dma);
 NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION *args);
 NTSTATUS APIENTRY QcdxDestroyAllocation(HANDLE adapter, const DXGKARG_DESTROYALLOCATION *args);
 NTSTATUS APIENTRY QcdxBuildPagingBuffer(HANDLE adapter, DXGKARG_BUILDPAGINGBUFFER *args);
+
+/* qcdx_miniport.c */
+BOOLEAN QcdxReadServiceDwordParam(PCWSTR valueName, PULONG outValue);
 
 /* qcdx_escape.c */
 BOOLEAN QcdxIsEscapeSupported(const QCDX_ADAPTER *adapter, uint32_t escapeCode);
@@ -683,6 +716,8 @@ BOOLEAN QcdxInterruptComplete(PVOID context);
 VOID QcdxFreezeFences(QCDX_ADAPTER *adapter, ULONG boundaries[QCDX_MAX_NODES]);
 QCDX_JOB *QcdxTakePending(QCDX_ADAPTER *adapter);
 VOID QcdxWorker(PVOID context);
+VOID QcdxVideoWorker(PVOID context);
+VOID QcdxCompleteVideoJob(QCDX_ADAPTER *adapter, QCDX_JOB *job);
 VOID QcdxWaitGpuIdleForUnmap(QCDX_ADAPTER *adapter);
 NTSTATUS APIENTRY QcdxRender(HANDLE context, DXGKARG_RENDER *args);
 NTSTATUS APIENTRY QcdxPatch(HANDLE adapter, const DXGKARG_PATCH *args);
