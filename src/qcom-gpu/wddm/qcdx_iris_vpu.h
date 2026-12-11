@@ -175,7 +175,7 @@ static __inline void QcdxIrisPopulateVideoInfoPure(qct_video_info2_t *out) {
         0x200u, 0x200u, 4u, 4u, 240u, 1036800u, 0x100u, 4u, 0u
     };
     static const qct_video_common_caps_t kEncCaps8K = {
-        0x200u, 0x200u, 6u, 6u, 240u, 979200u, 0x100u, 6u, 0u
+        0x200u, 0x200u, 6u, 6u, 240u, 3888000u, 0x110u, 6u, 0u
     };
     static const qct_video_common_caps_t kVp8DecCaps = {
         0x100u, 0x100u, 4u, 4u, 120u, 489600u, 0x100u, 4u, 0u
@@ -750,6 +750,26 @@ static __inline uint32_t QcdxIrisMapVedEncRcModePure(uint32_t vedRcMode) {
     case 4u: return 1u; /* CBR_CFR */
     default: return 0u; /* VBR_CFR */
     }
+}
+
+/* Pack HFI_PROP_SIGNAL_COLOR_INFO (PAYLOAD_U32_PACK) matching Linux mainline
+ * iris_hfi_gen2_packet.c:iris_hfi_gen2_get_color_info().
+ * Standard values: BT.709 limited = (1, 1, 1, 0) -> 0x35010101;
+ *                  BT.601 limited = (6, 6, 6, 0) -> 0x35060606;
+ *                  BT.2020 PQ     = (9, 16, 9, 0) -> 0x35091009. */
+static __inline uint32_t QcdxIrisPackColorInfoPure(uint32_t primaries, uint32_t transfer,
+                                                   uint32_t matrix, int fullRange) {
+    uint32_t videoFormat = 5u; /* Unspecified video format */
+    uint32_t signalPresent = 1u;
+    uint32_t descPresent = 1u;
+    uint32_t rangeBit = fullRange ? 1u : 0u;
+    return (matrix & 0xFFu) |
+           ((transfer & 0xFFu) << 8) |
+           ((primaries & 0xFFu) << 16) |
+           ((descPresent & 1u) << 24) |
+           ((rangeBit & 1u) << 25) |
+           ((videoFormat & 7u) << 26) |
+           ((signalPresent & 1u) << 29);
 }
 
 typedef struct qcdx_iris_enc_0x1003_info {

@@ -399,6 +399,9 @@ typedef struct {
     BOOLEAN      InputDone;
     BOOLEAN      OutputDone;
     BOOLEAN      EventEmitted;
+    BOOLEAN      DirectIn;
+    ULONG        DirectInIova;
+    ULONG        DirectInBytes;
     ULONG        OutBytes;
     ULONG        OutFilledLen;
     ULONG        OutFilledOffset;
@@ -525,6 +528,8 @@ typedef struct {
     IRIS_DMA_BUF StagingOut[IRIS_PIPE_DEPTH];
     ULONG     DirectOutIova[IRIS_PIPE_DEPTH];
     ULONG     DirectOutCap[IRIS_PIPE_DEPTH];
+    ULONG     DirectInIova[IRIS_PIPE_DEPTH];
+    ULONG     DirectInCap[IRIS_PIPE_DEPTH];
     PPFN_NUMBER DirectPfnScratch;
     ULONG     DirectPfnScratchCap;
     IRIS_DMA_BUF Av1DefStagingIn;
@@ -1847,6 +1852,123 @@ static BOOLEAN IrisTryMapDirectOutLocked(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
     return TRUE;
 }
 
+static BOOLEAN IrisEnsureDirectInIovaLocked(QCDX_IRIS_STATE *s, IRIS_SESSION *sess,
+                                            ULONG slotIdx, ULONG needBytes) {
+    if (!s || !s->Vcm.Active || !sess || slotIdx >= IRIS_PIPE_DEPTH || !needBytes ||
+        needBytes > IRIS_MAX_DMA_ALLOC_BYTES) {
+        return FALSE;
+    }
+    ULONG aligned = (needBytes + PAGE_SIZE - 1u) & ~(PAGE_SIZE - 1u);
+    if (sess->DirectInIova[slotIdx] && sess->DirectInCap[slotIdx] >= aligned) {
+        return TRUE;
+    }
+    if (sess->DirectInIova[slotIdx] && sess->DirectInCap[slotIdx]) {
+        IrisVcmUnmapPagesLocked(s, sess->DirectInIova[slotIdx], sess->DirectInCap[slotIdx]);
+        (VOID)QcdxIrisVcmFreePure(&s->Vcm.Alloc, sess->DirectInIova[slotIdx], sess->DirectInCap[slotIdx]);
+        sess->DirectInIova[slotIdx] = 0u;
+        sess->DirectInCap[slotIdx] = 0u;
+    }
+    ULONG iova = QcdxIrisVcmAllocPure(&s->Vcm.Alloc, aligned);
+    if (!iova) return FALSE;
+    sess->DirectInIova[slotIdx] = iova;
+    sess->DirectInCap[slotIdx] = aligned;
+    return TRUE;
+}
+
+/* Ephemeral DirectIn VCM zero-copy for hardware encode: maps user D3D11 NV12/P010
+ * texture pages directly into apps_smmu CB81 (stitching 4K-aligned Y + ZeroPage
+ * padding rows + UV planes when D3D11 height isn't 32-row aligned, e.g. 4K/8K).
+ * Unmapped immediately when FW releases PORT_RAW (InputDone) BEFORE DX_VED_EVT_ENCODE_DONE. */
+static BOOLEAN IrisTryMapDirectInLocked(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
+                                        IRIS_SESSION *sess, ULONG slotIdx,
+                                        ULONGLONG root, ULONGLONG encInVa,
+                                        ULONG srcPitch, ULONG srcUvOff, ULONG srcAllocBytes,
+                                        ULONG *directIovaOut, ULONG *directBytesOut) {
+    if (!a || !s || !s->Vcm.Active || !s->EnableDirectOut || !sess || slotIdx >= IRIS_PIPE_DEPTH) {
+        return FALSE;
+    }
+    ULONG dstStride = sess->EncInStrideY;
+    ULONG dstYBytes = sess->EncInYBytes;
+    ULONG dstFrameBytes = sess->EncInFrameBytes;
+    ULONG h = sess->Height ? sess->Height : 720u;
+    if (!encInVa || (encInVa & (PAGE_SIZE - 1ULL)) != 0ULL ||
+        !dstStride || !dstYBytes || !dstFrameBytes || srcPitch != dstStride) {
+        return FALSE;
+    }
+    ULONG alignedFrame = (dstFrameBytes + PAGE_SIZE - 1u) & ~(PAGE_SIZE - 1u);
+    if (!alignedFrame || alignedFrame > IRIS_MAX_DMA_ALLOC_BYTES) {
+        return FALSE;
+    }
+    ULONG totalPages = alignedFrame >> 12;
+    ULONG yRealBytes = dstStride * h;
+    ULONG uvRealBytes = dstStride * ((h + 1u) / 2u);
+    ULONG uvRealAligned = (uvRealBytes + PAGE_SIZE - 1u) & ~(PAGE_SIZE - 1u);
+
+    BOOLEAN contiguous = FALSE;
+    if (srcUvOff == dstYBytes && srcAllocBytes >= alignedFrame) {
+        contiguous = TRUE;
+    } else {
+        if (!a->Memory.ZeroPagePhys) return FALSE;
+        if ((srcUvOff & (PAGE_SIZE - 1u)) != 0u ||
+            (dstYBytes & (PAGE_SIZE - 1u)) != 0u ||
+            (yRealBytes & (PAGE_SIZE - 1u)) != 0u) {
+            return FALSE;
+        }
+        if (srcUvOff < yRealBytes || dstYBytes < yRealBytes) return FALSE;
+        if ((ULONGLONG)srcUvOff + (ULONGLONG)uvRealAligned > (ULONGLONG)srcAllocBytes) return FALSE;
+        if ((dstYBytes >> 12) + (uvRealAligned >> 12) > totalPages) return FALSE;
+    }
+
+    if (!sess->DirectPfnScratch || sess->DirectPfnScratchCap < totalPages) {
+        if (sess->DirectPfnScratch) {
+            ExFreePoolWithTag(sess->DirectPfnScratch, QCDX_TAG);
+            sess->DirectPfnScratch = NULL;
+            sess->DirectPfnScratchCap = 0u;
+        }
+        sess->DirectPfnScratch = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                                 (SIZE_T)totalPages * sizeof(PFN_NUMBER), QCDX_TAG);
+        if (!sess->DirectPfnScratch) return FALSE;
+        sess->DirectPfnScratchCap = totalPages;
+    }
+
+    NTSTATUS st;
+    if (contiguous) {
+        st = QcdxFetchVideoVaPfns(a, root, encInVa, alignedFrame, sess->DirectPfnScratch, totalPages);
+    } else {
+        ULONG yRealPages = yRealBytes >> 12;
+        ULONG dstYPages = dstYBytes >> 12;
+        ULONG uvPages = uvRealAligned >> 12;
+        PFN_NUMBER zeroPfn = (PFN_NUMBER)(a->Memory.ZeroPagePhys >> 12);
+        st = QcdxFetchVideoVaPfns(a, root, encInVa, yRealBytes, sess->DirectPfnScratch, yRealPages);
+        if (NT_SUCCESS(st)) {
+            for (ULONG p = yRealPages; p < dstYPages; p++) {
+                sess->DirectPfnScratch[p] = zeroPfn;
+            }
+            st = QcdxFetchVideoVaPfns(a, root, encInVa + (ULONGLONG)srcUvOff, uvRealAligned,
+                                      sess->DirectPfnScratch + dstYPages, uvPages);
+            if (NT_SUCCESS(st)) {
+                for (ULONG p = dstYPages + uvPages; p < totalPages; p++) {
+                    sess->DirectPfnScratch[p] = zeroPfn;
+                }
+            }
+        }
+    }
+    if (!NT_SUCCESS(st)) return FALSE;
+
+    if (!IrisEnsureDirectInIovaLocked(s, sess, slotIdx, alignedFrame)) return FALSE;
+    ULONG iova = sess->DirectInIova[slotIdx];
+    /* Map with Attr0=NC (0xF43) to match dxgmms2 MmWriteCombined D3D11 surfaces */
+    st = IrisVcmMapPfnsNoFlushLocked(s, iova, sess->DirectPfnScratch, totalPages, FALSE);
+    if (!NT_SUCCESS(st)) {
+        IrisVcmUnmapPagesLocked(s, iova, alignedFrame);
+        return FALSE;
+    }
+    IrisVcmFlushTlbLocked(s);
+    *directIovaOut = iova;
+    *directBytesOut = alignedFrame;
+    return TRUE;
+}
+
 static NTSTATUS IrisDmaAllocFull(QCDX_IRIS_STATE *s, ULONG bytes, BOOLEAN cached,
                                  BOOLEAN needCpuMap, IRIS_DMA_BUF *out) {
     if (!out || !bytes || bytes > IRIS_MAX_DMA_ALLOC_BYTES) {
@@ -2625,7 +2747,7 @@ static NTSTATUS IrisDrainMessages(QCDX_IRIS_STATE *s, ULONG expectSessionId,
         if (KeQueryInterruptTime() < spinEnd) {
             KeStallExecutionProcessor(10);
         } else {
-            IrisWaitHiResUs(s, 500u);
+            IrisWaitHiResUs(s, 120u);
         }
     } while (KeQueryInterruptTime() < end);
 
@@ -2912,7 +3034,8 @@ static NTSTATUS IrisCalcDecIntBufSizes(IRIS_SESSION *sess) {
 
 static NTSTATUS IrisCalcEncIntBufSizes(IRIS_SESSION *sess) {
     uint32_t cnt = 0u;
-    ULONG reconCnt = (sess->EncBFrames > 0u) ? 4u : 3u;
+    ULONGLONG px = (ULONGLONG)sess->Width * (ULONGLONG)sess->Height;
+    ULONG reconCnt = (sess->EncBFrames > 0u) ? 4u : ((px > 4096ULL * 2160ULL) ? 2u : 3u);
     if (!QcdxIrisCalcEncIntBufSizesExPure(sess->Width, sess->Height, sess->Codec, reconCnt,
                                           sess->IntBufTypes, sess->IntBufSizes, &cnt)) {
         return STATUS_INVALID_PARAMETER;
@@ -3008,7 +3131,8 @@ static NTSTATUS IrisAllocSessionInternalBufs(QCDX_IRIS_STATE *s, IRIS_SESSION *s
         ULONG w = QcdxIrisClampDim(sess->Width, 1280u, 96u, DX_VED_MAX_WIDTH);
         ULONG h = QcdxIrisClampDim(sess->Height, 720u, 96u, DX_VED_MAX_HEIGHT);
         BOOLEAN is10Bit = (sess->PixelFormat == DX_VED_FMT_P010) || (sess->Codec == DX_VED_CODEC_HEVC_10BIT);
-        ULONG reconCnt = (sess->EncBFrames > 0u) ? 4u : 3u;
+        ULONGLONG px = (ULONGLONG)w * (ULONGLONG)h;
+        ULONG reconCnt = (sess->EncBFrames > 0u) ? 4u : ((px > 4096ULL * 2160ULL) ? 2u : 3u);
         ULONG lineBytes = QcdxIrisCalcEncLineBytesPure(w, h, sess->Codec, is10Bit ? 1 : 0);
         ULONG dpbBytes = QcdxIrisCalcEncDpbBytesPure(w, h, is10Bit ? 1 : 0, reconCnt);
         sess->AllocW = w;
@@ -3794,7 +3918,10 @@ static NTSTATUS IrisStartEncodeSession(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s, IRIS
     ULONG hfiLinStride = is10Bit ? (strideY / 2u) : strideY;
     ULONG linStride[2] = { ((hfiLinStride & 0xFFFFu) << 16) | (scanlineY & 0xFFFFu),
                            ((hfiLinStride & 0xFFFFu) << 16) | (scanlineUV & 0xFFFFu) };
-    ULONG colorInfo = 0x14000000u; /* Default unspecified color info (matches iris_hfi_gen2_set_colorspace) */
+    /* Emit standard VUI colorimetry: BT.709 limited for HD/4K/8K, BT.601 limited for SD */
+    ULONG colorInfo = (w >= 1280u || h >= 720u)
+                      ? QcdxIrisPackColorInfoPure(1u, 1u, 1u, 0)
+                      : QcdxIrisPackColorInfoPure(6u, 6u, 6u, 0);
 
     ULONG fpsNum = sess->FpsNum ? sess->FpsNum : 30u;
     ULONG fpsDen = sess->FpsDen ? sess->FpsDen : 1u;
@@ -4035,6 +4162,14 @@ static VOID IrisDestroySessionLocked(QCDX_IRIS_STATE *s, IRIS_SESSION *sess) {
                 }
                 sess->DirectOutIova[i] = 0u;
                 sess->DirectOutCap[i] = 0u;
+            }
+            if (sess->DirectInIova[i] && sess->DirectInCap[i]) {
+                if (s && s->Vcm.Active) {
+                    IrisVcmUnmapPagesLocked(s, sess->DirectInIova[i], sess->DirectInCap[i]);
+                    (VOID)QcdxIrisVcmFreePure(&s->Vcm.Alloc, sess->DirectInIova[i], sess->DirectInCap[i]);
+                }
+                sess->DirectInIova[i] = 0u;
+                sess->DirectInCap[i] = 0u;
             }
         }
         IrisDmaFree(s, &sess->Av1DefStagingIn);
@@ -4908,7 +5043,19 @@ static ULONG IrisCollectEncodeSlotsLocked(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
         IRIS_ENC_SLOT *es = &sess->EncPipe[slotIdx];
         if (!es->InUse) continue;
 
-        if (es->OutputDone && !es->EventEmitted) {
+        /* Unmap ephemeral DirectIn CB81 leaf PTEs immediately once FW releases PORT_RAW
+         * (or on session error), strictly BEFORE signalling inputBufferReleased to UMD. */
+        if (es->DirectIn && (es->InputDone || sess->SessionErrored)) {
+            KeMemoryBarrier();
+            if (s->Vcm.Active && es->DirectInIova && es->DirectInBytes) {
+                IrisVcmUnmapPagesLocked(s, es->DirectInIova, es->DirectInBytes);
+            }
+            es->DirectIn = FALSE;
+            es->DirectInIova = 0u;
+            es->DirectInBytes = 0u;
+        }
+
+        if (es->OutputDone && !es->EventEmitted && (!es->DirectIn || es->InputDone)) {
             ULONG filledLen = es->OutFilledLen;
             ULONG srcOff = es->OutFilledOffset;
             ULONG bsHeadWord = 0u;
@@ -5592,7 +5739,7 @@ static NTSTATUS IrisExecuteFrameSubmit(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
         (VOID)IrisDrainMessages(s, sess->HfiSessionId, 0u, 0u, 0u, &dummyOk, sess);
         (VOID)IrisCollectEncodeSlotsLocked(a, s, sess);
 
-        /* Pick a free slot; if all 4 slots are in-flight, wait up to 500 ms for one to complete */
+        /* Pick a free slot; if all 4 slots are in-flight, poll with 120us HiResTimer up to 500 ms */
         ULONG slotIdx = IRIS_PIPE_DEPTH;
         ULONGLONG slotWaitEnd = KeQueryInterruptTime() + 5000000ULL;
         for (;;) {
@@ -5604,9 +5751,10 @@ static NTSTATUS IrisExecuteFrameSubmit(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
                 }
             }
             if (slotIdx < IRIS_PIPE_DEPTH || sess->SessionErrored) break;
-            (VOID)IrisDrainMessages(s, sess->HfiSessionId, 0u, 0u, 5u, &dummyOk, sess);
+            (VOID)IrisDrainMessages(s, sess->HfiSessionId, 0u, 0u, 0u, &dummyOk, sess);
             (VOID)IrisCollectEncodeSlotsLocked(a, s, sess);
             if (KeQueryInterruptTime() >= slotWaitEnd) break;
+            IrisWaitHiResUs(s, 120u);
         }
         if (sess->SessionErrored) return STATUS_UNSUCCESSFUL;
         if (slotIdx >= IRIS_PIPE_DEPTH) {
@@ -5623,49 +5771,61 @@ static NTSTATUS IrisExecuteFrameSubmit(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
         ULONG w = sess->Width ? sess->Width : 1280u;
         ULONG h = sess->Height ? sess->Height : 720u;
         ULONG rowBytes = is10Bit ? (w * 2u) : w;
+        BOOLEAN usedDirectIn = FALSE;
+        ULONG directInIova = 0u, directInBytes = 0u;
         NTSTATUS st = STATUS_SUCCESS;
         if (!inDesc->gpuVa || encInVa < inDesc->gpuVa || !dstStride || !dstScanY || !dstFrameBytes ||
             dstFrameBytes > IRIS_MAX_DMA_ALLOC_BYTES) {
             st = STATUS_INVALID_PARAMETER;
         } else {
-            st = IrisEnsureStagingBufEx(s, &sess->StagingIn[slotIdx], (dstFrameBytes + 255u) & ~255u, FALSE);
-            if (NT_SUCCESS(st)) {
-                BOOLEAN inIsUbwc = FALSE;
-                ULONG srcPitch = 0u, srcYScan = 0u, srcAllocBytes = 0u, dbg0 = 0u, dbg1 = 0u;
-                (VOID)QcdxQueryVideoAllocLayout(a, encInVa, &inIsUbwc, &srcPitch, &srcYScan,
-                                                &srcAllocBytes, &dbg0, &dbg1);
-                if (srcPitch < rowBytes || srcPitch > rowBytes * 4u) {
-                    srcPitch = dstStride;
-                }
-                ULONG srcUvOff = chromaDelta ? chromaDelta
-                                             : (srcYScan >= h ? (srcPitch * srcYScan) : (srcPitch * h));
-                if (srcPitch == dstStride) {
-                    ULONG yCopy = dstStride * h;
-                    ULONG uvCopy = dstStride * ((h + 1u) / 2u);
-                    if (srcAllocBytes != 0u && yCopy > srcAllocBytes) yCopy = srcAllocBytes;
-                    if (srcAllocBytes != 0u && srcUvOff < srcAllocBytes && uvCopy > srcAllocBytes - srcUvOff) {
-                        uvCopy = srcAllocBytes - srcUvOff;
-                    }
-                    st = IrisCopyVideoVaToDmaBufAtOffset(a, root, encInVa, &sess->StagingIn[slotIdx], 0u, yCopy);
-                    if (NT_SUCCESS(st) && uvCopy > 0u) {
-                        st = IrisCopyVideoVaToDmaBufAtOffset(a, root, encInVa + (ULONGLONG)srcUvOff,
-                                                             &sess->StagingIn[slotIdx], dstYBytes, uvCopy);
-                    }
-                } else {
-                    for (ULONG r = 0u; r < h && NT_SUCCESS(st); r++) {
-                        st = IrisCopyVideoVaToDmaBufAtOffset(a, root,
-                                                             encInVa + (ULONGLONG)r * (ULONGLONG)srcPitch,
-                                                             &sess->StagingIn[slotIdx], r * dstStride, rowBytes);
-                    }
-                    ULONG uvH = (h + 1u) / 2u;
-                    for (ULONG r = 0u; r < uvH && NT_SUCCESS(st); r++) {
-                        st = IrisCopyVideoVaToDmaBufAtOffset(a, root,
-                                                             encInVa + (ULONGLONG)srcUvOff + (ULONGLONG)r * (ULONGLONG)srcPitch,
-                                                             &sess->StagingIn[slotIdx], dstYBytes + r * dstStride, rowBytes);
-                    }
-                }
+            BOOLEAN inIsUbwc = FALSE;
+            ULONG srcPitch = 0u, srcYScan = 0u, srcAllocBytes = 0u, dbg0 = 0u, dbg1 = 0u;
+            (VOID)QcdxQueryVideoAllocLayout(a, encInVa, &inIsUbwc, &srcPitch, &srcYScan,
+                                            &srcAllocBytes, &dbg0, &dbg1);
+            if (srcPitch < rowBytes || srcPitch > rowBytes * 4u) {
+                srcPitch = dstStride;
+            }
+            ULONG srcUvOff = chromaDelta ? chromaDelta
+                                         : (srcYScan >= h ? (srcPitch * srcYScan) : (srcPitch * h));
+
+            /* Fast path: DirectIn VCM zero-copy (maps user D3D11 NV12/P010 pages into CB81) */
+            if (!inIsUbwc &&
+                IrisTryMapDirectInLocked(a, s, sess, slotIdx, root, encInVa,
+                                         srcPitch, srcUvOff, srcAllocBytes,
+                                         &directInIova, &directInBytes)) {
+                usedDirectIn = TRUE;
+                KeMemoryBarrier();
+            } else {
+                st = IrisEnsureStagingBufEx(s, &sess->StagingIn[slotIdx], (dstFrameBytes + 255u) & ~255u, FALSE);
                 if (NT_SUCCESS(st)) {
-                    KeMemoryBarrier();
+                    if (srcPitch == dstStride) {
+                        ULONG yCopy = dstStride * h;
+                        ULONG uvCopy = dstStride * ((h + 1u) / 2u);
+                        if (srcAllocBytes != 0u && yCopy > srcAllocBytes) yCopy = srcAllocBytes;
+                        if (srcAllocBytes != 0u && srcUvOff < srcAllocBytes && uvCopy > srcAllocBytes - srcUvOff) {
+                            uvCopy = srcAllocBytes - srcUvOff;
+                        }
+                        st = IrisCopyVideoVaToDmaBufAtOffset(a, root, encInVa, &sess->StagingIn[slotIdx], 0u, yCopy);
+                        if (NT_SUCCESS(st) && uvCopy > 0u) {
+                            st = IrisCopyVideoVaToDmaBufAtOffset(a, root, encInVa + (ULONGLONG)srcUvOff,
+                                                                 &sess->StagingIn[slotIdx], dstYBytes, uvCopy);
+                        }
+                    } else {
+                        for (ULONG r = 0u; r < h && NT_SUCCESS(st); r++) {
+                            st = IrisCopyVideoVaToDmaBufAtOffset(a, root,
+                                                                 encInVa + (ULONGLONG)r * (ULONGLONG)srcPitch,
+                                                                 &sess->StagingIn[slotIdx], r * dstStride, rowBytes);
+                        }
+                        ULONG uvH = (h + 1u) / 2u;
+                        for (ULONG r = 0u; r < uvH && NT_SUCCESS(st); r++) {
+                            st = IrisCopyVideoVaToDmaBufAtOffset(a, root,
+                                                                 encInVa + (ULONGLONG)srcUvOff + (ULONGLONG)r * (ULONGLONG)srcPitch,
+                                                                 &sess->StagingIn[slotIdx], dstYBytes + r * dstStride, rowBytes);
+                        }
+                    }
+                    if (NT_SUCCESS(st)) {
+                        KeMemoryBarrier();
+                    }
                 }
             }
         }
@@ -5679,12 +5839,14 @@ static NTSTATUS IrisExecuteFrameSubmit(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
         ULONG outBytes = outDesc->size ? outDesc->size : outBytesHint;
         if (outBytesHint > outBytes && outBytesHint <= IRIS_MAX_DMA_ALLOC_BYTES) outBytes = outBytesHint;
         if (!outDesc->gpuVa || outVa < outDesc->gpuVa || !outBytes || outBytes > IRIS_MAX_DMA_ALLOC_BYTES) {
+            if (usedDirectIn) IrisVcmUnmapPagesLocked(s, directInIova, directInBytes);
             QcdxTraceRecord(a, 0xF8u, 3u, (ULONG)outDesc->gpuVa, outBytesHint, STATUS_INVALID_PARAMETER);
             return STATUS_INVALID_PARAMETER;
         }
         ULONG stageOutBytes = (outBytes < 0x200000u) ? 0x200000u : outBytes;
         st = IrisEnsureStagingBufEx(s, &sess->StagingOut[slotIdx], stageOutBytes, TRUE);
         if (!NT_SUCCESS(st)) {
+            if (usedDirectIn) IrisVcmUnmapPagesLocked(s, directInIova, directInBytes);
             QcdxTraceRecord(a, 0xF8u, 3u, (ULONG)outDesc->gpuVa, stageOutBytes, st);
             return st;
         }
@@ -5707,6 +5869,9 @@ static NTSTATUS IrisExecuteFrameSubmit(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
         IRIS_ENC_SLOT *es = &sess->EncPipe[slotIdx];
         RtlZeroMemory(es, sizeof(*es));
         es->InUse = TRUE;
+        es->DirectIn = usedDirectIn;
+        es->DirectInIova = directInIova;
+        es->DirectInBytes = directInBytes;
         es->OutBytes = outBytes;
         es->OutVa = outVa;
         es->OutRoot = root;
@@ -5719,22 +5884,36 @@ static NTSTATUS IrisExecuteFrameSubmit(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
 
         /* Match Linux mainline iris_hfi_gen2_session_queue_buffer: separate HFI headers
          * for PORT_BITSTREAM (output) and PORT_RAW (input). */
+        IRIS_DMA_BUF directInDesc;
+        const IRIS_DMA_BUF *inQueueBuf = &sess->StagingIn[slotIdx];
+        if (usedDirectIn) {
+            RtlZeroMemory(&directInDesc, sizeof(directInDesc));
+            directInDesc.Phys = (ULONGLONG)directInIova;
+            directInDesc.Bytes = directInBytes;
+            inQueueBuf = &directInDesc;
+        }
         st = IrisQueueSingleBuf(s, sess, IRIS_HFI_BUF_BIN, IRIS_HFI_PORT_BITSTREAM,
                                 &sess->StagingOut[slotIdx], slotIdx, 0u, 0ULL);
         if (NT_SUCCESS(st)) {
             st = IrisQueueSingleBuf(s, sess, IRIS_HFI_BUF_RAW, IRIS_HFI_PORT_RAW,
-                                    &sess->StagingIn[slotIdx], slotIdx, dstFrameBytes, es->Timestamp);
+                                    inQueueBuf, slotIdx, dstFrameBytes, es->Timestamp);
         }
         if (!NT_SUCCESS(st)) {
+            if (usedDirectIn) IrisVcmUnmapPagesLocked(s, directInIova, directInBytes);
             RtlZeroMemory(es, sizeof(*es));
             if (sess->EncPipeCount > 0u) sess->EncPipeCount--;
             return st;
         }
 
-        /* Poll briefly: STAGE_1 finishes immediately; STAGE_2 buffers Frame 0 until Frame 1 / DRAIN */
+        /* Frame 0 in STAGE_2 is buffered in FW lookahead -> 0ms non-blocking drain (no 20ms stall).
+         * Once >=2 frames are in flight, wait with 120us HiResTimer so the completed frame event is
+         * already queued before qcvidencarm64xum's GET_NEXT_EVT thread falls into Sleep(1ms). */
         BOOLEAN gotOut = FALSE;
-        ULONG waitMs = (sess->EncPipeCount <= 1u) ? 20u : 100u;
-        (VOID)IrisDrainMessages(s, sess->HfiSessionId, IRIS_HFI_CMD_BUFFER, 0u, waitMs, &gotOut, sess);
+        if (sess->EncPipeCount <= 1u) {
+            (VOID)IrisDrainMessages(s, sess->HfiSessionId, 0u, 0u, 0u, &gotOut, sess);
+        } else {
+            (VOID)IrisDrainMessages(s, sess->HfiSessionId, IRIS_HFI_CMD_BUFFER, 0u, 100u, &gotOut, sess);
+        }
         (VOID)IrisCollectEncodeSlotsLocked(a, s, sess);
         if (sess->SessionErrored) {
             return STATUS_UNSUCCESSFUL;
@@ -5748,7 +5927,8 @@ static NTSTATUS IrisExecuteFrameSubmit(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
             QcdxTraceRecord(a, 0xFAu,
                             ((usIn & 0xFFFFu) << 16) | (usMap & 0xFFFFu),
                             ((usHfi & 0xFFFFu) << 16) | (sess->EncPipeCount & 0xFFFFu),
-                            (s->CurrentPllMhz << 16) | (sess->FramesSubmitted & 0xFFFFu),
+                            (usedDirectIn ? 0x80000000u : 0u) | ((s->CurrentPllMhz & 0x7FFFu) << 16) |
+                            (sess->FramesSubmitted & 0xFFFFu),
                             STATUS_SUCCESS);
             QcdxTraceRecord(a, 0xF8u, 4u, (slotIdx << 24) | (dstFrameBytes & 0xFFFFFFu),
                             sess->LastOutFilledLen,
