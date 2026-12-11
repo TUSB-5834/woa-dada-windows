@@ -1127,12 +1127,19 @@ static BOOLEAN InterruptRoutine(PVOID context, ULONG message) {
 
 static VOID DpcRoutine(PVOID context) {
     QCDX_ADAPTER *a = context;
-    GpuDpc(&a->Hardware);
-    KeSetEvent(&a->Wake, IO_NO_INCREMENT, FALSE);
     BOOLEAN schedPending = (InterlockedExchange(&a->SchedulerDpcPending, 0) != 0);
     BOOLEAN nfPending = (InterlockedExchange(&a->NativeFenceDpcPending, 0) != 0);
     if (schedPending || nfPending) {
         a->Dxgk.DxgkCbNotifyDpc(a->Dxgk.DeviceHandle);
+    }
+    GpuDpc(&a->Hardware);
+    BOOLEAN needWake = QcdxRetireFastDpc(a);
+    if (!needWake && a->Hardware.Online &&
+        (KeQueryInterruptTime() - a->Hardware.PerfLast >= 200000ULL)) {
+        needWake = TRUE;
+    }
+    if (needWake) {
+        KeSetEvent(&a->Wake, IO_NO_INCREMENT, FALSE);
     }
     if (nfPending) {
         QcdxNativeFenceDpcNotify(a);

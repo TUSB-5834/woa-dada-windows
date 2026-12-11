@@ -282,6 +282,8 @@ BOOLEAN QcdxInterruptComplete(PVOID context) {
     if (!a->Hardware.Online || !a->Hardware.Memory.Cpu || a->Stopping || a->Failed) return TRUE;
     ULONGLONG completed = *(volatile ULONGLONG *)a->Hardware.Memory.Cpu;
     KeMemoryBarrier();
+    ULONG hwQueueNodeMask = 0u;
+    BOOLEAN anyRetired = FALSE;
     while (a->IrqRead != a->IrqWrite) {
         KeMemoryBarrier();
         ULONG slot = a->IrqRead % RTL_NUMBER_OF(a->IrqRecords);
@@ -291,38 +293,50 @@ BOOLEAN QcdxInterruptComplete(PVOID context) {
             InterlockedExchange64(a->IrqRecords[slot].ExtraFenceCpuVa,
                                   (LONG64)a->IrqRecords[slot].ExtraFenceValue);
             a->IrqRecords[slot].ExtraFenceCpuVa = NULL;
-            KeMemoryBarrier();
         }
 
         if (a->IrqRecords[slot].FenceCpuVa) {
             InterlockedExchange64(a->IrqRecords[slot].FenceCpuVa,
                                   (LONG64)a->IrqRecords[slot].FenceValue);
             a->IrqRecords[slot].FenceCpuVa = NULL;
-            KeMemoryBarrier();
         }
 
-        if (a->IrqRecords[slot].Node < QCDX_MAX_NODES) {
-            InterlockedIncrement64(&a->NodeCompleteCount[a->IrqRecords[slot].Node]);
+        ULONG node = a->IrqRecords[slot].Node;
+        if (node < QCDX_MAX_NODES) {
+            InterlockedIncrement64(&a->NodeCompleteCount[node]);
         }
 
         if (a->IrqRecords[slot].IsHwQueue) {
-            DXGKARGCB_NOTIFY_INTERRUPT_DATA notification = {0};
-            notification.InterruptType = DXGK_INTERRUPT_MONITORED_FENCE_SIGNALED;
-            notification.MonitoredFenceSignaled.NodeOrdinal = a->IrqRecords[slot].Node;
-            notification.MonitoredFenceSignaled.EngineOrdinal = 0;
-            a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle, &notification);
+            if (node < QCDX_MAX_NODES) {
+                hwQueueNodeMask |= (1u << node);
+            }
         } else if (a->IrqRecords[slot].Fence) {
+            KeMemoryBarrier();
             DXGKARGCB_NOTIFY_INTERRUPT_DATA notification = {0};
             notification.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
             notification.Flags.EvaluateLegacyMonitoredFences = 1;
             notification.DmaCompleted.SubmissionFenceId = a->IrqRecords[slot].Fence;
-            notification.DmaCompleted.NodeOrdinal = a->IrqRecords[slot].Node;
+            notification.DmaCompleted.NodeOrdinal = node;
 
-            QcdxPublishFence(&a->Completed[a->IrqRecords[slot].Node], a->IrqRecords[slot].Fence);
+            QcdxPublishFence(&a->Completed[node], a->IrqRecords[slot].Fence);
             a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle, &notification);
         }
 
         InterlockedIncrement((volatile LONG *)&a->IrqRead);
+        anyRetired = TRUE;
+    }
+    if (hwQueueNodeMask) {
+        KeMemoryBarrier();
+        for (ULONG n = 0u; n < QCDX_MAX_NODES; n++) {
+            if (!(hwQueueNodeMask & (1u << n))) continue;
+            DXGKARGCB_NOTIFY_INTERRUPT_DATA notification = {0};
+            notification.InterruptType = DXGK_INTERRUPT_MONITORED_FENCE_SIGNALED;
+            notification.MonitoredFenceSignaled.NodeOrdinal = n;
+            notification.MonitoredFenceSignaled.EngineOrdinal = 0;
+            a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle, &notification);
+        }
+    }
+    if (anyRetired) {
         InterlockedExchange(&a->SchedulerDpcPending, 1);
         a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
     }
@@ -443,20 +457,71 @@ static BOOLEAN TakePreemption(QCDX_ADAPTER *a, PULONG node, PULONG fence) {
 VOID QcdxRetire(QCDX_ADAPTER *a) {
     if (a->Failed && !a->Stopping) return;
     ULONGLONG completed = a->Hardware.Memory.Cpu ? *(volatile ULONGLONG *)a->Hardware.Memory.Cpu : 0;
-    for (;;) {
-        PLIST_ENTRY entry = ExInterlockedRemoveHeadList(&a->Inflight, &a->QueueLock);
-        if (!entry) break;
-        QCDX_JOB *job = CONTAINING_RECORD(entry, QCDX_JOB, Entry);
+    LIST_ENTRY retired;
+    InitializeListHead(&retired);
+
+    KIRQL old;
+    KeAcquireSpinLock(&a->QueueLock, &old);
+    while (!IsListEmpty(&a->Inflight)) {
+        QCDX_JOB *job = CONTAINING_RECORD(a->Inflight.Flink, QCDX_JOB, Entry);
         BOOLEAN irqPending = job->HasIrqTicket && ((LONG)(a->IrqRead - job->IrqTicket) < 0);
         BOOLEAN fencePending = job->Fence && A830FenceAfter(job->Fence, a->Completed[job->Node]);
         if (!a->Stopping && !a->Failed &&
             (job->HardwareFence > completed || irqPending || fencePending)) {
-            ExInterlockedInsertHeadList(&a->Inflight, entry, &a->QueueLock);
             break;
         }
+        RemoveHeadList(&a->Inflight);
+        InsertTailList(&retired, &job->Entry);
+    }
+    KeReleaseSpinLock(&a->QueueLock, old);
+
+    while (!IsListEmpty(&retired)) {
+        PLIST_ENTRY entry = RemoveHeadList(&retired);
+        QCDX_JOB *job = CONTAINING_RECORD(entry, QCDX_JOB, Entry);
         QcdxFinishJob(job, TRUE);
         QcdxRecycleJob(a, job);
     }
+}
+
+BOOLEAN QcdxRetireFastDpc(QCDX_ADAPTER *a) {
+    if (a->Stopping || a->Failed || a->PreemptPending ||
+        InterlockedCompareExchange(&a->SuspendPendingCount, 0, 0) != 0) {
+        return TRUE;
+    }
+    ULONGLONG completed = a->Hardware.Memory.Cpu ? *(volatile ULONGLONG *)a->Hardware.Memory.Cpu : 0;
+    LIST_ENTRY retired;
+    InitializeListHead(&retired);
+    BOOLEAN needWake = FALSE;
+
+    KIRQL old;
+    KeAcquireSpinLock(&a->QueueLock, &old);
+    while (!IsListEmpty(&a->Inflight)) {
+        QCDX_JOB *job = CONTAINING_RECORD(a->Inflight.Flink, QCDX_JOB, Entry);
+        BOOLEAN irqPending = job->HasIrqTicket && ((LONG)(a->IrqRead - job->IrqTicket) < 0);
+        BOOLEAN fencePending = job->Fence && A830FenceAfter(job->Fence, a->Completed[job->Node]);
+        if (job->HardwareFence > completed || irqPending || fencePending) {
+            break;
+        }
+        if (job->Dynamic || job->Dma.VideoHeapPayload ||
+            job->Dma.SourceMdl || job->Dma.DestinationMdl) {
+            needWake = TRUE;
+            break;
+        }
+        RemoveHeadList(&a->Inflight);
+        InsertTailList(&retired, &job->Entry);
+    }
+    if (!needWake && !IsListEmpty(&a->Pending)) {
+        needWake = TRUE;
+    }
+    KeReleaseSpinLock(&a->QueueLock, old);
+
+    while (!IsListEmpty(&retired)) {
+        PLIST_ENTRY entry = RemoveHeadList(&retired);
+        QCDX_JOB *job = CONTAINING_RECORD(entry, QCDX_JOB, Entry);
+        QcdxFinishJob(job, TRUE);
+        QcdxRecycleJob(a, job);
+    }
+    return needWake;
 }
 
 QCDX_JOB *QcdxTakePending(QCDX_ADAPTER *a) {
@@ -1750,33 +1815,66 @@ NTSTATUS APIENTRY QcdxSubmitCommandToHwQueue(HANDLE adapter, const DXGKARG_SUBMI
             KeAcquireSpinLock(&a->QueueLock, &old);
             if (!a->Stopping && !a->Failed && !a->PreemptPending &&
                 IsListEmpty(&a->Pending) &&
-                !InterlockedCompareExchange(&a->WorkerBusy, 0, 0) &&
-                (a->IrqWrite - a->IrqRead < RTL_NUMBER_OF(a->IrqRecords)) &&
-                !IsListEmpty(&a->Free)) {
-                PLIST_ENTRY entry = RemoveHeadList(&a->Free);
-                QCDX_JOB *job = CONTAINING_RECORD(entry, QCDX_JOB, Entry);
-                job->Dynamic = FALSE;
-                job->HardwareFence = 0;
-                job->Fence = 0u;
-                job->Node = node;
-                job->IrqTicket = 0;
-                job->HasIrqTicket = FALSE;
-                job->IsHwQueue = TRUE;
-                job->HwQueue = q;
-                job->ProgressFenceCpuVa = progCpuVa;
-                job->ProgressFenceId = progFenceId;
-                RtlCopyMemory(&job->Dma, &slice[0], FIELD_OFFSET(QCDX_DMA, Ibs));
-                job->Dma.Context = c;
-                InterlockedIncrement(&a->CpuBarriers);
-                NTSTATUS deferred = IssueDeferredFenceOrNop(a, job);
-                if (NT_SUCCESS(deferred)) {
-                    InsertTailList(&a->Inflight, &job->Entry);
+                !InterlockedCompareExchange(&a->WorkerBusy, 0, 0)) {
+                BOOLEAN sigValid = (slice[0].Operation != QcdxDmaSignalFence) ||
+                                   (slice[0].Destination && (((ULONG_PTR)slice[0].Destination & 7ULL) == 0ULL));
+                if (sigValid &&
+                    a->IrqRead == a->IrqWrite &&
+                    a->Hardware.Memory.Cpu &&
+                    *(volatile ULONGLONG *)a->Hardware.Memory.Cpu >= a->Hardware.Submitted) {
+                    if (slice[0].Operation == QcdxDmaSignalFence) {
+                        InterlockedExchange64((volatile LONG64 *)slice[0].Destination,
+                                              (LONG64)slice[0].MonitoredFenceValue);
+                    }
+                    if (progCpuVa) {
+                        InterlockedExchange64(progCpuVa, (LONG64)progFenceId);
+                    }
+                    KeMemoryBarrier();
+                    if (node < QCDX_MAX_NODES) {
+                        InterlockedIncrement64(&a->NodeCompleteCount[node]);
+                    }
                     KeReleaseSpinLock(&a->QueueLock, old);
+
+                    DXGKARGCB_NOTIFY_INTERRUPT_DATA notify;
+                    RtlZeroMemory(&notify, sizeof(notify));
+                    notify.InterruptType = DXGK_INTERRUPT_MONITORED_FENCE_SIGNALED;
+                    notify.MonitoredFenceSignaled.NodeOrdinal = node;
+                    notify.MonitoredFenceSignaled.EngineOrdinal = 0;
+                    SignalDxgkData(a, &notify);
+
+                    InterlockedDecrement(&c->ActiveJobs);
+                    ExReleaseRundownProtection(&q->Jobs);
+                    ExReleaseRundownProtection(&c->Jobs);
                     InterlockedIncrement(&a->TraceHwQueueSubmitCount);
                     return STATUS_SUCCESS;
                 }
-                InterlockedDecrement(&a->CpuBarriers);
-                InsertHeadList(&a->Free, &job->Entry);
+                if ((a->IrqWrite - a->IrqRead < RTL_NUMBER_OF(a->IrqRecords)) &&
+                    !IsListEmpty(&a->Free)) {
+                    PLIST_ENTRY entry = RemoveHeadList(&a->Free);
+                    QCDX_JOB *job = CONTAINING_RECORD(entry, QCDX_JOB, Entry);
+                    job->Dynamic = FALSE;
+                    job->HardwareFence = 0;
+                    job->Fence = 0u;
+                    job->Node = node;
+                    job->IrqTicket = 0;
+                    job->HasIrqTicket = FALSE;
+                    job->IsHwQueue = TRUE;
+                    job->HwQueue = q;
+                    job->ProgressFenceCpuVa = progCpuVa;
+                    job->ProgressFenceId = progFenceId;
+                    RtlCopyMemory(&job->Dma, &slice[0], FIELD_OFFSET(QCDX_DMA, Ibs));
+                    job->Dma.Context = c;
+                    InterlockedIncrement(&a->CpuBarriers);
+                    NTSTATUS deferred = IssueDeferredFenceOrNop(a, job);
+                    if (NT_SUCCESS(deferred)) {
+                        InsertTailList(&a->Inflight, &job->Entry);
+                        KeReleaseSpinLock(&a->QueueLock, old);
+                        InterlockedIncrement(&a->TraceHwQueueSubmitCount);
+                        return STATUS_SUCCESS;
+                    }
+                    InterlockedDecrement(&a->CpuBarriers);
+                    InsertHeadList(&a->Free, &job->Entry);
+                }
             }
             KeReleaseSpinLock(&a->QueueLock, old);
         }

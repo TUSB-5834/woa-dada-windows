@@ -714,6 +714,7 @@ VOID QcdxEnsureUmdRegistryDefaults(QCDX_ADAPTER *adapter, BOOLEAN ubwcActive);
 VOID QcdxFinishJob(QCDX_JOB *job, BOOLEAN signal);
 VOID QcdxRecycleJob(QCDX_ADAPTER *adapter, QCDX_JOB *job);
 VOID QcdxRetire(QCDX_ADAPTER *adapter);
+BOOLEAN QcdxRetireFastDpc(QCDX_ADAPTER *adapter);
 BOOLEAN QcdxInterruptComplete(PVOID context);
 VOID QcdxFreezeFences(QCDX_ADAPTER *adapter, ULONG boundaries[QCDX_MAX_NODES]);
 QCDX_JOB *QcdxTakePending(QCDX_ADAPTER *adapter);
