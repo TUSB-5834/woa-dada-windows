@@ -607,6 +607,8 @@ NTSTATUS QcdxMapUserGpuVaForVideo(QCDX_ADAPTER *adapter, ULONGLONG root, ULONGLO
                                   PULONGLONG contigPhys32);
 NTSTATUS QcdxCopyVideoVaChunked(QCDX_ADAPTER *adapter, ULONGLONG root, ULONGLONG videoVa,
                                 PVOID hostBuf, SIZE_T totalBytes, BOOLEAN writeToVideo);
+NTSTATUS QcdxFetchVideoVaPfns(QCDX_ADAPTER *adapter, ULONGLONG root, ULONGLONG videoVa,
+                              SIZE_T bytes, PPFN_NUMBER pfnsOut, SIZE_T maxPages);
 VOID QcdxReleaseMappings(QCDX_DMA *dma);
 NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION *args);
 NTSTATUS APIENTRY QcdxDestroyAllocation(HANDLE adapter, const DXGKARG_DESTROYALLOCATION *args);

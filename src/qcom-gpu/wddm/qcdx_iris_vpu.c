@@ -368,6 +368,9 @@ typedef struct {
     BOOLEAN      NoOutput;
     BOOLEAN      SkipFirstEmptyFbd; /* Patch 25d: AV1 show_frame==0 && showable_frame==1 */
     BOOLEAN      DualFbdFrame;      /* TRUE for entire lifetime of a dual-FBD slot */
+    BOOLEAN      DirectOut;         /* TRUE when VPU writes directly into user D3D11 texture via VCM */
+    ULONG        DirectIova;
+    ULONG        DirectBytes;
     ULONG        InBytes;
     ULONG        OutBytes;
     ULONG        OutFilledLen;
@@ -481,6 +484,10 @@ typedef struct {
     uint32_t  CachedDpbChromaDelta[64];
     IRIS_DMA_BUF StagingIn[IRIS_PIPE_DEPTH];
     IRIS_DMA_BUF StagingOut[IRIS_PIPE_DEPTH];
+    ULONG     DirectOutIova[IRIS_PIPE_DEPTH];
+    ULONG     DirectOutCap[IRIS_PIPE_DEPTH];
+    PPFN_NUMBER DirectPfnScratch;
+    ULONG     DirectPfnScratchCap;
     IRIS_DMA_BUF Av1DefStagingIn;
     IRIS_PIPE_SLOT Pipe[IRIS_PIPE_DEPTH];
     ULONG     PipeHead;
@@ -539,6 +546,7 @@ typedef struct QCDX_IRIS_STATE {
     ULONG     RpmhVoteCount;
     IRIS_RPMH_VOTE RpmhVotes[6];
     PEX_TIMER HiResTimer;
+    BOOLEAN   EnableDirectOut;
     IRIS_VCM  Vcm;
     IRIS_DMA_BUF QueueBuf;
     PUCHAR    QueueVa;
@@ -1623,6 +1631,12 @@ static VOID IrisVcmStartLocked(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s) {
     if (NT_SUCCESS(st)) {
         QcdxIrisVcmInitPure(&vcm->Alloc);
         vcm->Active = TRUE;
+        ULONG enDirect = 1u;
+        if (QcdxReadServiceDwordParam(L"EnableIrisDirectOut", &enDirect) && enDirect == 0u) {
+            s->EnableDirectOut = FALSE;
+        } else {
+            s->EnableDirectOut = TRUE;
+        }
     } else {
         IrisVcmFreeAllPtPages(vcm);
         MmUnmapIoSpace(vcm->SmmuBase, IRIS_SMMU_APERTURE_SIZE);
@@ -1635,15 +1649,14 @@ static VOID IrisVcmStartLocked(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s) {
     }
 }
 
-static NTSTATUS IrisVcmMapMdlNoFlushLocked(QCDX_IRIS_STATE *s, ULONG iova, PMDL mdl,
-                                           ULONG bytes, BOOLEAN cached) {
+static NTSTATUS IrisVcmMapPfnsNoFlushLocked(QCDX_IRIS_STATE *s, ULONG iova,
+                                            const PFN_NUMBER *pfns, ULONG pages, BOOLEAN cached) {
     IRIS_VCM *vcm = &s->Vcm;
-    ULONG pages = bytes >> 12;
-    PPFN_NUMBER pfn = MmGetMdlPfnArray(mdl);
     /* ARM64 Stage-1 4K leaf PTE: nG(0x800) | AF(0x400) | SH=ISH(0x300) | AP=RW(0x40) | AttrIndx | Page(3) */
     ULONGLONG attr = cached ? 0x0000000000000F47ULL : 0x0000000000000F43ULL;
 
-    for (ULONG p = 0u; p < pages; p++) {
+    ULONG p = 0u;
+    while (p < pages) {
         ULONG va = iova + (p << 12);
         ULONG l3Idx = va >> 21; /* 0..2047 covering 4 GiB */
         if (l3Idx >= RTL_NUMBER_OF(vcm->L3Cpu)) return STATUS_INVALID_ADDRESS;
@@ -1658,22 +1671,138 @@ static NTSTATUS IrisVcmMapMdlNoFlushLocked(QCDX_IRIS_STATE *s, ULONG iova, PMDL 
             ((PULONGLONG)vcm->L2Cpu[gi])[e2] = l3Phys | 3ULL;
         }
         PULONGLONG l3 = (PULONGLONG)vcm->L3Cpu[l3Idx];
-        l3[(va >> 12) & 511u] = ((ULONGLONG)pfn[p] << 12) | attr;
+        ULONG startE = (va >> 12) & 511u;
+        ULONG chunk = 512u - startE;
+        if (chunk > pages - p) chunk = pages - p;
+        for (ULONG k = 0u; k < chunk; k++) {
+            l3[startE + k] = ((ULONGLONG)pfns[p + k] << 12) | attr;
+        }
+        p += chunk;
     }
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS IrisVcmMapMdlNoFlushLocked(QCDX_IRIS_STATE *s, ULONG iova, PMDL mdl,
+                                           ULONG bytes, BOOLEAN cached) {
+    return IrisVcmMapPfnsNoFlushLocked(s, iova, MmGetMdlPfnArray(mdl), bytes >> 12, cached);
 }
 
 static VOID IrisVcmUnmapPagesLocked(QCDX_IRIS_STATE *s, ULONG iova, ULONG bytes) {
     IRIS_VCM *vcm = &s->Vcm;
     ULONG pages = bytes >> 12;
-    for (ULONG p = 0u; p < pages; p++) {
+    ULONG p = 0u;
+    while (p < pages) {
         ULONG va = iova + (p << 12);
         ULONG l3Idx = va >> 21;
+        ULONG startE = (va >> 12) & 511u;
+        ULONG chunk = 512u - startE;
+        if (chunk > pages - p) chunk = pages - p;
         if (l3Idx < RTL_NUMBER_OF(vcm->L3Cpu) && vcm->L3Cpu[l3Idx]) {
-            ((PULONGLONG)vcm->L3Cpu[l3Idx])[(va >> 12) & 511u] = 0ULL;
+            PULONGLONG l3 = (PULONGLONG)vcm->L3Cpu[l3Idx];
+            for (ULONG k = 0u; k < chunk; k++) {
+                l3[startE + k] = 0ULL;
+            }
         }
+        p += chunk;
     }
     IrisVcmFlushTlbLocked(s);
+}
+
+static BOOLEAN IrisEnsureDirectOutIovaLocked(QCDX_IRIS_STATE *s, IRIS_SESSION *sess,
+                                             ULONG slotIdx, ULONG needBytes) {
+    if (!s || !s->Vcm.Active || !sess || slotIdx >= IRIS_PIPE_DEPTH || !needBytes ||
+        needBytes > IRIS_MAX_DMA_ALLOC_BYTES) {
+        return FALSE;
+    }
+    ULONG aligned = (needBytes + PAGE_SIZE - 1u) & ~(PAGE_SIZE - 1u);
+    if (sess->DirectOutIova[slotIdx] && sess->DirectOutCap[slotIdx] >= aligned) {
+        return TRUE;
+    }
+    if (sess->DirectOutIova[slotIdx] && sess->DirectOutCap[slotIdx]) {
+        IrisVcmUnmapPagesLocked(s, sess->DirectOutIova[slotIdx], sess->DirectOutCap[slotIdx]);
+        (VOID)QcdxIrisVcmFreePure(&s->Vcm.Alloc, sess->DirectOutIova[slotIdx], sess->DirectOutCap[slotIdx]);
+        sess->DirectOutIova[slotIdx] = 0u;
+        sess->DirectOutCap[slotIdx] = 0u;
+    }
+    ULONG iova = QcdxIrisVcmAllocPure(&s->Vcm.Alloc, aligned);
+    if (!iova) return FALSE;
+    sess->DirectOutIova[slotIdx] = iova;
+    sess->DirectOutCap[slotIdx] = aligned;
+    return TRUE;
+}
+
+static BOOLEAN IrisTryMapDirectOutLocked(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
+                                         IRIS_SESSION *sess, ULONG slotIdx,
+                                         ULONGLONG root, ULONGLONG outVa,
+                                         ULONG chromaDelta, ULONG curOutAllocBytes,
+                                         ULONG *directIovaOut, ULONG *directBytesOut) {
+    if (!a || !s || !s->Vcm.Active || !s->EnableDirectOut || !sess || slotIdx >= IRIS_PIPE_DEPTH) {
+        return FALSE;
+    }
+    if (!outVa || (outVa & (PAGE_SIZE - 1ULL)) != 0ULL || !sess->OutFrameBytes || !curOutAllocBytes) {
+        return FALSE;
+    }
+    ULONG alignedRaw = (sess->OutFrameBytes + PAGE_SIZE - 1u) & ~(PAGE_SIZE - 1u);
+    if (!alignedRaw || alignedRaw > IRIS_MAX_DMA_ALLOC_BYTES) return FALSE;
+
+    BOOLEAN splitPlanes = FALSE;
+    ULONG mapBytes = alignedRaw;
+    ULONG yBytes = 0u, uvBytes = 0u;
+    if (chromaDelta == 0u || (sess->OutYPlaneBytes != 0u && chromaDelta == sess->OutYPlaneBytes)) {
+        if (curOutAllocBytes < alignedRaw) return FALSE;
+    } else if (sess->OutYPlaneBytes != 0u && sess->OutUvPlaneBytes != 0u &&
+               (sess->OutYPlaneBytes & (PAGE_SIZE - 1u)) == 0u &&
+               (chromaDelta & (PAGE_SIZE - 1u)) == 0u &&
+               sess->OutYPlaneBytes < chromaDelta) {
+        yBytes = sess->OutYPlaneBytes;
+        uvBytes = (sess->OutUvPlaneBytes + PAGE_SIZE - 1u) & ~(PAGE_SIZE - 1u);
+        if ((ULONGLONG)chromaDelta + (ULONGLONG)uvBytes > (ULONGLONG)curOutAllocBytes) return FALSE;
+        if (yBytes + uvBytes < alignedRaw || yBytes + uvBytes > IRIS_MAX_DMA_ALLOC_BYTES) return FALSE;
+        mapBytes = yBytes + uvBytes;
+        splitPlanes = TRUE;
+    } else {
+        return FALSE;
+    }
+
+    ULONG totalPages = mapBytes >> 12;
+    if (!sess->DirectPfnScratch || sess->DirectPfnScratchCap < totalPages) {
+        if (sess->DirectPfnScratch) {
+            ExFreePoolWithTag(sess->DirectPfnScratch, QCDX_TAG);
+            sess->DirectPfnScratch = NULL;
+            sess->DirectPfnScratchCap = 0u;
+        }
+        sess->DirectPfnScratch = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                                 (SIZE_T)totalPages * sizeof(PFN_NUMBER), QCDX_TAG);
+        if (!sess->DirectPfnScratch) return FALSE;
+        sess->DirectPfnScratchCap = totalPages;
+    }
+
+    NTSTATUS st;
+    if (!splitPlanes) {
+        st = QcdxFetchVideoVaPfns(a, root, outVa, mapBytes, sess->DirectPfnScratch, totalPages);
+    } else {
+        ULONG yPages = yBytes >> 12;
+        ULONG uvPages = uvBytes >> 12;
+        st = QcdxFetchVideoVaPfns(a, root, outVa, yBytes, sess->DirectPfnScratch, yPages);
+        if (NT_SUCCESS(st)) {
+            st = QcdxFetchVideoVaPfns(a, root, outVa + (ULONGLONG)chromaDelta, uvBytes,
+                                      sess->DirectPfnScratch + yPages, uvPages);
+        }
+    }
+    if (!NT_SUCCESS(st)) return FALSE;
+
+    if (!IrisEnsureDirectOutIovaLocked(s, sess, slotIdx, mapBytes)) return FALSE;
+    ULONG iova = sess->DirectOutIova[slotIdx];
+    /* Map with Attr0=NC (0xF43) to match dxgmms2 MmWriteCombined user texture pages exactly */
+    st = IrisVcmMapPfnsNoFlushLocked(s, iova, sess->DirectPfnScratch, totalPages, FALSE);
+    if (!NT_SUCCESS(st)) {
+        IrisVcmUnmapPagesLocked(s, iova, mapBytes);
+        return FALSE;
+    }
+    IrisVcmFlushTlbLocked(s);
+    *directIovaOut = iova;
+    *directBytesOut = mapBytes;
+    return TRUE;
 }
 
 static NTSTATUS IrisDmaAllocFull(QCDX_IRIS_STATE *s, ULONG bytes, BOOLEAN cached,
@@ -3571,8 +3700,21 @@ static VOID IrisDestroySessionLocked(QCDX_IRIS_STATE *s, IRIS_SESSION *sess) {
         for (ULONG i = 0; i < IRIS_PIPE_DEPTH; i++) {
             IrisDmaFree(s, &sess->StagingIn[i]);
             IrisDmaFree(s, &sess->StagingOut[i]);
+            if (sess->DirectOutIova[i] && sess->DirectOutCap[i]) {
+                if (s && s->Vcm.Active) {
+                    IrisVcmUnmapPagesLocked(s, sess->DirectOutIova[i], sess->DirectOutCap[i]);
+                    (VOID)QcdxIrisVcmFreePure(&s->Vcm.Alloc, sess->DirectOutIova[i], sess->DirectOutCap[i]);
+                }
+                sess->DirectOutIova[i] = 0u;
+                sess->DirectOutCap[i] = 0u;
+            }
         }
         IrisDmaFree(s, &sess->Av1DefStagingIn);
+    }
+    if (sess->DirectPfnScratch) {
+        ExFreePoolWithTag(sess->DirectPfnScratch, QCDX_TAG);
+        sess->DirectPfnScratch = NULL;
+        sess->DirectPfnScratchCap = 0u;
     }
     if (sess->Av1DefTiles) {
         ExFreePoolWithTag(sess->Av1DefTiles, QCDX_TAG);
@@ -4274,7 +4416,9 @@ static __inline ULONG IrisQpcDeltaUs(QCDX_ADAPTER *a, ULONGLONG t0, ULONGLONG t1
 
 static __inline ULONG IrisMaxPipeDepth(const QCDX_IRIS_STATE *s, ULONG outBytes) {
     if (!s || !s->Vcm.Active) return 1u;
-    /* Match vpufix16 Patch 16: cap >=32 MiB (8K) private Copy-Back slots at 3 */
+    /* Direct VCM zero-copy uses 0 private StagingOut RAM -> full 4-deep pipe even at 8K! */
+    if (s->EnableDirectOut) return IRIS_PIPE_DEPTH;
+    /* Copy-Back fallback: cap >=32 MiB (8K) private StagingOut slots at 3 */
     return (outBytes >= 32u * 1024u * 1024u) ? 3u : IRIS_PIPE_DEPTH;
 }
 
@@ -4286,7 +4430,15 @@ static VOID IrisCopyBackAndReleaseSlotLocked(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s
 
     ULONGLONG tCopy0 = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
     ULONG ySample = 0u;
-    if (ps->OutVa && IrisDmaValid(&sess->StagingOut[slotIdx]) && !ps->NoOutput) {
+    if (ps->DirectOut) {
+        /* VPU35 already wrote pixels directly into user D3D11 texture pages.
+         * Unmap CB81 leaf PTEs & flush TLB BEFORE signalling WDDM fence completion
+         * so VidMm can never evict/destroy pages while VPU holds a mapping. */
+        KeMemoryBarrier();
+        if (s && s->Vcm.Active && ps->DirectIova && ps->DirectBytes) {
+            IrisVcmUnmapPagesLocked(s, ps->DirectIova, ps->DirectBytes);
+        }
+    } else if (ps->OutVa && IrisDmaValid(&sess->StagingOut[slotIdx]) && !ps->NoOutput) {
         KeMemoryBarrier();
         if (ps->OutBytes >= 4u) {
             ySample = IrisDmaReadU32Head(&sess->StagingOut[slotIdx]);
@@ -4327,7 +4479,7 @@ static VOID IrisCopyBackAndReleaseSlotLocked(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s
         QcdxTraceRecord(a, 0xFAu,
                         ((ps->UsIn & 0xFFFFu) << 16) | (ps->UsMap & 0xFFFFu),
                         ((usHfi & 0xFFFFu) << 16) | (usCopy & 0xFFFFu),
-                        (s->CurrentPllMhz << 16) | (sess->FramesCompleted & 0xFFFFu),
+                        (ps->DirectOut ? 0x80000000u : 0u) | ((s->CurrentPllMhz & 0x7FFFu) << 16) | (sess->FramesCompleted & 0xFFFFu),
                         slotSt);
     }
 
@@ -4738,6 +4890,7 @@ static NTSTATUS IrisExecuteFrameSubmit(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
         }
     }
 
+    ULONG curOutAllocBytes = 0u;
     if (!isEncode) {
         sess->CurChromaDelta = chromaDelta;
         BOOLEAN outIsUbwc = FALSE;
@@ -4748,6 +4901,7 @@ static NTSTATUS IrisExecuteFrameSubmit(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
             sess->OutIsUbwc = outIsUbwc;
             sess->OutAllocPitch = outPitch;
             sess->OutAllocYScanlines = outYScan;
+            curOutAllocBytes = outAllocBytes;
             if (outAllocBytes > outBytesHint && outAllocBytes <= IRIS_MAX_DMA_ALLOC_BYTES) {
                 outBytesHint = outAllocBytes;
             }
@@ -4805,15 +4959,25 @@ static NTSTATUS IrisExecuteFrameSubmit(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
             QcdxTraceRecord(a, 0xF8u, 3u, (ULONG)outDesc->gpuVa, hfiRawNeed, STATUS_INVALID_PARAMETER);
             return STATUS_INVALID_PARAMETER;
         }
-        st = IrisEnsureStagingBufEx(s, &sess->StagingOut[slotIdx], hfiRawNeed, TRUE);
-        if (!NT_SUCCESS(st)) {
-            QcdxTraceRecord(a, 0xF8u, 3u, (ULONG)outDesc->gpuVa, hfiRawNeed, st);
-            return st;
+        BOOLEAN useDirect = FALSE;
+        ULONG directIova = 0u, directBytes = 0u;
+        if (!dualFbd && IrisTryMapDirectOutLocked(a, s, sess, slotIdx, root, outVa,
+                                                  chromaDelta, curOutAllocBytes,
+                                                  &directIova, &directBytes)) {
+            useDirect = TRUE;
+            outPhys = (ULONGLONG)directIova;
+            outBytes = directBytes;
+        } else {
+            st = IrisEnsureStagingBufEx(s, &sess->StagingOut[slotIdx], hfiRawNeed, TRUE);
+            if (!NT_SUCCESS(st)) {
+                QcdxTraceRecord(a, 0xF8u, 3u, (ULONG)outDesc->gpuVa, hfiRawNeed, st);
+                return st;
+            }
+            IrisDmaZeroHead(&sess->StagingOut[slotIdx], 16u);
+            KeMemoryBarrier();
+            outPhys = sess->StagingOut[slotIdx].Phys;
+            outBytes = hfiRawNeed;
         }
-        IrisDmaZeroHead(&sess->StagingOut[slotIdx], 16u);
-        KeMemoryBarrier();
-        outPhys = sess->StagingOut[slotIdx].Phys;
-        outBytes = hfiRawNeed;
         ULONGLONG t2 = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
 
         ULONG inBufTotal = (inBytes + 255u) & ~255u;
@@ -4856,6 +5020,9 @@ static NTSTATUS IrisExecuteFrameSubmit(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
         ps->InUse = TRUE;
         ps->SkipFirstEmptyFbd = dualFbd;
         ps->DualFbdFrame = dualFbd;
+        ps->DirectOut = useDirect;
+        ps->DirectIova = directIova;
+        ps->DirectBytes = directBytes;
         if (dualFbd) sess->PipeHasDualFbd = TRUE;
         ps->InBytes = inBytes;
         ps->OutBytes = outBytes;
@@ -4869,6 +5036,9 @@ static NTSTATUS IrisExecuteFrameSubmit(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
 
         st = IrisQueueWrite(s, hdr, hdr->Size);
         if (!NT_SUCCESS(st)) {
+            if (useDirect && directIova && directBytes) {
+                IrisVcmUnmapPagesLocked(s, directIova, directBytes);
+            }
             RtlZeroMemory(ps, sizeof(*ps));
             return st;
         }
@@ -5740,7 +5910,7 @@ ULONG QcdxIrisPollVideoCompletions(QCDX_ADAPTER *a, BOOLEAN waitShort, ULONG *in
             if (KeQueryInterruptTime() < spinEnd) {
                 KeStallExecutionProcessor(10);
             } else {
-                IrisWaitHiResUs(s, 250u);
+                IrisWaitHiResUs(s, 120u);
                 break;
             }
         }
