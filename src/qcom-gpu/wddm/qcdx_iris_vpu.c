@@ -367,6 +367,7 @@ typedef struct {
     BOOLEAN      OutputDone;
     BOOLEAN      NoOutput;
     BOOLEAN      SkipFirstEmptyFbd; /* Patch 25d: AV1 show_frame==0 && showable_frame==1 */
+    BOOLEAN      DualFbdFrame;      /* TRUE for entire lifetime of a dual-FBD slot */
     ULONG        InBytes;
     ULONG        OutBytes;
     ULONG        OutFilledLen;
@@ -485,6 +486,7 @@ typedef struct {
     ULONG     PipeHead;
     ULONG     PipeTail;
     ULONG     PipeCount;
+    BOOLEAN   PipeHasDualFbd;
     BOOLEAN   Av1DefValid;
     BOOLEAN   Av1DefInputDone;
     BOOLEAN   Av1DefOutputDone;
@@ -2128,6 +2130,7 @@ static NTSTATUS IrisDrainMessages(QCDX_IRIS_STATE *s, ULONG expectSessionId,
             BOOLEAN sawSessErr = FALSE;
             BOOLEAN sawMatch = FALSE;
             BOOLEAN sawNoOutInHdr = FALSE;
+            BOOLEAN skippedDualInHdr = FALSE;
             LONG    inDoneSlotInHdr = -1;
             NTSTATUS matchSt = STATUS_SUCCESS;
 
@@ -2243,6 +2246,7 @@ static NTSTATUS IrisDrainMessages(QCDX_IRIS_STATE *s, ULONG expectSessionId,
                                  * Re-queue StagingOut[slotIdx] and keep slot alive for FBD #2! */
                                 if (ps->InUse && ps->SkipFirstEmptyFbd && hb->DataSize == 0u) {
                                     ps->SkipFirstEmptyFbd = FALSE;
+                                    skippedDualInHdr = TRUE;
                                     (VOID)IrisQueueSingleBuf(s, pktSess, IRIS_HFI_BUF_RAW, IRIS_HFI_PORT_RAW,
                                                              &pktSess->StagingOut[slotIdx], slotIdx, 0u, 0ULL);
                                 } else {
@@ -2296,11 +2300,13 @@ static NTSTATUS IrisDrainMessages(QCDX_IRIS_STATE *s, ULONG expectSessionId,
                 off += p->Size;
             }
 
-            if (sawNoOutInHdr && pktSess) {
+            if (sawNoOutInHdr && pktSess && !skippedDualInHdr) {
                 ULONG targetSlot = (inDoneSlotInHdr >= 0)
                                    ? (ULONG)inDoneSlotInHdr
                                    : (pktSess->PipeHead % IRIS_PIPE_DEPTH);
-                if (pktSess->Pipe[targetSlot].InUse) {
+                if (pktSess->Pipe[targetSlot].InUse &&
+                    !pktSess->Pipe[targetSlot].DualFbdFrame &&
+                    !pktSess->Pipe[targetSlot].SkipFirstEmptyFbd) {
                     pktSess->Pipe[targetSlot].NoOutput = TRUE;
                 }
             }
@@ -4326,8 +4332,10 @@ static VOID IrisCopyBackAndReleaseSlotLocked(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s
     }
 
     QCDX_JOB *doneJob = ps->Job;
+    if (ps->DualFbdFrame) sess->PipeHasDualFbd = FALSE;
     RtlZeroMemory(ps, sizeof(*ps));
     if (sess->PipeCount > 0u) sess->PipeCount--;
+    if (sess->PipeCount == 0u) sess->PipeHasDualFbd = FALSE;
     sess->PipeHead = (sess->PipeHead + 1u) % IRIS_PIPE_DEPTH;
 
     if (doneJob && ctx && ctx->DoneCount < RTL_NUMBER_OF(ctx->DoneJobs)) {
@@ -4764,8 +4772,8 @@ static NTSTATUS IrisExecuteFrameSubmit(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
                 IrisDrainSessionPipeLocked(a, s, other, 0u, asyncCtx);
             }
         }
-        if (sess->Codec == DX_VED_CODEC_AV1 && sess->Av1DefValid && sess->PipeCount > 0u) {
-            /* Drain in-flight pipe before pairing deferred mode=2 RAW(0xFE)+BIN(0xFE) on StagingOut[0] */
+        if ((sess->PipeHasDualFbd || (sess->Codec == DX_VED_CODEC_AV1 && sess->Av1DefValid)) && sess->PipeCount > 0u) {
+            /* Drain in-flight pipe before pairing deferred mode=2 RAW(0xFE)+BIN(0xFE) or after a dual-FBD slot */
             IrisDrainSessionPipeLocked(a, s, sess, 0u, asyncCtx);
         } else if (sess->PipeCount >= maxPipe) {
             IrisDrainSessionPipeLocked(a, s, sess, maxPipe - 1u, asyncCtx);
@@ -4783,6 +4791,10 @@ static NTSTATUS IrisExecuteFrameSubmit(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
         if (!NT_SUCCESS(st)) {
             QcdxTraceRecord(a, 0xF8u, 2u, (ULONG)inDesc->gpuVa, inBytesHint, st);
             return st;
+        }
+        if (dualFbd && sess->PipeCount > 0u) {
+            /* Keep PORT_RAW FIFO exclusive for dual-FBD (FBD #1 empty + FBD #2 visible) */
+            IrisDrainSessionPipeLocked(a, s, sess, 0u, asyncCtx);
         }
         ULONGLONG t1 = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
 
@@ -4843,6 +4855,8 @@ static NTSTATUS IrisExecuteFrameSubmit(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
         RtlZeroMemory(ps, sizeof(*ps));
         ps->InUse = TRUE;
         ps->SkipFirstEmptyFbd = dualFbd;
+        ps->DualFbdFrame = dualFbd;
+        if (dualFbd) sess->PipeHasDualFbd = TRUE;
         ps->InBytes = inBytes;
         ps->OutBytes = outBytes;
         ps->ChromaDelta = chromaDelta;

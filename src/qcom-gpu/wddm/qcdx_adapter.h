@@ -65,8 +65,8 @@ typedef struct {
     QCDX_SHARED_MEMORY Shared;
 } QCDX_MEMORY;
 
-#define QCDX_VIDEO_VA_BASE    0x80000000ULL
-#define QCDX_VIDEO_VA_END     0xFF000000ULL
+#define QCDX_VIDEO_VA_BASE    0x0000008000100000ULL /* 256 GiB high synthetic VA window above 39-bit GPU VA */
+#define QCDX_VIDEO_VA_END     0x000000C000000000ULL
 #define QCDX_MAX_MDL_BYTES    (15u * 1024u * 1024u) /* Keep IoAllocateMdl Mdl->Size <= 30768 < 32767 */
 
 #define QCDX_PAGING_SEG1      1u

@@ -523,9 +523,12 @@ static ULONGLONG QcdxTrackVideoAllocation(QCDX_ADAPTER *a, QCDX_ALLOCATION *allo
     }
     ULONGLONG cand = startCand;
     ULONGLONG chosen = 0ULL;
-    for (ULONG attempt = 0; attempt < 128u; attempt++) {
+    for (ULONG attempt = 0; attempt < 512u; attempt++) {
         if (cand + span > QCDX_VIDEO_VA_END || cand + span < cand) {
             cand = QCDX_VIDEO_VA_BASE;
+        }
+        if ((cand & 0xFFFFFFFFULL) == 0ULL) {
+            cand += 0x10000ULL;
         }
         BOOLEAN overlap = FALSE;
         for (PLIST_ENTRY e = a->VideoAllocList.Flink; e != &a->VideoAllocList; e = e->Flink) {
@@ -832,7 +835,7 @@ NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION 
             break;
         }
 
-        ULONGLONG maxAllocCap = ((req.allocFlags & 4u) != 0u) ? 0x78000000ULL : (ULONGLONG)GPU_BUFFER_LIMIT;
+        ULONGLONG maxAllocCap = ((req.allocFlags & 4u) != 0u) ? 0xC0000000ULL : (ULONGLONG)GPU_BUFFER_LIMIT;
         ULONGLONG limit = min(a->Memory.Shared.Bytes, maxAllocCap);
         if (!req.allocationSize || req.allocationSize > limit || req.extraTailSize > limit) {
             status = STATUS_INVALID_PARAMETER;
