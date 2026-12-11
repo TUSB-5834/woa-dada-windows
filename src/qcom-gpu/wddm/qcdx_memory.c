@@ -749,16 +749,23 @@ BOOLEAN QcdxQueryVideoAllocLayout(QCDX_ADAPTER *a, ULONGLONG videoVa,
             if (isP010Fmt) {
                 /* Per vpufix16 Patch 15 & 21b: Windows D3D11 DXGI_FORMAT_P010 decode
                  * targets are ALWAYS Linear P010 (2 bytes/pixel), never TP10 UBWC.
-                 * Note: Adreno subresources[0].pitchBytes may carry Y-plane byte size
-                 * while ubwcFlagPitch carries actual row stride in bytes. */
+                 * Note: Adreno subresources[0].pitchBytes may carry the ENTIRE Y+UV
+                 * slice byte size (e.g. 0x17E8000 = 7680 * 3264 for 4K P010) while
+                 * ubwcFlagPitch carries actual row stride in bytes. Never treat a
+                 * ~1.5x*h Y+UV total size as Y-plane scanlines (would push UV past
+                 * the allocation end and leave chroma all-zero / green!). */
                 if (w >= 64u && sr->pitchBytes > w * 8u &&
                     sr->ubwcFlagPitch >= w * 2u && sr->ubwcFlagPitch <= w * 8u) {
                     pitch = sr->ubwcFlagPitch;
-                    ULONG candScan = sr->pitchBytes / pitch;
-                    yScan = (candScan >= h && candScan <= (h + 128u) * 2u) ? candScan : sr->alignedHeight;
+                    if (sr->alignedHeight >= h && sr->alignedHeight <= h + 128u) {
+                        yScan = sr->alignedHeight;
+                    } else {
+                        ULONG candScan = sr->pitchBytes / pitch;
+                        yScan = (candScan >= h && candScan <= h + 128u) ? candScan : 0u;
+                    }
                 } else {
                     pitch = sr->pitchBytes;
-                    yScan = sr->alignedHeight;
+                    yScan = (sr->alignedHeight >= h && sr->alignedHeight <= h + 128u) ? sr->alignedHeight : 0u;
                 }
             } else if (isUbwc && sr->ubwcFlagPitch != 0u) {
                 /* For Adreno UBWC NV12 subresources[0]:
@@ -778,8 +785,12 @@ BOOLEAN QcdxQueryVideoAllocLayout(QCDX_ADAPTER *a, ULONGLONG videoVa,
                 if (w >= 64u && sr->pitchBytes > w * 4u &&
                     sr->ubwcFlagPitch >= w && sr->ubwcFlagPitch <= w * 4u) {
                     pitch = sr->ubwcFlagPitch;
-                    ULONG candScan = sr->pitchBytes / pitch;
-                    yScan = (candScan >= h && candScan <= (h + 128u) * 2u) ? candScan : sr->alignedHeight;
+                    if (sr->alignedHeight >= h && sr->alignedHeight <= h + 128u) {
+                        yScan = sr->alignedHeight;
+                    } else {
+                        ULONG candScan = sr->pitchBytes / pitch;
+                        yScan = (candScan >= h && candScan <= h + 128u) ? candScan : 0u;
+                    }
                 } else {
                     pitch = sr->pitchBytes;
                     yScan = sr->alignedHeight;
@@ -974,7 +985,9 @@ NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION 
             info->FlagsWddm2.Cached = 1;
         }
         if (allocation->VideoTracked) {
-            info->FlagsWddm2.AccessedPhysically = 1;
+            if ((req.allocFlags & (0x08u | (1u << 17) | (1u << 18) | (1u << 20) | (1u << 21))) != 0u) {
+                info->FlagsWddm2.AccessedPhysically = 1;
+            }
             info->FlagsWddm2.ExplicitResidencyNotification = 1;
         }
         if (req.allocFlags & (1u << 14)) {
