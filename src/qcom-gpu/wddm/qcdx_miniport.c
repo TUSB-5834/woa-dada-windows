@@ -552,6 +552,7 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     a->Hardware.SyncExec = SyncExecDirql;
     KeInitializeSpinLock(&a->QueueLock);
     KeInitializeSpinLock(&a->ContextLock);
+    KeInitializeSpinLock(&a->SchedLogLock);
     KeInitializeSpinLock(&a->VideoAllocLock);
     KeInitializeEvent(&a->Wake, SynchronizationEvent, FALSE);
     KeInitializeEvent(&a->DisplayWake, SynchronizationEvent, FALSE);
@@ -807,6 +808,7 @@ static VOID StopWorker(QCDX_ADAPTER *a) {
         ZwClose(a->Thread);
         a->Thread = NULL;
     }
+    QcdxSchedLogResetAll(a);
     if (a->Hardware.Online) GpuStop(&a->Hardware);
 
     QcdxRetire(a);
@@ -1920,6 +1922,7 @@ static NTSTATUS APIENTRY DestroyContext(HANDLE context) {
     KeReleaseSpinLock(&c->Adapter->ContextLock, old);
 
     ExWaitForRundownProtectionRelease(&c->Jobs);
+    QcdxSchedLogContextDestroyed(c->Adapter, c->Node, c);
     KeAcquireSpinLock(&c->Adapter->Hardware.RingLock, &old);
     for (ULONG r = 0u; r < GPU_MAX_RINGS; r++) {
         if (c->Adapter->Hardware.Rings[r].LastContextCookie == (ULONGLONG)c) {

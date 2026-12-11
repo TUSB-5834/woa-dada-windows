@@ -263,6 +263,7 @@ typedef struct QCDX_JOB {
     BOOLEAN Dynamic;
     BOOLEAN IsHwQueue;
     BOOLEAN OnVideoQueue;
+    BOOLEAN SchedLogTracked;
     QCDX_HWQUEUE *HwQueue;
     volatile LONG64 *ProgressFenceCpuVa;
     ULONGLONG ProgressFenceId;
@@ -409,6 +410,18 @@ struct QCDX_ADAPTER {
     KDPC VsyncWakeDpc;
     KSPIN_LOCK QueueLock;
     KSPIN_LOCK ContextLock;
+    KSPIN_LOCK SchedLogLock;
+    struct {
+        DXGK_SCHEDULING_LOG_BUFFER *Buffer;
+        ULONG NumberOfEntries;
+        ULONG InterruptEntry;
+        ULONG NextIndex;
+        ULONG WraparoundCount;
+        ULONG ActiveCount;
+        HANDLE RunningContext;
+        HANDLE PrevRunningContext;
+        ULONGLONG LastGpuTs;
+    } SchedLog[QCDX_MAX_NODES];
     LIST_ENTRY Pending;
     LIST_ENTRY Free;
     LIST_ENTRY Inflight;
@@ -740,6 +753,8 @@ NTSTATUS APIENTRY QcdxSetContextSchedulingProperties(HANDLE adapter, const DXGKA
 NTSTATUS APIENTRY QcdxSuspendContext(HANDLE adapter, const DXGKARG_SUSPENDCONTEXT *args);
 NTSTATUS APIENTRY QcdxResumeContext(HANDLE adapter, const DXGKARG_RESUMECONTEXT *args);
 NTSTATUS APIENTRY QcdxSetSchedulingLogBuffer(HANDLE adapter, const DXGKARG_SETSCHEDULINGLOGBUFFER *args);
+VOID QcdxSchedLogContextDestroyed(QCDX_ADAPTER *adapter, ULONG node, HANDLE hKmdContext);
+VOID QcdxSchedLogResetAll(QCDX_ADAPTER *adapter);
 NTSTATUS APIENTRY QcdxNotifyFocusPresent(HANDLE adapter);
 NTSTATUS APIENTRY QcdxCreateNativeFence(HANDLE adapter, DXGKARG_CREATENATIVEFENCE *args);
 NTSTATUS APIENTRY QcdxDestroyNativeFence(DXGKARG_DESTROYNATIVEFENCE *args);

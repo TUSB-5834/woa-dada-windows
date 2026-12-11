@@ -205,6 +205,9 @@ static NTSTATUS ParsePrivDataSubmit(const QCDX_CONTEXT *ctx, const uint8_t *buf,
     return STATUS_SUCCESS;
 }
 
+static VOID QcdxSchedLogBegin(QCDX_ADAPTER *a, ULONG node, HANDLE hKmdContext);
+static VOID QcdxSchedLogEnd(QCDX_ADAPTER *a, ULONG node, HANDLE hKmdContext);
+
 VOID QcdxFinishJob(QCDX_JOB *job, BOOLEAN signal) {
     UNREFERENCED_PARAMETER(signal);
     QcdxReleaseMappings(&job->Dma);
@@ -214,6 +217,10 @@ VOID QcdxFinishJob(QCDX_JOB *job, BOOLEAN signal) {
     }
     QCDX_CONTEXT *c = job->Dma.Context;
     if (c) {
+        if (job->SchedLogTracked) {
+            job->SchedLogTracked = FALSE;
+            QcdxSchedLogEnd(c->Adapter, job->Node, c);
+        }
         InterlockedDecrement(&c->ActiveJobs);
         ExReleaseRundownProtection(&c->Jobs);
         job->Dma.Context = NULL;
@@ -452,6 +459,156 @@ static VOID SignalDxgkData(QCDX_ADAPTER *a, const DXGKARGCB_NOTIFY_INTERRUPT_DAT
     if (!NT_SUCCESS(status)) InterlockedExchange(&a->Failed, status);
 }
 
+static ULONGLONG QcdxSchedLogTimestamp(QCDX_ADAPTER *a) {
+    ULONGLONG ts = 0ULL;
+    if (a && a->Hardware.Online && a->Hardware.Registers && !a->Hardware.Fault &&
+        NT_SUCCESS(GpuTimestamp(&a->Hardware, &ts))) {
+        return ts;
+    }
+    LARGE_INTEGER freq = {0};
+    LARGE_INTEGER qpc = KeQueryPerformanceCounter(&freq);
+    ULONGLONG f = (ULONGLONG)freq.QuadPart;
+    ULONGLONG c = (ULONGLONG)qpc.QuadPart;
+    return (!f || f == 19200000ULL) ? c : (c / f) * 19200000ULL + ((c % f) * 19200000ULL) / f;
+}
+
+static VOID QcdxSchedLogEmitLocked(QCDX_ADAPTER *a, ULONG node, ULONGLONG ts, HANDLE hKmdContext,
+                                   DXGK_SCHEDULING_LOG_CONTEXT_STATE newState,
+                                   PBOOLEAN outNeedInterrupt) {
+    if (!a || node >= QCDX_MAX_NODES || !hKmdContext) return;
+    DXGK_SCHEDULING_LOG_BUFFER *buf = a->SchedLog[node].Buffer;
+    ULONG cap = a->SchedLog[node].NumberOfEntries;
+    if (!buf || !cap) return;
+
+    if (ts <= a->SchedLog[node].LastGpuTs) {
+        ts = a->SchedLog[node].LastGpuTs + 1ULL;
+    }
+    a->SchedLog[node].LastGpuTs = ts;
+
+    ULONG idx = a->SchedLog[node].NextIndex;
+    if (idx >= cap) idx = 0u;
+    DXGK_SCHEDULING_LOG_ENTRY *e = &buf->Entries[idx];
+    e->GpuTimeStamp = ts;
+    e->OperationType = DXGK_SCHEDULING_LOG_OPERATION_CONTEXT_STATE_CHANGE;
+    e->ReservedOperationTypeBits = 0u;
+    e->ContextStateChange.hKmdContext = hKmdContext;
+    e->ContextStateChange.newContextState = newState;
+
+    if (idx == a->SchedLog[node].InterruptEntry && outNeedInterrupt) {
+        *outNeedInterrupt = TRUE;
+    }
+    idx++;
+    if (idx >= cap) {
+        idx = 0u;
+        a->SchedLog[node].WraparoundCount++;
+    }
+    a->SchedLog[node].NextIndex = idx;
+
+    KeMemoryBarrier();
+    ULARGE_INTEGER hdr;
+    hdr.LowPart = a->SchedLog[node].NextIndex;
+    hdr.HighPart = a->SchedLog[node].WraparoundCount;
+    InterlockedExchange64((volatile LONG64 *)&buf->Header.AtomicWraparoundAndEntryIndex.QuadPart,
+                          (LONG64)hdr.QuadPart);
+}
+
+static VOID QcdxSchedLogRaiseInterrupt(QCDX_ADAPTER *a, ULONG node) {
+    if (!a || node >= QCDX_MAX_NODES || a->Stopping || a->Failed) return;
+    DXGKARGCB_NOTIFY_INTERRUPT_DATA notify;
+    RtlZeroMemory(&notify, sizeof(notify));
+    notify.InterruptType = DXGK_INTERRUPT_SCHEDULING_LOG_INTERRUPT;
+    notify.SchedulingLogInterrupt.NodeOrdinal = node;
+    notify.SchedulingLogInterrupt.EngineOrdinal = 0;
+    SignalDxgkData(a, &notify);
+}
+
+static VOID QcdxSchedLogBegin(QCDX_ADAPTER *a, ULONG node, HANDLE hKmdContext) {
+    if (!a || node >= QCDX_MAX_NODES || !hKmdContext) return;
+    ULONGLONG ts = QcdxSchedLogTimestamp(a);
+    BOOLEAN needIrq = FALSE;
+    KIRQL old;
+    KeAcquireSpinLock(&a->SchedLogLock, &old);
+    a->SchedLog[node].ActiveCount++;
+    if (a->SchedLog[node].RunningContext != hKmdContext) {
+        if (a->SchedLog[node].RunningContext != NULL) {
+            a->SchedLog[node].PrevRunningContext = a->SchedLog[node].RunningContext;
+            QcdxSchedLogEmitLocked(a, node, ts, a->SchedLog[node].RunningContext,
+                                   DXGK_SCHEDULING_LOG_CONTEXT_STATE_READY, &needIrq);
+        }
+        a->SchedLog[node].RunningContext = hKmdContext;
+        QcdxSchedLogEmitLocked(a, node, ts, hKmdContext,
+                               DXGK_SCHEDULING_LOG_CONTEXT_STATE_RUNNING, &needIrq);
+    }
+    KeReleaseSpinLock(&a->SchedLogLock, old);
+    if (needIrq) QcdxSchedLogRaiseInterrupt(a, node);
+}
+
+static VOID QcdxSchedLogEnd(QCDX_ADAPTER *a, ULONG node, HANDLE hKmdContext) {
+    if (!a || node >= QCDX_MAX_NODES || !hKmdContext) return;
+    ULONGLONG ts = QcdxSchedLogTimestamp(a);
+    BOOLEAN needIrq = FALSE;
+    KIRQL old;
+    KeAcquireSpinLock(&a->SchedLogLock, &old);
+    if (a->SchedLog[node].ActiveCount > 0u) {
+        a->SchedLog[node].ActiveCount--;
+    }
+    if (a->SchedLog[node].ActiveCount == 0u) {
+        if (a->SchedLog[node].RunningContext != NULL) {
+            QcdxSchedLogEmitLocked(a, node, ts, a->SchedLog[node].RunningContext,
+                                   DXGK_SCHEDULING_LOG_CONTEXT_STATE_IDLE, &needIrq);
+        }
+        a->SchedLog[node].RunningContext = NULL;
+        a->SchedLog[node].PrevRunningContext = NULL;
+    } else if (a->SchedLog[node].RunningContext == hKmdContext &&
+               a->SchedLog[node].PrevRunningContext != NULL &&
+               a->SchedLog[node].PrevRunningContext != hKmdContext) {
+        HANDLE prev = a->SchedLog[node].PrevRunningContext;
+        a->SchedLog[node].PrevRunningContext = NULL;
+        QcdxSchedLogEmitLocked(a, node, ts, hKmdContext,
+                               DXGK_SCHEDULING_LOG_CONTEXT_STATE_IDLE, &needIrq);
+        a->SchedLog[node].RunningContext = prev;
+        QcdxSchedLogEmitLocked(a, node, ts, prev,
+                               DXGK_SCHEDULING_LOG_CONTEXT_STATE_RUNNING, &needIrq);
+    } else if (a->SchedLog[node].PrevRunningContext == hKmdContext) {
+        a->SchedLog[node].PrevRunningContext = NULL;
+    }
+    KeReleaseSpinLock(&a->SchedLogLock, old);
+    if (needIrq) QcdxSchedLogRaiseInterrupt(a, node);
+}
+
+VOID QcdxSchedLogContextDestroyed(QCDX_ADAPTER *a, ULONG node, HANDLE hKmdContext) {
+    if (!a || node >= QCDX_MAX_NODES || !hKmdContext) return;
+    ULONGLONG ts = QcdxSchedLogTimestamp(a);
+    BOOLEAN needIrq = FALSE;
+    KIRQL old;
+    KeAcquireSpinLock(&a->SchedLogLock, &old);
+    if (a->SchedLog[node].PrevRunningContext == hKmdContext) {
+        a->SchedLog[node].PrevRunningContext = NULL;
+    }
+    if (a->SchedLog[node].RunningContext == hKmdContext) {
+        QcdxSchedLogEmitLocked(a, node, ts, hKmdContext,
+                               DXGK_SCHEDULING_LOG_CONTEXT_STATE_IDLE, &needIrq);
+        a->SchedLog[node].RunningContext = NULL;
+        if (a->SchedLog[node].ActiveCount > 0u && a->SchedLog[node].PrevRunningContext != NULL) {
+            HANDLE prev = a->SchedLog[node].PrevRunningContext;
+            a->SchedLog[node].PrevRunningContext = NULL;
+            a->SchedLog[node].RunningContext = prev;
+            QcdxSchedLogEmitLocked(a, node, ts, prev,
+                                   DXGK_SCHEDULING_LOG_CONTEXT_STATE_RUNNING, &needIrq);
+        }
+    }
+    KeReleaseSpinLock(&a->SchedLogLock, old);
+    if (needIrq) QcdxSchedLogRaiseInterrupt(a, node);
+}
+
+VOID QcdxSchedLogResetAll(QCDX_ADAPTER *a) {
+    if (!a) return;
+    KIRQL old;
+    KeAcquireSpinLock(&a->SchedLogLock, &old);
+    RtlZeroMemory(a->SchedLog, sizeof(a->SchedLog));
+    KeReleaseSpinLock(&a->SchedLogLock, old);
+}
+
 static BOOLEAN NotifyInterruptCallback(PVOID context) {
     QCDX_ADAPTER *a = context;
     a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle, &a->Notify);
@@ -599,6 +756,10 @@ static NTSTATUS IssueHardwareJob(QCDX_ADAPTER *a, QCDX_JOB *job) {
     if (!NT_SUCCESS(status)) return status;
     job->RingId = ring;
     job->HardwareFence = hwFence;
+    if (job->IsHwQueue && job->Dma.Context) {
+        job->SchedLogTracked = TRUE;
+        QcdxSchedLogBegin(a, job->Node, job->Dma.Context);
+    }
     if (job->HwQueue) {
         job->HwQueue->LastRing = ring;
         job->HwQueue->LastRingFence = hwFence;
@@ -1130,6 +1291,10 @@ VOID QcdxVideoWorker(PVOID context) {
             if (!a->Failed) {
                 if (job->Dma.Operation == QcdxDmaVideoSubmit ||
                     job->Dma.Operation == QcdxDmaVirtualIbs) {
+                    if (job->IsHwQueue && job->Dma.Context) {
+                        job->SchedLogTracked = TRUE;
+                        QcdxSchedLogBegin(a, job->Node, job->Dma.Context);
+                    }
                     (VOID)QcdxIrisSubmitVideoAsync(a, job, &deferred);
                 } else {
                     QcdxIrisDrainAllVideo(a);
@@ -1349,6 +1514,7 @@ static NTSTATUS EnqueueJobEx(QCDX_ADAPTER *a, ULONG node, ULONG fenceId,
     job->HasIrqTicket = FALSE;
     job->IsHwQueue = isHwQueue;
     job->OnVideoQueue = FALSE;
+    job->SchedLogTracked = FALSE;
     job->HwQueue = hwQueue;
     job->ProgressFenceCpuVa = progressCpuVa;
     job->ProgressFenceId = progressFenceId;
@@ -1651,6 +1817,7 @@ NTSTATUS APIENTRY QcdxSubmitCommandVirtual(HANDLE adapter, const DXGKARG_SUBMITC
                 job->IrqTicket = 0;
                 job->HasIrqTicket = FALSE;
                 job->IsHwQueue = FALSE;
+                job->SchedLogTracked = FALSE;
                 job->HwQueue = NULL;
                 job->ProgressFenceCpuVa = NULL;
                 job->ProgressFenceId = 0;
@@ -1845,6 +2012,7 @@ NTSTATUS APIENTRY QcdxSubmitCommandToHwQueue(HANDLE adapter, const DXGKARG_SUBMI
                     job->IrqTicket = 0;
                     job->HasIrqTicket = FALSE;
                     job->IsHwQueue = TRUE;
+                    job->SchedLogTracked = FALSE;
                     job->HwQueue = q;
                     job->ProgressFenceCpuVa = progCpuVa;
                     job->ProgressFenceId = progFenceId;
@@ -1935,6 +2103,7 @@ NTSTATUS APIENTRY QcdxSubmitCommandToHwQueue(HANDLE adapter, const DXGKARG_SUBMI
                     job->IrqTicket = 0;
                     job->HasIrqTicket = FALSE;
                     job->IsHwQueue = TRUE;
+                    job->SchedLogTracked = FALSE;
                     job->HwQueue = q;
                     job->ProgressFenceCpuVa = progCpuVa;
                     job->ProgressFenceId = progFenceId;
@@ -2090,6 +2259,7 @@ NTSTATUS APIENTRY QcdxSubmitCommandToHwQueue(HANDLE adapter, const DXGKARG_SUBMI
                     job->IrqTicket = 0;
                     job->HasIrqTicket = FALSE;
                     job->IsHwQueue = TRUE;
+                    job->SchedLogTracked = FALSE;
                     job->HwQueue = q;
                     job->ProgressFenceCpuVa = progCpuVa;
                     job->ProgressFenceId = progFenceId;
@@ -2199,6 +2369,36 @@ NTSTATUS APIENTRY QcdxSetSchedulingLogBuffer(HANDLE adapter, const DXGKARG_SETSC
     if (!a || !p || p->NodeOrdinal >= QcdxActiveNodes(a) || p->EngineOrdinal) {
         return STATUS_INVALID_PARAMETER;
     }
+    ULONG node = p->NodeOrdinal;
+    ULONGLONG ts = QcdxSchedLogTimestamp(a);
+    BOOLEAN needIrq = FALSE;
+    KIRQL old;
+    KeAcquireSpinLock(&a->SchedLogLock, &old);
+    if (!p->LogBufferCpuVa || !p->NumberOfEntries) {
+        a->SchedLog[node].Buffer = NULL;
+        a->SchedLog[node].NumberOfEntries = 0u;
+        a->SchedLog[node].InterruptEntry = 0u;
+        a->SchedLog[node].NextIndex = 0u;
+        a->SchedLog[node].WraparoundCount = 0u;
+    } else if (a->SchedLog[node].Buffer == p->LogBufferCpuVa &&
+               a->SchedLog[node].NumberOfEntries == p->NumberOfEntries) {
+        a->SchedLog[node].InterruptEntry = (p->InterruptEntry < p->NumberOfEntries)
+                                           ? p->InterruptEntry : (p->NumberOfEntries - 1u);
+    } else {
+        a->SchedLog[node].Buffer = p->LogBufferCpuVa;
+        a->SchedLog[node].NumberOfEntries = p->NumberOfEntries;
+        a->SchedLog[node].InterruptEntry = (p->InterruptEntry < p->NumberOfEntries)
+                                           ? p->InterruptEntry : (p->NumberOfEntries - 1u);
+        a->SchedLog[node].NextIndex = p->LogBufferCpuVa->Header.FirstFreeEntryIndex % p->NumberOfEntries;
+        a->SchedLog[node].WraparoundCount = p->LogBufferCpuVa->Header.WraparoundCount;
+        a->SchedLog[node].LastGpuTs = 0ULL;
+        if (a->SchedLog[node].ActiveCount > 0u && a->SchedLog[node].RunningContext != NULL) {
+            QcdxSchedLogEmitLocked(a, node, ts, a->SchedLog[node].RunningContext,
+                                   DXGK_SCHEDULING_LOG_CONTEXT_STATE_RUNNING, &needIrq);
+        }
+    }
+    KeReleaseSpinLock(&a->SchedLogLock, old);
+    if (needIrq) QcdxSchedLogRaiseInterrupt(a, node);
     return STATUS_SUCCESS;
 }
 
