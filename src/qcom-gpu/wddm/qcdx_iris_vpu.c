@@ -476,6 +476,18 @@ typedef struct {
     ULONG     EncBFrames;
     ULONG     EncMinQp;
     ULONG     EncMaxQp;
+    BOOLEAN   EncColorInfoValid;
+    ULONG     EncColorPrimaries;
+    ULONG     EncColorTransfer;
+    ULONG     EncColorMatrix;
+    ULONG     EncColorFullRange;
+    BOOLEAN   EncHdrMdcvValid;
+    BOOLEAN   EncHdrCllValid;
+    ULONG     EncHdrMaxCll;
+    ULONG     EncHdrMaxFall;
+    ULONG     EncHdrMaxMaster;
+    ULONG     EncHdrMinMaster;
+    ULONG     EncHdrPrimBits[8];
     ULONG     EncInStrideY;
     ULONG     EncInScanlineY;
     ULONG     EncInYBytes;
@@ -3868,6 +3880,66 @@ fail:
     return st;
 }
 
+/* Map Windows Media Foundation MFVideoPrimaries / MFVideoTransferFunction /
+ * MFVideoTransferMatrix enums (passed by Qualcomm HEVC/H264 MFT + qcvidencarm64xum.DLL
+ * in DX_VED_PROP_ENC_FULL_CONFIG +0x178/+0x1B4) to ITU-T H.273 / ISO/IEC 23091-4 codes
+ * for Iris VPU35 HFI_PROP_SIGNAL_COLOR_INFO (0x03000155). */
+static ULONG IrisMapMfPrimariesToIso(ULONG mfP) {
+    switch (mfP) {
+    case 2u:  return 1u;  /* MFVideoPrimaries_BT709 -> BT.709 */
+    case 3u:  return 4u;  /* MFVideoPrimaries_BT470_2_SysM -> BT.470M */
+    case 4u:  return 5u;  /* MFVideoPrimaries_BT470_2_SysBG -> BT.470BG */
+    case 5u:  return 6u;  /* MFVideoPrimaries_SMPTE170M -> SMPTE 170M */
+    case 6u:  return 7u;  /* MFVideoPrimaries_SMPTE240M -> SMPTE 240M */
+    case 7u:  return 22u; /* MFVideoPrimaries_EBU3213 -> EBU Tech 3213 */
+    case 8u:  return 6u;  /* MFVideoPrimaries_SMPTE_C -> SMPTE 170M */
+    case 9u:  return 9u;  /* MFVideoPrimaries_BT2020 -> BT.2020 */
+    case 10u: return 10u; /* MFVideoPrimaries_XYZ -> CIE XYZ */
+    case 11u: return 11u; /* MFVideoPrimaries_DCI_P3 -> SMPTE RP 431-2 */
+    case 13u: return 12u; /* MFVideoPrimaries_Display_P3 -> SMPTE EG 432-1 */
+    default:  return 2u;  /* Unspecified */
+    }
+}
+
+static ULONG IrisMapMfTransferToIso(ULONG mfT) {
+    switch (mfT) {
+    case 1u:  return 8u;  /* MFVideoTransFunc_10 -> Linear */
+    case 4u:  return 4u;  /* MFVideoTransFunc_22 -> Gamma 2.2 */
+    case 5u:  return 1u;  /* MFVideoTransFunc_709 -> BT.709 */
+    case 6u:  return 7u;  /* MFVideoTransFunc_240M -> SMPTE 240M */
+    case 7u:  return 13u; /* MFVideoTransFunc_sRGB -> IEC 61966-2-1 */
+    case 8u:  return 5u;  /* MFVideoTransFunc_28 -> Gamma 2.8 */
+    case 9u:  return 9u;  /* MFVideoTransFunc_Log_100 -> Log 100:1 */
+    case 10u: return 10u; /* MFVideoTransFunc_Log_316 -> Log 316:1 */
+    case 11u: return 1u;  /* MFVideoTransFunc_709_sym -> BT.709 */
+    case 12u: return 14u; /* MFVideoTransFunc_2020_const -> BT.2020 10-bit */
+    case 13u: return 14u; /* MFVideoTransFunc_2020 -> BT.2020 10-bit */
+    case 15u: return 16u; /* MFVideoTransFunc_2084 -> SMPTE ST 2084 (PQ) */
+    case 16u: return 18u; /* MFVideoTransFunc_HLG -> ARIB STD-B67 (HLG) */
+    case 18u: return 12u; /* MFVideoTransFunc_BT1361_ECG -> BT.1361 */
+    case 19u: return 17u; /* MFVideoTransFunc_SMPTE428 -> SMPTE ST 428 */
+    default:  return 2u;  /* Unspecified */
+    }
+}
+
+static ULONG IrisMapMfMatrixToIso(ULONG mfM) {
+    switch (mfM) {
+    case 1u:  return 1u;  /* MFVideoTransferMatrix_BT709 -> BT.709 */
+    case 2u:  return 6u;  /* MFVideoTransferMatrix_BT601 -> SMPTE 170M / BT.601 */
+    case 3u:  return 7u;  /* MFVideoTransferMatrix_SMPTE240M -> SMPTE 240M */
+    case 4u:  return 9u;  /* MFVideoTransferMatrix_BT2020_10 -> BT.2020nc */
+    case 5u:  return 9u;  /* MFVideoTransferMatrix_BT2020_12 -> BT.2020nc */
+    case 6u:  return 0u;  /* MFVideoTransferMatrix_Identity -> GBR/Identity */
+    case 7u:  return 4u;  /* MFVideoTransferMatrix_FCC47 -> FCC */
+    case 8u:  return 8u;  /* MFVideoTransferMatrix_YCgCo -> YCgCo */
+    case 9u:  return 11u; /* MFVideoTransferMatrix_SMPTE2085 -> Y'D'zD'x */
+    case 10u: return 12u; /* MFVideoTransferMatrix_Chroma -> Chroma-derived nc */
+    case 11u: return 13u; /* MFVideoTransferMatrix_Chroma_const -> Chroma-derived c */
+    case 12u: return 14u; /* MFVideoTransferMatrix_ICtCp -> ICtCp */
+    default:  return 2u;  /* Unspecified */
+    }
+}
+
 static NTSTATUS IrisStartEncodeSession(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s, IRIS_SESSION *sess) {
     if (!s || !sess || !sess->Active || s->State != 2u) {
         return STATUS_DEVICE_NOT_READY;
@@ -3918,10 +3990,23 @@ static NTSTATUS IrisStartEncodeSession(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s, IRIS
     ULONG hfiLinStride = is10Bit ? (strideY / 2u) : strideY;
     ULONG linStride[2] = { ((hfiLinStride & 0xFFFFu) << 16) | (scanlineY & 0xFFFFu),
                            ((hfiLinStride & 0xFFFFu) << 16) | (scanlineUV & 0xFFFFu) };
-    /* Emit standard VUI colorimetry: BT.709 limited for HD/4K/8K, BT.601 limited for SD */
-    ULONG colorInfo = (w >= 1280u || h >= 720u)
-                      ? QcdxIrisPackColorInfoPure(1u, 1u, 1u, 0)
-                      : QcdxIrisPackColorInfoPure(6u, 6u, 6u, 0);
+    /* Emit VUI colorimetry: honor UMD/MFT color info (incl. HDR10 BT.2020 + ST.2084 PQ),
+     * auto-promote to BT.2020/ST.2084 PQ when HDR10 static metadata (MDCV/CLL) is attached
+     * on HEVC 10-bit (covers callers omitting MF_MT_PIXEL_ASPECT_RATIO where QCOM MFT
+     * skips UpdateColourDescInEncParams), else default BT.709 (HD+) / BT.601 (SD). */
+    ULONG colorInfo;
+    if (sess->EncColorInfoValid) {
+        colorInfo = QcdxIrisPackColorInfoPure(sess->EncColorPrimaries,
+                                              sess->EncColorTransfer,
+                                              sess->EncColorMatrix,
+                                              sess->EncColorFullRange ? 1 : 0);
+    } else if (isHevc && is10Bit && (sess->EncHdrMdcvValid || sess->EncHdrCllValid)) {
+        colorInfo = QcdxIrisPackColorInfoPure(9u, 16u, 9u, 0);
+    } else {
+        colorInfo = (w >= 1280u || h >= 720u)
+                    ? QcdxIrisPackColorInfoPure(1u, 1u, 1u, 0)
+                    : QcdxIrisPackColorInfoPure(6u, 6u, 6u, 0);
+    }
 
     ULONG fpsNum = sess->FpsNum ? sess->FpsNum : 30u;
     ULONG fpsDen = sess->FpsDen ? sess->FpsDen : 1u;
@@ -4717,6 +4802,9 @@ NTSTATUS QcdxIrisHandleVedEscape(QCDX_ADAPTER *a, PVOID ownerDevice, PVOID buf, 
             ULONG cfgPeakBr  = QcdxIrisReadU32(rawEsc + 0x150u);
             ULONG cfgMinQp   = rawEsc[0x15Cu];
             ULONG cfgMaxQp   = rawEsc[0x15Du];
+            ULONG cfgVuiFlags = QcdxIrisReadU32(rawEsc + 0x178u);
+            ULONG cfgExtFlags = QcdxIrisReadU32(rawEsc + 0x198u);
+            ULONG cfgIsoColor = QcdxIrisReadU32(rawEsc + 0x1B4u);
 
             if (!IrisMapVedCodecToHfi(cfgCodec, TRUE)) {
                 /* Reject unsupported encode codecs (e.g. AV1 on SM8750 vpu35_4v.mbn) */
@@ -4749,6 +4837,37 @@ NTSTATUS QcdxIrisHandleVedEscape(QCDX_ADAPTER *a, PVOID ownerDevice, PVOID buf, 
             if (cfgPeakBr) sess->EncPeakBitrate = cfgPeakBr;
             sess->EncMinQp = cfgMinQp;
             sess->EncMaxQp = cfgMaxQp;
+
+            /* Parse Qualcomm VED VUI colorimetry (qcvidencarm64xum.DLL +0x178/+0x198/+0x1B4).
+             * Both the extended path (cfgExtFlags & 0x1000 -> cfgIsoColor) and the legacy path
+             * (cfgVuiFlags bits [18:15]/[22:19]/[24:23]) carry Windows MFVideo* enum values,
+             * which we map to ITU-T H.273 codes for Iris VPU35 HFI_PROP_SIGNAL_COLOR_INFO. */
+            sess->EncColorInfoValid = FALSE;
+            {
+                ULONG mfP = 0u, mfT = 0u, mfM = 0u;
+                BOOLEAN hasVui = FALSE;
+                if (cfgExtFlags & 0x1000u) {
+                    mfP = cfgIsoColor & 0x3Fu;
+                    mfT = (cfgIsoColor >> 6) & 0x3Fu;
+                    mfM = (cfgIsoColor >> 12) & 0x3Fu;
+                    hasVui = (mfP || mfT || mfM) ? TRUE : FALSE;
+                } else if (cfgVuiFlags & 0x5000u) {
+                    mfP = (cfgVuiFlags >> 15) & 0xFu;
+                    mfT = (cfgVuiFlags >> 19) & 0xFu;
+                    mfM = (cfgVuiFlags >> 23) & 0x3u;
+                    hasVui = (mfP || mfT || mfM) ? TRUE : FALSE;
+                }
+                if (hasVui) {
+                    sess->EncColorPrimaries = IrisMapMfPrimariesToIso(mfP);
+                    sess->EncColorTransfer  = IrisMapMfTransferToIso(mfT);
+                    sess->EncColorMatrix    = IrisMapMfMatrixToIso(mfM);
+                    sess->EncColorFullRange = (cfgVuiFlags >> 13) & 1u;
+                    sess->EncColorInfoValid = TRUE;
+                }
+            }
+            if (a) {
+                QcdxTraceRecord(a, 0xF8u, 10u, cfgVuiFlags, cfgExtFlags, (NTSTATUS)cfgIsoColor);
+            }
 
             if (!sess->Started) {
                 if (!NT_SUCCESS(IrisCalcEncIntBufSizes(sess)) ||
@@ -5030,6 +5149,80 @@ static VOID IrisCopyBackAndReleaseSlotLocked(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s
     }
 }
 
+static USHORT IrisFloatBitsToChroma50k(ULONG bits) {
+    LONG q15 = QcdxFloatBitsToQ15(bits);
+    if (q15 <= 0) return 0u;
+    if (q15 >= 32768) return 50000u;
+    ULONG v = (ULONG)(((LONGLONG)q15 * 50000LL + 16384LL) >> 15);
+    return (v > 50000u) ? 50000u : (USHORT)v;
+}
+
+static ULONG IrisBuildHevcHdr10Sei(const IRIS_SESSION *sess, UCHAR outBuf[96]) {
+    if (!sess || (!sess->EncHdrMdcvValid && !sess->EncHdrCllValid)) return 0u;
+    UCHAR rbsp[64];
+    ULONG r = 0u;
+
+    if (sess->EncHdrMdcvValid) {
+        /* ITU-T H.265 D.2.28 mastering_display_colour_volume (payloadType=137, payloadSize=24).
+         * Order per H.265: G(x,y), B(x,y), R(x,y), W(x,y) in 0.00002 units;
+         * MT_CUSTOM_VIDEO_PRIMARIES order: R(x,y)[0..1], G(x,y)[2..3], B(x,y)[4..5], W(x,y)[6..7]. */
+        USHORT gx = IrisFloatBitsToChroma50k(sess->EncHdrPrimBits[2]);
+        USHORT gy = IrisFloatBitsToChroma50k(sess->EncHdrPrimBits[3]);
+        USHORT bx = IrisFloatBitsToChroma50k(sess->EncHdrPrimBits[4]);
+        USHORT by = IrisFloatBitsToChroma50k(sess->EncHdrPrimBits[5]);
+        USHORT rx = IrisFloatBitsToChroma50k(sess->EncHdrPrimBits[0]);
+        USHORT ry = IrisFloatBitsToChroma50k(sess->EncHdrPrimBits[1]);
+        USHORT wx = IrisFloatBitsToChroma50k(sess->EncHdrPrimBits[6]);
+        USHORT wy = IrisFloatBitsToChroma50k(sess->EncHdrPrimBits[7]);
+        ULONG maxLum = sess->EncHdrMaxMaster;
+        if (maxLum > 0u && maxLum <= 10000u) maxLum *= 10000u; /* nits -> 0.0001 cd/m^2 */
+        ULONG minLum = sess->EncHdrMinMaster;
+
+        rbsp[r++] = 137u;
+        rbsp[r++] = 24u;
+        rbsp[r++] = (UCHAR)(gx >> 8); rbsp[r++] = (UCHAR)(gx & 0xFFu);
+        rbsp[r++] = (UCHAR)(gy >> 8); rbsp[r++] = (UCHAR)(gy & 0xFFu);
+        rbsp[r++] = (UCHAR)(bx >> 8); rbsp[r++] = (UCHAR)(bx & 0xFFu);
+        rbsp[r++] = (UCHAR)(by >> 8); rbsp[r++] = (UCHAR)(by & 0xFFu);
+        rbsp[r++] = (UCHAR)(rx >> 8); rbsp[r++] = (UCHAR)(rx & 0xFFu);
+        rbsp[r++] = (UCHAR)(ry >> 8); rbsp[r++] = (UCHAR)(ry & 0xFFu);
+        rbsp[r++] = (UCHAR)(wx >> 8); rbsp[r++] = (UCHAR)(wx & 0xFFu);
+        rbsp[r++] = (UCHAR)(wy >> 8); rbsp[r++] = (UCHAR)(wy & 0xFFu);
+        rbsp[r++] = (UCHAR)(maxLum >> 24); rbsp[r++] = (UCHAR)((maxLum >> 16) & 0xFFu);
+        rbsp[r++] = (UCHAR)((maxLum >> 8) & 0xFFu); rbsp[r++] = (UCHAR)(maxLum & 0xFFu);
+        rbsp[r++] = (UCHAR)(minLum >> 24); rbsp[r++] = (UCHAR)((minLum >> 16) & 0xFFu);
+        rbsp[r++] = (UCHAR)((minLum >> 8) & 0xFFu); rbsp[r++] = (UCHAR)(minLum & 0xFFu);
+    }
+
+    if (sess->EncHdrCllValid) {
+        /* ITU-T H.265 D.2.35 content_light_level_info (payloadType=144, payloadSize=4) */
+        USHORT cll = (sess->EncHdrMaxCll > 65535u) ? 65535u : (USHORT)sess->EncHdrMaxCll;
+        USHORT fall = (sess->EncHdrMaxFall > 65535u) ? 65535u : (USHORT)sess->EncHdrMaxFall;
+        rbsp[r++] = 144u;
+        rbsp[r++] = 4u;
+        rbsp[r++] = (UCHAR)(cll >> 8);  rbsp[r++] = (UCHAR)(cll & 0xFFu);
+        rbsp[r++] = (UCHAR)(fall >> 8); rbsp[r++] = (UCHAR)(fall & 0xFFu);
+    }
+
+    rbsp[r++] = 0x80u; /* rbsp_trailing_bits */
+
+    ULONG o = 0u;
+    outBuf[o++] = 0x00u; outBuf[o++] = 0x00u; outBuf[o++] = 0x00u; outBuf[o++] = 0x01u;
+    outBuf[o++] = 0x4Eu; /* NAL_UNIT_PREFIX_SEI (39 << 1) */
+    outBuf[o++] = 0x01u; /* nuh_temporal_id_plus1 = 1 */
+    ULONG zeros = 0u;
+    for (ULONG i = 0u; i < r && o + 2u < 96u; i++) {
+        UCHAR b = rbsp[i];
+        if (zeros >= 2u && b <= 3u) {
+            outBuf[o++] = 0x03u;
+            zeros = 0u;
+        }
+        outBuf[o++] = b;
+        zeros = (b == 0u) ? (zeros + 1u) : 0u;
+    }
+    return o;
+}
+
 static ULONG IrisCollectEncodeSlotsLocked(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
                                           IRIS_SESSION *sess) {
     if (!a || !s || !sess || !sess->IsEncode || sess->EncPipeCount == 0u) {
@@ -5069,17 +5262,43 @@ static ULONG IrisCollectEncodeSlotsLocked(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
                     copyLen > sess->StagingOut[slotIdx].Bytes - srcOff) {
                     copyLen = sess->StagingOut[slotIdx].Bytes - srcOff;
                 }
-                if (es->OutVa && copyLen > 0u && srcOff < sess->StagingOut[slotIdx].Bytes) {
-                    (VOID)IrisCopyDmaBufToVideoVa(a, es->OutRoot, es->OutVa,
-                                                  &sess->StagingOut[slotIdx], srcOff, copyLen);
-                    KeMemoryBarrier();
-                }
                 if (srcOff == 0u) {
                     headAvail = IrisDmaReadHead(&sess->StagingOut[slotIdx], bsHead,
                                                 (copyLen < sizeof(bsHead)) ? copyLen : (ULONG)sizeof(bsHead));
                     if (headAvail >= 4u) {
                         bsHeadWord = QcdxIrisReadU32(bsHead);
                     }
+                }
+                UCHAR seiBuf[96];
+                ULONG seiLen = 0u;
+                ULONG paramEnd = 0u;
+                if (isHevc && srcOff == 0u && headAvail > 4u &&
+                    (sess->EncHdrMdcvValid || sess->EncHdrCllValid)) {
+                    UCHAR tmpHdr[0x200];
+                    paramEnd = QcdxIrisExtractAnnexBSeqHdrPure(bsHead, headAvail, 1, tmpHdr, sizeof(tmpHdr));
+                    if (paramEnd > 0u && paramEnd < copyLen) {
+                        seiLen = IrisBuildHevcHdr10Sei(sess, seiBuf);
+                        if (seiLen > 0u && copyLen + seiLen > es->OutBytes) {
+                            seiLen = 0u;
+                        }
+                    }
+                }
+                if (es->OutVa && copyLen > 0u && srcOff < sess->StagingOut[slotIdx].Bytes) {
+                    if (seiLen > 0u && paramEnd > 0u && paramEnd < copyLen) {
+                        (VOID)QcdxCopyVideoVaChunked(a, es->OutRoot, es->OutVa,
+                                                     bsHead, paramEnd, TRUE);
+                        (VOID)QcdxCopyVideoVaChunked(a, es->OutRoot, es->OutVa + (ULONGLONG)paramEnd,
+                                                     seiBuf, seiLen, TRUE);
+                        (VOID)IrisCopyDmaBufToVideoVa(a, es->OutRoot,
+                                                      es->OutVa + (ULONGLONG)(paramEnd + seiLen),
+                                                      &sess->StagingOut[slotIdx], paramEnd,
+                                                      copyLen - paramEnd);
+                        copyLen += seiLen;
+                    } else {
+                        (VOID)IrisCopyDmaBufToVideoVa(a, es->OutRoot, es->OutVa,
+                                                      &sess->StagingOut[slotIdx], srcOff, copyLen);
+                    }
+                    KeMemoryBarrier();
                 }
                 filledLen = copyLen;
             }
@@ -6604,14 +6823,39 @@ static NTSTATUS IrisExecuteDirectVedCmd(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
     }
 
     case VED_CMD_SET_META_DATA: {
+        /* Verified against qcvidencarm64xum.DLL 0x18001bb78..0x18001bbd8 (size=0x1078):
+         *   +0x40 uint64 flags: bit 0 = CLL valid (+0x48 MaxCLL, +0x4C MaxFALL),
+         *                       bit 1 = MDCV valid (+0x50 MaxMaster, +0x54 MinMaster, +0x58..+0x77 8x float primaries) */
         if (ch->cmdSize < 0x58u) return STATUS_INVALID_PARAMETER;
+        ULONG mFlags = QcdxIrisReadU32(cmdBytes + 0x40u);
+        if (sess->IsEncode && ch->cmdSize >= 0x78u && (mFlags & 3u) != 0u) {
+            if (mFlags & 1u) {
+                sess->EncHdrMaxCll  = QcdxIrisReadU32(cmdBytes + 0x48u);
+                sess->EncHdrMaxFall = QcdxIrisReadU32(cmdBytes + 0x4Cu);
+                sess->EncHdrCllValid = (sess->EncHdrMaxCll > 0u || sess->EncHdrMaxFall > 0u) ? TRUE : FALSE;
+            }
+            if (mFlags & 2u) {
+                sess->EncHdrMaxMaster = QcdxIrisReadU32(cmdBytes + 0x50u);
+                sess->EncHdrMinMaster = QcdxIrisReadU32(cmdBytes + 0x54u);
+                for (ULONG pi = 0u; pi < 8u; pi++) {
+                    sess->EncHdrPrimBits[pi] = QcdxIrisReadU32(cmdBytes + 0x58u + pi * 4u);
+                }
+                sess->EncHdrMdcvValid = (sess->EncHdrMaxMaster > 0u || sess->EncHdrPrimBits[0] != 0u) ? TRUE : FALSE;
+            }
+            if (a) {
+                QcdxTraceRecord(a, 0xF8u, 11u, mFlags,
+                                (sess->EncHdrMaxMaster << 16) | (sess->EncHdrMaxCll & 0xFFFFu),
+                                (NTSTATUS)sess->EncHdrPrimBits[0]);
+            }
+            return STATUS_SUCCESS;
+        }
         ULONG frameType = QcdxIrisReadU32(cmdBytes + 0x48u);
         ULONG dynBitrate = QcdxIrisReadU32(cmdBytes + 0x4Cu);
         if (frameType) {
             sess->LastFrameType = frameType;
             sess->ForceIdr = (frameType == 1u);
         }
-        if (dynBitrate && dynBitrate != sess->EncBitrate) {
+        if (dynBitrate >= 64000u && dynBitrate != sess->EncBitrate) {
             sess->EncBitrate = dynBitrate;
             if (sess->IsEncode && sess->Started && s->State == 2u) {
                 UCHAR propBuf[128];
