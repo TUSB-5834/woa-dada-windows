@@ -639,6 +639,17 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     ULONG enableLtpoVrr = 0;
     (VOID)QcdxReadServiceDwordParam(L"EnableLtpoVrr", &enableLtpoVrr);
     a->EnableLtpoVrr = (enableLtpoVrr != 0u) ? 1u : 0u;
+    ULONG enableHdr10 = 1u;
+    (VOID)QcdxReadServiceDwordParam(L"EnableHdr10", &enableHdr10);
+    a->EnableHdr10 = (enableHdr10 != 0u) ? 1u : 0u;
+    ULONG hdrPeakNits = 1600u;
+    (VOID)QcdxReadServiceDwordParam(L"HdrPeakNits", &hdrPeakNits);
+    if (hdrPeakNits < 600u) hdrPeakNits = 600u;
+    if (hdrPeakNits > 1600u) hdrPeakNits = 1600u;
+    a->HdrPeakNits = hdrPeakNits;
+    ULONG hdrToneMapMode = 1u;
+    (VOID)QcdxReadServiceDwordParam(L"HdrToneMapMode", &hdrToneMapMode);
+    a->HdrToneMapMode = (hdrToneMapMode <= 1u) ? hdrToneMapMode : 1u;
     ULONG enableMultiNode = 0;
     (VOID)QcdxReadServiceDwordParam(L"EnableMultiNode", &enableMultiNode);
     a->EnableMultiNode = (enableMultiNode != 0u) ? 1u : 0u;

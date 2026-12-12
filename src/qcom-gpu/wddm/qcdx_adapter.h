@@ -35,6 +35,61 @@ typedef struct QCDX_SHARED_BLOCK QCDX_SHARED_BLOCK;
 
 #define QCDX_KERNEL_DMA_MAGIC 0x51434B4Du /* "QCKM" */
 
+static __inline LONG QcdxFloatBitsToQ15(ULONG bits) {
+    ULONG sign = bits >> 31;
+    LONG exp = (LONG)((bits >> 23) & 0xFFu) - 127;
+    ULONG mant = bits & 0x7FFFFFu;
+    if (exp == 128) return sign ? -131072 : 131071;
+    if (exp == -127) return 0;
+    mant |= 0x800000u;
+    LONG shift = exp - 8;
+    LONGLONG mag;
+    if (shift >= 0) {
+        if (shift > 10) mag = 131072LL;
+        else mag = ((LONGLONG)mant) << shift;
+    } else {
+        LONG rshift = -shift;
+        if (rshift >= 32) mag = 0;
+        else mag = ((LONGLONG)mant + (1LL << (rshift - 1))) >> rshift;
+    }
+    LONGLONG v = sign ? -mag : mag;
+    if (v > 131071LL) v = 131071LL;
+    if (v < -131072LL) v = -131072LL;
+    return (LONG)v;
+}
+
+static __inline ULONG QcdxFloatBitsToQ24(ULONG bits) {
+    if (bits & 0x80000000u) return 0u;
+    LONG exp = (LONG)((bits >> 23) & 0xFFu) - 127;
+    ULONG mant = bits & 0x7FFFFFu;
+    if (exp == 128) return 16777216u;
+    if (exp == -127) return 0u;
+    mant |= 0x800000u; /* 1.mant in Q23 */
+    LONG shift = exp + 1; /* Q23 -> Q24 */
+    if (shift >= 0) {
+        if (shift >= 8) return 16777216u;
+        ULONGLONG v = ((ULONGLONG)mant) << shift;
+        return (v >= 16777216ULL) ? 16777216u : (ULONG)v;
+    }
+    LONG rshift = -shift;
+    if (rshift >= 32) return 0u;
+    ULONG v = (ULONG)(((ULONGLONG)mant + (1ULL << (rshift - 1))) >> rshift);
+    return (v >= 16777216u) ? 16777216u : v;
+}
+
+typedef struct {
+    BOOLEAN Active;
+    ULONG Type;
+    ULONG Generation;
+    BOOLEAN HasDegammaLut1D;
+    ULONG DegammaQ24[3][257]; /* 257-entry Q24 [0..16777216] Degamma 1D LUT per channel (R=0, G=1, B=2) */
+    BOOLEAN HasMatrix;
+    BOOLEAN HasOffset;
+    LONG MatrixQ15[3][4];     /* [row][0..2] = 3x3 Q15, [row][3] = offset Q15 (pre-scaled by ScalarMultiplier) */
+    BOOLEAN HasLut1D;
+    USHORT Lut1D[3][4096];    /* Full 4096-entry 12-bit [0..4095] Regamma / 1D LUT per channel */
+} QCDX_OS_GAMMA;
+
 typedef struct {
     PEPROCESS Owner;
     ULONGLONG Root;
@@ -291,6 +346,9 @@ struct QCDX_ADAPTER {
     NTSTATUS DpuInitStatus;
     ULONG EnableDirectFlipMpo;
     ULONG EnableLtpoVrr;
+    ULONG EnableHdr10;
+    ULONG HdrPeakNits;
+    ULONG HdrToneMapMode;
     ULONG EnableMultiNode;
     ULONG EnableNativeGpuFence;
     ULONG EnableGgpmCounters;
@@ -335,10 +393,31 @@ struct QCDX_ADAPTER {
     BOOLEAN AddedPanelGccAhb;
     BOOLEAN AddedPanelDispAhb;
     UCHAR Brightness;
+    ULONG BrightnessMillinits;
+    BOOLEAN Brightness3Active;
+    ULONG BacklightOptimization;
     ULONG PanelDbv;
     BOOLEAN HbmActive;
     BOOLEAN DcDimmingActive;
     ULONG EffectivePeakNits;
+    ULONG OutputWireColorSpace;
+    ULONG SelectedWireFormat;
+    BOOLEAN HdrActive;
+    ULONG LastPlane0ColorSpace;
+    ULONG SdrWhiteLevelNits;
+    BOOLEAN HdrMetadataValid;
+    ULONG HdrMaxMasteringNits;
+    ULONG HdrMinMastering10k;
+    ULONG HdrMaxCllNits;
+    ULONG HdrMaxFallNits;
+    DXGK_COLORIMETRY AdjustedColorimetry;
+    volatile LONG HdrSyncPending;
+    ULONG LastHdrLutPeakNits;
+    ULONG LastHdrLutColorGen;
+    ULONG LastHdrLutOsGammaGen;
+    BOOLEAN LastHdrLutActive;
+    ULONG DpuDscBpc;
+    QCDX_OS_GAMMA *OsGamma;
     DADA_COLOR_CONFIG *ColorConfig;
     ULONG ColorAppliedGeneration;
     ULONGLONG LastColorPollTime;
@@ -691,6 +770,9 @@ VOID QcdxDpuPreparePanelOff(QCDX_ADAPTER *adapter);
 VOID QcdxDpuNotifyPanelOn(QCDX_ADAPTER *adapter);
 VOID QcdxDpuSetPhysicalRate(QCDX_ADAPTER *adapter, ULONG hz);
 VOID QcdxDpuApplyColor(QCDX_ADAPTER *adapter, const DADA_COLOR_CONFIG *cfg);
+VOID QcdxDpuApplyHdr10Color(QCDX_ADAPTER *adapter, ULONG peakNits, BOOLEAN enableDither, const DADA_COLOR_CONFIG *cfg);
+VOID QcdxDpuDisableColor(QCDX_ADAPTER *adapter, BOOLEAN enableDither);
+ULONG QcdxDpuGetDscBpc(QCDX_ADAPTER *adapter);
 BOOLEAN QcdxDpuColorActive(QCDX_ADAPTER *adapter);
 VOID QcdxDpuFillInfo(QCDX_ADAPTER *adapter, qct_escape_dada_dpu_info_t *out);
 
@@ -708,6 +790,7 @@ NTSTATUS DadaPanelSetAutoLtpo(ULONG minHz, PULONG completed, PULONG irq);
 NTSTATUS DadaMeasureTe(PULONG out);
 
 /* qcdx_display.c */
+D3DKMDT_VIDEO_SIGNAL_INFO QcdxDisplaySignalForRate(const QCDX_ADAPTER *adapter, ULONG hz);
 NTSTATUS QcdxDisplayStart(QCDX_ADAPTER *adapter, PHYSICAL_ADDRESS fallbackFb, ULONG fallbackFbLen);
 VOID QcdxDisplayStop(QCDX_ADAPTER *adapter);
 NTSTATUS QcdxDisplaySetPower(QCDX_ADAPTER *adapter, ULONG uid, BOOLEAN on);

@@ -152,6 +152,7 @@ typedef struct {
     ULONG Frame;
     ULONG AutoRefresh;
     ULONG PpMask;
+    ULONG DscBpc;
     ULONG OrigMdssUbwcCtrl2;
     ULONG OrigMdssUbwcPred;
     BOOLEAN MdssUbwcUpdated;
@@ -1876,6 +1877,19 @@ NTSTATUS QcdxDpuInitialize(QCDX_ADAPTER *a) {
     }
     d->ActiveMixers = mixers;
     d->PpMask = 1u << 8;
+    d->DscBpc = 8u;
+    if (d->Platform.HwVersion == 0xC0000000u) {
+        ULONG dscCommon = DpuRead(d, 0x80004u);
+        ULONG dscEnc0   = DpuRead(d, 0x80100u);
+        ULONG dscEnc4   = DpuRead(d, 0x80104u);
+        ULONG bpcLo = (dscEnc0 != MAXULONG) ? (dscEnc0 & 0xFu) : 0u;
+        ULONG bpcHi = (dscEnc4 != MAXULONG) ? ((dscEnc4 >> 8) & 0xFu) : 0u;
+        if (bpcLo == 10u || bpcHi == 10u) {
+            d->DscBpc = 10u;
+        }
+        a->DpuDscBpc = d->DscBpc;
+        QcdxTraceRecord(a, 0xF7u, dscCommon, dscEnc0, dscEnc4, (NTSTATUS)d->DscBpc);
+    }
     if (d->Platform.HwVersion == 0xC0000000u && d->PipeCount >= 1u) {
         static const ULONG lmBases[2] = {0x44000u, 0x45000u};
         BOOLEAN vigOk = TRUE;
@@ -2207,15 +2221,69 @@ static VOID SampleLut3DTrilinear12(const ULONG lut[DADA_LUT3D_ENTRIES],
     *outB12 = res[2];
 }
 
-static VOID BuildDpuColorFromConfig(const DADA_COLOR_CONFIG *cfg, QCDX_DPU_COLOR *out) {
-    RtlZeroMemory(out, sizeof(*out));
-    if (!cfg) return;
-    out->Generation = cfg->Generation;
-    out->DitherEnable = (cfg->Flags & DADA_COLOR_FLAG_DITHER) ? TRUE : FALSE;
+static ULONG SampleOsLut1D12(const USHORT lut[4096], ULONG x12) {
+    if (x12 > 4095u) x12 = 4095u;
+    ULONG v = (ULONG)lut[x12];
+    return (v > 4095u) ? 4095u : v;
+}
 
-    BOOLEAN useLut3d = (cfg->Flags & DADA_COLOR_FLAG_LUT3D) ? TRUE : FALSE;
-    BOOLEAN useIgc = (cfg->Flags & DADA_COLOR_FLAG_IGC) ? TRUE : FALSE;
-    BOOLEAN useMat = (cfg->Flags & DADA_COLOR_FLAG_MATRIX) ? TRUE : FALSE;
+static ULONG SampleOsLut1DFromQ24(const USHORT lut[4096], ULONG q24) {
+    if (q24 >= 16777216u) return (lut[4095] > 4095u) ? 4095u : (ULONG)lut[4095];
+    ULONGLONG pos = (ULONGLONG)q24 * 4095ULL;
+    ULONG idx = (ULONG)(pos >> 24);
+    ULONG frac = (ULONG)((pos >> 12) & 0xFFFu);
+    if (idx >= 4095u) return (lut[4095] > 4095u) ? 4095u : (ULONG)lut[4095];
+    ULONG v = (ULONG)(((ULONGLONG)lut[idx] * (4096ULL - frac) +
+                       (ULONGLONG)lut[idx + 1u] * frac + 2048ULL) >> 12);
+    return (v > 4095u) ? 4095u : v;
+}
+
+static ULONG SampleDegammaQ24From12(const ULONG degamma[257], ULONG x12) {
+    if (x12 >= 4095u) return degamma[256];
+    ULONG pos = (x12 * 256u * 256u + 2047u) / 4095u;
+    ULONG idx = pos >> 8;
+    ULONG frac = pos & 0xFFu;
+    if (idx >= 256u) return degamma[256];
+    ULONGLONG v = ((ULONGLONG)degamma[idx] * (256ULL - frac) +
+                   (ULONGLONG)degamma[idx + 1u] * frac + 128ULL) >> 8;
+    return (v > 16777216ULL) ? 16777216u : (ULONG)v;
+}
+
+static VOID ApplyOsGamma3x4_12(const QCDX_OS_GAMMA *osGamma, ULONG *r12, ULONG *g12, ULONG *b12) {
+    LONGLONG r = (LONGLONG)(*r12);
+    LONGLONG g = (LONGLONG)(*g12);
+    LONGLONG b = (LONGLONG)(*b12);
+    LONGLONG nr = ((LONGLONG)osGamma->MatrixQ15[0][0] * r +
+                   (LONGLONG)osGamma->MatrixQ15[0][1] * g +
+                   (LONGLONG)osGamma->MatrixQ15[0][2] * b +
+                   (LONGLONG)osGamma->MatrixQ15[0][3] * 4095LL + 16384LL) >> 15;
+    LONGLONG ng = ((LONGLONG)osGamma->MatrixQ15[1][0] * r +
+                   (LONGLONG)osGamma->MatrixQ15[1][1] * g +
+                   (LONGLONG)osGamma->MatrixQ15[1][2] * b +
+                   (LONGLONG)osGamma->MatrixQ15[1][3] * 4095LL + 16384LL) >> 15;
+    LONGLONG nb = ((LONGLONG)osGamma->MatrixQ15[2][0] * r +
+                   (LONGLONG)osGamma->MatrixQ15[2][1] * g +
+                   (LONGLONG)osGamma->MatrixQ15[2][2] * b +
+                   (LONGLONG)osGamma->MatrixQ15[2][3] * 4095LL + 16384LL) >> 15;
+    *r12 = (nr < 0LL) ? 0u : ((nr > 4095LL) ? 4095u : (ULONG)nr);
+    *g12 = (ng < 0LL) ? 0u : ((ng > 4095LL) ? 4095u : (ULONG)ng);
+    *b12 = (nb < 0LL) ? 0u : ((nb > 4095LL) ? 4095u : (ULONG)nb);
+}
+
+static VOID BuildDpuColorFromConfig(const DADA_COLOR_CONFIG *cfg, const QCDX_OS_GAMMA *osGamma,
+                                    QCDX_DPU_COLOR *out) {
+    RtlZeroMemory(out, sizeof(*out));
+    BOOLEAN hasOs = (osGamma && osGamma->Active) ? TRUE : FALSE;
+    if (!cfg && !hasOs) {
+        out->DitherEnable = TRUE;
+        return;
+    }
+    out->Generation = (cfg ? cfg->Generation : 0u) ^ (hasOs ? (osGamma->Generation << 16) : 0u);
+    out->DitherEnable = cfg ? ((cfg->Flags & DADA_COLOR_FLAG_DITHER) ? TRUE : FALSE) : TRUE;
+
+    BOOLEAN useLut3d = (cfg && (cfg->Flags & DADA_COLOR_FLAG_LUT3D)) ? TRUE : FALSE;
+    BOOLEAN useIgc = (cfg && (cfg->Flags & DADA_COLOR_FLAG_IGC)) ? TRUE : FALSE;
+    BOOLEAN useMat = (cfg && (cfg->Flags & DADA_COLOR_FLAG_MATRIX)) ? TRUE : FALSE;
 
     /* Decode SdrMatrix in Q15 (1.0 = 32768) */
     LONG sm[9] = {
@@ -2243,14 +2311,12 @@ static VOID BuildDpuColorFromConfig(const DADA_COLOR_CONFIG *cfg, QCDX_DPU_COLOR
         }
     }
 
-    if (useLut3d) {
+    if (useLut3d || hasOs) {
         /*
-         * Exact match to dada_scanout.comp: IGC -> 17x17x17 Lut3D -> SdrMatrix,
+         * Exact match to dada_scanout.comp + Windows SetTargetGamma (Night Light,
+         * Accessibility Color Filters, ICC 1D LUT):
+         *   [IGC -> Lut3D -> SdrMatrix] -> [OS 3x4 Matrix -> OS 1D LUT]
          * baked into SM8750 DPU 12.0 native 17x17x17 12-bit hardware 3D GAMUT LUT.
-         * Verified against Xiaomi 15 qdcm_o3_42_0d_0a.json, libqdcm-json-mode-parser.so,
-         * libsdm-color.so (ConvertGamutCoeff), and msm_drm.ko (reg_dmav2_setup_dspp_3d_gamutv43):
-         *   flatIdx = b * 289 + g * 17 + r (R fastest stride 1, G middle stride 17, B slowest stride 289)
-         *   LOWER_COLOR (c0 / LUTDMA[0]) = r12, UPPER_COLOR ((c2<<16)|c1 / LUTDMA[1,2]) = (g12<<16)|b12
          */
         ULONG igcPos16[17];
         for (ULONG k = 0; k < 17u; k++) {
@@ -2271,15 +2337,25 @@ static VOID BuildDpuColorFromConfig(const DADA_COLOR_CONFIG *cfg, QCDX_DPU_COLOR
                 for (ULONG b = 0; b < 17u; b++) {
                     ULONG refB12 = (b * 4095u + 8u) / 16u;
                     ULONG r12, g12, b12;
-                    if (useIgc) {
-                        SampleLut3DTrilinear12(cfg->Lut3D, igcPos16[r], igcPos16[g], igcPos16[b],
-                                               &r12, &g12, &b12);
+                    if (useLut3d) {
+                        if (useIgc) {
+                            SampleLut3DTrilinear12(cfg->Lut3D, igcPos16[r], igcPos16[g], igcPos16[b],
+                                                   &r12, &g12, &b12);
+                        } else {
+                            ULONG r10, g10, b10;
+                            UnpackLut3D(cfg->Lut3D[r * 289u + g * 17u + b], &r10, &g10, &b10);
+                            r12 = (r10 * 4095u + 511u) / 1023u;
+                            g12 = (g10 * 4095u + 511u) / 1023u;
+                            b12 = (b10 * 4095u + 511u) / 1023u;
+                        }
+                    } else if (useIgc) {
+                        r12 = (igcPos16[r] * 4095u + 2048u) / 4096u;
+                        g12 = (igcPos16[g] * 4095u + 2048u) / 4096u;
+                        b12 = (igcPos16[b] * 4095u + 2048u) / 4096u;
                     } else {
-                        ULONG r10, g10, b10;
-                        UnpackLut3D(cfg->Lut3D[r * 289u + g * 17u + b], &r10, &g10, &b10);
-                        r12 = (r10 * 4095u + 511u) / 1023u;
-                        g12 = (g10 * 4095u + 511u) / 1023u;
-                        b12 = (b10 * 4095u + 511u) / 1023u;
+                        r12 = refR12;
+                        g12 = refG12;
+                        b12 = refB12;
                     }
                     if (nonIdentMat) {
                         LONGLONG nr = ((LONGLONG)sm[0] * (LONGLONG)r12 + (LONGLONG)sm[1] * (LONGLONG)g12 + (LONGLONG)sm[2] * (LONGLONG)b12 + 16384LL) >> 15;
@@ -2288,6 +2364,46 @@ static VOID BuildDpuColorFromConfig(const DADA_COLOR_CONFIG *cfg, QCDX_DPU_COLOR
                         r12 = (nr < 0LL) ? 0u : ((nr > 4095LL) ? 4095u : (ULONG)nr);
                         g12 = (ng < 0LL) ? 0u : ((ng > 4095LL) ? 4095u : (ULONG)ng);
                         b12 = (nb < 0LL) ? 0u : ((nb > 4095LL) ? 4095u : (ULONG)nb);
+                    }
+                    if (hasOs && osGamma->HasDegammaLut1D) {
+                        LONGLONG rQ = (LONGLONG)SampleDegammaQ24From12(osGamma->DegammaQ24[0], r12);
+                        LONGLONG gQ = (LONGLONG)SampleDegammaQ24From12(osGamma->DegammaQ24[1], g12);
+                        LONGLONG bQ = (LONGLONG)SampleDegammaQ24From12(osGamma->DegammaQ24[2], b12);
+                        if (osGamma->HasMatrix) {
+                            LONGLONG nr = ((LONGLONG)osGamma->MatrixQ15[0][0] * rQ +
+                                           (LONGLONG)osGamma->MatrixQ15[0][1] * gQ +
+                                           (LONGLONG)osGamma->MatrixQ15[0][2] * bQ +
+                                           (LONGLONG)osGamma->MatrixQ15[0][3] * 16777216LL + 16384LL) >> 15;
+                            LONGLONG ng = ((LONGLONG)osGamma->MatrixQ15[1][0] * rQ +
+                                           (LONGLONG)osGamma->MatrixQ15[1][1] * gQ +
+                                           (LONGLONG)osGamma->MatrixQ15[1][2] * bQ +
+                                           (LONGLONG)osGamma->MatrixQ15[1][3] * 16777216LL + 16384LL) >> 15;
+                            LONGLONG nb = ((LONGLONG)osGamma->MatrixQ15[2][0] * rQ +
+                                           (LONGLONG)osGamma->MatrixQ15[2][1] * gQ +
+                                           (LONGLONG)osGamma->MatrixQ15[2][2] * bQ +
+                                           (LONGLONG)osGamma->MatrixQ15[2][3] * 16777216LL + 16384LL) >> 15;
+                            rQ = (nr < 0LL) ? 0LL : ((nr > 16777216LL) ? 16777216LL : nr);
+                            gQ = (ng < 0LL) ? 0LL : ((ng > 16777216LL) ? 16777216LL : ng);
+                            bQ = (nb < 0LL) ? 0LL : ((nb > 16777216LL) ? 16777216LL : nb);
+                        }
+                        if (osGamma->HasLut1D) {
+                            r12 = SampleOsLut1DFromQ24(osGamma->Lut1D[0], (ULONG)rQ);
+                            g12 = SampleOsLut1DFromQ24(osGamma->Lut1D[1], (ULONG)gQ);
+                            b12 = SampleOsLut1DFromQ24(osGamma->Lut1D[2], (ULONG)bQ);
+                        } else {
+                            r12 = (ULONG)(((ULONGLONG)rQ * 4095ULL + 8388608ULL) >> 24);
+                            g12 = (ULONG)(((ULONGLONG)gQ * 4095ULL + 8388608ULL) >> 24);
+                            b12 = (ULONG)(((ULONGLONG)bQ * 4095ULL + 8388608ULL) >> 24);
+                        }
+                    } else {
+                        if (hasOs && osGamma->HasMatrix) {
+                            ApplyOsGamma3x4_12(osGamma, &r12, &g12, &b12);
+                        }
+                        if (hasOs && osGamma->HasLut1D) {
+                            r12 = SampleOsLut1D12(osGamma->Lut1D[0], r12);
+                            g12 = SampleOsLut1D12(osGamma->Lut1D[1], g12);
+                            b12 = SampleOsLut1D12(osGamma->Lut1D[2], b12);
+                        }
                     }
                     if ((r12 > refR12 + 8u) || (refR12 > r12 + 8u) ||
                         (g12 > refG12 + 8u) || (refG12 > g12 + 8u) ||
@@ -2352,14 +2468,14 @@ static BOOLEAN StageDpuColorAtIrql(PVOID context) {
 }
 
 VOID QcdxDpuApplyColor(QCDX_ADAPTER *a, const DADA_COLOR_CONFIG *cfg) {
-    if (!a || !cfg || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    if (!a || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
     QCDX_DPU *d = a->Dpu;
     if (!d || !d->Enabled || d->Stopping || d->Platform.HwVersion != 0xC0000000u || !d->ActiveMixers) {
         return;
     }
     QCDX_DPU_COLOR *tmp = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*tmp), QCDX_TAG);
     if (!tmp) return;
-    BuildDpuColorFromConfig(cfg, tmp);
+    BuildDpuColorFromConfig(cfg, a->OsGamma, tmp);
 
     ULONG traceFlags = ((tmp->GamutEnable ? 8u : 0u) | (tmp->PccEnable ? 4u : 0u) |
                         (tmp->GcEnable ? 2u : 0u) | (tmp->DitherEnable ? 1u : 0u)) |
@@ -2402,6 +2518,397 @@ VOID QcdxDpuApplyColor(QCDX_ADAPTER *a, const DADA_COLOR_CONFIG *cfg) {
     KeReleaseSpinLock(&a->QueueLock, old);
 
     QcdxTraceRecord(a, 0xFBu, traceFlags, traceP0, traceP4, (NTSTATUS)traceP8);
+}
+
+static ULONG LinearQ16ToGamma22_12(ULONG valQ16) {
+    static const USHORT kFineG22[65] = {
+           0u,   93u,  128u,  154u,  175u,  194u,  211u,  226u,  240u,  254u,  266u,  278u,  289u,  300u,  310u,  320u,
+         329u,  339u,  347u,  356u,  364u,  373u,  381u,  388u,  396u,  403u,  411u,  418u,  425u,  432u,  438u,  445u,
+         451u,  458u,  464u,  470u,  476u,  482u,  488u,  494u,  499u,  505u,  511u,  516u,  522u,  527u,  532u,  537u,
+         543u,  548u,  553u,  558u,  563u,  568u,  572u,  577u,  582u,  587u,  591u,  596u,  601u,  605u,  610u,  614u,
+         618u,
+    };
+    static const USHORT kCoarseG22[257] = {
+           0u,  329u,  451u,  543u,  618u,  684u,  744u,  798u,  847u,  894u,  938u,  979u, 1019u, 1057u, 1093u, 1128u,
+        1161u, 1194u, 1225u, 1256u, 1285u, 1314u, 1342u, 1370u, 1396u, 1422u, 1448u, 1473u, 1498u, 1522u, 1545u, 1569u,
+        1591u, 1614u, 1636u, 1657u, 1679u, 1700u, 1721u, 1741u, 1761u, 1781u, 1801u, 1820u, 1839u, 1858u, 1877u, 1895u,
+        1913u, 1931u, 1949u, 1967u, 1984u, 2002u, 2019u, 2036u, 2052u, 2069u, 2085u, 2102u, 2118u, 2134u, 2149u, 2165u,
+        2181u, 2196u, 2211u, 2227u, 2242u, 2257u, 2271u, 2286u, 2301u, 2315u, 2329u, 2344u, 2358u, 2372u, 2386u, 2400u,
+        2413u, 2427u, 2441u, 2454u, 2468u, 2481u, 2494u, 2507u, 2520u, 2533u, 2546u, 2559u, 2572u, 2584u, 2597u, 2610u,
+        2622u, 2634u, 2647u, 2659u, 2671u, 2683u, 2695u, 2707u, 2719u, 2731u, 2743u, 2755u, 2766u, 2778u, 2789u, 2801u,
+        2812u, 2824u, 2835u, 2846u, 2858u, 2869u, 2880u, 2891u, 2902u, 2913u, 2924u, 2935u, 2945u, 2956u, 2967u, 2978u,
+        2988u, 2999u, 3009u, 3020u, 3030u, 3041u, 3051u, 3061u, 3072u, 3082u, 3092u, 3102u, 3113u, 3123u, 3133u, 3143u,
+        3153u, 3163u, 3172u, 3182u, 3192u, 3202u, 3212u, 3221u, 3231u, 3241u, 3250u, 3260u, 3269u, 3279u, 3288u, 3298u,
+        3307u, 3317u, 3326u, 3335u, 3345u, 3354u, 3363u, 3372u, 3381u, 3391u, 3400u, 3409u, 3418u, 3427u, 3436u, 3445u,
+        3454u, 3463u, 3472u, 3480u, 3489u, 3498u, 3507u, 3515u, 3524u, 3533u, 3542u, 3550u, 3559u, 3567u, 3576u, 3585u,
+        3593u, 3602u, 3610u, 3618u, 3627u, 3635u, 3644u, 3652u, 3660u, 3669u, 3677u, 3685u, 3693u, 3702u, 3710u, 3718u,
+        3726u, 3734u, 3742u, 3751u, 3759u, 3767u, 3775u, 3783u, 3791u, 3799u, 3807u, 3814u, 3822u, 3830u, 3838u, 3846u,
+        3854u, 3862u, 3869u, 3877u, 3885u, 3893u, 3900u, 3908u, 3916u, 3923u, 3931u, 3939u, 3946u, 3954u, 3962u, 3969u,
+        3977u, 3984u, 3992u, 3999u, 4007u, 4014u, 4021u, 4029u, 4036u, 4044u, 4051u, 4058u, 4066u, 4073u, 4080u, 4088u,
+        4095u,
+    };
+    if (valQ16 == 0u) return 0u;
+    if (valQ16 >= 65536u) return 4095u;
+    if (valQ16 < 1024u) {
+        ULONG idx = valQ16 >> 4;
+        ULONG frac = valQ16 & 0xFu;
+        return ((ULONG)kFineG22[idx] * (16u - frac) + (ULONG)kFineG22[idx + 1u] * frac + 8u) >> 4;
+    }
+    ULONG idx = valQ16 >> 8;
+    ULONG frac = valQ16 & 0xFFu;
+    if (idx >= 256u) return 4095u;
+    return ((ULONG)kCoarseG22[idx] * (256u - frac) + (ULONG)kCoarseG22[idx + 1u] * frac + 128u) >> 8;
+}
+
+static VOID QcdxDpuStageAndKickColor(QCDX_ADAPTER *a, QCDX_DPU *d, QCDX_DPU_COLOR *tmp,
+                                     ULONG traceTag, ULONG p0, ULONG p4, ULONG p8) {
+    QCDX_STAGE_COLOR_CTX ctx = { d, tmp, NULL, NULL };
+    BOOLEAN staged = FALSE;
+    (VOID)a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, StageDpuColorAtIrql, &ctx, 0, &staged);
+
+    if (ctx.OldPending) {
+        ExFreePoolWithTag(ctx.OldPending, QCDX_TAG);
+    }
+    if (ctx.OldRetired) {
+        ExFreePoolWithTag(ctx.OldRetired, QCDX_TAG);
+    }
+    if (!staged) {
+        ExFreePoolWithTag(tmp, QCDX_TAG);
+        return;
+    }
+
+    KIRQL old;
+    KeAcquireSpinLock(&a->QueueLock, &old);
+    if (d->Enabled && !d->Stopping) {
+        LONG64 q = ReadAcquire64(&d->Queued);
+        LONG64 ap = ReadAcquire64(&d->Applied);
+        if (!(q & 1) && q <= ap && d->LastCommittedFlip.Physical != 0ULL) {
+            InterlockedIncrement64(&d->Queued);
+            d->PendingFlip = d->LastCommittedFlip;
+            KeMemoryBarrier();
+            InterlockedIncrement64(&d->Queued);
+        }
+        if (d->Timer) {
+            ExSetTimer(d->Timer, -1500LL, 0, NULL);
+        }
+    }
+    KeReleaseSpinLock(&a->QueueLock, old);
+
+    QcdxTraceRecord(a, traceTag, p0, p4, p8, STATUS_SUCCESS);
+}
+
+static LONGLONG EvalPqEotfCentiNits12(const ULONG pqTable[17], ULONG x12) {
+    if (x12 >= 4095u) return (LONGLONG)pqTable[16];
+    ULONG pos = (x12 * 16u * 256u + 2047u) / 4095u; /* 4.8 fixed point in 0..16*256 */
+    ULONG idx = pos >> 8;
+    ULONG frac = pos & 0xFFu;
+    if (idx >= 16u) return (LONGLONG)pqTable[16];
+    return ((LONGLONG)pqTable[idx] * (LONGLONG)(256u - frac) +
+            (LONGLONG)pqTable[idx + 1u] * (LONGLONG)frac + 128LL) >> 8;
+}
+
+VOID QcdxDpuApplyHdr10Color(QCDX_ADAPTER *a, ULONG peakNits, BOOLEAN enableDither, const DADA_COLOR_CONFIG *cfg) {
+    if (!a || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    QCDX_DPU *d = a->Dpu;
+    if (!d || !d->Enabled || d->Stopping || d->Platform.HwVersion != 0xC0000000u || !d->ActiveMixers) {
+        return;
+    }
+    if (peakNits < 200u) peakNits = 200u;
+    if (peakNits > 1600u) peakNits = 1600u;
+
+    QCDX_DPU_COLOR *tmp = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*tmp), QCDX_TAG);
+    if (!tmp) return;
+    RtlZeroMemory(tmp, sizeof(*tmp));
+
+    const QCDX_OS_GAMMA *osGamma = (a->OsGamma && a->OsGamma->Active) ? a->OsGamma : NULL;
+    BOOLEAN osDegamma = (osGamma && osGamma->HasDegammaLut1D) ? TRUE : FALSE;
+    BOOLEAN osLut1D = (osGamma && osGamma->HasLut1D) ? TRUE : FALSE;
+    BOOLEAN osLinMat = (osGamma && osGamma->HasMatrix && !osGamma->HasOffset) ? TRUE : FALSE;
+    BOOLEAN osPostMat = (osGamma && osGamma->HasMatrix && osGamma->HasOffset) ? TRUE : FALSE;
+
+    /*
+     * In WDDM MATRIX_V2 HDR10 mode, Windows may wrap ColorMatrix3x3 with a matched
+     * Degamma (PQ EOTF) + Regamma (PQ OETF) pair. Detect when Degamma+Regamma cancel
+     * out at 50% PQ (mid < 0.1 linear & Regamma(Degamma(0.5)) ~= 0.5) so we can keep
+     * full analytical kPqEotfCentiNits precision without 4096-entry uniform linear crush.
+     */
+    BOOLEAN osV2MatchedPqWrapper = FALSE;
+    if (osDegamma && osLut1D) {
+        ULONG midR = osGamma->DegammaQ24[0][128];
+        ULONG midG = osGamma->DegammaQ24[1][128];
+        ULONG midB = osGamma->DegammaQ24[2][128];
+        if (midR < 1677721u && midG < 1677721u && midB < 1677721u) {
+            ULONG rtR = SampleOsLut1DFromQ24(osGamma->Lut1D[0], midR);
+            ULONG rtG = SampleOsLut1DFromQ24(osGamma->Lut1D[1], midG);
+            ULONG rtB = SampleOsLut1DFromQ24(osGamma->Lut1D[2], midB);
+            if (rtR >= 1980u && rtR <= 2116u &&
+                rtG >= 1980u && rtG <= 2116u &&
+                rtB >= 1980u && rtB <= 2116u) {
+                osV2MatchedPqWrapper = TRUE;
+            }
+        }
+    }
+    BOOLEAN osV2Full3Stage = (osDegamma && !osV2MatchedPqWrapper) ? TRUE : FALSE;
+
+    /* Optional user color tuning from Xiaomi15Display / QcdxPanelCtl (CCT, saturation, preset LUT) */
+    BOOLEAN useUserLut3d = (cfg && (cfg->Flags & DADA_COLOR_FLAG_LUT3D)) ? TRUE : FALSE;
+    BOOLEAN useUserMat = FALSE;
+    LONG sm[9] = {
+        32768, 0, 0,
+        0, 32768, 0,
+        0, 0, 32768
+    };
+    if (cfg && (cfg->Flags & DADA_COLOR_FLAG_MATRIX)) {
+        sm[0] = FloatBitsToQ15(cfg->SdrMatrix[0]);
+        sm[1] = FloatBitsToQ15(cfg->SdrMatrix[1]);
+        sm[2] = FloatBitsToQ15(cfg->SdrMatrix[2]);
+        sm[3] = FloatBitsToQ15(cfg->SdrMatrix[4]);
+        sm[4] = FloatBitsToQ15(cfg->SdrMatrix[5]);
+        sm[5] = FloatBitsToQ15(cfg->SdrMatrix[6]);
+        sm[6] = FloatBitsToQ15(cfg->SdrMatrix[8]);
+        sm[7] = FloatBitsToQ15(cfg->SdrMatrix[9]);
+        sm[8] = FloatBitsToQ15(cfg->SdrMatrix[10]);
+        for (ULONG i = 0; i < 9u; i++) {
+            LONG target = (i == 0u || i == 4u || i == 8u) ? 32768 : 0;
+            LONG diff = sm[i] - target;
+            if (diff < -4 || diff > 4) {
+                useUserMat = TRUE;
+            }
+        }
+    }
+
+    /*
+     * Pure integer fixed-point ST.2084 PQ + BT.2020 -> Panel Native Display-P3 + Gamma 2.2
+     * 17x17x17 12-bit hardware 3D GAMUT LUT (loaded via REG_DMA v3.0 into DSPP0 & DSPP1).
+     * Composes Windows SetTargetGamma (Night Light, Accessibility Color Filters, Windows HDR
+     * Calibration saturation + 1D LUT) and optional Xiaomi15Display / QcdxPanelCtl tuning.
+     */
+    static const ULONG kPqEotfCentiNits[17] = {
+        0u, 10u, 59u, 198u, 515u, 1174u, 2457u, 4856u, 9225u,
+        17045u, 30899u, 55317u, 98338u, 174404u, 309890u, 553907u, 1000000u
+    };
+    static const LONG kBt2020ToP3[9] = {
+         44026, -9246, -2012,
+         -2140, 35252,  -344,
+            92,  -642, 33318
+    };
+    static const LONG kBt2020ToXyz[9] = {
+         20872,  4739,  5534,
+          8608, 22217,  1943,
+             0,   920, 34766
+    };
+    static const LONG kXyzToP3[9] = {
+         81707, -30520, -13196,
+        -27181,  57759,    774,
+          1175,  -2496,  31355
+    };
+
+    /*
+     * Per Microsoft WDDM 2.3+ / MHC2 specification, ColorMatrix3x4 in HDR10 (G2084_P2020)
+     * operates in linear CIE XYZ space (e.g. Windows HDR Calibration MHC2 saturation matrix,
+     * Night Light Bradford adaptation, and XYZ color filters). Pre-compose:
+     *   mComb = kXyzToP3 * M_os_XYZ * kBt2020ToXyz
+     * once before the 17^3 loop (preserving exact D65 white point & full red/green/blue
+     * saturation accuracy). Equal-row RGB grayscale matrices stay in RGB space.
+     */
+    LONG mComb[9];
+    for (ULONG i = 0; i < 9u; i++) mComb[i] = kBt2020ToP3[i];
+    if (!osV2Full3Stage && osLinMat) {
+        BOOLEAN isEqualRowRgbGray = TRUE;
+        for (ULONG c = 0; c < 3u; c++) {
+            LONG d01 = osGamma->MatrixQ15[0][c] - osGamma->MatrixQ15[1][c];
+            LONG d12 = osGamma->MatrixQ15[1][c] - osGamma->MatrixQ15[2][c];
+            if (d01 < -64 || d01 > 64 || d12 < -64 || d12 > 64) {
+                isEqualRowRgbGray = FALSE;
+                break;
+            }
+        }
+        if (isEqualRowRgbGray) {
+            for (ULONG r = 0; r < 3u; r++) {
+                for (ULONG c = 0; c < 3u; c++) {
+                    LONGLONG acc = 0;
+                    for (ULONG k = 0; k < 3u; k++) {
+                        acc += (LONGLONG)kBt2020ToP3[r * 3u + k] * (LONGLONG)osGamma->MatrixQ15[k][c];
+                    }
+                    mComb[r * 3u + c] = (LONG)((acc + 16384LL) >> 15);
+                }
+            }
+        } else {
+            LONG tmpXyz[9];
+            for (ULONG r = 0; r < 3u; r++) {
+                for (ULONG c = 0; c < 3u; c++) {
+                    LONGLONG acc = 0;
+                    for (ULONG k = 0; k < 3u; k++) {
+                        acc += (LONGLONG)osGamma->MatrixQ15[r][k] * (LONGLONG)kBt2020ToXyz[k * 3u + c];
+                    }
+                    tmpXyz[r * 3u + c] = (LONG)((acc + 16384LL) >> 15);
+                }
+            }
+            for (ULONG r = 0; r < 3u; r++) {
+                for (ULONG c = 0; c < 3u; c++) {
+                    LONGLONG acc = 0;
+                    for (ULONG k = 0; k < 3u; k++) {
+                        acc += (LONGLONG)kXyzToP3[r * 3u + k] * (LONGLONG)tmpXyz[k * 3u + c];
+                    }
+                    mComb[r * 3u + c] = (LONG)((acc + 16384LL) >> 15);
+                }
+            }
+        }
+    }
+
+    LONGLONG peakCn = (LONGLONG)peakNits * 100LL;
+    LONGLONG kneeCn = (peakCn * 3LL) / 4LL;
+    LONGLONG clipCn = (peakCn * 4LL) / 3LL; /* Smooth C1 landing to 4095 at 1.33x peak (e.g. 1600 nits) */
+    LONGLONG headCn = peakCn - kneeCn;
+    LONGLONG spanCn = clipCn - kneeCn;
+
+    LONGLONG pqR[17], pqG[17], pqB[17];
+    for (ULONG k = 0; k < 17u; k++) {
+        if (!osV2Full3Stage && !osV2MatchedPqWrapper && osLut1D) {
+            ULONG ref12 = (k * 4095u + 8u) / 16u;
+            pqR[k] = EvalPqEotfCentiNits12(kPqEotfCentiNits, SampleOsLut1D12(osGamma->Lut1D[0], ref12));
+            pqG[k] = EvalPqEotfCentiNits12(kPqEotfCentiNits, SampleOsLut1D12(osGamma->Lut1D[1], ref12));
+            pqB[k] = EvalPqEotfCentiNits12(kPqEotfCentiNits, SampleOsLut1D12(osGamma->Lut1D[2], ref12));
+        } else {
+            pqR[k] = (LONGLONG)kPqEotfCentiNits[k];
+            pqG[k] = (LONGLONG)kPqEotfCentiNits[k];
+            pqB[k] = (LONGLONG)kPqEotfCentiNits[k];
+        }
+    }
+
+    for (ULONG r = 0; r < 17u; r++) {
+        for (ULONG g = 0; g < 17u; g++) {
+            for (ULONG b = 0; b < 17u; b++) {
+                LONGLONG r20, g20, b20;
+                if (osV2Full3Stage) {
+                    LONGLONG rQ = (LONGLONG)osGamma->DegammaQ24[0][r * 16u];
+                    LONGLONG gQ = (LONGLONG)osGamma->DegammaQ24[1][g * 16u];
+                    LONGLONG bQ = (LONGLONG)osGamma->DegammaQ24[2][b * 16u];
+                    if (osLinMat) {
+                        LONGLONG orQ = ((LONGLONG)osGamma->MatrixQ15[0][0] * rQ +
+                                        (LONGLONG)osGamma->MatrixQ15[0][1] * gQ +
+                                        (LONGLONG)osGamma->MatrixQ15[0][2] * bQ + 16384LL) >> 15;
+                        LONGLONG ogQ = ((LONGLONG)osGamma->MatrixQ15[1][0] * rQ +
+                                        (LONGLONG)osGamma->MatrixQ15[1][1] * gQ +
+                                        (LONGLONG)osGamma->MatrixQ15[1][2] * bQ + 16384LL) >> 15;
+                        LONGLONG obQ = ((LONGLONG)osGamma->MatrixQ15[2][0] * rQ +
+                                        (LONGLONG)osGamma->MatrixQ15[2][1] * gQ +
+                                        (LONGLONG)osGamma->MatrixQ15[2][2] * bQ + 16384LL) >> 15;
+                        rQ = (orQ < 0LL) ? 0LL : ((orQ > 16777216LL) ? 16777216LL : orQ);
+                        gQ = (ogQ < 0LL) ? 0LL : ((ogQ > 16777216LL) ? 16777216LL : ogQ);
+                        bQ = (obQ < 0LL) ? 0LL : ((obQ > 16777216LL) ? 16777216LL : obQ);
+                    }
+                    if (osLut1D) {
+                        r20 = EvalPqEotfCentiNits12(kPqEotfCentiNits, SampleOsLut1DFromQ24(osGamma->Lut1D[0], (ULONG)rQ));
+                        g20 = EvalPqEotfCentiNits12(kPqEotfCentiNits, SampleOsLut1DFromQ24(osGamma->Lut1D[1], (ULONG)gQ));
+                        b20 = EvalPqEotfCentiNits12(kPqEotfCentiNits, SampleOsLut1DFromQ24(osGamma->Lut1D[2], (ULONG)bQ));
+                    } else if (osGamma->DegammaQ24[0][128] < 1677721u) {
+                        r20 = (rQ * 1000000LL + 8388608LL) >> 24;
+                        g20 = (gQ * 1000000LL + 8388608LL) >> 24;
+                        b20 = (bQ * 1000000LL + 8388608LL) >> 24;
+                    } else {
+                        r20 = EvalPqEotfCentiNits12(kPqEotfCentiNits, (ULONG)(((ULONGLONG)rQ * 4095ULL + 8388608ULL) >> 24));
+                        g20 = EvalPqEotfCentiNits12(kPqEotfCentiNits, (ULONG)(((ULONGLONG)gQ * 4095ULL + 8388608ULL) >> 24));
+                        b20 = EvalPqEotfCentiNits12(kPqEotfCentiNits, (ULONG)(((ULONGLONG)bQ * 4095ULL + 8388608ULL) >> 24));
+                    }
+                } else {
+                    r20 = pqR[r];
+                    g20 = pqG[g];
+                    b20 = pqB[b];
+                }
+
+                LONGLONG rp = ((LONGLONG)mComb[0] * r20 + (LONGLONG)mComb[1] * g20 + (LONGLONG)mComb[2] * b20 + 16384LL) >> 15;
+                LONGLONG gp = ((LONGLONG)mComb[3] * r20 + (LONGLONG)mComb[4] * g20 + (LONGLONG)mComb[5] * b20 + 16384LL) >> 15;
+                LONGLONG bp = ((LONGLONG)mComb[6] * r20 + (LONGLONG)mComb[7] * g20 + (LONGLONG)mComb[8] * b20 + 16384LL) >> 15;
+                if (rp < 0LL) rp = 0LL;
+                if (gp < 0LL) gp = 0LL;
+                if (bp < 0LL) bp = 0LL;
+
+                LONGLONG mx = rp;
+                if (gp > mx) mx = gp;
+                if (bp > mx) mx = bp;
+                if (mx > kneeCn && headCn > 0LL && spanCn > 0LL) {
+                    LONGLONG mappedMx;
+                    if (mx >= clipCn) {
+                        mappedMx = peakCn;
+                    } else {
+                        /* Smooth quadratic shoulder u in [0..1024]: knee + head * (2u - u^2) */
+                        LONGLONG u = ((mx - kneeCn) * 1024LL) / spanCn;
+                        mappedMx = kneeCn + (headCn * (2048LL * u - u * u)) / 1048576LL;
+                    }
+                    rp = (rp * mappedMx) / mx;
+                    gp = (gp * mappedMx) / mx;
+                    bp = (bp * mappedMx) / mx;
+                }
+
+                ULONG rq = (ULONG)(((rp * 65536LL) + (peakCn >> 1)) / peakCn);
+                ULONG gq = (ULONG)(((gp * 65536LL) + (peakCn >> 1)) / peakCn);
+                ULONG bq = (ULONG)(((bp * 65536LL) + (peakCn >> 1)) / peakCn);
+                ULONG r12 = LinearQ16ToGamma22_12(rq);
+                ULONG g12 = LinearQ16ToGamma22_12(gq);
+                ULONG b12 = LinearQ16ToGamma22_12(bq);
+
+                /* Windows Accessibility Invert / Inverted-Grayscale (offset != 0) in panel space */
+                if (osPostMat) {
+                    ApplyOsGamma3x4_12(osGamma, &r12, &g12, &b12);
+                }
+
+                if (useUserLut3d) {
+                    ULONG posR = (r12 * 4096u + 2047u) / 4095u;
+                    ULONG posG = (g12 * 4096u + 2047u) / 4095u;
+                    ULONG posB = (b12 * 4096u + 2047u) / 4095u;
+                    SampleLut3DTrilinear12(cfg->Lut3D, posR, posG, posB, &r12, &g12, &b12);
+                }
+
+                if (useUserMat) {
+                    LONGLONG nr = ((LONGLONG)sm[0] * (LONGLONG)r12 + (LONGLONG)sm[1] * (LONGLONG)g12 + (LONGLONG)sm[2] * (LONGLONG)b12 + 16384LL) >> 15;
+                    LONGLONG ng = ((LONGLONG)sm[3] * (LONGLONG)r12 + (LONGLONG)sm[4] * (LONGLONG)g12 + (LONGLONG)sm[5] * (LONGLONG)b12 + 16384LL) >> 15;
+                    LONGLONG nb = ((LONGLONG)sm[6] * (LONGLONG)r12 + (LONGLONG)sm[7] * (LONGLONG)g12 + (LONGLONG)sm[8] * (LONGLONG)b12 + 16384LL) >> 15;
+                    r12 = (nr < 0LL) ? 0u : ((nr > 4095LL) ? 4095u : (ULONG)nr);
+                    g12 = (ng < 0LL) ? 0u : ((ng > 4095LL) ? 4095u : (ULONG)ng);
+                    b12 = (nb < 0LL) ? 0u : ((nb > 4095LL) ? 4095u : (ULONG)nb);
+                }
+
+                ULONG flatIdx = b * 289u + g * 17u + r;
+                tmp->GamutLower[flatIdx] = r12 & 0xFFFu;
+                tmp->GamutUpper[flatIdx] = ((g12 & 0xFFFu) << 16) | (b12 & 0xFFFu);
+            }
+        }
+    }
+
+    tmp->GamutEnable = TRUE;
+    tmp->PccEnable = FALSE;
+    tmp->GcEnable = FALSE;
+    tmp->DitherEnable = enableDither;
+    tmp->Generation = 0x80000000u |
+                      ((cfg ? (cfg->Generation & 0xFFu) : 0u) << 8) |
+                      (osGamma ? (osGamma->Generation & 0xFFu) : 0u);
+
+    QcdxDpuStageAndKickColor(a, d, tmp, 0xFBu,
+                             0x80000000u | ((osGamma ? 8u : 0u) << 16) | ((useUserMat ? 4u : 0u) << 16) |
+                             ((useUserLut3d ? 2u : 0u) << 16) | ((enableDither ? 1u : 0u) << 16) | (peakNits & 0xFFFFu),
+                             tmp->GamutLower[8u * 289u + 8u * 17u + 8u],
+                             tmp->GamutLower[12u * 289u + 12u * 17u + 12u]);
+}
+
+VOID QcdxDpuDisableColor(QCDX_ADAPTER *a, BOOLEAN enableDither) {
+    if (!a || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    QCDX_DPU *d = a->Dpu;
+    if (!d || !d->Enabled || d->Stopping || d->Platform.HwVersion != 0xC0000000u || !d->ActiveMixers) {
+        return;
+    }
+    QCDX_DPU_COLOR *tmp = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*tmp), QCDX_TAG);
+    if (!tmp) return;
+    RtlZeroMemory(tmp, sizeof(*tmp));
+    tmp->DitherEnable = enableDither;
+    tmp->Generation = 0x40000000u;
+    QcdxDpuStageAndKickColor(a, d, tmp, 0xFBu, 0x40000000u | (enableDither ? 1u : 0u), 0u, 0u);
+}
+
+ULONG QcdxDpuGetDscBpc(QCDX_ADAPTER *a) {
+    if (!a || !a->Dpu) return 8u;
+    QCDX_DPU *d = a->Dpu;
+    return d->DscBpc ? d->DscBpc : 8u;
 }
 
 BOOLEAN QcdxDpuColorActive(QCDX_ADAPTER *a) {

@@ -43,7 +43,7 @@ static NTSTATUS QcdxDisplayLayout(const DXGK_DISPLAY_INFORMATION *d, SIZE_T *byt
     return STATUS_SUCCESS;
 }
 
-static D3DKMDT_VIDEO_SIGNAL_INFO QcdxDisplaySignalForRate(const QCDX_ADAPTER *a, ULONG hz) {
+D3DKMDT_VIDEO_SIGNAL_INFO QcdxDisplaySignalForRate(const QCDX_ADAPTER *a, ULONG hz) {
     if (!DadaRateSupported(hz)) hz = 120u;
     D3DKMDT_VIDEO_SIGNAL_INFO s;
     RtlZeroMemory(&s, sizeof(s));
@@ -133,10 +133,30 @@ NTSTATUS QcdxDisplayStart(QCDX_ADAPTER *a, PHYSICAL_ADDRESS fallbackFb, ULONG fa
     a->AddedPanelGccAhb = FALSE;
     a->AddedPanelDispAhb = FALSE;
     a->Brightness = 50u;
+    a->BrightnessMillinits = 300000u;
+    a->Brightness3Active = FALSE;
+    a->BacklightOptimization = 0u;
     a->PanelDbv = 1378u;
     a->HbmActive = FALSE;
     a->DcDimmingActive = TRUE;
     a->EffectivePeakNits = 600u;
+    a->OutputWireColorSpace = D3DDDI_OUTPUT_WIRE_COLOR_SPACE_G22_P709;
+    a->SelectedWireFormat = 0u;
+    a->HdrActive = FALSE;
+    a->LastPlane0ColorSpace = D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    a->SdrWhiteLevelNits = 200u;
+    a->HdrMetadataValid = FALSE;
+    a->HdrMaxMasteringNits = 0u;
+    a->HdrMinMastering10k = 0u;
+    a->HdrMaxCllNits = 0u;
+    a->HdrMaxFallNits = 0u;
+    RtlZeroMemory(&a->AdjustedColorimetry, sizeof(a->AdjustedColorimetry));
+    InterlockedExchange(&a->HdrSyncPending, 0);
+    a->LastHdrLutPeakNits = 0u;
+    a->LastHdrLutColorGen = 0u;
+    a->LastHdrLutOsGammaGen = 0u;
+    a->LastHdrLutActive = FALSE;
+    a->OsGamma = NULL;
     a->ColorConfig = NULL;
     a->ColorAppliedGeneration = 0u;
     a->LastColorPollTime = 0ULL;
@@ -215,6 +235,11 @@ NTSTATUS QcdxDisplayStart(QCDX_ADAPTER *a, PHYSICAL_ADDRESS fallbackFb, ULONG fa
         if (cfg) {
             DadaColorInitDefault(cfg);
             a->ColorConfig = cfg;
+        }
+        QCDX_OS_GAMMA *osg = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*osg), QCDX_TAG);
+        if (osg) {
+            RtlZeroMemory(osg, sizeof(*osg));
+            a->OsGamma = osg;
         }
     }
     return STATUS_SUCCESS;
@@ -330,18 +355,76 @@ static NTSTATUS QcdxPanelEnsureReadyLocked(QCDX_ADAPTER *a) {
         a->EffectivePeakNits = a->HbmActive
             ? (600u + ((dbv - 2731u) * 1000u) / (6143u - 2731u))
             : max(100u, (600u * sdrDbv) / 2731u);
+        if (!a->Brightness3Active) {
+            ULONG initNits = a->HbmActive ? a->EffectivePeakNits : max(2u, (600u * sdrDbv) / 2731u);
+            a->BrightnessMillinits = initNits * 1000u;
+        }
         a->PanelReady = TRUE;
     }
     return status;
 }
 
+static ULONG QcdxMillinitsToDbv(const QCDX_ADAPTER *a, ULONG mNits,
+                                BOOLEAN *allowHbm, ULONG *peakNitsOut) {
+    ULONG peakMax = (a && a->HdrPeakNits >= 600u && a->HdrPeakNits <= 1600u) ? a->HdrPeakNits : 1600u;
+    ULONG maxMnits = peakMax * 1000u;
+    if (mNits < 2000u) mNits = 2000u;
+    if (mNits > maxMnits) mNits = maxMnits;
+    if (mNits <= 600000u) {
+        ULONG dbv = 25u + (ULONG)(((ULONGLONG)(mNits - 2000u) * (2731u - 25u) + 299000ULL) / 598000ULL);
+        if (dbv < 25u) dbv = 25u;
+        if (dbv > 2731u) dbv = 2731u;
+        *allowHbm = FALSE;
+        if (peakNitsOut) *peakNitsOut = max(2u, (mNits + 500u) / 1000u);
+        return dbv;
+    }
+    ULONG hbmSpan = (peakMax > 600u) ? ((peakMax - 600u) * 1000u) : 1000000u;
+    ULONG dbv = 2731u + (ULONG)(((ULONGLONG)(mNits - 600000u) * (5200u - 2731u) + (hbmSpan / 2u)) / hbmSpan);
+    if (dbv < 2732u) dbv = 2732u;
+    if (dbv > 5200u) dbv = 5200u;
+    *allowHbm = TRUE;
+    if (peakNitsOut) *peakNitsOut = (mNits + 500u) / 1000u;
+    return dbv;
+}
+
 static ULONG QcdxComputeTargetDbv(const QCDX_ADAPTER *a, UCHAR brightness,
                                   BOOLEAN *allowHbm, ULONG *peakNitsOut) {
-    ULONG sdrDbv = QcdxBacklightDbv(brightness);
+    ULONG peakMax = (a && a->HdrPeakNits >= 600u && a->HdrPeakNits <= 1600u) ? a->HdrPeakNits : 1600u;
+    if (a && a->HdrActive) {
+        /*
+         * Map Windows Brightness3 normal slider range (2..600 nits = 0..100%) smoothly
+         * across the full OLED HDR physical envelope (40 nits at 0% up to HdrPeakNits
+         * HBM at 100%, or direct millinits if OS explicitly requests >600 nits Boost).
+         * Combined with the fixed-reference DSPP PQ->Gamma2.2 3D LUT, the system
+         * brightness slider scales overall luminance smoothly without canceling itself out
+         * and unlocks real 601..1600 nit HBM headroom in the upper slider range.
+         */
+        ULONG reqMnits = a->Brightness3Active ? a->BrightnessMillinits : (peakMax * 1000u);
+        ULONG targetMnits;
+        if (reqMnits <= 600000u) {
+            ULONG clamped = (reqMnits < 2000u) ? 2000u : reqMnits;
+            ULONG minHdr = 40000u; /* 40 nits peak at 0% slider (comfortable in dark room) */
+            ULONG maxHdr = peakMax * 1000u;
+            targetMnits = minHdr + (ULONG)(((ULONGLONG)(clamped - 2000u) * (maxHdr - minHdr) + 299000ULL) / 598000ULL);
+        } else {
+            targetMnits = reqMnits;
+        }
+        return QcdxMillinitsToDbv(a, targetMnits, allowHbm, peakNitsOut);
+    }
+
+    ULONG sdrDbv = 0u;
+    ULONG baseNits = 0u;
+    if (a && a->Brightness3Active) {
+        sdrDbv = QcdxMillinitsToDbv(a, a->BrightnessMillinits, allowHbm, &baseNits);
+    } else {
+        sdrDbv = QcdxBacklightDbv(brightness);
+        *allowHbm = FALSE;
+        baseNits = max(100u, (600u * sdrDbv) / 2731u);
+    }
+
     ULONG flags = (a && a->ColorConfig && a->ColorAppliedGeneration)
                   ? a->ColorConfig->Flags
                   : DADA_COLOR_FLAG_DITHER;
-    *allowHbm = FALSE;
     if ((flags & DADA_COLOR_FLAG_VIDEO_HBM) && a && a->ColorConfig && a->ColorConfig->VideoBoostPct) {
         ULONG pct = min(a->ColorConfig->VideoBoostPct, 100u);
         ULONG extra = ((5200u - 2731u) * pct + 50u) / 100u;
@@ -353,7 +436,7 @@ static ULONG QcdxComputeTargetDbv(const QCDX_ADAPTER *a, UCHAR brightness,
         }
         return dbv;
     }
-    if (peakNitsOut) *peakNitsOut = max(100u, (600u * sdrDbv) / 2731u);
+    if (peakNitsOut) *peakNitsOut = baseNits;
     return sdrDbv;
 }
 
@@ -617,8 +700,41 @@ NTSTATUS QcdxDisplaySetPower(QCDX_ADAPTER *a, ULONG uid, BOOLEAN on) {
                     (VOID)QcdxPanelApplyStateLocked(a, a->Brightness, TRUE, TRUE);
                     ULONG targetHz = DadaRateSupported(a->RefreshRate) ? a->RefreshRate : 120u;
                     (VOID)QcdxPanelApplyRateLocked(a, targetHz, FALSE, FALSE);
-                    if (a->ColorConfig && a->ColorAppliedGeneration) {
-                        QcdxDpuApplyColor(a, a->ColorConfig);
+                    a->LastHdrLutActive = FALSE;
+                    a->LastHdrLutPeakNits = 0u;
+                    a->LastHdrLutColorGen = 0u;
+                    a->LastHdrLutOsGammaGen = 0u;
+                    if (a->HdrActive) {
+                        ULONG maxClip = (a->HdrPeakNits >= 400u && a->HdrPeakNits <= 1600u) ? a->HdrPeakNits : 1600u;
+                        ULONG targetClip = maxClip;
+                        if (a->AdjustedColorimetry.MaxLuminance >= 4000000u &&
+                            a->AdjustedColorimetry.MaxLuminance <= 20000000u) {
+                            ULONG adj = a->AdjustedColorimetry.MaxLuminance / 10000u;
+                            if (adj < 400u) adj = 400u;
+                            if (adj > maxClip) adj = maxClip;
+                            targetClip = adj;
+                        }
+                        ULONG refPeak = (targetClip * 3u + 2u) / 4u;
+                        if (refPeak < 300u) refPeak = 300u;
+                        if (refPeak > 1200u) refPeak = 1200u;
+                        const DADA_COLOR_CONFIG *hdrCfg = (a->ColorConfig && a->ColorAppliedGeneration) ? a->ColorConfig : NULL;
+                        BOOLEAN dither = (QcdxDpuGetDscBpc(a) < 10u) ? TRUE : FALSE;
+                        if (dither && hdrCfg) {
+                            dither = (hdrCfg->Flags & DADA_COLOR_FLAG_DITHER) ? TRUE : FALSE;
+                        }
+                        if (a->HdrToneMapMode != 0u) {
+                            QcdxDpuApplyHdr10Color(a, refPeak, dither, hdrCfg);
+                        } else {
+                            QcdxDpuDisableColor(a, dither);
+                        }
+                        a->LastHdrLutActive = TRUE;
+                        a->LastHdrLutPeakNits = refPeak;
+                        a->LastHdrLutColorGen = hdrCfg ? hdrCfg->Generation : 0u;
+                        a->LastHdrLutOsGammaGen = a->OsGamma ? a->OsGamma->Generation : 0u;
+                    } else if ((a->ColorConfig && a->ColorAppliedGeneration) ||
+                               (a->OsGamma && a->OsGamma->Active)) {
+                        QcdxDpuApplyColor(a, (a->ColorConfig && a->ColorAppliedGeneration) ? a->ColorConfig : NULL);
+                        a->LastHdrLutOsGammaGen = a->OsGamma ? a->OsGamma->Generation : 0u;
                     }
                     InterlockedExchange(&a->PanelSyncPending, 1);
                 }
@@ -693,9 +809,9 @@ static VOID QcdxWriteColorStatusFile(QCDX_ADAPTER *a) {
     st.Magic = DADA_STATUS_MAGIC;
     st.Version = DADA_COLOR_VERSION;
     st.AppliedGeneration = a->ColorAppliedGeneration;
-    st.Reserved0 = 0u;
-    st.ScanoutFormat = (ULONG)a->DisplayInfo.ColorFormat;
-    st.Reserved1 = 80u;
+    st.Reserved0 = a->HdrActive ? 1u : 0u;
+    st.ScanoutFormat = a->HdrActive ? 24u : (ULONG)a->DisplayInfo.ColorFormat;
+    st.Reserved1 = a->SdrWhiteLevelNits ? a->SdrWhiteLevelNits : 80u;
     st.BrightnessPct = a->Brightness;
     st.PanelDbv = a->PanelDbv;
     st.HbmActive = a->HbmActive ? 1u : 0u;
@@ -811,18 +927,208 @@ static VOID QcdxColorPoll(QCDX_ADAPTER *a, ULONGLONG *nextWaitOut) {
             (VOID)QcdxPanelApplyStateLocked(a, 0u, FALSE, FALSE);
         }
         KeReleaseMutex(&a->DisplayPowerLock, FALSE);
-        QcdxDpuApplyColor(a, a->ColorConfig);
+        if (a->HdrActive) {
+            InterlockedExchange(&a->HdrSyncPending, 1);
+            QcdxWakeDisplay(a);
+        } else {
+            QcdxDpuApplyColor(a, a->ColorConfig);
+        }
     }
     if (configChanged || panelPending || !a->LastColorStatusValid) {
         QcdxWriteColorStatusFile(a);
     }
 }
 
+static ULONG QcdxEffectiveHdrRefPeakNits(const QCDX_ADAPTER *a) {
+    ULONG maxClip = (a && a->HdrPeakNits >= 400u && a->HdrPeakNits <= 1600u) ? a->HdrPeakNits : 1600u;
+    ULONG targetClip = maxClip;
+    if (a && a->AdjustedColorimetry.MaxLuminance >= 4000000u &&
+        a->AdjustedColorimetry.MaxLuminance <= 20000000u) {
+        ULONG adj = a->AdjustedColorimetry.MaxLuminance / 10000u;
+        if (adj < 400u) adj = 400u;
+        if (adj > maxClip) adj = maxClip;
+        targetClip = adj;
+    }
+    ULONG refPeak = (targetClip * 3u + 2u) / 4u;
+    if (refPeak < 300u) refPeak = 300u;
+    if (refPeak > 1200u) refPeak = 1200u;
+    return refPeak;
+}
+
+static VOID QcdxSyncDsppColor(QCDX_ADAPTER *a) {
+    if (!a || !a->DisplayActive || a->Stopping || !QcdxDpuEnabled(a) || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+    BOOLEAN hdrOn = (a->EnableHdr10 != 0u && a->HdrActive) ? TRUE : FALSE;
+    const DADA_COLOR_CONFIG *cfg = (a->ColorConfig && a->ColorAppliedGeneration) ? a->ColorConfig : NULL;
+    ULONG curColorGen = cfg ? cfg->Generation : 0u;
+    ULONG curOsGen = a->OsGamma ? a->OsGamma->Generation : 0u;
+
+    if (hdrOn) {
+        ULONG refPeak = QcdxEffectiveHdrRefPeakNits(a);
+        BOOLEAN dither = (QcdxDpuGetDscBpc(a) < 10u) ? TRUE : FALSE;
+        if (dither && cfg) {
+            dither = (cfg->Flags & DADA_COLOR_FLAG_DITHER) ? TRUE : FALSE;
+        }
+        if (!a->LastHdrLutActive || a->LastHdrLutPeakNits != refPeak ||
+            a->LastHdrLutColorGen != curColorGen || a->LastHdrLutOsGammaGen != curOsGen) {
+            if (a->HdrToneMapMode != 0u) {
+                QcdxDpuApplyHdr10Color(a, refPeak, dither, cfg);
+            } else {
+                QcdxDpuDisableColor(a, dither);
+            }
+            a->LastHdrLutActive = TRUE;
+            a->LastHdrLutPeakNits = refPeak;
+            a->LastHdrLutColorGen = curColorGen;
+            a->LastHdrLutOsGammaGen = curOsGen;
+        }
+    } else {
+        BOOLEAN hadHdr = a->LastHdrLutActive;
+        BOOLEAN osActive = (a->OsGamma && a->OsGamma->Active) ? TRUE : FALSE;
+        if (cfg || osActive || hadHdr || a->LastHdrLutOsGammaGen != curOsGen) {
+            if (cfg || osActive) {
+                QcdxDpuApplyColor(a, cfg);
+            } else {
+                QcdxDpuDisableColor(a, TRUE);
+            }
+        }
+        a->LastHdrLutActive = FALSE;
+        a->LastHdrLutPeakNits = 0u;
+        a->LastHdrLutColorGen = 0u;
+        a->LastHdrLutOsGammaGen = curOsGen;
+    }
+}
+
+static VOID QcdxApplyHdrColorState(QCDX_ADAPTER *a) {
+    if (!a || !a->DisplayActive || a->Stopping || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+
+    KeWaitForSingleObject(&a->DisplayPowerLock, Executive, KernelMode, FALSE, NULL);
+    if (a->PanelOn && !a->Stopping) {
+        (VOID)QcdxPanelApplyStateLocked(a, 0u, FALSE, FALSE);
+    }
+    KeReleaseMutex(&a->DisplayPowerLock, FALSE);
+
+    QcdxSyncDsppColor(a);
+
+    InterlockedExchange(&a->PanelSyncPending, 1);
+    QcdxWriteColorStatusFile(a);
+}
+
+static NTSTATUS QcdxBrightness3GetCaps(PVOID context, ULONG childUid, DXGK_BRIGHTNESS_CAPS *caps) {
+    QCDX_ADAPTER *a = context;
+    if (!a || childUid != 0u || !caps) return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(caps, sizeof(*caps));
+    caps->SmoothBrightness = 1;
+    caps->NitsBrightness = 1;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS QcdxBrightness3GetNitRanges(PVOID context, ULONG childUid,
+                                            PDXGK_BRIGHTNESS_GET_NIT_RANGES_OUT out) {
+    QCDX_ADAPTER *a = context;
+    if (!a || childUid != 0u || !out) return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(out, sizeof(*out));
+    ULONG peakNits = (a->HdrPeakNits >= 600u && a->HdrPeakNits <= 1600u) ? a->HdrPeakNits : 1600u;
+    /* Range 0: Normal SDR luminance range (2..600 nits, DBV 25..2731) */
+    out->SupportedRanges[0].MinimumLevelMillinit = 2000u;
+    out->SupportedRanges[0].MaximumLevelMillinit = 600000u;
+    out->SupportedRanges[0].StepSizeMillinit = 1000u;
+    out->NormalRangeCount = 1u;
+    out->PreferredMaximumBrightness = 600000u;
+    if (peakNits > 600u) {
+        /* Range 1: Boost / HDR HBM range (601..peakNits, DBV 2732..5200) */
+        out->SupportedRanges[1].MinimumLevelMillinit = 601000u;
+        out->SupportedRanges[1].MaximumLevelMillinit = peakNits * 1000u;
+        out->SupportedRanges[1].StepSizeMillinit = 1000u;
+        out->RangeCount = 2u;
+    } else {
+        out->RangeCount = 1u;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS QcdxBrightness3Get(PVOID context, ULONG childUid, PDXGK_BRIGHTNESS_GET_OUT out) {
+    QCDX_ADAPTER *a = context;
+    if (!a || childUid != 0u || !out) return STATUS_INVALID_PARAMETER;
+    ULONG cur = a->BrightnessMillinits ? a->BrightnessMillinits : 300000u;
+    out->CurrentBrightnessMillinits = cur;
+    out->TargetBrightnessMillinits = cur;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS QcdxBrightness3Set(PVOID context, ULONG childUid, PDXGK_BRIGHTNESS_SET_IN in) {
+    QCDX_ADAPTER *a = context;
+    if (!a || childUid != 0u || !in || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (!a->DisplayActive || a->Stopping) return STATUS_DEVICE_NOT_READY;
+    ULONG peakMax = (a->HdrPeakNits >= 600u && a->HdrPeakNits <= 1600u) ? a->HdrPeakNits : 1600u;
+    ULONG reqMnits = in->BrightnessMillinits;
+    if (reqMnits < 2000u) reqMnits = 2000u;
+    if (reqMnits > peakMax * 1000u) reqMnits = peakMax * 1000u;
+
+    KeWaitForSingleObject(&a->DisplayPowerLock, Executive, KernelMode, FALSE, NULL);
+    a->Brightness3Active = TRUE;
+    a->BrightnessMillinits = reqMnits;
+    /* Keep legacy 0..100% slider mirror in sync with Normal SDR range (2..600 nits) */
+    ULONG pct = (reqMnits >= 600000u) ? 100u : ((reqMnits > 2000u) ? ((reqMnits - 2000u) * 100u + 299000u) / 598000u : 0u);
+    a->Brightness = (UCHAR)min(100u, pct);
+
+    NTSTATUS status = STATUS_SUCCESS;
+    if (a->PanelOn) {
+        status = QcdxPanelApplyStateLocked(a, a->Brightness, FALSE, FALSE);
+    } else {
+        BOOLEAN allowHbm = FALSE;
+        ULONG peakNits = 600u;
+        a->PanelDbv = QcdxComputeTargetDbv(a, a->Brightness, &allowHbm, &peakNits);
+        a->HbmActive = (a->PanelDbv > 2731u);
+        a->EffectivePeakNits = peakNits;
+    }
+    ULONG effPeak = a->EffectivePeakNits;
+    BOOLEAN hdrOn = a->HdrActive;
+    KeReleaseMutex(&a->DisplayPowerLock, FALSE);
+
+    QcdxTraceRecord(a, 0xF6u, reqMnits, a->PanelDbv, (effPeak & 0xFFFFu) | (hdrOn ? 0x80000000u : 0u), status);
+    InterlockedExchange(&a->PanelSyncPending, 1);
+    QcdxWakeDisplay(a);
+    return status;
+}
+
+static NTSTATUS QcdxBrightness3SetOptimization(PVOID context, ULONG childUid,
+                                               DXGK_BACKLIGHT_OPTIMIZATION_LEVEL level) {
+    QCDX_ADAPTER *a = context;
+    if (!a || childUid != 0u) return STATUS_INVALID_PARAMETER;
+    a->BacklightOptimization = (ULONG)level;
+    QcdxTraceRecord(a, 0xF5u, (ULONG)level, a->BrightnessMillinits, a->HdrActive ? 1u : 0u, STATUS_SUCCESS);
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS QcdxBrightnessInterface(PVOID context, PQUERY_INTERFACE query) {
     QCDX_ADAPTER *a = context;
-    if (!a || !a->DisplayActive || !query) return STATUS_NOT_SUPPORTED;
+    if (!a || !a->DisplayActive || !query || !query->InterfaceType) return STATUS_NOT_SUPPORTED;
+
+    static const GUID guidV3 = {0x197a4a6e, 0x0391, 0x4322, {0x96, 0xea, 0xc2, 0x76, 0x0f, 0x88, 0x1d, 0x3a}};
+    if (a->EnableHdr10 != 0u && QcdxDpuEnabled(a) &&
+        RtlEqualMemory(query->InterfaceType, &guidV3, sizeof(guidV3)) &&
+        query->Version == DXGK_BRIGHTNESS_INTERFACE_VERSION_3) {
+        if (query->Size < sizeof(DXGK_BRIGHTNESS_INTERFACE_3) || !query->Interface) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        DXGK_BRIGHTNESS_INTERFACE_3 v3 = {
+            sizeof(v3), DXGK_BRIGHTNESS_INTERFACE_VERSION_3, context,
+            QcdxBrightnessRef, QcdxBrightnessRef,
+            QcdxBrightness3Set, QcdxBrightness3Get,
+            QcdxBrightness3GetCaps, QcdxBrightness3GetNitRanges,
+            QcdxBrightness3SetOptimization
+        };
+        *(DXGK_BRIGHTNESS_INTERFACE_3 *)query->Interface = v3;
+        return STATUS_SUCCESS;
+    }
+
     static const GUID guid = {0xfde5bba4, 0xb3f9, 0x46fb, {0xbd, 0xaa, 0x07, 0x28, 0xce, 0x31, 0x00, 0xb4}};
-    if (!query->InterfaceType || !RtlEqualMemory(query->InterfaceType, &guid, sizeof(guid)) || query->Version != 1) {
+    if (!RtlEqualMemory(query->InterfaceType, &guid, sizeof(guid)) || query->Version != 1) {
         return STATUS_NOT_SUPPORTED;
     }
     if (query->Size < sizeof(DXGK_BRIGHTNESS_INTERFACE) || !query->Interface) {
@@ -857,6 +1163,11 @@ VOID QcdxDisplayStop(QCDX_ADAPTER *a) {
         DADA_COLOR_CONFIG *cfg = a->ColorConfig;
         a->ColorConfig = NULL;
         ExFreePoolWithTag(cfg, QCDX_TAG);
+    }
+    if (a->OsGamma) {
+        QCDX_OS_GAMMA *osg = a->OsGamma;
+        a->OsGamma = NULL;
+        ExFreePoolWithTag(osg, QCDX_TAG);
     }
     (VOID)QcdxDpuStop(a);
     a->Visible = FALSE;
@@ -930,15 +1241,341 @@ NTSTATUS APIENTRY QcdxUpdateMonitorLinkInfo(HANDLE adapter, DXGKARG_UPDATEMONITO
     if (!p || p->VideoPresentTargetId) return STATUS_INVALID_PARAMETER;
     p->MonitorLinkInfo.Capabilities.Value = 0;
     p->MonitorLinkInfo.DitheringSupport.Value = 0;
+    if (a && a->EnableHdr10 != 0u && QcdxDpuEnabled(a)) {
+        p->MonitorLinkInfo.Capabilities.WideColorSpace = 1;
+        p->MonitorLinkInfo.Capabilities.HighColorSpace = 1;
+        p->MonitorLinkInfo.Capabilities.DynamicColorSpace = 1;
+        p->MonitorLinkInfo.Capabilities.DynamicBitsPerColorChannel = 1;
+        p->MonitorLinkInfo.DitheringSupport.Rgb = 0x06u; /* 8bpc | 10bpc */
+    }
     if (a && a->EnableLtpoVrr != 0u) {
         p->MonitorLinkInfo.Capabilities.VariableRefresh = 1;
     }
     return STATUS_SUCCESS;
 }
 
+static ULONG QcdxFloatPtrToBits(const float *fp) {
+    ULONG bits = 0u;
+    RtlCopyMemory(&bits, fp, sizeof(bits));
+    return bits;
+}
+
+static USHORT QcdxFloatBitsToLut12(ULONG bits) {
+    LONG q15 = QcdxFloatBitsToQ15(bits);
+    if (q15 <= 0) return 0u;
+    if (q15 >= 32768) return 4095u;
+    return (USHORT)(((LONGLONG)q15 * 4095LL + 16384LL) >> 15);
+}
+
+static BOOLEAN QcdxParseLut1D4096(const D3DDDI_DXGI_RGB *src4096, USHORT dst4096[3][4096]) {
+    BOOLEAN anyNonZero = FALSE;
+    BOOLEAN nonIdent = FALSE;
+    for (ULONG i = 0; i < 4096u; i++) {
+        USHORT r12 = QcdxFloatBitsToLut12(QcdxFloatPtrToBits(&src4096[i].Red));
+        USHORT g12 = QcdxFloatBitsToLut12(QcdxFloatPtrToBits(&src4096[i].Green));
+        USHORT b12 = QcdxFloatBitsToLut12(QcdxFloatPtrToBits(&src4096[i].Blue));
+        dst4096[0][i] = r12;
+        dst4096[1][i] = g12;
+        dst4096[2][i] = b12;
+        if (r12 || g12 || b12) anyNonZero = TRUE;
+        if ((r12 > i + 6u) || (i > r12 + 6u) ||
+            (g12 > i + 6u) || (i > g12 + 6u) ||
+            (b12 > i + 6u) || (i > b12 + 6u)) {
+            nonIdent = TRUE;
+        }
+    }
+    return (anyNonZero && nonIdent) ? TRUE : FALSE;
+}
+
+static BOOLEAN QcdxParseDegammaQ24(const D3DDDI_DXGI_RGB *src4096, ULONG dst257[3][257]) {
+    BOOLEAN anyNonZero = FALSE;
+    BOOLEAN nonIdent = FALSE;
+    for (ULONG j = 0; j < 257u; j++) {
+        ULONG idx = (j == 256u) ? 4095u : (j * 4095u + 128u) / 256u;
+        ULONG rQ = QcdxFloatBitsToQ24(QcdxFloatPtrToBits(&src4096[idx].Red));
+        ULONG gQ = QcdxFloatBitsToQ24(QcdxFloatPtrToBits(&src4096[idx].Green));
+        ULONG bQ = QcdxFloatBitsToQ24(QcdxFloatPtrToBits(&src4096[idx].Blue));
+        dst257[0][j] = rQ;
+        dst257[1][j] = gQ;
+        dst257[2][j] = bQ;
+        if (rQ || gQ || bQ) anyNonZero = TRUE;
+        ULONG refQ = (j == 256u) ? 16777216u : (j << 16);
+        if ((rQ > refQ + 16384u) || (refQ > rQ + 16384u) ||
+            (gQ > refQ + 16384u) || (refQ > gQ + 16384u) ||
+            (bQ > refQ + 16384u) || (refQ > bQ + 16384u)) {
+            nonIdent = TRUE;
+        }
+    }
+    return (anyNonZero && nonIdent) ? TRUE : FALSE;
+}
+
 static NTSTATUS APIENTRY SetTargetAdjustedColorimetry2(HANDLE adapter, DXGKARG_SETTARGETADJUSTEDCOLORIMETRY2 *p) {
-    UNREFERENCED_PARAMETER(adapter);
+    QCDX_ADAPTER *a = adapter;
     if (!p || p->TargetId != 0u) return STATUS_INVALID_PARAMETER;
+    if (a) {
+        a->AdjustedColorimetry = p->AdjustedColorimetry;
+        a->SdrWhiteLevelNits = p->SdrWhiteLevel;
+        QcdxTraceRecord(a, 0xFAu, p->SdrWhiteLevel, p->AdjustedColorimetry.MaxLuminance,
+                        p->AdjustedColorimetry.StandardColorimetryFlags.Value, STATUS_SUCCESS);
+        if (a->HdrActive && !a->Stopping) {
+            if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+                QcdxSyncDsppColor(a);
+            } else {
+                InterlockedExchange(&a->HdrSyncPending, 1);
+                QcdxWakeDisplay(a);
+            }
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY SetTargetGamma(HANDLE adapter, const DXGKARG_SETTARGETGAMMA *p) {
+    QCDX_ADAPTER *a = adapter;
+    if (!p || p->TargetId != 0u) return STATUS_INVALID_PARAMETER;
+    if (!a) return STATUS_SUCCESS;
+
+    if (!a->OsGamma) {
+        QCDX_OS_GAMMA *alloc = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*alloc), QCDX_TAG);
+        if (!alloc) return STATUS_INSUFFICIENT_RESOURCES;
+        RtlZeroMemory(alloc, sizeof(*alloc));
+        a->OsGamma = alloc;
+    }
+
+    QCDX_OS_GAMMA *parsed = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*parsed), QCDX_TAG);
+    if (!parsed) return STATUS_INSUFFICIENT_RESOURCES;
+    RtlZeroMemory(parsed, sizeof(*parsed));
+    parsed->Type = (ULONG)p->GammaRamp.Type;
+    parsed->MatrixQ15[0][0] = 32768;
+    parsed->MatrixQ15[1][1] = 32768;
+    parsed->MatrixQ15[2][2] = 32768;
+
+    NTSTATUS status = STATUS_SUCCESS;
+    switch (p->GammaRamp.Type) {
+        case D3DDDI_GAMMARAMP_UNINITIALIZED:
+        case D3DDDI_GAMMARAMP_DEFAULT:
+            parsed->Active = FALSE;
+            break;
+
+        case D3DDDI_GAMMARAMP_RGB256x3x16: {
+            if (!p->GammaRamp.Data.pRgb256x3x16 ||
+                p->GammaRamp.DataSize < sizeof(D3DDDI_GAMMA_RAMP_RGB256x3x16)) {
+                status = STATUS_INVALID_PARAMETER;
+                break;
+            }
+            const D3DDDI_GAMMA_RAMP_RGB256x3x16 *r256 = p->GammaRamp.Data.pRgb256x3x16;
+            const USHORT *chSrc[3] = { r256->Red, r256->Green, r256->Blue };
+            BOOLEAN anyNonZero = FALSE;
+            BOOLEAN nonIdent = FALSE;
+            for (ULONG i = 0; i < 4096u; i++) {
+                /* Interpolate 256-entry [0..255] table evenly onto 4096-entry [0..4095] grid */
+                ULONGLONG pos = ((ULONGLONG)i * 255ULL * 256ULL + 2047ULL) / 4095ULL;
+                ULONG i0 = (ULONG)(pos >> 8);
+                ULONG frac = (ULONG)(pos & 0xFFu);
+                ULONG i1 = (i0 < 255u) ? (i0 + 1u) : 255u;
+                for (ULONG ch = 0; ch < 3u; ch++) {
+                    ULONG raw = ((ULONG)chSrc[ch][i0] * (256u - frac) +
+                                 (ULONG)chSrc[ch][i1] * frac + 128u) >> 8;
+                    /* GDI default linear ramp ends at 0xFF00 (65280); map >=65280 cleanly to 4095 */
+                    ULONG v12 = (raw >= 65280u) ? 4095u : ((raw * 4095u + 32640u) / 65280u);
+                    parsed->Lut1D[ch][i] = (USHORT)v12;
+                    if (v12) anyNonZero = TRUE;
+                    if ((v12 > i + 6u) || (i > v12 + 6u)) nonIdent = TRUE;
+                }
+            }
+            parsed->HasLut1D = (anyNonZero && nonIdent) ? TRUE : FALSE;
+            parsed->Active = parsed->HasLut1D;
+            break;
+        }
+
+        case D3DDDI_GAMMARAMP_DXGI_1: {
+            if (!p->GammaRamp.Data.pDxgi1 ||
+                p->GammaRamp.DataSize < sizeof(D3DDDI_GAMMA_RAMP_DXGI_1)) {
+                status = STATUS_INVALID_PARAMETER;
+                break;
+            }
+            const D3DDDI_GAMMA_RAMP_DXGI_1 *dx = p->GammaRamp.Data.pDxgi1;
+            ULONG scBits[3] = {
+                QcdxFloatPtrToBits(&dx->Scale.Red),
+                QcdxFloatPtrToBits(&dx->Scale.Green),
+                QcdxFloatPtrToBits(&dx->Scale.Blue)
+            };
+            ULONG offBits[3] = {
+                QcdxFloatPtrToBits(&dx->Offset.Red),
+                QcdxFloatPtrToBits(&dx->Offset.Green),
+                QcdxFloatPtrToBits(&dx->Offset.Blue)
+            };
+            LONG scQ15[3], offQ15[3];
+            for (ULONG ch = 0; ch < 3u; ch++) {
+                scQ15[ch] = (scBits[ch] == 0u) ? 32768 : QcdxFloatBitsToQ15(scBits[ch]);
+                offQ15[ch] = QcdxFloatBitsToQ15(offBits[ch]);
+            }
+            BOOLEAN anyNonZero = FALSE;
+            BOOLEAN nonIdent = FALSE;
+            for (ULONG i = 0; i < 4096u; i++) {
+                ULONGLONG pos = ((ULONGLONG)i * 1024ULL * 256ULL + 2047ULL) / 4095ULL;
+                ULONG i0 = (ULONG)(pos >> 8);
+                ULONG frac = (ULONG)(pos & 0xFFu);
+                ULONG i1 = (i0 < 1024u) ? (i0 + 1u) : 1024u;
+                const D3DDDI_DXGI_RGB *g0 = &dx->GammaCurve[i0];
+                const D3DDDI_DXGI_RGB *g1 = &dx->GammaCurve[i1];
+                LONG v0[3] = {
+                    QcdxFloatBitsToQ15(QcdxFloatPtrToBits(&g0->Red)),
+                    QcdxFloatBitsToQ15(QcdxFloatPtrToBits(&g0->Green)),
+                    QcdxFloatBitsToQ15(QcdxFloatPtrToBits(&g0->Blue))
+                };
+                LONG v1[3] = {
+                    QcdxFloatBitsToQ15(QcdxFloatPtrToBits(&g1->Red)),
+                    QcdxFloatBitsToQ15(QcdxFloatPtrToBits(&g1->Green)),
+                    QcdxFloatBitsToQ15(QcdxFloatPtrToBits(&g1->Blue))
+                };
+                for (ULONG ch = 0; ch < 3u; ch++) {
+                    LONG val = (LONG)(((LONGLONG)v0[ch] * (256LL - (LONGLONG)frac) +
+                                       (LONGLONG)v1[ch] * (LONGLONG)frac + 128LL) >> 8);
+                    LONGLONG q = (((LONGLONG)val * (LONGLONG)scQ15[ch] + 16384LL) >> 15) + (LONGLONG)offQ15[ch];
+                    ULONG v12 = (q <= 0LL) ? 0u : ((q >= 32768LL) ? 4095u : (ULONG)((q * 4095LL + 16384LL) >> 15));
+                    parsed->Lut1D[ch][i] = (USHORT)v12;
+                    if (v12) anyNonZero = TRUE;
+                    if ((v12 > i + 6u) || (i > v12 + 6u)) nonIdent = TRUE;
+                }
+            }
+            parsed->HasLut1D = (anyNonZero && nonIdent) ? TRUE : FALSE;
+            parsed->Active = parsed->HasLut1D;
+            break;
+        }
+
+        case D3DDDI_GAMMARAMP_MATRIX_3x4: {
+            if (!p->GammaRamp.Data.p3x4 ||
+                p->GammaRamp.DataSize < sizeof(D3DKMDT_3x4_COLORSPACE_TRANSFORM)) {
+                status = STATUS_INVALID_PARAMETER;
+                break;
+            }
+            const D3DKMDT_3x4_COLORSPACE_TRANSFORM *t = p->GammaRamp.Data.p3x4;
+            ULONG scalarBits = QcdxFloatPtrToBits(&t->ScalarMultiplier);
+            LONG scalarQ15 = (scalarBits == 0u) ? 32768 : QcdxFloatBitsToQ15(scalarBits);
+            if (scalarQ15 <= 0) scalarQ15 = 32768;
+
+            BOOLEAN anyNonZero = FALSE;
+            BOOLEAN nonIdentMat = FALSE;
+            BOOLEAN hasOffset = FALSE;
+            for (ULONG r = 0; r < 3u; r++) {
+                for (ULONG c = 0; c < 4u; c++) {
+                    ULONG bits = QcdxFloatPtrToBits(&t->ColorMatrix3x4[r][c]);
+                    LONG rawQ15 = QcdxFloatBitsToQ15(bits);
+                    if (rawQ15 != 0) anyNonZero = TRUE;
+                    LONGLONG scaled = ((LONGLONG)rawQ15 * (LONGLONG)scalarQ15 + 16384LL) >> 15;
+                    if (scaled > 131071LL) scaled = 131071LL;
+                    if (scaled < -131072LL) scaled = -131072LL;
+                    parsed->MatrixQ15[r][c] = (LONG)scaled;
+                    LONG target = (c == r) ? 32768 : 0;
+                    LONG diff = parsed->MatrixQ15[r][c] - target;
+                    if (diff < -4 || diff > 4) {
+                        nonIdentMat = TRUE;
+                    }
+                    if (c == 3u && (parsed->MatrixQ15[r][3] < -4 || parsed->MatrixQ15[r][3] > 4)) {
+                        hasOffset = TRUE;
+                    }
+                }
+            }
+            if (anyNonZero && nonIdentMat) {
+                parsed->HasMatrix = TRUE;
+                parsed->HasOffset = hasOffset;
+            }
+            if (QcdxParseLut1D4096(t->LookupTable1D, parsed->Lut1D)) {
+                parsed->HasLut1D = TRUE;
+            }
+            parsed->Active = (parsed->HasMatrix || parsed->HasLut1D) ? TRUE : FALSE;
+            break;
+        }
+
+        case D3DDDI_GAMMARAMP_MATRIX_V2: {
+            if (!p->GammaRamp.Data.pMatrixV2 ||
+                p->GammaRamp.DataSize < sizeof(D3DKMDT_COLORSPACE_TRANSFORM_MATRIX_V2)) {
+                status = STATUS_INVALID_PARAMETER;
+                break;
+            }
+            const D3DKMDT_COLORSPACE_TRANSFORM_MATRIX_V2 *v2 = p->GammaRamp.Data.pMatrixV2;
+            /* Start from previous OsGamma so STAGE_CONTROL_NO_CHANGE preserves prior stages */
+            RtlCopyMemory(parsed, a->OsGamma, sizeof(*parsed));
+            parsed->Type = (ULONG)p->GammaRamp.Type;
+
+            if (v2->StageControlLookupTable1DDegamma == D3DKMDT_COLORSPACE_TRANSFORM_STAGE_CONTROL_BYPASS) {
+                parsed->HasDegammaLut1D = FALSE;
+            } else if (v2->StageControlLookupTable1DDegamma == D3DKMDT_COLORSPACE_TRANSFORM_STAGE_CONTROL_ENABLE) {
+                parsed->HasDegammaLut1D = QcdxParseDegammaQ24(v2->LookupTable1DDegamma, parsed->DegammaQ24);
+            }
+
+            if (v2->StageControlColorMatrix3x3 == D3DKMDT_COLORSPACE_TRANSFORM_STAGE_CONTROL_BYPASS) {
+                parsed->HasMatrix = FALSE;
+                parsed->HasOffset = FALSE;
+                RtlZeroMemory(parsed->MatrixQ15, sizeof(parsed->MatrixQ15));
+                parsed->MatrixQ15[0][0] = 32768;
+                parsed->MatrixQ15[1][1] = 32768;
+                parsed->MatrixQ15[2][2] = 32768;
+            } else if (v2->StageControlColorMatrix3x3 == D3DKMDT_COLORSPACE_TRANSFORM_STAGE_CONTROL_ENABLE) {
+                BOOLEAN anyNonZero = FALSE;
+                BOOLEAN nonIdentMat = FALSE;
+                for (ULONG r = 0; r < 3u; r++) {
+                    for (ULONG c = 0; c < 3u; c++) {
+                        LONG q = QcdxFloatBitsToQ15(QcdxFloatPtrToBits(&v2->ColorMatrix3x3[r][c]));
+                        if (q != 0) anyNonZero = TRUE;
+                        parsed->MatrixQ15[r][c] = q;
+                        LONG diff = q - ((c == r) ? 32768 : 0);
+                        if (diff < -4 || diff > 4) nonIdentMat = TRUE;
+                    }
+                    parsed->MatrixQ15[r][3] = 0;
+                }
+                parsed->HasMatrix = (anyNonZero && nonIdentMat) ? TRUE : FALSE;
+                parsed->HasOffset = FALSE;
+            }
+
+            if (v2->StageControlLookupTable1DRegamma == D3DKMDT_COLORSPACE_TRANSFORM_STAGE_CONTROL_BYPASS) {
+                parsed->HasLut1D = FALSE;
+            } else if (v2->StageControlLookupTable1DRegamma == D3DKMDT_COLORSPACE_TRANSFORM_STAGE_CONTROL_ENABLE) {
+                parsed->HasLut1D = QcdxParseLut1D4096(v2->LookupTable1DRegamma, parsed->Lut1D);
+            }
+
+            parsed->Active = (parsed->HasDegammaLut1D || parsed->HasMatrix || parsed->HasLut1D) ? TRUE : FALSE;
+            break;
+        }
+
+        default:
+            parsed->Active = FALSE;
+            break;
+    }
+
+    if (!NT_SUCCESS(status)) {
+        ExFreePoolWithTag(parsed, QCDX_TAG);
+        return status;
+    }
+
+    ULONG nextGen = a->OsGamma->Generation + 1u;
+    if (nextGen == 0u) nextGen = 1u;
+    parsed->Generation = nextGen;
+    RtlCopyMemory(a->OsGamma, parsed, sizeof(*parsed));
+    KeMemoryBarrier();
+
+    ULONG flags = (parsed->Active ? 1u : 0u) |
+                  (parsed->HasMatrix ? 2u : 0u) |
+                  (parsed->HasOffset ? 4u : 0u) |
+                  (parsed->HasLut1D ? 8u : 0u) |
+                  (a->HdrActive ? 0x10u : 0u) |
+                  (parsed->HasDegammaLut1D ? 0x20u : 0u) |
+                  ((nextGen & 0xFFFFu) << 16);
+    QcdxTraceRecord(a, 0xF9u, ((ULONG)p->GammaRamp.Type << 24) | (flags & 0xFFFFFFu),
+                    (ULONG)parsed->MatrixQ15[0][0],
+                    (ULONG)parsed->MatrixQ15[2][2],
+                    (NTSTATUS)parsed->MatrixQ15[0][3]);
+
+    ExFreePoolWithTag(parsed, QCDX_TAG);
+
+    if (a->DisplayActive && !a->Stopping && QcdxDpuEnabled(a)) {
+        if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+            QcdxSyncDsppColor(a);
+        } else {
+            InterlockedExchange(&a->HdrSyncPending, 1);
+            QcdxWakeDisplay(a);
+        }
+    }
     return STATUS_SUCCESS;
 }
 
@@ -1246,6 +1883,10 @@ VOID QcdxDisplayWorker(PVOID context) {
         ULONGLONG colorWait = 0ULL;
         QcdxColorPoll(a, &colorWait);
         if (a->Stopping) break;
+        if (InterlockedExchange(&a->HdrSyncPending, 0) != 0) {
+            QcdxApplyHdrColorState(a);
+            if (a->Stopping) break;
+        }
         QcdxDpuWork(a);
 
         if (a->DisplayActive && !a->Stopping && a->FlipPending) {
@@ -1617,19 +2258,40 @@ static NTSTATUS APIENTRY SetTimingsFromVidPn(HANDLE adapter, DXGKARG_SETTIMINGSF
             InterlockedExchange(&a->FlipPending, 0);
         } else {
             BOOLEAN active = TRUE;
+            ULONG wireCs = a->OutputWireColorSpace;
+            ULONG wireFmt = a->SelectedWireFormat;
+            BOOLEAN haveTargetInfo = FALSE;
             if (p->pSetTimingPathInfo) {
                 active = FALSE;
                 for (UINT idx = 0; idx < p->PathCount; idx++) {
                     const DXGK_SET_TIMING_PATH_INFO *pi = &p->pSetTimingPathInfo[idx];
-                    if (pi->VidPnTargetId == 0u &&
-                        pi->Input.VidPnPathUpdates != 3u &&
-                        pi->Input.Active) {
-                        active = TRUE;
-                        break;
+                    if (pi->VidPnTargetId == 0u) {
+                        wireCs = (ULONG)pi->OutputWireColorSpace;
+                        wireFmt = pi->SelectedWireFormat.Value;
+                        haveTargetInfo = TRUE;
+                        if (pi->Input.VidPnPathUpdates != 3u && pi->Input.Active) {
+                            active = TRUE;
+                            break;
+                        }
                     }
                 }
             }
             (VOID)QcdxApplyFunctionalVidPn(a, p->hFunctionalVidPn, active);
+            if (haveTargetInfo) {
+                BOOLEAN wantHdr = (a->EnableHdr10 != 0u && QcdxDpuEnabled(a) &&
+                                   wireCs == (ULONG)D3DDDI_OUTPUT_WIRE_COLOR_SPACE_G2084_P2020)
+                                  ? TRUE : FALSE;
+                BOOLEAN hdrChanged = (wantHdr != a->HdrActive);
+                a->OutputWireColorSpace = wireCs;
+                a->SelectedWireFormat = wireFmt;
+                a->HdrActive = wantHdr;
+                QcdxTraceRecord(a, 0xF8u, wireCs, wireFmt, (wantHdr ? 1u : 0u) | (hdrChanged ? 2u : 0u), STATUS_SUCCESS);
+                if (hdrChanged || wantHdr) {
+                    QcdxApplyHdrColorState(a);
+                } else if (a->OsGamma && a->OsGamma->Active) {
+                    QcdxSyncDsppColor(a);
+                }
+            }
         }
     }
     if (p->pSetTimingPathInfo) {
@@ -2161,6 +2823,39 @@ static NTSTATUS APIENTRY OverlayAddress3(HANDLE adapter, DXGKARG_SETVIDPNSOURCEA
     if (!plane0->ContextCount || !plane0->ppContextData || !plane0->ppContextData[0]) {
         return STATUS_INVALID_PARAMETER;
     }
+    if (a->EnableHdr10 != 0u && QcdxDpuEnabled(a)) {
+        ULONG p0Cs = (ULONG)plane0->PlaneAttributes.ColorSpaceType;
+        BOOLEAN flipIsPq = (p0Cs == (ULONG)D3DDDI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
+                            p0Cs == (ULONG)D3DDDI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020);
+        if (plane0->PlaneAttributes.SDRWhiteLevel) {
+            a->SdrWhiteLevelNits = (plane0->PlaneAttributes.SDRWhiteLevel * 80u) / 1000u;
+        }
+        if (p->pHDRMetaData && p->pHDRMetaData->Type == D3DDDI_HDR_METADATA_TYPE_HDR10 &&
+            p->pHDRMetaData->Size >= sizeof(D3DDDI_HDR_METADATA_HDR10) &&
+            p->pHDRMetaData->pMetaData) {
+            const D3DDDI_HDR_METADATA_HDR10 *md = (const D3DDDI_HDR_METADATA_HDR10 *)p->pHDRMetaData->pMetaData;
+            a->HdrMetadataValid = TRUE;
+            a->HdrMaxMasteringNits = md->MaxMasteringLuminance;
+            a->HdrMinMastering10k = md->MinMasteringLuminance;
+            a->HdrMaxCllNits = md->MaxContentLightLevel;
+            a->HdrMaxFallNits = md->MaxFrameAverageLightLevel;
+        } else if (p->pHDRMetaData && p->pHDRMetaData->Type == D3DDDI_HDR_METADATA_TYPE_NONE) {
+            a->HdrMetadataValid = FALSE;
+        }
+        if (p0Cs != a->LastPlane0ColorSpace) {
+            a->LastPlane0ColorSpace = p0Cs;
+            if (flipIsPq && !a->HdrActive) {
+                a->HdrActive = TRUE;
+                InterlockedExchange(&a->HdrSyncPending, 1);
+                QcdxWakeDisplay(a);
+            } else if (!flipIsPq && a->HdrActive &&
+                       a->OutputWireColorSpace != (ULONG)D3DDDI_OUTPUT_WIRE_COLOR_SPACE_G2084_P2020) {
+                a->HdrActive = FALSE;
+                InterlockedExchange(&a->HdrSyncPending, 1);
+                QcdxWakeDisplay(a);
+            }
+        }
+    }
     const DXGK_PRIMARYCONTEXTDATA *primary0 = plane0->ppContextData[0];
 
     if (p->PlaneCount < 2u || !p->ppPlanes[1] || !p->ppPlanes[1]->InputFlags.Enabled) {
@@ -2473,7 +3168,20 @@ static NTSTATUS APIENTRY OverlaySupport3(HANDLE adapter, DXGKARG_CHECKMULTIPLANE
             continue;
         }
 
-        /* Plane 1 (Hardware overlay on ViG2/ViG3) */
+        /* Plane 1 (Hardware overlay on ViG2/ViG3): let DWM composite mixed SDR+HDR planes */
+        if (a->HdrActive) return STATUS_SUCCESS;
+        if (attr->ColorSpaceType == D3DDDI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
+            attr->ColorSpaceType == D3DDDI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020 ||
+            attr->ColorSpaceType == D3DDDI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020 ||
+            attr->ColorSpaceType == D3DDDI_COLOR_SPACE_YCBCR_STUDIO_G2084_TOPLEFT_P2020 ||
+            attr->ColorSpaceType == D3DDDI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020 ||
+            attr->ColorSpaceType == D3DDDI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020) {
+            return STATUS_SUCCESS;
+        }
+        if (p->ppPlanes[0] &&
+            p->ppPlanes[0]->PlaneAttributes.ColorSpaceType == D3DDDI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
+            return STATUS_SUCCESS;
+        }
         if (attr->Rotation != D3DDDI_ROTATION_IDENTITY) return STATUS_SUCCESS;
         if (attr->Blend.Value & ~1u) return STATUS_SUCCESS;
         if (!alloc || alloc->SegmentId != 1u) return STATUS_SUCCESS;
@@ -2832,6 +3540,7 @@ VOID QcdxDisplayRegisterDdi(DRIVER_INITIALIZATION_DATA *d) {
     C_ASSERT(FIELD_OFFSET(DRIVER_INITIALIZATION_DATA, DxgkDdiSetTimingsFromVidPn) == 0x3B8);
     d->DxgkDdiUpdateMonitorLinkInfo = QcdxUpdateMonitorLinkInfo;
     d->DxgkDdiSetTargetAdjustedColorimetry2 = SetTargetAdjustedColorimetry2;
+    d->DxgkDdiSetTargetGamma = SetTargetGamma;
     d->DxgkDdiSetTimingsFromVidPn = SetTimingsFromVidPn;
     d->DxgkDdiControlInterrupt2 = ControlInterrupt2;
     d->DxgkDdiControlInterrupt3 = ControlInterrupt3;

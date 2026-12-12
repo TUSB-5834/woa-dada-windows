@@ -51,9 +51,106 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
         if (q->OutputDataSize < sizeof(DXGK_DISPLAY_DRIVERCAPS_EXTENSION)) return STATUS_BUFFER_TOO_SMALL;
         DXGK_DISPLAY_DRIVERCAPS_EXTENSION *ext = q->pOutputData;
         RtlZeroMemory(ext, q->OutputDataSize);
+        if (a->EnableHdr10 != 0u && QcdxDpuEnabled(a)) {
+            ext->HdrARGB10ScanoutSupport = 1;
+            ext->Hdr10MetadataSupport = 1;
+        }
         if (a->EnableLtpoVrr != 0u) {
             ext->VirtualRefreshRateSupport = 1;
         }
+        return STATUS_SUCCESS;
+    }
+
+    if (q->Type == DXGKQAITYPE_INTEGRATED_DISPLAY_DESCRIPTOR2 &&
+        a->DisplayActive && a->EnableHdr10 != 0u && QcdxDpuEnabled(a)) {
+        if (q->InputDataSize < sizeof(DXGK_QUERYINTEGRATEDDISPLAYIN) || !q->pInputData) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        const DXGK_QUERYINTEGRATEDDISPLAYIN *in = q->pInputData;
+        if (in->TargetId != 0u) return STATUS_INVALID_PARAMETER;
+        if (q->OutputDataSize < sizeof(DXGK_QUERYINTEGRATEDDISPLAYOUT2)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        DXGK_QUERYINTEGRATEDDISPLAYOUT2 *out = q->pOutputData;
+        RtlZeroMemory(out, sizeof(*out));
+        out->Flags.Value = 0u;
+        out->NativeTiming = QcdxDisplaySignalForRate(a, 120u);
+        out->LinkCapabilities.Value = 0u;
+        out->LinkCapabilities.WideColorSpace = 1;
+        out->LinkCapabilities.HighColorSpace = 1;
+        out->LinkCapabilities.DynamicColorSpace = 1;
+        out->LinkCapabilities.DynamicBitsPerColorChannel = 1;
+        if (a->EnableLtpoVrr != 0u) {
+            out->LinkCapabilities.VariableRefresh = 1;
+        }
+        /* Match Xiaomi 15 OLED DCI-P3 10-bit CIE xy chromaticity in EDID */
+        out->Colorimetry.RedPoint.cx   = 696u; /* 0.6797 * 1024 */
+        out->Colorimetry.RedPoint.cy   = 328u; /* 0.3203 * 1024 */
+        out->Colorimetry.GreenPoint.cx = 271u; /* 0.2646 * 1024 */
+        out->Colorimetry.GreenPoint.cy = 707u; /* 0.6904 * 1024 */
+        out->Colorimetry.BluePoint.cx  = 154u; /* 0.1504 * 1024 */
+        out->Colorimetry.BluePoint.cy  = 61u;  /* 0.0596 * 1024 */
+        out->Colorimetry.WhitePoint.cx = 320u; /* 0.3125 * 1024 */
+        out->Colorimetry.WhitePoint.cy = 337u; /* 0.3291 * 1024 */
+        /* Luminance in 1/10000 nits */
+        ULONG peakNits = a->HdrPeakNits ? a->HdrPeakNits : 1600u;
+        out->Colorimetry.MinLuminance = 50u;                 /* 0.005 nits OLED black */
+        out->Colorimetry.MaxLuminance = peakNits * 10000u;   /* 1600 nits peak HBM */
+        out->Colorimetry.MaxFullFrameLuminance = 10000000u;  /* 1000 nits full-frame */
+        out->Colorimetry.FormatBitDepths.Value = 0u;
+        out->Colorimetry.FormatBitDepths.Rgb = 0x06u;        /* 8bpc | 10bpc */
+        out->Colorimetry.StandardColorimetryFlags.Value = 0u;
+        out->Colorimetry.StandardColorimetryFlags.BT2020RGB = 1;
+        out->Colorimetry.StandardColorimetryFlags.ST2084 = 1;
+        out->DisplayTechnology = 3u; /* DXGK_DT_OLED */
+        out->IntendedUsage = 1u;     /* DXGK_DU_GENERIC */
+        out->Instance = 0u;
+        out->DescriptorType = 1u;    /* DXGK_DDT_EDID */
+        out->DitheringSupport.Value = 0u;
+        out->DitheringSupport.Rgb = 0x06u; /* 8bpc | 10bpc */
+        return STATUS_SUCCESS;
+    }
+
+    if (q->Type == DXGKQAITYPE_QUERYTARGETGAMMACAPS &&
+        a->DisplayActive && a->EnableHdr10 != 0u && QcdxDpuEnabled(a)) {
+        if (q->InputDataSize < sizeof(DXGK_QUERYTARGETGAMMACAPSIN) || !q->pInputData) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        const DXGK_QUERYTARGETGAMMACAPSIN *in = q->pInputData;
+        if (in->TargetId != 0u) return STATUS_INVALID_PARAMETER;
+        if (q->OutputDataSize < sizeof(DXGK_TARGET_GAMMA_CAPS)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        DXGK_TARGET_GAMMA_CAPS *out = q->pOutputData;
+        RtlZeroMemory(out, sizeof(*out));
+        out->Version = DXGK_TARGET_GAMMA_CAPS_VERSION_1;
+
+        ULONG fZero = 0x00000000u; /* 0.0f */
+        ULONG fOne  = 0x3F800000u; /* 1.0f */
+        ULONG fNeg4 = 0xC0800000u; /* -4.0f */
+        ULONG fPos4 = 0x40800000u; /* +4.0f */
+
+        out->LookupTable1DDegammaCap.NumberOfLUTEntries = 4096u;
+        out->LookupTable1DDegammaCap.GammaDataCap.DataType = DXGK_GAMMA_DATA_TYPE_FIXED_POINT;
+        out->LookupTable1DDegammaCap.GammaDataCap.BitCountOfInteger = 1u;
+        out->LookupTable1DDegammaCap.GammaDataCap.BitCountOfFraction = 12u;
+        RtlCopyMemory(&out->LookupTable1DDegammaCap.GammaDataCap.NumericRangeMin, &fZero, sizeof(fZero));
+        RtlCopyMemory(&out->LookupTable1DDegammaCap.GammaDataCap.NumericRangeMax, &fOne, sizeof(fOne));
+
+        out->ColorMatrix3x3Cap.MatrixSizeX = 3u;
+        out->ColorMatrix3x3Cap.MatrixSizeY = 3u;
+        out->ColorMatrix3x3Cap.GammaDataCap.DataType = DXGK_GAMMA_DATA_TYPE_FIXED_POINT;
+        out->ColorMatrix3x3Cap.GammaDataCap.BitCountOfInteger = 3u;
+        out->ColorMatrix3x3Cap.GammaDataCap.BitCountOfFraction = 15u;
+        RtlCopyMemory(&out->ColorMatrix3x3Cap.GammaDataCap.NumericRangeMin, &fNeg4, sizeof(fNeg4));
+        RtlCopyMemory(&out->ColorMatrix3x3Cap.GammaDataCap.NumericRangeMax, &fPos4, sizeof(fPos4));
+
+        out->LookupTable1DRegammaCap.NumberOfLUTEntries = 4096u;
+        out->LookupTable1DRegammaCap.GammaDataCap.DataType = DXGK_GAMMA_DATA_TYPE_FIXED_POINT;
+        out->LookupTable1DRegammaCap.GammaDataCap.BitCountOfInteger = 1u;
+        out->LookupTable1DRegammaCap.GammaDataCap.BitCountOfFraction = 12u;
+        RtlCopyMemory(&out->LookupTable1DRegammaCap.GammaDataCap.NumericRangeMin, &fZero, sizeof(fZero));
+        RtlCopyMemory(&out->LookupTable1DRegammaCap.GammaDataCap.NumericRangeMax, &fOne, sizeof(fOne));
         return STATUS_SUCCESS;
     }
 
@@ -80,6 +177,13 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
             c->MaxQueuedFlipOnVSync = 1;
             c->MaxHwQueuedFlips = 0;
             c->SupportSmoothRotation = TRUE;
+            if (a->EnableHdr10 != 0u && QcdxDpuEnabled(a)) {
+                c->ColorTransformCaps.Gamma_Rgb256x3x16 = 1;
+                c->ColorTransformCaps.Transform_3x4Matrix = 1;
+                c->ColorTransformCaps.Transform_3x4Matrix_WideColor = 1;
+                c->ColorTransformCaps.Transform_3x4Matrix_HighColor = 1;
+                c->ColorTransformCaps.Transform_Matrix_V2 = 1;
+            }
         }
         c->MaxAllocationListSlotId = 127;
         c->SchedulingCaps.MultiEngineAware = 1;
