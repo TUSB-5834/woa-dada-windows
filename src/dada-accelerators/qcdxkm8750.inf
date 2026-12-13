@@ -31,6 +31,7 @@ AddReg=QcdxUmdRegistry
 HKR,,HwQueuedRenderPacketGroupLimitPerNode,0x00000001,00,00,00,04
 HKR,,UserModeDriverName,0x00010002,"<>","qcdx11arm64xum","qcdx11arm64xum","qcdx12arm64xum"
 HKR,,UserModeDriverNameWow,0x00010002,"<>","qcdx11x86um","qcdx11x86um","qcdx12x86um"
+HKR,,UserModeDriverCompiler,0x00000002,"qcdx12arm64xum"
 HKR,,UserModeDriverCompilerWow,0x00000002,"qcdx12x86um"
 HKR,,GpuStatisticsDriverName,0x00000002,"qcdxsdarm64x"
 HKR,,GpuStatisticsDriverNameWow,0x00000002,"qcdxsdx86"
