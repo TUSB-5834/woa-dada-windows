@@ -11,8 +11,8 @@ ARM64 KMDF 1.33 driver (`dada_isp.sys`, `Class=Camera`, hardware ID `ROOT\DADAIS
   - CSR handshake (`+0x024` `HFI_VERSION=0x01000100`, `+0x044` `API_VERSION=0x03000016`, `+0x02C` `ICP_INIT_RESP=1`, `+0x200..+0x210` OB IRQ, `+0x300` `HOST2ICPINT` doorbell).
   - Domain-0 System HFI: `SYS_INIT` (`0x00010001` -> `0x00020001`) & `SYS_PING` (`0x00010005` -> `0x00020006` `PING_ACK`), verified live solo and concurrently on both ICP0 and ICP1.
   - Domain-1 (`IPE0`) & Domain-4 (`OFE`) Engine Handles: `IPEBPS_CREATE_HANDLE` (`0x01010008` -> `0x01020008`) & `OFE_CREATE_HANDLE` (`0x04010008` -> `0x04020008`), verified live for both RT (`type=2`) and NRT (`type=3`) sessions.
-- **Xiaomi 15 Hardware Sensor Probes & Front-End Capture (`CSIPHY3 -> CSID0 -> MC_TFE0`)**:
-  - **Wide (`OVX9100` / OV50H)** *(live verified `0x5650` + live C-PHY 3L streaming + `CAM_HF_0` DDR writeout)*: `CCI0 M1 (0x0AC7B000)`, 7-bit `0x10`, `idReg=0x300A`, `chipId=0x5650`, `CSIPHY3 (0x0ADAF000)` -> `CSID0/1/2 (0x0AD27000/0x0AD2A000/0x0AD2D000)` (`2,402` packets/frame at Mode 24 `2560×1920@30fps` RAW10) -> `MC_TFE0/1/2 (0x0AC86000/0x0AC8D000/0x0AC94000)` WM23 (`DADA_ISP_CAPTURE_RAW_IOCTL`). Even 256-byte blocks (`IOVA[8]==0`, `CAM_HF_0`) write valid RAW10 pixels to DDR (`<4 GiB` and `>4 GiB`, both Bypass and Stage-1 `CB63` LPAE); odd 256-byte blocks (`IOVA[8]==1`, `CAM_HF_1`) are under active `MMSS_NOC`/`CAM_HF_QTB` Port 1 investigation (`mnocerr` discriminator wired in `26.12.06.30`).
+- **Xiaomi 15 Hardware Sensor Probes & Complete Single-Exposure RAW10 Capture (`CSIPHY3 -> CSID0 -> MC_TFE0`)**:
+  - **Wide (`OVX9100` / OV50H)** *(live verified `0x5650` + live C-PHY 3L streaming + complete 6,144,000 B single-exposure RAW10 DDR capture)*: `CCI0 M1 (0x0AC7B000)`, 7-bit `0x10`, `idReg=0x300A`, `chipId=0x5650`, `CSIPHY3 (0x0ADAF000)` -> `CSID0 (0x0AD27000)` (`EPD` enabled at `+0x404 = 0x141`, OVX9100 `0x4684 = 0x2B`, `2,402` packets/frame at Mode 24 `2560×1920@30fps`, `stride = 3,200 B`) -> paired `CSID0 RDI0 / MC_TFE0 WM23` (`buf0`, `PA[8]==0`) + `CSID0 RDI1 / MC_TFE0 WM24` (`buf1` at `((frame_bytes + 0xFFF) & ~0xFFF) | 0x100`, `PA[8]==1`). Both pipes run simultaneously via `RUP/AUP = 0x300` so both even and odd 256-byte frame sectors route through `CAM_HF_0`, are verified against identical hardware `SOF0==SOF1 && EOF0==EOF1` timestamps, and are stitched into `C:\ProgramData\Dada\Isp\capture_raw10.bin` (`6,144,000 B`, `24,000/24,000` 256B sectors populated, Bayer seam/interior ratio `0.9974`, `ntStatus = 0x00000000`). Bare `dada_isp_collector.exe capture-raw` works with zero arguments (`DriverVer = 26.12.13.1`).
   - **Tele 3x (`S5KJN5`)** *(live verified `0x38E5`)*: `CCI1 M0 (0x0AC7C000)`, 7-bit `0x2D`, `idReg=0x0000`, `chipId=0x38E5`, D-PHY 4L (`CSIPHY1 0x0ADAB000`).
 
 ## Firmware & Sensor Register Table Staging (Read-Only on Windows)
@@ -37,7 +37,7 @@ C:\ProgramData\Dada\Isp\
 ## Host Tests & Build
 
 ```bash
-python3 tools/test-dada-isp.py --output artifacts/dada-isp-host-tests-v30
-python3 tools/build-dada-isp.py --kit "<path-to-wdk-c>" --output artifacts/dada-isp-build-v30
-python3 tools/sign-dada-isp.py --build artifacts/dada-isp-build-v30 --output artifacts/dada-isp-signed-v30
+python3 tools/test-dada-isp.py --output artifacts/dada-isp-host-tests
+python3 tools/build-dada-isp.py --kit "<path-to-wdk-c>" --output artifacts/dada-isp-build
+python3 tools/sign-dada-isp.py --build artifacts/dada-isp-build --output artifacts/dada-isp-signed
 ```
