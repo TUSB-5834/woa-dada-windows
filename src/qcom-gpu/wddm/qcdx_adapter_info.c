@@ -3,6 +3,8 @@
 
 static ULONG QcdxFormatBpp(D3DDDIFORMAT format) {
     switch (format) {
+    case D3DDDIFMT_A16B16G16R16F:
+        return 8u;
     case D3DDDIFMT_A8R8G8B8:
     case D3DDDIFMT_X8R8G8B8:
     case D3DDDIFMT_A8B8G8R8:
@@ -52,7 +54,16 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
         DXGK_DISPLAY_DRIVERCAPS_EXTENSION *ext = q->pOutputData;
         RtlZeroMemory(ext, q->OutputDataSize);
         if (a->EnableHdr10 != 0u && QcdxDpuEnabled(a)) {
-            ext->HdrARGB10ScanoutSupport = 1;
+            /*
+             * Match official 32.0.181.0 qcdxkm8480.sys (0x14073830c): report HdrFP16ScanoutSupport
+             * OR HdrARGB10ScanoutSupport mutually exclusively. When both bits are set, Windows 11
+             * DWM prefers 32-bit ARGB10 (fmt=24), which 181.0 qcdx11arm64xum.dll rejects for MPO.
+             */
+            if (a->EnableHdrFp16 != 0u) {
+                ext->HdrFP16ScanoutSupport = 1;
+            } else {
+                ext->HdrARGB10ScanoutSupport = 1;
+            }
             ext->Hdr10MetadataSupport = 1;
         }
         if (a->EnableLtpoVrr != 0u) {
@@ -177,6 +188,11 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
             c->MaxQueuedFlipOnVSync = 1;
             c->MaxHwQueuedFlips = 0;
             c->SupportSmoothRotation = TRUE;
+            if (a->EnableHwCursor != 0u && QcdxDpuEnabled(a)) {
+                c->MaxPointerWidth = 128u;
+                c->MaxPointerHeight = 128u;
+                c->PointerCaps.Color = 1;
+            }
             if (a->EnableHdr10 != 0u && QcdxDpuEnabled(a)) {
                 c->ColorTransformCaps.Gamma_Rgb256x3x16 = 1;
                 c->ColorTransformCaps.Transform_3x4Matrix = 1;
@@ -204,8 +220,9 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
         c->SupportNonVGA = TRUE;
         c->SupportPerEngineTDR = TRUE;
         c->SupportDirectFlip = (a->DisplayActive && a->EnableDirectFlipMpo >= 1u) ? TRUE : FALSE;
-        if (a->DisplayActive && a->EnableDirectFlipMpo >= 2u && QcdxDpuEnabled(a)) {
-            c->MaxOverlayPlanes = 2u;
+        ULONG maxMpoPlanes = QcdxDpuMaxMpoPlanes(a);
+        if (a->DisplayActive && a->EnableDirectFlipMpo >= 2u && maxMpoPlanes >= 2u) {
+            c->MaxOverlayPlanes = maxMpoPlanes;
             c->SupportMultiPlaneOverlay = TRUE;
             c->SupportMultiPlaneOverlayImmediateFlip = TRUE;
             c->MaxQueuedMultiPlaneOverlayFlipVSync = 1u;
@@ -213,6 +230,10 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
                 c->MaxQueuedFlipOnVSync = 1u;
             }
             c->FlipCaps.FlipOnVSyncMmIo = 1;
+            c->MiscCaps.CursorDoesNotSupportXorBlendWithMultiPlaneOverlay = 1;
+            a->MpoReportedCaps = TRUE;
+        } else {
+            a->MpoReportedCaps = FALSE;
         }
         c->MiscCaps.IndependentVidPnVSyncControl = a->DisplayActive ? 1 : 0;
         return STATUS_SUCCESS;
@@ -355,6 +376,15 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
         RtlZeroMemory(d, sizeof(*d));
         d->Flags.CpuVisible = 1;
         d->Flags.PopulatedFromSystemMemory = 1;
+        if (a->DisplayActive && a->EnableDirectFlipMpo >= 1u) {
+            /*
+             * Required by WDDM 2.0+ dxgmms2!VIDMM_GLOBAL::Init (+0x1ba0/+0x1ba9) and
+             * dxgkrnl!DXGADAPTER::Initialize: without at least one DirectFlip segment,
+             * dxgkrnl clears BOTH SupportDirectFlip (+0xc0b) and SupportMultiPlaneOverlay
+             * (+0xc0c), preventing DxgkDdiGetMultiPlaneOverlayCaps / MPO3 from ever firing.
+             */
+            d->Flags.DirectFlip = 1;
+        }
         d->BaseAddress.QuadPart = QCDX_SEGMENT_ADDRESS;
         d->CpuTranslatedAddress.QuadPart = a->Memory.Segment.Physical;
         d->Size = a->Memory.Segment.Size;
@@ -384,9 +414,32 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
             qct_umdriverprivate_mpo_t *mpo = q->pOutputData;
             RtlZeroMemory(mpo, sizeof(*mpo));
             mpo->version = QCT_UMDRIVERPRIVATE_MPO_VERSION;
-            mpo->caps = QCT_UMDRIVERPRIVATE_MPO_CAPS;
+            mpo->payloadSize = QCT_UMDRIVERPRIVATE_MPO_PAYLOAD_SIZE;
             mpo->abiMajor = QCT_ABI_MAJOR;
             mpo->abiMinor = QCT_ABI_MINOR;
+            ULONG maxMpoPlanes = (a->DisplayActive && a->EnableDirectFlipMpo >= 2u && QcdxDpuEnabled(a))
+                                 ? QcdxDpuMaxMpoPlanes(a) : 1u;
+            if (maxMpoPlanes >= 2u) {
+                mpo->groups[0].maxPlanes = maxMpoPlanes;
+                mpo->groups[0].maxStretchFactorBits = 0x41000000u; /* 8.0f */
+                mpo->groups[0].maxShrinkFactorBits = 0x3E800000u;  /* 0.25f */
+                mpo->groups[0].overlayCaps = QCT_MPO_CAP_RGB |
+                                             QCT_MPO_CAP_YUV |
+                                             QCT_MPO_CAP_BILINEAR_FILTER;
+                mpo->sources[0].vidPnSourceId = 0u;
+                mpo->sources[0].maxPlanes = maxMpoPlanes;
+            } else {
+                mpo->groups[0].maxPlanes = 1u;
+                mpo->groups[0].maxStretchFactorBits = 0x3F800000u; /* 1.0f */
+                mpo->groups[0].maxShrinkFactorBits = 0x3F800000u;  /* 1.0f */
+                mpo->groups[0].overlayCaps = QCT_MPO_CAP_RGB;
+                mpo->sources[0].vidPnSourceId = 0u;
+                mpo->sources[0].maxPlanes = 1u;
+            }
+            for (UINT s = 1u; s < 4u; s++) {
+                mpo->sources[s].vidPnSourceId = 0xFFFFFFFFu;
+                mpo->sources[s].maxPlanes = 0u;
+            }
             return STATUS_SUCCESS;
         }
         if (q->OutputDataSize < QCT_UMDRIVERPRIVATE_SIZE) return STATUS_BUFFER_TOO_SMALL;
@@ -448,6 +501,13 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
          * Advertise 1u only when native SM8750 DPU12 UBWC direct scanout is active.
          */
         p->displayCaps = QcdxDpuUbwcActive(a) ? 1u : 0u;
+        /*
+         * Qualcomm 32.0.181.0 qcdxkm8480.sys (0x140736de8) populates UMDRIVERPRIVATE+0x35C
+         * with EFIChipInfoFamilyType, which qcdx11arm64xum.dll!DxgiCheckMPOColorSpaceSupport
+         * (0x18006F3D0) checks against {113,136,161,167,168} for FP16 (10) and P010 (104) HDR MPO.
+         * Report 136 (0x88, Glymur / SC8480XP) — native flagship family of 181.0 qcdx8480 UMDs.
+         */
+        p->cuSimdInfo = 136u;
         p->gmemFlags = 0x11u;
         /*
          * libgsluser_qcom.dll (0x1802b6988) reads highest_bank_bit from UMDRIVERPRIVATE+0x36C

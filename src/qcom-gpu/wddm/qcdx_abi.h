@@ -40,7 +40,17 @@ extern "C" {
 #define QCT_UMDRIVERPRIVATE_ENGINE_SIZE     48u
 #define QCT_UMDRIVERPRIVATE_MPO_SIZE        0x190u /* 400 bytes */
 #define QCT_UMDRIVERPRIVATE_MPO_VERSION     1u
-#define QCT_UMDRIVERPRIVATE_MPO_CAPS        0x16u
+#define QCT_UMDRIVERPRIVATE_MPO_PAYLOAD_SIZE 0x160u /* 352 bytes (copied by qcdx11arm64xum from +0x30) */
+#define QCT_UMDRIVERPRIVATE_MPO_CAPS        QCT_UMDRIVERPRIVATE_MPO_PAYLOAD_SIZE
+
+/* qct_mpo_group_caps_t.overlayCaps bits (mapped by qcdx11arm64xum GetMultiPlaneOverlayGroupCaps) */
+#define QCT_MPO_CAP_VERTICAL_FLIP           (1u << 1) /* 0x002 */
+#define QCT_MPO_CAP_HORIZONTAL_FLIP         (1u << 2) /* 0x004 */
+#define QCT_MPO_CAP_DEINTERLACE             (1u << 3) /* 0x008 */
+#define QCT_MPO_CAP_RGB                     (1u << 5) /* 0x020 */
+#define QCT_MPO_CAP_YUV                     (1u << 6) /* 0x040 */
+#define QCT_MPO_CAP_BILINEAR_FILTER         (1u << 7) /* 0x080 */
+#define QCT_MPO_CAP_HIGH_FILTER             (1u << 8) /* 0x100 */
 
 #define QCT_ADAPTER_STRUCT_VERSION          1u
 
@@ -149,7 +159,7 @@ typedef struct qct_umdriverprivate {
     uint32_t displayCaps;               /* +0x318 */
     uint8_t  reserved_31c[60];          /* +0x31C..+0x357 */
     uint32_t gmemBaseAddr;              /* +0x358 */
-    uint32_t cuSimdInfo;                /* +0x35C */
+    uint32_t cuSimdInfo;                /* +0x35C: Qualcomm ChipInfoFamily (qcdx11 DxgiCheckMPOColorSpaceSupport) */
     uint32_t memCfgCaps;                /* +0x360 */
     uint32_t gmemFlags;                 /* +0x364 */
     uint8_t  hwProductInfo[20];         /* +0x368..+0x37B */
@@ -242,21 +252,43 @@ QCT_STATIC_ASSERT(offsetof(qct_umdriverprivate_t, wddmVersion) == 0x5B0, "umdpri
 QCT_STATIC_ASSERT(offsetof(qct_umdriverprivate_t, extraFlags) == 0x618, "umdpriv.extraFlags");
 QCT_STATIC_ASSERT(offsetof(qct_umdriverprivate_t, registryPathAnsi) == 0x62C, "umdpriv.registryPathAnsi");
 
+typedef struct qct_mpo_group_caps {
+    uint32_t maxPlanes;                 /* +0x00 */
+    uint32_t maxStretchFactorBits;      /* +0x04: IEEE-754 float bits */
+    uint32_t maxShrinkFactorBits;       /* +0x08: IEEE-754 float bits */
+    uint32_t overlayCaps;               /* +0x0C: QCT_MPO_CAP_* bitmask */
+    uint32_t stereoCaps;                /* +0x10 */
+    uint8_t  reserved[68];              /* +0x14..+0x57 */
+} qct_mpo_group_caps_t;
+
+typedef struct qct_mpo_source_caps {
+    uint32_t vidPnSourceId;             /* +0x00 */
+    uint32_t maxPlanes;                 /* +0x04 */
+    uint8_t  reserved[16];              /* +0x08..+0x17 */
+} qct_mpo_source_caps_t;
+
 typedef struct qct_umdriverprivate_mpo {
-    uint32_t version;   /* +0x00: 1 */
-    uint32_t caps;      /* +0x04: 0x16 */
-    uint32_t abiMajor;  /* +0x08: 4 */
-    uint32_t abiMinor;  /* +0x0C: 0x3F */
-    uint8_t  data[384]; /* +0x10..+0x18F */
+    uint32_t version;                   /* +0x00: 1 */
+    uint32_t payloadSize;               /* +0x04: 0x160 (352 bytes) */
+    uint32_t abiMajor;                  /* +0x08: 4 */
+    uint32_t abiMinor;                  /* +0x0C: 0x3F */
+    uint8_t  headerReserved[32];        /* +0x10..+0x2F */
+    qct_mpo_group_caps_t  groups[2];    /* +0x30..+0xDF (UMD adapter +0x7C0..+0x86F) */
+    qct_mpo_source_caps_t sources[4];   /* +0xE0..+0x13F (UMD adapter +0x870..+0x8CF) */
+    uint8_t  tailReserved[80];          /* +0x140..+0x18F (UMD adapter +0x8D0..+0x91F) */
 } qct_umdriverprivate_mpo_t;
 
+QCT_STATIC_ASSERT(sizeof(qct_mpo_group_caps_t) == 0x58u, "qct_mpo_group_caps_t must be 88 bytes");
+QCT_STATIC_ASSERT(sizeof(qct_mpo_source_caps_t) == 0x18u, "qct_mpo_source_caps_t must be 24 bytes");
 QCT_STATIC_ASSERT(sizeof(qct_umdriverprivate_mpo_t) == QCT_UMDRIVERPRIVATE_MPO_SIZE,
                   "qct_umdriverprivate_mpo_t must be 400 bytes");
 QCT_STATIC_ASSERT(offsetof(qct_umdriverprivate_mpo_t, version) == 0x00, "mpo.version");
-QCT_STATIC_ASSERT(offsetof(qct_umdriverprivate_mpo_t, caps) == 0x04, "mpo.caps");
+QCT_STATIC_ASSERT(offsetof(qct_umdriverprivate_mpo_t, payloadSize) == 0x04, "mpo.payloadSize");
 QCT_STATIC_ASSERT(offsetof(qct_umdriverprivate_mpo_t, abiMajor) == 0x08, "mpo.abiMajor");
 QCT_STATIC_ASSERT(offsetof(qct_umdriverprivate_mpo_t, abiMinor) == 0x0C, "mpo.abiMinor");
-QCT_STATIC_ASSERT(offsetof(qct_umdriverprivate_mpo_t, data) == 0x10, "mpo.data");
+QCT_STATIC_ASSERT(offsetof(qct_umdriverprivate_mpo_t, groups) == 0x30, "mpo.groups");
+QCT_STATIC_ASSERT(offsetof(qct_umdriverprivate_mpo_t, sources) == 0xE0, "mpo.sources");
+QCT_STATIC_ASSERT(offsetof(qct_umdriverprivate_mpo_t, tailReserved) == 0x140, "mpo.tailReserved");
 
 /* =========================================================================
  * 3. CreateAllocation / OpenAllocation (QCTALLOCATIONINFO)

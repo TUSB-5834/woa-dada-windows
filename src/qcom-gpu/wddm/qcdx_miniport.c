@@ -76,6 +76,7 @@ static VOID QcdxWriteServiceDwordParam(PCWSTR valueName, ULONG value) {
     UNICODE_STRING name;
     RtlInitUnicodeString(&name, valueName);
     (VOID)ZwSetValueKey(key, &name, 0, REG_DWORD, &value, sizeof(value));
+    (VOID)ZwFlushKey(key);
     ZwClose(key);
 }
 
@@ -635,13 +636,34 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     a->EnableDpuUbwc = (enableDpuUbwc != 0) && (a->ChipIdOverride == QCT_CHIP_ID_ADRENO_830);
     ULONG enableDirectFlipMpo = 0;
     (VOID)QcdxReadServiceDwordParam(L"EnableDirectFlipMpo", &enableDirectFlipMpo);
-    a->EnableDirectFlipMpo = (enableDirectFlipMpo > 2u) ? 2u : enableDirectFlipMpo;
+    if (enableDirectFlipMpo == 3u) {
+        /* One-shot MPO2 test mode: immediately disarm registry to safe 1 (DirectFlip-only)
+         * and flush to disk before enabling 2-plane MPO for this boot only. */
+        QcdxWriteServiceDwordParam(L"EnableDirectFlipMpo", 1u);
+        a->EnableDirectFlipMpo = 2u;
+    } else {
+        a->EnableDirectFlipMpo = (enableDirectFlipMpo > 2u) ? 2u : enableDirectFlipMpo;
+    }
     ULONG enableLtpoVrr = 0;
     (VOID)QcdxReadServiceDwordParam(L"EnableLtpoVrr", &enableLtpoVrr);
     a->EnableLtpoVrr = (enableLtpoVrr != 0u) ? 1u : 0u;
     ULONG enableHdr10 = 1u;
     (VOID)QcdxReadServiceDwordParam(L"EnableHdr10", &enableHdr10);
     a->EnableHdr10 = (enableHdr10 != 0u) ? 1u : 0u;
+    ULONG enableHdrFp16 = 0u;
+    (VOID)QcdxReadServiceDwordParam(L"EnableHdrFp16", &enableHdrFp16);
+    if (enableHdrFp16 == 2u) {
+        /* One-shot FP16 test mode: immediately disarm registry back to safe 0
+         * and flush to disk before enabling HDR FP16 scanout for this boot only. */
+        QcdxWriteServiceDwordParam(L"EnableHdrFp16", 0u);
+        a->EnableHdrFp16 = 1u;
+    } else {
+        a->EnableHdrFp16 = (enableHdrFp16 != 0u) ? 1u : 0u;
+    }
+    ULONG enableHwCursor = 0u;
+    (VOID)QcdxReadServiceDwordParam(L"EnableHwCursor", &enableHwCursor);
+    a->EnableHwCursor = (enableHwCursor != 0u) ? 1u : 0u;
+    a->VidPnRotation = D3DKMDT_VPPR_IDENTITY;
     ULONG hdrPeakNits = 1600u;
     (VOID)QcdxReadServiceDwordParam(L"HdrPeakNits", &hdrPeakNits);
     if (hdrPeakNits < 600u) hdrPeakNits = 600u;
@@ -1215,7 +1237,7 @@ static NTSTATUS QueryDeviceDescriptor(PVOID context, ULONG child, PDXGK_DEVICE_D
     return QcdxDisplayDeviceDescriptor((QCDX_ADAPTER *)context, child, descriptor);
 }
 
-static NTSTATUS ResetToFence(QCDX_ADAPTER *a, ULONG aborted[QCDX_MAX_NODES]) {
+static NTSTATUS ResetToFence(QCDX_ADAPTER *a, ULONG aborted[QCDX_MAX_NODES], BOOLEAN allowIdleSkip) {
     ULONG boundary[QCDX_MAX_NODES] = {0};
     QcdxFreezeFences(a, boundary);
     StopWorker(a);
@@ -1223,21 +1245,37 @@ static NTSTATUS ResetToFence(QCDX_ADAPTER *a, ULONG aborted[QCDX_MAX_NODES]) {
     InterlockedExchange64(&a->FaultHwFence, 0);
     a->FaultHwQueue = NULL;
 
-    PLATFORM_LOCK_GUARD gpuBootGuard = {0};
-    (VOID)PlatformGpuMpssBootLockAcquire(&gpuBootGuard);
-
-    GpuStop(&a->Hardware);
-    NTSTATUS status = STATUS_UNSUCCESSFUL;
-    for (ULONG attempt = 0; attempt < 3u; attempt++) {
-        status = GpuStart(&a->Hardware);
-        if (NT_SUCCESS(status) || status != STATUS_INSUFFICIENT_RESOURCES) break;
-        LARGE_INTEGER delay;
-        delay.QuadPart = -500000LL; /* 50 ms for Mm to coalesce freed contiguous page tables */
-        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    BOOLEAN gpuHealthyIdle = FALSE;
+    if (allowIdleSkip && !a->Failed && a->Hardware.Online && a->Hardware.Powered &&
+        a->Hardware.Stage >= 6 && a->Hardware.Memory.Cpu &&
+        IsListEmpty(&a->Pending) && IsListEmpty(&a->Inflight)) {
+        ULONG hwFenceBr = *(volatile ULONG *)a->Hardware.Memory.Cpu;
+        if (hwFenceBr == (ULONG)a->Hardware.Submitted) {
+            gpuHealthyIdle = TRUE;
+        }
     }
-    if (NT_SUCCESS(status)) status = GpuMap(&a->Hardware, 0, &a->Memory.Segment, QCDX_SEGMENT_ADDRESS);
-    if (NT_SUCCESS(status)) status = GpuMap(&a->Hardware, 0, &a->Memory.Commands, QCDX_COMMAND_ADDRESS);
-    PlatformLockRelease(&gpuBootGuard);
+
+    NTSTATUS status = STATUS_SUCCESS;
+    if (!gpuHealthyIdle) {
+        PLATFORM_LOCK_GUARD gpuBootGuard = {0};
+        (VOID)PlatformGpuMpssBootLockAcquire(&gpuBootGuard);
+
+        GpuStop(&a->Hardware);
+        status = STATUS_UNSUCCESSFUL;
+        for (ULONG attempt = 0; attempt < 3u; attempt++) {
+            status = GpuStart(&a->Hardware);
+            if (NT_SUCCESS(status) ||
+                (status != STATUS_INSUFFICIENT_RESOURCES && status != STATUS_IO_TIMEOUT)) {
+                break;
+            }
+            LARGE_INTEGER delay;
+            delay.QuadPart = -500000LL; /* 50 ms for Mm/GMU recovery */
+            KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        }
+        if (NT_SUCCESS(status)) status = GpuMap(&a->Hardware, 0, &a->Memory.Segment, QCDX_SEGMENT_ADDRESS);
+        if (NT_SUCCESS(status)) status = GpuMap(&a->Hardware, 0, &a->Memory.Commands, QCDX_COMMAND_ADDRESS);
+        PlatformLockRelease(&gpuBootGuard);
+    }
 
     if (NT_SUCCESS(status)) {
         ULONG nodes = QcdxActiveNodes(a);
@@ -1248,6 +1286,9 @@ static NTSTATUS ResetToFence(QCDX_ADAPTER *a, ULONG aborted[QCDX_MAX_NODES]) {
     }
     InterlockedExchange(&a->Failed, NT_SUCCESS(status) ? 0 : status);
     InterlockedExchange(&a->PreemptPending, 0);
+    if (a->DisplayActive) {
+        InterlockedExchange(&a->MpoTraceBudget, 8);
+    }
     return status;
 }
 
@@ -1277,7 +1318,7 @@ static NTSTATUS SetPowerState(PVOID context, ULONG uid, DEVICE_POWER_STATE state
     NTSTATUS status = STATUS_SUCCESS;
     if (!a->Thread) {
         ULONG aborted[QCDX_MAX_NODES] = {0};
-        status = ResetToFence(a, aborted);
+        status = ResetToFence(a, aborted, FALSE);
         if (NT_SUCCESS(status)) status = StartWorker(a);
     }
     if (NT_SUCCESS(status) && a && a->DisplayActive) {
@@ -1983,14 +2024,17 @@ static NTSTATUS APIENTRY OpenAllocation(HANDLE device, const DXGKARG_OPENALLOCAT
             out->reserved_020 = 0xFC000000ULL;
             RtlZeroMemory(out->reserved_0b8 + 8, sizeof(uint64_t));
             if (p->Flags.Create) {
-                if ((out->cpuMemFlags & (QCT_CPUMEM_FLAG_SHAREABLE | QCT_CPUMEM_FLAG_SHARED_HANDLE)) == 0u) {
-                    /* Match qcdxkm8480.sys 0x1406f70b0: return 32-bit VCM VideoVa at +0x28 for video allocs */
+                if (alloc->VideoVa != 0ULL && out->sharedPrivateHandle == 0ULL) {
+                    /* Return VCM VideoVa at +0x28 even for shareable Primary+VideoDecode MPO surfaces */
+                    out->sharedPrivateHandle = alloc->VideoVa;
+                    out->crcTransient_0d8 = 0ULL;
+                } else if ((out->cpuMemFlags & (QCT_CPUMEM_FLAG_SHAREABLE | QCT_CPUMEM_FLAG_SHARED_HANDLE)) == 0u) {
+                    /* Match qcdxkm8480.sys 0x1406f70b0: return VCM VideoVa at +0x28 for non-shared allocs */
                     out->sharedPrivateHandle = alloc->VideoVa;
                     out->crcTransient_0d8 = 0ULL;
                 }
                 out->cpuMemFlags = alloc->OutCpuMemFlags;
-            } else if (alloc->VideoVa != 0ULL && out->sharedPrivateHandle == 0ULL &&
-                       (out->cpuMemFlags & (QCT_CPUMEM_FLAG_SHAREABLE | QCT_CPUMEM_FLAG_SHARED_HANDLE)) == 0u) {
+            } else if (alloc->VideoVa != 0ULL && out->sharedPrivateHandle == 0ULL) {
                 out->sharedPrivateHandle = alloc->VideoVa;
             }
             out->totalMultiChunkSize = alloc->AlignedSize;
@@ -2110,7 +2154,7 @@ static NTSTATUS APIENTRY GetNodeMetadata(HANDLE adapter, UINT node, DXGKARG_GETN
 
 static NTSTATUS APIENTRY ResetFromTimeout(HANDLE adapter) {
     ULONG aborted[QCDX_MAX_NODES] = {0};
-    return ResetToFence(adapter, aborted);
+    return ResetToFence(adapter, aborted, TRUE);
 }
 
 static NTSTATUS APIENTRY RestartFromTimeout(HANDLE adapter) {
@@ -2138,7 +2182,7 @@ static NTSTATUS APIENTRY ResetEngine(HANDLE adapter, DXGKARG_RESETENGINE *p) {
     QCDX_ADAPTER *a = adapter;
     if (!p || p->NodeOrdinal >= QcdxActiveNodes(a) || p->EngineOrdinal) return STATUS_INVALID_PARAMETER;
     ULONG aborted[QCDX_MAX_NODES] = {0};
-    NTSTATUS status = ResetToFence(a, aborted);
+    NTSTATUS status = ResetToFence(a, aborted, FALSE);
     if (NT_SUCCESS(status)) p->LastAbortedFenceId = aborted[p->NodeOrdinal];
     return NT_SUCCESS(status) ? RestartFromTimeout(a) : status;
 }
@@ -2147,7 +2191,7 @@ static NTSTATUS APIENTRY ResetHwEngine(HANDLE adapter, DXGKARG_RESETHWENGINE *p)
     QCDX_ADAPTER *a = adapter;
     if (!a || !p || p->NodeOrdinal >= QcdxActiveNodes(a) || p->EngineOrdinal) return STATUS_INVALID_PARAMETER;
     ULONG aborted[QCDX_MAX_NODES] = {0};
-    return ResetToFence(a, aborted);
+    return ResetToFence(a, aborted, FALSE);
 }
 
 static NTSTATUS APIENTRY ResumeHwEngine(HANDLE adapter, DXGKARG_RESUMEHWENGINE *p) {

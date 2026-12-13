@@ -15,7 +15,12 @@
 #define QCDX_MAX_IBS 64u
 #define QCDX_DMA_BYTES 0x4000u
 
-#define QCDX_SEGMENT_BYTES   (128u * 1024u * 1024u)
+/*
+ * 256 MiB Segment 1 (>= Windows dxgmms2 DirectFlipMemoryRequirement = 200 MiB)
+ * so dxgmms2!VIDMM_GLOBAL::Init sets DirectFlipSupported = 1 and unlocks full
+ * multi-plane MPO + 4K P010/NV12 + HDR10/FP16 scanout allocations.
+ */
+#define QCDX_SEGMENT_BYTES   (256u * 1024u * 1024u)
 #define QCDX_SEGMENT_ADDRESS 0x70000000ULL
 #define QCDX_COMMAND_ADDRESS (QCDX_SEGMENT_ADDRESS + QCDX_SEGMENT_BYTES)
 #define QCDX_SHARED_ADDRESS  A830_SHARED_ADDRESS
@@ -325,6 +330,42 @@ typedef struct QCDX_JOB {
     QCDX_DMA Dma;
 } QCDX_JOB;
 
+typedef struct {
+    BOOLEAN Enabled;
+    BOOLEAN FullScreenRgb;
+    BOOLEAN IsYuv;
+    BOOLEAN IsTiled;
+    BOOLEAN IsUbwc;
+    BOOLEAN AlphaBlend;
+    ULONG Format;
+    ULONG ColorSpace;
+    ULONG Rotation;
+    ULONG TileUbwcFlags;
+    ULONGLONG WddmAddress;
+    ULONGLONG SegOffset;
+    SIZE_T Bytes;
+    ULONGLONG Physical;
+    ULONGLONG Plane1Physical;
+    ULONGLONG MetaPhysical;
+    ULONGLONG Meta1Physical;
+    ULONG Pitch;
+    ULONG Plane1Pitch;
+    ULONG MetaPitch;
+    ULONG Meta1Pitch;
+    ULONG SrcX;
+    ULONG SrcY;
+    ULONG SrcWidth;
+    ULONG SrcHeight;
+    ULONG SurfaceWidth;
+    ULONG SurfaceHeight;
+    ULONG DstX;
+    ULONG DstY;
+    ULONG DstWidth;
+    ULONG DstHeight;
+    BOOLEAN HasPresentId;
+    ULONGLONG PresentId;
+} QCDX_MPO_LAYER_STATE;
+
 struct QCDX_ADAPTER {
     GPU Hardware;
     PHYSICAL_ADDRESS GpuRegisters;
@@ -347,6 +388,8 @@ struct QCDX_ADAPTER {
     ULONG EnableDirectFlipMpo;
     ULONG EnableLtpoVrr;
     ULONG EnableHdr10;
+    ULONG EnableHdrFp16;
+    ULONG EnableHwCursor;
     ULONG HdrPeakNits;
     ULONG HdrToneMapMode;
     ULONG EnableMultiNode;
@@ -368,6 +411,20 @@ struct QCDX_ADAPTER {
     ULONG GgpmPowerRegionTargetKhz;
     volatile LONG64 DirectFlipCount;
     volatile LONG64 MpoFlipCount;
+    volatile LONG64 CursorFlipCount;
+    volatile LONG OverlayCapsCalls;
+    volatile LONG OverlaySupport3Calls;
+    volatile LONG OverlaySupport3Ok;
+    ULONG LastMpoRejectInfo;
+    ULONG OrigVig0Fp16;
+    ULONG OrigVig0Ucsc;
+    ULONG VidPnRotation;
+    ULONG LastRotCallInfo;
+    ULONG RotCallCount;
+    volatile LONG RotSyncPending;
+    volatile LONG RotRescanPending;
+    ULONGLONG LastRotWakeTime;
+    HANDLE RotRegKey;
     PVOID Dpu;
     ULONG GopResourceLength;
     volatile LONG Seg1AllocCount;
@@ -430,8 +487,16 @@ struct QCDX_ADAPTER {
     volatile LONG FlipPending;
     volatile LONG VsyncEnabled;
     volatile LONG VsyncInterruptType;
-    volatile LONG64 MpoPresentId[2];
-    volatile LONG MpoPlaneActive[2];
+    volatile LONG VsyncTypeMask;
+    volatile LONG VsyncNotifyCount;
+    BOOLEAN MpoReportedCaps;
+    volatile LONG OverlayAddr3Calls;
+    volatile LONG SetAddrCalls;
+    volatile LONG MpoTraceBudget;
+    volatile LONG64 MpoSubmittedId[4];
+    volatile LONG64 MpoPresentId[4];
+    volatile LONG MpoPlaneActive[4];
+    QCDX_MPO_LAYER_STATE MpoLayers[4];
     ULONGLONG ScanoutOffset;
     ULONGLONG ScanoutAddress;
     ULONGLONG PresentedAddress;
@@ -719,43 +784,46 @@ BOOLEAN QcdxIsEscapeSupported(const QCDX_ADAPTER *adapter, uint32_t escapeCode);
 NTSTATUS APIENTRY QcdxEscape(HANDLE adapter, const DXGKARG_ESCAPE *args);
 
 /* qcdx_dpu.c */
+#define QCDX_MAX_MPO_PLANES 4u
+
 typedef struct {
-    ULONGLONG Physical;     /* Pixel plane physical address (< 4 GiB) */
-    ULONGLONG MetaPhysical; /* UBWC flag buffer physical address (< 4 GiB) */
-    ULONGLONG WddmAddress;  /* PrimaryAddress reported in CrtcVsync */
-    ULONG Pitch;            /* Pixel stride in bytes (YSTRIDE0) */
-    ULONG MetaPitch;        /* UBWC flag stride in bytes (YSTRIDE1) */
-    ULONG Format;           /* QCT / DXGI / D3DDDIFORMAT code */
-    ULONG TileUbwcFlags;    /* QCTALLOCATIONINFO.tileUbwcFlags */
-    BOOLEAN IsTiled;        /* TRUE = Adreno 4KB Macrotile (compressed or uncompressed) */
-    BOOLEAN IsUbwc;         /* TRUE = hardware UBWC Macrotile scanout */
-    BOOLEAN IsDirectFlip;   /* TRUE = DirectFlip / MPO flip request */
-    BOOLEAN HasOverlay;     /* TRUE = Plane 1 overlay active on ViG2/ViG3 */
-    ULONGLONG OverlayPhysical;     /* Plane 1 Y / RGB physical address (< 4 GiB) */
-    ULONGLONG OverlayPlane1Physical; /* Plane 1 UV physical address for NV12 (< 4 GiB) */
-    ULONGLONG OverlayMetaPhysical; /* Plane 1 UBWC flag buffer physical address */
-    ULONG OverlayPitch;            /* Plane 1 Y / RGB stride in bytes */
-    ULONG OverlayPlane1Pitch;      /* Plane 1 UV stride in bytes (NV12) */
-    ULONG OverlayMetaPitch;        /* Plane 1 UBWC flag stride in bytes */
-    ULONG OverlayFormat;           /* Plane 1 DXGI / D3DDDIFORMAT / FOURCC */
-    ULONG OverlaySrcX;             /* Plane 1 source crop X */
-    ULONG OverlaySrcY;             /* Plane 1 source crop Y */
-    ULONG OverlaySrcWidth;         /* Plane 1 source crop width */
-    ULONG OverlaySrcHeight;        /* Plane 1 source crop height */
-    ULONG OverlaySurfaceWidth;     /* Plane 1 allocation full width */
-    ULONG OverlaySurfaceHeight;    /* Plane 1 allocation full height */
-    ULONG OverlayDstX;             /* Plane 1 destination X in [0..1200) */
-    ULONG OverlayDstY;             /* Plane 1 destination Y in [0..2670) */
-    ULONG OverlayDstWidth;         /* Plane 1 destination width */
-    ULONG OverlayDstHeight;        /* Plane 1 destination height */
-    ULONG OverlayTileUbwcFlags;    /* Plane 1 tileUbwcFlags */
-    BOOLEAN OverlayAlphaBlend;     /* TRUE = premultiplied alpha blend on LM stage 1 */
-    BOOLEAN OverlayIsTiled;        /* TRUE = Plane 1 Adreno Macrotile */
-    BOOLEAN OverlayIsUbwc;         /* TRUE = Plane 1 UBWC scanout */
-    ULONGLONG PresentId0;          /* MPO3 PresentId for LayerIndex 0 */
-    ULONGLONG PresentId1;          /* MPO3 PresentId for LayerIndex 1 */
-    BOOLEAN HasPresentId0;
-    BOOLEAN HasPresentId1;
+    ULONGLONG Physical;       /* Pixel / Y plane physical address (< 4 GiB) */
+    ULONGLONG Plane1Physical; /* UV plane physical address for NV12/P010 (< 4 GiB) */
+    ULONGLONG MetaPhysical;   /* UBWC Y/RGB flag buffer physical address (< 4 GiB) */
+    ULONGLONG Meta1Physical;  /* UBWC UV flag buffer physical address (NV12 UBWC) */
+    ULONG Pitch;              /* Y / RGB stride in bytes (YSTRIDE0) */
+    ULONG Plane1Pitch;        /* UV stride in bytes (YSTRIDE0[31:16]) */
+    ULONG MetaPitch;          /* UBWC Y/RGB flag stride in bytes (YSTRIDE1) */
+    ULONG Meta1Pitch;         /* UBWC UV flag stride in bytes (YSTRIDE1[31:16]) */
+    ULONG Format;             /* QCT / DXGI / D3DDDIFORMAT / FOURCC code */
+    ULONG ColorSpace;         /* D3DDDI_COLOR_SPACE_TYPE */
+    ULONG Rotation;           /* D3DDDI_ROTATION (1=0, 2=90, 3=180, 4=270) */
+    ULONG TileUbwcFlags;      /* QCTALLOCATIONINFO.allocFlags */
+    ULONG SrcX;               /* Source crop X */
+    ULONG SrcY;               /* Source crop Y */
+    ULONG SrcWidth;           /* Source crop width */
+    ULONG SrcHeight;          /* Source crop height */
+    ULONG SurfaceWidth;       /* Allocation full width */
+    ULONG SurfaceHeight;      /* Allocation full height */
+    ULONG DstX;               /* Destination X in [0..dispW) */
+    ULONG DstY;               /* Destination Y in [0..dispH) */
+    ULONG DstWidth;           /* Destination width */
+    ULONG DstHeight;          /* Destination height */
+    UCHAR PipePair;           /* Hardware SSPP pair: 0=VIG0/1, 1=VIG2/3, 2=DMA0/1, 3=DMA2/3 */
+    BOOLEAN FullScreenRgb;    /* TRUE = 1:1 full-panel Identity RGB */
+    BOOLEAN AlphaBlend;       /* TRUE = premultiplied alpha blend (Stage > 0) */
+    BOOLEAN IsTiled;          /* TRUE = Adreno 4KB Macrotile (compressed or uncompressed) */
+    BOOLEAN IsUbwc;           /* TRUE = hardware UBWC Macrotile scanout */
+} QCDX_DPU_STAGE_FLIP;
+
+typedef struct {
+    ULONGLONG WddmAddress;    /* PrimaryAddress reported in CrtcVsync (Stage 0) */
+    ULONG StageCount;         /* 1..QCDX_MAX_MPO_PLANES active bottom-to-top LM stages */
+    BOOLEAN IsDirectFlip;     /* TRUE = DirectFlip / MPO flip request */
+    BOOLEAN FastSinglePlane;  /* TRUE = 1-plane full-screen Identity RGB fast path on inherited VIG0/1 */
+    QCDX_DPU_STAGE_FLIP Stages[QCDX_MAX_MPO_PLANES];
+    ULONGLONG PresentId[QCDX_MAX_MPO_PLANES];   /* MPO3 PresentId per LayerIndex 0..3 */
+    BOOLEAN HasPresentId[QCDX_MAX_MPO_PLANES];
 } QCDX_DPU_FLIP;
 
 NTSTATUS QcdxDpuInitialize(QCDX_ADAPTER *adapter);
@@ -763,7 +831,13 @@ NTSTATUS QcdxDpuStop(QCDX_ADAPTER *adapter);
 VOID QcdxDpuRestoreRegisters(QCDX_ADAPTER *adapter);
 BOOLEAN QcdxDpuEnabled(QCDX_ADAPTER *adapter);
 BOOLEAN QcdxDpuUbwcActive(QCDX_ADAPTER *adapter);
+BOOLEAN QcdxDpuOverlayActive(QCDX_ADAPTER *adapter);
+ULONG QcdxDpuMaxMpoPlanes(QCDX_ADAPTER *adapter);
 NTSTATUS QcdxDpuQueue(QCDX_ADAPTER *adapter, const QCDX_DPU_FLIP *flip);
+NTSTATUS QcdxDpuSetCursorShape(QCDX_ADAPTER *adapter, ULONG width, ULONG height, ULONG pitch, const UCHAR *bgraPixels);
+NTSTATUS QcdxDpuSetCursorPosition(QCDX_ADAPTER *adapter, LONG x, LONG y, BOOLEAN visible);
+VOID QcdxDpuRefreshCursorColor(QCDX_ADAPTER *adapter);
+BOOLEAN QcdxDpuIsCursorVisible(const QCDX_ADAPTER *adapter);
 VOID QcdxDpuEnableVsync(QCDX_ADAPTER *adapter, BOOLEAN enabled);
 VOID QcdxDpuWork(QCDX_ADAPTER *adapter);
 VOID QcdxDpuPreparePanelOff(QCDX_ADAPTER *adapter);

@@ -17,14 +17,31 @@
 
 static const ULONG QcdxSupportedRates[DADA_RATE_COUNT] = {24u, 30u, 40u, 60u, 90u, 120u};
 
-static BOOLEAN QcdxRotationSupported(D3DKMDT_VIDPN_PRESENT_PATH_ROTATION r) {
-    return r == D3DKMDT_VPPR_IDENTITY ||
-           r == D3DKMDT_VPPR_ROTATE90 ||
-           r == D3DKMDT_VPPR_ROTATE180 ||
-           r == D3DKMDT_VPPR_ROTATE270;
+static ULONG QcdxNormalizeRotation(D3DKMDT_VIDPN_PRESENT_PATH_ROTATION r) {
+    ULONG v = (ULONG)r;
+    if (v >= 1u && v <= 16u) {
+        ULONG content = (v - 1u) & 3u;
+        ULONG offset = (v - 1u) >> 2;
+        return ((content + offset) & 3u) + 1u;
+    }
+    return 0u;
 }
 
-static BOOLEAN QcdxDisplayFormatSupported(D3DDDIFORMAT fmt) {
+static BOOLEAN QcdxRotationSupported(D3DKMDT_VIDPN_PRESENT_PATH_ROTATION r) {
+    return QcdxNormalizeRotation(r) != 0u;
+}
+
+static BOOLEAN QcdxScalingSupported(D3DKMDT_VIDPN_PRESENT_PATH_SCALING s) {
+    ULONG v = (ULONG)s;
+    return v <= 5u ||
+           s == D3DKMDT_VPPS_UNPINNED ||
+           s == D3DKMDT_VPPS_NOTSPECIFIED;
+}
+
+static BOOLEAN QcdxDisplayFormatSupported(const QCDX_ADAPTER *a, D3DDDIFORMAT fmt) {
+    if (fmt == D3DDDIFMT_A16B16G16R16F) {
+        return (a && a->EnableHdr10 != 0u && a->EnableHdrFp16 != 0u) ? TRUE : FALSE;
+    }
     return fmt == D3DDDIFMT_X8R8G8B8 ||
            fmt == D3DDDIFMT_A8R8G8B8 ||
            fmt == D3DDDIFMT_A8B8G8R8 ||
@@ -35,7 +52,7 @@ static BOOLEAN QcdxDisplayFormatSupported(D3DDDIFORMAT fmt) {
 static NTSTATUS QcdxDisplayLayout(const DXGK_DISPLAY_INFORMATION *d, SIZE_T *bytes) {
     if (!d || !d->Width || !d->Height || d->Width > 16384u || d->Height > 16384u ||
         d->Pitch < d->Width * 4u || !d->PhysicAddress.QuadPart ||
-        !QcdxDisplayFormatSupported(d->ColorFormat) ||
+        !QcdxDisplayFormatSupported(NULL, d->ColorFormat) ||
         d->Pitch > QCDX_SEGMENT_BYTES / d->Height) {
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
@@ -185,6 +202,8 @@ NTSTATUS QcdxDisplayStart(QCDX_ADAPTER *a, PHYSICAL_ADDRESS fallbackFb, ULONG fa
     a->ScanoutCpu = NULL;
     InterlockedExchange(&a->FlipPending, 0);
     InterlockedExchange(&a->VsyncEnabled, 0);
+    InterlockedExchange(&a->VsyncTypeMask, 0);
+    InterlockedExchange(&a->MpoTraceBudget, 8);
     ExInitializeRundownProtection(&a->ScanoutAccess);
 
     RtlZeroMemory(&a->DisplayInfo, sizeof(a->DisplayInfo));
@@ -640,6 +659,25 @@ static VOID QcdxDisplayLtpoTick(QCDX_ADAPTER *a, ULONGLONG *nextWaitOut) {
             /* Drain DPU when stepping down to idle; wake immediately without waiting on slow TE. */
             BOOLEAN drain = (desiredHz < a->PhysicalRefreshRate);
             (VOID)QcdxPanelApplyRateLocked(a, desiredHz, TRUE, drain);
+            /*
+             * If a mouse move or flip arrived during the ~15 ms step-down window while
+             * a->LtpoActive was still FALSE, immediately recover to targetHz instead of
+             * leaving the panel at 10 Hz until the next wakeup.
+             */
+            if (drain && a->LtpoActive && !a->Stopping && a->PanelOn) {
+                ULONGLONG postNow = KeQueryInterruptTime();
+                ULONGLONG postFlip = (ULONGLONG)InterlockedCompareExchange64(&a->LastFlipTime, 0, 0);
+                BOOLEAN postWake = InterlockedExchange(&a->LtpoWakePending, 0) != 0;
+                if (postWake || (postFlip && postNow >= postFlip && (postNow - postFlip) < delay100ns)) {
+                    (VOID)QcdxPanelApplyRateLocked(a, targetHz, TRUE, FALSE);
+                    if (nextWaitOut && targetHz > idleHz) {
+                        ULONGLONG elapsed = (postFlip && postNow >= postFlip) ? (postNow - postFlip) : 0ULL;
+                        ULONGLONG rem = (elapsed < delay100ns) ? (delay100ns - elapsed) : 500000ULL;
+                        if (rem < 500000ULL) rem = 500000ULL;
+                        *nextWaitOut = rem;
+                    }
+                }
+            }
         }
     }
     KeReleaseMutex(&a->DisplayPowerLock, FALSE);
@@ -1011,6 +1049,7 @@ static VOID QcdxApplyHdrColorState(QCDX_ADAPTER *a) {
     KeReleaseMutex(&a->DisplayPowerLock, FALSE);
 
     QcdxSyncDsppColor(a);
+    QcdxDpuRefreshCursorColor(a);
 
     InterlockedExchange(&a->PanelSyncPending, 1);
     QcdxWriteColorStatusFile(a);
@@ -1145,6 +1184,7 @@ NTSTATUS QcdxBrightnessInterface(PVOID context, PQUERY_INTERFACE query) {
 VOID QcdxDisplayStop(QCDX_ADAPTER *a) {
     if (!a) return;
     InterlockedExchange(&a->VsyncEnabled, 0);
+    InterlockedExchange(&a->VsyncTypeMask, 0);
     InterlockedExchange(&a->FlipPending, 0);
     /* Restore panel to 120 Hz before teardown so BasicDisplay / hot-reload never inherits 1..24 Hz. */
     if (a->PanelReady && a->PanelOn && a->PhysicalRefreshRate != 120u && KeGetCurrentIrql() == PASSIVE_LEVEL) {
@@ -1318,6 +1358,7 @@ static NTSTATUS APIENTRY SetTargetAdjustedColorimetry2(HANDLE adapter, DXGKARG_S
         QcdxTraceRecord(a, 0xFAu, p->SdrWhiteLevel, p->AdjustedColorimetry.MaxLuminance,
                         p->AdjustedColorimetry.StandardColorimetryFlags.Value, STATUS_SUCCESS);
         if (a->HdrActive && !a->Stopping) {
+            QcdxDpuRefreshCursorColor(a);
             if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
                 QcdxSyncDsppColor(a);
             } else {
@@ -1579,74 +1620,98 @@ static NTSTATUS APIENTRY SetTargetGamma(HANDLE adapter, const DXGKARG_SETTARGETG
     return STATUS_SUCCESS;
 }
 
-static BOOLEAN QcdxIsCrtcVsyncInterrupt(DXGK_INTERRUPT_TYPE type) {
-    return type == DXGK_INTERRUPT_CRTC_VSYNC ||
-           type == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY ||
-           type == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2 ||
-           type == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY3;
+static ULONG QcdxVsyncTypeBit(DXGK_INTERRUPT_TYPE type) {
+    /*
+     * Only accept VSync types we actually implement in QcdxNotifyVsync.
+     * DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY3 is strictly for Hardware Flip Queue
+     * (DXGK_MULTIPLANE_OVERLAY_VSYNC_INFO3); software flip-queue MPO3 uses OVERLAY2 (0xA).
+     */
+    if (type == DXGK_INTERRUPT_CRTC_VSYNC) return 1u;
+    if (type == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2) return 4u;
+    return 0u;
+}
+
+static NTSTATUS QcdxUpdateVsyncControl(QCDX_ADAPTER *a, DXGK_INTERRUPT_TYPE type,
+                                       BOOLEAN enable, ULONG callerTag) {
+    ULONG bit = QcdxVsyncTypeBit(type);
+    if (!bit) return STATUS_NOT_IMPLEMENTED;
+    if (a && a->DisplayActive) {
+        LONG newMask = 0;
+        for (;;) {
+            LONG cur = InterlockedCompareExchange(&a->VsyncTypeMask, 0, 0);
+            LONG desired = enable ? (cur | (LONG)bit) : (cur & ~(LONG)bit);
+            if (InterlockedCompareExchange(&a->VsyncTypeMask, desired, cur) == cur) {
+                newMask = desired;
+                break;
+            }
+        }
+        BOOLEAN anyEnabled = (newMask != 0) ? TRUE : FALSE;
+        LONG activeType = InterlockedCompareExchange(&a->VsyncInterruptType, 0, 0);
+        if (a->MpoReportedCaps || (newMask & 4)) {
+            activeType = (LONG)DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2;
+            InterlockedExchange(&a->VsyncInterruptType, activeType);
+        } else if (newMask & 1) {
+            activeType = (LONG)DXGK_INTERRUPT_CRTC_VSYNC;
+            InterlockedExchange(&a->VsyncInterruptType, activeType);
+        }
+        InterlockedExchange(&a->VsyncEnabled, anyEnabled ? 1 : 0);
+        QcdxDpuEnableVsync(a, anyEnabled);
+        QcdxWakeVsync(a);
+        if (anyEnabled) QcdxWakeDisplay(a);
+        InterlockedExchange(&a->MpoTraceBudget, 8);
+        QcdxTraceRecord(a, 0xF3u,
+                        ((callerTag & 0xFu) << 28) | ((enable ? 1u : 0u) << 16) | ((ULONG)type & 0xFFFFu),
+                        (ULONG)newMask, (ULONG)activeType,
+                        anyEnabled ? STATUS_SUCCESS : (NTSTATUS)1);
+    }
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS APIENTRY QcdxControlInterrupt(HANDLE adapter, const DXGK_INTERRUPT_TYPE type, BOOLEAN enable) {
-    QCDX_ADAPTER *a = adapter;
-    if (QcdxIsCrtcVsyncInterrupt(type)) {
-        if (a && a->DisplayActive) {
-            if (enable) {
-                InterlockedExchange(&a->VsyncInterruptType, (LONG)type);
-            }
-            InterlockedExchange(&a->VsyncEnabled, enable ? 1 : 0);
-            QcdxDpuEnableVsync(a, enable);
-            QcdxWakeVsync(a);
-            if (enable) QcdxWakeDisplay(a);
-        }
-        return STATUS_SUCCESS;
-    }
-    return STATUS_NOT_IMPLEMENTED;
+    return QcdxUpdateVsyncControl((QCDX_ADAPTER *)adapter, type, enable, 1u);
 }
 
 static NTSTATUS APIENTRY ControlInterrupt2(HANDLE adapter, const DXGKARG_CONTROLINTERRUPT2 interruptControl) {
-    return QcdxControlInterrupt(adapter,
-                                interruptControl.InterruptType,
-                                interruptControl.InterruptState == DXGK_INTERRUPT_ENABLE);
+    return QcdxUpdateVsyncControl((QCDX_ADAPTER *)adapter,
+                                  interruptControl.InterruptType,
+                                  interruptControl.InterruptState == DXGK_INTERRUPT_ENABLE,
+                                  2u);
 }
 
 static NTSTATUS APIENTRY ControlInterrupt3(HANDLE adapter, const DXGKARG_CONTROLINTERRUPT3 *p) {
     QCDX_ADAPTER *a = adapter;
     if (!a || !p) return STATUS_INVALID_PARAMETER;
     if (p->VidPnSourceId) return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE;
-    if (!QcdxIsCrtcVsyncInterrupt(p->InterruptType)) return STATUS_NOT_IMPLEMENTED;
-    BOOLEAN enable = (p->InterruptState == DXGK_INTERRUPT_ENABLE) ? TRUE : FALSE;
-    if (a->DisplayActive) {
-        if (enable) {
-            InterlockedExchange(&a->VsyncInterruptType, (LONG)p->InterruptType);
-        }
-        InterlockedExchange(&a->VsyncEnabled, enable ? 1 : 0);
-        QcdxDpuEnableVsync(a, enable);
-        QcdxWakeVsync(a);
-        if (enable) QcdxWakeDisplay(a);
-    }
-    return STATUS_SUCCESS;
+    return QcdxUpdateVsyncControl(a, p->InterruptType,
+                                  (p->InterruptState == DXGK_INTERRUPT_ENABLE) ? TRUE : FALSE,
+                                  3u);
 }
 
 BOOLEAN QcdxNotifyVsync(PVOID context) {
     QCDX_ADAPTER *a = context;
     DXGKARGCB_NOTIFY_INTERRUPT_DATA notification;
     RtlZeroMemory(&notification, sizeof(notification));
+    LONG vsyncMask = InterlockedCompareExchange(&a->VsyncTypeMask, 0, 0);
     LONG vsyncType = InterlockedCompareExchange(&a->VsyncInterruptType, 0, 0);
-    if (vsyncType == (LONG)DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2) {
-        DXGK_MULTIPLANE_OVERLAY_VSYNC_INFO2 planes[2];
+    /*
+     * Per WDDM 2.0+ MPO contract (confirmed in dxgkrnl!DdiControlInterrupt3 and
+     * dxgmms2!VidSchiDoesVSyncMatchFlip): OS always passes DXGK_INTERRUPT_CRTC_VSYNC (3)
+     * to ControlInterrupt3, but whenever the driver reported SupportMultiPlaneOverlay=TRUE,
+     * its VSync ISR MUST notify DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2 (0xA).
+     */
+    if (a->MpoReportedCaps ||
+        (vsyncMask & 4) != 0 ||
+        (vsyncMask == 0 && vsyncType == (LONG)DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2)) {
+        DXGK_MULTIPLANE_OVERLAY_VSYNC_INFO2 planes[QCDX_MAX_MPO_PLANES];
         RtlZeroMemory(planes, sizeof(planes));
         UINT planeCount = 0u;
-        if (InterlockedCompareExchange(&a->MpoPlaneActive[0], 0, 0) != 0) {
-            planes[planeCount].LayerIndex = 0u;
-            planes[planeCount].PresentId = (ULONGLONG)ReadAcquire64(&a->MpoPresentId[0]);
-            planes[planeCount].Flags.Value = 0u;
-            planeCount++;
-        }
-        if (InterlockedCompareExchange(&a->MpoPlaneActive[1], 0, 0) != 0) {
-            planes[planeCount].LayerIndex = 1u;
-            planes[planeCount].PresentId = (ULONGLONG)ReadAcquire64(&a->MpoPresentId[1]);
-            planes[planeCount].Flags.Value = 0u;
-            planeCount++;
+        for (UINT li = 0u; li < QCDX_MAX_MPO_PLANES; li++) {
+            if (InterlockedCompareExchange(&a->MpoPlaneActive[li], 0, 0) != 0) {
+                planes[planeCount].LayerIndex = li;
+                planes[planeCount].PresentId = (ULONGLONG)ReadAcquire64(&a->MpoPresentId[li]);
+                planes[planeCount].Flags.Value = 0u;
+                planeCount++;
+            }
         }
         notification.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2;
         notification.Flags.ValidPhysicalAdapterMask = 1;
@@ -1655,6 +1720,7 @@ BOOLEAN QcdxNotifyVsync(PVOID context) {
         notification.CrtcVsyncWithMultiPlaneOverlay2.MultiPlaneOverlayVsyncInfoCount = planeCount;
         notification.CrtcVsyncWithMultiPlaneOverlay2.pMultiPlaneOverlayVsyncInfo = planeCount ? planes : NULL;
         a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle, &notification);
+        InterlockedIncrement(&a->VsyncNotifyCount);
         InterlockedExchange(&a->SchedulerDpcPending, 1);
         return a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
     }
@@ -1673,6 +1739,7 @@ BOOLEAN QcdxNotifyVsync(PVOID context) {
                            : a->ScanoutAddress;
     notification.CrtcVsync.PhysicalAddress.QuadPart = (LONGLONG)activeAddr;
     a->Dxgk.DxgkCbNotifyInterrupt(a->Dxgk.DeviceHandle, &notification);
+    InterlockedIncrement(&a->VsyncNotifyCount);
     InterlockedExchange(&a->SchedulerDpcPending, 1);
     return a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
 }
@@ -1864,6 +1931,129 @@ VOID QcdxVsyncWorker(PVOID context) {
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
+static BOOLEAN QcdxQueryRegQword(HANDLE key, PCWSTR nameStr, PULONGLONG outVal) {
+    UNICODE_STRING name;
+    RtlInitUnicodeString(&name, nameStr);
+    union {
+        KEY_VALUE_PARTIAL_INFORMATION info;
+        UCHAR bytes[FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) + sizeof(ULONGLONG)];
+    } val;
+    ULONG len = 0;
+    if (NT_SUCCESS(ZwQueryValueKey(key, &name, KeyValuePartialInformation, &val, sizeof(val), &len)) &&
+        val.info.Type == REG_QWORD && val.info.DataLength == sizeof(ULONGLONG)) {
+        RtlCopyMemory(outVal, val.info.Data, sizeof(ULONGLONG));
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOLEAN QcdxQueryRegDword(HANDLE key, PCWSTR nameStr, PULONG outVal) {
+    UNICODE_STRING name;
+    RtlInitUnicodeString(&name, nameStr);
+    union {
+        KEY_VALUE_PARTIAL_INFORMATION info;
+        UCHAR bytes[FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) + sizeof(ULONG)];
+    } val;
+    ULONG len = 0;
+    if (NT_SUCCESS(ZwQueryValueKey(key, &name, KeyValuePartialInformation, &val, sizeof(val), &len)) &&
+        val.info.Type == REG_DWORD && val.info.DataLength == sizeof(ULONG)) {
+        RtlCopyMemory(outVal, val.info.Data, sizeof(ULONG));
+        return TRUE;
+    }
+    return FALSE;
+}
+
+/*
+ * With SupportSmoothRotation = TRUE + DriverRotation = TRUE, Windows 11 Settings /
+ * auto-rotate rotates DWM in-place without calling SetTimingsFromVidPn or
+ * UpdateActiveVidPnPresentPath, but immediately updates the active configuration's
+ * Rotation DWORD under GraphicsDrivers\Configuration\<ActiveKey>\00\00.
+ * Keeping that leaf HANDLE cached on the single-threaded DisplayWorker makes each
+ * check a ~2 us ZwQueryValueKey with zero polling when no hardware cursor is visible.
+ */
+static VOID QcdxSyncRotationFromRegistry(QCDX_ADAPTER *a, BOOLEAN forceRescan) {
+    if (!a || a->Stopping || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+
+    if (forceRescan && a->RotRegKey) {
+        ZwClose(a->RotRegKey);
+        a->RotRegKey = NULL;
+    }
+
+    if (!a->RotRegKey) {
+        UNICODE_STRING cfgPath;
+        RtlInitUnicodeString(&cfgPath, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers\\Configuration");
+        OBJECT_ATTRIBUTES cfgAttr;
+        InitializeObjectAttributes(&cfgAttr, &cfgPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+        HANDLE cfgKey = NULL;
+        if (!NT_SUCCESS(ZwOpenKey(&cfgKey, KEY_READ, &cfgAttr))) return;
+
+        HANDLE bestLeaf = NULL;
+        ULONGLONG bestTs = 0ULL;
+        UNICODE_STRING leafRel;
+        RtlInitUnicodeString(&leafRel, L"00\\00");
+        union {
+            KEY_BASIC_INFORMATION info;
+            UCHAR bytes[FIELD_OFFSET(KEY_BASIC_INFORMATION, Name) + 256 * sizeof(WCHAR)];
+        } keyBuf;
+
+        for (ULONG idx = 0; idx < 64u; idx++) {
+            ULONG resLen = 0;
+            NTSTATUS st = ZwEnumerateKey(cfgKey, idx, KeyBasicInformation, &keyBuf, sizeof(keyBuf), &resLen);
+            if (!NT_SUCCESS(st)) break;
+            if (!keyBuf.info.NameLength || keyBuf.info.NameLength > 256u * sizeof(WCHAR)) continue;
+
+            UNICODE_STRING subName;
+            subName.Buffer = keyBuf.info.Name;
+            subName.Length = (USHORT)keyBuf.info.NameLength;
+            subName.MaximumLength = (USHORT)keyBuf.info.NameLength;
+            OBJECT_ATTRIBUTES subAttr;
+            InitializeObjectAttributes(&subAttr, &subName, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, cfgKey, NULL);
+            HANDLE subKey = NULL;
+            if (!NT_SUCCESS(ZwOpenKey(&subKey, KEY_READ, &subAttr))) continue;
+
+            ULONGLONG ts = 0ULL;
+            BOOLEAN hasTs = QcdxQueryRegQword(subKey, L"Timestamp", &ts);
+            if (hasTs && (!bestLeaf || ts >= bestTs)) {
+                OBJECT_ATTRIBUTES leafAttr;
+                InitializeObjectAttributes(&leafAttr, &leafRel, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, subKey, NULL);
+                HANDLE leafKey = NULL;
+                if (NT_SUCCESS(ZwOpenKey(&leafKey, KEY_READ, &leafAttr))) {
+                    ULONG rotVal = 0u;
+                    if (QcdxQueryRegDword(leafKey, L"Rotation", &rotVal) &&
+                        rotVal >= (ULONG)D3DKMDT_VPPR_IDENTITY &&
+                        rotVal <= (ULONG)D3DKMDT_VPPR_ROTATE270) {
+                        if (bestLeaf) ZwClose(bestLeaf);
+                        bestLeaf = leafKey;
+                        bestTs = ts;
+                    } else {
+                        ZwClose(leafKey);
+                    }
+                }
+            }
+            ZwClose(subKey);
+        }
+        ZwClose(cfgKey);
+        a->RotRegKey = bestLeaf;
+    }
+
+    if (a->RotRegKey) {
+        ULONG rotVal = 0u;
+        if (QcdxQueryRegDword(a->RotRegKey, L"Rotation", &rotVal)) {
+            if (rotVal >= (ULONG)D3DKMDT_VPPR_IDENTITY &&
+                rotVal <= (ULONG)D3DKMDT_VPPR_ROTATE270 &&
+                rotVal != a->VidPnRotation) {
+                a->VidPnRotation = rotVal;
+                if (a->EnableHwCursor != 0u) {
+                    QcdxDpuRefreshCursorColor(a);
+                }
+            }
+        } else {
+            ZwClose(a->RotRegKey);
+            a->RotRegKey = NULL;
+        }
+    }
+}
+
 VOID QcdxDisplayWorker(PVOID context) {
     QCDX_ADAPTER *a = context;
     KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY - 2);
@@ -1883,6 +2073,19 @@ VOID QcdxDisplayWorker(PVOID context) {
         ULONGLONG colorWait = 0ULL;
         QcdxColorPoll(a, &colorWait);
         if (a->Stopping) break;
+        if (a->DisplayActive && a->EnableHwCursor != 0u && a->PanelOn && a->Visible && QcdxDpuEnabled(a)) {
+            BOOLEAN rescan = (InterlockedExchange(&a->RotRescanPending, 0) != 0);
+            BOOLEAN pending = (InterlockedExchange(&a->RotSyncPending, 0) != 0);
+            BOOLEAN curVis = QcdxDpuIsCursorVisible(a);
+            /*
+             * Piggyback the ~2 us cached-handle Rotation read onto existing DisplayWorker
+             * wakeups (SetPointerShape, VidPN changes, LTPO wake, or QcdxColorPoll's
+             * existing 250ms/500ms tick) with ZERO extra timers and ZERO ZwNotifyChangeKey.
+             */
+            if (rescan || pending || curVis) {
+                QcdxSyncRotationFromRegistry(a, rescan);
+            }
+        }
         if (InterlockedExchange(&a->HdrSyncPending, 0) != 0) {
             QcdxApplyHdrColorState(a);
             if (a->Stopping) break;
@@ -1939,6 +2142,10 @@ VOID QcdxDisplayWorker(PVOID context) {
         }
     }
 
+    if (a->RotRegKey) {
+        ZwClose(a->RotRegKey);
+        a->RotRegKey = NULL;
+    }
     if (paceTimer) {
         ExDeleteTimer(paceTimer, TRUE, TRUE, NULL);
     }
@@ -1956,7 +2163,7 @@ static NTSTATUS SourceModes(QCDX_ADAPTER *a, D3DKMDT_HVIDPN h, const DXGK_VIDPN_
             BOOLEAN valid = pinned->Type == D3DKMDT_RMT_GRAPHICS &&
                             pinned->Format.Graphics.PrimSurfSize.cx == a->DisplayInfo.Width &&
                             pinned->Format.Graphics.PrimSurfSize.cy == a->DisplayInfo.Height &&
-                            QcdxDisplayFormatSupported(pinned->Format.Graphics.PixelFormat);
+                            QcdxDisplayFormatSupported(a, pinned->Format.Graphics.PixelFormat);
             i->pfnReleaseModeInfo(set, pinned);
             v->pfnReleaseSourceModeSet(h, set);
             return valid ? STATUS_SUCCESS : STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
@@ -1974,16 +2181,21 @@ static NTSTATUS SourceModes(QCDX_ADAPTER *a, D3DKMDT_HVIDPN h, const DXGK_VIDPN_
         D3DDDIFMT_A8B8G8R8,
         D3DDDIFMT_X8B8G8R8,
         D3DDDIFMT_A2B10G10R10,
+        D3DDDIFMT_A16B16G16R16F,
     };
-    for (ULONG k = 0; k < RTL_NUMBER_OF(formats); k++) {
+    ULONG fmtCount = (a->EnableHdr10 != 0u && a->EnableHdrFp16 != 0u)
+                     ? RTL_NUMBER_OF(formats)
+                     : (RTL_NUMBER_OF(formats) - 1u);
+    for (ULONG k = 0; k < fmtCount; k++) {
         D3DKMDT_VIDPN_SOURCE_MODE *m = NULL;
         status = i->pfnCreateNewModeInfo(set, &m);
         if (!NT_SUCCESS(status)) break;
+        ULONG bpp = (formats[k] == D3DDDIFMT_A16B16G16R16F) ? 8u : 4u;
         m->Type = D3DKMDT_RMT_GRAPHICS;
         m->Format.Graphics.PrimSurfSize.cx = a->DisplayInfo.Width;
         m->Format.Graphics.PrimSurfSize.cy = a->DisplayInfo.Height;
         m->Format.Graphics.VisibleRegionSize = m->Format.Graphics.PrimSurfSize;
-        m->Format.Graphics.Stride = (a->DisplayInfo.Width * 4u + 255u) & ~255u;
+        m->Format.Graphics.Stride = (a->DisplayInfo.Width * bpp + 255u) & ~255u;
         m->Format.Graphics.PixelFormat = formats[k];
         m->Format.Graphics.ColorBasis = D3DKMDT_CB_SCRGB;
         m->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
@@ -2102,8 +2314,7 @@ static NTSTATUS APIENTRY IsSupportedVidPn(HANDLE adapter, DXGKARG_ISSUPPORTEDVID
     p->IsVidPnSupported = !path->VidPnSourceId && !path->VidPnTargetId &&
                           (QcdxRotationSupported(path->ContentTransformation.Rotation) ||
                            path->ContentTransformation.Rotation == D3DKMDT_VPPR_UNPINNED) &&
-                          (path->ContentTransformation.Scaling == D3DKMDT_VPPS_IDENTITY ||
-                           path->ContentTransformation.Scaling == D3DKMDT_VPPS_UNPINNED);
+                          QcdxScalingSupported(path->ContentTransformation.Scaling);
     t->pfnReleasePathInfo(topology, path);
     return STATUS_SUCCESS;
 }
@@ -2173,9 +2384,32 @@ static NTSTATUS QcdxApplyFunctionalVidPn(QCDX_ADAPTER *a, D3DKMDT_HVIDPN hFuncti
     const D3DKMDT_VIDPN_PRESENT_PATH *path = NULL;
     status = t->pfnAcquireFirstPathInfo(topology, &path);
     if (!NT_SUCCESS(status)) return status;
-    BOOLEAN valid = QcdxRotationSupported(path->ContentTransformation.Rotation);
+    ULONG rawRot = (ULONG)path->ContentTransformation.Rotation;
+    ULONG scaling = (ULONG)path->ContentTransformation.Scaling;
+    ULONG rot = QcdxNormalizeRotation(path->ContentTransformation.Rotation);
     t->pfnReleasePathInfo(topology, path);
-    if (!valid) return STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
+    if (!rot) {
+        a->LastRotCallInfo = ((active ? 0x10u : 0x20u) << 24) | ((scaling & 0xFFu) << 16) |
+                             ((rawRot & 0xFFu) << 8) | 0xFFu;
+        a->RotCallCount++;
+        QcdxTraceRecord(a, 0xE8u, (active ? 0x10000u : 0x20000u) | (scaling & 0xFFFFu),
+                        (rawRot << 16), a->VidPnRotation, STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED);
+        return STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
+    }
+    ULONG prevRot = a->VidPnRotation;
+    a->VidPnRotation = rot;
+    a->LastRotCallInfo = ((active ? 0x10u : 0x20u) << 24) | ((scaling & 0xFFu) << 16) |
+                         ((rawRot & 0xFFu) << 8) | (rot & 0xFFu);
+    a->RotCallCount++;
+    if (prevRot != rot) {
+        if (a->EnableHwCursor != 0u) {
+            QcdxDpuRefreshCursorColor(a);
+        }
+    }
+    InterlockedExchange(&a->RotRescanPending, 1);
+    QcdxWakeDisplay(a);
+    QcdxTraceRecord(a, 0xE8u, (active ? 0x10000u : 0x20000u) | (scaling & 0xFFFFu),
+                    (rawRot << 16) | (rot & 0xFFFFu), prevRot, STATUS_SUCCESS);
 
     D3DKMDT_HVIDPNSOURCEMODESET set;
     const DXGK_VIDPNSOURCEMODESET_INTERFACE *i;
@@ -2186,7 +2420,7 @@ static NTSTATUS QcdxApplyFunctionalVidPn(QCDX_ADAPTER *a, D3DKMDT_HVIDPN hFuncti
     if (status == STATUS_GRAPHICS_MODE_NOT_PINNED && !m) status = STATUS_SUCCESS;
     ULONG committedStride = (a->DisplayInfo.Width * 4u + 255u) & ~255u;
     if (NT_SUCCESS(status) && m) {
-        BOOLEAN fmtOk = QcdxDisplayFormatSupported(m->Format.Graphics.PixelFormat);
+        BOOLEAN fmtOk = QcdxDisplayFormatSupported(a, m->Format.Graphics.PixelFormat);
         if (fmtOk) committedStride = m->Format.Graphics.Stride;
         if (m->Type != D3DKMDT_RMT_GRAPHICS ||
             m->Format.Graphics.PrimSurfSize.cx != a->DisplayInfo.Width ||
@@ -2285,6 +2519,8 @@ static NTSTATUS APIENTRY SetTimingsFromVidPn(HANDLE adapter, DXGKARG_SETTIMINGSF
                 a->OutputWireColorSpace = wireCs;
                 a->SelectedWireFormat = wireFmt;
                 a->HdrActive = wantHdr;
+                a->MpoLayers[1].Enabled = FALSE;
+                InterlockedExchange(&a->MpoTraceBudget, 8);
                 QcdxTraceRecord(a, 0xF8u, wireCs, wireFmt, (wantHdr ? 1u : 0u) | (hdrChanged ? 2u : 0u), STATUS_SUCCESS);
                 if (hdrChanged || wantHdr) {
                     QcdxApplyHdrColorState(a);
@@ -2339,7 +2575,28 @@ static __inline BOOLEAN QcdxAllocIsTiled(const QCDX_ALLOCATION *alloc) {
            (((alloc->Info.flags0 & 1u) != 0u) && ((alloc->Info.tileUbwcFlags & 3u) != 0u));
 }
 
-static BOOLEAN QcdxMpoFormatInfo(ULONG rawFmt, BOOLEAN allowYuv, PBOOLEAN outIsYuv, PULONG outCanonFmt) {
+static BOOLEAN QcdxIsPqColorSpace(D3DDDI_COLOR_SPACE_TYPE cs) {
+    return cs == D3DDDI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
+           cs == D3DDDI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020 ||
+           cs == D3DDDI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020 ||
+           cs == D3DDDI_COLOR_SPACE_YCBCR_STUDIO_G2084_TOPLEFT_P2020;
+}
+
+static BOOLEAN QcdxIsScRgbColorSpace(D3DDDI_COLOR_SPACE_TYPE cs) {
+    return cs == D3DDDI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+}
+
+static BOOLEAN QcdxIsHlgColorSpace(D3DDDI_COLOR_SPACE_TYPE cs) {
+    return cs == D3DDDI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020 ||
+           cs == D3DDDI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020;
+}
+
+static BOOLEAN QcdxIsHdrColorSpace(D3DDDI_COLOR_SPACE_TYPE cs) {
+    return QcdxIsPqColorSpace(cs) || QcdxIsScRgbColorSpace(cs) || QcdxIsHlgColorSpace(cs);
+}
+
+static BOOLEAN QcdxMpoFormatInfo(const QCDX_ADAPTER *a, ULONG rawFmt, BOOLEAN allowYuv,
+                                 PBOOLEAN outIsYuv, PULONG outCanonFmt) {
     if (outIsYuv) *outIsYuv = FALSE;
     switch (rawFmt) {
     case 87u:
@@ -2364,11 +2621,22 @@ static BOOLEAN QcdxMpoFormatInfo(ULONG rawFmt, BOOLEAN allowYuv, PBOOLEAN outIsY
     case D3DDDIFMT_A2B10G10R10:
         if (outCanonFmt) *outCanonFmt = 24u;
         return TRUE;
+    case 10u:
+    case D3DDDIFMT_A16B16G16R16F:
+        if (!a || a->EnableHdr10 == 0u || a->EnableHdrFp16 == 0u) return FALSE;
+        if (outCanonFmt) *outCanonFmt = 10u;
+        return TRUE;
     case 103u:
     case 0x3231564Eu: /* 'NV12' */
         if (!allowYuv) return FALSE;
         if (outIsYuv) *outIsYuv = TRUE;
         if (outCanonFmt) *outCanonFmt = 103u;
+        return TRUE;
+    case 104u:
+    case 0x30313050u: /* 'P010' */
+        if (!allowYuv) return FALSE;
+        if (outIsYuv) *outIsYuv = TRUE;
+        if (outCanonFmt) *outCanonFmt = 104u;
         return TRUE;
     case 107u:
     case D3DDDIFMT_YUY2:
@@ -2379,6 +2647,147 @@ static BOOLEAN QcdxMpoFormatInfo(ULONG rawFmt, BOOLEAN allowYuv, PBOOLEAN outIsY
     default:
         return FALSE;
     }
+}
+
+static BOOLEAN QcdxClipMpoRects(const RECT *srcRect, const RECT *dstRect, const RECT *clipRect,
+                                ULONG surfW, ULONG surfH, LONG dispW, LONG dispH,
+                                BOOLEAN isYuv, BOOLEAN is420,
+                                ULONG rotation, BOOLEAN isUbwc,
+                                RECT *outSrc, RECT *outDst) {
+    LONG srcW = srcRect->right - srcRect->left;
+    LONG srcH = srcRect->bottom - srcRect->top;
+    LONG dstW = dstRect->right - dstRect->left;
+    LONG dstH = dstRect->bottom - dstRect->top;
+    if (srcRect->left < 0 || srcRect->top < 0 || srcW <= 0 || srcH <= 0 ||
+        srcRect->right > (LONG)surfW || srcRect->bottom > (LONG)surfH ||
+        dstW <= 0 || dstH <= 0) {
+        return FALSE;
+    }
+
+    BOOLEAN rot90 = (rotation == (ULONG)D3DDDI_ROTATION_90);
+    BOOLEAN rot180 = (rotation == (ULONG)D3DDDI_ROTATION_180);
+    BOOLEAN rot270 = (rotation == (ULONG)D3DDDI_ROTATION_270);
+    BOOLEAN rot90or270 = (rot90 || rot270);
+    if (rot90or270 && !isUbwc) {
+        /* SM8750 DPU 12.0 True Inline Rotation v2.0.2 requires UBWC-compressed surfaces */
+        return FALSE;
+    }
+
+    RECT effDst = *dstRect;
+    if (clipRect) {
+        if (clipRect->left > effDst.left) effDst.left = clipRect->left;
+        if (clipRect->top > effDst.top) effDst.top = clipRect->top;
+        if (clipRect->right < effDst.right) effDst.right = clipRect->right;
+        if (clipRect->bottom < effDst.bottom) effDst.bottom = clipRect->bottom;
+    }
+    if (effDst.left < 0) effDst.left = 0;
+    if (effDst.top < 0) effDst.top = 0;
+    if (effDst.right > dispW) effDst.right = dispW;
+    if (effDst.bottom > dispH) effDst.bottom = dispH;
+
+    LONG effDstW = effDst.right - effDst.left;
+    LONG effDstH = effDst.bottom - effDst.top;
+    if (effDstW <= 0 || effDstH <= 0) return FALSE;
+
+    RECT effSrc = *srcRect;
+    if (effDst.left != dstRect->left || effDst.right != dstRect->right ||
+        effDst.top != dstRect->top || effDst.bottom != dstRect->bottom) {
+        LONGLONG dl0 = effDst.left - dstRect->left;
+        LONGLONG dl1 = effDst.right - dstRect->left;
+        LONGLONG dt0 = effDst.top - dstRect->top;
+        LONGLONG dt1 = effDst.bottom - dstRect->top;
+        if (rot270) {
+            /* 270 CW: dst +X -> src +Y, dst +Y -> src -X */
+            effSrc.top = srcRect->top + (LONG)((dl0 * srcH) / dstW);
+            effSrc.bottom = srcRect->top + (LONG)((dl1 * srcH + dstW - 1) / dstW);
+            effSrc.right = srcRect->right - (LONG)((dt0 * srcW) / dstH);
+            effSrc.left = srcRect->right - (LONG)((dt1 * srcW + dstH - 1) / dstH);
+        } else if (rot90) {
+            /* 90 CW: dst +X -> src -Y, dst +Y -> src +X */
+            effSrc.bottom = srcRect->bottom - (LONG)((dl0 * srcH) / dstW);
+            effSrc.top = srcRect->bottom - (LONG)((dl1 * srcH + dstW - 1) / dstW);
+            effSrc.left = srcRect->left + (LONG)((dt0 * srcW) / dstH);
+            effSrc.right = srcRect->left + (LONG)((dt1 * srcW + dstH - 1) / dstH);
+        } else if (rot180) {
+            effSrc.right = srcRect->right - (LONG)((dl0 * srcW) / dstW);
+            effSrc.left = srcRect->right - (LONG)((dl1 * srcW + dstW - 1) / dstW);
+            effSrc.bottom = srcRect->bottom - (LONG)((dt0 * srcH) / dstH);
+            effSrc.top = srcRect->bottom - (LONG)((dt1 * srcH + dstH - 1) / dstH);
+        } else {
+            effSrc.left = srcRect->left + (LONG)((dl0 * srcW) / dstW);
+            effSrc.right = srcRect->left + (LONG)((dl1 * srcW + dstW - 1) / dstW);
+            effSrc.top = srcRect->top + (LONG)((dt0 * srcH) / dstH);
+            effSrc.bottom = srcRect->top + (LONG)((dt1 * srcH + dstH - 1) / dstH);
+        }
+        if (effSrc.left < srcRect->left) effSrc.left = srcRect->left;
+        if (effSrc.right > srcRect->right) effSrc.right = srcRect->right;
+        if (effSrc.top < srcRect->top) effSrc.top = srcRect->top;
+        if (effSrc.bottom > srcRect->bottom) effSrc.bottom = srcRect->bottom;
+    }
+    if (isYuv) {
+        effSrc.left &= ~1;
+        effSrc.right = (effSrc.right + 1) & ~1;
+        if (effSrc.right > (LONG)surfW) effSrc.right = (LONG)(surfW & ~1u);
+        if (is420) {
+            effSrc.top &= ~1;
+            effSrc.bottom = (effSrc.bottom + 1) & ~1;
+            if (effSrc.bottom > (LONG)surfH) effSrc.bottom = (LONG)(surfH & ~1u);
+        }
+    }
+
+    LONG effSrcW = effSrc.right - effSrc.left;
+    LONG effSrcH = effSrc.bottom - effSrc.top;
+    if (effSrc.left < 0 || effSrc.top < 0 || effSrcW <= 0 || effSrcH <= 0 ||
+        effSrc.right > (LONG)surfW || effSrc.bottom > (LONG)surfH) {
+        return FALSE;
+    }
+    if (isYuv) {
+        if ((effSrc.left & 1) || (effSrcW & 1) || effSrcW < 2) return FALSE;
+        if (is420 && ((effSrc.top & 1) || (effSrcH & 1) || effSrcH < 2)) return FALSE;
+    }
+    LONG postSrcW = rot90or270 ? effSrcH : effSrcW;
+    LONG postSrcH = rot90or270 ? effSrcW : effSrcH;
+    if (rot90or270) {
+        /* SM8750 True Inline Rotation v2.0.2 RT downscale limit without predownscale: 11/5 (2.2x) */
+        if ((LONGLONG)postSrcW * 5LL > (LONGLONG)effDstW * 11LL ||
+            (LONGLONG)postSrcH * 5LL > (LONGLONG)effDstH * 11LL ||
+            (LONGLONG)effDstW > (LONGLONG)postSrcW * 8LL ||
+            (LONGLONG)effDstH > (LONGLONG)postSrcH * 8LL) {
+            return FALSE;
+        }
+    } else {
+        if ((LONGLONG)postSrcW > (LONGLONG)effDstW * 4LL || (LONGLONG)effDstW > (LONGLONG)postSrcW * 8LL ||
+            (LONGLONG)postSrcH > (LONGLONG)effDstH * 4LL || (LONGLONG)effDstH > (LONGLONG)postSrcH * 8LL) {
+            return FALSE;
+        }
+    }
+
+    LONG leftW = dispW / 2;
+    if (effDst.left < leftW && effDst.right > leftW) {
+        if ((leftW - effDst.left) < 2 || (effDst.right - leftW) < 2 || postSrcW < 4) {
+            return FALSE;
+        }
+        LONG splitAxis = rot90or270 ? effSrcH : effSrcW;
+        LONG splitMin = isYuv ? 2 : 1;
+        LONG leftSpan = (LONG)(((LONGLONG)(leftW - effDst.left) * splitAxis) / effDstW);
+        if (isYuv) leftSpan &= ~1;
+        if (leftSpan < splitMin) leftSpan = splitMin;
+        if (leftSpan + splitMin > splitAxis) leftSpan = splitAxis - splitMin;
+        LONG rightSpan = splitAxis - leftSpan;
+        if (leftSpan < splitMin || rightSpan < splitMin) {
+            return FALSE;
+        }
+        if (rot90or270 && (leftSpan > 1088 || rightSpan > 1088)) {
+            /* MAX_PRE_ROT_HEIGHT_INLINE_ROT_DEFAULT = 1088 per SSPP pipe */
+            return FALSE;
+        }
+    } else if (rot90or270 && effSrcH > 1088) {
+        return FALSE;
+    }
+
+    *outSrc = effSrc;
+    *outDst = effDst;
+    return TRUE;
 }
 
 static ULONG QcdxVrrDurationToHz(UINT duration100ns) {
@@ -2395,7 +2804,8 @@ static BOOLEAN QcdxExtractRgbLayout(const QCDX_ADAPTER *a, const QCDX_ALLOCATION
                                     PULONG outMetaOff, PULONG outMetaPitch,
                                     PBOOLEAN outTiled, PBOOLEAN outUbwc) {
     if (!width || !height || width > 16384u || height > 16384u) return FALSE;
-    ULONGLONG minPitch64 = (ULONGLONG)width * 4ULL;
+    ULONG bpp = (alloc && (alloc->Info.format == 10u || alloc->Info.format == D3DDDIFMT_A16B16G16R16F)) ? 8u : 4u;
+    ULONGLONG minPitch64 = (ULONGLONG)width * bpp;
     ULONGLONG maxPitch64 = minPitch64 * 4ULL;
     if (minPitch64 > 0xFFFFULL) return FALSE;
     ULONG minPitch = (ULONG)minPitch64;
@@ -2478,6 +2888,7 @@ static BOOLEAN QcdxExtractOverlayLayout(const QCDX_ADAPTER *a, const QCDX_ALLOCA
                                         PULONG outPitch, PULONG outDataOff,
                                         PULONG outPlane1Off, PULONG outPlane1Pitch,
                                         PULONG outMetaOff, PULONG outMetaPitch,
+                                        PULONG outMeta1Off, PULONG outMeta1Pitch,
                                         PBOOLEAN outTiled, PBOOLEAN outUbwc) {
     if (!a || !alloc || alloc->SegmentId != 1u) return FALSE;
     const qct_subresource_info_t *sr = &alloc->Info.subresources[0];
@@ -2485,6 +2896,8 @@ static BOOLEAN QcdxExtractOverlayLayout(const QCDX_ADAPTER *a, const QCDX_ALLOCA
     ULONG h = sr->height;
     if (!w || !h || w > 16384u || h > 16384u) return FALSE;
     ULONGLONG allocSize = alloc->AlignedSize ? alloc->AlignedSize : alloc->Info.allocationSize;
+    *outMeta1Off = 0u;
+    *outMeta1Pitch = 0u;
 
     if (!isYuv) {
         if (!QcdxExtractRgbLayout(a, alloc, w, h, outPitch, outDataOff,
@@ -2500,24 +2913,112 @@ static BOOLEAN QcdxExtractOverlayLayout(const QCDX_ADAPTER *a, const QCDX_ALLOCA
         return TRUE;
     }
 
-    if (QcdxAllocIsTiled(alloc)) return FALSE;
     ULONG yOff = sr->offsetBytes;
     ULONG yPitch = sr->pitchBytes;
-    if (canonFmt == 103u) {
-        if (!yPitch) yPitch = w;
-        if (yPitch < w || yPitch > 0xFFFFu) return FALSE;
+    if (canonFmt == 103u || canonFmt == 104u) {
+        BOOLEAN isP010 = (canonFmt == 104u);
+        ULONG sampleBytes = isP010 ? 2u : 1u;
+        ULONGLONG minYPitch = (ULONGLONG)w * sampleBytes;
+        ULONGLONG minUvPitch = (ULONGLONG)((w + 1u) & ~1u) * sampleBytes;
+        if (minYPitch > 0xFFFFULL || minUvPitch > 0xFFFFULL) return FALSE;
+
+        /*
+         * Match Adreno 830 UMD NV12/P010 subresource layout (qcdx_memory.c:746-812):
+         *   - Windows D3D11 P010 is ALWAYS linear (pitchBytes may carry total slice bytes
+         *     while ubwcFlagPitch carries actual row stride).
+         *   - NV12 may be either Linear OR UBWC 5.0 (Y meta -> Y data -> UV meta -> UV data).
+         */
+        BOOLEAN isUbwcNv12 = !isP010 &&
+                             ((sr->ubwcFlagPitch != 0u && sr->planarOffset1 != 0u) ||
+                              (sr->planarFlagPitch1 != 0u) ||
+                              ((alloc->Info.allocFlags & QCT_ALLOC_FLAG_MACROTILE) != 0u) ||
+                              (((alloc->Info.flags0 & 1u) != 0u) && ((alloc->Info.tileUbwcFlags & 2u) != 0u)));
+        if (isUbwcNv12) {
+            if (!QcdxDpuUbwcActive((QCDX_ADAPTER *)a)) return FALSE;
+            ULONG stride = (sr->ubwcFlagPitch >= w && sr->ubwcFlagPitch <= 0xFFFFu)
+                           ? sr->ubwcFlagPitch : ((w + 127u) & ~127u);
+            ULONG yH = (h + 31u) & ~31u;
+            ULONG hw = (w + 1u) >> 1;
+            ULONG hh = (h + 1u) >> 1;
+            ULONG uvH = (hh + 31u) & ~31u;
+            ULONG yMetaPitch = (sr->planarPitch1 >= 64u && sr->planarPitch1 <= 0xFFFFu &&
+                                (sr->planarPitch1 & 63u) == 0u)
+                               ? sr->planarPitch1 : ((((w + 31u) / 32u) + 63u) & ~63u);
+            ULONG yMetaH = (((h + 7u) / 8u) + 15u) & ~15u;
+            ULONGLONG yMetaSz = (sr->planarOffset1 >= 4096u && sr->planarOffset1 <= allocSize &&
+                                 (sr->planarOffset1 & 4095u) == 0u)
+                                ? (ULONGLONG)sr->planarOffset1
+                                : (((ULONGLONG)yMetaPitch * yMetaH + 4095ULL) & ~4095ULL);
+            ULONGLONG yDataSz = (sr->pitchBytes >= (ULONGLONG)stride * h &&
+                                 sr->pitchBytes <= allocSize &&
+                                 (sr->pitchBytes & 4095u) == 0u)
+                                ? (ULONGLONG)sr->pitchBytes
+                                : (((ULONGLONG)stride * yH + 4095ULL) & ~4095ULL);
+            ULONG uvMetaPitch = (sr->planarFlagPitch1 >= 64u && sr->planarFlagPitch1 <= 0xFFFFu &&
+                                 (sr->planarFlagPitch1 & 63u) == 0u)
+                                ? sr->planarFlagPitch1 : ((((hw + 15u) / 16u) + 63u) & ~63u);
+            ULONG uvMetaH = (((hh + 7u) / 8u) + 15u) & ~15u;
+            ULONGLONG uvMetaSz = (sr->planarFlagOffset1 >= 4096u && sr->planarFlagOffset1 <= allocSize &&
+                                  (sr->planarFlagOffset1 & 4095u) == 0u)
+                                 ? (ULONGLONG)sr->planarFlagOffset1
+                                 : (((ULONGLONG)uvMetaPitch * uvMetaH + 4095ULL) & ~4095ULL);
+            ULONGLONG uvDataSz = (((ULONGLONG)stride * uvH + 4095ULL) & ~4095ULL);
+
+            ULONGLONG yMetaOff = (ULONGLONG)yOff;
+            ULONGLONG yDataOff = yMetaOff + yMetaSz;
+            ULONGLONG uvMetaOff = yDataOff + yDataSz;
+            ULONGLONG uvDataOff = uvMetaOff + uvMetaSz;
+            if (uvDataOff + uvDataSz > allocSize || uvDataOff > MAXULONG ||
+                stride > 0xFFFFu || yMetaPitch > 0xFFFFu || uvMetaPitch > 0xFFFFu) {
+                return FALSE;
+            }
+            *outSurfW = w;
+            *outSurfH = h;
+            *outPitch = stride;
+            *outDataOff = (ULONG)yDataOff;
+            *outPlane1Off = (ULONG)uvDataOff;
+            *outPlane1Pitch = stride;
+            *outMetaOff = (ULONG)yMetaOff;
+            *outMetaPitch = yMetaPitch;
+            *outMeta1Off = (ULONG)uvMetaOff;
+            *outMeta1Pitch = uvMetaPitch;
+            *outTiled = TRUE;
+            *outUbwc = TRUE;
+            return TRUE;
+        }
+
+        if (isP010 && w >= 64u && sr->pitchBytes > w * 8u &&
+            sr->ubwcFlagPitch >= w * 2u && sr->ubwcFlagPitch <= w * 8u) {
+            yPitch = sr->ubwcFlagPitch;
+        } else if (!isP010 && w >= 64u && sr->pitchBytes > w * 4u &&
+                   sr->ubwcFlagPitch >= w && sr->ubwcFlagPitch <= w * 4u) {
+            yPitch = sr->ubwcFlagPitch;
+        } else if (yPitch < minYPitch || yPitch > 0xFFFFu) {
+            if (sr->ubwcFlagPitch >= minYPitch && sr->ubwcFlagPitch <= 0xFFFFu) yPitch = sr->ubwcFlagPitch;
+            else if (sr->depth >= minYPitch && sr->depth <= 0xFFFFu) yPitch = sr->depth;
+            else if (!yPitch) yPitch = (ULONG)minYPitch;
+        }
+        if (yPitch < minYPitch || yPitch > 0xFFFFu) return FALSE;
+
         ULONGLONG uvOff = 0ULL;
         ULONG uvPitch = 0u;
-        if (sr->planarOffset1 != 0u && sr->planarPitch1 != 0u) {
+        if (sr->planarOffset1 >= (ULONGLONG)yPitch * h &&
+            sr->planarPitch1 >= minUvPitch && sr->planarPitch1 <= 0xFFFFu) {
             uvOff = (ULONGLONG)yOff + sr->planarOffset1;
             uvPitch = sr->planarPitch1;
         } else {
-            ULONG ah = sr->alignedHeight ? sr->alignedHeight : h;
+            ULONG ah = h;
+            if (sr->alignedHeight >= h && sr->alignedHeight <= h + 128u) {
+                ah = sr->alignedHeight;
+            } else if (sr->pitchBytes > (isP010 ? (w * 8u) : (w * 4u)) && yPitch) {
+                ULONG cand = sr->pitchBytes / yPitch;
+                if (cand >= h && cand <= h + 128u) ah = cand;
+            }
             if (ah > 16384u) return FALSE;
             uvOff = (ULONGLONG)yOff + (ULONGLONG)yPitch * ah;
             uvPitch = yPitch;
         }
-        if (uvOff < yOff || uvOff > MAXULONG || uvPitch < ((w + 1u) & ~1u) || uvPitch > 0xFFFFu) {
+        if (uvOff < yOff || uvOff > MAXULONG || uvPitch < minUvPitch || uvPitch > 0xFFFFu) {
             return FALSE;
         }
         ULONGLONG uvEnd = uvOff + (ULONGLONG)uvPitch * (((ULONGLONG)h + 1ULL) / 2ULL);
@@ -2536,6 +3037,7 @@ static BOOLEAN QcdxExtractOverlayLayout(const QCDX_ADAPTER *a, const QCDX_ALLOCA
     }
 
     /* YUY2 packed 4:2:2 (2 bytes per pixel) */
+    if (QcdxAllocIsTiled(alloc)) return FALSE;
     ULONGLONG minYuy2Pitch = (ULONGLONG)w * 2ULL;
     if (minYuy2Pitch > 0xFFFFULL) return FALSE;
     if (!yPitch) yPitch = (ULONG)minYuy2Pitch;
@@ -2554,6 +3056,17 @@ static BOOLEAN QcdxExtractOverlayLayout(const QCDX_ADAPTER *a, const QCDX_ALLOCA
     return TRUE;
 }
 
+static VOID QcdxSetMpoPresentId(QCDX_ADAPTER *a, ULONG layer, ULONGLONG presentId) {
+    if (!a || layer >= QCDX_MAX_MPO_PLANES || presentId == 0ULL) return;
+    /*
+     * dxgmms2!VidSchiDoesVSyncMatchFlip compares flip.PresentId == vsync.PresentId with
+     * exact equality (cmp; b.ne), NOT <=. Always store the exact latest PresentId without
+     * monotonic max() clamping so mode switches or TDR PresentId resets never stall VSync.
+     */
+    InterlockedExchange64(&a->MpoPresentId[layer], (LONG64)presentId);
+    InterlockedExchange(&a->MpoPlaneActive[layer], 1);
+}
+
 static NTSTATUS SetVidPnSourceAddressEx(HANDLE adapter, const DXGKARG_SETVIDPNSOURCEADDRESS *p,
                                         BOOLEAN isDirectFlip, BOOLEAN hasPresentId, ULONGLONG presentId) {
     QCDX_ADAPTER *a = adapter;
@@ -2563,12 +3076,16 @@ static NTSTATUS SetVidPnSourceAddressEx(HANDLE adapter, const DXGKARG_SETVIDPNSO
         return STATUS_INVALID_PARAMETER;
     }
     InterlockedExchange64(&a->LastFlipTime, (LONG64)KeQueryInterruptTime());
+    for (ULONG li = 1u; li < QCDX_MAX_MPO_PLANES; li++) {
+        a->MpoLayers[li].Enabled = FALSE;
+    }
     if (a->LtpoActive) {
         InterlockedExchange(&a->LtpoWakePending, 1);
         QcdxWakeDisplay(a);
     }
     QCDX_ALLOCATION *alloc = p->hAllocation;
-    ULONG minPitch = a->DisplayInfo.Width * 4u;
+    ULONG bpp = (alloc && (alloc->Info.format == 10u || alloc->Info.format == D3DDDIFMT_A16B16G16R16F)) ? 8u : 4u;
+    ULONG minPitch = a->DisplayInfo.Width * bpp;
     ULONG maxPitch = minPitch * 4u;
     ULONG pitch = (minPitch + 255u) & ~255u;
     ULONG dataOffset = 0u;
@@ -2650,26 +3167,35 @@ static NTSTATUS SetVidPnSourceAddressEx(HANDLE adapter, const DXGKARG_SETVIDPNSO
             ULONGLONG segPhys = a->Memory.Segment.Physical + offset;
             QCDX_DPU_FLIP flip;
             RtlZeroMemory(&flip, sizeof(flip));
-            flip.Physical = segPhys + dataOffset;
-            flip.MetaPhysical = segPhys + metaOffset;
             flip.WddmAddress = (ULONGLONG)p->PrimaryAddress.QuadPart;
-            flip.Pitch = pitch;
-            flip.MetaPitch = metaPitch;
-            flip.Format = alloc ? alloc->Info.format : (ULONG)a->DisplayInfo.ColorFormat;
-            flip.TileUbwcFlags = alloc ? alloc->Info.allocFlags : 0u;
-            flip.IsTiled = isTiled;
-            flip.IsUbwc = isUbwc;
+            flip.StageCount = 1u;
             flip.IsDirectFlip = isDirectFlip;
-            flip.HasPresentId0 = hasPresentId;
-            flip.PresentId0 = presentId;
+            flip.FastSinglePlane = TRUE;
+            flip.Stages[0].Physical = segPhys + dataOffset;
+            flip.Stages[0].MetaPhysical = segPhys + metaOffset;
+            flip.Stages[0].Pitch = pitch;
+            flip.Stages[0].MetaPitch = metaPitch;
+            flip.Stages[0].Format = alloc ? alloc->Info.format : (ULONG)a->DisplayInfo.ColorFormat;
+            flip.Stages[0].ColorSpace = a->LastPlane0ColorSpace;
+            if ((flip.Stages[0].Format == 10u || flip.Stages[0].Format == D3DDDIFMT_A16B16G16R16F) &&
+                !QcdxIsScRgbColorSpace((D3DDDI_COLOR_SPACE_TYPE)flip.Stages[0].ColorSpace)) {
+                flip.Stages[0].ColorSpace = (ULONG)D3DDDI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+            }
+            flip.Stages[0].Rotation = (ULONG)D3DDDI_ROTATION_IDENTITY;
+            flip.Stages[0].TileUbwcFlags = alloc ? alloc->Info.allocFlags : 0u;
+            flip.Stages[0].PipePair = 0u;
+            flip.Stages[0].FullScreenRgb = TRUE;
+            flip.Stages[0].IsTiled = isTiled;
+            flip.Stages[0].IsUbwc = isUbwc;
+            flip.HasPresentId[0] = hasPresentId;
+            flip.PresentId[0] = presentId;
             if (NT_SUCCESS(QcdxDpuQueue(a, &flip))) {
                 a->ScanoutPitch = pitch;
                 if (!a->ScanoutAddress) {
                     a->ScanoutAddress = (ULONGLONG)p->PrimaryAddress.QuadPart;
                 }
-                if (hasPresentId && !InterlockedCompareExchange(&a->MpoPlaneActive[0], 0, 0)) {
-                    InterlockedExchange64(&a->MpoPresentId[0], (LONG64)presentId);
-                    InterlockedExchange(&a->MpoPlaneActive[0], 1);
+                if (hasPresentId && presentId != 0ULL && !InterlockedCompareExchange(&a->MpoPlaneActive[0], 0, 0)) {
+                    QcdxSetMpoPresentId(a, 0u, presentId);
                 }
                 if (isDirectFlip) {
                     InterlockedIncrement64(&a->DirectFlipCount);
@@ -2706,10 +3232,8 @@ static NTSTATUS SetVidPnSourceAddressEx(HANDLE adapter, const DXGKARG_SETVIDPNSO
     }
     a->ScanoutPitch = pitch;
     a->ScanoutAddress = (ULONGLONG)p->PrimaryAddress.QuadPart;
-    if (hasPresentId) {
-        InterlockedExchange64(&a->MpoPresentId[0], (LONG64)presentId);
-        InterlockedExchange(&a->MpoPlaneActive[0], 1);
-        InterlockedExchange(&a->MpoPlaneActive[1], 0);
+    if (hasPresentId && presentId != 0ULL) {
+        QcdxSetMpoPresentId(a, 0u, presentId);
     }
     InterlockedExchange(&a->FlipPending, 1);
     QcdxWakeDisplay(a);
@@ -2720,6 +3244,8 @@ static NTSTATUS SetVidPnSourceAddressEx(HANDLE adapter, const DXGKARG_SETVIDPNSO
 }
 
 static NTSTATUS APIENTRY SetVidPnSourceAddress(HANDLE adapter, const DXGKARG_SETVIDPNSOURCEADDRESS *p) {
+    QCDX_ADAPTER *a = adapter;
+    if (a) InterlockedIncrement(&a->SetAddrCalls);
     return SetVidPnSourceAddressEx(adapter, p, FALSE, FALSE, 0ULL);
 }
 
@@ -2753,6 +3279,7 @@ static NTSTATUS APIENTRY OverlayAddress2(HANDLE adapter, const DXGKARG_SETVIDPNS
 static NTSTATUS APIENTRY OverlayAddress3(HANDLE adapter, DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 *p) {
     QCDX_ADAPTER *a = adapter;
     if (!a || !p) return STATUS_INVALID_PARAMETER;
+    InterlockedIncrement(&a->OverlayAddr3Calls);
     p->OutputFlags.Value = 0;
     if (p->VidPnSourceId) {
         QcdxTraceRecord(a, 0xF2u, p->VidPnSourceId, p->PlaneCount, 1u, STATUS_INVALID_PARAMETER);
@@ -2786,49 +3313,244 @@ static NTSTATUS APIENTRY OverlayAddress3(HANDLE adapter, DXGKARG_SETVIDPNSOURCEA
         }
     }
 
-    if (a->EnableDirectFlipMpo < 2u || !QcdxDpuEnabled(a)) {
-        if (p->PlaneCount > 1u ||
-            (p->PlaneCount && (!p->ppPlanes || !p->ppPlanes[0] || p->ppPlanes[0]->LayerIndex))) {
+    ULONG maxPlanes = QcdxDpuMaxMpoPlanes(a);
+    if (a->EnableDirectFlipMpo < 2u || maxPlanes < 2u) {
+        if (p->PlaneCount > QCDX_MAX_MPO_PLANES || (p->PlaneCount && !p->ppPlanes)) {
+            QcdxTraceRecord(a, 0xF2u, p->PlaneCount, 0xFFF0u, 3u, STATUS_INVALID_PARAMETER);
             return STATUS_INVALID_PARAMETER;
         }
         if (!p->PlaneCount) return STATUS_SUCCESS;
-        DXGK_MULTIPLANE_OVERLAY_PLANE3 *plane = p->ppPlanes[0];
-        plane->OutputFlags.Value = 0;
-        if (!plane->InputFlags.Enabled) return STATUS_SUCCESS;
-        if (!plane->ContextCount || !plane->ppContextData || !plane->ppContextData[0]) {
+        DXGK_MULTIPLANE_OVERLAY_PLANE3 *plane0 = NULL;
+        for (UINT idx = 0; idx < p->PlaneCount; idx++) {
+            DXGK_MULTIPLANE_OVERLAY_PLANE3 *pl = p->ppPlanes[idx];
+            if (!pl || pl->LayerIndex >= QCDX_MAX_MPO_PLANES) {
+                QcdxTraceRecord(a, 0xF2u, p->PlaneCount, pl ? pl->LayerIndex : 0xFFFFu, 3u, STATUS_INVALID_PARAMETER);
+                return STATUS_INVALID_PARAMETER;
+            }
+            pl->OutputFlags.Value = 0;
+            if (!pl->InputFlags.Enabled) {
+                a->MpoLayers[pl->LayerIndex].Enabled = FALSE;
+                if (pl->PresentId != 0ULL) {
+                    a->MpoLayers[pl->LayerIndex].HasPresentId = TRUE;
+                    a->MpoLayers[pl->LayerIndex].PresentId = pl->PresentId;
+                    InterlockedExchange64(&a->MpoSubmittedId[pl->LayerIndex], (LONG64)pl->PresentId);
+                    QcdxSetMpoPresentId(a, pl->LayerIndex, pl->PresentId);
+                }
+                continue;
+            }
+            if (pl->LayerIndex == 0u) {
+                if (pl->PresentId != 0ULL) {
+                    InterlockedExchange64(&a->MpoSubmittedId[0], (LONG64)pl->PresentId);
+                }
+                plane0 = pl;
+            } else {
+                /* Graceful single-plane degradation if overlay hardware was disabled mid-session:
+                 * still complete Layer 1..3 PresentId and flip plane0 so the desktop never freezes. */
+                a->MpoLayers[pl->LayerIndex].Enabled = FALSE;
+                if (pl->PresentId != 0ULL) {
+                    a->MpoLayers[pl->LayerIndex].HasPresentId = TRUE;
+                    a->MpoLayers[pl->LayerIndex].PresentId = pl->PresentId;
+                    InterlockedExchange64(&a->MpoSubmittedId[pl->LayerIndex], (LONG64)pl->PresentId);
+                    QcdxSetMpoPresentId(a, pl->LayerIndex, pl->PresentId);
+                }
+            }
+        }
+        if (!plane0) return STATUS_SUCCESS;
+        if (!plane0->ContextCount || !plane0->ppContextData || !plane0->ppContextData[0]) {
+            QcdxTraceRecord(a, 0xF2u, p->PlaneCount, 0u, 5u, STATUS_INVALID_PARAMETER);
             return STATUS_INVALID_PARAMETER;
         }
-        const DXGK_PRIMARYCONTEXTDATA *primary = plane->ppContextData[0];
+        const DXGK_PRIMARYCONTEXTDATA *primary = plane0->ppContextData[0];
         DXGKARG_SETVIDPNSOURCEADDRESS addr = {0};
         addr.PrimarySegment = primary->SegmentId;
         addr.PrimaryAddress = primary->SegmentAddress;
         addr.hAllocation = primary->hAllocation;
-        addr.Flags.FlipImmediate = plane->InputFlags.FlipImmediate;
-        addr.Flags.FlipOnNextVSync = plane->InputFlags.FlipOnNextVSync;
-        return SetVidPnSourceAddressEx(adapter, &addr, (a->EnableDirectFlipMpo >= 1u), TRUE, plane->PresentId);
+        addr.Flags.FlipImmediate = plane0->InputFlags.FlipImmediate;
+        addr.Flags.FlipOnNextVSync = plane0->InputFlags.FlipOnNextVSync;
+        return SetVidPnSourceAddressEx(adapter, &addr, (a->EnableDirectFlipMpo >= 1u), TRUE, plane0->PresentId);
     }
 
-    if (p->PlaneCount > 2u ||
-        (p->PlaneCount && (!p->ppPlanes || !p->ppPlanes[0] || p->ppPlanes[0]->LayerIndex))) {
-        QcdxTraceRecord(a, 0xF2u, p->PlaneCount,
-                        (p->PlaneCount && p->ppPlanes && p->ppPlanes[0]) ? p->ppPlanes[0]->LayerIndex : 0xFFFFu,
-                        3u, STATUS_INVALID_PARAMETER);
+    if (p->PlaneCount > maxPlanes || (p->PlaneCount && !p->ppPlanes)) {
+        QcdxTraceRecord(a, 0xF2u, p->PlaneCount, 0xFFFFu, 3u, STATUS_INVALID_PARAMETER);
         return STATUS_INVALID_PARAMETER;
     }
     if (!p->PlaneCount) return STATUS_SUCCESS;
 
-    DXGK_MULTIPLANE_OVERLAY_PLANE3 *plane0 = p->ppPlanes[0];
-    plane0->OutputFlags.Value = 0;
-    if (!plane0->InputFlags.Enabled) return STATUS_SUCCESS;
-    if (!plane0->ContextCount || !plane0->ppContextData || !plane0->ppContextData[0]) {
-        return STATUS_INVALID_PARAMETER;
+    /*
+     * WDDM MPO3 partial-plane update + Z-order convention (up to 4 planes: 2 VIG + 2 DMA):
+     *   - p->ppPlanes[] only lists planes whose state changed in this call; any omitted
+     *     LayerIndex retains its persistent state in a->MpoLayers[].
+     *   - A plane with InputFlags.Enabled == 0 disables that layer and STILL carries a
+     *     PresentId that MUST be reported in CrtcVsyncWithMultiPlaneOverlay2 so dxgmms2
+     *     completes its VidSchFlipQueue entry without timing out (TDR_REASON=3).
+     *   - Higher LayerIndex is BOTTOM (LM STAGE_0); LayerIndex 0 is TOP (LM STAGE_{N-1}).
+     */
+    QCDX_MPO_LAYER_STATE next[QCDX_MAX_MPO_PLANES];
+    RtlCopyMemory(next, a->MpoLayers, sizeof(next));
+
+    LONG dispW = (LONG)a->DisplayInfo.Width;
+    LONG dispH = (LONG)a->DisplayInfo.Height;
+    UINT seenLayers = 0u;
+    DXGK_MULTIPLANE_OVERLAY_PLANE3 *hdrMetaPlane = NULL;
+
+    for (UINT idx = 0; idx < p->PlaneCount; idx++) {
+        DXGK_MULTIPLANE_OVERLAY_PLANE3 *pl = p->ppPlanes[idx];
+        if (!pl || pl->LayerIndex >= maxPlanes || (seenLayers & (1u << pl->LayerIndex)) != 0u) {
+            QcdxTraceRecord(a, 0xF2u, p->PlaneCount, pl ? pl->LayerIndex : 0xFFFFu, 6u, STATUS_INVALID_PARAMETER);
+            return STATUS_INVALID_PARAMETER;
+        }
+        seenLayers |= (1u << pl->LayerIndex);
+        pl->OutputFlags.Value = 0;
+        ULONG li = pl->LayerIndex;
+
+        if (!pl->InputFlags.Enabled) {
+            next[li].Enabled = FALSE;
+            if (pl->PresentId != 0ULL) {
+                next[li].HasPresentId = TRUE;
+                next[li].PresentId = pl->PresentId;
+                InterlockedExchange64(&a->MpoSubmittedId[li], (LONG64)pl->PresentId);
+            }
+            continue;
+        }
+
+        if (!pl->ContextCount || !pl->ppContextData || !pl->ppContextData[0]) {
+            QcdxTraceRecord(a, 0xF2u, li, pl->ContextCount, 7u, STATUS_INVALID_PARAMETER);
+            return STATUS_INVALID_PARAMETER;
+        }
+        const DXGK_PRIMARYCONTEXTDATA *ctx = pl->ppContextData[0];
+        if (ctx->SegmentId != 1u || !a->Framebuffer || !a->Memory.Segment.Cpu) {
+            QcdxTraceRecord(a, 0xF2u, li, ctx->SegmentId, 8u, STATUS_INVALID_PARAMETER);
+            return STATUS_INVALID_PARAMETER;
+        }
+        const QCDX_ALLOCATION *alloc = ctx->hAllocation;
+        const DXGK_MULTIPLANE_OVERLAY_ATTRIBUTES3 *attr = &pl->PlaneAttributes;
+
+        BOOLEAN isYuv = FALSE;
+        ULONG canonFmt = alloc ? alloc->Info.format : (ULONG)a->DisplayInfo.ColorFormat;
+        if (alloc && !QcdxMpoFormatInfo(a, alloc->Info.format, TRUE, &isYuv, &canonFmt)) {
+            QcdxTraceRecord(a, 0xF2u, li, alloc->Info.format, 9u, STATUS_INVALID_PARAMETER);
+            return STATUS_INVALID_PARAMETER;
+        }
+
+        BOOLEAN fullScreenRgb = !isYuv &&
+                                (attr->Rotation == 0 || attr->Rotation == D3DDDI_ROTATION_IDENTITY) &&
+                                (!alloc || (alloc->Info.subresources[0].width == a->DisplayInfo.Width &&
+                                            alloc->Info.subresources[0].height == a->DisplayInfo.Height)) &&
+                                attr->SrcRect.left == 0 && attr->SrcRect.top == 0 &&
+                                attr->SrcRect.right == dispW && attr->SrcRect.bottom == dispH &&
+                                attr->DstRect.left == 0 && attr->DstRect.top == 0 &&
+                                attr->DstRect.right == dispW && attr->DstRect.bottom == dispH &&
+                                attr->ClipRect.left <= 0 && attr->ClipRect.top <= 0 &&
+                                attr->ClipRect.right >= dispW && attr->ClipRect.bottom >= dispH;
+
+        ULONGLONG segOff = (ULONGLONG)ctx->SegmentAddress.QuadPart;
+        if (segOff >= QCDX_SEGMENT_ADDRESS) segOff -= QCDX_SEGMENT_ADDRESS;
+        ULONG surfW = a->DisplayInfo.Width, surfH = a->DisplayInfo.Height;
+        ULONG pitch = 0u, dataOff = 0u, plane1Off = 0u, plane1Pitch = 0u;
+        ULONG metaOff = 0u, metaPitch = 0u, meta1Off = 0u, meta1Pitch = 0u;
+        BOOLEAN tiled = FALSE, ubwc = FALSE;
+        RECT effSrc = attr->SrcRect, effDst = attr->DstRect;
+        SIZE_T bytes = 0;
+
+        if (fullScreenRgb) {
+            if (!QcdxExtractRgbLayout(a, alloc, a->DisplayInfo.Width, a->DisplayInfo.Height,
+                                      &pitch, &dataOff, &metaOff, &metaPitch, &tiled, &ubwc)) {
+                QcdxTraceRecord(a, 0xF2u, li, canonFmt, 10u, STATUS_INVALID_PARAMETER);
+                return STATUS_INVALID_PARAMETER;
+            }
+            bytes = (SIZE_T)pitch * a->DisplayInfo.Height;
+            ULONGLONG reqEnd = tiled ? (alloc ? alloc->AlignedSize : ((ULONGLONG)dataOff + bytes))
+                                     : ((ULONGLONG)dataOff + bytes);
+            if (segOff > a->Memory.Segment.Size || reqEnd > a->Memory.Segment.Size - segOff) {
+                QcdxTraceRecord(a, 0xF2u, li, (uint32_t)segOff, 11u, STATUS_INVALID_PARAMETER);
+                return STATUS_INVALID_PARAMETER;
+            }
+            effSrc.left = 0; effSrc.top = 0; effSrc.right = dispW; effSrc.bottom = dispH;
+            effDst = effSrc;
+        } else {
+            if (!alloc) {
+                QcdxTraceRecord(a, 0xF2u, li, canonFmt, 12u, STATUS_INVALID_PARAMETER);
+                return STATUS_INVALID_PARAMETER;
+            }
+            if (!QcdxExtractOverlayLayout(a, alloc, isYuv, canonFmt,
+                                          &surfW, &surfH, &pitch, &dataOff,
+                                          &plane1Off, &plane1Pitch, &metaOff, &metaPitch,
+                                          &meta1Off, &meta1Pitch, &tiled, &ubwc)) {
+                QcdxTraceRecord(a, 0xF2u, li, alloc->Info.format, 13u, STATUS_INVALID_PARAMETER);
+                return STATUS_INVALID_PARAMETER;
+            }
+            ULONGLONG allocSz = alloc->AlignedSize ? alloc->AlignedSize : alloc->Info.allocationSize;
+            if (segOff > a->Memory.Segment.Size || allocSz > a->Memory.Segment.Size - segOff) {
+                QcdxTraceRecord(a, 0xF2u, li, (uint32_t)segOff, 14u, STATUS_INVALID_PARAMETER);
+                return STATUS_INVALID_PARAMETER;
+            }
+            BOOLEAN is420 = (canonFmt == 103u || canonFmt == 104u);
+            if (!QcdxClipMpoRects(&attr->SrcRect, &attr->DstRect, &attr->ClipRect,
+                                  surfW, surfH, dispW, dispH, isYuv, is420,
+                                  (ULONG)attr->Rotation, ubwc,
+                                  &effSrc, &effDst)) {
+                QcdxTraceRecord(a, 0xF2u, li, canonFmt, 15u, STATUS_INVALID_PARAMETER);
+                return STATUS_INVALID_PARAMETER;
+            }
+            bytes = (SIZE_T)allocSz;
+        }
+
+        ULONGLONG segPhys = a->Memory.Segment.Physical + segOff;
+        next[li].Enabled = TRUE;
+        next[li].FullScreenRgb = fullScreenRgb;
+        next[li].IsYuv = isYuv;
+        next[li].IsTiled = tiled;
+        next[li].IsUbwc = ubwc;
+        next[li].AlphaBlend = (attr->Blend.Value & 1u) != 0u;
+        next[li].Format = canonFmt;
+        next[li].ColorSpace = (ULONG)attr->ColorSpaceType;
+        next[li].Rotation = fullScreenRgb ? (ULONG)D3DDDI_ROTATION_IDENTITY : (ULONG)attr->Rotation;
+        next[li].TileUbwcFlags = alloc ? alloc->Info.allocFlags : 0u;
+        next[li].WddmAddress = (ULONGLONG)ctx->SegmentAddress.QuadPart;
+        next[li].SegOffset = segOff + dataOff;
+        next[li].Bytes = bytes;
+        next[li].Physical = segPhys + dataOff;
+        next[li].Plane1Physical = (plane1Pitch != 0u) ? (segPhys + plane1Off) : 0ULL;
+        next[li].MetaPhysical = ubwc ? (segPhys + metaOff) : 0ULL;
+        next[li].Meta1Physical = (ubwc && meta1Pitch != 0u) ? (segPhys + meta1Off) : 0ULL;
+        next[li].Pitch = pitch;
+        next[li].Plane1Pitch = plane1Pitch;
+        next[li].MetaPitch = metaPitch;
+        next[li].Meta1Pitch = meta1Pitch;
+        next[li].SrcX = (ULONG)effSrc.left;
+        next[li].SrcY = (ULONG)effSrc.top;
+        next[li].SrcWidth = (ULONG)(effSrc.right - effSrc.left);
+        next[li].SrcHeight = (ULONG)(effSrc.bottom - effSrc.top);
+        next[li].SurfaceWidth = surfW;
+        next[li].SurfaceHeight = surfH;
+        next[li].DstX = (ULONG)effDst.left;
+        next[li].DstY = (ULONG)effDst.top;
+        next[li].DstWidth = (ULONG)(effDst.right - effDst.left);
+        next[li].DstHeight = (ULONG)(effDst.bottom - effDst.top);
+        if (pl->PresentId != 0ULL) {
+            next[li].HasPresentId = TRUE;
+            next[li].PresentId = pl->PresentId;
+            InterlockedExchange64(&a->MpoSubmittedId[li], (LONG64)pl->PresentId);
+        }
+
+        if (!hdrMetaPlane || li == 0u) {
+            hdrMetaPlane = pl;
+        }
     }
-    if (a->EnableHdr10 != 0u && QcdxDpuEnabled(a)) {
-        ULONG p0Cs = (ULONG)plane0->PlaneAttributes.ColorSpaceType;
-        BOOLEAN flipIsPq = (p0Cs == (ULONG)D3DDDI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
-                            p0Cs == (ULONG)D3DDDI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020);
-        if (plane0->PlaneAttributes.SDRWhiteLevel) {
-            a->SdrWhiteLevelNits = (plane0->PlaneAttributes.SDRWhiteLevel * 80u) / 1000u;
+
+    if (hdrMetaPlane && a->EnableHdr10 != 0u && QcdxDpuEnabled(a)) {
+        D3DDDI_COLOR_SPACE_TYPE p0CsEnum = hdrMetaPlane->PlaneAttributes.ColorSpaceType;
+        ULONG p0Cs = (ULONG)p0CsEnum;
+        BOOLEAN flipIsHdr = QcdxIsPqColorSpace(p0CsEnum) ||
+                            (a->EnableHdrFp16 != 0u && QcdxIsScRgbColorSpace(p0CsEnum));
+        if (hdrMetaPlane->PlaneAttributes.SDRWhiteLevel) {
+            ULONG newWhite = (hdrMetaPlane->PlaneAttributes.SDRWhiteLevel * 80u) / 1000u;
+            if (newWhite != a->SdrWhiteLevelNits) {
+                a->SdrWhiteLevelNits = newWhite;
+                if (a->HdrActive) {
+                    QcdxDpuRefreshCursorColor(a);
+                }
+            }
         }
         if (p->pHDRMetaData && p->pHDRMetaData->Type == D3DDDI_HDR_METADATA_TYPE_HDR10 &&
             p->pHDRMetaData->Size >= sizeof(D3DDDI_HDR_METADATA_HDR10) &&
@@ -2844,11 +3566,11 @@ static NTSTATUS APIENTRY OverlayAddress3(HANDLE adapter, DXGKARG_SETVIDPNSOURCEA
         }
         if (p0Cs != a->LastPlane0ColorSpace) {
             a->LastPlane0ColorSpace = p0Cs;
-            if (flipIsPq && !a->HdrActive) {
+            if (flipIsHdr && !a->HdrActive) {
                 a->HdrActive = TRUE;
                 InterlockedExchange(&a->HdrSyncPending, 1);
                 QcdxWakeDisplay(a);
-            } else if (!flipIsPq && a->HdrActive &&
+            } else if (!flipIsHdr && a->HdrActive &&
                        a->OutputWireColorSpace != (ULONG)D3DDDI_OUTPUT_WIRE_COLOR_SPACE_G2084_P2020) {
                 a->HdrActive = FALSE;
                 InterlockedExchange(&a->HdrSyncPending, 1);
@@ -2856,146 +3578,120 @@ static NTSTATUS APIENTRY OverlayAddress3(HANDLE adapter, DXGKARG_SETVIDPNSOURCEA
             }
         }
     }
-    const DXGK_PRIMARYCONTEXTDATA *primary0 = plane0->ppContextData[0];
 
-    if (p->PlaneCount < 2u || !p->ppPlanes[1] || !p->ppPlanes[1]->InputFlags.Enabled) {
-        if (p->PlaneCount == 2u && p->ppPlanes[1]) {
-            p->ppPlanes[1]->OutputFlags.Value = 0;
-            if (p->ppPlanes[1]->LayerIndex != 1u) return STATUS_INVALID_PARAMETER;
+    /* Collect enabled layers in bottom-to-top order (highest LayerIndex -> LM STAGE_0) */
+    ULONG stageLayers[QCDX_MAX_MPO_PLANES];
+    ULONG stageCount = 0u;
+    UINT enabledMask = 0u;
+    for (INT li = (INT)maxPlanes - 1; li >= 0; li--) {
+        if (next[li].Enabled) {
+            stageLayers[stageCount++] = (ULONG)li;
+            enabledMask |= (1u << (ULONG)li);
         }
-        DXGKARG_SETVIDPNSOURCEADDRESS addr = {0};
-        addr.PrimarySegment = primary0->SegmentId;
-        addr.PrimaryAddress = primary0->SegmentAddress;
-        addr.hAllocation = primary0->hAllocation;
-        addr.Flags.FlipImmediate = plane0->InputFlags.FlipImmediate;
-        addr.Flags.FlipOnNextVSync = plane0->InputFlags.FlipOnNextVSync;
-        return SetVidPnSourceAddressEx(adapter, &addr, TRUE, TRUE, plane0->PresentId);
     }
-
-    DXGK_MULTIPLANE_OVERLAY_PLANE3 *plane1 = p->ppPlanes[1];
-    plane1->OutputFlags.Value = 0;
-    if (plane1->LayerIndex != 1u || !plane1->ContextCount ||
-        !plane1->ppContextData || !plane1->ppContextData[0]) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    const DXGK_PRIMARYCONTEXTDATA *ovCtx = plane1->ppContextData[0];
-    if (primary0->SegmentId != 1u || ovCtx->SegmentId != 1u || !a->Framebuffer || !a->Memory.Segment.Cpu) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    ULONGLONG segOff0 = (ULONGLONG)primary0->SegmentAddress.QuadPart;
-    if (segOff0 >= QCDX_SEGMENT_ADDRESS) segOff0 -= QCDX_SEGMENT_ADDRESS;
-    const QCDX_ALLOCATION *alloc0 = primary0->hAllocation;
-    ULONG pitch0 = 0u, dataOff0 = 0u, metaOff0 = 0u, metaPitch0 = 0u;
-    BOOLEAN tiled0 = FALSE, ubwc0 = FALSE;
-    if (!QcdxExtractRgbLayout(a, alloc0, a->DisplayInfo.Width, a->DisplayInfo.Height,
-                              &pitch0, &dataOff0, &metaOff0, &metaPitch0, &tiled0, &ubwc0)) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    SIZE_T bytes0 = (SIZE_T)pitch0 * a->DisplayInfo.Height;
-    ULONGLONG reqEnd0 = tiled0 ? (alloc0 ? alloc0->AlignedSize : ((ULONGLONG)dataOff0 + bytes0))
-                               : ((ULONGLONG)dataOff0 + bytes0);
-    if (segOff0 > a->Memory.Segment.Size || reqEnd0 > a->Memory.Segment.Size - segOff0) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    const QCDX_ALLOCATION *alloc1 = ovCtx->hAllocation;
-    if (!alloc1) return STATUS_INVALID_PARAMETER;
-    BOOLEAN ovYuv = FALSE;
-    ULONG ovCanonFmt = 0u;
-    if (!QcdxMpoFormatInfo(alloc1->Info.format, TRUE, &ovYuv, &ovCanonFmt)) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    ULONG surfW1 = 0u, surfH1 = 0u, pitch1 = 0u, dataOff1 = 0u;
-    ULONG plane1Off = 0u, plane1Pitch = 0u, metaOff1 = 0u, metaPitch1 = 0u;
-    BOOLEAN tiled1 = FALSE, ubwc1 = FALSE;
-    if (!QcdxExtractOverlayLayout(a, alloc1, ovYuv, ovCanonFmt,
-                                  &surfW1, &surfH1, &pitch1, &dataOff1,
-                                  &plane1Off, &plane1Pitch, &metaOff1, &metaPitch1,
-                                  &tiled1, &ubwc1)) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    ULONGLONG segOff1 = (ULONGLONG)ovCtx->SegmentAddress.QuadPart;
-    if (segOff1 >= QCDX_SEGMENT_ADDRESS) segOff1 -= QCDX_SEGMENT_ADDRESS;
-    ULONGLONG ovSize = alloc1->AlignedSize ? alloc1->AlignedSize : alloc1->Info.allocationSize;
-    if (segOff1 > a->Memory.Segment.Size || ovSize > a->Memory.Segment.Size - segOff1) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    const DXGK_MULTIPLANE_OVERLAY_ATTRIBUTES3 *attr1 = &plane1->PlaneAttributes;
-    LONG srcW1 = attr1->SrcRect.right - attr1->SrcRect.left;
-    LONG srcH1 = attr1->SrcRect.bottom - attr1->SrcRect.top;
-    LONG dstW1 = attr1->DstRect.right - attr1->DstRect.left;
-    LONG dstH1 = attr1->DstRect.bottom - attr1->DstRect.top;
-    if (attr1->SrcRect.left < 0 || attr1->SrcRect.top < 0 ||
-        srcW1 <= 0 || srcH1 <= 0 ||
-        attr1->SrcRect.right > (LONG)surfW1 || attr1->SrcRect.bottom > (LONG)surfH1 ||
-        attr1->DstRect.left < 0 || attr1->DstRect.top < 0 ||
-        dstW1 <= 0 || dstH1 <= 0 ||
-        attr1->DstRect.right > (LONG)a->DisplayInfo.Width ||
-        attr1->DstRect.bottom > (LONG)a->DisplayInfo.Height) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    if (ovYuv) {
-        if ((attr1->SrcRect.left & 1) || (srcW1 & 1) || srcW1 < 2) {
-            return STATUS_INVALID_PARAMETER;
-        }
-        if (ovCanonFmt == 103u && ((attr1->SrcRect.top & 1) || (srcH1 & 1) || srcH1 < 2)) {
-            return STATUS_INVALID_PARAMETER;
-        }
-        LONG leftW = (LONG)(a->DisplayInfo.Width / 2u);
-        if (attr1->DstRect.left < leftW && attr1->DstRect.right > leftW) {
-            if ((leftW - attr1->DstRect.left) < 2 || (attr1->DstRect.right - leftW) < 2 || srcW1 < 4 ||
-                (LONGLONG)(leftW - attr1->DstRect.left) * srcW1 < (LONGLONG)dstW1 * 2LL ||
-                (LONGLONG)(attr1->DstRect.right - leftW) * srcW1 < (LONGLONG)dstW1 * 2LL) {
-                return STATUS_INVALID_PARAMETER;
+    if (stageCount == 0u) {
+        RtlCopyMemory(a->MpoLayers, next, sizeof(next));
+        for (ULONG li = 0u; li < QCDX_MAX_MPO_PLANES; li++) {
+            if (next[li].HasPresentId && next[li].PresentId != 0ULL) {
+                QcdxSetMpoPresentId(a, li, next[li].PresentId);
             }
         }
+        return STATUS_SUCCESS;
     }
 
-    ULONGLONG segPhys0 = a->Memory.Segment.Physical + segOff0;
-    ULONGLONG segPhys1 = a->Memory.Segment.Physical + segOff1;
+    /*
+     * Dynamic SSPP pair allocation across SM8750 DPU 12.0:
+     *   Pair 0 = VIG0+VIG1, Pair 1 = VIG2+VIG3 (YUV + scaling + 90/270 inline rotation)
+     *   Pair 2 = DMA0+DMA1, Pair 3 = DMA2+DMA3 (1:1 RGB, 0/180 rotation, linear + UBWC)
+     * Pass 1 reserves VIG pairs for all YUV/scaled/90-270 rotated stages.
+     * Pass 2 assigns remaining free pairs (0..maxPairs-1) to 1:1 RGB stages.
+     */
+    ULONG maxPairs = (maxPlanes >= 4u) ? 4u : 2u;
+    UCHAR stagePair[QCDX_MAX_MPO_PLANES];
+    BOOLEAN stageNeedsVig[QCDX_MAX_MPO_PLANES];
+    BOOLEAN pairUsed[4] = {FALSE, FALSE, FALSE, FALSE};
+    for (ULONG s = 0u; s < stageCount; s++) {
+        const QCDX_MPO_LAYER_STATE *st = &next[stageLayers[s]];
+        ULONG rot = st->Rotation ? st->Rotation : (ULONG)D3DDDI_ROTATION_IDENTITY;
+        stageNeedsVig[s] = st->IsYuv ||
+                           (st->SrcWidth != st->DstWidth) ||
+                           (st->SrcHeight != st->DstHeight) ||
+                           (rot == (ULONG)D3DDDI_ROTATION_90) ||
+                           (rot == (ULONG)D3DDDI_ROTATION_270);
+        stagePair[s] = 0xFFu;
+    }
+    for (ULONG s = 0u; s < stageCount; s++) {
+        if (!stageNeedsVig[s]) continue;
+        for (ULONG pair = 0u; pair < 2u; pair++) {
+            if (!pairUsed[pair]) {
+                pairUsed[pair] = TRUE;
+                stagePair[s] = (UCHAR)pair;
+                break;
+            }
+        }
+        if (stagePair[s] == 0xFFu) {
+            QcdxTraceRecord(a, 0xF2u, stageCount, s, 17u, STATUS_INVALID_PARAMETER);
+            return STATUS_INVALID_PARAMETER;
+        }
+    }
+    for (ULONG s = 0u; s < stageCount; s++) {
+        if (stagePair[s] != 0xFFu) continue;
+        for (ULONG pair = 0u; pair < maxPairs; pair++) {
+            if (!pairUsed[pair]) {
+                pairUsed[pair] = TRUE;
+                stagePair[s] = (UCHAR)pair;
+                break;
+            }
+        }
+        if (stagePair[s] == 0xFFu) {
+            QcdxTraceRecord(a, 0xF2u, stageCount, s, 18u, STATUS_INVALID_PARAMETER);
+            return STATUS_INVALID_PARAMETER;
+        }
+    }
 
+    const QCDX_MPO_LAYER_STATE *s0 = &next[stageLayers[0]];
     QCDX_DPU_FLIP flip;
     RtlZeroMemory(&flip, sizeof(flip));
-    flip.Physical = segPhys0 + dataOff0;
-    flip.MetaPhysical = segPhys0 + metaOff0;
-    flip.WddmAddress = (ULONGLONG)primary0->SegmentAddress.QuadPart;
-    flip.Pitch = pitch0;
-    flip.MetaPitch = metaPitch0;
-    flip.Format = alloc0 ? alloc0->Info.format : (ULONG)a->DisplayInfo.ColorFormat;
-    flip.TileUbwcFlags = alloc0 ? alloc0->Info.allocFlags : 0u;
-    flip.IsTiled = tiled0;
-    flip.IsUbwc = ubwc0;
+    flip.WddmAddress = s0->WddmAddress;
+    flip.StageCount = stageCount;
     flip.IsDirectFlip = TRUE;
-
-    flip.HasOverlay = TRUE;
-    flip.OverlayPhysical = segPhys1 + dataOff1;
-    flip.OverlayPlane1Physical = (plane1Pitch != 0u) ? (segPhys1 + plane1Off) : 0ULL;
-    flip.OverlayMetaPhysical = ubwc1 ? (segPhys1 + metaOff1) : 0ULL;
-    flip.OverlayPitch = pitch1;
-    flip.OverlayPlane1Pitch = plane1Pitch;
-    flip.OverlayMetaPitch = metaPitch1;
-    flip.OverlayFormat = ovCanonFmt;
-    flip.OverlaySrcX = (ULONG)attr1->SrcRect.left;
-    flip.OverlaySrcY = (ULONG)attr1->SrcRect.top;
-    flip.OverlaySrcWidth = (ULONG)(attr1->SrcRect.right - attr1->SrcRect.left);
-    flip.OverlaySrcHeight = (ULONG)(attr1->SrcRect.bottom - attr1->SrcRect.top);
-    flip.OverlaySurfaceWidth = surfW1;
-    flip.OverlaySurfaceHeight = surfH1;
-    flip.OverlayDstX = (ULONG)attr1->DstRect.left;
-    flip.OverlayDstY = (ULONG)attr1->DstRect.top;
-    flip.OverlayDstWidth = (ULONG)(attr1->DstRect.right - attr1->DstRect.left);
-    flip.OverlayDstHeight = (ULONG)(attr1->DstRect.bottom - attr1->DstRect.top);
-    flip.OverlayTileUbwcFlags = alloc1->Info.allocFlags;
-    flip.OverlayAlphaBlend = (attr1->Blend.Value & 1u) != 0u;
-    flip.OverlayIsTiled = tiled1;
-    flip.OverlayIsUbwc = ubwc1;
-    flip.HasPresentId0 = TRUE;
-    flip.PresentId0 = plane0->PresentId;
-    flip.HasPresentId1 = TRUE;
-    flip.PresentId1 = plane1->PresentId;
+    flip.FastSinglePlane = (stageCount == 1u && s0->FullScreenRgb &&
+                            (s0->Rotation == 0u || s0->Rotation == (ULONG)D3DDDI_ROTATION_IDENTITY));
+    for (ULONG li = 0u; li < QCDX_MAX_MPO_PLANES; li++) {
+        flip.HasPresentId[li] = next[li].HasPresentId;
+        flip.PresentId[li] = next[li].PresentId;
+    }
+    for (ULONG s = 0u; s < stageCount; s++) {
+        const QCDX_MPO_LAYER_STATE *src = &next[stageLayers[s]];
+        QCDX_DPU_STAGE_FLIP *dst = &flip.Stages[s];
+        dst->Physical = src->Physical;
+        dst->Plane1Physical = src->Plane1Physical;
+        dst->MetaPhysical = src->IsUbwc ? src->MetaPhysical : 0ULL;
+        dst->Meta1Physical = src->IsUbwc ? src->Meta1Physical : 0ULL;
+        dst->Pitch = src->Pitch;
+        dst->Plane1Pitch = src->Plane1Pitch;
+        dst->MetaPitch = src->MetaPitch;
+        dst->Meta1Pitch = src->IsUbwc ? src->Meta1Pitch : 0u;
+        dst->Format = src->Format;
+        dst->ColorSpace = src->ColorSpace;
+        dst->Rotation = src->Rotation ? src->Rotation : (ULONG)D3DDDI_ROTATION_IDENTITY;
+        dst->TileUbwcFlags = src->TileUbwcFlags;
+        dst->SrcX = src->SrcX;
+        dst->SrcY = src->SrcY;
+        dst->SrcWidth = src->SrcWidth;
+        dst->SrcHeight = src->SrcHeight;
+        dst->SurfaceWidth = src->SurfaceWidth;
+        dst->SurfaceHeight = src->SurfaceHeight;
+        dst->DstX = src->DstX;
+        dst->DstY = src->DstY;
+        dst->DstWidth = src->DstWidth;
+        dst->DstHeight = src->DstHeight;
+        dst->PipePair = flip.FastSinglePlane ? 0u : stagePair[s];
+        dst->FullScreenRgb = src->FullScreenRgb;
+        dst->AlphaBlend = (s > 0u) ? src->AlphaBlend : FALSE;
+        dst->IsTiled = src->IsTiled;
+        dst->IsUbwc = src->IsUbwc;
+    }
 
     InterlockedExchange64(&a->LastFlipTime, (LONG64)KeQueryInterruptTime());
     if (a->LtpoActive) {
@@ -3005,29 +3701,82 @@ static NTSTATUS APIENTRY OverlayAddress3(HANDLE adapter, DXGKARG_SETVIDPNSOURCEA
 
     NTSTATUS status = QcdxDpuQueue(a, &flip);
     if (!NT_SUCCESS(status)) {
+        ULONG topIdx = stageCount - 1u;
+        QcdxTraceRecord(a, 0xF2u,
+                        ((flip.Stages[0].Format & 0xFFFFu) << 16) | (flip.Stages[topIdx].Format & 0xFFFFu),
+                        ((stageCount & 0xFu) << 12) |
+                        ((flip.FastSinglePlane ? 0u : 1u) << 0) |
+                        ((stageCount > 1u ? 2u : 0u)) |
+                        (flip.Stages[0].IsUbwc ? 4u : 0u) | (flip.Stages[topIdx].IsUbwc ? 8u : 0u),
+                        16u, status);
         return status;
     }
 
+    RtlCopyMemory(a->MpoLayers, next, sizeof(next));
     a->ScanoutSegment = 1u;
-    a->ScanoutOffset = segOff0 + dataOff0;
-    a->ScanoutBytes = bytes0;
-    a->ScanoutCpu = tiled0 ? NULL : (a->Memory.Segment.Cpu + (SIZE_T)(segOff0 + dataOff0));
-    a->ScanoutPitch = pitch0;
+    a->ScanoutOffset = s0->SegOffset;
+    a->ScanoutBytes = s0->Bytes;
+    a->ScanoutCpu = (s0->IsTiled || !s0->FullScreenRgb) ? NULL : (a->Memory.Segment.Cpu + (SIZE_T)s0->SegOffset);
+    a->ScanoutPitch = s0->Pitch;
     if (!a->ScanoutAddress) {
-        a->ScanoutAddress = (ULONGLONG)primary0->SegmentAddress.QuadPart;
+        a->ScanoutAddress = s0->WddmAddress;
+    }
+    for (ULONG li = 0u; li < QCDX_MAX_MPO_PLANES; li++) {
+        if (next[li].HasPresentId && next[li].PresentId != 0ULL &&
+            !InterlockedCompareExchange(&a->MpoPlaneActive[li], 0, 0)) {
+            QcdxSetMpoPresentId(a, li, next[li].PresentId);
+        }
+    }
+    if (InterlockedCompareExchange(&a->MpoTraceBudget, 0, 0) > 0 &&
+        InterlockedDecrement(&a->MpoTraceBudget) >= 0) {
+        QcdxTraceRecord(a, 0xF3u,
+                        0x80000000u |
+                        ((p->PlaneCount & 0xFu) << 24) |
+                        ((seenLayers & 0xFu) << 20) |
+                        ((enabledMask & 0xFu) << 16) |
+                        ((flip.FastSinglePlane ? 1u : 0u) << 12) |
+                        ((stageCount & 0xFu) << 8) |
+                        ((ULONG)InterlockedCompareExchange(&a->VsyncTypeMask, 0, 0) & 0xFFu),
+                        (ULONG)(next[0].PresentId & 0xFFFFFFFFULL),
+                        (ULONG)(next[1].PresentId & 0xFFFFFFFFULL),
+                        (NTSTATUS)((((ULONG)ReadAcquire64(&a->MpoPresentId[0]) & 0xFFFFu) << 16) |
+                                   ((ULONG)InterlockedCompareExchange(&a->VsyncNotifyCount, 0, 0) & 0xFFFFu)));
     }
     InterlockedIncrement64(&a->DirectFlipCount);
-    InterlockedIncrement64(&a->MpoFlipCount);
+    if (stageCount > 1u || !flip.FastSinglePlane) {
+        LONG64 mpoN = InterlockedIncrement64(&a->MpoFlipCount);
+        if (mpoN == 1 || (mpoN % 500) == 0) {
+            ULONG topIdx = stageCount - 1u;
+            QcdxTraceRecord(a, 0xFFu,
+                            ((flip.Stages[0].Format & 0xFFFFu) << 16) | (flip.Stages[topIdx].Format & 0xFFFFu),
+                            ((flip.Stages[0].ColorSpace & 0xFFFFu) << 16) | (flip.Stages[topIdx].ColorSpace & 0xFFFFu),
+                            ((stageCount & 0xFu) << 8) |
+                            ((flip.FastSinglePlane ? 0u : 1u) << 0) |
+                            ((stageCount > 1u ? 2u : 0u)) |
+                            (flip.Stages[0].IsUbwc ? 4u : 0u) | (flip.Stages[topIdx].IsUbwc ? 8u : 0u) |
+                            (flip.Stages[topIdx].AlphaBlend ? 16u : 0u),
+                            (NTSTATUS)(uint32_t)mpoN);
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY PostMultiPlaneOverlayPresent(HANDLE adapter, const DXGKARG_POSTMULTIPLANEOVERLAYPRESENT *p) {
+    UNREFERENCED_PARAMETER(adapter);
+    if (!p) return STATUS_INVALID_PARAMETER;
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS APIENTRY OverlayCaps(HANDLE adapter, DXGKARG_GETMULTIPLANEOVERLAYCAPS *p) {
     QCDX_ADAPTER *a = adapter;
     if (!p || p->VidPnSourceId) return STATUS_INVALID_PARAMETER;
-    if (a && a->DisplayActive && a->EnableDirectFlipMpo >= 2u && QcdxDpuEnabled(a)) {
-        p->MaxPlanes = 2u;
-        p->MaxRGBPlanes = 2u;
-        p->MaxYUVPlanes = 1u;
+    if (a) InterlockedIncrement(&a->OverlayCapsCalls);
+    ULONG maxPlanes = (a && a->DisplayActive && a->EnableDirectFlipMpo >= 2u && QcdxDpuEnabled(a))
+                      ? QcdxDpuMaxMpoPlanes(a) : 1u;
+    if (maxPlanes >= 2u) {
+        p->MaxPlanes = maxPlanes;
+        p->MaxRGBPlanes = maxPlanes;
+        p->MaxYUVPlanes = 2u;
         p->OverlayCaps.Value = 0u;
         p->OverlayCaps.Rotation = 1u;
         p->OverlayCaps.RotationWithoutIndependentFlip = 1u;
@@ -3078,14 +3827,19 @@ static NTSTATUS APIENTRY OverlaySupport2(HANDLE adapter, DXGKARG_CHECKMULTIPLANE
 static NTSTATUS APIENTRY OverlaySupport3(HANDLE adapter, DXGKARG_CHECKMULTIPLANEOVERLAYSUPPORT3 *p) {
     QCDX_ADAPTER *a = adapter;
     if (!a || !p) return STATUS_INVALID_PARAMETER;
+    InterlockedIncrement(&a->OverlaySupport3Calls);
     p->Supported = FALSE;
     p->ReturnInfo.Value = 0;
-    if (!a->DisplayActive || p->PostCompositionCount) return STATUS_SUCCESS;
+    if (!a->DisplayActive || p->PostCompositionCount) {
+        a->LastMpoRejectInfo = 0xE0010000u | (p->PostCompositionCount & 0xFFFFu);
+        return STATUS_SUCCESS;
+    }
     if (!p->PlaneCount) {
         p->Supported = TRUE;
         return STATUS_SUCCESS;
     }
-    if (a->EnableDirectFlipMpo < 2u || !QcdxDpuEnabled(a)) {
+    ULONG maxPlanes = QcdxDpuMaxMpoPlanes(a);
+    if (a->EnableDirectFlipMpo < 2u || maxPlanes < 2u) {
         if (p->PlaneCount > 1u || !p->ppPlanes || !p->ppPlanes[0]) return STATUS_SUCCESS;
         const DXGK_MULTIPLANE_OVERLAY_PLANE_WITH_SOURCE2 *plane = p->ppPlanes[0];
         if (plane->VidPnSourceId || plane->LayerIndex) return STATUS_SUCCESS;
@@ -3122,124 +3876,188 @@ static NTSTATUS APIENTRY OverlaySupport3(HANDLE adapter, DXGKARG_CHECKMULTIPLANE
         return STATUS_SUCCESS;
     }
 
-    if (p->PlaneCount > 2u || !p->ppPlanes) return STATUS_SUCCESS;
+    if (p->PlaneCount > maxPlanes || !p->ppPlanes) {
+        a->LastMpoRejectInfo = 0xE0050000u | (p->PlaneCount & 0xFFFFu);
+        return STATUS_SUCCESS;
+    }
     LONG dispW = (LONG)a->DisplayInfo.Width;
     LONG dispH = (LONG)a->DisplayInfo.Height;
-    LONG leftW = dispW / 2;
 
+    /* Find highest LayerIndex (bottommost stage) and validate cross-plane color space */
+    UINT maxLayerIdx = 0u;
+    BOOLEAN anyHdrPlane = a->HdrActive;
+    BOOLEAN allHdrCompatible = TRUE;
+    for (UINT idx = 0u; idx < p->PlaneCount; idx++) {
+        const DXGK_MULTIPLANE_OVERLAY_PLANE_WITH_SOURCE2 *plane = p->ppPlanes[idx];
+        if (!plane) return STATUS_SUCCESS;
+        if (plane->LayerIndex > maxLayerIdx) maxLayerIdx = plane->LayerIndex;
+        D3DDDI_COLOR_SPACE_TYPE cs = plane->PlaneAttributes.ColorSpaceType;
+        if (QcdxIsHlgColorSpace(cs)) {
+            a->LastMpoRejectInfo = 0xE0020000u | ((ULONG)cs & 0xFFFFu);
+            return STATUS_SUCCESS;
+        }
+        BOOLEAN isPq = QcdxIsPqColorSpace(cs);
+        BOOLEAN isScRgb = QcdxIsScRgbColorSpace(cs);
+        if (QcdxIsHdrColorSpace(cs)) anyHdrPlane = TRUE;
+        if (isScRgb) {
+            /* SM8750 SSPP_FP16 (+0x200) converts linear scRGB FP16 -> BT.2020 PQ per pipe
+             * (with FP16_UNMULT + LM Coverage blend for premultiplied overlays). */
+            const QCDX_ALLOCATION *pa = plane->hAllocation;
+            BOOLEAN isFp16Alloc = (!pa || pa->Info.format == 10u || pa->Info.format == D3DDDIFMT_A16B16G16R16F);
+            if (!a->EnableHdrFp16 || !isFp16Alloc) {
+                if (p->PlaneCount >= 2u) {
+                    a->LastMpoRejectInfo = 0xE0030000u | ((ULONG)cs & 0xFFFFu);
+                    return STATUS_SUCCESS;
+                }
+                allHdrCompatible = FALSE;
+            }
+        } else if (!isPq) {
+            allHdrCompatible = FALSE;
+        }
+    }
+    if (p->PlaneCount >= 2u && anyHdrPlane && (!a->EnableHdr10 || !allHdrCompatible)) {
+        a->LastMpoRejectInfo = 0xE0040000u | ((ULONG)p->ppPlanes[0]->PlaneAttributes.ColorSpaceType & 0xFFu) |
+                               (((ULONG)p->ppPlanes[1]->PlaneAttributes.ColorSpaceType & 0xFFu) << 8);
+        return STATUS_SUCCESS;
+    }
+
+    UINT seenLayers = 0u;
+    UINT vigNeeded = 0u;
     for (UINT idx = 0; idx < p->PlaneCount; idx++) {
         const DXGK_MULTIPLANE_OVERLAY_PLANE_WITH_SOURCE2 *plane = p->ppPlanes[idx];
-        if (!plane || plane->VidPnSourceId || plane->LayerIndex != idx) return STATUS_SUCCESS;
+        if (!plane || plane->VidPnSourceId || plane->LayerIndex >= maxPlanes ||
+            (seenLayers & (1u << plane->LayerIndex)) != 0u) {
+            a->LastMpoRejectInfo = 0xE0050000u |
+                                   (plane ? (((plane->VidPnSourceId & 0xFu) << 12) |
+                                             ((plane->LayerIndex & 0xFu) << 8)) : 0xFF00u) |
+                                   (idx & 0xFFu);
+            return STATUS_SUCCESS;
+        }
+        seenLayers |= (1u << plane->LayerIndex);
         const DXGK_MULTIPLANE_OVERLAY_ATTRIBUTES3 *attr = &plane->PlaneAttributes;
-        if ((attr->Flags.Value & 0x3u) != 0u) return STATUS_SUCCESS;
+        if ((attr->Flags.Value & 0x3u) != 0u) {
+            a->LastMpoRejectInfo = 0xE0060000u | ((plane->LayerIndex & 0xFu) << 8) | (attr->Flags.Value & 0xFFu);
+            return STATUS_SUCCESS;
+        }
+        if (QcdxIsHlgColorSpace(attr->ColorSpaceType)) {
+            a->LastMpoRejectInfo = 0xE0070000u | ((ULONG)attr->ColorSpaceType & 0xFFFFu);
+            return STATUS_SUCCESS;
+        }
+        if (attr->Blend.Value & ~1u) {
+            a->LastMpoRejectInfo = 0xE0210000u | ((plane->LayerIndex & 0xFu) << 8) | (attr->Blend.Value & 0xFFu);
+            return STATUS_SUCCESS;
+        }
+
+        /*
+         * WDDM MPO3 Z-order:
+         *   - Multi-plane (2..4): highest LayerIndex is BOTTOM (LM STAGE_0, must be opaque);
+         *     all higher stages support premultiplied AlphaBlend.
+         *   - Single-plane probe: DWM may probe top UI plane with AlphaBlend=1.
+         */
+        BOOLEAN isBottomOfStack = (p->PlaneCount >= 2u && plane->LayerIndex == maxLayerIdx);
+        if (isBottomOfStack && (attr->Blend.Value & 0x1u) != 0u) {
+            a->LastMpoRejectInfo = 0xE0180000u | (attr->Blend.Value & 0xFFFFu);
+            return STATUS_SUCCESS;
+        }
 
         const QCDX_ALLOCATION *alloc = plane->hAllocation;
-        if (idx == 0u) {
-            if (attr->Blend.Value & 0x1u) return STATUS_SUCCESS;
-            if (attr->Rotation < D3DDDI_ROTATION_IDENTITY || attr->Rotation > D3DDDI_ROTATION_270) {
+        BOOLEAN isYuv = FALSE;
+        ULONG canonFmt = 0u;
+        if (alloc) {
+            ULONG effSeg = alloc->Resident.SegmentId ? alloc->Resident.SegmentId : alloc->SegmentId;
+            if (effSeg != 1u) {
+                a->LastMpoRejectInfo = (plane->LayerIndex == 0u ? 0xE0090000u : 0xE0220000u) |
+                                       (effSeg & 0xFFFFu);
                 return STATUS_SUCCESS;
             }
+            if (!QcdxMpoFormatInfo(a, alloc->Info.format, TRUE, &isYuv, &canonFmt)) {
+                a->LastMpoRejectInfo = (plane->LayerIndex == 0u ? 0xE00A0000u : 0xE0230000u) |
+                                       (alloc->Info.format & 0xFFFFu);
+                return STATUS_SUCCESS;
+            }
+        }
+
+        BOOLEAN fullScreenRgb = !isYuv &&
+                                (attr->Rotation == 0 || attr->Rotation == D3DDDI_ROTATION_IDENTITY) &&
+                                (!alloc || (alloc->Info.subresources[0].width == a->DisplayInfo.Width &&
+                                            alloc->Info.subresources[0].height == a->DisplayInfo.Height)) &&
+                                attr->SrcRect.left == 0 && attr->SrcRect.top == 0 &&
+                                attr->SrcRect.right == dispW && attr->SrcRect.bottom == dispH &&
+                                attr->DstRect.left == 0 && attr->DstRect.top == 0 &&
+                                attr->DstRect.right == dispW && attr->DstRect.bottom == dispH &&
+                                attr->ClipRect.left <= 0 && attr->ClipRect.top <= 0 &&
+                                attr->ClipRect.right >= dispW && attr->ClipRect.bottom >= dispH;
+        if (fullScreenRgb) {
             if (alloc) {
-                if (alloc->SegmentId != 1u) return STATUS_SUCCESS;
-                if (alloc->Info.subresources[0].width != a->DisplayInfo.Width ||
-                    alloc->Info.subresources[0].height != a->DisplayInfo.Height) {
-                    return STATUS_SUCCESS;
-                }
-                BOOLEAN isYuv = FALSE;
-                ULONG canonFmt = 0u;
-                if (!QcdxMpoFormatInfo(alloc->Info.format, FALSE, &isYuv, &canonFmt)) {
-                    return STATUS_SUCCESS;
-                }
                 ULONG pitch = 0u, dataOff = 0u, metaOff = 0u, metaPitch = 0u;
                 BOOLEAN tiled = FALSE, ubwc = FALSE;
                 if (!QcdxExtractRgbLayout(a, alloc, a->DisplayInfo.Width, a->DisplayInfo.Height,
                                           &pitch, &dataOff, &metaOff, &metaPitch, &tiled, &ubwc)) {
+                    a->LastMpoRejectInfo = 0xE00C0000u | (alloc->Info.format & 0xFFFFu);
                     return STATUS_SUCCESS;
                 }
-            }
-            if (attr->SrcRect.left != 0 || attr->SrcRect.top != 0 ||
-                attr->SrcRect.right != dispW || attr->SrcRect.bottom != dispH ||
-                attr->DstRect.left != 0 || attr->DstRect.top != 0 ||
-                attr->DstRect.right != dispW || attr->DstRect.bottom != dispH ||
-                attr->ClipRect.left > 0 || attr->ClipRect.top > 0 ||
-                attr->ClipRect.right < dispW || attr->ClipRect.bottom < dispH) {
-                return STATUS_SUCCESS;
             }
             continue;
         }
 
-        /* Plane 1 (Hardware overlay on ViG2/ViG3): let DWM composite mixed SDR+HDR planes */
-        if (a->HdrActive) return STATUS_SUCCESS;
-        if (attr->ColorSpaceType == D3DDDI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
-            attr->ColorSpaceType == D3DDDI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020 ||
-            attr->ColorSpaceType == D3DDDI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020 ||
-            attr->ColorSpaceType == D3DDDI_COLOR_SPACE_YCBCR_STUDIO_G2084_TOPLEFT_P2020 ||
-            attr->ColorSpaceType == D3DDDI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020 ||
-            attr->ColorSpaceType == D3DDDI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020) {
+        /* Custom-rect / scaled / rotated / YUV plane */
+        if (attr->Rotation < D3DDDI_ROTATION_IDENTITY || attr->Rotation > D3DDDI_ROTATION_270) {
+            a->LastMpoRejectInfo = (plane->LayerIndex == 0u ? 0xE0100000u : 0xE0200000u) |
+                                   ((ULONG)attr->Rotation & 0xFFu);
             return STATUS_SUCCESS;
         }
-        if (p->ppPlanes[0] &&
-            p->ppPlanes[0]->PlaneAttributes.ColorSpaceType == D3DDDI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
+        if (!alloc) {
+            a->LastMpoRejectInfo = (plane->LayerIndex == 0u ? 0xE00D0000u : 0xE022FFFFu);
             return STATUS_SUCCESS;
         }
-        if (attr->Rotation != D3DDDI_ROTATION_IDENTITY) return STATUS_SUCCESS;
-        if (attr->Blend.Value & ~1u) return STATUS_SUCCESS;
-        if (!alloc || alloc->SegmentId != 1u) return STATUS_SUCCESS;
-
-        BOOLEAN isYuv = FALSE;
-        ULONG canonFmt = 0u;
-        if (!QcdxMpoFormatInfo(alloc->Info.format, TRUE, &isYuv, &canonFmt)) {
-            return STATUS_SUCCESS;
-        }
-
         ULONG surfW = 0u, surfH = 0u, pitch = 0u, dataOff = 0u;
         ULONG plane1Off = 0u, plane1Pitch = 0u, metaOff = 0u, metaPitch = 0u;
+        ULONG meta1Off = 0u, meta1Pitch = 0u;
         BOOLEAN tiled = FALSE, ubwc = FALSE;
         if (!QcdxExtractOverlayLayout(a, alloc, isYuv, canonFmt,
                                       &surfW, &surfH, &pitch, &dataOff,
                                       &plane1Off, &plane1Pitch, &metaOff, &metaPitch,
-                                      &tiled, &ubwc)) {
-            return STATUS_SUCCESS;
-        }
-
-        LONG srcW = attr->SrcRect.right - attr->SrcRect.left;
-        LONG srcH = attr->SrcRect.bottom - attr->SrcRect.top;
-        LONG dstW = attr->DstRect.right - attr->DstRect.left;
-        LONG dstH = attr->DstRect.bottom - attr->DstRect.top;
-        if (attr->SrcRect.left < 0 || attr->SrcRect.top < 0 || srcW <= 0 || srcH <= 0 ||
-            attr->SrcRect.right > (LONG)surfW || attr->SrcRect.bottom > (LONG)surfH) {
-            return STATUS_SUCCESS;
-        }
-        if (attr->DstRect.left < 0 || attr->DstRect.top < 0 || dstW <= 0 || dstH <= 0 ||
-            attr->DstRect.right > dispW || attr->DstRect.bottom > dispH) {
-            return STATUS_SUCCESS;
-        }
-        if (attr->ClipRect.left > attr->DstRect.left || attr->ClipRect.top > attr->DstRect.top ||
-            attr->ClipRect.right < attr->DstRect.right || attr->ClipRect.bottom < attr->DstRect.bottom) {
-            return STATUS_SUCCESS;
-        }
-        if (isYuv) {
-            if ((attr->SrcRect.left & 1) || (srcW & 1) || srcW < 2) return STATUS_SUCCESS;
-            if (canonFmt == 103u && ((attr->SrcRect.top & 1) || (srcH & 1) || srcH < 2)) {
-                return STATUS_SUCCESS;
+                                      &meta1Off, &meta1Pitch, &tiled, &ubwc)) {
+            a->LastMpoRejectInfo = (plane->LayerIndex == 0u ? 0xE0110000u : 0xE0240000u) |
+                                   (alloc->Info.format & 0xFFFFu);
+            if (isYuv) {
+                const qct_subresource_info_t *srDbg = &alloc->Info.subresources[0];
+                QcdxTraceRecord(a, 0xF2u,
+                                ((srDbg->ubwcFlagPitch & 0xFFFFu) << 16) | (srDbg->planarPitch1 & 0xFFFFu),
+                                srDbg->pitchBytes,
+                                srDbg->planarOffset1,
+                                (NTSTATUS)alloc->Info.allocFlags);
             }
-        }
-        if ((LONGLONG)srcW > (LONGLONG)dstW * 4LL || (LONGLONG)dstW > (LONGLONG)srcW * 8LL ||
-            (LONGLONG)srcH > (LONGLONG)dstH * 4LL || (LONGLONG)dstH > (LONGLONG)srcH * 8LL) {
             return STATUS_SUCCESS;
         }
-        if (attr->DstRect.left < leftW && attr->DstRect.right > leftW) {
-            if ((leftW - attr->DstRect.left) < 2 || (attr->DstRect.right - leftW) < 2 || srcW < 4) {
-                return STATUS_SUCCESS;
-            }
-            if (isYuv &&
-                ((LONGLONG)(leftW - attr->DstRect.left) * srcW < (LONGLONG)dstW * 2LL ||
-                 (LONGLONG)(attr->DstRect.right - leftW) * srcW < (LONGLONG)dstW * 2LL)) {
-                return STATUS_SUCCESS;
-            }
+        RECT effSrc, effDst;
+        BOOLEAN is420 = (canonFmt == 103u || canonFmt == 104u);
+        if (!QcdxClipMpoRects(&attr->SrcRect, &attr->DstRect, &attr->ClipRect,
+                              surfW, surfH, dispW, dispH, isYuv, is420,
+                              (ULONG)attr->Rotation, ubwc,
+                              &effSrc, &effDst)) {
+            a->LastMpoRejectInfo = (plane->LayerIndex == 0u ? 0xE0120000u : 0xE0250000u) |
+                                   (((ULONG)attr->Rotation & 0xFu) << 12) |
+                                   ((ubwc ? 1u : 0u) << 11) |
+                                   (canonFmt & 0x7FFu);
+            return STATUS_SUCCESS;
+        }
+        BOOLEAN needsVig = isYuv ||
+                           ((effSrc.right - effSrc.left) != (effDst.right - effDst.left)) ||
+                           ((effSrc.bottom - effSrc.top) != (effDst.bottom - effDst.top)) ||
+                           (attr->Rotation == D3DDDI_ROTATION_90) ||
+                           (attr->Rotation == D3DDDI_ROTATION_270);
+        if (needsVig) {
+            vigNeeded++;
         }
     }
 
+    if (vigNeeded > 2u) {
+        a->LastMpoRejectInfo = 0xE0260000u | ((vigNeeded & 0xFFu) << 8) | (p->PlaneCount & 0xFFu);
+        return STATUS_SUCCESS;
+    }
+
+    InterlockedIncrement(&a->OverlaySupport3Ok);
     p->Supported = TRUE;
     return STATUS_SUCCESS;
 }
@@ -3252,13 +4070,38 @@ static NTSTATUS APIENTRY SetVidPnSourceVisibility(HANDLE adapter, const DXGKARG_
 }
 
 static NTSTATUS APIENTRY UpdateActiveVidPnPresentPath(HANDLE adapter, const DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH *p) {
-    UNREFERENCED_PARAMETER(adapter);
+    QCDX_ADAPTER *a = adapter;
     if (!p || p->VidPnPresentPathInfo.VidPnSourceId || p->VidPnPresentPathInfo.VidPnTargetId) {
         return STATUS_INVALID_PARAMETER;
     }
-    if (!QcdxRotationSupported(p->VidPnPresentPathInfo.ContentTransformation.Rotation) ||
-        p->VidPnPresentPathInfo.ContentTransformation.Scaling != D3DKMDT_VPPS_IDENTITY) {
-        return STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
+    ULONG rawRot = (ULONG)p->VidPnPresentPathInfo.ContentTransformation.Rotation;
+    ULONG scaling = (ULONG)p->VidPnPresentPathInfo.ContentTransformation.Scaling;
+    ULONG newRot = QcdxNormalizeRotation(p->VidPnPresentPathInfo.ContentTransformation.Rotation);
+    if (!newRot) {
+        /* Allow non-rotation path updates (e.g. gamma/copy-protection where Rotation is 0/UNPINNED/NOTSPECIFIED) */
+        if (a) {
+            a->LastRotCallInfo = (0x31u << 24) | ((scaling & 0xFFu) << 16) | ((rawRot & 0xFFu) << 8) | (a->VidPnRotation & 0xFFu);
+            a->RotCallCount++;
+            QcdxTraceRecord(a, 0xE8u, 0x31000u | (scaling & 0xFFFFu),
+                            (rawRot << 16), a->VidPnRotation, STATUS_SUCCESS);
+        }
+        return (rawRot == 0u ||
+                p->VidPnPresentPathInfo.ContentTransformation.Rotation == D3DKMDT_VPPR_UNPINNED ||
+                p->VidPnPresentPathInfo.ContentTransformation.Rotation == D3DKMDT_VPPR_NOTSPECIFIED)
+               ? STATUS_SUCCESS : STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
+    }
+    if (a) {
+        ULONG prevRot = a->VidPnRotation;
+        a->VidPnRotation = newRot;
+        a->LastRotCallInfo = (0x30u << 24) | ((scaling & 0xFFu) << 16) | ((rawRot & 0xFFu) << 8) | (newRot & 0xFFu);
+        a->RotCallCount++;
+        QcdxTraceRecord(a, 0xE8u, 0x30000u | (scaling & 0xFFFFu),
+                        (rawRot << 16) | (newRot & 0xFFFFu), prevRot, STATUS_SUCCESS);
+        if (prevRot != newRot) {
+            if (a->EnableHwCursor != 0u) {
+                QcdxDpuRefreshCursorColor(a);
+            }
+        }
     }
     return STATUS_SUCCESS;
 }
@@ -3308,15 +4151,38 @@ static NTSTATUS APIENTRY SetPalette(HANDLE adapter, const DXGKARG_SETPALETTE *p)
 }
 
 static NTSTATUS APIENTRY SetPointerPosition(HANDLE adapter, const DXGKARG_SETPOINTERPOSITION *p) {
-    UNREFERENCED_PARAMETER(adapter);
-    if (!p || p->VidPnSourceId) return STATUS_INVALID_PARAMETER;
-    return p->Flags.Visible ? STATUS_NOT_SUPPORTED : STATUS_SUCCESS;
+    QCDX_ADAPTER *a = adapter;
+    if (!a || !p || p->VidPnSourceId) return STATUS_INVALID_PARAMETER;
+    if (!a->DisplayActive || !a->EnableHwCursor || !QcdxDpuEnabled(a)) {
+        return p->Flags.Visible ? STATUS_NOT_SUPPORTED : STATUS_SUCCESS;
+    }
+    if (p->Flags.Visible) {
+        ULONGLONG now = KeQueryInterruptTime();
+        InterlockedExchange64(&a->LastFlipTime, (LONG64)now);
+        if (a->LtpoActive) {
+            InterlockedExchange(&a->LtpoWakePending, 1);
+            QcdxWakeDisplay(a);
+        }
+    }
+    return QcdxDpuSetCursorPosition(a, p->X, p->Y, p->Flags.Visible ? TRUE : FALSE);
 }
 
 static NTSTATUS APIENTRY SetPointerShape(HANDLE adapter, const DXGKARG_SETPOINTERSHAPE *p) {
-    UNREFERENCED_PARAMETER(adapter);
-    UNREFERENCED_PARAMETER(p);
-    return STATUS_NOT_SUPPORTED;
+    QCDX_ADAPTER *a = adapter;
+    if (!a || !p || p->VidPnSourceId) return STATUS_INVALID_PARAMETER;
+    if (!a->DisplayActive || !a->EnableHwCursor || !QcdxDpuEnabled(a)) {
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (!p->Flags.Color || p->Flags.Monochrome || p->Flags.MaskedColor) {
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (!p->pPixels || !p->Width || !p->Height ||
+        p->Width > 128u || p->Height > 128u || p->Pitch < p->Width * 4u) {
+        return STATUS_NOT_SUPPORTED;
+    }
+    InterlockedExchange(&a->RotSyncPending, 1);
+    QcdxWakeDisplay(a);
+    return QcdxDpuSetCursorShape(a, p->Width, p->Height, p->Pitch, (const UCHAR *)p->pPixels);
 }
 
 static NTSTATUS APIENTRY GetScanLine(HANDLE adapter, DXGKARG_GETSCANLINE *p) {
@@ -3556,6 +4422,7 @@ VOID QcdxDisplayRegisterDdi(DRIVER_INITIALIZATION_DATA *d) {
     d->DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay = OverlayAddress;
     d->DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay2 = OverlayAddress2;
     d->DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3 = OverlayAddress3;
+    d->DxgkDdiPostMultiPlaneOverlayPresent = PostMultiPlaneOverlayPresent;
     d->DxgkDdiGetMultiPlaneOverlayCaps = OverlayCaps;
     d->DxgkDdiGetPostCompositionCaps = GetPostCompositionCaps;
     d->DxgkDdiCheckMultiPlaneOverlaySupport = OverlaySupport;

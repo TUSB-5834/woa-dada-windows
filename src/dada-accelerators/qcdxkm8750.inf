@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=Display
 ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=12/12/2026,32.0.8750.165
+DriverVer=12/13/2026,32.0.8750.195
 CatalogFile=qcdxkm8750.cat
 PnpLockdown=1
 
@@ -83,8 +83,8 @@ HKR,Parameters,EnableDirectSubmit,0x00010003,1
 ; 1 = Enable WDDM 3.2 Hardware-Accelerated GPU Scheduling (HAGS / HwQueue) on Node 0 (set 0 to fall back to SWS).
 HKR,Parameters,EnableWddm32HwSched,0x00010003,1
 ; Phase 2-4 M3 feature gates (all default 0 for .97 baseline parity; enable individually for live testing).
-; EnableDirectFlipMpo: 0=off (.97 1-plane), 1=DirectFlip, 2=DirectFlip + 2-plane hardware MPO
-HKR,Parameters,EnableDirectFlipMpo,0x00010003,0
+; EnableDirectFlipMpo: 0=off (.97 1-plane), 1=DirectFlip, 2=DirectFlip + 4-plane YUV/RGB/HDR hardware MPO (VIG0..3 + DMA0..3 + inline rot)
+HKR,Parameters,EnableDirectFlipMpo,0x00010003,2
 ; EnableMultiNode: 0=2 nodes (3D + Paging), 1=4 nodes (3D + Paging + Compute + Video Processing)
 HKR,Parameters,EnableMultiNode,0x00010003,0
 ; EnableNativeGpuFence: 0=off (ALWAYS_OFF), 1=WDDM 3.2 NativeGpuFence enabled
@@ -95,6 +95,10 @@ HKR,Parameters,EnableGgpmCounters,0x00010003,0
 HKR,Parameters,EnableLtpoVrr,0x00010003,0
 ; EnableIrisVpu: 0=off, 1=Stage 1 PAS 9 + HFI Gen2 bring-up, 2=full 8-node VPU35 decode/encode
 HKR,Parameters,EnableIrisVpu,0x00010003,0
+; EnableHwCursor: 1=DPU DMA4/DMA5 + LM Stage 6 hardware mouse cursor (up to 128x128 ARGB + HDR10 PQ + smooth rotation)
+HKR,Parameters,EnableHwCursor,0x00010003,1
+; EnableHdrFp16: 0=ARGB10 HDR10 only, 1=SM8750 SSPP_FP16 scRGB direct scanout + HDR multi-plane MPO, 2=one-shot test
+HKR,Parameters,EnableHdrFp16,0x00010003,1
 
 [DestinationDirs]
 DriverFiles=13

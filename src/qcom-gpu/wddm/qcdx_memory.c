@@ -368,6 +368,9 @@ NTSTATUS QcdxMemoryStart(QCDX_ADAPTER *a) {
     PHYSICAL_ADDRESS low = {0}, high, skip = {0};
     static const ULONG trySizes[] = {
         QCDX_SEGMENT_BYTES,
+        224u * 1024u * 1024u,
+        208u * 1024u * 1024u,
+        128u * 1024u * 1024u,
         96u * 1024u * 1024u,
         64u * 1024u * 1024u
     };
@@ -895,16 +898,24 @@ NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION 
 
         /*
          * Official Qualcomm UMDs (qcdx11arm64xum / qcdx12arm64xum / qcvkarm64xum) mark
-         * Primary scanout allocations exclusively with allocFlags bit 0 (0x1).
+         * Primary scanout allocations with allocFlags bit 0 (0x1) and Overlay planes
+         * with bit 1 (0x2). Place both in Segment 1 (DirectFlip=1) when MPO is enabled.
          * Bits 17/18/20/21 are NOT Primary — qcdx11arm64xum uses them for video encoder
          * internal buffers (allocFlags 0x020288 / 0x040288 / 0x100288 / 0x200288).
          */
-        BOOLEAN isPrimary = a->DisplayActive && ((req.allocFlags & 1u) != 0u);
+        ULONG scanoutMask = (a->EnableDirectFlipMpo >= 2u) ? 3u : 1u;
+        BOOLEAN isVideoFlags = ((req.allocFlags & (0x0Cu | (1u << 17) | (1u << 18) | (1u << 20) | (1u << 21))) != 0u);
+        BOOLEAN isPrimary = a->DisplayActive && ((req.allocFlags & scanoutMask) != 0u);
         if (isPrimary && alignedSize > a->Memory.Segment.Size) {
             isPrimary = FALSE;
         }
+        /* Keep >16 MiB video decode/encode pools (e.g. 8K NV12 ~49 MiB/frame) in Segment 2
+         * so a 16-24 frame DPB never exhausts 256 MiB Segment 1 or evicts DWM primaries. */
+        if (isPrimary && isVideoFlags && alignedSize > (16u * 1024u * 1024u)) {
+            isPrimary = FALSE;
+        }
 
-        BOOLEAN isGpuVaAlloc = ((req.allocFlags & 1u) == 0u &&
+        BOOLEAN isGpuVaAlloc = (!isPrimary &&
                                 (req.cpuMemFlags & QCT_CPUMEM_FLAG_GPUVA_RESIDENT) != 0u);
 
         QCDX_ALLOCATION *allocation = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*allocation), QCDX_TAG);
@@ -920,12 +931,12 @@ NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION 
         allocation->OutCpuMemFlags = isGpuVaAlloc ? QCT_CPUMEM_FLAG_GPUVA_RESIDENT : 0u;
 
         /*
-         * Track both Video Decode (allocFlags bit 2 = 0x4) and Video Encode
-         * (allocFlags bit 3 = 0x8, plus encoder internal buffer bits 17/18/20/21)
-         * so QcdxCreateAllocation assigns a non-zero VideoVa into sharedPrivateHandle (+0x28).
+         * Track Video Decode (allocFlags bit 2 = 0x4) and Video Encode (bit 3 = 0x8,
+         * plus encoder internal bits 17/18/20/21) EVEN when Primary/Overlay (bit 0/1)
+         * is also set (e.g. Windows 11 Media Player 0x000295 zero-copy MPO NV12 surfaces)
+         * so QcdxCreateAllocation/OpenAllocation always return a valid VideoVa at +0x28.
          */
-        BOOLEAN isVideoAlloc = (a->EnableIrisVpu >= 2u && !isPrimary &&
-                                ((req.allocFlags & (0x0Cu | (1u << 17) | (1u << 18) | (1u << 20) | (1u << 21))) != 0u));
+        BOOLEAN isVideoAlloc = (a->EnableIrisVpu >= 2u && isVideoFlags);
         if (isVideoAlloc) {
             (VOID)QcdxTrackVideoAllocation(a, allocation);
         }
@@ -937,8 +948,7 @@ NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION 
         {
             qct_allocation_info_t *out = (qct_allocation_info_t *)info->pPrivateDriverData;
             out->reserved_020 = 0xFC000000ULL;
-            if (allocation->VideoVa != 0ULL &&
-                (req.cpuMemFlags & (QCT_CPUMEM_FLAG_SHAREABLE | QCT_CPUMEM_FLAG_SHARED_HANDLE)) == 0u) {
+            if (allocation->VideoVa != 0ULL && out->sharedPrivateHandle == 0ULL) {
                 out->sharedPrivateHandle = allocation->VideoVa;
             }
             out->totalMultiChunkSize = alignedSize;
@@ -1019,7 +1029,7 @@ NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION 
         allocation->SegmentId = isPrimary ? 1u : 2u;
         info->PreferredSegment.Value = 0;
         info->PreferredSegment.SegmentId0 = isPrimary ? 1 : 2;
-        if (isPrimary && primaryCpuVisible) {
+        if (isPrimary && (primaryCpuVisible || isVideoAlloc)) {
             info->PreferredSegment.SegmentId1 = 2;
             info->SupportedReadSegmentSet = 3;
             info->SupportedWriteSegmentSet = 3;
@@ -1339,7 +1349,6 @@ NTSTATUS QcdxFetchVideoVaPfns(QCDX_ADAPTER *a, ULONGLONG root, ULONGLONG videoVa
     KeReleaseSpinLock(&a->VideoAllocLock, oldIrql);
 
     if (!found) return STATUS_NOT_FOUND;
-    if (pfnsReady) return STATUS_SUCCESS;
 
     if (resident.SegmentId == 1u) {
         ULONGLONG segOff = resident.SegmentOffset;
@@ -1354,6 +1363,8 @@ NTSTATUS QcdxFetchVideoVaPfns(QCDX_ADAPTER *a, ULONGLONG root, ULONGLONG videoVa
         }
         return STATUS_SUCCESS;
     }
+
+    if (pfnsReady) return STATUS_SUCCESS;
 
     if (resident.SegmentId == 2u) {
         ULONGLONG shOff = resident.SegmentOffset;
