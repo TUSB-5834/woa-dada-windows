@@ -350,6 +350,9 @@ C_ASSERT(sizeof(IRIS_HFI_PACKET) == 32u);
 C_ASSERT(sizeof(IRIS_HFI_BUFFER) == 64u);
 
 #define IRIS_PIPE_DEPTH             4u
+#define IRIS_ENC_PIPE_DEPTH         6u
+#define IRIS_SLOT_CAP               IRIS_ENC_PIPE_DEPTH
+#define IRIS_ENC_REORDER_RING       16u
 #define IRIS_SMMU_PHYS_BASE         0x15000000ULL
 #define IRIS_SMMU_APERTURE_SIZE     0x00100000u
 #define IRIS_DMA_MDL_CHUNK_BYTES    (15u * 1024u * 1024u) /* 3840 pages: Mdl->Size = 30768 < 32767 */
@@ -474,8 +477,23 @@ typedef struct {
     ULONG     EncPeakBitrate;
     ULONG     EncIntraPeriod;
     ULONG     EncBFrames;
+    ULONG     EncQp;
     ULONG     EncMinQp;
     ULONG     EncMaxQp;
+    ULONG     ActiveBFrames;
+    ULONG     AppliedHfiRc;
+    ULONG     AppliedEncBitrate;
+    ULONG     AppliedEncPeakBitrate;
+    ULONG     AppliedEncFpsQ16;
+    ULONG     AppliedEncQp;
+    ULONG     AppliedEncMinQp;
+    ULONG     AppliedEncMaxQp;
+    ULONGLONG EncCookieTs[IRIS_ENC_REORDER_RING];
+    ULONGLONG EncCookieVal[IRIS_ENC_REORDER_RING];
+    ULONG     EncCookiePos;
+    ULONGLONG EncDtsRing[IRIS_ENC_REORDER_RING];
+    ULONG     EncDtsHead;
+    ULONG     EncDtsCount;
     BOOLEAN   EncColorInfoValid;
     ULONG     EncColorPrimaries;
     ULONG     EncColorTransfer;
@@ -536,12 +554,12 @@ typedef struct {
     ULONG     DpbSizes[64];
     uint64_t  CachedDpbVa[64];
     uint32_t  CachedDpbChromaDelta[64];
-    IRIS_DMA_BUF StagingIn[IRIS_PIPE_DEPTH];
-    IRIS_DMA_BUF StagingOut[IRIS_PIPE_DEPTH];
+    IRIS_DMA_BUF StagingIn[IRIS_SLOT_CAP];
+    IRIS_DMA_BUF StagingOut[IRIS_SLOT_CAP];
     ULONG     DirectOutIova[IRIS_PIPE_DEPTH];
     ULONG     DirectOutCap[IRIS_PIPE_DEPTH];
-    ULONG     DirectInIova[IRIS_PIPE_DEPTH];
-    ULONG     DirectInCap[IRIS_PIPE_DEPTH];
+    ULONG     DirectInIova[IRIS_ENC_PIPE_DEPTH];
+    ULONG     DirectInCap[IRIS_ENC_PIPE_DEPTH];
     PPFN_NUMBER DirectPfnScratch;
     ULONG     DirectPfnScratchCap;
     IRIS_DMA_BUF Av1DefStagingIn;
@@ -550,7 +568,7 @@ typedef struct {
     ULONG     PipeTail;
     ULONG     PipeCount;
     BOOLEAN   PipeHasDualFbd;
-    IRIS_ENC_SLOT EncPipe[IRIS_PIPE_DEPTH];
+    IRIS_ENC_SLOT EncPipe[IRIS_ENC_PIPE_DEPTH];
     ULONG     EncPipeCount;
     ULONG     EncNextSlot;
     BOOLEAN   Av1DefValid;
@@ -602,8 +620,12 @@ typedef struct QCDX_IRIS_STATE {
     PUCHAR    CmdDb;
     BOOLEAN   PerfBoostActive;
     ULONG     CurrentPllMhz;
+    ULONG     TargetPllMhz;
     ULONG     RpmhVoteCount;
     IRIS_RPMH_VOTE RpmhVotes[6];
+    ULONGLONG LastIdleTime100ns;
+    ULONG     IdleCollapseCount;
+    ULONG     ConsecutiveEmptyPolls;
     PEX_TIMER HiResTimer;
     BOOLEAN   EnableDirectOut;
     IRIS_VCM  Vcm;
@@ -1096,7 +1118,9 @@ static NTSTATUS IrisPowerAndClocksOn(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s) {
     IrisWr(cc, VCC_XO_CBCR, IrisRd(cc, VCC_XO_CBCR) | 1u);
 
     s->LastStep = 41u;
-    if (!(IrisRd(cc, VCC_PLL0_MODE) & 0x80000000u)) {
+    if (!(IrisRd(cc, VCC_PLL0_MODE) & 0x80000000u) ||
+        !(IrisRd(cc, VCC_PLL0_MODE) & 1u) ||
+        !(IrisRd(cc, VCC_PLL0_USER_CTL) & 1u)) {
         IrisWr(cc, VCC_PLL0_L_VAL, 0x25u);
         IrisWr(cc, VCC_PLL0_ALPHA_VAL, 0x8000u);
         IrisWr(cc, VCC_PLL0_CONFIG_CTL, 0x19660387u);
@@ -1282,7 +1306,6 @@ out:
 }
 
 static NTSTATUS IrisRpmhVoteArc(QCDX_IRIS_STATE *s, const CHAR *name, ULONG cornerLevel) {
-    if (s->RpmhVoteCount >= RTL_NUMBER_OF(s->RpmhVotes)) return STATUS_INSUFFICIENT_RESOURCES;
     ULONG addr = 0u, aux = 0u, len = 0u;
     NTSTATUS st = IrisRpmhFind(s->CmdDb, name, &addr, &aux, &len);
     if (!NT_SUCCESS(st)) return st;
@@ -1292,22 +1315,34 @@ static NTSTATUS IrisRpmhVoteArc(QCDX_IRIS_STATE *s, const CHAR *name, ULONG corn
         if (IrisCmdDb16(s->CmdDb, aux + idx * 2u) >= cornerLevel) break;
     }
     if (idx >= len / 2u) return STATUS_NOT_SUPPORTED;
+
+    /* Deduplicate by RPMh address so dynamic DVFS transitions preserve pre-boost Original */
+    IRIS_RPMH_VOTE *v = NULL;
+    for (ULONG i = 0u; i < s->RpmhVoteCount; i++) {
+        if (s->RpmhVotes[i].Active && s->RpmhVotes[i].Address == addr) {
+            v = &s->RpmhVotes[i];
+            break;
+        }
+    }
     ULONG orig = 0u;
-    st = IrisRpmhXfer1(s->RpmhRsc, addr, &orig, FALSE);
-    if (!NT_SUCCESS(st)) return st;
+    if (v) {
+        orig = v->Original;
+    } else {
+        if (s->RpmhVoteCount >= RTL_NUMBER_OF(s->RpmhVotes)) return STATUS_INSUFFICIENT_RESOURCES;
+        st = IrisRpmhXfer1(s->RpmhRsc, addr, &orig, FALSE);
+        if (!NT_SUCCESS(st)) return st;
+        v = &s->RpmhVotes[s->RpmhVoteCount++];
+        v->Address = addr;
+        v->Original = orig;
+        v->Active = TRUE;
+    }
     ULONG target = (idx > orig) ? idx : orig;
-    IRIS_RPMH_VOTE *v = &s->RpmhVotes[s->RpmhVoteCount];
-    v->Address = addr;
-    v->Original = orig;
-    v->Active = TRUE;
-    s->RpmhVoteCount++;
     st = IrisRpmhXfer1(s->RpmhRsc, addr, &target, TRUE);
     KeStallExecutionProcessor(500);
     return st;
 }
 
 static NTSTATUS IrisRpmhVoteBcm(QCDX_IRIS_STATE *s, const CHAR *name, ULONGLONG bwBytesPerSec) {
-    if (s->RpmhVoteCount >= RTL_NUMBER_OF(s->RpmhVotes)) return STATUS_INSUFFICIENT_RESOURCES;
     ULONG addr = 0u, aux = 0u, len = 0u;
     NTSTATUS st = IrisRpmhFind(s->CmdDb, name, &addr, &aux, &len);
     if (!NT_SUCCESS(st)) return st;
@@ -1315,20 +1350,32 @@ static NTSTATUS IrisRpmhVoteBcm(QCDX_IRIS_STATE *s, const CHAR *name, ULONGLONG 
     ULONG unit = IrisRd(s->CmdDb, aux);
     ULONG width = IrisCmdDb16(s->CmdDb, aux + 4u);
     if (!unit || !width) return STATUS_DATA_ERROR;
+
+    IRIS_RPMH_VOTE *v = NULL;
+    for (ULONG i = 0u; i < s->RpmhVoteCount; i++) {
+        if (s->RpmhVotes[i].Active && s->RpmhVotes[i].Address == addr) {
+            v = &s->RpmhVotes[i];
+            break;
+        }
+    }
     ULONG orig = 0u;
-    st = IrisRpmhXfer1(s->RpmhRsc, addr, &orig, FALSE);
-    if (!NT_SUCCESS(st)) return st;
+    if (v) {
+        orig = v->Original & ~0x40000000u;
+    } else {
+        if (s->RpmhVoteCount >= RTL_NUMBER_OF(s->RpmhVotes)) return STATUS_INSUFFICIENT_RESOURCES;
+        st = IrisRpmhXfer1(s->RpmhRsc, addr, &orig, FALSE);
+        if (!NT_SUCCESS(st)) return st;
+        v = &s->RpmhVotes[s->RpmhVoteCount++];
+        v->Address = addr;
+        v->Original = orig | 0x40000000u;
+        v->Active = TRUE;
+    }
     ULONG x = (orig >> 14) & 0x3FFFu;
     ULONG y = orig & 0x3FFFu;
     ULONGLONG vote64 = ((bwBytesPerSec * (ULONGLONG)width) / 32ULL + (ULONGLONG)unit - 1ULL) / (ULONGLONG)unit;
     ULONG vote = (vote64 > 0x3FFFULL) ? 0x3FFFu : (ULONG)vote64;
     if (vote < y) vote = y;
     ULONG val = 0x60000000u | (x << 14) | vote;
-    IRIS_RPMH_VOTE *v = &s->RpmhVotes[s->RpmhVoteCount];
-    v->Address = addr;
-    v->Original = orig | 0x40000000u;
-    v->Active = TRUE;
-    s->RpmhVoteCount++;
     return IrisRpmhXfer1(s->RpmhRsc, addr, &val, TRUE);
 }
 
@@ -1369,11 +1416,11 @@ static NTSTATUS IrisSetPll0Mhz(QCDX_IRIS_STATE *s, ULONG targetMhz) {
 }
 
 static VOID IrisDropPerfBoostLocked(QCDX_IRIS_STATE *s) {
-    if (!s || !s->PerfBoostActive) return;
-    if (s->VideoCc) {
+    if (!s) return;
+    if (s->VideoCc && s->CurrentPllMhz > 720u) {
         (VOID)IrisSetPll0Mhz(s, 720u);
     }
-    if (s->RpmhRsc) {
+    if (s->RpmhRsc && s->RpmhVoteCount > 0u) {
         while (s->RpmhVoteCount > 0u) {
             IRIS_RPMH_VOTE *v = &s->RpmhVotes[s->RpmhVoteCount - 1u];
             if (v->Active) {
@@ -1385,14 +1432,79 @@ static VOID IrisDropPerfBoostLocked(QCDX_IRIS_STATE *s) {
         }
     }
     s->PerfBoostActive = FALSE;
+    s->TargetPllMhz = (s->CurrentPllMhz > 0u) ? 720u : 0u;
 }
 
-static VOID IrisApplyPerfBoostLocked(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s) {
-    if (!s || s->PerfBoostActive || !s->VideoCc) return;
-    ULONG reqMhz = 0u;
-    if (!QcdxReadServiceDwordParam(L"IrisVpuPllMhz", &reqMhz) || reqMhz <= 720u) {
+static ULONGLONG IrisComputeAggregateLoadLocked(const QCDX_IRIS_STATE *s) {
+    if (!s) return 0ULL;
+    ULONGLONG total = 0ULL;
+    for (ULONG i = 0u; i < IRIS_MAX_SESSIONS; i++) {
+        const IRIS_SESSION *sess = &s->Sessions[i];
+        if (!sess->Active) continue;
+        ULONG w = sess->Width ? sess->Width : 1280u;
+        ULONG h = sess->Height ? sess->Height : 720u;
+        ULONG fps = 60u;
+        if (sess->FpsNum > 0u) {
+            ULONG den = sess->FpsDen ? sess->FpsDen : 1u;
+            if (sess->FpsNum > 10000u && den <= 1u) {
+                fps = sess->FpsNum >> 16;
+            } else {
+                fps = sess->FpsNum / den;
+            }
+            if (fps < 15u) fps = 15u;
+            if (fps > 240u) fps = 240u;
+        }
+        BOOLEAN is10Bit = (sess->PixelFormat == DX_VED_FMT_P010) ||
+                          (sess->Codec == DX_VED_CODEC_HEVC_10BIT) ||
+                          (sess->Codec == DX_VED_CODEC_VP9_10BIT) ||
+                          ((sess->PscBitDepth & 0xFFFFu) > 8u) ||
+                          ((sess->PscBitDepth >> 16) > 8u);
+        BOOLEAN isAv1 = (sess->Codec == DX_VED_CODEC_AV1);
+        ULONG weightPct = 100u;
+        if (sess->IsEncode) {
+            weightPct = is10Bit ? 175u : 150u;
+        } else if (is10Bit || isAv1) {
+            weightPct = 125u;
+        }
+        ULONGLONG sessPxPerSec = ((ULONGLONG)w * (ULONGLONG)h * (ULONGLONG)fps * (ULONGLONG)weightPct) / 100ULL;
+        total += sessPxPerSec;
+    }
+    return total;
+}
+
+/* Dynamic 7-step SM8750 Iris VPU35 DVFS:
+ *   720 / 1014 / 1260 / 1332 / 1600 / 1710 / 1890 MHz
+ * Enforces strict voltage-before-frequency on step-up and frequency-before-voltage on step-down,
+ * scaling RPMh mxc/mmcx corners and MM0/SH0/MC0 interconnect bandwidth proportionally to active load. */
+static VOID IrisUpdatePerfLevelLocked(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s) {
+    if (!s || s->State != 2u || !s->VideoCc) return;
+    ULONG maxMhz = 1890u;
+    ULONG regMhz = 0u;
+    if (QcdxReadServiceDwordParam(L"IrisVpuPllMhz", &regMhz)) {
+        maxMhz = regMhz;
+    }
+    ULONGLONG loadPxPerSec = IrisComputeAggregateLoadLocked(s);
+    ULONG wantMhz = (s->ActiveSessionCount == 0u)
+                    ? 720u
+                    : QcdxIrisComputeTargetPllMhzPure(loadPxPerSec, maxMhz);
+    ULONG curMhz = s->CurrentPllMhz ? s->CurrentPllMhz : 720u;
+    s->TargetPllMhz = wantMhz;
+
+    if (wantMhz <= 720u) {
+        if (s->PerfBoostActive || curMhz > 720u) {
+            IrisDropPerfBoostLocked(s);
+            if (a) {
+                ULONG lReg = s->VideoCc ? (IrisRd(s->VideoCc, VCC_PLL0_L_VAL) & 0xFFu) : 0u;
+                QcdxTraceRecord(a, 0xF9u, (wantMhz << 16) | (s->CurrentPllMhz & 0xFFFFu),
+                                6u, lReg, STATUS_SUCCESS);
+            }
+        }
         return;
     }
+    if (wantMhz == curMhz && s->PerfBoostActive) {
+        return;
+    }
+
     if (!s->CmdDb) {
         PHYSICAL_ADDRESS pa;
         pa.QuadPart = (LONGLONG)IRIS_CMDDB_PHYS;
@@ -1404,42 +1516,58 @@ static VOID IrisApplyPerfBoostLocked(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s) {
         s->RpmhRsc = MmMapIoSpaceEx(pa, IRIS_RPMH_RSC_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
     }
     if (!s->CmdDb || !s->RpmhRsc) {
-        if (a) QcdxTraceRecord(a, 0xF9u, reqMhz, 1u, 0u, STATUS_INSUFFICIENT_RESOURCES);
+        if (a) QcdxTraceRecord(a, 0xF9u, wantMhz, 1u, 0u, STATUS_INSUFFICIENT_RESOURCES);
         return;
     }
 
     /* Required corners per SM8750 sm8750.dtsi iris_opp_table (mxc.lvl + mmcx.lvl) */
-    ULONG mxcCorner  = (reqMhz >= 1710u) ? 256u : 192u;
-    ULONG mmcxCorner = (reqMhz >= 1890u) ? 384u
-                     : (reqMhz >= 1710u) ? 320u
-                     : (reqMhz >= 1600u) ? 256u
-                     : (reqMhz >= 1332u) ? 192u : 128u;
-    s->RpmhVoteCount = 0u;
+    ULONG mxcCorner  = (wantMhz >= 1710u) ? 256u : 192u;
+    ULONG mmcxCorner = (wantMhz >= 1890u) ? 384u
+                     : (wantMhz >= 1710u) ? 320u
+                     : (wantMhz >= 1600u) ? 256u
+                     : (wantMhz >= 1332u) ? 192u : 128u;
+    ULONGLONG bwBytes = QcdxIrisComputeTargetBwBytesPure(wantMhz);
     ULONG step = 2u;
-    NTSTATUS st = IrisRpmhVoteArc(s, "mxc.lvl", mxcCorner);
-    if (NT_SUCCESS(st)) {
-        step = 3u;
-        st = IrisRpmhVoteArc(s, "mmcx.lvl", mmcxCorner);
-    }
-    if (NT_SUCCESS(st)) {
-        step = 4u;
-        /* 8 GB/s MMNOC/SHUB/DDR bandwidth (vpufix16 Patch 5) */
-        (VOID)IrisRpmhVoteBcm(s, "MM0", 8000000000ULL);
-        (VOID)IrisRpmhVoteBcm(s, "SH0", 8000000000ULL);
-        (VOID)IrisRpmhVoteBcm(s, "MC0", 8000000000ULL);
-        s->PerfBoostActive = TRUE;
-        step = 5u;
-        st = IrisSetPll0Mhz(s, reqMhz);
-        if (!NT_SUCCESS(st)) {
-            IrisDropPerfBoostLocked(s);
+    NTSTATUS st = STATUS_SUCCESS;
+
+    if (wantMhz < curMhz) {
+        /* Step-DOWN invariant: lower PLL frequency BEFORE dropping voltage corners & BW */
+        step = 7u;
+        st = IrisSetPll0Mhz(s, wantMhz);
+        if (NT_SUCCESS(st)) {
+            step = 8u;
+            (VOID)IrisRpmhVoteBcm(s, "MM0", bwBytes);
+            (VOID)IrisRpmhVoteBcm(s, "SH0", bwBytes);
+            (VOID)IrisRpmhVoteBcm(s, "MC0", bwBytes);
+            (VOID)IrisRpmhVoteArc(s, "mmcx.lvl", mmcxCorner);
+            (VOID)IrisRpmhVoteArc(s, "mxc.lvl", mxcCorner);
+            s->PerfBoostActive = TRUE;
         }
     } else {
-        s->PerfBoostActive = TRUE;
-        IrisDropPerfBoostLocked(s);
+        /* Step-UP invariant: raise voltage corners & BW BEFORE increasing PLL frequency */
+        st = IrisRpmhVoteArc(s, "mxc.lvl", mxcCorner);
+        if (NT_SUCCESS(st)) {
+            step = 3u;
+            st = IrisRpmhVoteArc(s, "mmcx.lvl", mmcxCorner);
+        }
+        if (NT_SUCCESS(st)) {
+            step = 4u;
+            (VOID)IrisRpmhVoteBcm(s, "MM0", bwBytes);
+            (VOID)IrisRpmhVoteBcm(s, "SH0", bwBytes);
+            (VOID)IrisRpmhVoteBcm(s, "MC0", bwBytes);
+            s->PerfBoostActive = TRUE;
+            step = 5u;
+            st = IrisSetPll0Mhz(s, wantMhz);
+            if (!NT_SUCCESS(st) && curMhz <= 720u) {
+                IrisDropPerfBoostLocked(s);
+            }
+        } else if (!s->PerfBoostActive) {
+            IrisDropPerfBoostLocked(s);
+        }
     }
     if (a) {
         ULONG lReg = s->VideoCc ? (IrisRd(s->VideoCc, VCC_PLL0_L_VAL) & 0xFFu) : 0u;
-        QcdxTraceRecord(a, 0xF9u, (reqMhz << 16) | (s->CurrentPllMhz & 0xFFFFu),
+        QcdxTraceRecord(a, 0xF9u, (wantMhz << 16) | (s->CurrentPllMhz & 0xFFFFu),
                         step, lReg, st);
     }
 }
@@ -1795,7 +1923,7 @@ static BOOLEAN IrisTryMapDirectOutLocked(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
                                          ULONGLONG root, ULONGLONG outVa,
                                          ULONG chromaDelta, ULONG curOutAllocBytes,
                                          ULONG *directIovaOut, ULONG *directBytesOut) {
-    if (!a || !s || !s->Vcm.Active || !s->EnableDirectOut || !sess || slotIdx >= IRIS_PIPE_DEPTH) {
+    if (!a || !s || !s->Vcm.Active || !s->EnableDirectOut || !sess || slotIdx >= IRIS_ENC_PIPE_DEPTH) {
         return FALSE;
     }
     if (!outVa || (outVa & (PAGE_SIZE - 1ULL)) != 0ULL || !sess->OutFrameBytes || !curOutAllocBytes) {
@@ -1866,7 +1994,7 @@ static BOOLEAN IrisTryMapDirectOutLocked(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
 
 static BOOLEAN IrisEnsureDirectInIovaLocked(QCDX_IRIS_STATE *s, IRIS_SESSION *sess,
                                             ULONG slotIdx, ULONG needBytes) {
-    if (!s || !s->Vcm.Active || !sess || slotIdx >= IRIS_PIPE_DEPTH || !needBytes ||
+    if (!s || !s->Vcm.Active || !sess || slotIdx >= IRIS_ENC_PIPE_DEPTH || !needBytes ||
         needBytes > IRIS_MAX_DMA_ALLOC_BYTES) {
         return FALSE;
     }
@@ -1896,7 +2024,7 @@ static BOOLEAN IrisTryMapDirectInLocked(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
                                         ULONGLONG root, ULONGLONG encInVa,
                                         ULONG srcPitch, ULONG srcUvOff, ULONG srcAllocBytes,
                                         ULONG *directIovaOut, ULONG *directBytesOut) {
-    if (!a || !s || !s->Vcm.Active || !s->EnableDirectOut || !sess || slotIdx >= IRIS_PIPE_DEPTH) {
+    if (!a || !s || !s->Vcm.Active || !s->EnableDirectOut || !sess || slotIdx >= IRIS_ENC_PIPE_DEPTH) {
         return FALSE;
     }
     ULONG dstStride = sess->EncInStrideY;
@@ -2468,9 +2596,10 @@ static NTSTATUS IrisDrainMessages(QCDX_IRIS_STATE *s, ULONG expectSessionId,
     UCHAR pktBuf[1024];
     ULONGLONG start = KeQueryInterruptTime();
     ULONGLONG end = start + (ULONGLONG)timeoutMs * 10000ULL;
-    /* Micro-spin (10us) for up to 5ms before falling back to 1ms sleep (15.6ms default tick),
-     * matching vpufix16 sub-ms frame responsiveness without waking on every 15.6ms timer tick. */
-    ULONGLONG spinEnd = start + 50000ULL;
+    uint32_t spinBudgetUs = 0u;
+    (VOID)QcdxIrisComputePollDelayUsPure(s->CurrentPllMhz, 0u, &spinBudgetUs);
+    ULONGLONG spinEnd = start + (ULONGLONG)spinBudgetUs * 10ULL;
+    ULONG emptyIters = 0u;
     if (gotOk) *gotOk = FALSE;
 
     do {
@@ -2624,7 +2753,7 @@ static NTSTATUS IrisDrainMessages(QCDX_IRIS_STATE *s, ULONG expectSessionId,
                         if (hb->Index == 0xFEu) {
                             if (isInBuf) pktSess->Av1DefInputDone = TRUE;
                             if (isOutBuf) pktSess->Av1DefOutputDone = TRUE;
-                        } else if (hb->Index < IRIS_PIPE_DEPTH) {
+                        } else if (hb->Index < (pktSess->IsEncode ? IRIS_ENC_PIPE_DEPTH : IRIS_PIPE_DEPTH)) {
                             ULONG slotIdx = hb->Index;
                             if (pktSess->IsEncode) {
                                 IRIS_ENC_SLOT *es = &pktSess->EncPipe[slotIdx];
@@ -2759,7 +2888,9 @@ static NTSTATUS IrisDrainMessages(QCDX_IRIS_STATE *s, ULONG expectSessionId,
         if (KeQueryInterruptTime() < spinEnd) {
             KeStallExecutionProcessor(10);
         } else {
-            IrisWaitHiResUs(s, 120u);
+            ULONG waitUs = QcdxIrisComputePollDelayUsPure(s->CurrentPllMhz, emptyIters, NULL);
+            if (emptyIters < 16u) emptyIters++;
+            IrisWaitHiResUs(s, waitUs);
         }
     } while (KeQueryInterruptTime() < end);
 
@@ -3047,7 +3178,9 @@ static NTSTATUS IrisCalcDecIntBufSizes(IRIS_SESSION *sess) {
 static NTSTATUS IrisCalcEncIntBufSizes(IRIS_SESSION *sess) {
     uint32_t cnt = 0u;
     ULONGLONG px = (ULONGLONG)sess->Width * (ULONGLONG)sess->Height;
-    ULONG reconCnt = (sess->EncBFrames > 0u) ? 4u : ((px > 4096ULL * 2160ULL) ? 2u : 3u);
+    ULONG reconCnt = (sess->EncBFrames > 1u) ? 5u
+                   : ((sess->EncBFrames > 0u) ? 4u
+                   : ((px > 4096ULL * 2160ULL) ? 2u : 3u));
     if (!QcdxIrisCalcEncIntBufSizesExPure(sess->Width, sess->Height, sess->Codec, reconCnt,
                                           sess->IntBufTypes, sess->IntBufSizes, &cnt)) {
         return STATUS_INVALID_PARAMETER;
@@ -3144,7 +3277,9 @@ static NTSTATUS IrisAllocSessionInternalBufs(QCDX_IRIS_STATE *s, IRIS_SESSION *s
         ULONG h = QcdxIrisClampDim(sess->Height, 720u, 96u, DX_VED_MAX_HEIGHT);
         BOOLEAN is10Bit = (sess->PixelFormat == DX_VED_FMT_P010) || (sess->Codec == DX_VED_CODEC_HEVC_10BIT);
         ULONGLONG px = (ULONGLONG)w * (ULONGLONG)h;
-        ULONG reconCnt = (sess->EncBFrames > 0u) ? 4u : ((px > 4096ULL * 2160ULL) ? 2u : 3u);
+        ULONG reconCnt = (sess->EncBFrames > 1u) ? 5u
+                       : ((sess->EncBFrames > 0u) ? 4u
+                       : ((px > 4096ULL * 2160ULL) ? 2u : 3u));
         ULONG lineBytes = QcdxIrisCalcEncLineBytesPure(w, h, sess->Codec, is10Bit ? 1 : 0);
         ULONG dpbBytes = QcdxIrisCalcEncDpbBytesPure(w, h, is10Bit ? 1 : 0, reconCnt);
         sess->AllocW = w;
@@ -3567,6 +3702,9 @@ static NTSTATUS IrisStartDecodeOutputPort(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s, I
     ULONG pscH = sess->PscBitRes & 0xFFFFu;
     ULONG w = QcdxIrisClampDim(pscW ? pscW : sess->Width, 1280u, 64u, DX_VED_MAX_WIDTH);
     ULONG h = QcdxIrisClampDim(pscH ? pscH : sess->Height, 720u, 64u, DX_VED_MAX_HEIGHT);
+    sess->Width = w;
+    sess->Height = h;
+    IrisUpdatePerfLevelLocked(a, s);
     BOOLEAN is10Bit = (sess->PixelFormat == DX_VED_FMT_P010) ||
                       (sess->Codec == DX_VED_CODEC_HEVC_10BIT) ||
                       (sess->Codec == DX_VED_CODEC_VP9_10BIT) ||
@@ -4022,9 +4160,11 @@ static NTSTATUS IrisStartEncodeSession(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s, IRIS
     ULONG hfiLevel = QcdxIrisMapVedEncLevelPure(sess->Codec, sess->EncLevel, w, h);
     ULONG hfiRc = QcdxIrisMapVedEncRcModePure(sess->EncRcMode);
     /* Match Linux mainline iris_ctrls.c:534-542: STAGE_1 for CBR, STAGE_2 for VBR/CQP.
-     * Keep bframes = 0 to avoid frame-reordering latency. */
+     * Honor requested B-frames (0..2) in STAGE_2 (VBR/CQP) for HEVC or non-Baseline H.264 <= 4K. */
     ULONG stage = (hfiRc == 1u) ? 1u : 2u;
-    ULONG bframes = 0u;
+    ULONG bframes = QcdxIrisClampEncBFramesPure(sess->EncBFrames, stage, isHevc ? 1 : 0, hfiProfile, w, h);
+    sess->ActiveBFrames = bframes;
+    sess->AppliedHfiRc = hfiRc;
     ULONG bitrate = sess->EncBitrate ? sess->EncBitrate : 8000000u;
     if (bitrate < 64000u) bitrate = 64000u;
     if (bitrate > 200000000u) bitrate = 200000000u;
@@ -4039,10 +4179,14 @@ static NTSTATUS IrisStartEncodeSession(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s, IRIS
     if (a) {
         QcdxTraceRecord(a, 0xF8u, 9u,
                         ((sess->Codec & 0xFFu) << 24) | ((hfiRc & 0xFFu) << 16) |
-                        ((sess->EncRcMode & 0xFFu) << 8) | (stage & 0xFFu),
+                        ((sess->EncRcMode & 0xFFu) << 8) | ((bframes & 0xFu) << 4) | (stage & 0xFu),
                         ((hfiProfile & 0xFFu) << 24) | ((hfiLevel & 0xFFu) << 16) |
                         ((fpsQ16 >> 16) & 0xFFFFu),
                         (NTSTATUS)bitrate);
+        QcdxTraceRecord(a, 0xF8u, 12u,
+                        ((sess->EncQp & 0xFFFFu) << 16) | ((sess->EncMinQp & 0xFFu) << 8) | (sess->EncMaxQp & 0xFFu),
+                        ((sess->EncBFrames & 0xFFu) << 24) | ((bframes & 0xFFu) << 16) | (gop & 0xFFFFu),
+                        (NTSTATUS)peakBitrate);
     }
 
     /* 1. Codec (PORT_NONE) */
@@ -4098,21 +4242,40 @@ static NTSTATUS IrisStartEncodeSession(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s, IRIS
                          IRIS_HFI_PORT_BITSTREAM, &timeDeltaRc, sizeof(timeDeltaRc));
     if (!NT_SUCCESS(st)) return st;
     if (hfiRc == 3u) {
-        /* HFI_RC_OFF (CQP): supply default QP=20 for I/P/B */
-        ULONG qpPack = (0x7u << 24) | (20u << 16) | (20u << 8) | 20u;
+        /* HFI_RC_OFF (CQP): honor caller-supplied QP (1..51 or packed I/P/B; default 20) */
+        ULONG qpPack = QcdxIrisPackCqpPure(sess->EncQp);
         st = IrisSendPropPkt(s, sess, IRIS_HFI_PROP_QP_PACKED, IRIS_HFI_PAYLOAD_U32_PACK,
                              IRIS_HFI_PORT_RAW, &qpPack, sizeof(qpPack));
         if (!NT_SUCCESS(st)) return st;
+        sess->AppliedEncQp = qpPack;
     } else {
         st = IrisSendPropPkt(s, sess, IRIS_HFI_PROP_TOTAL_BITRATE, IRIS_HFI_PAYLOAD_U32,
                              IRIS_HFI_PORT_RAW, &bitrate, sizeof(bitrate));
         if (!NT_SUCCESS(st)) return st;
-        if (hfiRc == 1u) {
+        sess->AppliedEncBitrate = bitrate;
+        if (hfiRc == 1u || sess->EncPeakBitrate >= bitrate) {
             st = IrisSendPropPkt(s, sess, IRIS_HFI_PROP_TOTAL_PEAK_BITRATE, IRIS_HFI_PAYLOAD_U32,
                                  IRIS_HFI_PORT_RAW, &peakBitrate, sizeof(peakBitrate));
-            if (!NT_SUCCESS(st)) return st;
+            if (!NT_SUCCESS(st) && hfiRc == 1u) return st;
+            sess->AppliedEncPeakBitrate = peakBitrate;
+        }
+        /* Apply optional Min/Max QP bounds (non-fatal if firmware rejects out-of-range combo) */
+        ULONG minQp = (sess->EncMinQp >= 1u && sess->EncMinQp <= 51u) ? sess->EncMinQp : 0u;
+        ULONG maxQp = (sess->EncMaxQp >= 1u && sess->EncMaxQp <= 51u) ? sess->EncMaxQp : 0u;
+        if (minQp > 0u && (maxQp == 0u || minQp <= maxQp)) {
+            ULONG minPack = QcdxIrisPackMinMaxQpPure(minQp);
+            (VOID)IrisSendPropPkt(s, sess, IRIS_HFI_PROP_MIN_QP_PACKED, IRIS_HFI_PAYLOAD_U32_PACK,
+                                  IRIS_HFI_PORT_RAW, &minPack, sizeof(minPack));
+            sess->AppliedEncMinQp = minQp;
+        }
+        if (maxQp > 0u && maxQp >= minQp) {
+            ULONG maxPack = QcdxIrisPackMinMaxQpPure(maxQp);
+            (VOID)IrisSendPropPkt(s, sess, IRIS_HFI_PROP_MAX_QP_PACKED, IRIS_HFI_PAYLOAD_U32_PACK,
+                                  IRIS_HFI_PORT_RAW, &maxPack, sizeof(maxPack));
+            sess->AppliedEncMaxQp = maxQp;
         }
     }
+    sess->AppliedEncFpsQ16 = fpsQ16;
     st = IrisSendPropPkt(s, sess, IRIS_HFI_PROP_MAX_GOP_FRAMES, IRIS_HFI_PAYLOAD_U32,
                          IRIS_HFI_PORT_RAW, &gop, sizeof(gop));
     if (!NT_SUCCESS(st)) return st;
@@ -4184,10 +4347,59 @@ static NTSTATUS IrisConfigureSessionProps(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s, I
     if (startIfNeeded && !sess->Started) {
         return IrisStartEncodeSession(a, s, sess);
     }
-    if (sess->Started && sess->EncBitrate) {
-        ULONG br = sess->EncBitrate;
-        (VOID)IrisSendPropPkt(s, sess, IRIS_HFI_PROP_TOTAL_BITRATE, IRIS_HFI_PAYLOAD_U32,
-                              IRIS_HFI_PORT_RAW, &br, sizeof(br));
+    if (sess->Started) {
+        if (sess->AppliedHfiRc == 3u) {
+            ULONG qpPack = QcdxIrisPackCqpPure(sess->EncQp);
+            if (qpPack != sess->AppliedEncQp) {
+                (VOID)IrisSendPropPkt(s, sess, IRIS_HFI_PROP_QP_PACKED, IRIS_HFI_PAYLOAD_U32_PACK,
+                                      IRIS_HFI_PORT_RAW, &qpPack, sizeof(qpPack));
+                sess->AppliedEncQp = qpPack;
+            }
+        } else {
+            if (sess->EncBitrate >= 64000u && sess->EncBitrate != sess->AppliedEncBitrate) {
+                ULONG br = (sess->EncBitrate > 200000000u) ? 200000000u : sess->EncBitrate;
+                (VOID)IrisSendPropPkt(s, sess, IRIS_HFI_PROP_TOTAL_BITRATE, IRIS_HFI_PAYLOAD_U32,
+                                      IRIS_HFI_PORT_RAW, &br, sizeof(br));
+                sess->AppliedEncBitrate = br;
+            }
+            ULONG wantPeak = (sess->EncPeakBitrate >= sess->AppliedEncBitrate)
+                             ? sess->EncPeakBitrate : sess->AppliedEncBitrate;
+            if (wantPeak > 240000000u) wantPeak = 240000000u;
+            if (wantPeak >= 64000u && wantPeak != sess->AppliedEncPeakBitrate &&
+                (sess->AppliedHfiRc == 1u || sess->EncPeakBitrate >= sess->AppliedEncBitrate)) {
+                (VOID)IrisSendPropPkt(s, sess, IRIS_HFI_PROP_TOTAL_PEAK_BITRATE, IRIS_HFI_PAYLOAD_U32,
+                                      IRIS_HFI_PORT_RAW, &wantPeak, sizeof(wantPeak));
+                sess->AppliedEncPeakBitrate = wantPeak;
+            }
+            ULONG minQp = (sess->EncMinQp >= 1u && sess->EncMinQp <= 51u) ? sess->EncMinQp : 0u;
+            ULONG maxQp = (sess->EncMaxQp >= 1u && sess->EncMaxQp <= 51u) ? sess->EncMaxQp : 0u;
+            if (minQp > 0u && minQp != sess->AppliedEncMinQp && (maxQp == 0u || minQp <= maxQp)) {
+                ULONG minPack = QcdxIrisPackMinMaxQpPure(minQp);
+                (VOID)IrisSendPropPkt(s, sess, IRIS_HFI_PROP_MIN_QP_PACKED, IRIS_HFI_PAYLOAD_U32_PACK,
+                                      IRIS_HFI_PORT_RAW, &minPack, sizeof(minPack));
+                sess->AppliedEncMinQp = minQp;
+            }
+            if (maxQp > 0u && maxQp != sess->AppliedEncMaxQp && maxQp >= minQp) {
+                ULONG maxPack = QcdxIrisPackMinMaxQpPure(maxQp);
+                (VOID)IrisSendPropPkt(s, sess, IRIS_HFI_PROP_MAX_QP_PACKED, IRIS_HFI_PAYLOAD_U32_PACK,
+                                      IRIS_HFI_PORT_RAW, &maxPack, sizeof(maxPack));
+                sess->AppliedEncMaxQp = maxQp;
+            }
+        }
+        if (sess->FpsNum) {
+            ULONG fpsDen = sess->FpsDen ? sess->FpsDen : 1u;
+            ULONGLONG fpsQ16_64 = (sess->FpsNum > 10000u && fpsDen <= 1u)
+                                  ? (ULONGLONG)sess->FpsNum
+                                  : (((ULONGLONG)sess->FpsNum << 16) / (ULONGLONG)fpsDen);
+            if (fpsQ16_64 >= (1ULL << 16) && fpsQ16_64 <= (240ULL << 16)) {
+                ULONG fpsQ16 = (ULONG)fpsQ16_64;
+                if (fpsQ16 != sess->AppliedEncFpsQ16) {
+                    (VOID)IrisSendPropPkt(s, sess, IRIS_HFI_PROP_FRAME_RATE, IRIS_HFI_PAYLOAD_Q16,
+                                          IRIS_HFI_PORT_BITSTREAM, &fpsQ16, sizeof(fpsQ16));
+                    sess->AppliedEncFpsQ16 = fpsQ16;
+                }
+            }
+        }
     }
     return STATUS_SUCCESS;
 }
@@ -4196,7 +4408,7 @@ static NTSTATUS IrisConfigureAndStartSession(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s
     return IrisConfigureSessionProps(a, s, sess, TRUE);
 }
 
-static VOID IrisDestroySessionLocked(QCDX_IRIS_STATE *s, IRIS_SESSION *sess) {
+static VOID IrisDestroySessionLocked(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s, IRIS_SESSION *sess) {
     if (!sess || !sess->Active) return;
 
     BOOLEAN safeToFreeDma = TRUE;
@@ -4237,10 +4449,10 @@ static VOID IrisDestroySessionLocked(QCDX_IRIS_STATE *s, IRIS_SESSION *sess) {
         for (ULONG i = 0; i < RTL_NUMBER_OF(sess->RetiredBufs); i++) {
             IrisDmaFree(s, &sess->RetiredBufs[i]);
         }
-        for (ULONG i = 0; i < IRIS_PIPE_DEPTH; i++) {
+        for (ULONG i = 0; i < IRIS_SLOT_CAP; i++) {
             IrisDmaFree(s, &sess->StagingIn[i]);
             IrisDmaFree(s, &sess->StagingOut[i]);
-            if (sess->DirectOutIova[i] && sess->DirectOutCap[i]) {
+            if (i < IRIS_PIPE_DEPTH && sess->DirectOutIova[i] && sess->DirectOutCap[i]) {
                 if (s && s->Vcm.Active) {
                     IrisVcmUnmapPagesLocked(s, sess->DirectOutIova[i], sess->DirectOutCap[i]);
                     (VOID)QcdxIrisVcmFreePure(&s->Vcm.Alloc, sess->DirectOutIova[i], sess->DirectOutCap[i]);
@@ -4248,7 +4460,7 @@ static VOID IrisDestroySessionLocked(QCDX_IRIS_STATE *s, IRIS_SESSION *sess) {
                 sess->DirectOutIova[i] = 0u;
                 sess->DirectOutCap[i] = 0u;
             }
-            if (sess->DirectInIova[i] && sess->DirectInCap[i]) {
+            if (i < IRIS_ENC_PIPE_DEPTH && sess->DirectInIova[i] && sess->DirectInCap[i]) {
                 if (s && s->Vcm.Active) {
                     IrisVcmUnmapPagesLocked(s, sess->DirectInIova[i], sess->DirectInCap[i]);
                     (VOID)QcdxIrisVcmFreePure(&s->Vcm.Alloc, sess->DirectInIova[i], sess->DirectInCap[i]);
@@ -4274,19 +4486,26 @@ static VOID IrisDestroySessionLocked(QCDX_IRIS_STATE *s, IRIS_SESSION *sess) {
     }
     sess->RetiredCount = 0u;
 
+    RtlZeroMemory(sess, sizeof(*sess));
+
     if (s && s->ActiveSessionCount > 0u) {
         s->ActiveSessionCount--;
         if (s->ActiveSessionCount == 0u) {
             IrisDropPerfBoostLocked(s);
+            s->LastIdleTime100ns = KeQueryInterruptTime();
+            if (a) {
+                KeSetEvent(&a->VideoWake, IO_NO_INCREMENT, FALSE);
+            }
+        } else {
+            IrisUpdatePerfLevelLocked(a, s);
         }
     }
-    RtlZeroMemory(sess, sizeof(*sess));
 }
 
 static VOID IrisShutdownLocked(QCDX_IRIS_STATE *s) {
     for (ULONG i = 0; i < IRIS_MAX_SESSIONS; i++) {
         if (s->Sessions[i].Active) {
-            IrisDestroySessionLocked(s, &s->Sessions[i]);
+            IrisDestroySessionLocked(NULL, s, &s->Sessions[i]);
         }
     }
     IrisDropPerfBoostLocked(s);
@@ -4294,8 +4513,8 @@ static VOID IrisShutdownLocked(QCDX_IRIS_STATE *s) {
         (VOID)IrisSmcCall(IRIS_SCM_PAS_SHUTDOWN, 0x1ULL, IRIS_PAS_ID, 0ULL, 0ULL, 0ULL, s);
         s->PasBooted = FALSE;
     }
-    /* Power-cycle mvs0 and mvs0c GDSCs & branch clocks so a subsequent IrisBootLocked
-     * after a firmware SYSTEM_ERROR starts from a clean VPU35 hardware reset state. */
+    /* Power-cycle mvs0 and mvs0c GDSCs & branch clocks and park Taycan Elu PLL0 in standby
+     * so idle VPU draws minimal static leakage and subsequent IrisBootLocked starts clean. */
     if (s->VideoCc) {
         PUCHAR cc = s->VideoCc;
         IrisWr(cc, VCC_MVS0_CBCR, IrisRd(cc, VCC_MVS0_CBCR) & ~1u);
@@ -4306,9 +4525,20 @@ static VOID IrisShutdownLocked(QCDX_IRIS_STATE *s) {
         IrisWr(cc, VCC_MVS0C_FREERUN_CBCR, IrisRd(cc, VCC_MVS0C_FREERUN_CBCR) & ~1u);
         IrisWr(cc, VCC_MVS0C_GDSCR, IrisRd(cc, VCC_MVS0C_GDSCR) | 1u);
         (VOID)IrisPoll(cc, VCC_MVS0C_CFG_GDSCR, (1u << 16), 0u, 10000u);
+        /* Park MVS0 RCG on XO before putting PLL0 into standby */
+        (VOID)IrisSetRcg(cc, VCC_MVS0_CMD_RCGR, 0x000u);
+        IrisWr(cc, VCC_PLL0_MODE, IrisRd(cc, VCC_PLL0_MODE) & ~1u);
+        IrisWr(cc, VCC_PLL0_USER_CTL, IrisRd(cc, VCC_PLL0_USER_CTL) & ~1u);
+        IrisWr(cc, VCC_PLL0_OPMODE, 0u);
+        (VOID)IrisPoll(cc, VCC_PLL0_MODE, 0x80000000u, 0u, 1000u);
+        IrisWr(cc, VCC_AHB_CBCR, IrisRd(cc, VCC_AHB_CBCR) & ~1u);
+        IrisWr(cc, VCC_SLEEP_CBCR, IrisRd(cc, VCC_SLEEP_CBCR) & ~1u);
+        IrisWr(cc, VCC_XO_CBCR, IrisRd(cc, VCC_XO_CBCR) & ~1u);
         MmUnmapIoSpace(s->VideoCc, IRIS_VIDEOCC_SIZE);
         s->VideoCc = NULL;
     }
+    s->CurrentPllMhz = 0u;
+    s->TargetPllMhz = 0u;
     if (s->RpmhRsc) {
         MmUnmapIoSpace(s->RpmhRsc, IRIS_RPMH_RSC_SIZE);
         s->RpmhRsc = NULL;
@@ -4542,7 +4772,9 @@ NTSTATUS QcdxIrisHandleVedEscape(QCDX_ADAPTER *a, PVOID ownerDevice, PVOID buf, 
         }
         ULONG mbW = (w + 15u) / 16u;
         ULONG mbH = (h + 15u) / 16u;
-        esc->maxMbCount = mbW * mbH;
+        ULONG mbPerSec = mbW * mbH * 120u;
+        if (mbPerSec < 3888000u) mbPerSec = 3888000u; /* 4K120 / 8K30 MB/sec capacity for B-frame cap */
+        esc->maxMbCount = mbPerSec;
         esc->minQp = 0xFFFFFFFFu;
         esc->maxQp = 0xFFFFFFFFu;
         esc->maxBitrateOrTiles = 0x200u;
@@ -4597,9 +4829,8 @@ NTSTATUS QcdxIrisHandleVedEscape(QCDX_ADAPTER *a, PVOID ownerDevice, PVOID buf, 
         }
 
         s->ActiveSessionCount++;
-        if (s->ActiveSessionCount == 1u) {
-            IrisApplyPerfBoostLocked(a, s);
-        }
+        s->LastIdleTime100ns = 0ULL;
+        IrisUpdatePerfLevelLocked(a, s);
         esc->preamble.sessionHandle = slotIdx;
         esc->preamble.majorVersion = QCT_VED_API_MAJOR;
         esc->preamble.minorVersion = QCT_VED_API_MINOR;
@@ -4631,7 +4862,7 @@ NTSTATUS QcdxIrisHandleVedEscape(QCDX_ADAPTER *a, PVOID ownerDevice, PVOID buf, 
         IRIS_SESSION *sess = &s->Sessions[esc->preamble.sessionHandle - 1ULL];
         /* Idempotent teardown: succeed cleanly even if already destroyed */
         if (sess->Active) {
-            IrisDestroySessionLocked(s, sess);
+            IrisDestroySessionLocked(a, s, sess);
         }
         hdr->status = 0u;
         break;
@@ -4671,6 +4902,7 @@ NTSTATUS QcdxIrisHandleVedEscape(QCDX_ADAPTER *a, PVOID ownerDevice, PVOID buf, 
             }
             /* Defer HFI_CMD_START until OPB_CONFIG (0x2003) / VED_CMD_START_SESSION / first frame */
             sess->NeedsReconfig = TRUE;
+            IrisUpdatePerfLevelLocked(a, s);
             hdr->status = 0u;
         } else if (ph->propId == DX_VED_PROP_DEC_DPB_INFO) {
             if (size < QCT_VED_ESC_DEC_DPB_INFO_SIZE) break;
@@ -4797,7 +5029,8 @@ NTSTATUS QcdxIrisHandleVedEscape(QCDX_ADAPTER *a, PVOID ownerDevice, PVOID buf, 
             ULONG cfgLevel   = QcdxIrisReadU32(rawEsc + 0x134u);
             ULONG cfgRc      = QcdxIrisReadU32(rawEsc + 0x138u);
             ULONG cfgGop     = QcdxIrisReadU32(rawEsc + 0x140u);
-            ULONG cfgBFrames = QcdxIrisReadU32(rawEsc + 0x144u);
+            ULONG cfgBFrames = QcdxIrisDecodeVedBFramesPure(QcdxIrisReadU32(rawEsc + 0x144u));
+            ULONG cfgQp      = QcdxIrisReadU32(rawEsc + 0x148u);
             ULONG cfgMeanBr  = QcdxIrisReadU32(rawEsc + 0x14Cu);
             ULONG cfgPeakBr  = QcdxIrisReadU32(rawEsc + 0x150u);
             ULONG cfgMinQp   = rawEsc[0x15Cu];
@@ -4832,7 +5065,8 @@ NTSTATUS QcdxIrisHandleVedEscape(QCDX_ADAPTER *a, PVOID ownerDevice, PVOID buf, 
             if (cfgLevel) sess->EncLevel = cfgLevel;
             sess->EncRcMode = cfgRc;
             if (cfgGop) sess->EncIntraPeriod = cfgGop;
-            sess->EncBFrames = (cfgBFrames > 1u) ? 1u : cfgBFrames;
+            sess->EncBFrames = (cfgBFrames > 2u) ? 2u : cfgBFrames;
+            if (cfgQp) sess->EncQp = cfgQp;
             if (cfgMeanBr) sess->EncBitrate = cfgMeanBr;
             if (cfgPeakBr) sess->EncPeakBitrate = cfgPeakBr;
             sess->EncMinQp = cfgMinQp;
@@ -4875,6 +5109,21 @@ NTSTATUS QcdxIrisHandleVedEscape(QCDX_ADAPTER *a, PVOID ownerDevice, PVOID buf, 
                     hdr->status = 2u;
                     break;
                 }
+            } else if (sess->FramesSubmitted == 0u &&
+                       (QcdxIrisMapVedEncRcModePure(sess->EncRcMode) != sess->AppliedHfiRc ||
+                        sess->EncBFrames != sess->ActiveBFrames)) {
+                /* MFT updated RC mode / B-frames via a second ENC_FULL_CONFIG after START_SESSION
+                 * but before Frame 0: stop the idle HFI session so Frame 0 restarts with new props. */
+                (VOID)IrisSendSessionSimpleCmd(s, sess, IRIS_HFI_CMD_STOP, IRIS_HFI_PORT_BITSTREAM, 0u, FALSE, 200u);
+                (VOID)IrisSendSessionSimpleCmd(s, sess, IRIS_HFI_CMD_STOP, IRIS_HFI_PORT_RAW, 0u, FALSE, 200u);
+                sess->InputStarted = FALSE;
+                sess->OutputStarted = FALSE;
+                sess->Started = FALSE;
+                if (!NT_SUCCESS(IrisCalcEncIntBufSizes(sess)) ||
+                    !NT_SUCCESS(IrisAllocSessionInternalBufs(s, sess))) {
+                    hdr->status = 2u;
+                    break;
+                }
             } else {
                 (VOID)IrisConfigureSessionProps(a, s, sess, FALSE);
             }
@@ -4900,6 +5149,7 @@ NTSTATUS QcdxIrisHandleVedEscape(QCDX_ADAPTER *a, PVOID ownerDevice, PVOID buf, 
                 ((dx_ved_esc_prop_hdr_t *)buf)->preamble.recommendedEngineId = QCT_ESCAPE_ENGINE_INDEX(hdr->escapeCode);
             }
             sess->NeedsReconfig = TRUE;
+            IrisUpdatePerfLevelLocked(a, s);
             hdr->status = 0u;
         } else {
             hdr->status = 2u;
@@ -5231,8 +5481,8 @@ static ULONG IrisCollectEncodeSlotsLocked(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
     ULONG emitted = 0u;
     BOOLEAN isHevc = (sess->Codec == DX_VED_CODEC_HEVC_8BIT || sess->Codec == DX_VED_CODEC_HEVC_10BIT);
 
-    for (ULONG pass = 0u; pass < IRIS_PIPE_DEPTH; pass++) {
-        ULONG slotIdx = (sess->EncNextSlot + pass) % IRIS_PIPE_DEPTH;
+    for (ULONG pass = 0u; pass < IRIS_ENC_PIPE_DEPTH; pass++) {
+        ULONG slotIdx = (sess->EncNextSlot + pass) % IRIS_ENC_PIPE_DEPTH;
         IRIS_ENC_SLOT *es = &sess->EncPipe[slotIdx];
         if (!es->InUse) continue;
 
@@ -5356,16 +5606,35 @@ static ULONG IrisCollectEncodeSlotsLocked(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
              *   bit 0 = outputDataReady, bit 1 = outputBufferReleased, bit 2 = inputBufferReleased;
              *   metaCookie (+0x88 / esc+0x110) must equal outputBfr (+0x08 / esc+0x90);
              *   reconStatsCookie (+0x150 / esc+0x1D8) carries 0x1003 +0x118 inputCookie for MFT sample lookup. */
+            ULONGLONG outPts = es->Timestamp;
+            ULONGLONG outDts = outPts;
+            ULONGLONG outCookie = es->InputCookie;
+            if (sess->ActiveBFrames > 0u) {
+                /* Match reordered B/P output PTS back to its original inputCookie and pop monotonic DTS */
+                for (ULONG ci = 0u; ci < IRIS_ENC_REORDER_RING; ci++) {
+                    ULONG idx = (sess->EncCookiePos + IRIS_ENC_REORDER_RING - 1u - ci) % IRIS_ENC_REORDER_RING;
+                    if (sess->EncCookieTs[idx] == outPts && sess->EncCookieVal[idx] != 0ULL) {
+                        outCookie = sess->EncCookieVal[idx];
+                        break;
+                    }
+                }
+                if (sess->EncDtsCount > 0u) {
+                    outDts = sess->EncDtsRing[sess->EncDtsHead % IRIS_ENC_REORDER_RING];
+                    sess->EncDtsHead = (sess->EncDtsHead + 1u) % IRIS_ENC_REORDER_RING;
+                    sess->EncDtsCount--;
+                    if (outDts > outPts) outDts = outPts;
+                }
+            }
             encEvt.flags = 0x7u;
             encEvt.outputBfr = es->OutBfr;
             encEvt.filledOffset = 0u;
             encEvt.filledLen = filledLen;
             encEvt.frameType = vedFt;
-            encEvt.pts = es->Timestamp;
-            encEvt.dts = es->Timestamp;
+            encEvt.pts = outPts;
+            encEvt.dts = outDts;
             encEvt.metaCookie = es->OutBfr;
             encEvt.inputBfr = es->InBfr;
-            encEvt.reconStatsCookie = es->InputCookie;
+            encEvt.reconStatsCookie = outCookie;
             IrisSessionPushEvent(sess, DX_VED_EVT_ENCODE_DONE, 0u, &encEvt, sizeof(encEvt));
 
             sess->FramesCompleted++;
@@ -5414,13 +5683,17 @@ static VOID IrisDrainSessionPipeLocked(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
     if (!s || !sess || sess->PipeCount <= targetMaxInFlight) return;
 
     ULONGLONG start = KeQueryInterruptTime();
-    ULONGLONG spinEnd = start + 15000ULL;   /* 1.5 ms fast micro-spin */
+    uint32_t spinBudgetUs = 0u;
+    (VOID)QcdxIrisComputePollDelayUsPure(s->CurrentPllMhz, 0u, &spinBudgetUs);
+    ULONGLONG spinEnd = start + (ULONGLONG)spinBudgetUs * 10ULL;
     ULONGLONG timeoutEnd = start + 2500000ULL; /* 250 ms safety cap */
+    ULONG emptyIters = 0u;
 
     while (sess->PipeCount > targetMaxInFlight) {
         BOOLEAN dummyOk = FALSE;
         (VOID)IrisDrainMessages(s, sess->HfiSessionId, 0u, 0u, 0u, &dummyOk, sess);
-        (VOID)IrisCollectReadySlotsLocked(a, s, sess, ctx);
+        ULONG got = IrisCollectReadySlotsLocked(a, s, sess, ctx);
+        if (got > 0u) emptyIters = 0u;
         if (sess->PipeCount <= targetMaxInFlight) break;
         ULONGLONG now = KeQueryInterruptTime();
         if (now >= timeoutEnd) {
@@ -5432,7 +5705,9 @@ static VOID IrisDrainSessionPipeLocked(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
         if (now < spinEnd) {
             KeStallExecutionProcessor(10);
         } else {
-            IrisWaitHiResUs(s, 250u);
+            ULONG waitUs = QcdxIrisComputePollDelayUsPure(s->CurrentPllMhz, emptyIters, NULL);
+            if (emptyIters < 16u) emptyIters++;
+            IrisWaitHiResUs(s, waitUs);
         }
     }
 }
@@ -5958,25 +6233,28 @@ static NTSTATUS IrisExecuteFrameSubmit(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
         (VOID)IrisDrainMessages(s, sess->HfiSessionId, 0u, 0u, 0u, &dummyOk, sess);
         (VOID)IrisCollectEncodeSlotsLocked(a, s, sess);
 
-        /* Pick a free slot; if all 4 slots are in-flight, poll with 120us HiResTimer up to 500 ms */
-        ULONG slotIdx = IRIS_PIPE_DEPTH;
+        /* Pick a free slot; if all slots are in-flight, poll with adaptive HiResTimer up to 500 ms */
+        ULONG slotIdx = IRIS_ENC_PIPE_DEPTH;
         ULONGLONG slotWaitEnd = KeQueryInterruptTime() + 5000000ULL;
+        ULONG slotWaitIters = 0u;
         for (;;) {
-            for (ULONG i = 0u; i < IRIS_PIPE_DEPTH; i++) {
-                ULONG cand = (sess->EncNextSlot + i) % IRIS_PIPE_DEPTH;
+            for (ULONG i = 0u; i < IRIS_ENC_PIPE_DEPTH; i++) {
+                ULONG cand = (sess->EncNextSlot + i) % IRIS_ENC_PIPE_DEPTH;
                 if (!sess->EncPipe[cand].InUse) {
                     slotIdx = cand;
                     break;
                 }
             }
-            if (slotIdx < IRIS_PIPE_DEPTH || sess->SessionErrored) break;
+            if (slotIdx < IRIS_ENC_PIPE_DEPTH || sess->SessionErrored) break;
             (VOID)IrisDrainMessages(s, sess->HfiSessionId, 0u, 0u, 0u, &dummyOk, sess);
             (VOID)IrisCollectEncodeSlotsLocked(a, s, sess);
             if (KeQueryInterruptTime() >= slotWaitEnd) break;
-            IrisWaitHiResUs(s, 120u);
+            ULONG waitUs = QcdxIrisComputePollDelayUsPure(s->CurrentPllMhz, slotWaitIters, NULL);
+            if (slotWaitIters < 16u) slotWaitIters++;
+            IrisWaitHiResUs(s, waitUs);
         }
         if (sess->SessionErrored) return STATUS_UNSUCCESSFUL;
-        if (slotIdx >= IRIS_PIPE_DEPTH) {
+        if (slotIdx >= IRIS_ENC_PIPE_DEPTH) {
             QcdxTraceRecord(a, 0xF8u, 4u, sess->EncPipeCount, sess->FramesCompleted, STATUS_IO_TIMEOUT);
             return STATUS_IO_TIMEOUT;
         }
@@ -6007,8 +6285,10 @@ static NTSTATUS IrisExecuteFrameSubmit(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
             ULONG srcUvOff = chromaDelta ? chromaDelta
                                          : (srcYScan >= h ? (srcPitch * srcYScan) : (srcPitch * h));
 
-            /* Fast path: DirectIn VCM zero-copy (maps user D3D11 NV12/P010 pages into CB81) */
-            if (!inIsUbwc &&
+            /* Fast path: DirectIn VCM zero-copy (maps user D3D11 NV12/P010 pages into CB81).
+             * Keep StagingIn when ActiveBFrames > 0 so reordered B-frame inputs remain safe
+             * even if UMD recycles input textures on output completion. */
+            if (!inIsUbwc && sess->ActiveBFrames == 0u &&
                 IrisTryMapDirectInLocked(a, s, sess, slotIdx, root, encInVa,
                                          srcPitch, srcUvOff, srcAllocBytes,
                                          &directInIova, &directInBytes)) {
@@ -6098,8 +6378,19 @@ static NTSTATUS IrisExecuteFrameSubmit(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
         es->InBfr = encInVa;
         es->Timestamp = sess->LastTimestamp;
         es->InputCookie = sess->LastInputCookie;
+        if (sess->ActiveBFrames > 0u) {
+            ULONG cPos = sess->EncCookiePos % IRIS_ENC_REORDER_RING;
+            sess->EncCookieTs[cPos] = es->Timestamp;
+            sess->EncCookieVal[cPos] = es->InputCookie;
+            sess->EncCookiePos = (cPos + 1u) % IRIS_ENC_REORDER_RING;
+            if (sess->EncDtsCount < IRIS_ENC_REORDER_RING) {
+                ULONG dPos = (sess->EncDtsHead + sess->EncDtsCount) % IRIS_ENC_REORDER_RING;
+                sess->EncDtsRing[dPos] = es->Timestamp;
+                sess->EncDtsCount++;
+            }
+        }
         sess->EncPipeCount++;
-        sess->EncNextSlot = (slotIdx + 1u) % IRIS_PIPE_DEPTH;
+        sess->EncNextSlot = (slotIdx + 1u) % IRIS_ENC_PIPE_DEPTH;
 
         /* Match Linux mainline iris_hfi_gen2_session_queue_buffer: separate HFI headers
          * for PORT_BITSTREAM (output) and PORT_RAW (input). */
@@ -6124,11 +6415,11 @@ static NTSTATUS IrisExecuteFrameSubmit(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
             return st;
         }
 
-        /* Frame 0 in STAGE_2 is buffered in FW lookahead -> 0ms non-blocking drain (no 20ms stall).
-         * Once >=2 frames are in flight, wait with 120us HiResTimer so the completed frame event is
-         * already queued before qcvidencarm64xum's GET_NEXT_EVT thread falls into Sleep(1ms). */
+        /* Frames 0..ActiveBFrames in STAGE_2 are buffered in FW lookahead -> 0ms non-blocking drain.
+         * Once > 1 + ActiveBFrames are in flight, wait with 120us HiResTimer so the completed frame event
+         * is already queued before qcvidencarm64xum's GET_NEXT_EVT thread falls into Sleep(1ms). */
         BOOLEAN gotOut = FALSE;
-        if (sess->EncPipeCount <= 1u) {
+        if (sess->EncPipeCount <= 1u + sess->ActiveBFrames) {
             (VOID)IrisDrainMessages(s, sess->HfiSessionId, 0u, 0u, 0u, &gotOut, sess);
         } else {
             (VOID)IrisDrainMessages(s, sess->HfiSessionId, IRIS_HFI_CMD_BUFFER, 0u, 100u, &gotOut, sess);
@@ -6671,7 +6962,7 @@ static NTSTATUS IrisExecuteDirectVedCmd(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
                 (VOID)IrisDrainMessages(s, sess->HfiSessionId, 0u, 0u, 5u, &dummyOk, sess);
                 (VOID)IrisCollectEncodeSlotsLocked(a, s, sess);
                 BOOLEAN pendingOut = FALSE;
-                for (ULONG i = 0u; i < IRIS_PIPE_DEPTH; i++) {
+                for (ULONG i = 0u; i < IRIS_ENC_PIPE_DEPTH; i++) {
                     if (sess->EncPipe[i].InUse && !sess->EncPipe[i].EventEmitted) {
                         pendingOut = TRUE;
                         break;
@@ -6686,6 +6977,8 @@ static NTSTATUS IrisExecuteDirectVedCmd(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
                             sess->LastOutFilledLen, drainSt);
             RtlZeroMemory(sess->EncPipe, sizeof(sess->EncPipe));
             sess->EncPipeCount = 0u;
+            sess->EncDtsHead = 0u;
+            sess->EncDtsCount = 0u;
             IrisSessionPushEvent(sess, DX_VED_EVT_EOS_COMPLETE, 0u, NULL, 0u);
             return STATUS_SUCCESS;
         }
@@ -6856,18 +7149,11 @@ static NTSTATUS IrisExecuteDirectVedCmd(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
             sess->ForceIdr = (frameType == 1u);
         }
         if (dynBitrate >= 64000u && dynBitrate != sess->EncBitrate) {
-            sess->EncBitrate = dynBitrate;
+            ULONG clampedBr = (dynBitrate > 200000000u) ? 200000000u : dynBitrate;
+            sess->EncBitrate = clampedBr;
+            if (sess->EncPeakBitrate < clampedBr) sess->EncPeakBitrate = clampedBr;
             if (sess->IsEncode && sess->Started && s->State == 2u) {
-                UCHAR propBuf[128];
-                RtlZeroMemory(propBuf, sizeof(propBuf));
-                IRIS_HFI_HEADER *ph = (IRIS_HFI_HEADER *)propBuf;
-                ph->Size = sizeof(IRIS_HFI_HEADER);
-                ph->SessionId = sess->HfiSessionId;
-                ph->HeaderId = s->HeaderId++;
-                IrisAppendPkt(ph, IRIS_HFI_PROP_TOTAL_BITRATE, IRIS_HFI_HOST_NONE,
-                              IRIS_HFI_PAYLOAD_U32, IRIS_HFI_PORT_RAW,
-                              &s->PacketId, &dynBitrate, sizeof(dynBitrate));
-                (VOID)IrisQueueWrite(s, ph, ph->Size);
+                (VOID)IrisConfigureSessionProps(a, s, sess, FALSE);
             }
         }
         return STATUS_SUCCESS;
@@ -6889,6 +7175,38 @@ static NTSTATUS IrisExecuteDirectVedCmd(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
             sess->LastFrameType = encInfo.frameType;
             if (encInfo.frameType == 1u || encInfo.frameType == 8u) {
                 sess->ForceIdr = TRUE;
+            }
+            BOOLEAN dynChanged = FALSE;
+            if (encInfo.dynBitrate >= 64000u && encInfo.dynBitrate <= 200000000u &&
+                encInfo.dynBitrate != sess->EncBitrate) {
+                sess->EncBitrate = encInfo.dynBitrate;
+                if (sess->EncPeakBitrate < encInfo.dynBitrate) {
+                    sess->EncPeakBitrate = encInfo.dynBitrate;
+                }
+                dynChanged = TRUE;
+            }
+            if (encInfo.dynQp != 0u && encInfo.dynQp != sess->EncQp) {
+                ULONG q0 = encInfo.dynQp & 0xFFu;
+                ULONG q1 = (encInfo.dynQp >> 8) & 0xFFu;
+                ULONG q2 = (encInfo.dynQp >> 16) & 0xFFu;
+                ULONG q3 = (encInfo.dynQp >> 24) & 0xFFu;
+                if (q3 == 0u && q0 >= 1u && q0 <= 51u && q1 <= 51u && q2 <= 51u) {
+                    sess->EncQp = encInfo.dynQp;
+                    dynChanged = TRUE;
+                }
+            }
+            if (a && (sess->FramesSubmitted == 0u || dynChanged || encInfo.dynFlags != 0u ||
+                      encInfo.dynField2 != 0u || encInfo.dynField3 != 0u || encInfo.dynField4 != 0u)) {
+                QcdxTraceRecord(a, 0xF8u, 13u, encInfo.dynBitrate,
+                                ((encInfo.dynQp & 0xFFFFu) << 16) | (encInfo.dynFlags & 0xFFFFu),
+                                (NTSTATUS)encInfo.encFlags);
+                if (encInfo.dynField2 != 0u || encInfo.dynField3 != 0u || encInfo.dynField4 != 0u) {
+                    QcdxTraceRecord(a, 0xF8u, 14u, encInfo.dynField2, encInfo.dynField3,
+                                    (NTSTATUS)encInfo.dynField4);
+                }
+            }
+            if (dynChanged && sess->Started && s->State == 2u) {
+                (VOID)IrisConfigureSessionProps(a, s, sess, FALSE);
             }
             ULONGLONG uw = QcdxIrisClampDim(encInfo.width ? encInfo.width : sess->Width, 1280u, 96u, DX_VED_MAX_WIDTH);
             ULONGLONG uh = QcdxIrisClampDim(encInfo.height ? encInfo.height : sess->Height, 720u, 96u, DX_VED_MAX_HEIGHT);
@@ -7034,6 +7352,7 @@ static NTSTATUS IrisSubmitVideoCore(QCDX_ADAPTER *a, const QCDX_DMA *dma,
         st = IrisBootLocked(a, s);
     }
     if (NT_SUCCESS(st)) {
+        s->ConsecutiveEmptyPolls = 0u;
         if (bytes >= sizeof(qct_privdata_block_header_t)) {
             const qct_privdata_block_header_t *sub = (const qct_privdata_block_header_t *)payload;
             traceTag = (ULONG)sub->blockId;
@@ -7133,7 +7452,9 @@ ULONG QcdxIrisPollVideoCompletions(QCDX_ADAPTER *a, BOOLEAN waitShort, ULONG *in
     KeWaitForSingleObject(&s->Lock, Executive, KernelMode, FALSE, NULL);
     if (s->State == 2u) {
         ULONGLONG start = KeQueryInterruptTime();
-        ULONGLONG spinEnd = start + 5000ULL; /* 500 us micro-spin before yielding */
+        uint32_t spinBudgetUs = 0u;
+        ULONG waitUs = QcdxIrisComputePollDelayUsPure(s->CurrentPllMhz, s->ConsecutiveEmptyPolls, &spinBudgetUs);
+        ULONGLONG spinEnd = start + (ULONGLONG)spinBudgetUs * 10ULL;
         ULONGLONG freqKhz = (a->QpcFreqKhz != 0ULL) ? a->QpcFreqKhz : 19200ULL;
         ULONGLONG maxSlotTicks = freqKhz * 250ULL; /* 250 ms per-slot watchdog */
         for (;;) {
@@ -7154,14 +7475,18 @@ ULONG QcdxIrisPollVideoCompletions(QCDX_ADAPTER *a, BOOLEAN waitShort, ULONG *in
                 }
                 totalInFlight += sess->PipeCount;
             }
+            if (asyncCtx.DoneCount > 0u || totalInFlight == 0u) {
+                s->ConsecutiveEmptyPolls = 0u;
+            }
             if (!waitShort || asyncCtx.DoneCount > 0u || totalInFlight == 0u ||
                 !IsListEmpty(&a->VideoPending) || a->Stopping) {
                 break;
             }
-            if (KeQueryInterruptTime() < spinEnd) {
+            if (spinBudgetUs > 0u && KeQueryInterruptTime() < spinEnd) {
                 KeStallExecutionProcessor(10);
             } else {
-                IrisWaitHiResUs(s, 120u);
+                if (s->ConsecutiveEmptyPolls < 16u) s->ConsecutiveEmptyPolls++;
+                IrisWaitHiResUs(s, waitUs);
                 break;
             }
         }
@@ -7182,6 +7507,51 @@ ULONG QcdxIrisPollVideoCompletions(QCDX_ADAPTER *a, BOOLEAN waitShort, ULONG *in
     IrisFinishCollectedJobs(a, &asyncCtx);
     ExReleaseRundownProtection(&a->IrisVpuRundown);
     return asyncCtx.DoneCount;
+}
+
+VOID QcdxIrisCheckIdleCollapse(QCDX_ADAPTER *a, ULONG *nextTimeoutMsOut) {
+    if (nextTimeoutMsOut) *nextTimeoutMsOut = 0u;
+    if (!a || a->EnableIrisVpu < 2u || !a->IrisVpu || a->Stopping) return;
+    if (!ExAcquireRundownProtection(&a->IrisVpuRundown)) return;
+
+    QCDX_IRIS_STATE *s = (QCDX_IRIS_STATE *)a->IrisVpu;
+    if (s && s->LockInit) {
+        KeWaitForSingleObject(&s->Lock, Executive, KernelMode, FALSE, NULL);
+        if (s->State == 2u && s->ActiveSessionCount == 0u) {
+            ULONG idleMs = 5000u;
+            ULONG regMs = 0u;
+            if (QcdxReadServiceDwordParam(L"IrisIdleCollapseMs", &regMs)) {
+                idleMs = regMs;
+            }
+            if (idleMs > 0u) {
+                if (idleMs < 1000u) idleMs = 1000u;
+                if (idleMs > 600000u) idleMs = 600000u;
+                ULONGLONG now100ns = KeQueryInterruptTime();
+                if (s->LastIdleTime100ns == 0ULL) {
+                    s->LastIdleTime100ns = now100ns;
+                }
+                ULONGLONG elapsedMs = (now100ns >= s->LastIdleTime100ns)
+                                      ? ((now100ns - s->LastIdleTime100ns) / 10000ULL)
+                                      : 0ULL;
+                if (elapsedMs >= (ULONGLONG)idleMs) {
+                    if (InterlockedCompareExchange(&a->VideoPendingCount, 0, 0) == 0 &&
+                        IsListEmpty(&a->VideoPending)) {
+                        IrisShutdownLocked(s);
+                        s->IdleCollapseCount++;
+                        s->LastIdleTime100ns = 0ULL;
+                        QcdxTraceRecord(a, 0xF9u, 0x49444C45u /* 'IDLE' */,
+                                        s->IdleCollapseCount, idleMs, STATUS_SUCCESS);
+                    } else if (nextTimeoutMsOut) {
+                        *nextTimeoutMsOut = 250u;
+                    }
+                } else if (nextTimeoutMsOut) {
+                    *nextTimeoutMsOut = idleMs - (ULONG)elapsedMs;
+                }
+            }
+        }
+        KeReleaseMutex(&s->Lock, FALSE);
+    }
+    ExReleaseRundownProtection(&a->IrisVpuRundown);
 }
 
 VOID QcdxIrisDrainAllVideo(QCDX_ADAPTER *a) {
@@ -7251,7 +7621,7 @@ VOID QcdxIrisCleanupOwner(QCDX_ADAPTER *a, PVOID ownerDevice, PVOID ownerProcess
         if ((ownerDevice && sess->OwnerDevice == ownerDevice) ||
             (ownerProcess && sess->OwnerProcess == ownerProcess)) {
             ULONG h = sess->Handle;
-            IrisDestroySessionLocked(s, sess);
+            IrisDestroySessionLocked(a, s, sess);
             QcdxTraceRecord(a, 0xF9u,
                             (ownerDevice ? 1u : 2u),
                             (h << 16) | (s->ActiveSessionCount & 0xFFFFu),

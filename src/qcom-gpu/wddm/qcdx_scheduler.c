@@ -1268,7 +1268,15 @@ VOID QcdxVideoWorker(PVOID context) {
     QCDX_ADAPTER *a = context;
     KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY - 1);
     for (;;) {
-        KeWaitForSingleObject(&a->VideoWake, Executive, KernelMode, FALSE, NULL);
+        ULONG idleTimeoutMs = 0u;
+        QcdxIrisCheckIdleCollapse(a, &idleTimeoutMs);
+        LARGE_INTEGER idleTimeout;
+        PLARGE_INTEGER waitTimeout = NULL;
+        if (idleTimeoutMs > 0u) {
+            idleTimeout.QuadPart = -(LONGLONG)idleTimeoutMs * 10000LL;
+            waitTimeout = &idleTimeout;
+        }
+        KeWaitForSingleObject(&a->VideoWake, Executive, KernelMode, FALSE, waitTimeout);
         if (a->Stopping) break;
 
         for (;;) {

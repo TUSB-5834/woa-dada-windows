@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=Display
 ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=12/13/2026,32.0.8750.203
+DriverVer=12/14/2026,32.0.8750.206
 CatalogFile=qcdxkm8750.cat
 PnpLockdown=1
 
@@ -96,6 +96,8 @@ HKR,Parameters,EnableGgpmCounters,0x00010003,0
 HKR,Parameters,EnableLtpoVrr,0x00010003,1
 ; EnableIrisVpu: 0=off, 1=Stage 1 PAS 9 + HFI Gen2 bring-up, 2=full 8-node VPU35 decode/encode
 HKR,Parameters,EnableIrisVpu,0x00010003,0
+; IrisIdleCollapseMs: Auto power-off Iris VPU35 (PAS + MVS0/MVS0C GDSCs + PLL0 standby) after idle ms (0=disable)
+HKR,Parameters,IrisIdleCollapseMs,0x00010003,5000
 ; EnableHwCursor: 1=DPU DMA4/DMA5 + LM Stage 6 hardware mouse cursor (up to 128x128 ARGB + HDR10 PQ + smooth rotation)
 HKR,Parameters,EnableHwCursor,0x00010003,1
 ; EnableHdrFp16: 0=ARGB10 HDR10 only, 1=SM8750 SSPP_FP16 scRGB direct scanout + HDR multi-plane MPO, 2=one-shot test

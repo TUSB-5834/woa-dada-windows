@@ -740,14 +740,55 @@ static __inline uint32_t QcdxIrisMapVedEncLevelPure(uint32_t codec, uint32_t ved
     return (lvl < minLvl) ? minLvl : lvl;
 }
 
+static __inline uint32_t QcdxIrisDecodeVedBFramesPure(uint32_t rawWord) {
+    /* Verified in qcvidencarm64xum.DLL (0x18001f860..0x18001f874):
+     * ENC_FULL_CONFIG +0x144 packs bit 0 = enable/flag, bits [31:1] = numBFrames. */
+    return rawWord >> 1;
+}
+
+static __inline uint32_t QcdxIrisClampEncBFramesPure(uint32_t reqBFrames, uint32_t stage,
+                                                     int isHevc, uint32_t hfiProfile,
+                                                     uint32_t width, uint32_t height) {
+    /* SM8750 vpu35_4v.mbn / Linux iris_ctrls.c:
+     * B-frames require STAGE_2 (VBR/CQP), non-Baseline H.264 (or HEVC), and <= 4K. */
+    if (stage != 2u || (!isHevc && hfiProfile == 0u)) return 0u;
+    if ((uint64_t)width * (uint64_t)height > 4096ULL * 2160ULL) return 0u;
+    return (reqBFrames > 2u) ? 2u : reqBFrames;
+}
+
+static __inline uint32_t QcdxIrisPackCqpPure(uint32_t rawQp) {
+    /* HFI_PROP_QP_PACKED: bits [26:24] = 0x7 (I/P/B enable), [23:16]=B, [15:8]=P, [7:0]=I.
+     * Accepts either a single scalar QP (1..51) or pre-packed (qpB<<16)|(qpP<<8)|qpI. */
+    uint32_t qpI = rawQp & 0xFFu;
+    uint32_t qpP = (rawQp >> 8) & 0xFFu;
+    uint32_t qpB = (rawQp >> 16) & 0xFFu;
+    if (qpI == 0u) qpI = 20u;
+    if (qpI > 51u) qpI = 51u;
+    if (qpP == 0u) qpP = qpI;
+    if (qpP > 51u) qpP = 51u;
+    if (qpB == 0u) qpB = qpP;
+    if (qpB > 51u) qpB = 51u;
+    return (0x7u << 24) | (qpB << 16) | (qpP << 8) | qpI;
+}
+
+static __inline uint32_t QcdxIrisPackMinMaxQpPure(uint32_t qp) {
+    /* HFI_PROP_MIN_QP_PACKED / HFI_PROP_MAX_QP_PACKED: [23:16]=B, [15:8]=P, [7:0]=I (1..51). */
+    if (qp == 0u) return 0u;
+    if (qp > 51u) qp = 51u;
+    return (qp << 16) | (qp << 8) | qp;
+}
+
 static __inline uint32_t QcdxIrisMapVedEncRcModePure(uint32_t vedRcMode) {
-    /* HFI Gen2: 0=VBR_CFR, 1=CBR_CFR, 2=CQ, 3=OFF, 4=CBR_VFR */
+    /* Verified live against qcvidencarm64xmfth2648480.DLL + qcvidencarm64xum.DLL (0x18001f9cc):
+     * MFT CODECAPI_AVEncCommonRateControlMode (0=CBR, 1=PeakVBR, 2=VBR, 3=Quality/CQP) maps to
+     * VED rawEsc+0x138 = 1, 2, 3, 4 respectively.
+     * HFI Gen2: 0=VBR_CFR, 1=CBR_CFR, 2=CQ, 3=OFF (CQP), 4=CBR_VFR. */
     switch (vedRcMode) {
     case 0u: return 3u; /* OFF / CQP */
-    case 1u: return 0u; /* VBR_CFR */
-    case 2u: return 0u; /* VBR_CFR */
-    case 3u: return 1u; /* CBR_CFR */
-    case 4u: return 1u; /* CBR_CFR */
+    case 1u: return 1u; /* MFT 0 (CBR) -> CBR_CFR (STAGE_1) */
+    case 2u: return 0u; /* MFT 1 (PeakConstrainedVBR) -> VBR_CFR (STAGE_2) */
+    case 3u: return 0u; /* MFT 2 (UnconstrainedVBR) -> VBR_CFR (STAGE_2) */
+    case 4u: return 3u; /* MFT 3 (Quality / CQP) -> OFF / CQP (STAGE_2) */
     default: return 0u; /* VBR_CFR */
     }
 }
@@ -782,8 +823,15 @@ typedef struct qcdx_iris_enc_0x1003_info {
     uint32_t          height;
     uint32_t          chromaDelta;
     uint32_t          encFlags;
+    uint32_t          dynBitrate;
+    uint32_t          dynQp;
+    uint32_t          dynFlags;
+    uint32_t          dynField2; /* +0x388 (v86 = v6[21]) */
+    uint32_t          dynField3; /* +0x394 (v88 = v6[23]) */
+    uint32_t          dynField4; /* +0x398 (v89 = v6[24]) */
     uint8_t           frameType;
     uint8_t           pad[3];
+    uint32_t          reserved;
 } qcdx_iris_enc_0x1003_info_t;
 
 /* Exact qcvidencarm64xum.DLL / qcdxkm8480.sys VedCmdProcessFrame_Encode (0x1003, 0x408 B) parser:
@@ -814,8 +862,22 @@ static __inline int QcdxIrisExtractEnc0x1003Pure(const uint8_t *cmdBytes, uint32
     if (cmdAvail >= 0x36Cu) {
         outInfo->frameType = cmdBytes[0x368u];
     }
+    if (cmdAvail >= 0x374u) {
+        outInfo->dynBitrate = QcdxIrisReadU32(cmdBytes + 0x36Cu);
+        outInfo->dynQp = QcdxIrisReadU32(cmdBytes + 0x370u);
+    }
+    if (cmdAvail >= 0x38Cu) {
+        outInfo->dynFlags = QcdxIrisReadU32(cmdBytes + 0x384u);
+        outInfo->dynField2 = QcdxIrisReadU32(cmdBytes + 0x388u);
+    } else if (cmdAvail >= 0x388u) {
+        outInfo->dynFlags = QcdxIrisReadU32(cmdBytes + 0x384u);
+    }
     if (cmdAvail >= 0x394u) {
         outInfo->encFlags = QcdxIrisReadU32(cmdBytes + 0x390u);
+    }
+    if (cmdAvail >= 0x39Cu) {
+        outInfo->dynField3 = QcdxIrisReadU32(cmdBytes + 0x394u);
+        outInfo->dynField4 = QcdxIrisReadU32(cmdBytes + 0x398u);
     }
     if (!outInfo->inYuv.gpuVa || !outInfo->outBs.gpuVa) {
         return 0;
@@ -1214,6 +1276,79 @@ static __inline int QcdxIrisExtractDecode0x1003Pure(const uint8_t *cmdBytes, uin
     return 1;
 }
 
+/* ---- Dynamic DVFS & Adaptive Polling Pure C17 Helpers (SM8750 Iris VPU35) ---- */
+
+/* Select the lowest SM8750 Taycan Elu PLL0 OPP (720/1014/1260/1332/1600/1710/1890 MHz)
+ * sufficient for the aggregate weighted pixel throughput across active video sessions.
+ *   <= 136 Mpx/s (1080p60 8-bit)        ->  720 MHz (no RPMh boost needed)
+ *   <= 290 Mpx/s (4K30 / 1080p120)      -> 1014 MHz
+ *   <= 540 Mpx/s (4K60 SDR)             -> 1332 MHz
+ *   <= 830 Mpx/s (4K60 10-bit/AV1/enc)  -> 1600 MHz
+ *   <= 1160 Mpx/s (4K120 / 8K30)        -> 1710 MHz
+ *   >  1160 Mpx/s (8K60 / 4K+ encode)   -> 1890 MHz
+ * Clamped to maxPllMhz (from IrisVpuPllMhz registry parameter). */
+static __inline uint32_t QcdxIrisComputeTargetPllMhzPure(uint64_t weightedPxPerSec,
+                                                         uint32_t maxPllMhz) {
+    if (maxPllMhz <= 720u) return 720u;
+    uint32_t target = 720u;
+    if (weightedPxPerSec > 1160000000ULL)      target = 1890u;
+    else if (weightedPxPerSec > 830000000ULL)  target = 1710u;
+    else if (weightedPxPerSec > 540000000ULL)  target = 1600u;
+    else if (weightedPxPerSec > 290000000ULL)  target = 1332u;
+    else if (weightedPxPerSec > 136000000ULL)  target = 1014u;
+    else                                       target = 720u;
+    if (target > maxPllMhz) {
+        if (maxPllMhz >= 1890u)      target = 1890u;
+        else if (maxPllMhz >= 1710u) target = 1710u;
+        else if (maxPllMhz >= 1600u) target = 1600u;
+        else if (maxPllMhz >= 1332u) target = 1332u;
+        else if (maxPllMhz >= 1260u) target = 1260u;
+        else if (maxPllMhz >= 1014u) target = 1014u;
+        else                         target = 720u;
+    }
+    return target;
+}
+
+static __inline uint64_t QcdxIrisComputeTargetBwBytesPure(uint32_t pllMhz) {
+    if (pllMhz >= 1890u) return 8000000000ULL;
+    if (pllMhz >= 1710u) return 7000000000ULL;
+    if (pllMhz >= 1600u) return 6000000000ULL;
+    if (pllMhz >= 1332u) return 4000000000ULL;
+    if (pllMhz >= 1014u) return 2500000000ULL;
+    return 0ULL;
+}
+
+/* Compute adaptive completion wait (us) and micro-spin budget (us).
+ * Eliminates the 500 us KeStallExecutionProcessor busy-spin on all normal workloads
+ * (<= 4K60 / <= 1600 MHz) and scales wakeup intervals with VPU load + empty poll backoff. */
+static __inline uint32_t QcdxIrisComputePollDelayUsPure(uint32_t currentPllMhz,
+                                                        uint32_t emptyPolls,
+                                                        uint32_t *spinUsOut) {
+    uint32_t spinUs = 0u;
+    uint32_t waitUs = 500u;
+    if (currentPllMhz >= 1710u) {
+        /* 8K / 4K120 high-throughput burst: tiny 60 us spin on first poll, 120..500 us backoff */
+        spinUs = (emptyPolls == 0u) ? 60u : 0u;
+        if (emptyPolls == 0u)      waitUs = 120u;
+        else if (emptyPolls <= 2u) waitUs = 250u;
+        else                       waitUs = 500u;
+    } else if (currentPllMhz >= 1260u) {
+        /* 4K60 / 4K HDR / encode: zero busy-spin, 250..800 us backoff */
+        spinUs = 0u;
+        if (emptyPolls == 0u)      waitUs = 250u;
+        else if (emptyPolls <= 2u) waitUs = 500u;
+        else                       waitUs = 800u;
+    } else {
+        /* <= 1080p60 / 4K30 (720/1014 MHz): zero busy-spin, 500..1500 us backoff (~1-2 wakeups/frame) */
+        spinUs = 0u;
+        if (emptyPolls == 0u)      waitUs = 500u;
+        else if (emptyPolls <= 2u) waitUs = 1000u;
+        else                       waitUs = 1500u;
+    }
+    if (spinUsOut) *spinUsOut = spinUs;
+    return waitUs;
+}
+
 #ifndef QCDX_HOST_TEST
 typedef struct QCDX_ADAPTER QCDX_ADAPTER;
 typedef struct QCDX_DMA QCDX_DMA;
@@ -1225,6 +1360,7 @@ NTSTATUS QcdxIrisHandleVedEscape(QCDX_ADAPTER *a, PVOID ownerDevice, PVOID buf, 
 NTSTATUS QcdxIrisSubmitVideo(QCDX_ADAPTER *a, const QCDX_DMA *dma);
 NTSTATUS QcdxIrisSubmitVideoAsync(QCDX_ADAPTER *a, QCDX_JOB *job, BOOLEAN *deferredOut);
 ULONG QcdxIrisPollVideoCompletions(QCDX_ADAPTER *a, BOOLEAN waitShort, ULONG *inFlightOut);
+VOID QcdxIrisCheckIdleCollapse(QCDX_ADAPTER *a, ULONG *nextTimeoutMsOut);
 VOID QcdxIrisDrainAllVideo(QCDX_ADAPTER *a);
 VOID QcdxIrisCleanupOwner(QCDX_ADAPTER *a, PVOID ownerDevice, PVOID ownerProcess);
 VOID QcdxIrisShutdown(QCDX_ADAPTER *a);
