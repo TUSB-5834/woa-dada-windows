@@ -605,7 +605,8 @@ static VOID QcdxDisplayLtpoTick(QCDX_ADAPTER *a, ULONGLONG *nextWaitOut) {
             targetHz = DadaRateSupported(a->RefreshRate) ? a->RefreshRate : 120u;
             if (a->PhysicalRefreshRate != targetHz &&
                 (!a->LtpoEnabled || !a->LtpoIdleHz || wakeReq || !a->LtpoActive)) {
-                (VOID)QcdxPanelApplyRateLocked(a, targetHz, FALSE, TRUE);
+                BOOLEAN drain = (targetHz < a->PhysicalRefreshRate);
+                (VOID)QcdxPanelApplyRateLocked(a, targetHz, FALSE, drain);
             }
         }
         KeReleaseMutex(&a->DisplayPowerLock, FALSE);
@@ -1241,9 +1242,9 @@ NTSTATUS QcdxDisplayDeviceDescriptor(QCDX_ADAPTER *a, ULONG child, PDXGK_DEVICE_
         0x0f,0x50,0x54,0x00,0x00,0x00,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,
         0x01,0x01,0x01,0x01,0x01,0x01,0x88,0xa3,0xb0,0x40,0x40,0x6e,0x5a,0xa0,0x10,0x10,
         0x88,0x00,0x45,0x9a,0x00,0x00,0x00,0x1e,0xc4,0x51,0xb0,0x40,0x40,0x6e,0x5a,0xa0,
-        0x10,0x10,0x88,0x00,0x45,0x9a,0x00,0x00,0x00,0x1e,0x00,0x00,0x00,0xfd,0x02,0x18,
-        0x78,0x42,0x4d,0x2a,0x00,0x0a,0x20,0x20,0x20,0x20,0x20,0x20,0x00,0x00,0x00,0xfc,
-        0x00,0x58,0x69,0x61,0x6f,0x6d,0x69,0x20,0x31,0x35,0x0a,0x20,0x20,0x20,0x01,0x35,
+        0x10,0x10,0x88,0x00,0x45,0x9a,0x00,0x00,0x00,0x1e,0x00,0x00,0x00,0xfd,0x08,0x18,
+        0x78,0x42,0x4d,0x2a,0x01,0x0a,0x20,0x20,0x20,0x20,0x20,0x20,0x00,0x00,0x00,0xfc,
+        0x00,0x58,0x69,0x61,0x6f,0x6d,0x69,0x20,0x31,0x35,0x0a,0x20,0x20,0x20,0x01,0x2e,
         0x02,0x03,0x12,0x80,0xe3,0x05,0xc0,0x80,0xe6,0x06,0x07,0x01,0xa0,0x8b,0x12,0xe2,
         0x00,0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
         0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
@@ -2242,6 +2243,7 @@ static NTSTATUS TargetModes(QCDX_ADAPTER *a, D3DKMDT_HVIDPN h, const DXGK_VIDPN_
     NTSTATUS status = v->pfnCreateNewTargetModeSet(h, 0, &set, &i);
     if (!NT_SUCCESS(status)) return status;
 
+    NTSTATUS drrStatus = STATUS_NOT_SUPPORTED;
     for (ULONG n = 0; NT_SUCCESS(status) && n < DADA_RATE_COUNT; n++) {
         D3DKMDT_VIDPN_TARGET_MODE *m = NULL;
         status = i->pfnCreateNewModeInfo(set, &m);
@@ -2251,8 +2253,15 @@ static NTSTATUS TargetModes(QCDX_ADAPTER *a, D3DKMDT_HVIDPN h, const DXGK_VIDPN_
         /* Preserve factory-initialized MinimumVSyncFreq tail on V1 VidPnInterface (avoids 0x113/7). */
         DadaInitializeTargetModeV1(m, QcdxDisplaySignalForRate(a, QcdxSupportedRates[n]), pref);
         m->WireFormatAndPreference.Rgb = 0x07u; /* 6/8/10 bpc */
+        BOOLEAN tryDrr = (isV2 && a->EnableLtpoVrr != 0u && QcdxSupportedRates[n] == 120u) ? TRUE : FALSE;
         if (isV2) {
-            if (a->EnableLtpoVrr != 0u && QcdxSupportedRates[n] == 120u) {
+            if (tryDrr) {
+                /*
+                 * Expose 60..120 Hz MinimumVSyncFreq directly on the Preferred 120 Hz target mode
+                 * (dxgkrnl DMMVIDPNTARGETMODE::Init sets HasMinimumVSyncFreq=1, Min=60, Max=120).
+                 * Adding a separate static 120 Hz Preferred mode shadowed the DRR mode and kept
+                 * Windows 11 Settings' Dynamic Refresh Rate toggle disabled.
+                 */
                 m->MinimumVSyncFreq.Numerator = 60u;
                 m->MinimumVSyncFreq.Denominator = 1u;
             } else {
@@ -2261,6 +2270,15 @@ static NTSTATUS TargetModes(QCDX_ADAPTER *a, D3DKMDT_HVIDPN h, const DXGK_VIDPN_
             }
         }
         status = i->pfnAddMode(set, m);
+        if (tryDrr) {
+            drrStatus = status;
+            if (!NT_SUCCESS(status) && status != STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET) {
+                /* Safe fallback to static 120 Hz so boot can never stall if OS rejects DRR range. */
+                m->MinimumVSyncFreq.Numerator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+                m->MinimumVSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+                status = i->pfnAddMode(set, m);
+            }
+        }
         if (status == STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET) {
             i->pfnReleaseModeInfo(set, m);
             status = STATUS_SUCCESS;
@@ -2271,8 +2289,13 @@ static NTSTATUS TargetModes(QCDX_ADAPTER *a, D3DKMDT_HVIDPN h, const DXGK_VIDPN_
             break;
         }
     }
+    NTSTATUS staticStatus = status;
     if (NT_SUCCESS(status)) status = v->pfnAssignTargetModeSet(h, 0, set);
     if (!NT_SUCCESS(status)) v->pfnReleaseTargetModeSet(h, set);
+    if (a->EnableLtpoVrr != 0u) {
+        QcdxTraceRecord(a, 0xF7u, 0xD0010000u | (isV2 ? 2u : 1u),
+                        (ULONG)staticStatus, (ULONG)drrStatus, status);
+    }
     return status;
 }
 
@@ -2786,6 +2809,9 @@ static ULONG QcdxVrrDurationToHz(UINT duration100ns) {
     if (duration100ns >= 70000u && duration100ns <= 95000u) return 120u;
     if (duration100ns >= 100000u && duration100ns <= 125000u && DadaRateSupported(90u)) return 90u;
     if (duration100ns >= 145000u && duration100ns <= 190000u) return 60u;
+    if (duration100ns >= 225000u && duration100ns <= 275000u && DadaRateSupported(40u)) return 40u;
+    if (duration100ns >= 300000u && duration100ns <= 365000u && DadaRateSupported(30u)) return 30u;
+    if (duration100ns >= 385000u && duration100ns <= 445000u && DadaRateSupported(24u)) return 24u;
     return 0u;
 }
 
@@ -3291,15 +3317,13 @@ static NTSTATUS APIENTRY OverlayAddress3(HANDLE adapter, DXGKARG_SETVIDPNSOURCEA
         ULONG desiredHz = QcdxVrrDurationToHz(p->Duration);
         if (desiredHz != 0u &&
             (desiredHz != a->RefreshRate || (a->PhysicalRefreshRate != desiredHz && !a->LtpoActive))) {
-            if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
-                ULONG prevHz = a->RefreshRate;
-                if (!NT_SUCCESS(QcdxDisplaySetTargetRate(a, desiredHz))) {
-                    a->RefreshRate = prevHz;
-                }
-            } else {
-                a->RefreshRate = desiredHz;
-                InterlockedExchange(&a->LtpoWakePending, 1);
-                QcdxWakeDisplay(a);
+            ULONG prevHz = a->RefreshRate;
+            a->RefreshRate = desiredHz;
+            InterlockedExchange(&a->LtpoWakePending, 1);
+            QcdxWakeDisplay(a);
+            if (prevHz != desiredHz) {
+                QcdxTraceRecord(a, 0xF7u, 0xD0020000u | (desiredHz & 0xFFFFu),
+                                p->Duration, prevHz, STATUS_SUCCESS);
             }
         }
     }

@@ -67,6 +67,12 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
             ext->Hdr10MetadataSupport = 1;
         }
         if (a->EnableLtpoVrr != 0u) {
+            /*
+             * Windows 11 dxgkrnl ADAPTER_DISPLAY::Initialize (0x1401012fc: tbnz w8, #1)
+             * strips VirtualRefreshRateSupport (bit 5) unless VirtualModeSupport (bit 1)
+             * is also reported in DXGK_DISPLAY_DRIVERCAPS_EXTENSION.
+             */
+            ext->VirtualModeSupport = 1;
             ext->VirtualRefreshRateSupport = 1;
         }
         return STATUS_SUCCESS;
