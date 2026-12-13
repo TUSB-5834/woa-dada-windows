@@ -905,13 +905,26 @@ NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION 
          */
         ULONG scanoutMask = (a->EnableDirectFlipMpo >= 2u) ? 3u : 1u;
         BOOLEAN isVideoFlags = ((req.allocFlags & (0x0Cu | (1u << 17) | (1u << 18) | (1u << 20) | (1u << 21))) != 0u);
+        BOOLEAN isYuvFormat = (req.format == 103u || req.format == 104u || req.format == 107u ||
+                               req.format == 0x3231564Eu || req.format == 0x30313050u || req.format == 0x32595559u);
+        ULONG surfW = req.subresources[0].width;
+        ULONG surfH = req.subresources[0].height;
+        BOOLEAN matchesDisplay = (surfW == a->DisplayInfo.Width && surfH == a->DisplayInfo.Height);
         BOOLEAN isPrimary = a->DisplayActive && ((req.allocFlags & scanoutMask) != 0u);
         if (isPrimary && alignedSize > a->Memory.Segment.Size) {
             isPrimary = FALSE;
         }
-        /* Keep >16 MiB video decode/encode pools (e.g. 8K NV12 ~49 MiB/frame) in Segment 2
-         * so a 16-24 frame DPB never exhausts 256 MiB Segment 1 or evicts DWM primaries. */
+        /* Keep >16 MiB video decode/encode pools (e.g. 8K NV12 ~49 MiB/frame) and any
+         * oversized non-display-size surfaces (>32 MiB or >5120px wide, e.g. WMP's 14x 47.8 MiB
+         * shared 0x0291 8K NV12 swapchain pool = 669 MiB) in Segment 2 so they never exhaust
+         * 256 MiB Segment 1 or fail MakeResident (which stalls MF on a green Y=U=V=0 frame). */
         if (isPrimary && isVideoFlags && alignedSize > (16u * 1024u * 1024u)) {
+            isPrimary = FALSE;
+        }
+        if (isPrimary && !matchesDisplay &&
+            (alignedSize > (32u * 1024u * 1024u) ||
+             (isYuvFormat && alignedSize > (28u * 1024u * 1024u)) ||
+             surfW > 5120u || surfH > 4320u)) {
             isPrimary = FALSE;
         }
 
