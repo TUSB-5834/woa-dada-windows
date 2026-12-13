@@ -406,29 +406,44 @@ static ULONG QcdxMillinitsToDbv(const QCDX_ADAPTER *a, ULONG mNits,
     return dbv;
 }
 
+static ULONG QcdxEffectiveHdrRefPeakNits(const QCDX_ADAPTER *a) {
+    /*
+     * Windows 11 with NitsBrightness (Brightness3) scales AdjustedColorimetry.MaxLuminance
+     * inversely with the system brightness slider (MaxLuminance ~= PeakNits * SdrWhite / B).
+     * Because the Xiaomi 15 O3 OLED already applies Brightness3 directly via stepless MIPI
+     * DBV (25..2731 = 2..600 nits), feeding that dynamic MaxLuminance into the DSPP 3D LUT
+     * both rebuilt the 17x17x17 LUT on every 1% slider tick (causing stepped feel) and
+     * triggered a 4x cliff at 78% when MaxLuminance crossed the 400-nit threshold.
+     *
+     * Keep a constant, brightness-independent tone-map reference peak matched to the panel's
+     * normal 0..100% peak luminance (600 nits clip -> refPeak = 450 nits, knee = 337.5 nits,
+     * C1 roll-off clip = 600 nits):
+     *   - Zero 3D LUT rebuilds while dragging system brightness -> 100% stepless like SDR.
+     *   - Zero cliff regardless of SdrWhiteLevel or HDR Calibration ICC profile.
+     *   - Windows "SDR content brightness" slider (80..480 nits) works monotonically while
+     *     preserving full HDR highlight headroom up to 600 nits.
+     */
+    ULONG maxClip = (a && a->HdrPeakNits >= 400u && a->HdrPeakNits <= 1600u) ? a->HdrPeakNits : 1600u;
+    ULONG targetClip = (maxClip > 600u) ? 600u : maxClip;
+    ULONG refPeak = (targetClip * 3u + 2u) / 4u;
+    if (refPeak < 300u) refPeak = 300u;
+    if (refPeak > 1200u) refPeak = 1200u;
+    return refPeak;
+}
+
 static ULONG QcdxComputeTargetDbv(const QCDX_ADAPTER *a, UCHAR brightness,
                                   BOOLEAN *allowHbm, ULONG *peakNitsOut) {
-    ULONG peakMax = (a && a->HdrPeakNits >= 600u && a->HdrPeakNits <= 1600u) ? a->HdrPeakNits : 1600u;
     if (a && a->HdrActive) {
         /*
-         * Map Windows Brightness3 normal slider range (2..600 nits = 0..100%) smoothly
-         * across the full OLED HDR physical envelope (40 nits at 0% up to HdrPeakNits
-         * HBM at 100%, or direct millinits if OS explicitly requests >600 nits Boost).
-         * Combined with the fixed-reference DSPP PQ->Gamma2.2 3D LUT, the system
-         * brightness slider scales overall luminance smoothly without canceling itself out
-         * and unlocks real 601..1600 nit HBM headroom in the upper slider range.
+         * Keep the Windows 0..100% Brightness3 slider (2..600 nits) on the Xiaomi 15 O3
+         * OLED panel's factory-calibrated stepless DBV curve (25..2731, 0x0019..0x0AAB),
+         * identical to SDR. Explicit OS Boost requests (>600 nits) still continue
+         * monotonically above DBV 2731 with no cliff.
          */
-        ULONG reqMnits = a->Brightness3Active ? a->BrightnessMillinits : (peakMax * 1000u);
-        ULONG targetMnits;
-        if (reqMnits <= 600000u) {
-            ULONG clamped = (reqMnits < 2000u) ? 2000u : reqMnits;
-            ULONG minHdr = 40000u; /* 40 nits peak at 0% slider (comfortable in dark room) */
-            ULONG maxHdr = peakMax * 1000u;
-            targetMnits = minHdr + (ULONG)(((ULONGLONG)(clamped - 2000u) * (maxHdr - minHdr) + 299000ULL) / 598000ULL);
-        } else {
-            targetMnits = reqMnits;
-        }
-        return QcdxMillinitsToDbv(a, targetMnits, allowHbm, peakNitsOut);
+        ULONG reqMnits = a->Brightness3Active
+                         ? a->BrightnessMillinits
+                         : (2000u + ((ULONG)brightness * 598000u + 50u) / 100u);
+        return QcdxMillinitsToDbv(a, reqMnits, allowHbm, peakNitsOut);
     }
 
     ULONG sdrDbv = 0u;
@@ -743,18 +758,7 @@ NTSTATUS QcdxDisplaySetPower(QCDX_ADAPTER *a, ULONG uid, BOOLEAN on) {
                     a->LastHdrLutColorGen = 0u;
                     a->LastHdrLutOsGammaGen = 0u;
                     if (a->HdrActive) {
-                        ULONG maxClip = (a->HdrPeakNits >= 400u && a->HdrPeakNits <= 1600u) ? a->HdrPeakNits : 1600u;
-                        ULONG targetClip = maxClip;
-                        if (a->AdjustedColorimetry.MaxLuminance >= 4000000u &&
-                            a->AdjustedColorimetry.MaxLuminance <= 20000000u) {
-                            ULONG adj = a->AdjustedColorimetry.MaxLuminance / 10000u;
-                            if (adj < 400u) adj = 400u;
-                            if (adj > maxClip) adj = maxClip;
-                            targetClip = adj;
-                        }
-                        ULONG refPeak = (targetClip * 3u + 2u) / 4u;
-                        if (refPeak < 300u) refPeak = 300u;
-                        if (refPeak > 1200u) refPeak = 1200u;
+                        ULONG refPeak = QcdxEffectiveHdrRefPeakNits(a);
                         const DADA_COLOR_CONFIG *hdrCfg = (a->ColorConfig && a->ColorAppliedGeneration) ? a->ColorConfig : NULL;
                         BOOLEAN dither = (QcdxDpuGetDscBpc(a) < 10u) ? TRUE : FALSE;
                         if (dither && hdrCfg) {
@@ -975,22 +979,6 @@ static VOID QcdxColorPoll(QCDX_ADAPTER *a, ULONGLONG *nextWaitOut) {
     if (configChanged || panelPending || !a->LastColorStatusValid) {
         QcdxWriteColorStatusFile(a);
     }
-}
-
-static ULONG QcdxEffectiveHdrRefPeakNits(const QCDX_ADAPTER *a) {
-    ULONG maxClip = (a && a->HdrPeakNits >= 400u && a->HdrPeakNits <= 1600u) ? a->HdrPeakNits : 1600u;
-    ULONG targetClip = maxClip;
-    if (a && a->AdjustedColorimetry.MaxLuminance >= 4000000u &&
-        a->AdjustedColorimetry.MaxLuminance <= 20000000u) {
-        ULONG adj = a->AdjustedColorimetry.MaxLuminance / 10000u;
-        if (adj < 400u) adj = 400u;
-        if (adj > maxClip) adj = maxClip;
-        targetClip = adj;
-    }
-    ULONG refPeak = (targetClip * 3u + 2u) / 4u;
-    if (refPeak < 300u) refPeak = 300u;
-    if (refPeak > 1200u) refPeak = 1200u;
-    return refPeak;
 }
 
 static VOID QcdxSyncDsppColor(QCDX_ADAPTER *a) {
@@ -1353,12 +1341,15 @@ static NTSTATUS APIENTRY SetTargetAdjustedColorimetry2(HANDLE adapter, DXGKARG_S
     QCDX_ADAPTER *a = adapter;
     if (!p || p->TargetId != 0u) return STATUS_INVALID_PARAMETER;
     if (a) {
+        ULONG prevSdrWhite = a->SdrWhiteLevelNits;
         a->AdjustedColorimetry = p->AdjustedColorimetry;
         a->SdrWhiteLevelNits = p->SdrWhiteLevel;
         QcdxTraceRecord(a, 0xFAu, p->SdrWhiteLevel, p->AdjustedColorimetry.MaxLuminance,
                         p->AdjustedColorimetry.StandardColorimetryFlags.Value, STATUS_SUCCESS);
         if (a->HdrActive && !a->Stopping) {
-            QcdxDpuRefreshCursorColor(a);
+            if (p->SdrWhiteLevel != prevSdrWhite) {
+                QcdxDpuRefreshCursorColor(a);
+            }
             if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
                 QcdxSyncDsppColor(a);
             } else {
