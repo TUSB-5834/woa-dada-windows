@@ -417,6 +417,7 @@ NTSTATUS QcdxMemoryStart(QCDX_ADAPTER *a) {
 
 VOID QcdxMemoryStop(QCDX_ADAPTER *a) {
     a->PagingRoot = 0;
+    a->PagingProcess = NULL;
     QcdxSharedStop(a);
     GpuFree(&a->Memory.Commands);
     GpuFree(&a->Memory.Segment);
@@ -1161,11 +1162,27 @@ static NTSTATUS MapVirtualCpu(QCDX_ADAPTER *a, ULONGLONG address, SIZE_T bytes, 
     NTSTATUS status = STATUS_SUCCESS;
     MEMORY_CACHING_TYPE cache = MmCached;
     ULONGLONG root = (ULONGLONG)InterlockedCompareExchange64((volatile LONG64 *)&a->PagingRoot, 0, 0);
+    ULONGLONG probePhys = 0;
+    if (!root || !NT_SUCCESS(QcdxResolveGpuAddress(a, root, address & ~4095ULL, &probePhys))) {
+        QCDX_PROCESS *pagingProc = (QCDX_PROCESS *)InterlockedCompareExchangePointer(
+            (PVOID volatile *)&a->PagingProcess, NULL, NULL);
+        if (pagingProc) {
+            ULONGLONG altRoot = (ULONGLONG)InterlockedCompareExchange64((volatile LONG64 *)&pagingProc->Root, 0, 0);
+            if (altRoot && altRoot != root &&
+                NT_SUCCESS(QcdxResolveGpuAddress(a, altRoot, address & ~4095ULL, &probePhys))) {
+                root = altRoot;
+                InterlockedExchange64((volatile LONG64 *)&a->PagingRoot, (LONG64)altRoot);
+            }
+        }
+    }
 
     for (SIZE_T i = 0; i < pages; i++) {
         ULONGLONG physical = 0;
         status = QcdxResolveGpuAddress(a, root, (address & ~4095ULL) + (ULONGLONG)i * PAGE_SIZE, &physical);
-        if (!NT_SUCCESS(status)) break;
+        if (!NT_SUCCESS(status)) {
+            QcdxTraceRecord(a, 0xEAu, (uint32_t)address, (uint32_t)bytes, (uint32_t)i, status);
+            break;
+        }
         MEMORY_CACHING_TYPE type = (physical >= a->Memory.Segment.Physical &&
                                     physical - a->Memory.Segment.Physical < a->Memory.Segment.Size)
                                    ? MmWriteCombined : MmCached;
@@ -1741,8 +1758,20 @@ static NTSTATUS UpdatePageTable(QCDX_ADAPTER *a, const DXGK_BUILDPAGINGBUFFER_UP
     NTSTATUS status = UpdatePageTableLocked(a, p);
     if (NT_SUCCESS(status) && process && p->PageTableLevel == 2) {
         ULONGLONG physical = MmGetPhysicalAddress(p->PageTableAddress.CpuVirtual).QuadPart;
-        if (process->System) InterlockedExchange64((volatile LONG64 *)&a->PagingRoot, (LONG64)physical);
-        else if (p->Flags.InitialUpdate || !process->Root) process->Root = physical;
+        if (process->System) {
+            InterlockedExchange64((volatile LONG64 *)&process->Root, (LONG64)physical);
+            QCDX_PROCESS *pagingProc = (QCDX_PROCESS *)InterlockedCompareExchangePointer(
+                (PVOID volatile *)&a->PagingProcess, NULL, NULL);
+            if (pagingProc == process) {
+                InterlockedExchange64((volatile LONG64 *)&a->PagingRoot, (LONG64)physical);
+            } else if (!pagingProc) {
+                /* Bootstrap PagingRoot once before Paging Context binds PagingProcess;
+                   never allow secondary SystemProcess instances to clobber it. */
+                InterlockedCompareExchange64((volatile LONG64 *)&a->PagingRoot, (LONG64)physical, 0);
+            }
+        } else if (p->Flags.InitialUpdate || !process->Root) {
+            process->Root = physical;
+        }
     }
     if (process) KeReleaseMutex(&process->Lock, FALSE);
     if (needFlush) {

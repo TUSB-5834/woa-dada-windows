@@ -1809,6 +1809,9 @@ static NTSTATUS APIENTRY DestroyProcess(HANDLE adapter, HANDLE handle) {
     QCDX_ADAPTER *a = adapter;
     QCDX_PROCESS *process = handle;
     if (process) {
+        if (a) {
+            InterlockedCompareExchangePointer((PVOID volatile *)&a->PagingProcess, NULL, process);
+        }
         if (a && process->Owner) {
             QcdxIrisCleanupOwner(a, NULL, (PVOID)process->Owner);
         }
@@ -1850,7 +1853,18 @@ static VOID APIENTRY SetRootPageTable(HANDLE adapter, const DXGKARG_SETROOTPAGET
         goto fail;
     }
     if (c->System) {
-        InterlockedExchange64((volatile LONG64 *)&a->PagingRoot, (LONG64)physical);
+        ULONG pagingNode = QcdxIrisGetPagingNodePure(a->EnableIrisVpu);
+        if (c->Node == pagingNode) {
+            if (c->AddressSpace) {
+                InterlockedExchangePointer((PVOID volatile *)&a->PagingProcess, c->AddressSpace);
+                InterlockedExchange64((volatile LONG64 *)&c->AddressSpace->Root, (LONG64)physical);
+            }
+            InterlockedExchange64((volatile LONG64 *)&a->PagingRoot, (LONG64)physical);
+        } else if (c->AddressSpace) {
+            InterlockedExchange64((volatile LONG64 *)&c->AddressSpace->Root, (LONG64)physical);
+        }
+        QcdxTraceRecord(a, QCT_TRACE_SET_ROOT_PT, (uint32_t)physical, (uint32_t)(physical >> 32),
+                        c->Node | 0x80000000u, STATUS_SUCCESS);
         return;
     }
     if (!c->Virtual || !c->AddressSpace) {
@@ -1921,6 +1935,14 @@ static NTSTATUS APIENTRY CreateContext(HANDLE device, DXGKARG_CREATECONTEXT *p) 
     c->Priority = priv.priority;
     c->PriorityBand = 1u; /* Default DXGK_SCHEDULING_PRIORITY_BAND_NORMAL until SetContextSchedulingProperties */
     c->InProcessPriority = 0;
+
+    if (c->System && c->AddressSpace && c->Node == QcdxIrisGetPagingNodePure(c->Adapter->EnableIrisVpu)) {
+        InterlockedExchangePointer((PVOID volatile *)&c->Adapter->PagingProcess, c->AddressSpace);
+        ULONGLONG procRoot = (ULONGLONG)InterlockedCompareExchange64((volatile LONG64 *)&c->AddressSpace->Root, 0, 0);
+        if (procRoot) {
+            InterlockedExchange64((volatile LONG64 *)&c->Adapter->PagingRoot, (LONG64)procRoot);
+        }
+    }
 
     ObReferenceObject(c->Process);
     ExInitializeRundownProtection(&c->Jobs);

@@ -373,6 +373,7 @@ struct QCDX_ADAPTER {
     DXGKRNL_INTERFACE Dxgk;
     QCDX_MEMORY Memory;
     ULONGLONG PagingRoot;
+    QCDX_PROCESS *PagingProcess;
     ULONGLONG AlwaysOnKhz;
     ULONGLONG QpcFreqKhz;
     ULONG SystemMemSizeMb;
