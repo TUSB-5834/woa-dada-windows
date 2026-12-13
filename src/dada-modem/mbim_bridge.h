@@ -82,6 +82,8 @@ typedef struct {
     int WdaConfigured;
     int UserRadioOff;
     int SimProvisioned;
+    DWORD BootInitTick;
+    DWORD SimFirstSeenTick;
     int StateInitialized;
     int WwanRefreshed;
     int Started;
