@@ -391,6 +391,9 @@ struct QCDX_ADAPTER {
     ULONG EnableHdr10;
     ULONG EnableHdrFp16;
     ULONG EnableHwCursor;
+    ULONG EnableVirtualDisplay;
+    ULONG NumVidPnSources;
+    ULONG NumChildren;
     ULONG HdrPeakNits;
     ULONG HdrToneMapMode;
     ULONG EnableMultiNode;
@@ -448,6 +451,7 @@ struct QCDX_ADAPTER {
     BOOLEAN PanelOn;
     BOOLEAN AdapterOn;
     BOOLEAN MonitorOn;
+    BOOLEAN Target0VidPnOff;
     BOOLEAN AddedPanelGccAhb;
     BOOLEAN AddedPanelDispAhb;
     UCHAR Brightness;
@@ -468,6 +472,34 @@ struct QCDX_ADAPTER {
     ULONG HdrMinMastering10k;
     ULONG HdrMaxCllNits;
     ULONG HdrMaxFallNits;
+
+    /* Target 1 / Source 1: Native KMD virtual external DisplayPort (stepping stone for USB-C DP) */
+    struct {
+        BOOLEAN Connected;
+        BOOLEAN Active;
+        BOOLEAN Visible;
+        BOOLEAN HdrActive;
+        ULONG Width;
+        ULONG Height;
+        ULONG Stride;
+        ULONG RefreshRate;
+        ULONG CustomWidth;
+        ULONG CustomHeight;
+        ULONG CustomHz;
+        ULONG OutputWireColorSpace;
+        ULONG SelectedWireFormat;
+        ULONG SdrWhiteLevelNits;
+        volatile LONG VsyncEnabled;
+        volatile LONG VsyncTypeMask;
+        volatile LONG VsyncInterruptType;
+        volatile LONG Plane0Active;
+        volatile LONG64 PresentId;
+        volatile LONG64 FlipCount;
+        volatile LONG64 VsyncCount;
+        ULONGLONG ScanoutAddress;
+        ULONG ScanoutSegment;
+        ULONGLONG ScanoutOffset;
+    } VirtDisplay;
     DXGK_COLORIMETRY AdjustedColorimetry;
     volatile LONG HdrSyncPending;
     ULONG LastHdrLutPeakNits;
@@ -874,6 +906,7 @@ VOID QcdxDisplayRegisterDdi(DRIVER_INITIALIZATION_DATA *d);
 NTSTATUS QcdxDisplayChildRelations(QCDX_ADAPTER *adapter, PDXGK_CHILD_DESCRIPTOR descriptors, ULONG bytes);
 NTSTATUS QcdxDisplayChildStatus(QCDX_ADAPTER *adapter, PDXGK_CHILD_STATUS status);
 NTSTATUS QcdxDisplayDeviceDescriptor(QCDX_ADAPTER *adapter, ULONG child, PDXGK_DEVICE_DESCRIPTOR descriptor);
+NTSTATUS QcdxDisplayHandleVirtCtlEscape(QCDX_ADAPTER *adapter, qct_escape_dada_vdisp_ctl_t *ctl);
 NTSTATUS APIENTRY QcdxUpdateMonitorLinkInfo(HANDLE adapter, DXGKARG_UPDATEMONITORLINKINFO *args);
 NTSTATUS APIENTRY QcdxControlInterrupt(HANDLE adapter, const DXGK_INTERRUPT_TYPE type, BOOLEAN enable);
 NTSTATUS APIENTRY QcdxPresent(HANDLE context, DXGKARG_PRESENT *args);

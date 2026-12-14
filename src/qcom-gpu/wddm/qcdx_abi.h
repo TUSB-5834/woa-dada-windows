@@ -1388,6 +1388,34 @@ QCT_STATIC_ASSERT(offsetof(qct_escape_dada_iris_info_t, queuePhys) == 0x98, "iri
 QCT_STATIC_ASSERT(offsetof(qct_escape_dada_iris_info_t, fwVersion) == 0xA8, "iris.fwVersion");
 QCT_STATIC_ASSERT(offsetof(qct_escape_dada_iris_info_t, sfrText) == 0x108, "iris.sfrText");
 
+#define QCT_ESCAPE_DADA_VDISP_CTL           0x0000DD8Du
+
+typedef struct qct_escape_dada_vdisp_ctl {
+    qct_escape_header_t hdr;           /* +0x000: 64 bytes */
+    uint32_t            action;        /* +0x040: IN: 0=query, 1=connect, 2=disconnect */
+    uint32_t            reqWidth;      /* +0x044: IN: optional custom width (0=default list) */
+    uint32_t            reqHeight;     /* +0x048: IN: optional custom height */
+    uint32_t            reqHz;         /* +0x04C: IN: optional custom refresh Hz (60..144) */
+    uint32_t            enabled;       /* +0x050: OUT: EnableVirtualDisplay active */
+    uint32_t            connected;     /* +0x054: OUT: hotplug connected state */
+    uint32_t            active;        /* +0x058: OUT: VidPn path 1->1 active */
+    uint32_t            visible;       /* +0x05C: OUT: Source 1 visible */
+    uint32_t            hdrActive;     /* +0x060: OUT: Target 1 HDR10 wire active */
+    uint32_t            vsyncEnabled;  /* +0x064: OUT: Source 1 VSync enabled */
+    uint32_t            width;         /* +0x068: OUT: committed width */
+    uint32_t            height;        /* +0x06C: OUT: committed height */
+    uint32_t            refreshHz;     /* +0x070: OUT: committed refresh Hz */
+    uint32_t            reserved0;     /* +0x074 */
+    uint64_t            flipCount;     /* +0x078: OUT: Target 1 flips */
+    uint64_t            vsyncCount;    /* +0x080: OUT: Target 1 VSync notifications */
+    uint64_t            lastPresentId; /* +0x088: OUT: Target 1 latest PresentId */
+} qct_escape_dada_vdisp_ctl_t;
+
+QCT_STATIC_ASSERT(sizeof(qct_escape_dada_vdisp_ctl_t) == 144u,
+                  "qct_escape_dada_vdisp_ctl_t must be 144 bytes");
+QCT_STATIC_ASSERT(offsetof(qct_escape_dada_vdisp_ctl_t, action) == 0x40, "vdisp.action");
+QCT_STATIC_ASSERT(offsetof(qct_escape_dada_vdisp_ctl_t, flipCount) == 0x78, "vdisp.flipCount");
+
 /* =========================================================================
  * 10. Iris VPU35 Video Adapter Info, VedEscape (0x1N001001..2007), & VedCmd
  * ========================================================================= */

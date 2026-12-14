@@ -689,12 +689,14 @@ NTSTATUS APIENTRY QcdxStandardAllocation(HANDLE adapter, DXGKARG_GETSTANDARDALLO
         info.cpuMemFlags = QCT_CPUMEM_FLAG_CPU_VISIBLE | QCT_CPUMEM_FLAG_CPU_CACHED | QCT_CPUMEM_FLAG_GPUVA_RESIDENT;
     } else if (p->StandardAllocationType == D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE && p->pCreateSharedPrimarySurfaceData) {
         D3DKMDT_SHAREDPRIMARYSURFACEDATA *s = p->pCreateSharedPrimarySurfaceData;
-        if (s->VidPnSourceId) return STATUS_INVALID_PARAMETER;
+        ULONG maxSources = (adapter && ((QCDX_ADAPTER *)adapter)->NumVidPnSources > 1u)
+                           ? ((QCDX_ADAPTER *)adapter)->NumVidPnSources : 1u;
+        if (s->VidPnSourceId >= maxSources) return STATUS_INVALID_PARAMETER;
         width = s->Width;
         height = s->Height;
         format = s->Format;
         info.flags0 = 1u;
-        info.allocFlags = 1u; /* Primary scanout surface (Segment 1) */
+        info.allocFlags = 1u; /* Primary scanout surface */
         info.vidPnSourceOrDepth = s->VidPnSourceId;
         info.cpuMemFlags = QCT_CPUMEM_FLAG_GPUVA_RESIDENT | QCT_CPUMEM_FLAG_SHAREABLE;
     } else {

@@ -904,6 +904,10 @@ NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION 
          * Bits 17/18/20/21 are NOT Primary — qcdx11arm64xum uses them for video encoder
          * internal buffers (allocFlags 0x020288 / 0x040288 / 0x100288 / 0x200288).
          */
+        BOOLEAN isCrossAdapter = ((info->FlagsWddm2.Value & (1u << 25)) != 0u);
+        if (isCrossAdapter && alignment < 65536u) {
+            alignment = 65536u;
+        }
         ULONG scanoutMask = (a->EnableDirectFlipMpo >= 2u) ? 3u : 1u;
         BOOLEAN isVideoFlags = ((req.allocFlags & (0x0Cu | (1u << 17) | (1u << 18) | (1u << 20) | (1u << 21))) != 0u);
         BOOLEAN isYuvFormat = (req.format == 103u || req.format == 104u || req.format == 107u ||
@@ -911,7 +915,12 @@ NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION 
         ULONG surfW = req.subresources[0].width;
         ULONG surfH = req.subresources[0].height;
         BOOLEAN matchesDisplay = (surfW == a->DisplayInfo.Width && surfH == a->DisplayInfo.Height);
-        BOOLEAN isPrimary = a->DisplayActive && ((req.allocFlags & scanoutMask) != 0u);
+        BOOLEAN isPrimary = !isCrossAdapter && a->DisplayActive && ((req.allocFlags & scanoutMask) != 0u);
+        BOOLEAN isVirtPrimary = (isPrimary && a->NumVidPnSources >= 2u &&
+                                 ((req.allocFlags & 1u) != 0u) &&
+                                 ((req.vidPnSourceOrDepth == 1u) ||
+                                  (a->VirtDisplay.Connected && !matchesDisplay &&
+                                   surfW == a->VirtDisplay.Width && surfH == a->VirtDisplay.Height)));
         if (isPrimary && alignedSize > a->Memory.Segment.Size) {
             isPrimary = FALSE;
         }
@@ -1037,22 +1046,39 @@ NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION 
         }
 
         /*
-         * Place all primary scanout allocations in 192 MiB Segment 1 (PopulatedFromSystemMemory)
-         * so dxgkrnl accepts flips and 4+ DWM primaries + GDI primary fit comfortably (~65 MiB).
+         * Place Target 0 primary scanout allocations in 256 MiB Segment 1 (DirectFlip=1).
+         * Place Target 1 virtual/external display primaries preferentially in Segment 2
+         * (with Segment 1 fallback so DirectFlip/shared-primary contracts always succeed
+         * without starving Target 0's Segment 1 budget), and keep CrossAdapter strictly in Segment 2.
          */
-        allocation->SegmentId = isPrimary ? 1u : 2u;
-        info->PreferredSegment.Value = 0;
-        info->PreferredSegment.SegmentId0 = isPrimary ? 1 : 2;
-        if (isPrimary && (primaryCpuVisible || isVideoAlloc)) {
-            info->PreferredSegment.SegmentId1 = 2;
+        if (isCrossAdapter) {
+            allocation->SegmentId = 2u;
+            info->PreferredSegment.Value = 0;
+            info->PreferredSegment.SegmentId0 = 2;
+            info->SupportedReadSegmentSet = 2;
+            info->SupportedWriteSegmentSet = 2;
+        } else if (isVirtPrimary) {
+            allocation->SegmentId = 2u;
+            info->PreferredSegment.Value = 0;
+            info->PreferredSegment.SegmentId0 = 2;
+            info->PreferredSegment.SegmentId1 = 1;
             info->SupportedReadSegmentSet = 3;
             info->SupportedWriteSegmentSet = 3;
         } else {
-            info->SupportedReadSegmentSet = isPrimary ? 1 : 2;
-            info->SupportedWriteSegmentSet = isPrimary ? 1 : 2;
+            allocation->SegmentId = isPrimary ? 1u : 2u;
+            info->PreferredSegment.Value = 0;
+            info->PreferredSegment.SegmentId0 = isPrimary ? 1 : 2;
+            if (isPrimary && (primaryCpuVisible || isVideoAlloc)) {
+                info->PreferredSegment.SegmentId1 = 2;
+                info->SupportedReadSegmentSet = 3;
+                info->SupportedWriteSegmentSet = 3;
+            } else {
+                info->SupportedReadSegmentSet = isPrimary ? 1 : 2;
+                info->SupportedWriteSegmentSet = isPrimary ? 1 : 2;
+            }
         }
         info->EvictionSegmentSet = 0;
-        if (isPrimary) {
+        if (allocation->SegmentId == 1u) {
             InterlockedIncrement(&a->Seg1AllocCount);
             LONG64 delta = (LONG64)allocation->AlignedSize;
             LONG64 cur = InterlockedExchangeAdd64(&a->Seg1CurBytes, delta) + delta;

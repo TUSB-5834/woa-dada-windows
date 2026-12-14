@@ -663,6 +663,9 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     ULONG enableHwCursor = 0u;
     (VOID)QcdxReadServiceDwordParam(L"EnableHwCursor", &enableHwCursor);
     a->EnableHwCursor = (enableHwCursor != 0u) ? 1u : 0u;
+    ULONG enableVirtDisp = 1u;
+    (VOID)QcdxReadServiceDwordParam(L"EnableVirtualDisplay", &enableVirtDisp);
+    a->EnableVirtualDisplay = (enableVirtDisp != 0u) ? 1u : 0u;
     a->VidPnRotation = D3DKMDT_VPPR_IDENTITY;
     ULONG hdrPeakNits = 1600u;
     (VOID)QcdxReadServiceDwordParam(L"HdrPeakNits", &hdrPeakNits);
@@ -999,8 +1002,16 @@ static NTSTATUS StartDevice(PVOID context, PDXGK_START_INFO start, PDXGKRNL_INTE
         NTSTATUS dispStatus = QcdxDisplayStart(a, gopBase, gopLength);
         if (!NT_SUCCESS(dispStatus)) return dispStatus;
         if (a->DisplayActive) {
-            *sources = 1;
-            *children = 1;
+            a->NumVidPnSources = a->EnableVirtualDisplay ? 2u : 1u;
+            a->NumChildren = a->EnableVirtualDisplay ? 2u : 1u;
+            a->VirtDisplay.Connected = FALSE;
+            a->VirtDisplay.Active = FALSE;
+            a->VirtDisplay.Visible = FALSE;
+            a->VirtDisplay.Width = 1920u;
+            a->VirtDisplay.Height = 1080u;
+            a->VirtDisplay.RefreshRate = 120u;
+            *sources = a->NumVidPnSources;
+            *children = a->NumChildren;
         }
     }
 
@@ -1309,6 +1320,9 @@ static NTSTATUS SetPowerState(PVOID context, ULONG uid, DEVICE_POWER_STATE state
     QCDX_ADAPTER *a = context;
     if (a && a->DisplayActive && uid == 0) {
         return QcdxDisplaySetPower(a, uid, state == PowerDeviceD0);
+    }
+    if (a && a->DisplayActive && uid == 1u && a->NumChildren >= 2u) {
+        return STATUS_SUCCESS;
     }
     if (uid != DISPLAY_ADAPTER_HW_ID) return STATUS_NOT_SUPPORTED;
     if (a && a->DisplayActive && state != PowerDeviceD0) {
