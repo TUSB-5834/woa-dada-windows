@@ -216,8 +216,11 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
         c->SchedulingCaps.NativeGpuFence = a->NativeGpuFenceActive ? 1u : 0u;
         c->GpuEngineTopology.NbAsymetricProcessingNodes = QcdxActiveNodes(a);
         c->WDDMVersion = DXGKDDI_WDDMv3_2;
-        if (a->Hardware.EnableMultiRing && a->Hardware.PreemptLevel >= 1u) {
+        if (a->Hardware.EnableMultiRing && a->Hardware.PreemptLevel >= 2u) {
             c->PreemptionCaps.GraphicsPreemptionGranularity = D3DKMDT_GRAPHICS_PREEMPTION_PRIMITIVE_BOUNDARY;
+            c->PreemptionCaps.ComputePreemptionGranularity = D3DKMDT_COMPUTE_PREEMPTION_DISPATCH_BOUNDARY;
+        } else if (a->Hardware.EnableMultiRing && a->Hardware.PreemptLevel >= 1u) {
+            c->PreemptionCaps.GraphicsPreemptionGranularity = D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
             c->PreemptionCaps.ComputePreemptionGranularity = D3DKMDT_COMPUTE_PREEMPTION_DISPATCH_BOUNDARY;
         } else {
             c->PreemptionCaps.GraphicsPreemptionGranularity = D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;

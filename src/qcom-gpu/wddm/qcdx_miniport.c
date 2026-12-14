@@ -1248,9 +1248,17 @@ static NTSTATUS ResetToFence(QCDX_ADAPTER *a, ULONG aborted[QCDX_MAX_NODES], BOO
     BOOLEAN gpuHealthyIdle = FALSE;
     if (allowIdleSkip && !a->Failed && a->Hardware.Online && a->Hardware.Powered &&
         a->Hardware.Stage >= 6 && a->Hardware.Memory.Cpu &&
-        IsListEmpty(&a->Pending) && IsListEmpty(&a->Inflight)) {
-        ULONG hwFenceBr = *(volatile ULONG *)a->Hardware.Memory.Cpu;
-        if (hwFenceBr == (ULONG)a->Hardware.Submitted) {
+        IsListEmpty(&a->Pending) && IsListEmpty(&a->Inflight) &&
+        GpuAllRingsIdle(&a->Hardware)) {
+        ULONG nr = (a->Hardware.NrRings > 1u && a->Hardware.NrRings <= GPU_MAX_RINGS) ? a->Hardware.NrRings : 1u;
+        BOOLEAN anyIrqPending = FALSE;
+        for (ULONG r = 0u; r < nr; r++) {
+            if (a->RingIrq[r].Read != a->RingIrq[r].Write) {
+                anyIrqPending = TRUE;
+                break;
+            }
+        }
+        if (!anyIrqPending) {
             gpuHealthyIdle = TRUE;
         }
     }
@@ -1283,6 +1291,7 @@ static NTSTATUS ResetToFence(QCDX_ADAPTER *a, ULONG aborted[QCDX_MAX_NODES], BOO
             a->Completed[node] = aborted[node] = boundary[node];
         }
         InterlockedExchange(&a->PendingTlbFlush, 1);
+        QcdxSchedLogOnReset(a);
     }
     InterlockedExchange(&a->Failed, NT_SUCCESS(status) ? 0 : status);
     InterlockedExchange(&a->PreemptPending, 0);

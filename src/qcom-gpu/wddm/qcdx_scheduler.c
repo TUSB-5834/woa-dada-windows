@@ -465,11 +465,9 @@ static ULONGLONG QcdxSchedLogTimestamp(QCDX_ADAPTER *a) {
         NT_SUCCESS(GpuTimestamp(&a->Hardware, &ts))) {
         return ts;
     }
-    LARGE_INTEGER freq = {0};
-    LARGE_INTEGER qpc = KeQueryPerformanceCounter(&freq);
-    ULONGLONG f = (ULONGLONG)freq.QuadPart;
-    ULONGLONG c = (ULONGLONG)qpc.QuadPart;
-    return (!f || f == 19200000ULL) ? c : (c / f) * 19200000ULL + ((c % f) * 19200000ULL) / f;
+    /* Never inject raw QPC epoch (billions of ticks ahead of CP_ALWAYS_ON_COUNTER)
+     * into LastGpuTs during TDR/reset; returning 0 causes EmitLocked to advance +1 safely. */
+    return 0ULL;
 }
 
 static VOID QcdxSchedLogEmitLocked(QCDX_ADAPTER *a, ULONG node, ULONGLONG ts, HANDLE hKmdContext,
@@ -480,7 +478,12 @@ static VOID QcdxSchedLogEmitLocked(QCDX_ADAPTER *a, ULONG node, ULONGLONG ts, HA
     ULONG cap = a->SchedLog[node].NumberOfEntries;
     if (!buf || !cap) return;
 
-    if (ts <= a->SchedLog[node].LastGpuTs) {
+    if (ts == 0ULL) {
+        ts = a->SchedLog[node].LastGpuTs + 1ULL;
+    } else if (a->SchedLog[node].LastGpuTs > ts + 19200000ULL) {
+        /* GPU CP_ALWAYS_ON_COUNTER restarted after hardware reset/D3: re-sync epoch */
+        a->SchedLog[node].LastGpuTs = ts;
+    } else if (ts <= a->SchedLog[node].LastGpuTs) {
         ts = a->SchedLog[node].LastGpuTs + 1ULL;
     }
     a->SchedLog[node].LastGpuTs = ts;
@@ -607,6 +610,30 @@ VOID QcdxSchedLogResetAll(QCDX_ADAPTER *a) {
     KeAcquireSpinLock(&a->SchedLogLock, &old);
     RtlZeroMemory(a->SchedLog, sizeof(a->SchedLog));
     KeReleaseSpinLock(&a->SchedLogLock, old);
+}
+
+VOID QcdxSchedLogOnReset(QCDX_ADAPTER *a) {
+    if (!a) return;
+    ULONGLONG ts = QcdxSchedLogTimestamp(a);
+    ULONG irqMask = 0u;
+    KIRQL old;
+    KeAcquireSpinLock(&a->SchedLogLock, &old);
+    for (ULONG n = 0u; n < QCDX_MAX_NODES; n++) {
+        if (a->SchedLog[n].RunningContext != NULL && a->SchedLog[n].Buffer && a->SchedLog[n].NumberOfEntries) {
+            BOOLEAN needIrq = FALSE;
+            QcdxSchedLogEmitLocked(a, n, ts, a->SchedLog[n].RunningContext,
+                                   DXGK_SCHEDULING_LOG_CONTEXT_STATE_IDLE, &needIrq);
+            if (needIrq) irqMask |= (1u << n);
+        }
+        a->SchedLog[n].ActiveCount = 0u;
+        a->SchedLog[n].RunningContext = NULL;
+        a->SchedLog[n].PrevRunningContext = NULL;
+        a->SchedLog[n].LastGpuTs = ts;
+    }
+    KeReleaseSpinLock(&a->SchedLogLock, old);
+    for (ULONG n = 0u; n < QCDX_MAX_NODES; n++) {
+        if (irqMask & (1u << n)) QcdxSchedLogRaiseInterrupt(a, n);
+    }
 }
 
 static BOOLEAN NotifyInterruptCallback(PVOID context) {
@@ -919,7 +946,9 @@ static PLARGE_INTEGER WorkerTimeout(QCDX_ADAPTER *a, PLARGE_INTEGER timeout) {
         KeAcquireSpinLock(&a->QueueLock, &old);
         pending = AnyRingIrqPending(a) || !IsListEmpty(&a->Pending) ||
                   !IsListEmpty(&a->Inflight) || a->PreemptPending || a->CpuBarriers ||
-                  (InterlockedCompareExchange(&a->SuspendPendingCount, 0, 0) != 0);
+                  (InterlockedCompareExchange(&a->SuspendPendingCount, 0, 0) != 0) ||
+                  (a->Hardware.NrRings > 1u &&
+                   InterlockedCompareExchange(&a->Hardware.PreemptState, 0, 0) != GPU_PREEMPT_NONE);
         KeReleaseSpinLock(&a->QueueLock, old);
     }
     ULONGLONG wait100ns = 0;
@@ -947,8 +976,9 @@ VOID QcdxWorker(PVOID context) {
             GpuPreemptCheckTimeout(&a->Hardware);
             if (a->Hardware.Fault && !InterlockedCompareExchange(&a->Failed, (LONG)a->Hardware.Fault, 0)) {
                 InterlockedIncrement(&a->TraceFaultCount);
-                QcdxTraceRecord(a, QCT_TRACE_GPU_FAULT, 0x9E000001u, a->Hardware.CurRing,
-                                a->Hardware.NextRing, (NTSTATUS)a->Hardware.Fault);
+                QcdxTraceRecord(a, QCT_TRACE_GPU_FAULT, 0x9E000001u,
+                                (a->Hardware.CurRing << 16) | (a->Hardware.NextRing & 0xFFFFu),
+                                a->Hardware.PreemptLastTimeoutCntl, (NTSTATUS)a->Hardware.Fault);
             }
         }
 

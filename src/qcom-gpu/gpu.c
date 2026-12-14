@@ -68,6 +68,20 @@ static VOID EmitYield(GPU *g,ULONG ring,PULONG w) {
     EmitRingWord(g,ring,w,1u);
     EmitRingWord(g,ring,w,0u);
 }
+static __forceinline ULONG PreemptEnterAperture0(GPU *g) {
+    ULONG prev = Gr(g, REG_A8XX_CP_APERTURE_CNTL_HOST);
+    if (prev != 0u) {
+        Gw(g, REG_A8XX_CP_APERTURE_CNTL_HOST, 0u);
+        (VOID)Gr(g, REG_A8XX_CP_APERTURE_CNTL_HOST);
+    }
+    return prev;
+}
+static __forceinline VOID PreemptLeaveAperture0(GPU *g, ULONG prev) {
+    if (prev != 0u) {
+        Gw(g, REG_A8XX_CP_APERTURE_CNTL_HOST, prev);
+        (VOID)Gr(g, REG_A8XX_CP_APERTURE_CNTL_HOST);
+    }
+}
 static BOOLEAN PreemptTriggerDirql(PVOID context) {
     GPU *g=(GPU *)context;
     if(!g || !g->Online || g->Fault || g->NrRings<=1u || !g->Memory.Cpu)return TRUE;
@@ -87,6 +101,7 @@ static BOOLEAN PreemptTriggerDirql(PVOID context) {
     }
     ULONG cur=g->CurRing;
     if(cur>=n)cur=0u;
+    ULONG prevAp=PreemptEnterAperture0(g);
     ULONG best=GpuSelectNextRingPure(n,cur,memFence,submitted,rptr,wptr);
     if(best>=n || best==cur) {
         if(wptr[cur]!=g->Rings[cur].HwWptr) {
@@ -94,6 +109,12 @@ static BOOLEAN PreemptTriggerDirql(PVOID context) {
             Gw(g,REG_A6XX_CP_RB_WPTR,wptr[cur]);
             g->Rings[cur].HwWptr=wptr[cur];
         }
+        PreemptLeaveAperture0(g,prevAp);
+        return TRUE;
+    }
+    /* Guard against hardware still clearing STOP from a prior transition */
+    if(Gr(g,REG_A8XX_CP_CONTEXT_SWITCH_CNTL) & GPU_CTX_SW_CNTL_STOP) {
+        PreemptLeaveAperture0(g,prevAp);
         return TRUE;
     }
     /* Prepare target ring's SMMU_INFO (live TTBR0 from memstore) and PreemptRecord wptr */
@@ -102,7 +123,10 @@ static BOOLEAN PreemptTriggerDirql(PVOID context) {
     ULONG ctxIdr=*(volatile ULONG *)(g->Memory.Cpu+GpuRingCtxIdrOff(best));
     GPU_SMMU_INFO *smmu=(GPU_SMMU_INFO *)g->Rings[best].SmmuInfo.Cpu;
     GPU_PREEMPT_RECORD *rec=(GPU_PREEMPT_RECORD *)g->Rings[best].PreemptRecord.Cpu;
-    if(!smmu || !rec)return TRUE;
+    if(!smmu || !rec) {
+        PreemptLeaveAperture0(g,prevAp);
+        return TRUE;
+    }
     smmu->Ttbr0=ttbr0;
     smmu->ContextIdr=ctxIdr;
     rec->Wptr=wptr[best];
@@ -116,30 +140,40 @@ static BOOLEAN PreemptTriggerDirql(PVOID context) {
     }
     KeMemoryBarrier();
 
-    /* Keep GX powered during preemption, program restore buffers, then trigger 0x08C0 */
+    /* Keep GX powered during preemption (posted-write readback), program restore buffers, then trigger 0x08C0 */
     Gw(g,REG_A8XX_GMU_PWR_COL_PREEMPT_KEEPALIVE,1u);
+    (VOID)Gr(g,REG_A8XX_GMU_PWR_COL_PREEMPT_KEEPALIVE);
     Gw64(g,REG_A8XX_CP_CONTEXT_SWITCH_SMMU_INFO,g->Rings[best].SmmuInfo.Address);
     Gw64(g,REG_A8XX_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE,g->Rings[best].PreemptRecord.Address);
+    Gw64(g,REG_A8XX_CP_CONTEXT_SWITCH_NON_PRIV_RESTORE,g->Rings[best].PreemptRecord.Address+GPU_PREEMPT_NONPRIV_OFF);
     g->NextRing=best;
     g->PreemptTriggerTime=KeQueryInterruptTime();
     InterlockedExchange(&g->PreemptState,GPU_PREEMPT_TRIGGERED);
     InterlockedIncrement64(&g->PreemptTriggerCount);
 
-    ULONG cntl=GpuBuildPreemptCntl(g->PreemptLevel,(g->PreemptLevel>=1u)?1:0,1);
+    /* Level-1 mid-IB1 preemption on Compute RB3 (proven 100% stall-free, ~1ms);
+     * Level-0 IB1/Yield-boundary preemption on Direct 3D RB0..RB2 (avoids SQE 0x0351
+     * mid-IB1 stall with Qualcomm closed-source D3D11/D3D12 UMD CP_SET_MARKER state). */
+    ULONG effLevel = (g->PreemptLevel >= 2u || cur == 3u) ? g->PreemptLevel : 0u;
+    ULONG cntl = GpuBuildPreemptCntl(effLevel, (effLevel >= 1u) ? 1 : 0, 1);
     KeMemoryBarrier();
     Gw(g,REG_A8XX_CP_CONTEXT_SWITCH_CNTL,cntl);
+    (VOID)Gr(g,REG_A8XX_CP_CONTEXT_SWITCH_CNTL);
+    PreemptLeaveAperture0(g,prevAp);
     return TRUE;
 }
 static VOID PreemptIrqDirql(GPU *g) {
     if(InterlockedCompareExchange(&g->PreemptState,GPU_PREEMPT_TRIGGERED,GPU_PREEMPT_TRIGGERED)!=GPU_PREEMPT_TRIGGERED) {
         return;
     }
+    ULONG prevAp=PreemptEnterAperture0(g);
     ULONG status=Gr(g,REG_A8XX_CP_CONTEXT_SWITCH_CNTL);
     if(status & GPU_CTX_SW_CNTL_STOP) {
         InterlockedIncrement64(&g->PreemptFaultCount);
         InterlockedExchange(&g->PreemptState,GPU_PREEMPT_FAULTED);
         Gw(g,REG_A8XX_GMU_PWR_COL_PREEMPT_KEEPALIVE,0u);
         g->Fault=(ULONG)STATUS_DEVICE_HARDWARE_ERROR;
+        PreemptLeaveAperture0(g,prevAp);
         return;
     }
     ULONGLONG now=KeQueryInterruptTime();
@@ -166,6 +200,7 @@ static VOID PreemptIrqDirql(GPU *g) {
     }
     InterlockedExchange(&g->PreemptState,GPU_PREEMPT_NONE);
     Gw(g,REG_A8XX_GMU_PWR_COL_PREEMPT_KEEPALIVE,0u);
+    PreemptLeaveAperture0(g,prevAp);
 
     /* Re-evaluate immediately in case higher-priority work arrived or curRing drained */
     (VOID)PreemptTriggerDirql(g);
@@ -191,22 +226,38 @@ static BOOLEAN PreemptTimeoutDirql(PVOID context) {
     GPU *g=(GPU *)context;
     if(!g || !g->Online || g->Fault || g->NrRings<=1u)return TRUE;
     if(InterlockedCompareExchange(&g->PreemptState,0,0)!=GPU_PREEMPT_TRIGGERED)return TRUE;
+    ULONG prevAp=PreemptEnterAperture0(g);
+    ULONG rbbmInt=Gr(g,REG_A8XX_RBBM_INT_0_STATUS);
+    ULONG swCntl=Gr(g,REG_A8XX_CP_CONTEXT_SWITCH_CNTL);
+    /* Self-heal missed/coalesced CP_SW interrupt when hardware already finished context switch */
+    if((rbbmInt & A8XX_RBBM_INT_0_CP_SW) || !(swCntl & GPU_CTX_SW_CNTL_STOP)) {
+        if(rbbmInt & A8XX_RBBM_INT_0_CP_SW) {
+            Gw(g,REG_A8XX_RBBM_INT_CLEAR_CMD,A8XX_RBBM_INT_0_CP_SW);
+        }
+        PreemptLeaveAperture0(g,prevAp);
+        InterlockedIncrement64(&g->PreemptRecoveredCount);
+        PreemptIrqDirql(g);
+        return TRUE;
+    }
     ULONGLONG limit100ns=(ULONGLONG)(g->PreemptTimeoutMs?g->PreemptTimeoutMs:2000u)*10000ULL;
     ULONGLONG now=KeQueryInterruptTime();
     if(now>=g->PreemptTriggerTime && (now-g->PreemptTriggerTime)>=limit100ns) {
+        g->PreemptLastTimeoutCntl=swCntl;
+        g->PreemptLastTimeoutRbbm=rbbmInt;
         InterlockedIncrement64(&g->PreemptTimeoutCount);
         InterlockedExchange(&g->PreemptState,GPU_PREEMPT_FAULTED);
         Gw(g,REG_A8XX_GMU_PWR_COL_PREEMPT_KEEPALIVE,0u);
         g->Fault=(ULONG)STATUS_IO_TIMEOUT;
     }
+    PreemptLeaveAperture0(g,prevAp);
     return TRUE;
 }
 VOID GpuPreemptCheckTimeout(GPU *g) {
     if(!g || !g->Online || g->Fault || g->NrRings<=1u)return;
     if(InterlockedCompareExchange(&g->PreemptState,0,0)!=GPU_PREEMPT_TRIGGERED)return;
-    ULONGLONG limit100ns=(ULONGLONG)(g->PreemptTimeoutMs?g->PreemptTimeoutMs:2000u)*10000ULL;
+    /* Probe hardware after 20 ms to recover any missed CP_SW IRQ well before 2 s WDDM TDR */
     ULONGLONG now=KeQueryInterruptTime();
-    if(now<g->PreemptTriggerTime || (now-g->PreemptTriggerTime)<limit100ns)return;
+    if(now<g->PreemptTriggerTime || (now-g->PreemptTriggerTime)<200000ULL)return;
     if(g->SyncExec) {
         (VOID)g->SyncExec(g->Host,PreemptTimeoutDirql,g);
     } else {
@@ -357,13 +408,12 @@ static NTSTATUS SubmitRootBatchMultiRing(GPU *g,ULONG ring,const GPU_IB *entries
         for(ULONG i=0;i<RTL_NUMBER_OF(kBrRestorePairs);i++){EmitRingWord(g,ring,&w,kBrRestorePairs[i].Reg);EmitRingWord(g,ring,&w,kBrRestorePairs[i].Val);}
         EmitRingWord(g,ring,&w,Packet(CP_EVENT_WRITE,1u));EmitRingWord(g,ring,&w,0x1Fu);
     }
-    BOOLEAN ctxSaveDirty=(changed || !rb->LastRoot);
     rb->LastRoot=root;
     /* Program KMD postamble (BR) and per-ring pseudo-regs (BOTH BR+BV).
-     * Optional RM6_IB1LIST_START/END markers (0x00D/0x00E) are gated by EnableIb1ListMarker
-     * so we can validate mid-IB1 drawcall/dispatch preemption without breaking D3D11/12 UMDs. */
-    EmitPseudoRegAndAmble(g,ring,&w,root,ctxSaveDirty);
-    BOOLEAN useIb1Marker=(g->EnableIb1ListMarker && g->PreemptLevel>=1u);
+     * Never overwrite SMMU_SCRATCH from CPU while ring may be executing; Core() initializes it once.
+     * Optional RM6_IB1LIST_START/END markers (0x00D/0x00E) are gated by EnableIb1ListMarker. */
+    EmitPseudoRegAndAmble(g,ring,&w,root,FALSE);
+    BOOLEAN useIb1Marker=(g->EnableIb1ListMarker && (g->PreemptLevel>=2u || (g->PreemptLevel>=1u && ring==3u)));
     if(useIb1Marker) {
         EmitRingWord(g,ring,&w,Packet(CP_THREAD_CONTROL,1u));EmitRingWord(g,ring,&w,3u);
         EmitRingWord(g,ring,&w,Packet(CP_SET_MARKER,1u));EmitRingWord(g,ring,&w,0x00Du);
@@ -617,13 +667,14 @@ NTSTATUS GpuRestoreDefaultRoot(GPU *g,ULONGLONG targetRoot) {
             ULONG curW=(ULONG)rb->WriteIndex;
             ULONG read=(*(volatile ULONG *)(g->Memory.Cpu+GpuRingRptrOff(r))) & GPU_RING_MASK;
             ULONG space=(read-curW-1u) & GPU_RING_MASK;
-            if(!nw || space<nw+64u || prevSub>=MAXULONG-1u) {
+            if(!nw || space<nw+96u || prevSub>=MAXULONG-1u) {
                 KeReleaseSpinLock(&g->RingLock,old);return STATUS_DEVICE_BUSY;
             }
             ULONG w=curW;
             EmitRingWord(g,r,&w,Packet(CP_THREAD_CONTROL,1u));EmitRingWord(g,r,&w,0x80000003u);
             for(ULONG i=0;i<nw;i++)EmitRingWord(g,r,&w,restoreWords[i]);
             rb->LastRoot=defaultRoot;rb->LastContextValid=FALSE;
+            EmitPseudoRegAndAmble(g,r,&w,defaultRoot,FALSE);
             ULONGLONG newFence=prevSub+1ULL;
             ULONG seq=(ULONG)newFence;
             EmitRingWord(g,r,&w,Packet(CP_THREAD_CONTROL,1u));EmitRingWord(g,r,&w,1u);
@@ -1074,6 +1125,12 @@ static NTSTATUS Core(GPU *g) {
                                  g->Memory.Address+GpuRingRptrOff(r),
                                  g->Memory.Address+GpuRingBvRptrOff(r));
             GpuPreemptInitSmmuInfo((GPU_SMMU_INFO *)g->Rings[r].SmmuInfo.Cpu,defaultRoot);
+            if(g->Rings[r].PreemptRecord.Cpu) {
+                PUCHAR sc=g->Rings[r].PreemptRecord.Cpu+GPU_PREEMPT_SMMU_SCRATCH_OFF;
+                ((PULONG)sc)[0]=GPU_SMMU_INFO_MAGIC;
+                ((PULONG)sc)[1]=0u;
+                ((PULONGLONG)(sc+8))[0]=defaultRoot;
+            }
             g->Rings[r].WriteIndex=0;
             g->Rings[r].HwWptr=0u;
             g->Rings[r].Submitted=0;

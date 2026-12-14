@@ -913,6 +913,7 @@ NTSTATUS APIENTRY QcdxResumeContext(HANDLE adapter, const DXGKARG_RESUMECONTEXT 
 NTSTATUS APIENTRY QcdxSetSchedulingLogBuffer(HANDLE adapter, const DXGKARG_SETSCHEDULINGLOGBUFFER *args);
 VOID QcdxSchedLogContextDestroyed(QCDX_ADAPTER *adapter, ULONG node, HANDLE hKmdContext);
 VOID QcdxSchedLogResetAll(QCDX_ADAPTER *adapter);
+VOID QcdxSchedLogOnReset(QCDX_ADAPTER *adapter);
 NTSTATUS APIENTRY QcdxNotifyFocusPresent(HANDLE adapter);
 NTSTATUS APIENTRY QcdxCreateNativeFence(HANDLE adapter, DXGKARG_CREATENATIVEFENCE *args);
 NTSTATUS APIENTRY QcdxDestroyNativeFence(DXGKARG_DESTROYNATIVEFENCE *args);
