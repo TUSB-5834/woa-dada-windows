@@ -461,6 +461,7 @@ typedef struct _WCN_KEY_UPDATE {UCHAR Slot,Key[16],Rsc[6],Tid;BOOLEAN Delete,Sen
 typedef struct _WCN_RUNTIME {
     BOOLEAN Ready,ReoPending,ReoDone;USHORT ReoCmd,ReoTid,ReoTag;
     ULONG RuntimeErrors,ReoStatus,ReoOwner;ULONG64 ReoBase;
+    ULONG TxInFlight,TxCursor,LastPollCount;LONGLONG LastActivityAt;
     ULONG RxPending[4096],RxPendingHead,RxPendingTail;UCHAR RxPosted[4096],TxUsed[WCN_TX_SLOTS];WCN_DMA TxDma;
 } WCN_RUNTIME,*PWCN_RUNTIME;
 typedef struct _WCN_JOIN {
