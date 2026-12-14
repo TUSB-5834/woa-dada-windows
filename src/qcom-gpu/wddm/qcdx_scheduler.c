@@ -289,6 +289,24 @@ static __forceinline ULONG ActiveRingCount(const QCDX_ADAPTER *a) {
     return (n <= GPU_MAX_RINGS) ? n : GPU_MAX_RINGS;
 }
 
+static __forceinline VOID QcdxSignalFenceMonotonic64(QCDX_ADAPTER *a, volatile LONG64 *ptr, ULONGLONG val) {
+    if (!ptr) return;
+    LONG64 cur = InterlockedCompareExchange64(ptr, 0, 0);
+    if ((ULONGLONG)cur > val) {
+        if (a) InterlockedIncrement(&a->SchedFenceRegressCnt);
+        return;
+    }
+    while ((ULONGLONG)cur < val) {
+        LONG64 prev = InterlockedCompareExchange64(ptr, (LONG64)val, cur);
+        if (prev == cur) break;
+        cur = prev;
+        if ((ULONGLONG)cur > val) {
+            if (a) InterlockedIncrement(&a->SchedFenceRegressCnt);
+            break;
+        }
+    }
+}
+
 static __forceinline ULONG SelectRingForHwQueue(const QCDX_ADAPTER *a, const QCDX_HWQUEUE *q,
                                                 const QCDX_CONTEXT *c, ULONG node, BOOLEAN isHwQueue) {
     ULONG nr = ActiveRingCount(a);
@@ -296,10 +314,17 @@ static __forceinline ULONG SelectRingForHwQueue(const QCDX_ADAPTER *a, const QCD
     ULONG band = c ? c->PriorityBand : 1u;
     INT inProc = c ? c->InProcessPriority : 0;
     ULONG target = QcdxSelectHardwareRingPure(nr, 1, band, inProc, node);
-    /* Preserve strict FIFO within a single HwQueue if its priority changed while a previous ring is still in flight */
-    if (q && q->LastRing < nr && q->LastRing != target && q->LastRingFence > 0ULL &&
-        GpuRingCompletedFence(&a->Hardware, q->LastRing) < q->LastRingFence) {
-        target = q->LastRing;
+    /* Preserve strict FIFO + RingIrq retirement order within a single HwQueue when its
+     * priority band changes (e.g. Focus <-> Normal on window drag / app focus switch). */
+    LONG curGen = InterlockedCompareExchange((volatile LONG *)&a->Generation, 0, 0);
+    if (q && q->LastRing < nr && q->LastRing != target && q->LastRingGen == curGen) {
+        BOOLEAN hwBusy = (q->LastRingFence > 0ULL &&
+                          GpuRingCompletedFence(&a->Hardware, q->LastRing) < q->LastRingFence);
+        BOOLEAN irqBusy = (q->LastRingHasTicket &&
+                           (LONG)(a->RingIrq[q->LastRing].Read - q->LastRingIrqTicket) < 0);
+        if (hwBusy || irqBusy) {
+            target = q->LastRing;
+        }
     }
     return target;
 }
@@ -327,14 +352,14 @@ BOOLEAN QcdxInterruptComplete(PVOID context) {
             if (a->RingIrq[r].Records[slot].HardwareFence > completed) break;
 
             if (a->RingIrq[r].Records[slot].ExtraFenceCpuVa) {
-                InterlockedExchange64(a->RingIrq[r].Records[slot].ExtraFenceCpuVa,
-                                      (LONG64)a->RingIrq[r].Records[slot].ExtraFenceValue);
+                QcdxSignalFenceMonotonic64(a, a->RingIrq[r].Records[slot].ExtraFenceCpuVa,
+                                           a->RingIrq[r].Records[slot].ExtraFenceValue);
                 a->RingIrq[r].Records[slot].ExtraFenceCpuVa = NULL;
             }
 
             if (a->RingIrq[r].Records[slot].FenceCpuVa) {
-                InterlockedExchange64(a->RingIrq[r].Records[slot].FenceCpuVa,
-                                      (LONG64)a->RingIrq[r].Records[slot].FenceValue);
+                QcdxSignalFenceMonotonic64(a, a->RingIrq[r].Records[slot].FenceCpuVa,
+                                           a->RingIrq[r].Records[slot].FenceValue);
                 a->RingIrq[r].Records[slot].FenceCpuVa = NULL;
             }
 
@@ -787,10 +812,6 @@ static NTSTATUS IssueHardwareJob(QCDX_ADAPTER *a, QCDX_JOB *job) {
         job->SchedLogTracked = TRUE;
         QcdxSchedLogBegin(a, job->Node, job->Dma.Context);
     }
-    if (job->HwQueue) {
-        job->HwQueue->LastRing = ring;
-        job->HwQueue->LastRingFence = hwFence;
-    }
 
     ULONG slot = a->RingIrq[ring].Write % RTL_NUMBER_OF(a->RingIrq[ring].Records);
     a->RingIrq[ring].Records[slot].HardwareFence = job->HardwareFence;
@@ -807,6 +828,13 @@ static NTSTATUS IssueHardwareJob(QCDX_ADAPTER *a, QCDX_JOB *job) {
     a->RingIrq[ring].Write++;
     job->IrqTicket = a->RingIrq[ring].Write;
     job->HasIrqTicket = TRUE;
+    if (job->HwQueue) {
+        job->HwQueue->LastRing = ring;
+        job->HwQueue->LastRingFence = job->HardwareFence;
+        job->HwQueue->LastRingIrqTicket = job->IrqTicket;
+        job->HwQueue->LastRingGen = InterlockedCompareExchange(&a->Generation, 0, 0);
+        job->HwQueue->LastRingHasTicket = TRUE;
+    }
 
     KeMemoryBarrier();
     if (!a->Hardware.Memory.Cpu || a->RingIrq[ring].Read == a->RingIrq[ring].Write) return STATUS_SUCCESS;
@@ -854,6 +882,13 @@ static NTSTATUS IssueDeferredFenceOrNop(QCDX_ADAPTER *a, QCDX_JOB *job) {
     a->RingIrq[ring].Write++;
     job->IrqTicket = a->RingIrq[ring].Write;
     job->HasIrqTicket = TRUE;
+    if (job->HwQueue) {
+        job->HwQueue->LastRing = ring;
+        job->HwQueue->LastRingFence = job->HardwareFence;
+        job->HwQueue->LastRingIrqTicket = job->IrqTicket;
+        job->HwQueue->LastRingGen = InterlockedCompareExchange(&a->Generation, 0, 0);
+        job->HwQueue->LastRingHasTicket = TRUE;
+    }
 
     KeMemoryBarrier();
     if (!a->Hardware.Memory.Cpu || a->RingIrq[ring].Read == a->RingIrq[ring].Write) return STATUS_SUCCESS;
@@ -872,7 +907,7 @@ static NTSTATUS ExecuteCpuJob(QCDX_ADAPTER *a, QCDX_DMA *dma) {
     }
     if (dma->Operation == QcdxDmaSignalFence) {
         if (!dma->Destination || ((ULONG_PTR)dma->Destination & 7)) return STATUS_INVALID_PARAMETER;
-        InterlockedExchange64((volatile LONG64 *)dma->Destination, (LONG64)dma->MonitoredFenceValue);
+        QcdxSignalFenceMonotonic64(a, (volatile LONG64 *)dma->Destination, dma->MonitoredFenceValue);
         return STATUS_SUCCESS;
     }
     if (dma->Operation == QcdxDmaFill) {
@@ -941,18 +976,24 @@ VOID QcdxWaitGpuIdleForUnmap(QCDX_ADAPTER *a) {
 
 static PLARGE_INTEGER WorkerTimeout(QCDX_ADAPTER *a, PLARGE_INTEGER timeout) {
     BOOLEAN pending = FALSE;
+    BOOLEAN preemptActive = FALSE;
     if (!a->Stopping && !a->Failed) {
         KIRQL old;
         KeAcquireSpinLock(&a->QueueLock, &old);
+        preemptActive = (a->Hardware.NrRings > 1u &&
+                         (InterlockedCompareExchange(&a->Hardware.PreemptState, 0, 0) == GPU_PREEMPT_TRIGGERED ||
+                          InterlockedCompareExchange(&a->Hardware.RingSwitchPending, 0, 0) != 0));
         pending = AnyRingIrqPending(a) || !IsListEmpty(&a->Pending) ||
                   !IsListEmpty(&a->Inflight) || a->PreemptPending || a->CpuBarriers ||
                   (InterlockedCompareExchange(&a->SuspendPendingCount, 0, 0) != 0) ||
                   (a->Hardware.NrRings > 1u &&
-                   InterlockedCompareExchange(&a->Hardware.PreemptState, 0, 0) != GPU_PREEMPT_NONE);
+                   (InterlockedCompareExchange(&a->Hardware.PreemptState, 0, 0) != GPU_PREEMPT_NONE ||
+                    InterlockedCompareExchange(&a->Hardware.RingSwitchPending, 0, 0) != 0));
         KeReleaseSpinLock(&a->QueueLock, old);
     }
     ULONGLONG wait100ns = 0;
-    if (pending) wait100ns = 100000ULL; /* 10 ms fallback poll */
+    if (preemptActive) wait100ns = 5000ULL; /* 500 us tight watchdog for in-flight hardware preemption */
+    else if (pending) wait100ns = 100000ULL; /* 10 ms fallback poll */
     if (!a->Stopping && !a->Failed && a->Hardware.Online && a->Hardware.PerfIndex > 1u) {
         if (!wait100ns || 200000ULL < wait100ns) wait100ns = 200000ULL; /* 20 ms DCVS step-down poll */
     }
@@ -963,11 +1004,21 @@ static PLARGE_INTEGER WorkerTimeout(QCDX_ADAPTER *a, PLARGE_INTEGER timeout) {
 
 VOID QcdxWorker(PVOID context) {
     QCDX_ADAPTER *a = context;
+    PEX_TIMER preemptTimer = ExAllocateTimer(NULL, NULL, EX_TIMER_HIGH_RESOLUTION);
     KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY - 1);
     for (;;) {
         LARGE_INTEGER timeout;
-        KeWaitForSingleObject(&a->Wake, Executive, KernelMode, FALSE,
-                              WorkerTimeout(a, &timeout));
+        PLARGE_INTEGER waitTo = WorkerTimeout(a, &timeout);
+        if (preemptTimer && waitTo && waitTo->QuadPart == -5000LL) {
+            /* True 500 us high-res wakeup for in-flight hardware preemption (avoids 15.6 ms
+             * Windows timer tick quantization on idle desktop when CP_SW IRQ is silent). */
+            ExSetTimer(preemptTimer, -5000LL, 0LL, NULL);
+            PVOID waitObjs[2] = { &a->Wake, preemptTimer };
+            (VOID)KeWaitForMultipleObjects(2u, waitObjs, WaitAny, Executive, KernelMode, FALSE, NULL, NULL);
+            (VOID)ExCancelTimer(preemptTimer, NULL);
+        } else {
+            KeWaitForSingleObject(&a->Wake, Executive, KernelMode, FALSE, waitTo);
+        }
 
         PollCompletion(a);
         QcdxRetire(a);
@@ -1233,7 +1284,7 @@ VOID QcdxWorker(PVOID context) {
             }
             if (job->IsHwQueue) {
                 if (job->ProgressFenceCpuVa) {
-                    InterlockedExchange64(job->ProgressFenceCpuVa, (LONG64)job->ProgressFenceId);
+                    QcdxSignalFenceMonotonic64(a, job->ProgressFenceCpuVa, job->ProgressFenceId);
                     KeMemoryBarrier();
                 }
                 RtlZeroMemory(&a->Notify, sizeof(a->Notify));
@@ -1261,6 +1312,9 @@ VOID QcdxWorker(PVOID context) {
             KeReleaseSpinLock(&a->QueueLock, qOld);
         }
     }
+    if (preemptTimer) {
+        ExDeleteTimer(preemptTimer, TRUE, FALSE, NULL);
+    }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
@@ -1271,7 +1325,7 @@ VOID QcdxCompleteVideoJob(QCDX_ADAPTER *a, QCDX_JOB *job) {
     }
     if (job->IsHwQueue) {
         if (job->ProgressFenceCpuVa) {
-            InterlockedExchange64(job->ProgressFenceCpuVa, (LONG64)job->ProgressFenceId);
+            QcdxSignalFenceMonotonic64(a, job->ProgressFenceCpuVa, job->ProgressFenceId);
             KeMemoryBarrier();
         }
         DXGKARGCB_NOTIFY_INTERRUPT_DATA notify;
@@ -1870,6 +1924,11 @@ NTSTATUS APIENTRY QcdxSubmitCommandVirtual(HANDLE adapter, const DXGKARG_SUBMITC
                 if (NT_SUCCESS(issued)) {
                     InsertTailList(&a->Inflight, &job->Entry);
                     KeReleaseSpinLock(&a->QueueLock, old);
+                    if (a->Hardware.NrRings > 1u &&
+                        (InterlockedCompareExchange(&a->Hardware.PreemptState, 0, 0) == GPU_PREEMPT_TRIGGERED ||
+                         InterlockedCompareExchange(&a->Hardware.RingSwitchPending, 0, 0) != 0)) {
+                        KeSetEvent(&a->Wake, IO_NO_INCREMENT, FALSE);
+                    }
                     InterlockedIncrement(&a->TraceSubmitCount);
                     QcdxTraceRecord(a, QCT_TRACE_SUBMIT_VIRT,
                                     ((node & 0xFFu) << 24) | (dma.IbCount & 0xFFFFu),
@@ -2105,11 +2164,11 @@ NTSTATUS APIENTRY QcdxSubmitCommandToHwQueue(HANDLE adapter, const DXGKARG_SUBMI
                     a->Hardware.Memory.Cpu &&
                     GpuRingCompletedFence(&a->Hardware, ring) >= GpuRingSubmittedFence(&a->Hardware, ring)) {
                     if (slice[0].Operation == QcdxDmaSignalFence) {
-                        InterlockedExchange64((volatile LONG64 *)slice[0].Destination,
-                                              (LONG64)slice[0].MonitoredFenceValue);
+                        QcdxSignalFenceMonotonic64(a, (volatile LONG64 *)slice[0].Destination,
+                                                   slice[0].MonitoredFenceValue);
                     }
                     if (progCpuVa) {
-                        InterlockedExchange64(progCpuVa, (LONG64)progFenceId);
+                        QcdxSignalFenceMonotonic64(a, progCpuVa, progFenceId);
                     }
                     KeMemoryBarrier();
                     if (node < QCDX_MAX_NODES) {
@@ -2124,7 +2183,10 @@ NTSTATUS APIENTRY QcdxSubmitCommandToHwQueue(HANDLE adapter, const DXGKARG_SUBMI
                     notify.MonitoredFenceSignaled.EngineOrdinal = 0;
                     SignalDxgkData(a, &notify);
 
-                    InterlockedDecrement(&c->ActiveJobs);
+                    if (InterlockedDecrement(&c->ActiveJobs) == 0 &&
+                        InterlockedCompareExchange(&a->SuspendPendingCount, 0, 0) != 0) {
+                        KeSetEvent(&a->Wake, IO_NO_INCREMENT, FALSE);
+                    }
                     ExReleaseRundownProtection(&q->Jobs);
                     ExReleaseRundownProtection(&c->Jobs);
                     InterlockedIncrement(&a->TraceHwQueueSubmitCount);
@@ -2319,6 +2381,11 @@ NTSTATUS APIENTRY QcdxSubmitCommandToHwQueue(HANDLE adapter, const DXGKARG_SUBMI
                     if (NT_SUCCESS(issued)) {
                         InsertTailList(&a->Inflight, &job->Entry);
                         KeReleaseSpinLock(&a->QueueLock, old);
+                        if (a->Hardware.NrRings > 1u &&
+                            (InterlockedCompareExchange(&a->Hardware.PreemptState, 0, 0) == GPU_PREEMPT_TRIGGERED ||
+                             InterlockedCompareExchange(&a->Hardware.RingSwitchPending, 0, 0) != 0)) {
+                            KeSetEvent(&a->Wake, IO_NO_INCREMENT, FALSE);
+                        }
                         InterlockedIncrement(&a->TraceSubmitCount);
                         InterlockedIncrement(&a->TraceHwQueueSubmitCount);
                         return STATUS_SUCCESS;

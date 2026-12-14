@@ -1878,8 +1878,14 @@ NTSTATUS APIENTRY QcdxBuildPagingBuffer(HANDLE adapter, DXGKARG_BUILDPAGINGBUFFE
         }
     } else if (p->Operation == DXGK_OPERATION_UNMAP_APERTURE_SEGMENT) {
         if (p->UnmapApertureSegment.SegmentId != 2) return STATUS_INVALID_PARAMETER;
-        QcdxWaitGpuIdleForUnmap(a);
-        InterlockedExchange(&a->TlbDirtyNonFlushed, 1);
+        /*
+         * Under WDDM 2.x/3.2 GpuMmu (GpuMmuSupported = 1), dxgmms2 unmaps and flushes all
+         * GPU VA PTEs via UPDATE_PAGE_TABLE after retiring GPU references before invoking
+         * UNMAP_APERTURE_SEGMENT. QcdxSharedUnmap only clears the CPU-side Segment 2 PFN
+         * lookup table (never GPU hardware page tables), so draining all 4 GPU rings here
+         * only blocks the WDDM Paging thread and causes severe Paging spikes during display
+         * switches / capture setup / texture churn.
+         */
         if (p->UnmapApertureSegment.hAllocation && a->EnableIrisVpu >= 2u) {
             KIRQL oldIrql;
             KeAcquireSpinLock(&a->VideoAllocLock, &oldIrql);

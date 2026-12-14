@@ -227,6 +227,9 @@ struct QCDX_HWQUEUE {
     volatile ULONGLONG LastCompletedFence;
     volatile ULONG LastRing;
     volatile ULONGLONG LastRingFence;
+    volatile ULONG LastRingIrqTicket;
+    volatile LONG LastRingGen;
+    BOOLEAN LastRingHasTicket;
     BOOLEAN Closing;
 };
 
@@ -663,6 +666,12 @@ struct QCDX_ADAPTER {
     volatile LONG SchedUnmapDrainCnt;
     volatile LONG SchedTlbFlushCnt;
     volatile LONG SchedCpuBarrierStallCnt;
+    volatile LONG SchedFenceRegressCnt;
+    volatile LONG SchedResetCnt;
+    ULONG LastResetKindNode;
+    ULONG LastResetRingMask;
+    ULONG LastResetQueues;
+    ULONG LastResetFlags;
     volatile LONG TlbInFlight;
     volatile LONG TlbDirtyNonFlushed;
     DXGKARGCB_NOTIFY_INTERRUPT_DATA Notify;

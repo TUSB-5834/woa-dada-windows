@@ -144,6 +144,15 @@ static NTSTATUS QcdxHandleMiniportEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size,
         s->cpuBarrierStallCnt = (uint32_t)InterlockedCompareExchange(&a->SchedCpuBarrierStallCnt, 0, 0);
         s->updatePtCnt = (uint32_t)InterlockedCompareExchange(&a->SchedUpdatePtCnt, 0, 0);
         s->updatePtReplaceCnt = (uint32_t)InterlockedCompareExchange(&a->SchedUpdatePtReplaceCnt, 0, 0);
+        if (size >= sizeof(qct_escape_dada_sched_stats_t) + 24u) {
+            uint32_t *ext = (uint32_t *)((PUCHAR)buf + sizeof(qct_escape_dada_sched_stats_t));
+            ext[0] = (uint32_t)InterlockedCompareExchange(&a->SchedResetCnt, 0, 0);
+            ext[1] = (uint32_t)a->LastResetKindNode;
+            ext[2] = (uint32_t)a->LastResetRingMask;
+            ext[3] = (uint32_t)a->LastResetQueues;
+            ext[4] = (uint32_t)InterlockedCompareExchange(&a->SchedFenceRegressCnt, 0, 0);
+            ext[5] = (uint32_t)a->LastResetFlags;
+        }
         hdr->status = 0u;
         return STATUS_SUCCESS;
     }
@@ -175,7 +184,8 @@ static NTSTATUS QcdxHandleMiniportEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size,
         p->preemptTotalUs = (uint64_t)InterlockedCompareExchange64(&a->Hardware.PreemptTotal100ns, 0, 0) / 10ULL;
         p->preemptMaxUs = (uint64_t)InterlockedCompareExchange64(&a->Hardware.PreemptMax100ns, 0, 0) / 10ULL;
         p->lastPreemptUs = (uint64_t)InterlockedCompareExchange64(&a->Hardware.LastPreempt100ns, 0, 0) / 10ULL;
-        p->reserved = 0ULL;
+        p->reserved = ((uint64_t)a->Hardware.PreemptLastTimeoutRbbm << 32) |
+                      (uint64_t)a->Hardware.PreemptLastTimeoutCntl;
         hdr->status = 0u;
         return STATUS_SUCCESS;
     }

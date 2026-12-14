@@ -82,10 +82,30 @@ static __forceinline VOID PreemptLeaveAperture0(GPU *g, ULONG prev) {
         (VOID)Gr(g, REG_A8XX_CP_APERTURE_CNTL_HOST);
     }
 }
+static VOID PreemptIrqDirql(GPU *g);
 static BOOLEAN PreemptTriggerDirql(PVOID context) {
     GPU *g=(GPU *)context;
     if(!g || !g->Online || g->Fault || g->NrRings<=1u || !g->Memory.Cpu)return TRUE;
-    if(InterlockedCompareExchange(&g->PreemptState,0,0)!=GPU_PREEMPT_NONE)return TRUE;
+    LONG curState=InterlockedCompareExchange(&g->PreemptState,0,0);
+    if(curState==GPU_PREEMPT_TRIGGERED) {
+        /* If hardware already cleared STOP (missed/coalesced CP_SW IRQ), complete immediately.
+         * Never complete while STOP is still 1 (a delayed CP_SW from a prior inline switch may still be latched). */
+        ULONG prevAp0=PreemptEnterAperture0(g);
+        ULONG sw0=Gr(g,REG_A8XX_CP_CONTEXT_SWITCH_CNTL);
+        if(!(sw0 & GPU_CTX_SW_CNTL_STOP)) {
+            ULONG int0=Gr(g,REG_A8XX_RBBM_INT_0_STATUS);
+            if(int0 & A8XX_RBBM_INT_0_CP_SW) {
+                Gw(g,REG_A8XX_RBBM_INT_CLEAR_CMD,A8XX_RBBM_INT_0_CP_SW);
+            }
+            PreemptLeaveAperture0(g,prevAp0);
+            InterlockedIncrement64(&g->PreemptRecoveredCount);
+            PreemptIrqDirql(g);
+            return TRUE;
+        }
+        PreemptLeaveAperture0(g,prevAp0);
+        return TRUE;
+    }
+    if(curState!=GPU_PREEMPT_NONE)return TRUE;
     KeMemoryBarrier();
     ULONGLONG memFence[GPU_MAX_RINGS]={0};
     ULONGLONG submitted[GPU_MAX_RINGS]={0};
@@ -95,28 +115,78 @@ static BOOLEAN PreemptTriggerDirql(PVOID context) {
     if(n>GPU_MAX_RINGS)n=GPU_MAX_RINGS;
     for(ULONG r=0u;r<n;r++) {
         memFence[r]=*(volatile ULONGLONG *)(g->Memory.Cpu+GpuRingFenceOff(r));
-        submitted[r]=(ULONGLONG)InterlockedCompareExchange64(&g->Rings[r].Submitted,0,0);
+        ULONGLONG hp=(ULONGLONG)InterlockedCompareExchange64(&g->Rings[r].HeadPacked,0,0);
+        wptr[r]=(ULONG)((hp>>32) & GPU_RING_MASK);
+        submitted[r]=(hp & 0xFFFFFFFFULL);
         rptr[r]=(*(volatile ULONG *)(g->Memory.Cpu+GpuRingRptrOff(r))) & GPU_RING_MASK;
-        wptr[r]=((ULONG)InterlockedCompareExchange(&g->Rings[r].WriteIndex,0,0)) & GPU_RING_MASK;
     }
     ULONG cur=g->CurRing;
     if(cur>=n)cur=0u;
     ULONG prevAp=PreemptEnterAperture0(g);
     ULONG best=GpuSelectNextRingPure(n,cur,memFence,submitted,rptr,wptr);
+    /* Anti-starvation aging (50 ms): if a lower-priority ring has pending work waiting
+     * >= 50 ms without running while higher-priority rings keep busy (e.g. 144Hz DWM + WGC
+     * starving RB2 normal apps), promote the oldest starved ring for one turn so no ring
+     * can ever hit the 2-second WDDM ResetHwEngine timeout. */
+    ULONGLONG nowAge=KeQueryInterruptTime();
+    ULONG starved=n;
+    ULONGLONG oldestWait=0ULL;
+    for(ULONG r=0u;r<n;r++) {
+        BOOLEAN hasWork=(memFence[r]<submitted[r]) || (r!=cur && (wptr[r]!=rptr[r]));
+        if(!hasWork || r==cur) {
+            g->Rings[r].WaitStartTime=0ULL;
+        } else {
+            if(!g->Rings[r].WaitStartTime) g->Rings[r].WaitStartTime=nowAge;
+            if(best<n && r>best && nowAge>=g->Rings[r].WaitStartTime) {
+                ULONGLONG waited=nowAge-g->Rings[r].WaitStartTime;
+                if(waited>=500000ULL && waited>oldestWait) {
+                    oldestWait=waited;
+                    starved=r;
+                }
+            }
+        }
+    }
+    if(starved<n) best=starved;
     if(best>=n || best==cur) {
+        InterlockedExchange(&g->RingSwitchPending,0);
+        g->RingSwitchWaitStart=0ULL;
         if(wptr[cur]!=g->Rings[cur].HwWptr) {
             KeMemoryBarrier();
             Gw(g,REG_A6XX_CP_RB_WPTR,wptr[cur]);
             g->Rings[cur].HwWptr=wptr[cur];
+            g->Rings[cur].HwSubmitted=submitted[cur];
         }
         PreemptLeaveAperture0(g,prevAp);
         return TRUE;
     }
     /* Guard against hardware still clearing STOP from a prior transition */
     if(Gr(g,REG_A8XX_CP_CONTEXT_SWITCH_CNTL) & GPU_CTX_SW_CNTL_STOP) {
+        InterlockedExchange(&g->RingSwitchPending,1);
         PreemptLeaveAperture0(g,prevAp);
         return TRUE;
     }
+    /* Drain-to-Idle Multi-Ring (PreemptLevel == 0): never arm STOP=1 while cur ring is still
+     * mid-IB1 (avoids Adreno 830 SQE 0x0211 BR/BV deadlock with Qualcomm D3D11/WGC UMDs).
+     * Instead freeze CP_RB_WPTR on cur so it drains its already-pushed batch (~0.3..3 ms), then
+     * switch cur->best at 100% hardware idle (rptr==HwWptr && memFence>=HwSubmitted) in ~4 us! */
+    BOOLEAN curFenceDone=(memFence[cur]>=g->Rings[cur].HwSubmitted);
+    if(curFenceDone && rptr[cur]!=g->Rings[cur].HwWptr) {
+        for(ULONG sp=0u; sp<15u && rptr[cur]!=g->Rings[cur].HwWptr; sp++) {
+            KeStallExecutionProcessor(2);
+            rptr[cur]=(*(volatile ULONG *)(g->Memory.Cpu+GpuRingRptrOff(cur))) & GPU_RING_MASK;
+        }
+    }
+    BOOLEAN curDrained=curFenceDone && (rptr[cur]==g->Rings[cur].HwWptr);
+    if(g->PreemptLevel==0u && !curDrained) {
+        if(!g->RingSwitchWaitStart) g->RingSwitchWaitStart=nowAge;
+        if(nowAge>=g->RingSwitchWaitStart && (nowAge-g->RingSwitchWaitStart)<1000000ULL) {
+            InterlockedExchange(&g->RingSwitchPending,1);
+            PreemptLeaveAperture0(g,prevAp);
+            return TRUE;
+        }
+    }
+    InterlockedExchange(&g->RingSwitchPending,0);
+    g->RingSwitchWaitStart=0ULL;
     /* Prepare target ring's SMMU_INFO (live TTBR0 from memstore) and PreemptRecord wptr */
     ULONGLONG ttbr0=*(volatile ULONGLONG *)(g->Memory.Cpu+GpuRingTtbr0Off(best));
     if(!ttbr0)ttbr0=g->Vm[0].Tables.Physical;
@@ -131,6 +201,7 @@ static BOOLEAN PreemptTriggerDirql(PVOID context) {
     smmu->ContextIdr=ctxIdr;
     rec->Wptr=wptr[best];
     g->Rings[best].HwWptr=wptr[best];
+    g->Rings[best].HwSubmitted=submitted[best];
 
     BOOLEAN wantPostamble=(InterlockedCompareExchange(&g->PerfCtrActiveCount,0,0)==0);
     if(g->PreemptPostamble.Cpu && wantPostamble!=g->PostambleEnabled) {
@@ -151,14 +222,47 @@ static BOOLEAN PreemptTriggerDirql(PVOID context) {
     InterlockedExchange(&g->PreemptState,GPU_PREEMPT_TRIGGERED);
     InterlockedIncrement64(&g->PreemptTriggerCount);
 
-    /* Level-1 mid-IB1 preemption on Compute RB3 (proven 100% stall-free, ~1ms);
-     * Level-0 IB1/Yield-boundary preemption on Direct 3D RB0..RB2 (avoids SQE 0x0351
-     * mid-IB1 stall with Qualcomm closed-source D3D11/D3D12 UMD CP_SET_MARKER state). */
-    ULONG effLevel = (g->PreemptLevel >= 2u || cur == 3u) ? g->PreemptLevel : 0u;
-    ULONG cntl = GpuBuildPreemptCntl(effLevel, (effLevel >= 1u) ? 1 : 0, 1);
+    /* Level-0 IB1/Yield-boundary preemption by default across all rings (including RB3) to avoid
+     * SQE 0x0211/0x0351 mid-IB1 BR/BV stalls with Qualcomm closed-source UMD CP_SET_MARKER state.
+     * Keep SKIP_SAVE_RESTORE=0 by default (matching qcdxkm8480.sys 0x121/0x161): Qualcomm Windows
+     * D3D11/D3D12 UMDs rely on dirty-state tracking across submits within the same context, so
+     * skipping HW priv/non-priv save/restore while SubmitRootBatchMultiRing preserves per-ring
+     * LastContextCookie allows RB1 to corrupt RB0's registers and silently hang RB0 (ResetHwEngine).
+     * Also match qcdxkm8480.sys (0x1400454d0..0x140045568): retry CP_CONTEXT_SWITCH_CNTL write
+     * while GMU AHB_FENCE_STATUS (0x23B13) bit 1 indicates a dropped/fenced AHB write. */
+    BOOLEAN curIdle=curDrained || ((memFence[cur]>=submitted[cur]) && (rptr[cur]==wptr[cur])) ||
+                    (rptr[cur]==g->Rings[cur].HwWptr);
+    ULONG effLevel = (g->PreemptLevel >= 2u) ? g->PreemptLevel : 0u;
+    int skipSr = g->PreemptSkipSaveRestore ? 1 : 0;
+    ULONG cntl = GpuBuildPreemptCntl(effLevel, (effLevel >= 1u) ? 1 : 0, skipSr);
+    /* Clear any stale CP_SW bit left over from a prior inline-completed switch before arming STOP */
+    Gw(g,REG_A8XX_RBBM_INT_CLEAR_CMD,A8XX_RBBM_INT_0_CP_SW);
     KeMemoryBarrier();
-    Gw(g,REG_A8XX_CP_CONTEXT_SWITCH_CNTL,cntl);
-    (VOID)Gr(g,REG_A8XX_CP_CONTEXT_SWITCH_CNTL);
+    for(ULONG ahbTry=0u; ahbTry<50u; ahbTry++) {
+        Gw(g,REG_A8XX_CP_CONTEXT_SWITCH_CNTL,cntl);
+        KeMemoryBarrier();
+        if(!(Gr(g,0x23B13u) & 2u)) break;
+        KeStallExecutionProcessor(1);
+    }
+    ULONG swAfter=Gr(g,REG_A8XX_CP_CONTEXT_SWITCH_CNTL);
+    if(curIdle) {
+        /* Switching away from an already-idle ring completes in a few microseconds on A830
+         * (often without raising CP_SW under Level-0). Poll briefly up to 60 us in DIRQL so
+         * RB0<->RB1 switches complete immediately instead of waiting for worker fallback. */
+        for(ULONG spin=0u; spin<30u && (swAfter & GPU_CTX_SW_CNTL_STOP); spin++) {
+            KeStallExecutionProcessor(2);
+            swAfter=Gr(g,REG_A8XX_CP_CONTEXT_SWITCH_CNTL);
+        }
+        if(!(swAfter & GPU_CTX_SW_CNTL_STOP)) {
+            ULONG intAfter=Gr(g,REG_A8XX_RBBM_INT_0_STATUS);
+            if(intAfter & A8XX_RBBM_INT_0_CP_SW) {
+                Gw(g,REG_A8XX_RBBM_INT_CLEAR_CMD,A8XX_RBBM_INT_0_CP_SW);
+            }
+            PreemptLeaveAperture0(g,prevAp);
+            PreemptIrqDirql(g);
+            return TRUE;
+        }
+    }
     PreemptLeaveAperture0(g,prevAp);
     return TRUE;
 }
@@ -169,10 +273,8 @@ static VOID PreemptIrqDirql(GPU *g) {
     ULONG prevAp=PreemptEnterAperture0(g);
     ULONG status=Gr(g,REG_A8XX_CP_CONTEXT_SWITCH_CNTL);
     if(status & GPU_CTX_SW_CNTL_STOP) {
-        InterlockedIncrement64(&g->PreemptFaultCount);
-        InterlockedExchange(&g->PreemptState,GPU_PREEMPT_FAULTED);
-        Gw(g,REG_A8XX_GMU_PWR_COL_PREEMPT_KEEPALIVE,0u);
-        g->Fault=(ULONG)STATUS_DEVICE_HARDWARE_ERROR;
+        /* Spurious/delayed CP_SW from a prior inline-completed switch while the next switch
+         * is still in progress: ignore and wait for STOP to clear (real hangs hit 2000 ms timeout). */
         PreemptLeaveAperture0(g,prevAp);
         return;
     }
@@ -192,12 +294,19 @@ static VOID PreemptIrqDirql(GPU *g) {
     g->NextRing=GPU_MAX_RINGS;
 
     ULONG cur=g->CurRing;
-    ULONG curW=((ULONG)InterlockedCompareExchange(&g->Rings[cur].WriteIndex,0,0)) & GPU_RING_MASK;
-    if(curW!=g->Rings[cur].HwWptr) {
-        KeMemoryBarrier();
-        Gw(g,REG_A6XX_CP_RB_WPTR,curW);
-        g->Rings[cur].HwWptr=curW;
-    }
+    g->Rings[cur].WaitStartTime=0ULL;
+    ULONGLONG hp=(ULONGLONG)InterlockedCompareExchange64(&g->Rings[cur].HeadPacked,0,0);
+    ULONG curW=(ULONG)((hp>>32) & GPU_RING_MASK);
+    ULONGLONG curSub=(hp & 0xFFFFFFFFULL);
+    /* Unconditionally kick CP_RB_WPTR after context switch completes (matches Linux mainline
+     * a6xx_preempt_irq -> a6xx_flush). Never skip based on HwWptr: if SQE restores a ring
+     * before WC rec->Wptr is visible to CP fetch, skipping CP_RB_WPTR leaves the ring stalled
+     * until WDDM ResetHwEngine fires 2 s later. */
+    KeMemoryBarrier();
+    Gw(g,REG_A6XX_CP_RB_WPTR,curW);
+    (VOID)Gr(g,REG_A6XX_CP_RB_WPTR);
+    g->Rings[cur].HwWptr=curW;
+    g->Rings[cur].HwSubmitted=curSub;
     InterlockedExchange(&g->PreemptState,GPU_PREEMPT_NONE);
     Gw(g,REG_A8XX_GMU_PWR_COL_PREEMPT_KEEPALIVE,0u);
     PreemptLeaveAperture0(g,prevAp);
@@ -229,8 +338,8 @@ static BOOLEAN PreemptTimeoutDirql(PVOID context) {
     ULONG prevAp=PreemptEnterAperture0(g);
     ULONG rbbmInt=Gr(g,REG_A8XX_RBBM_INT_0_STATUS);
     ULONG swCntl=Gr(g,REG_A8XX_CP_CONTEXT_SWITCH_CNTL);
-    /* Self-heal missed/coalesced CP_SW interrupt when hardware already finished context switch */
-    if((rbbmInt & A8XX_RBBM_INT_0_CP_SW) || !(swCntl & GPU_CTX_SW_CNTL_STOP)) {
+    /* Self-heal missed/coalesced CP_SW interrupt only after hardware has cleared STOP */
+    if(!(swCntl & GPU_CTX_SW_CNTL_STOP)) {
         if(rbbmInt & A8XX_RBBM_INT_0_CP_SW) {
             Gw(g,REG_A8XX_RBBM_INT_CLEAR_CMD,A8XX_RBBM_INT_0_CP_SW);
         }
@@ -254,10 +363,30 @@ static BOOLEAN PreemptTimeoutDirql(PVOID context) {
 }
 VOID GpuPreemptCheckTimeout(GPU *g) {
     if(!g || !g->Online || g->Fault || g->NrRings<=1u)return;
-    if(InterlockedCompareExchange(&g->PreemptState,0,0)!=GPU_PREEMPT_TRIGGERED)return;
-    /* Probe hardware after 20 ms to recover any missed CP_SW IRQ well before 2 s WDDM TDR */
+    LONG st=InterlockedCompareExchange(&g->PreemptState,0,0);
+    if(st==GPU_PREEMPT_NONE) {
+        BOOLEAN needSwitch=(InterlockedCompareExchange(&g->RingSwitchPending,0,0)!=0);
+        if(!needSwitch && g->Memory.Cpu) {
+            ULONG n=g->NrRings;
+            if(n>GPU_MAX_RINGS)n=GPU_MAX_RINGS;
+            ULONG cur=g->CurRing;
+            for(ULONG r=0u;r<n;r++) {
+                if(r==cur)continue;
+                ULONGLONG mf=*(volatile ULONGLONG *)(g->Memory.Cpu+GpuRingFenceOff(r));
+                ULONGLONG sub=(ULONGLONG)InterlockedCompareExchange64(&g->Rings[r].Submitted,0,0);
+                if(mf<sub) { needSwitch=TRUE; break; }
+            }
+        }
+        if(needSwitch) {
+            GpuPreemptRequestSync(g);
+        }
+        return;
+    }
+    if(st!=GPU_PREEMPT_TRIGGERED)return;
+    /* Probe hardware after 500 us to recover any missed CP_SW IRQ immediately instead of
+     * stalling 3D/DWM/streaming pipelines for 20..30 ms (real TDR timeout remains 2000 ms). */
     ULONGLONG now=KeQueryInterruptTime();
-    if(now<g->PreemptTriggerTime || (now-g->PreemptTriggerTime)<200000ULL)return;
+    if(now<g->PreemptTriggerTime || (now-g->PreemptTriggerTime)<5000ULL)return;
     if(g->SyncExec) {
         (VOID)g->SyncExec(g->Host,PreemptTimeoutDirql,g);
     } else {
@@ -442,12 +571,17 @@ static NTSTATUS SubmitRootBatchMultiRing(GPU *g,ULONG ring,const GPU_IB *entries
     EmitRingWord(g,ring,&w,(ULONG)bvFenceAddr);EmitRingWord(g,ring,&w,(ULONG)(bvFenceAddr>>32));EmitRingWord(g,ring,&w,seq);
     EmitRingWord(g,ring,&w,Packet(CP_EVENT_WRITE,4u));EmitRingWord(g,ring,&w,0x31u|(1u<<27)|(1u<<31));
     EmitRingWord(g,ring,&w,(ULONG)fenceAddr);EmitRingWord(g,ring,&w,(ULONG)(fenceAddr>>32));EmitRingWord(g,ring,&w,seq);
-    EmitRingWord(g,ring,&w,Packet(CP_THREAD_CONTROL,1u));EmitRingWord(g,ring,&w,3u);
+    /* Sync BR & BV before CP_CONTEXT_SWITCH_YIELD (SYNC_THREADS | BOTH): without SYNC_THREADS,
+     * BV skips BR's CACHE_FLUSH_TS, crosses Yield while STOP==0 into Submission N+1's IB1, and
+     * stalls waiting for BR while BR stops at Submission N's Yield (CP_CONTEXT_SWITCH_CNTL=0x211). */
+    EmitRingWord(g,ring,&w,Packet(CP_THREAD_CONTROL,1u));EmitRingWord(g,ring,&w,0x80000003u);
     EmitYield(g,ring,&w);
 
     KeMemoryBarrier();
+    LONG64 packed=(LONG64)((((ULONGLONG)(w & GPU_RING_MASK))<<32) | (newFence & 0xFFFFFFFFULL));
     InterlockedExchange(&rb->WriteIndex,(LONG)w);
     InterlockedExchange64(&rb->Submitted,(LONG64)newFence);
+    InterlockedExchange64(&rb->HeadPacked,packed);
     InterlockedIncrement64(&rb->SubmitCount);
     if(ring==0u){g->WriteIndex=w;g->Submitted=newFence;}
     g->LastSubmitTime=KeQueryInterruptTime();
@@ -688,11 +822,13 @@ NTSTATUS GpuRestoreDefaultRoot(GPU *g,ULONGLONG targetRoot) {
             EmitRingWord(g,r,&w,(ULONG)bvFenceAddr);EmitRingWord(g,r,&w,(ULONG)(bvFenceAddr>>32));EmitRingWord(g,r,&w,seq);
             EmitRingWord(g,r,&w,Packet(CP_EVENT_WRITE,4u));EmitRingWord(g,r,&w,0x31u|(1u<<27)|(1u<<31));
             EmitRingWord(g,r,&w,(ULONG)fenceAddr);EmitRingWord(g,r,&w,(ULONG)(fenceAddr>>32));EmitRingWord(g,r,&w,seq);
-            EmitRingWord(g,r,&w,Packet(CP_THREAD_CONTROL,1u));EmitRingWord(g,r,&w,3u);
+            EmitRingWord(g,r,&w,Packet(CP_THREAD_CONTROL,1u));EmitRingWord(g,r,&w,0x80000003u);
             EmitYield(g,r,&w);
             KeMemoryBarrier();
+            LONG64 packed=(LONG64)((((ULONGLONG)(w & GPU_RING_MASK))<<32) | (newFence & 0xFFFFFFFFULL));
             InterlockedExchange(&rb->WriteIndex,(LONG)w);
             InterlockedExchange64(&rb->Submitted,(LONG64)newFence);
+            InterlockedExchange64(&rb->HeadPacked,packed);
             if(r==0u){g->WriteIndex=w;g->Submitted=newFence;}
             g->LastSubmitTime=KeQueryInterruptTime();
             waitFences[r]=newFence;
@@ -1134,6 +1270,8 @@ static NTSTATUS Core(GPU *g) {
             g->Rings[r].WriteIndex=0;
             g->Rings[r].HwWptr=0u;
             g->Rings[r].Submitted=0;
+            g->Rings[r].HeadPacked=0;
+            g->Rings[r].HwSubmitted=0ULL;
             g->Rings[r].LastRoot=0ULL;
             g->Rings[r].LastContextValid=FALSE;
             g->Rings[r].LastContextCookie=0ULL;
@@ -1145,6 +1283,8 @@ static NTSTATUS Core(GPU *g) {
         Gw64(g,REG_A8XX_CP_CONTEXT_SWITCH_SMMU_INFO,0ULL);
         g->CurRing=0u;g->NextRing=GPU_MAX_RINGS;
         InterlockedExchange(&g->PreemptState,GPU_PREEMPT_NONE);
+        InterlockedExchange(&g->RingSwitchPending,0);
+        g->RingSwitchWaitStart=0ULL;
     }
 #endif
     g->WriteIndex=0;Gw(g,REG_A8XX_CP_SQE_CNTL,1);
@@ -1200,6 +1340,8 @@ static NTSTATUS Core(GPU *g) {
             g->Rings[0].WriteIndex=(LONG)g->WriteIndex;
             g->Rings[0].HwWptr=g->WriteIndex & GPU_RING_MASK;
             g->Rings[0].Submitted=(LONG64)g->Submitted;
+            g->Rings[0].HwSubmitted=g->Submitted;
+            g->Rings[0].HeadPacked=(LONG64)((((ULONGLONG)(g->WriteIndex & GPU_RING_MASK))<<32) | (g->Submitted & 0xFFFFFFFFULL));
         }
     }
 #endif
@@ -1211,10 +1353,14 @@ static NTSTATUS StartLocked(GPU *g) {
 #ifdef QCDX_KM_8750
     for(ULONG r=0u;r<GPU_MAX_RINGS;r++) {
         g->Rings[r].LastContextValid=FALSE;g->Rings[r].LastContextCookie=0ULL;g->Rings[r].LastRoot=0ULL;
+        g->Rings[r].WaitStartTime=0ULL;
         g->Rings[r].WriteIndex=0;g->Rings[r].HwWptr=0u;g->Rings[r].Submitted=0;
+        g->Rings[r].HeadPacked=0;g->Rings[r].HwSubmitted=0ULL;
     }
     g->CurRing=0u;g->NextRing=GPU_MAX_RINGS;
     InterlockedExchange(&g->PreemptState,GPU_PREEMPT_NONE);
+    InterlockedExchange(&g->RingSwitchPending,0);
+    g->RingSwitchWaitStart=0ULL;
 #endif
     KeReleaseSpinLock(&g->RingLock,contextIrql);
     g->Fault=0;g->Submitted=0;g->Sequence=0;g->GmuResetReleased=FALSE;

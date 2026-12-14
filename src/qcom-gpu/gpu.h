@@ -23,9 +23,12 @@ typedef struct {
     volatile LONG WriteIndex;
     ULONG HwWptr;
     volatile LONG64 Submitted;
+    volatile LONG64 HeadPacked; /* ((wptr & MASK) << 32) | (Submitted & 0xFFFFFFFF) */
+    ULONGLONG HwSubmitted;      /* Submitted fence corresponding to HwWptr */
     BOOLEAN LastContextValid;
     ULONGLONG LastContextCookie;
     ULONGLONG LastRoot;
+    ULONGLONG WaitStartTime;
     volatile LONG64 SubmitCount;
 } GPU_RING;
 #endif
@@ -41,12 +44,15 @@ typedef struct {
     GPU_SYNC_EXEC SyncExec;
     ULONG EnableMultiRing;
     ULONG PreemptLevel;
+    ULONG PreemptSkipSaveRestore;
     ULONG EnableIb1ListMarker;
     ULONG PreemptTimeoutMs;
     ULONG NrRings;
     volatile ULONG CurRing;
     volatile ULONG NextRing;
     volatile LONG PreemptState;
+    volatile LONG RingSwitchPending;
+    ULONGLONG RingSwitchWaitStart;
     BOOLEAN PostambleEnabled;
     ULONGLONG PreemptTriggerTime;
     volatile LONG64 PreemptTriggerCount;

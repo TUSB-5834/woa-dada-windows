@@ -708,13 +708,19 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     ULONG smmuActlrOr = 0u;
     (VOID)QcdxReadServiceDwordParam(L"SmmuActlrOrMask", &smmuActlrOr);
     a->Hardware.SmmuActlrOrMask = smmuActlrOr;
+    /* Multi-ring with Drain-to-Idle switching (PreemptLevel=0): preserves per-ring TTBR0/context
+     * affinity for full Time Spy / 3D throughput while switching rings only when the active ring
+     * drains to rptr==HwWptr (~4 us, eliminating Adreno 830 0x0211 mid-IB1 BR/BV deadlocks). */
     ULONG enableMultiRing = 1u;
     (VOID)QcdxReadServiceDwordParam(L"EnableMultiRing", &enableMultiRing);
     a->Hardware.EnableMultiRing = enableMultiRing ? 1u : 0u;
-    ULONG preemptLevel = 1u;
+    ULONG preemptLevel = 0u;
     (VOID)QcdxReadServiceDwordParam(L"PreemptLevel", &preemptLevel);
     if (preemptLevel > 2u) preemptLevel = 2u;
     a->Hardware.PreemptLevel = preemptLevel;
+    ULONG preemptSkipSaveRestore = 0u;
+    (VOID)QcdxReadServiceDwordParam(L"PreemptSkipSaveRestore", &preemptSkipSaveRestore);
+    a->Hardware.PreemptSkipSaveRestore = preemptSkipSaveRestore ? 1u : 0u;
     ULONG enableIb1ListMarker = 1u;
     (VOID)QcdxReadServiceDwordParam(L"EnableIb1ListMarker", &enableIb1ListMarker);
     a->Hardware.EnableIb1ListMarker = enableIb1ListMarker ? 1u : 0u;
@@ -815,6 +821,40 @@ VOID QcdxUbwcGuardTick(QCDX_ADAPTER *a) {
     }
 }
 
+static VOID QcdxSignalFenceMonotonicMiniport64(volatile LONG64 *ptr, ULONGLONG val) {
+    if (!ptr) return;
+    LONG64 cur = InterlockedCompareExchange64(ptr, 0, 0);
+    while ((ULONGLONG)cur < val) {
+        LONG64 prev = InterlockedCompareExchange64(ptr, (LONG64)val, cur);
+        if (prev == cur) break;
+        cur = prev;
+    }
+}
+
+static VOID QcdxRecordResetDiag(QCDX_ADAPTER *a, ULONG kind, ULONG node) {
+    if (!a) return;
+    ULONG rMask = 0u;
+    for (ULONG r = 0u; r < GPU_MAX_RINGS; r++) {
+        if (a->RingIrq[r].Read != a->RingIrq[r].Write) rMask |= (1u << r);
+    }
+    ULONG infCnt = 0u, pendCnt = 0u;
+    KIRQL old;
+    KeAcquireSpinLock(&a->QueueLock, &old);
+    for (PLIST_ENTRY e = a->Inflight.Flink; e != &a->Inflight && infCnt < 65535u; e = e->Flink) infCnt++;
+    for (PLIST_ENTRY e = a->Pending.Flink; e != &a->Pending && pendCnt < 65535u; e = e->Flink) pendCnt++;
+    KeReleaseSpinLock(&a->QueueLock, old);
+
+    InterlockedIncrement(&a->SchedResetCnt);
+    a->LastResetKindNode = ((kind & 0xFFFFu) << 16) | (node & 0xFFFFu);
+    a->LastResetRingMask = ((a->Hardware.CurRing & 0xFFFFu) << 16) | (rMask & 0xFFFFu);
+    a->LastResetQueues = ((infCnt & 0xFFFFu) << 16) | (pendCnt & 0xFFFFu);
+    a->LastResetFlags = (((ULONG)InterlockedCompareExchange(&a->PreemptPending, 0, 0) & 0xFFFFu) << 16) |
+                        (((ULONG)InterlockedCompareExchange(&a->SuspendPendingCount, 0, 0) & 0xFFu) << 8) |
+                        ((ULONG)InterlockedCompareExchange(&a->Hardware.PreemptState, 0, 0) & 0xFFu);
+    QcdxTraceRecord(a, 0xF1u, a->LastResetKindNode, a->LastResetRingMask,
+                    a->LastResetQueues, (NTSTATUS)a->Failed);
+}
+
 static VOID StopWorker(QCDX_ADAPTER *a) {
     InterlockedIncrement(&a->Generation);
     InterlockedExchange(&a->Failed, STATUS_DEVICE_NOT_READY);
@@ -852,13 +892,13 @@ static VOID StopWorker(QCDX_ADAPTER *a) {
         while (a->RingIrq[r].Read != a->RingIrq[r].Write) {
             ULONG slot = a->RingIrq[r].Read % RTL_NUMBER_OF(a->RingIrq[r].Records);
             if (a->RingIrq[r].Records[slot].ExtraFenceCpuVa) {
-                InterlockedExchange64(a->RingIrq[r].Records[slot].ExtraFenceCpuVa,
-                                      (LONG64)a->RingIrq[r].Records[slot].ExtraFenceValue);
+                QcdxSignalFenceMonotonicMiniport64(a->RingIrq[r].Records[slot].ExtraFenceCpuVa,
+                                                   a->RingIrq[r].Records[slot].ExtraFenceValue);
                 a->RingIrq[r].Records[slot].ExtraFenceCpuVa = NULL;
             }
             if (a->RingIrq[r].Records[slot].FenceCpuVa) {
-                InterlockedExchange64(a->RingIrq[r].Records[slot].FenceCpuVa,
-                                      (LONG64)a->RingIrq[r].Records[slot].FenceValue);
+                QcdxSignalFenceMonotonicMiniport64(a->RingIrq[r].Records[slot].FenceCpuVa,
+                                                   a->RingIrq[r].Records[slot].FenceValue);
                 a->RingIrq[r].Records[slot].FenceCpuVa = NULL;
             }
             a->RingIrq[r].Read++;
@@ -869,11 +909,11 @@ static VOID StopWorker(QCDX_ADAPTER *a) {
         QCDX_JOB *job = CONTAINING_RECORD(entry, QCDX_JOB, Entry);
         if (job->Dma.Operation == QcdxDmaSignalFence &&
             job->Dma.Destination && (((ULONG_PTR)job->Dma.Destination & 7) == 0)) {
-            InterlockedExchange64((volatile LONG64 *)job->Dma.Destination,
-                                  (LONG64)job->Dma.MonitoredFenceValue);
+            QcdxSignalFenceMonotonicMiniport64((volatile LONG64 *)job->Dma.Destination,
+                                               job->Dma.MonitoredFenceValue);
         }
         if (job->IsHwQueue && job->ProgressFenceCpuVa) {
-            InterlockedExchange64(job->ProgressFenceCpuVa, (LONG64)job->ProgressFenceId);
+            QcdxSignalFenceMonotonicMiniport64(job->ProgressFenceCpuVa, job->ProgressFenceId);
             job->ProgressFenceCpuVa = NULL;
         }
         QcdxFinishJob(job, TRUE);
@@ -882,7 +922,7 @@ static VOID StopWorker(QCDX_ADAPTER *a) {
     while ((entry = ExInterlockedRemoveHeadList(&a->VideoPending, &a->QueueLock))) {
         QCDX_JOB *job = CONTAINING_RECORD(entry, QCDX_JOB, Entry);
         if (job->IsHwQueue && job->ProgressFenceCpuVa) {
-            InterlockedExchange64(job->ProgressFenceCpuVa, (LONG64)job->ProgressFenceId);
+            QcdxSignalFenceMonotonicMiniport64(job->ProgressFenceCpuVa, job->ProgressFenceId);
             job->ProgressFenceCpuVa = NULL;
         }
         QcdxFinishJob(job, TRUE);
@@ -1216,6 +1256,11 @@ static VOID DpcRoutine(PVOID context) {
     }
     GpuDpc(&a->Hardware);
     BOOLEAN needWake = QcdxRetireFastDpc(a);
+    if (!needWake && a->Hardware.Online && a->Hardware.NrRings > 1u &&
+        (InterlockedCompareExchange(&a->Hardware.PreemptState, 0, 0) == GPU_PREEMPT_TRIGGERED ||
+         InterlockedCompareExchange(&a->Hardware.RingSwitchPending, 0, 0) != 0)) {
+        needWake = TRUE;
+    }
     if (!needWake && a->Hardware.Online &&
         (KeQueryInterruptTime() - a->Hardware.PerfLast >= 200000ULL)) {
         needWake = TRUE;
@@ -1340,6 +1385,7 @@ static NTSTATUS SetPowerState(PVOID context, ULONG uid, DEVICE_POWER_STATE state
     }
     NTSTATUS status = STATUS_SUCCESS;
     if (!a->Thread) {
+        QcdxRecordResetDiag(a, 4u, 0u);
         ULONG aborted[QCDX_MAX_NODES] = {0};
         status = ResetToFence(a, aborted, FALSE);
         if (NT_SUCCESS(status)) status = StartWorker(a);
@@ -2198,6 +2244,10 @@ static NTSTATUS APIENTRY GetNodeMetadata(HANDLE adapter, UINT node, DXGKARG_GETN
 }
 
 static NTSTATUS APIENTRY ResetFromTimeout(HANDLE adapter) {
+    QCDX_ADAPTER *a = adapter;
+    if (a) {
+        QcdxRecordResetDiag(a, 1u, 0xFFFFu);
+    }
     ULONG aborted[QCDX_MAX_NODES] = {0};
     return ResetToFence(adapter, aborted, TRUE);
 }
@@ -2226,6 +2276,7 @@ static NTSTATUS APIENTRY QueryEngineStatus(HANDLE adapter, DXGKARG_QUERYENGINEST
 static NTSTATUS APIENTRY ResetEngine(HANDLE adapter, DXGKARG_RESETENGINE *p) {
     QCDX_ADAPTER *a = adapter;
     if (!p || p->NodeOrdinal >= QcdxActiveNodes(a) || p->EngineOrdinal) return STATUS_INVALID_PARAMETER;
+    QcdxRecordResetDiag(a, 2u, p->NodeOrdinal);
     ULONG aborted[QCDX_MAX_NODES] = {0};
     NTSTATUS status = ResetToFence(a, aborted, FALSE);
     if (NT_SUCCESS(status)) p->LastAbortedFenceId = aborted[p->NodeOrdinal];
@@ -2235,6 +2286,7 @@ static NTSTATUS APIENTRY ResetEngine(HANDLE adapter, DXGKARG_RESETENGINE *p) {
 static NTSTATUS APIENTRY ResetHwEngine(HANDLE adapter, DXGKARG_RESETHWENGINE *p) {
     QCDX_ADAPTER *a = adapter;
     if (!a || !p || p->NodeOrdinal >= QcdxActiveNodes(a) || p->EngineOrdinal) return STATUS_INVALID_PARAMETER;
+    QcdxRecordResetDiag(a, 3u, p->NodeOrdinal);
     ULONG aborted[QCDX_MAX_NODES] = {0};
     return ResetToFence(a, aborted, FALSE);
 }
