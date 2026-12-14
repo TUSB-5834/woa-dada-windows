@@ -34,14 +34,15 @@ the `PMIC_RTR_ADSP_APPS` GLINK broker extension in `dada_sensors.sys` (`src/dada
 5. **Wireless Charging — NU1652 (`nu1652.{h,c}`)**
    - `I2C11` (`0x41`) probe, telemetry, and policy scaffold (live pad testing pending).
 
-6. **Stage 1 DisplayPort Hardware Foundation (`dp_wcd939x.{h,c}`, `dp_phy_ctrl.{h,c}`, `dp_edid.{h,c}`)**
+6. **External USB-C DisplayPort Alt-Mode Controller (`dp_wcd939x.{h,c}`, `dp_phy_ctrl.{h,c}`, `dp_edid.{h,c}`)**
    - `WCD939x@0e` (`I2C3` / `QUP1_SE3`, `GPIO 44/45`, reset `GPIO 152`) SBU1/SBU2 DP AUX
-     CC1/CC2 polarity switching.
+     CC1/CC2 polarity switching while keeping USB 2.0/3.0 paths active.
    - Strictly GDSC/CBCR-gated `DISPCC` (`0x0AF00000`) + `MDSS DP` (`0x0AF54000`, `hwVer=0x10050001`)
      + `QMP v8 3nm Combo DP PHY/PLL` (`0x088E8000`, `phyRev=0x80000000`) bring-up.
-   - Portable DPCD/EDID Block 0 parser, link bandwidth / MVID / NVID / TU calculator, AUX polling
-     engine, Link Training (CR/EQ), and 1080p60 hardware checkered color-bar TPG ready for
-     external monitor bring-up without disturbing `qcom_gpu.sys` internal display.
+   - Full DPCD + 128/256-byte I2C-over-AUX EDID reader, link bandwidth / MVID / NVID / TU
+     calculator, CR/EQ Link Training (verified on HBR2 5.4 Gbps × 1-lane), Stage 1 TPG, and
+     Stage 2 live DPU 12.0 `INTF_0` video-stream IOCTL (`DADA_POWER_DP_VIDEO_IOCTL = 0x80022018`)
+     consumed by `qcdxkm8750.sys`.
 
 ## On-Device Verification (Xiaomi 15, Windows 11 ARM64)
 
@@ -49,12 +50,16 @@ the `PMIC_RTR_ADSP_APPS` GLINK broker extension in `dada_sensors.sys` (`src/dada
   stable sustained PPS charging, seamless 4:1 -> 2:1 handoff, and zero `I2C5` bus faults.
 - **Type-C USB 2.0 OTG Host**: Verified live with external USB keyboard (HID enumeration, typing,
   and Caps Lock LED).
-- **DisplayPort Stage 1 Self-Tests (no external monitor required)**:
+- **DisplayPort Stage 1 & Stage 2 Live Silicon Verification (Type-C HDMI Dock + 1080p60 Sink)**:
   - `dada_power_cli.exe dpprobe`: `ok=1` (`WCD939x@0e present=1`, `MDSS_DP hwVer=0x10050001`, `QMP_DP phyRev=0x80000000`).
   - `dada_power_cli.exe dpsbu`: `ok=1` (`CC1=0xF8/0x54`, `CC2=0xF8/0x94`, clean USB restore `0x98/0x14`).
   - `dada_power_cli.exe dppll`: `ok=1`, `mask=0x7` — RBR (1.62G), HBR (2.7G), and HBR2 (5.4G) PLLs
-    all locked (`C_READY(0x2F0)=0x03`, `CMN_STATUS(0x2C8)=0xA3`, `DP_PHY_STATUS(0x0E4)=0x07`)
-    and powered down cleanly afterward.
+    all locked (`C_READY(0x2F0)=0x03`, `CMN_STATUS(0x2C8)=0xA3`, `DP_PHY_STATUS(0x0E4)=0x07`).
+  - `dada_power_cli.exe dpedid`: `ok=1`, `conn=1`, `edidLen=256`, `mode=1920x1080@60Hz pclk=148500kHz`.
+  - `dada_power_cli.exe dpvid` + `qcdxkm8750.sys` `32.0.8750.224`: `LT(cr=1,eq=1)` on HBR2
+    `5400Mbps × 1-lane`, `mlRdy=0x00008001` (`READY_FOR_VIDEO=1`), `intr2=0x10000001`, real EDID
+    enumerated in Windows (`DISPLAY\EQV1080`), sustained 60.0 Hz DPU 12.0 `INTF_0` live scanout
+    alongside 120 Hz internal OLED.
 
 ## CLI Usage (`dada_power_cli.exe`)
 
@@ -64,6 +69,8 @@ the `PMIC_RTR_ADSP_APPS` GLINK broker extension in `dada_sensors.sys` (`src/dada
 - `dada_power_cli.exe dppll` — run RBR/HBR/HBR2 QMP DP PLL lock self-test and restore USB mode.
 - `dada_power_cli.exe dptpg` / `dpoff` — run DPCD/EDID/Link Training + 1080p60 color-bar TPG
   on an attached Type-C DP/HDMI monitor, or disable DP cleanly.
+- `dada_power_cli.exe dpedid` / `dpvid` / `dpstat` — probe real EDID over AUX, enable live DPU
+  video-stream DP link (`TPG=0, BIST=0`), or query active DP stream telemetry.
 
 ## Host ASan/UBSan Unit Tests
 

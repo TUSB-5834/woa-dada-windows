@@ -1140,6 +1140,29 @@ static VOID EvtIoDeviceControl(WDFQUEUE queue, WDFREQUEST request, size_t out_le
         return;
     }
 
+    if (code == DADA_POWER_DP_VIDEO_IOCTL) {
+        if (in_len < sizeof(DADA_POWER_DP_VIDEO_REQ) || out_len < sizeof(DADA_POWER_DP_VIDEO_REP)) {
+            WdfRequestComplete(request, STATUS_BUFFER_TOO_SMALL);
+            return;
+        }
+        DADA_POWER_DP_VIDEO_REQ *req = NULL;
+        DADA_POWER_DP_VIDEO_REP *rep = NULL;
+        NTSTATUS st = WdfRequestRetrieveInputBuffer(request, sizeof(*req), (PVOID *)&req, NULL);
+        if (!NT_SUCCESS(st)) { WdfRequestComplete(request, st); return; }
+        st = WdfRequestRetrieveOutputBuffer(request, sizeof(*rep), (PVOID *)&rep, NULL);
+        if (!NT_SUCCESS(st)) { WdfRequestComplete(request, st); return; }
+
+        DADA_POWER_DP_VIDEO_REQ req_copy = *req;
+        dp_u32 det_orient = (c->Snapshot.TypecCcOrient == 1 || c->Snapshot.TypecCcOrient == 2)
+                            ? (dp_u32)c->Snapshot.TypecCcOrient
+                            : c->Typec.ActiveOrient;
+        WdfWaitLockAcquire(c->Lock, NULL);
+        DpHwVideoControl(&c->DpHw, &c->I2c3, det_orient, &req_copy, rep);
+        WdfWaitLockRelease(c->Lock);
+        WdfRequestCompleteWithInformation(request, STATUS_SUCCESS, sizeof(*rep));
+        return;
+    }
+
     WdfRequestComplete(request, STATUS_INVALID_DEVICE_REQUEST);
 }
 

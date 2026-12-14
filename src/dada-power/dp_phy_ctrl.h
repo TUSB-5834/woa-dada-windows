@@ -24,6 +24,13 @@ typedef struct {
     BOOLEAN LinkIntfClkAdded;
     BOOLEAN PixelClkAdded;
     BOOLEAN DpActive;
+    BOOLEAN VideoStreamMode;
+    dp_u32  ActiveRateMbps;
+    dp_u32  ActiveLanes;
+    dp_u32  ActiveCcOrient;
+    dp_u32  CachedEdidLen;
+    dp_u8   CachedEdid[256];
+    DP_EDID_MODE CachedMode;
     dp_u32  SavedComMode;
     dp_u32  SavedComOvrd;
 } DP_HW_CTX;
@@ -61,5 +68,13 @@ VOID DpHwEnableTpg(
 );
 
 VOID DpHwDisable(DP_HW_CTX *hw, DP_I2C_BUS *i2c3);
+
+VOID DpHwVideoControl(
+    DP_HW_CTX *hw,
+    DP_I2C_BUS *i2c3,
+    dp_u32 detected_cc_orient,
+    const DADA_POWER_DP_VIDEO_REQ *req,
+    DADA_POWER_DP_VIDEO_REP *rep
+);
 
 #endif

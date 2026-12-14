@@ -27,6 +27,64 @@ typedef uint64_t dp_u64;
 #define DADA_POWER_CTRL_IOCTL           0x8002200Cu
 #define DADA_POWER_MCA_IOCTL            0x80022010u
 #define DADA_POWER_DP_IOCTL             0x80022014u
+#define DADA_POWER_DP_VIDEO_IOCTL       0x80022018u
+
+enum {
+    DADA_DP_VID_OP_PROBE_EDID   = 0,
+    DADA_DP_VID_OP_ENABLE_VIDEO = 1,
+    DADA_DP_VID_OP_DISABLE      = 2,
+    DADA_DP_VID_OP_STATUS       = 3
+};
+
+typedef struct {
+    dp_u32 Version;
+    dp_u32 Op;
+    dp_u32 ReverseCc2; /* 0=auto from PD_MCA ccOrient, 1=CC1(normal), 2=CC2(reverse) */
+    dp_u32 Lanes;      /* 0=auto */
+    dp_u32 Width;
+    dp_u32 Height;
+    dp_u32 RefreshHz;
+    dp_u32 PixelClockKhz;
+    dp_u32 HBlank;
+    dp_u32 HSyncOffset;
+    dp_u32 HSyncWidth;
+    dp_u32 VBlank;
+    dp_u32 VSyncOffset;
+    dp_u32 VSyncWidth;
+    dp_u32 HSyncPositive;
+    dp_u32 VSyncPositive;
+} DADA_POWER_DP_VIDEO_REQ;
+
+typedef struct {
+    dp_u32 Size;
+    dp_u32 Version;
+    dp_u32 Op;
+    dp_u32 Ok;
+    dp_u32 Connected;
+    dp_u32 VideoActive;
+    dp_u32 CcOrient;
+    dp_u32 LinkRateMbps;
+    dp_u32 ActiveLanes;
+    dp_u32 LtCrDone;
+    dp_u32 LtEqDone;
+    dp_u32 MainlinkReady;
+    dp_u32 IntrStatus2;
+    dp_u32 EdidValid;
+    dp_u32 EdidLen;
+    dp_u32 HActive;
+    dp_u32 VActive;
+    dp_u32 HBlank;
+    dp_u32 HSyncOffset;
+    dp_u32 HSyncWidth;
+    dp_u32 VBlank;
+    dp_u32 VSyncOffset;
+    dp_u32 VSyncWidth;
+    dp_u32 HSyncPositive;
+    dp_u32 VSyncPositive;
+    dp_u32 PixelClockKhz;
+    dp_u32 RefreshHz;
+    dp_u8  Edid[256];
+} DADA_POWER_DP_VIDEO_REP;
 
 enum {
     DADA_DP_OP_PROBE        = 0,

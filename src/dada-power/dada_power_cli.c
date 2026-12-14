@@ -261,7 +261,36 @@ static void run_dp_op(HANDLE hp, uint32_t op, uint32_t rev_cc2, uint32_t lanes) 
         ps(" maxLanes="); pu32(rep.DpcdMaxLanes);
         ps(" edid="); pu32(rep.EdidValid); ps(" "); pu32(rep.EdidWidth); ps("x"); pu32(rep.EdidHeight);
         ps(" pclk="); pu32(rep.EdidPclkKhz); ps("kHz LT(cr="); pu32(rep.LtCrDone); ps(",eq="); pu32(rep.LtEqDone); ps(")\n");
+        ps("  DIAG: edidW="); px32(rep.PllCReady[1]); ps(" edidR="); px32(rep.PllCmnStatus[1]);
+        ps(" mlRdy="); px32(rep.PllPhyStatus[1]); ps(" clkCtl="); px32(rep.PllCReady[2]);
+        ps(" clkAct="); px32(rep.PllCmnStatus[2]); ps(" dpcd0="); px32(rep.PllPhyStatus[2]); ps("\n");
     }
+}
+
+static void run_dp_video_op(HANDLE hp, uint32_t op, uint32_t rev_mode) {
+    DADA_POWER_DP_VIDEO_REQ req;
+    DADA_POWER_DP_VIDEO_REP rep;
+    ZeroMemory(&req, sizeof(req));
+    ZeroMemory(&rep, sizeof(rep));
+    req.Version    = DADA_POWER_ABI_VERSION;
+    req.Op         = op;
+    req.ReverseCc2 = rev_mode;
+    DWORD got = 0;
+    if (!DeviceIoControl(hp, DADA_POWER_DP_VIDEO_IOCTL, &req, sizeof(req), &rep, sizeof(rep), &got, NULL)) {
+        ps("DP_VIDEO IOCTL failed, err="); pu32(GetLastError()); ps("\n");
+        return;
+    }
+    ps("=== DISPLAYPORT STAGE 2 VIDEO (op="); pu32(rep.Op); ps(" ok="); pu32(rep.Ok); ps(") ===\n");
+    ps("  conn="); pu32(rep.Connected); ps(" active="); pu32(rep.VideoActive);
+    ps(" cc="); pu32(rep.CcOrient); ps(" rate="); pu32(rep.LinkRateMbps);
+    ps("Mbps lanes="); pu32(rep.ActiveLanes);
+    ps(" LT(cr="); pu32(rep.LtCrDone); ps(",eq="); pu32(rep.LtEqDone); ps(")\n");
+    ps("  mode="); pu32(rep.HActive); ps("x"); pu32(rep.VActive); ps("@"); pu32(rep.RefreshHz);
+    ps("Hz pclk="); pu32(rep.PixelClockKhz); ps("kHz H(bl="); pu32(rep.HBlank);
+    ps(",fp="); pu32(rep.HSyncOffset); ps(",sw="); pu32(rep.HSyncWidth);
+    ps(") V(bl="); pu32(rep.VBlank); ps(",fp="); pu32(rep.VSyncOffset);
+    ps(",sw="); pu32(rep.VSyncWidth); ps(") edidLen="); pu32(rep.EdidLen); ps("\n");
+    ps("  mlRdy="); px32(rep.MainlinkReady); ps(" intr2="); px32(rep.IntrStatus2); ps("\n");
 }
 
 static void send_ctrl(HANDLE hp, uint32_t cmd, uint32_t val, const char *msg) {
@@ -282,18 +311,20 @@ void mainCRTStartup(void) {
         ExitProcess(1);
     }
 
-    if (cmd_contains("suspend")) send_ctrl(hp, DADA_CTRL_CMD_SET_SUSPEND, 1u, "Sent SUSPEND=1");
-    else if (cmd_contains("resume")) send_ctrl(hp, DADA_CTRL_CMD_SET_SUSPEND, 0u, "Sent SUSPEND=0");
-    else if (cmd_contains("resync")) send_ctrl(hp, DADA_CTRL_CMD_FORCE_RESYNC, 1u, "Sent FORCE_RESYNC");
-    else if (cmd_contains("cc1")) send_ctrl(hp, DADA_CTRL_CMD_FORCE_ORIENT, 1u, "Sent FORCE_ORIENT=CC1");
-    else if (cmd_contains("cc2")) send_ctrl(hp, DADA_CTRL_CMD_FORCE_ORIENT, 2u, "Sent FORCE_ORIENT=CC2");
-    else if (cmd_contains("ccauto")) send_ctrl(hp, DADA_CTRL_CMD_FORCE_ORIENT, 0u, "Sent FORCE_ORIENT=AUTO");
-    else if (cmd_contains("otg_on")) send_ctrl(hp, DADA_CTRL_CMD_SET_OTG_BOOST, 1u, "Sent OTG_BOOST=1");
-    else if (cmd_contains("otg_off")) send_ctrl(hp, DADA_CTRL_CMD_SET_OTG_BOOST, 0u, "Sent OTG_BOOST=0");
-    else if (cmd_contains("fast_on")) send_ctrl(hp, DADA_CTRL_CMD_SET_FAST_CHG, 1u, "Sent FAST_CHG=1");
-    else if (cmd_contains("fast_off")) send_ctrl(hp, DADA_CTRL_CMD_SET_FAST_CHG, 0u, "Sent FAST_CHG=0");
-    else if (cmd_contains("wls_on")) send_ctrl(hp, DADA_CTRL_CMD_SET_WLS_CHG, 1u, "Sent WLS_CHG=1");
-    else if (cmd_contains("wls_off")) send_ctrl(hp, DADA_CTRL_CMD_SET_WLS_CHG, 0u, "Sent WLS_CHG=0");
+    if (!cmd_contains("dptpg") && !cmd_contains("dpvid") && !cmd_contains("dpedid")) {
+        if (cmd_contains("suspend")) send_ctrl(hp, DADA_CTRL_CMD_SET_SUSPEND, 1u, "Sent SUSPEND=1");
+        else if (cmd_contains("resume")) send_ctrl(hp, DADA_CTRL_CMD_SET_SUSPEND, 0u, "Sent SUSPEND=0");
+        else if (cmd_contains("resync")) send_ctrl(hp, DADA_CTRL_CMD_FORCE_RESYNC, 1u, "Sent FORCE_RESYNC");
+        else if (cmd_contains("cc1")) send_ctrl(hp, DADA_CTRL_CMD_FORCE_ORIENT, 1u, "Sent FORCE_ORIENT=CC1");
+        else if (cmd_contains("cc2")) send_ctrl(hp, DADA_CTRL_CMD_FORCE_ORIENT, 2u, "Sent FORCE_ORIENT=CC2");
+        else if (cmd_contains("ccauto")) send_ctrl(hp, DADA_CTRL_CMD_FORCE_ORIENT, 0u, "Sent FORCE_ORIENT=AUTO");
+        else if (cmd_contains("otg_on")) send_ctrl(hp, DADA_CTRL_CMD_SET_OTG_BOOST, 1u, "Sent OTG_BOOST=1");
+        else if (cmd_contains("otg_off")) send_ctrl(hp, DADA_CTRL_CMD_SET_OTG_BOOST, 0u, "Sent OTG_BOOST=0");
+        else if (cmd_contains("fast_on")) send_ctrl(hp, DADA_CTRL_CMD_SET_FAST_CHG, 1u, "Sent FAST_CHG=1");
+        else if (cmd_contains("fast_off")) send_ctrl(hp, DADA_CTRL_CMD_SET_FAST_CHG, 0u, "Sent FAST_CHG=0");
+        else if (cmd_contains("wls_on")) send_ctrl(hp, DADA_CTRL_CMD_SET_WLS_CHG, 1u, "Sent WLS_CHG=1");
+        else if (cmd_contains("wls_off")) send_ctrl(hp, DADA_CTRL_CMD_SET_WLS_CHG, 0u, "Sent WLS_CHG=0");
+    }
 
     print_status(hp);
 
@@ -305,6 +336,12 @@ void mainCRTStartup(void) {
         run_dp_op(hp, DADA_DP_OP_SELFTEST_SBU, 0u, 2u);
     } else if (cmd_contains("dptpg")) {
         run_dp_op(hp, DADA_DP_OP_ENABLE_TPG, cmd_contains("cc2") ? 1u : 0u, cmd_contains("4lane") ? 4u : 2u);
+    } else if (cmd_contains("dpedid")) {
+        run_dp_video_op(hp, DADA_DP_VID_OP_PROBE_EDID, cmd_contains("cc2") ? 2u : (cmd_contains("cc1") ? 1u : 0u));
+    } else if (cmd_contains("dpvid")) {
+        run_dp_video_op(hp, DADA_DP_VID_OP_ENABLE_VIDEO, cmd_contains("cc2") ? 2u : (cmd_contains("cc1") ? 1u : 0u));
+    } else if (cmd_contains("dpstat")) {
+        run_dp_video_op(hp, DADA_DP_VID_OP_STATUS, 0u);
     } else if (cmd_contains("dpoff")) {
         run_dp_op(hp, DADA_DP_OP_DISABLE, 0u, 2u);
     } else if (cmd_contains("probe")) {
