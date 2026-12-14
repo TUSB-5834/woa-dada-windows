@@ -710,9 +710,24 @@ static NTSTATUS IrisWaitBranch(PUCHAR base, ULONG off, ULONG timeoutUs) {
 }
 
 static NTSTATUS IrisSetRcg(PUCHAR cc, ULONG cmdOff, ULONG cfgVal) {
+    /* Force-enable the RCG root clock (CMD_ROOT_EN = BIT(1)) across source/divider
+     * updates, matching Linux clk_rcg2_set_force_enable() / clk_rcg2_clear_force_enable().
+     * Without CMD_ROOT_EN, switching an RCG whose downstream CBCR branches are gated
+     * (CMD_ROOT_OFF = BIT(31) == 1) leaves CMD_UPDATE (BIT(0)) stuck and deadlocks
+     * the glitch-free mux if the old parent PLL is subsequently put into standby. */
+    ULONG cmd = IrisRd(cc, cmdOff);
+    BOOLEAN forced = ((cmd & 2u) == 0u);
+    if (forced) {
+        IrisWr(cc, cmdOff, cmd | 2u);
+        (VOID)IrisPoll(cc, cmdOff, 0x80000000u, 0u, 2000u);
+    }
     IrisWr(cc, cmdOff + 4u, cfgVal);
     IrisWr(cc, cmdOff, IrisRd(cc, cmdOff) | 1u);
-    return IrisPoll(cc, cmdOff, 1u, 0u, 10000u);
+    NTSTATUS st = IrisPoll(cc, cmdOff, 1u, 0u, 10000u);
+    if (forced) {
+        IrisWr(cc, cmdOff, IrisRd(cc, cmdOff) & ~2u);
+    }
+    return st;
 }
 
 static USHORT IrisDbHalf(GPU *g, ULONG off) {
@@ -1120,7 +1135,16 @@ static NTSTATUS IrisPowerAndClocksOn(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s) {
     s->LastStep = 41u;
     if (!(IrisRd(cc, VCC_PLL0_MODE) & 0x80000000u) ||
         !(IrisRd(cc, VCC_PLL0_MODE) & 1u) ||
-        !(IrisRd(cc, VCC_PLL0_USER_CTL) & 1u)) {
+        !(IrisRd(cc, VCC_PLL0_USER_CTL) & 1u) ||
+        !(IrisRd(cc, VCC_PLL0_OPMODE) & 1u)) {
+        /* Place Taycan Elu PLL0 into clean OFF/RESET state before reprogramming so
+         * wakeup after idle collapse starts from the exact same state as cold boot. */
+        IrisWr(cc, VCC_PLL0_MODE, IrisRd(cc, VCC_PLL0_MODE) & ~1u);
+        IrisWr(cc, VCC_PLL0_USER_CTL, IrisRd(cc, VCC_PLL0_USER_CTL) & ~1u);
+        IrisWr(cc, VCC_PLL0_OPMODE, 0u);
+        IrisWr(cc, VCC_PLL0_MODE, IrisRd(cc, VCC_PLL0_MODE) & ~4u);
+        KeStallExecutionProcessor(5);
+
         IrisWr(cc, VCC_PLL0_L_VAL, 0x25u);
         IrisWr(cc, VCC_PLL0_ALPHA_VAL, 0x8000u);
         IrisWr(cc, VCC_PLL0_CONFIG_CTL, 0x19660387u);
@@ -1130,17 +1154,25 @@ static NTSTATUS IrisPowerAndClocksOn(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s) {
         IrisWr(cc, VCC_PLL0_USER_CTL_U, 0x00000002u);
         IrisWr(cc, VCC_PLL0_OPMODE, 0u);
         IrisWr(cc, VCC_PLL0_MODE, IrisRd(cc, VCC_PLL0_MODE) | 4u);
+        KeStallExecutionProcessor(5);
         IrisWr(cc, VCC_PLL0_OPMODE, 1u);
         NTSTATUS pllSt = IrisPoll(cc, VCC_PLL0_MODE, 0x80000000u, 0x80000000u, 10000u);
         if (!NT_SUCCESS(pllSt)) return pllSt;
         IrisWr(cc, VCC_PLL0_USER_CTL, IrisRd(cc, VCC_PLL0_USER_CTL) | 1u);
         IrisWr(cc, VCC_PLL0_MODE, IrisRd(cc, VCC_PLL0_MODE) | 1u);
+        KeStallExecutionProcessor(5);
     }
 
-    s->LastStep = 42u;
+    s->LastStep = 421u;
     NTSTATUS st = IrisSetRcg(cc, VCC_AHB_CMD_RCGR, 0x000u);
-    if (NT_SUCCESS(st)) st = IrisSetRcg(cc, VCC_XO_CMD_RCGR, 0x000u);
-    if (NT_SUCCESS(st)) st = IrisSetRcg(cc, VCC_MVS0_CMD_RCGR, 0x101u);
+    if (NT_SUCCESS(st)) {
+        s->LastStep = 422u;
+        st = IrisSetRcg(cc, VCC_XO_CMD_RCGR, 0x000u);
+    }
+    if (NT_SUCCESS(st)) {
+        s->LastStep = 423u;
+        st = IrisSetRcg(cc, VCC_MVS0_CMD_RCGR, 0x101u);
+    }
     if (!NT_SUCCESS(st)) return st;
 
     s->LastStep = 43u;
@@ -1463,6 +1495,12 @@ static ULONGLONG IrisComputeAggregateLoadLocked(const QCDX_IRIS_STATE *s) {
         ULONG weightPct = 100u;
         if (sess->IsEncode) {
             weightPct = is10Bit ? 175u : 150u;
+            /* Real-time STAGE_1 (CBR) low-latency streaming (>=60 fps, e.g. Sunshine/Moonlight):
+             * boost straight to peak 1890 MHz for minimum per-frame encode latency; 5s idle collapse
+             * still powers the VPU completely off once streaming stops. */
+            if (QcdxIrisMapVedEncRcModePure(sess->EncRcMode) == 1u && fps >= 60u) {
+                weightPct = 1000u;
+            }
         } else if (is10Bit || isAv1) {
             weightPct = 125u;
         }
@@ -2889,6 +2927,11 @@ static NTSTATUS IrisDrainMessages(QCDX_IRIS_STATE *s, ULONG expectSessionId,
             KeStallExecutionProcessor(10);
         } else {
             ULONG waitUs = QcdxIrisComputePollDelayUsPure(s->CurrentPllMhz, emptyIters, NULL);
+            if (outSess && outSess->IsEncode && outSess->AppliedHfiRc == 1u && waitUs > 100u) {
+                /* Tight 100 us polling for STAGE_1 real-time streaming encode to eliminate
+                 * 250..800 us completion-wakeup jitter per frame. */
+                waitUs = 100u;
+            }
             if (emptyIters < 16u) emptyIters++;
             IrisWaitHiResUs(s, waitUs);
         }
@@ -4171,7 +4214,7 @@ static NTSTATUS IrisStartEncodeSession(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s, IRIS
     ULONG peakBitrate = (sess->EncPeakBitrate >= bitrate) ? sess->EncPeakBitrate : bitrate;
     if (peakBitrate > 240000000u) peakBitrate = 240000000u;
     ULONG gop = sess->EncIntraPeriod ? sess->EncIntraPeriod : 30u;
-    if (gop > 600u) gop = 30u;
+    if (gop > 3600u) gop = 3600u;
     ULONG seqHdrMode = 4u; /* HFI_SEQ_HEADER_PREFIX_WITH_SYNC_FRAME */
     ULONG timeDeltaRc = 0u;
     ULONG hostMaxCnt = 64u;
@@ -4525,15 +4568,18 @@ static VOID IrisShutdownLocked(QCDX_IRIS_STATE *s) {
         IrisWr(cc, VCC_MVS0C_FREERUN_CBCR, IrisRd(cc, VCC_MVS0C_FREERUN_CBCR) & ~1u);
         IrisWr(cc, VCC_MVS0C_GDSCR, IrisRd(cc, VCC_MVS0C_GDSCR) | 1u);
         (VOID)IrisPoll(cc, VCC_MVS0C_CFG_GDSCR, (1u << 16), 0u, 10000u);
-        /* Park MVS0 RCG on XO before putting PLL0 into standby */
-        (VOID)IrisSetRcg(cc, VCC_MVS0_CMD_RCGR, 0x000u);
-        IrisWr(cc, VCC_PLL0_MODE, IrisRd(cc, VCC_PLL0_MODE) & ~1u);
-        IrisWr(cc, VCC_PLL0_USER_CTL, IrisRd(cc, VCC_PLL0_USER_CTL) & ~1u);
-        IrisWr(cc, VCC_PLL0_OPMODE, 0u);
-        (VOID)IrisPoll(cc, VCC_PLL0_MODE, 0x80000000u, 0u, 1000u);
-        IrisWr(cc, VCC_AHB_CBCR, IrisRd(cc, VCC_AHB_CBCR) & ~1u);
-        IrisWr(cc, VCC_SLEEP_CBCR, IrisRd(cc, VCC_SLEEP_CBCR) & ~1u);
-        IrisWr(cc, VCC_XO_CBCR, IrisRd(cc, VCC_XO_CBCR) & ~1u);
+        /* Park MVS0 RCG on XO (with CMD_ROOT_EN inside IrisSetRcg) BEFORE putting PLL0 into
+         * standby/off. Never disable PLL0 if MVS0 failed to park, and keep VideoCC critical
+         * housekeeping clocks (VCC_AHB_CBCR / VCC_SLEEP_CBCR / VCC_XO_CBCR) always-on per
+         * upstream SM8750 videocc-sm8750.c to prevent RCG/register deadlocks on next wakeup. */
+        NTSTATUS parkSt = IrisSetRcg(cc, VCC_MVS0_CMD_RCGR, 0x000u);
+        if (NT_SUCCESS(parkSt)) {
+            IrisWr(cc, VCC_PLL0_MODE, IrisRd(cc, VCC_PLL0_MODE) & ~1u);
+            IrisWr(cc, VCC_PLL0_USER_CTL, IrisRd(cc, VCC_PLL0_USER_CTL) & ~1u);
+            IrisWr(cc, VCC_PLL0_OPMODE, 0u);
+            (VOID)IrisPoll(cc, VCC_PLL0_MODE, 0x80000000u, 0u, 1000u);
+            IrisWr(cc, VCC_PLL0_MODE, IrisRd(cc, VCC_PLL0_MODE) & ~4u);
+        }
         MmUnmapIoSpace(s->VideoCc, IRIS_VIDEOCC_SIZE);
         s->VideoCc = NULL;
     }
@@ -6415,14 +6461,28 @@ static NTSTATUS IrisExecuteFrameSubmit(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
             return st;
         }
 
-        /* Frames 0..ActiveBFrames in STAGE_2 are buffered in FW lookahead -> 0ms non-blocking drain.
-         * Once > 1 + ActiveBFrames are in flight, wait with 120us HiResTimer so the completed frame event
-         * is already queued before qcvidencarm64xum's GET_NEXT_EVT thread falls into Sleep(1ms). */
+        /* STAGE_1 (hfiRc == 1, CBR_CFR) has ZERO firmware lookahead -> every frame (including Frame 0)
+         * completes immediately in HW! Wait synchronously right here so DX_VED_EVT_FRAME_DONE is queued
+         * BEFORE the WDDM submit fence returns and qcvidencarm64xum wakes up with 0-frame pipeline lag
+         * (saving a full 8.33 ms @ 120fps / 16.67 ms @ 60fps in Sunshine/Moonlight).
+         * STAGE_2 (VBR/CQP) holds 1 + ActiveBFrames frames in FW lookahead before emitting Frame 0. */
         BOOLEAN gotOut = FALSE;
-        if (sess->EncPipeCount <= 1u + sess->ActiveBFrames) {
+        ULONG minLookahead = (sess->AppliedHfiRc == 1u) ? 0u : (1u + sess->ActiveBFrames);
+        if (sess->EncPipeCount <= minLookahead) {
             (VOID)IrisDrainMessages(s, sess->HfiSessionId, 0u, 0u, 0u, &gotOut, sess);
         } else {
             (VOID)IrisDrainMessages(s, sess->HfiSessionId, IRIS_HFI_CMD_BUFFER, 0u, 100u, &gotOut, sess);
+            /* In STAGE_1 DirectIn mode, ensure PORT_RAW InputDone has also arrived (usually in the
+             * same or next HFI packet <50 us later) so IrisCollectEncodeSlotsLocked emits the frame
+             * immediately instead of deferring to the next frame's submit! */
+            if (sess->AppliedHfiRc == 1u && es->DirectIn && !es->InputDone && !sess->SessionErrored) {
+                ULONGLONG inEnd = KeQueryInterruptTime() + 50000ULL; /* 5 ms max */
+                while (!es->InputDone && !sess->SessionErrored && KeQueryInterruptTime() < inEnd) {
+                    BOOLEAN dOk = FALSE;
+                    (VOID)IrisDrainMessages(s, sess->HfiSessionId, 0u, 0u, 0u, &dOk, sess);
+                    if (!es->InputDone) IrisWaitHiResUs(s, 50u);
+                }
+            }
         }
         (VOID)IrisCollectEncodeSlotsLocked(a, s, sess);
         if (sess->SessionErrored) {
