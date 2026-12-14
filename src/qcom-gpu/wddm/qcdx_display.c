@@ -161,12 +161,340 @@ static D3DKMDT_VIDEO_SIGNAL_INFO QcdxVirtSignalForMode(ULONG w, ULONG h, ULONG h
     return s;
 }
 
+static D3DKMDT_VIDEO_SIGNAL_INFO QcdxPhysDpSignalForTiming(const QCDX_DPU_DP_TIMING *t) {
+    D3DKMDT_VIDEO_SIGNAL_INFO s;
+    RtlZeroMemory(&s, sizeof(s));
+    ULONG totalW = t->HActive + t->HBlank;
+    ULONG totalH = t->VActive + t->VBlank;
+    ULONG hz = t->RefreshHz ? t->RefreshHz : 60u;
+    s.VideoStandard = D3DKMDT_VSS_OTHER;
+    s.TotalSize.cx = totalW;
+    s.TotalSize.cy = totalH;
+    s.ActiveSize.cx = t->HActive;
+    s.ActiveSize.cy = t->VActive;
+    s.VSyncFreq.Numerator = hz;
+    s.VSyncFreq.Denominator = 1u;
+    s.HSyncFreq.Numerator = totalH * hz;
+    s.HSyncFreq.Denominator = 1u;
+    s.PixelRate = t->PixelClockKhz ? ((ULONGLONG)t->PixelClockKhz * 1000ULL)
+                                   : ((ULONGLONG)totalW * (ULONGLONG)totalH * (ULONGLONG)hz);
+    s.AdditionalSignalInfo.ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
+    s.AdditionalSignalInfo.VSyncFreqDivider = 0u;
+    return s;
+}
+
+/* Kernel-mode client for \Device\DadaPower DADA_POWER_DP_VIDEO_IOCTL (0x80022018) */
+#define QCDX_DADA_POWER_ABI_VERSION      4u
+#define QCDX_DADA_POWER_DP_VIDEO_IOCTL   0x80022018u
+#define QCDX_DP_VID_OP_PROBE_EDID        0u
+#define QCDX_DP_VID_OP_ENABLE_VIDEO      1u
+#define QCDX_DP_VID_OP_DISABLE           2u
+#define QCDX_DP_VID_OP_STATUS            3u
+
+typedef struct {
+    ULONG Version;
+    ULONG Op;
+    ULONG ReverseCc2;
+    ULONG Lanes;
+    ULONG Width;
+    ULONG Height;
+    ULONG RefreshHz;
+    ULONG PixelClockKhz;
+    ULONG HBlank;
+    ULONG HSyncOffset;
+    ULONG HSyncWidth;
+    ULONG VBlank;
+    ULONG VSyncOffset;
+    ULONG VSyncWidth;
+    ULONG HSyncPositive;
+    ULONG VSyncPositive;
+} QCDX_DADA_DP_VIDEO_REQ;
+
+typedef struct {
+    ULONG Size;
+    ULONG Version;
+    ULONG Op;
+    ULONG Ok;
+    ULONG Connected;
+    ULONG VideoActive;
+    ULONG CcOrient;
+    ULONG LinkRateMbps;
+    ULONG ActiveLanes;
+    ULONG LtCrDone;
+    ULONG LtEqDone;
+    ULONG MainlinkReady;
+    ULONG IntrStatus2;
+    ULONG EdidValid;
+    ULONG EdidLen;
+    ULONG HActive;
+    ULONG VActive;
+    ULONG HBlank;
+    ULONG HSyncOffset;
+    ULONG HSyncWidth;
+    ULONG VBlank;
+    ULONG VSyncOffset;
+    ULONG VSyncWidth;
+    ULONG HSyncPositive;
+    ULONG VSyncPositive;
+    ULONG PixelClockKhz;
+    ULONG RefreshHz;
+    UCHAR Edid[256];
+} QCDX_DADA_DP_VIDEO_REP;
+
+static NTSTATUS QcdxCallDadaPowerDpVideo(const QCDX_DADA_DP_VIDEO_REQ *req,
+                                         QCDX_DADA_DP_VIDEO_REP *rep) {
+    if (!req || !rep || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    RtlZeroMemory(rep, sizeof(*rep));
+    DECLARE_CONST_UNICODE_STRING(devName, L"\\Device\\DadaPower");
+    PFILE_OBJECT fileObj = NULL;
+    PDEVICE_OBJECT devObj = NULL;
+    NTSTATUS st = IoGetDeviceObjectPointer((PUNICODE_STRING)&devName,
+                                           FILE_READ_DATA | FILE_WRITE_DATA,
+                                           &fileObj,
+                                           &devObj);
+    if (!NT_SUCCESS(st)) {
+        return st;
+    }
+    QCDX_DADA_DP_VIDEO_REQ reqCopy = *req;
+    reqCopy.Version = QCDX_DADA_POWER_ABI_VERSION;
+
+    KEVENT evt;
+    IO_STATUS_BLOCK iosb;
+    KeInitializeEvent(&evt, NotificationEvent, FALSE);
+    RtlZeroMemory(&iosb, sizeof(iosb));
+    PIRP irp = IoBuildDeviceIoControlRequest(QCDX_DADA_POWER_DP_VIDEO_IOCTL,
+                                             devObj,
+                                             &reqCopy,
+                                             sizeof(reqCopy),
+                                             rep,
+                                             sizeof(*rep),
+                                             FALSE,
+                                             &evt,
+                                             &iosb);
+    if (!irp) {
+        ObDereferenceObject(fileObj);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    IoGetNextIrpStackLocation(irp)->FileObject = fileObj;
+    st = IoCallDriver(devObj, irp);
+    if (st == STATUS_PENDING) {
+        KeWaitForSingleObject(&evt, Executive, KernelMode, FALSE, NULL);
+        st = iosb.Status;
+    }
+    ObDereferenceObject(fileObj);
+    return st;
+}
+
+static BOOLEAN QcdxPhysDpProbeAndConnect(QCDX_ADAPTER *a, BOOLEAN indicateHpd) {
+    if (!a || !a->DisplayActive || a->NumChildren < 2u || a->Stopping ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return FALSE;
+    }
+    QCDX_DADA_DP_VIDEO_REQ req;
+    QCDX_DADA_DP_VIDEO_REP rep;
+    RtlZeroMemory(&req, sizeof(req));
+    req.Op = QCDX_DP_VID_OP_PROBE_EDID;
+    NTSTATUS st = QcdxCallDadaPowerDpVideo(&req, &rep);
+    QcdxTraceRecord(a, 0xDEu, 1u,
+                    ((rep.Ok & 1u) << 31) | ((rep.Connected & 1u) << 30) |
+                    ((rep.EdidValid & 1u) << 29) | ((rep.EdidLen & 0x1FFu) << 16) |
+                    (rep.HActive & 0xFFFFu),
+                    ((rep.VActive & 0xFFFFu) << 16) | (rep.RefreshHz & 0xFFFFu),
+                    st);
+    if (!NT_SUCCESS(st) || !rep.Ok || !rep.Connected) {
+        return FALSE;
+    }
+
+    if (rep.EdidValid && rep.EdidLen >= 128u && rep.EdidLen <= sizeof(a->VirtDisplay.PhysEdid) &&
+        rep.HActive >= 640u && rep.VActive >= 480u && rep.HBlank > 0u && rep.VBlank > 0u) {
+        RtlCopyMemory(a->VirtDisplay.PhysEdid, rep.Edid, rep.EdidLen);
+        a->VirtDisplay.PhysEdidLen = rep.EdidLen;
+        a->VirtDisplay.PhysEdidValid = TRUE;
+        a->VirtDisplay.PhysTiming.HActive       = rep.HActive;
+        a->VirtDisplay.PhysTiming.VActive       = rep.VActive;
+        a->VirtDisplay.PhysTiming.HBlank        = rep.HBlank;
+        a->VirtDisplay.PhysTiming.HSyncOffset   = rep.HSyncOffset;
+        a->VirtDisplay.PhysTiming.HSyncWidth    = rep.HSyncWidth;
+        a->VirtDisplay.PhysTiming.VBlank        = rep.VBlank;
+        a->VirtDisplay.PhysTiming.VSyncOffset   = rep.VSyncOffset;
+        a->VirtDisplay.PhysTiming.VSyncWidth    = rep.VSyncWidth;
+        a->VirtDisplay.PhysTiming.HSyncPositive = rep.HSyncPositive;
+        a->VirtDisplay.PhysTiming.VSyncPositive = rep.VSyncPositive;
+        a->VirtDisplay.PhysTiming.PixelClockKhz = rep.PixelClockKhz;
+        a->VirtDisplay.PhysTiming.RefreshHz     = rep.RefreshHz ? rep.RefreshHz : 60u;
+    } else {
+        /* Valid DPCD sink without EDID: fall back to safe CTA-861 1920x1080@60Hz timing */
+        a->VirtDisplay.PhysEdidValid = FALSE;
+        a->VirtDisplay.PhysEdidLen = 0u;
+        a->VirtDisplay.PhysTiming.HActive       = 1920u;
+        a->VirtDisplay.PhysTiming.VActive       = 1080u;
+        a->VirtDisplay.PhysTiming.HBlank        = 280u;
+        a->VirtDisplay.PhysTiming.HSyncOffset   = 88u;
+        a->VirtDisplay.PhysTiming.HSyncWidth    = 44u;
+        a->VirtDisplay.PhysTiming.VBlank        = 45u;
+        a->VirtDisplay.PhysTiming.VSyncOffset   = 4u;
+        a->VirtDisplay.PhysTiming.VSyncWidth    = 5u;
+        a->VirtDisplay.PhysTiming.HSyncPositive = 1u;
+        a->VirtDisplay.PhysTiming.VSyncPositive = 1u;
+        a->VirtDisplay.PhysTiming.PixelClockKhz = 148500u;
+        a->VirtDisplay.PhysTiming.RefreshHz     = 60u;
+    }
+
+    a->VirtDisplay.PhysLinkRateMbps = rep.LinkRateMbps;
+    a->VirtDisplay.PhysActiveLanes  = rep.ActiveLanes;
+    a->VirtDisplay.PhysCcOrient     = rep.CcOrient;
+    a->VirtDisplay.PhysDpMode       = TRUE;
+    a->VirtDisplay.Width            = a->VirtDisplay.PhysTiming.HActive;
+    a->VirtDisplay.Height           = a->VirtDisplay.PhysTiming.VActive;
+    a->VirtDisplay.RefreshRate      = a->VirtDisplay.PhysTiming.RefreshHz;
+
+    if (indicateHpd && a->Dxgk.DxgkCbIndicateChildStatus) {
+        if (a->VirtDisplay.Connected) {
+            DXGK_CHILD_STATUS offSt;
+            RtlZeroMemory(&offSt, sizeof(offSt));
+            offSt.Type = StatusConnection;
+            offSt.ChildUid = 1u;
+            offSt.HotPlug.Connected = FALSE;
+            a->VirtDisplay.Connected = FALSE;
+            (VOID)a->Dxgk.DxgkCbIndicateChildStatus(a->Dxgk.DeviceHandle, &offSt);
+        }
+        a->VirtDisplay.Connected = TRUE;
+        DXGK_CHILD_STATUS onSt;
+        RtlZeroMemory(&onSt, sizeof(onSt));
+        onSt.Type = StatusConnection;
+        onSt.ChildUid = 1u;
+        onSt.HotPlug.Connected = TRUE;
+        (VOID)a->Dxgk.DxgkCbIndicateChildStatus(a->Dxgk.DeviceHandle, &onSt);
+    } else {
+        a->VirtDisplay.Connected = TRUE;
+    }
+    return TRUE;
+}
+
+static NTSTATUS QcdxPhysDpEnableStream(QCDX_ADAPTER *a, ULONG w, ULONG h, ULONG hz) {
+    if (!a || KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+    QCDX_DPU_DP_TIMING t;
+    if (a->VirtDisplay.PhysTiming.HActive == w &&
+        a->VirtDisplay.PhysTiming.VActive == h &&
+        a->VirtDisplay.PhysTiming.HBlank > 0u &&
+        a->VirtDisplay.PhysTiming.VBlank > 0u &&
+        (hz == 0u || (hz + 2u >= a->VirtDisplay.PhysTiming.RefreshHz &&
+                      a->VirtDisplay.PhysTiming.RefreshHz + 2u >= hz))) {
+        t = a->VirtDisplay.PhysTiming;
+    } else {
+        RtlZeroMemory(&t, sizeof(t));
+        t.HActive = w;
+        t.VActive = h;
+        t.RefreshHz = hz ? hz : 60u;
+        if (w == 1920u && h == 1080u && t.RefreshHz == 60u) {
+            t.HBlank = 280u; t.HSyncOffset = 88u; t.HSyncWidth = 44u;
+            t.VBlank = 45u;  t.VSyncOffset = 4u;  t.VSyncWidth = 5u;
+            t.PixelClockKhz = 148500u;
+        } else if (w == 1280u && h == 720u && t.RefreshHz == 60u) {
+            t.HBlank = 370u; t.HSyncOffset = 110u; t.HSyncWidth = 40u;
+            t.VBlank = 30u;  t.VSyncOffset = 5u;   t.VSyncWidth = 5u;
+            t.PixelClockKhz = 74250u;
+        } else {
+            t.HBlank = 160u; t.HSyncOffset = 48u; t.HSyncWidth = 32u;
+            t.VBlank = 45u;  t.VSyncOffset = 4u;  t.VSyncWidth = 5u;
+            t.PixelClockKhz = (ULONG)(((ULONGLONG)(w + t.HBlank) * (ULONGLONG)(h + t.VBlank) *
+                                       (ULONGLONG)t.RefreshHz + 500ULL) / 1000ULL);
+        }
+        t.HSyncPositive = 1u;
+        t.VSyncPositive = 1u;
+    }
+
+    /* Stop any existing DPU INTF_0 scanout before retraining DP link */
+    if (QcdxDpuDpActive(a)) {
+        QcdxDpuDpStop(a);
+    }
+
+    QCDX_DADA_DP_VIDEO_REQ req;
+    QCDX_DADA_DP_VIDEO_REP rep;
+    RtlZeroMemory(&req, sizeof(req));
+    req.Op            = QCDX_DP_VID_OP_ENABLE_VIDEO;
+    req.Width         = t.HActive;
+    req.Height        = t.VActive;
+    req.RefreshHz     = t.RefreshHz;
+    req.PixelClockKhz = t.PixelClockKhz;
+    req.HBlank        = t.HBlank;
+    req.HSyncOffset   = t.HSyncOffset;
+    req.HSyncWidth    = t.HSyncWidth;
+    req.VBlank        = t.VBlank;
+    req.VSyncOffset   = t.VSyncOffset;
+    req.VSyncWidth    = t.VSyncWidth;
+    req.HSyncPositive = t.HSyncPositive;
+    req.VSyncPositive = t.VSyncPositive;
+
+    NTSTATUS st = QcdxCallDadaPowerDpVideo(&req, &rep);
+    QcdxTraceRecord(a, 0xDEu, 2u,
+                    ((rep.Ok & 1u) << 31) | ((rep.VideoActive & 1u) << 30) |
+                    ((rep.LtCrDone & 1u) << 29) | ((rep.LtEqDone & 1u) << 28) |
+                    ((rep.ActiveLanes & 0xFu) << 16) | (rep.LinkRateMbps & 0xFFFFu),
+                    rep.MainlinkReady,
+                    st);
+    if (!NT_SUCCESS(st) || !rep.Ok || !rep.VideoActive) {
+        a->VirtDisplay.PhysDpActive = FALSE;
+        return NT_SUCCESS(st) ? STATUS_DEVICE_NOT_READY : st;
+    }
+
+    a->VirtDisplay.PhysLinkRateMbps = rep.LinkRateMbps;
+    a->VirtDisplay.PhysActiveLanes  = rep.ActiveLanes;
+    a->VirtDisplay.PhysCcOrient     = rep.CcOrient;
+    a->VirtDisplay.PhysMlReady      = rep.MainlinkReady;
+    a->VirtDisplay.PhysIntr2        = rep.IntrStatus2;
+
+    NTSTATUS dpuSt = QcdxDpuDpStart(a, &t);
+    if (!NT_SUCCESS(dpuSt)) {
+        QCDX_DADA_DP_VIDEO_REQ disReq;
+        QCDX_DADA_DP_VIDEO_REP disRep;
+        RtlZeroMemory(&disReq, sizeof(disReq));
+        disReq.Op = QCDX_DP_VID_OP_DISABLE;
+        (VOID)QcdxCallDadaPowerDpVideo(&disReq, &disRep);
+        a->VirtDisplay.PhysDpActive = FALSE;
+        return dpuSt;
+    }
+
+    a->VirtDisplay.PhysDpActive = TRUE;
+    return STATUS_SUCCESS;
+}
+
+static VOID QcdxPhysDpDisableStream(QCDX_ADAPTER *a) {
+    if (!a) return;
+    /* Always stop DPU12 INTF_0 FIRST (waits 20ms frame latch) before cutting DP link/pixel clocks */
+    QcdxDpuDpStop(a);
+    if (a->VirtDisplay.PhysDpActive && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        QCDX_DADA_DP_VIDEO_REQ req;
+        QCDX_DADA_DP_VIDEO_REP rep;
+        RtlZeroMemory(&req, sizeof(req));
+        req.Op = QCDX_DP_VID_OP_DISABLE;
+        (VOID)QcdxCallDadaPowerDpVideo(&req, &rep);
+    }
+    a->VirtDisplay.PhysDpActive = FALSE;
+}
+
 static ULONG QcdxVirtMatchRate(const QCDX_ADAPTER *a, const D3DKMDT_VIDEO_SIGNAL_INFO *s) {
     if (!a || !s || !s->VSyncFreq.Denominator) return 0u;
     ULONG w = s->ActiveSize.cx;
     ULONG h = s->ActiveSize.cy;
     ULONGLONG num = s->VSyncFreq.Numerator;
     ULONGLONG den = s->VSyncFreq.Denominator;
+    if (a->VirtDisplay.PhysDpMode && a->VirtDisplay.PhysTiming.HActive > 0u) {
+        if (w == a->VirtDisplay.PhysTiming.HActive && h == a->VirtDisplay.PhysTiming.VActive) {
+            ULONG phz = a->VirtDisplay.PhysTiming.RefreshHz ? a->VirtDisplay.PhysTiming.RefreshHz : 60u;
+            ULONGLONG lo = den * ((ULONGLONG)phz * 100ULL - 150ULL);
+            ULONGLONG hi = den * ((ULONGLONG)phz * 100ULL + 150ULL);
+            if (num * 100ULL >= lo && num * 100ULL <= hi) return phz;
+        }
+        if ((w == 1920u && h == 1080u) || (w == 1280u && h == 720u)) {
+            ULONGLONG lo = den * 5850ULL;
+            ULONGLONG hi = den * 6150ULL;
+            if (num * 100ULL >= lo && num * 100ULL <= hi) return 60u;
+        }
+        return 0u;
+    }
     if (QcdxVirtHasCustomMode(a) && w == a->VirtDisplay.CustomWidth && h == a->VirtDisplay.CustomHeight) {
         ULONG chz = a->VirtDisplay.CustomHz;
         ULONGLONG lo = den * ((ULONGLONG)chz * 100ULL - 150ULL);
@@ -184,6 +512,15 @@ static ULONG QcdxVirtMatchRate(const QCDX_ADAPTER *a, const D3DKMDT_VIDEO_SIGNAL
 }
 
 static BOOLEAN QcdxVirtResSupported(const QCDX_ADAPTER *a, ULONG w, ULONG h) {
+    if (a && a->VirtDisplay.PhysDpMode && a->VirtDisplay.PhysTiming.HActive > 0u) {
+        if (w == a->VirtDisplay.PhysTiming.HActive && h == a->VirtDisplay.PhysTiming.VActive) {
+            return TRUE;
+        }
+        if ((w == 1920u && h == 1080u) || (w == 1280u && h == 720u)) {
+            return TRUE;
+        }
+        return FALSE;
+    }
     if (QcdxVirtHasCustomMode(a) && w == a->VirtDisplay.CustomWidth && h == a->VirtDisplay.CustomHeight) {
         return TRUE;
     }
@@ -1347,9 +1684,11 @@ VOID QcdxDisplayStop(QCDX_ADAPTER *a) {
     InterlockedExchange(&a->VirtDisplay.VsyncEnabled, 0);
     InterlockedExchange(&a->VirtDisplay.VsyncTypeMask, 0);
     InterlockedExchange(&a->VirtDisplay.Plane0Active, 0);
+    QcdxPhysDpDisableStream(a);
     a->VirtDisplay.Connected = FALSE;
     a->VirtDisplay.Active = FALSE;
     a->VirtDisplay.Visible = FALSE;
+    a->VirtDisplay.PhysDpMode = FALSE;
     if (a->Target0VidPnOff && KeGetCurrentIrql() == PASSIVE_LEVEL) {
         KeWaitForSingleObject(&a->DisplayPowerLock, Executive, KernelMode, FALSE, NULL);
         a->Target0VidPnOff = FALSE;
@@ -1437,6 +1776,17 @@ NTSTATUS QcdxDisplayDeviceDescriptor(QCDX_ADAPTER *a, ULONG child, PDXGK_DEVICE_
     }
     if (child == 1u && a->NumChildren >= 2u) {
         if (!a->VirtDisplay.Connected) return STATUS_MONITOR_NO_DESCRIPTOR;
+        if (a->VirtDisplay.PhysDpMode && a->VirtDisplay.PhysEdidValid && a->VirtDisplay.PhysEdidLen >= 128u) {
+            ULONG edidBytes = min(a->VirtDisplay.PhysEdidLen, (ULONG)sizeof(a->VirtDisplay.PhysEdid));
+            if (descriptor->DescriptorOffset >= edidBytes) {
+                return STATUS_MONITOR_NO_MORE_DESCRIPTOR_DATA;
+            }
+            ULONG copyBytes = min(descriptor->DescriptorLength, edidBytes - descriptor->DescriptorOffset);
+            RtlCopyMemory(descriptor->DescriptorBuffer,
+                          a->VirtDisplay.PhysEdid + descriptor->DescriptorOffset,
+                          copyBytes);
+            return STATUS_SUCCESS;
+        }
         UCHAR virtEdid[256];
         QcdxBuildVirtEdid(a, virtEdid);
         if (descriptor->DescriptorOffset >= sizeof(virtEdid)) {
@@ -2413,6 +2763,16 @@ VOID QcdxDisplayWorker(PVOID context) {
             QcdxApplyHdrColorState(a);
             if (a->Stopping) break;
         }
+        if (a->DisplayActive && a->NumChildren >= 2u && !a->Stopping &&
+            !a->VirtDisplay.PhysDpAutoProbed && !a->VirtDisplay.Connected &&
+            QcdxDpuEnabled(a)) {
+            ULONGLONG nowDp = KeQueryInterruptTime();
+            if (a->DisplayStartTime && nowDp >= a->DisplayStartTime &&
+                (nowDp - a->DisplayStartTime) >= 30000000ULL) {
+                a->VirtDisplay.PhysDpAutoProbed = TRUE;
+                (VOID)QcdxPhysDpProbeAndConnect(a, TRUE);
+            }
+        }
         QcdxDpuWork(a);
 
         if (a->DisplayActive && !a->Stopping && a->FlipPending) {
@@ -2665,11 +3025,23 @@ static NTSTATUS VirtSourceModes(QCDX_ADAPTER *a, D3DKMDT_HVIDPN h, const DXGK_VI
                      ? RTL_NUMBER_OF(formats)
                      : (RTL_NUMBER_OF(formats) - 1u);
 
-    BOOLEAN hasCustom = QcdxVirtHasCustomMode(a);
-    ULONG totalRes = RTL_NUMBER_OF(QcdxVirtModes) + (hasCustom ? 1u : 0u);
+    BOOLEAN physDp = (a->VirtDisplay.PhysDpMode && a->VirtDisplay.PhysTiming.HActive > 0u);
+    BOOLEAN hasCustom = !physDp && QcdxVirtHasCustomMode(a);
+    ULONG totalRes = physDp ? 3u : (RTL_NUMBER_OF(QcdxVirtModes) + (hasCustom ? 1u : 0u));
     for (ULONG r = 0u; NT_SUCCESS(status) && r < totalRes; r++) {
         ULONG rw, rh;
-        if (hasCustom && r == 0u) {
+        if (physDp) {
+            if (r == 0u) {
+                rw = a->VirtDisplay.PhysTiming.HActive;
+                rh = a->VirtDisplay.PhysTiming.VActive;
+            } else if (r == 1u) {
+                rw = 1920u; rh = 1080u;
+                if (rw == a->VirtDisplay.PhysTiming.HActive && rh == a->VirtDisplay.PhysTiming.VActive) continue;
+            } else {
+                rw = 1280u; rh = 720u;
+                if (rw == a->VirtDisplay.PhysTiming.HActive && rh == a->VirtDisplay.PhysTiming.VActive) continue;
+            }
+        } else if (hasCustom && r == 0u) {
             rw = a->VirtDisplay.CustomWidth;
             rh = a->VirtDisplay.CustomHeight;
         } else {
@@ -2733,12 +3105,36 @@ static NTSTATUS VirtTargetModes(QCDX_ADAPTER *a, D3DKMDT_HVIDPN h, const DXGK_VI
     NTSTATUS status = v->pfnCreateNewTargetModeSet(h, 1u, &set, &i);
     if (!NT_SUCCESS(status)) return status;
 
-    BOOLEAN hasCustom = QcdxVirtHasCustomMode(a);
-    ULONG totalModes = RTL_NUMBER_OF(QcdxVirtModes) + (hasCustom ? 1u : 0u);
+    BOOLEAN physDp = (a->VirtDisplay.PhysDpMode && a->VirtDisplay.PhysTiming.HActive > 0u);
+    BOOLEAN hasCustom = !physDp && QcdxVirtHasCustomMode(a);
+    ULONG totalModes = physDp ? 3u : (RTL_NUMBER_OF(QcdxVirtModes) + (hasCustom ? 1u : 0u));
     for (ULONG n = 0u; NT_SUCCESS(status) && n < totalModes; n++) {
         ULONG mw, mh, mhz;
         D3DKMDT_MODE_PREFERENCE pref;
-        if (hasCustom && n == 0u) {
+        BOOLEAN useExactPhys = FALSE;
+        if (physDp) {
+            if (n == 0u) {
+                mw = a->VirtDisplay.PhysTiming.HActive;
+                mh = a->VirtDisplay.PhysTiming.VActive;
+                mhz = a->VirtDisplay.PhysTiming.RefreshHz ? a->VirtDisplay.PhysTiming.RefreshHz : 60u;
+                pref = D3DKMDT_MP_PREFERRED;
+                useExactPhys = TRUE;
+            } else if (n == 1u) {
+                mw = 1920u; mh = 1080u; mhz = 60u;
+                if (mw == a->VirtDisplay.PhysTiming.HActive && mh == a->VirtDisplay.PhysTiming.VActive &&
+                    mhz == (a->VirtDisplay.PhysTiming.RefreshHz ? a->VirtDisplay.PhysTiming.RefreshHz : 60u)) {
+                    continue;
+                }
+                pref = D3DKMDT_MP_NOTPREFERRED;
+            } else {
+                mw = 1280u; mh = 720u; mhz = 60u;
+                if (mw == a->VirtDisplay.PhysTiming.HActive && mh == a->VirtDisplay.PhysTiming.VActive &&
+                    mhz == (a->VirtDisplay.PhysTiming.RefreshHz ? a->VirtDisplay.PhysTiming.RefreshHz : 60u)) {
+                    continue;
+                }
+                pref = D3DKMDT_MP_NOTPREFERRED;
+            }
+        } else if (hasCustom && n == 0u) {
             mw = a->VirtDisplay.CustomWidth;
             mh = a->VirtDisplay.CustomHeight;
             mhz = a->VirtDisplay.CustomHz;
@@ -2753,7 +3149,10 @@ static NTSTATUS VirtTargetModes(QCDX_ADAPTER *a, D3DKMDT_HVIDPN h, const DXGK_VI
         D3DKMDT_VIDPN_TARGET_MODE *m = NULL;
         status = i->pfnCreateNewModeInfo(set, &m);
         if (!NT_SUCCESS(status)) break;
-        DadaInitializeTargetModeV1(m, QcdxVirtSignalForMode(mw, mh, mhz), pref);
+        DadaInitializeTargetModeV1(m,
+                                   useExactPhys ? QcdxPhysDpSignalForTiming(&a->VirtDisplay.PhysTiming)
+                                                : QcdxVirtSignalForMode(mw, mh, mhz),
+                                   pref);
         m->WireFormatAndPreference.Rgb = 0x07u; /* 6/8/10 bpc */
         if (isV2) {
             m->MinimumVSyncFreq.Numerator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
@@ -2930,6 +3329,7 @@ static NTSTATUS QcdxApplyFunctionalVidPn(QCDX_ADAPTER *a, D3DKMDT_HVIDPN hFuncti
                 InterlockedExchange(&a->FlipPending, 0);
             }
             if (touch1) {
+                QcdxPhysDpDisableStream(a);
                 a->VirtDisplay.Active = FALSE;
                 a->VirtDisplay.Visible = FALSE;
                 InterlockedExchange(&a->VirtDisplay.Plane0Active, 0);
@@ -3053,6 +3453,7 @@ static NTSTATUS QcdxApplyFunctionalVidPn(QCDX_ADAPTER *a, D3DKMDT_HVIDPN hFuncti
 
     if (touch1) {
         if (!hasPath1 || !a->VirtDisplay.Connected) {
+            QcdxPhysDpDisableStream(a);
             a->VirtDisplay.Active = FALSE;
             a->VirtDisplay.Visible = FALSE;
             InterlockedExchange(&a->VirtDisplay.Plane0Active, 0);
@@ -3084,7 +3485,7 @@ static NTSTATUS QcdxApplyFunctionalVidPn(QCDX_ADAPTER *a, D3DKMDT_HVIDPN hFuncti
             v->pfnReleaseSourceModeSet(hFunctionalVidPn, set1);
             if (!NT_SUCCESS(status)) return status;
 
-            ULONG vhz = a->VirtDisplay.RefreshRate ? a->VirtDisplay.RefreshRate : 120u;
+            ULONG vhz = a->VirtDisplay.RefreshRate ? a->VirtDisplay.RefreshRate : (a->VirtDisplay.PhysDpMode ? 60u : 120u);
             D3DKMDT_HVIDPNTARGETMODESET targets1;
             const DXGK_VIDPNTARGETMODESET_INTERFACE *ti1;
             status = v->pfnAcquireTargetModeSet(hFunctionalVidPn, 1u, &targets1, &ti1);
@@ -3101,12 +3502,25 @@ static NTSTATUS QcdxApplyFunctionalVidPn(QCDX_ADAPTER *a, D3DKMDT_HVIDPN hFuncti
             if (!NT_SUCCESS(status)) return status;
             if (!vhz) return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET_MODE;
 
+            BOOLEAN modeChanged = (!a->VirtDisplay.PhysDpActive ||
+                                   a->VirtDisplay.Width != vw ||
+                                   a->VirtDisplay.Height != vh ||
+                                   a->VirtDisplay.RefreshRate != vhz);
             a->VirtDisplay.Width = vw;
             a->VirtDisplay.Height = vh;
             a->VirtDisplay.Stride = vstride;
             a->VirtDisplay.RefreshRate = vhz;
             a->VirtDisplay.Active = active1 ? TRUE : FALSE;
             a->VirtDisplay.Visible = active1 ? TRUE : FALSE;
+            if (a->VirtDisplay.PhysDpMode) {
+                if (active1) {
+                    if (modeChanged) {
+                        (VOID)QcdxPhysDpEnableStream(a, vw, vh, vhz);
+                    }
+                } else {
+                    QcdxPhysDpDisableStream(a);
+                }
+            }
             QcdxWakeVsync(a);
         }
     }
@@ -3140,6 +3554,7 @@ static NTSTATUS APIENTRY SetTimingsFromVidPn(HANDLE adapter, DXGKARG_SETTIMINGSF
             a->ScanoutPitch = 0;
             InterlockedExchange(&a->FlipPending, 0);
             if (a->NumVidPnSources >= 2u) {
+                QcdxPhysDpDisableStream(a);
                 a->VirtDisplay.Active = FALSE;
                 a->VirtDisplay.Visible = FALSE;
                 InterlockedExchange(&a->VirtDisplay.Plane0Active, 0);
@@ -3753,10 +4168,78 @@ static VOID QcdxSetMpoPresentId(QCDX_ADAPTER *a, ULONG layer, ULONGLONG presentI
 }
 
 static NTSTATUS QcdxVirtHandleFlip(QCDX_ADAPTER *a, ULONG segment, ULONGLONG addr,
+                                   const QCDX_ALLOCATION *alloc,
                                    BOOLEAN hasPresentId, ULONGLONG presentId) {
     if (!a || a->NumVidPnSources < 2u) return STATUS_INVALID_PARAMETER;
     a->VirtDisplay.ScanoutSegment = segment;
     a->VirtDisplay.ScanoutAddress = addr;
+    if (a->VirtDisplay.PhysDpMode && a->VirtDisplay.PhysDpActive &&
+        segment == 1u && QcdxDpuDpActive(a) && a->Memory.Segment.Physical != 0ULL) {
+        ULONG vw = a->VirtDisplay.Width ? a->VirtDisplay.Width : 1920u;
+        ULONG vh = a->VirtDisplay.Height ? a->VirtDisplay.Height : 1080u;
+        ULONG fmt = alloc ? alloc->Info.format : (ULONG)D3DDDIFMT_X8R8G8B8;
+        ULONG bpp = (fmt == 10u || fmt == D3DDDIFMT_A16B16G16R16F) ? 8u : 4u;
+        ULONG minPitch = vw * bpp;
+        ULONG maxPitch = minPitch * 4u;
+        ULONG pitch = a->VirtDisplay.Stride ? a->VirtDisplay.Stride : ((minPitch + 255u) & ~255u);
+        ULONG dataOff = 0u, metaOff = 0u, metaPitch = 0u;
+        ULONG surfW = vw, surfH = vh;
+        BOOLEAN isTiled = FALSE, isUbwc = FALSE;
+
+        if (alloc) {
+            isUbwc = QcdxAllocIsUbwc(alloc);
+            isTiled = QcdxAllocIsTiled(alloc);
+            const qct_subresource_info_t *sr = &alloc->Info.subresources[0];
+            if (sr->width >= vw) surfW = sr->width;
+            if (sr->height >= vh) surfH = sr->height;
+            ULONG candPitch = sr->depth;
+            if (candPitch < minPitch || candPitch > maxPitch) candPitch = sr->pitchBytes;
+            if (candPitch >= minPitch && candPitch <= maxPitch) pitch = candPitch;
+            ULONG candOff = sr->offsetBytes;
+            if (isUbwc) {
+                if (sr->planarOffset1 != 0u && sr->planarPitch1 != 0u) {
+                    metaPitch = sr->planarPitch1;
+                    ULONG cMeta = candOff;
+                    ULONG cData = candOff + sr->planarOffset1;
+                    if (cData >= candOff && (ULONGLONG)cData < alloc->AlignedSize &&
+                        (ULONGLONG)cMeta < alloc->AlignedSize) {
+                        metaOff = cMeta;
+                        dataOff = cData;
+                    }
+                } else {
+                    metaPitch = sr->ubwcFlagPitch;
+                    ULONG rawFlagOff = sr->ubwcFlagOffset;
+                    ULONG cMeta = (rawFlagOff == 0u && candOff > 0u) ? 0u : (candOff + rawFlagOff);
+                    if ((ULONGLONG)candOff < alloc->AlignedSize && (ULONGLONG)cMeta < alloc->AlignedSize) {
+                        dataOff = candOff;
+                        metaOff = cMeta;
+                    }
+                }
+            } else if (candOff && (ULONGLONG)candOff < alloc->AlignedSize) {
+                dataOff = candOff;
+            }
+        }
+
+        ULONGLONG segOff = addr;
+        if (segOff >= QCDX_SEGMENT_ADDRESS) segOff -= QCDX_SEGMENT_ADDRESS;
+        if (segOff < a->Memory.Segment.Size) {
+            ULONGLONG segPhys = a->Memory.Segment.Physical + segOff;
+            QCDX_DPU_DP_FLIP dpFlip;
+            RtlZeroMemory(&dpFlip, sizeof(dpFlip));
+            dpFlip.Physical      = segPhys + dataOff;
+            dpFlip.MetaPhysical  = isUbwc ? (segPhys + metaOff) : 0ULL;
+            dpFlip.Pitch         = pitch;
+            dpFlip.MetaPitch     = isUbwc ? metaPitch : 0u;
+            dpFlip.Format        = fmt;
+            dpFlip.Width         = vw;
+            dpFlip.Height        = vh;
+            dpFlip.SurfaceWidth  = surfW;
+            dpFlip.SurfaceHeight = surfH;
+            dpFlip.IsTiled       = isTiled;
+            dpFlip.IsUbwc        = isUbwc;
+            (VOID)QcdxDpuDpFlip(a, &dpFlip);
+        }
+    }
     if (hasPresentId && presentId != 0ULL) {
         InterlockedExchange64(&a->VirtDisplay.PresentId, (LONG64)presentId);
         InterlockedExchange(&a->VirtDisplay.Plane0Active, 1);
@@ -3770,6 +4253,7 @@ static NTSTATUS SetVidPnSourceAddressEx(HANDLE adapter, const DXGKARG_SETVIDPNSO
     QCDX_ADAPTER *a = adapter;
     if (a && p && p->VidPnSourceId == 1u && a->NumVidPnSources >= 2u) {
         return QcdxVirtHandleFlip(a, p->PrimarySegment, (ULONGLONG)p->PrimaryAddress.QuadPart,
+                                  (const QCDX_ALLOCATION *)p->hAllocation,
                                   hasPresentId, presentId);
     }
     if (!a || !p || p->VidPnSourceId || !a->Framebuffer || !a->Memory.Segment.Cpu) {
@@ -4005,11 +4489,13 @@ static NTSTATUS APIENTRY OverlayAddress3(HANDLE adapter, DXGKARG_SETVIDPNSOURCEA
             }
             ULONG seg = 2u;
             ULONGLONG segAddr = 0ULL;
+            const QCDX_ALLOCATION *alloc1 = NULL;
             if (pl->ContextCount && pl->ppContextData && pl->ppContextData[0]) {
                 seg = pl->ppContextData[0]->SegmentId;
                 segAddr = (ULONGLONG)pl->ppContextData[0]->SegmentAddress.QuadPart;
+                alloc1 = (const QCDX_ALLOCATION *)pl->ppContextData[0]->hAllocation;
             }
-            (VOID)QcdxVirtHandleFlip(a, seg, segAddr, TRUE, pl->PresentId);
+            (VOID)QcdxVirtHandleFlip(a, seg, segAddr, alloc1, TRUE, pl->PresentId);
         }
         return STATUS_SUCCESS;
     }
@@ -5092,6 +5578,10 @@ NTSTATUS QcdxDisplayHandleVirtCtlEscape(QCDX_ADAPTER *a, qct_escape_dada_vdisp_c
 
     if (a->DisplayActive && a->NumChildren >= 2u && !a->Stopping && KeGetCurrentIrql() == PASSIVE_LEVEL) {
         if (action == 1u) {
+            if (a->VirtDisplay.PhysDpActive) {
+                QcdxPhysDpDisableStream(a);
+            }
+            a->VirtDisplay.PhysDpMode = FALSE;
             if (reqW >= 640u && reqW <= 4096u && reqH >= 480u && reqH <= 2160u) {
                 a->VirtDisplay.CustomWidth = reqW & ~1u;
                 a->VirtDisplay.CustomHeight = reqH & ~1u;
@@ -5120,7 +5610,15 @@ NTSTATUS QcdxDisplayHandleVirtCtlEscape(QCDX_ADAPTER *a, qct_escape_dada_vdisp_c
                 onSt.HotPlug.Connected = TRUE;
                 status = a->Dxgk.DxgkCbIndicateChildStatus(a->Dxgk.DeviceHandle, &onSt);
             }
-        } else if (action == 2u) {
+        } else if (action == 3u) {
+            /* Action 3: Probe physical USB-C DisplayPort via dada_power.sys and hotplug real EDID */
+            a->VirtDisplay.PhysDpAutoProbed = TRUE;
+            if (!QcdxPhysDpProbeAndConnect(a, TRUE)) {
+                status = STATUS_DEVICE_NOT_CONNECTED;
+            }
+        } else if (action == 2u || action == 4u) {
+            QcdxPhysDpDisableStream(a);
+            a->VirtDisplay.PhysDpMode = FALSE;
             a->VirtDisplay.Connected = FALSE;
             a->VirtDisplay.Active = FALSE;
             a->VirtDisplay.Visible = FALSE;
@@ -5136,9 +5634,17 @@ NTSTATUS QcdxDisplayHandleVirtCtlEscape(QCDX_ADAPTER *a, qct_escape_dada_vdisp_c
                 status = a->Dxgk.DxgkCbIndicateChildStatus(a->Dxgk.DeviceHandle, &offSt);
             }
         }
-    } else if (action == 1u || action == 2u) {
+    } else if (action >= 1u && action <= 4u) {
         status = STATUS_NOT_SUPPORTED;
     }
+
+    QCDX_DPU_DP_STATUS dpuDp;
+    QcdxDpuDpQueryStatus(a, &dpuDp);
+    ULONG rateCode = 0u;
+    if (a->VirtDisplay.PhysLinkRateMbps >= 8100u) rateCode = 4u;
+    else if (a->VirtDisplay.PhysLinkRateMbps >= 5400u) rateCode = 3u;
+    else if (a->VirtDisplay.PhysLinkRateMbps >= 2700u) rateCode = 2u;
+    else if (a->VirtDisplay.PhysLinkRateMbps >= 1620u) rateCode = 1u;
 
     ctl->enabled = (a->DisplayActive && a->NumChildren >= 2u) ? 1u : 0u;
     ctl->connected = a->VirtDisplay.Connected ? 1u : 0u;
@@ -5149,7 +5655,16 @@ NTSTATUS QcdxDisplayHandleVirtCtlEscape(QCDX_ADAPTER *a, qct_escape_dada_vdisp_c
     ctl->width = a->VirtDisplay.Width;
     ctl->height = a->VirtDisplay.Height;
     ctl->refreshHz = a->VirtDisplay.RefreshRate;
-    ctl->reserved0 = (a->PanelOn ? 1u : 0u) | (a->Target0VidPnOff ? 2u : 0u);
+    ctl->reserved0 = (a->PanelOn ? 1u : 0u) |
+                     (a->Target0VidPnOff ? 2u : 0u) |
+                     (a->VirtDisplay.PhysDpMode ? 4u : 0u) |
+                     (a->VirtDisplay.PhysDpActive ? 8u : 0u) |
+                     (a->VirtDisplay.PhysEdidValid ? 16u : 0u) |
+                     (dpuDp.Active ? 32u : 0u) |
+                     (dpuDp.PipeAttached ? 64u : 0u) |
+                     ((a->VirtDisplay.PhysActiveLanes & 0xFu) << 8) |
+                     ((rateCode & 0xFu) << 12) |
+                     ((dpuDp.FrameCount & 0xFFFFu) << 16);
     ctl->flipCount = (uint64_t)InterlockedCompareExchange64(&a->VirtDisplay.FlipCount, 0, 0);
     ctl->vsyncCount = (uint64_t)InterlockedCompareExchange64(&a->VirtDisplay.VsyncCount, 0, 0);
     ctl->lastPresentId = (uint64_t)ReadAcquire64(&a->VirtDisplay.PresentId);

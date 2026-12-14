@@ -272,6 +272,20 @@ typedef struct {
     ULONGLONG PollBegin;
     ULONGLONG PrevSlowPeriod;
     ULONGLONG SlowPeriodHoldUntil;
+    struct {
+        volatile LONG Active;
+        volatile LONG Busy;
+        BOOLEAN PipeAttached;
+        BOOLEAN SavedDpPhyIntfSel;
+        ULONG OrigDpPhyIntfSel;
+        ULONG Width;
+        ULONG Height;
+        ULONG UnderrunCount;
+        volatile LONG64 FlipCount;
+        volatile LONG64 PendingSeq;
+        volatile LONG64 AppliedSeq;
+        QCDX_DPU_DP_FLIP PendingFlip;
+    } Dp;
 } QCDX_DPU;
 
 static ULONG DpuRead(QCDX_DPU *d, ULONG offset) {
@@ -2488,6 +2502,15 @@ VOID QcdxDpuWork(QCDX_ADAPTER *a) {
         ExSetTimer(d->Timer, -1000LL, 0, NULL);
     }
     KeReleaseSpinLock(&a->QueueLock, old);
+    if (a->Dpu) {
+        QCDX_DPU *dpD = a->Dpu;
+        if (InterlockedCompareExchange(&dpD->Dp.Active, 0, 0) != 0 &&
+            !(ReadAcquire64(&dpD->Dp.PendingSeq) & 1) &&
+            ReadAcquire64(&dpD->Dp.PendingSeq) > ReadAcquire64(&dpD->Dp.AppliedSeq)) {
+            QCDX_DPU_DP_FLIP pending = dpD->Dp.PendingFlip;
+            (VOID)QcdxDpuDpFlip(a, &pending);
+        }
+    }
 }
 
 BOOLEAN QcdxDpuEnabled(QCDX_ADAPTER *a) {
@@ -2518,7 +2541,12 @@ ULONG QcdxDpuMaxMpoPlanes(QCDX_ADAPTER *a) {
     if (!a || a->EnableDirectFlipMpo < 2u || !QcdxDpuEnabled(a)) return 1u;
     QCDX_DPU *d = a->Dpu;
     if (!d || !d->OverlayPipesValid) return 1u;
-    return d->DmaMpoPipesValid ? QCDX_MAX_MPO_PLANES : 2u;
+    ULONG maxPlanes = d->DmaMpoPipesValid ? QCDX_MAX_MPO_PLANES : 2u;
+    if ((a->VirtDisplay.PhysDpMode || InterlockedCompareExchange(&d->Dp.Active, 0, 0) != 0) &&
+        maxPlanes > 3u) {
+        maxPlanes = 3u; /* Reserve DMA2/DMA3 exclusively for CTL_1 / LM_2 / INTF_0 external DP */
+    }
+    return maxPlanes;
 }
 
 static NTSTATUS ValidateDpuStageFlip(QCDX_ADAPTER *a, const QCDX_DPU *d,
@@ -2527,6 +2555,9 @@ static NTSTATUS ValidateDpuStageFlip(QCDX_ADAPTER *a, const QCDX_DPU *d,
         return STATUS_INVALID_PARAMETER;
     }
     if (st->PipePair >= 4u) return STATUS_INVALID_PARAMETER;
+    if (st->PipePair == 3u && (a->VirtDisplay.PhysDpMode || d->Dp.Active != 0)) {
+        return STATUS_NOT_SUPPORTED;
+    }
     if (st->PipePair == 1u && !d->OverlayPipesValid) return STATUS_NOT_SUPPORTED;
     if (st->PipePair >= 2u && !d->DmaMpoPipesValid) return STATUS_NOT_SUPPORTED;
     if (fastSingle) {
@@ -2983,6 +3014,9 @@ VOID QcdxDpuRestoreRegisters(QCDX_ADAPTER *a) {
     if (!a) return;
     QCDX_DPU *d = a->Dpu;
     if (!d || !d->Registers || d->Restored) return;
+    if (InterlockedCompareExchange(&d->Dp.Active, 0, 0) != 0) {
+        QcdxDpuDpStop(a);
+    }
     RestoreTxGate(d);
     if (d->Mdss && d->MdssUbwcUpdated) {
         WRITE_REGISTER_ULONG((PULONG)(d->Mdss + 0x150u), d->OrigMdssUbwcCtrl2);
@@ -4557,4 +4591,366 @@ VOID QcdxDpuFillInfo(QCDX_ADAPTER *a, qct_escape_dada_dpu_info_t *out) {
         }
     }
     KeReleaseSpinLock(&a->QueueLock, old);
+}
+
+/* =========================================================================
+ * External Physical DisplayPort Video-Mode Pipeline (SM8750 DPU 12.0)
+ *
+ * Dedicated hardware blocks (zero overlap with internal DSI0 CTL_0/LM_0-1/INTF_1):
+ *   SSPP_DMA2 (0x28000, flush=BIT24, active=BIT2, max_linewidth=8192)
+ *   -> LM_2   (0x46000, flush=BIT8,  active=BIT2)
+ *   -> PP_2   (0x6B000, INTF_MUX=2)
+ *   -> INTF_0 (0x34000, INTF_DP, CTL_INTF_ACTIVE=BIT0, CTL_INTF_FLUSH=BIT0)
+ *   -> MDP_DP_PHY_INTF_SEL (0x460 = 0x41: INTF0 <-> DP_PHY_0)
+ *   Controlled by CTL_1 (0x16000, video mode CTL_TOP=0xF0000000).
+ * ========================================================================= */
+#define DPU_DP_CTL_BASE         0x16000u
+#define DPU_DP_DMA_BASE         0x28000u
+#define DPU_DP_INTF_BASE        0x34000u
+#define DPU_DP_LM_BASE          0x46000u
+#define DPU_DP_PP_INDEX         2u
+#define DPU_DP_MDP_PHY_SEL      0x460u
+#define DPU_DP_DMA_FLUSH_BIT    (1u << 24)
+#define DPU_DP_DMA_ACTIVE_BIT   (1u << 2)
+#define DPU_DP_LM_FLUSH_BIT     (1u << 8)
+#define DPU_DP_LM_ACTIVE_BIT    (1u << 2)
+#define DPU_DP_INTF_FLUSH_BIT   (1u << 31)
+#define DPU_DP_CTL_FLUSH_BIT    (1u << 17)
+#define DPU_DP_INTF0_BIT        (1u << 0)
+
+static VOID DpCommitPipeRegisters(QCDX_DPU *d, const QCDX_DPU_DP_FLIP *flip) {
+    ULONG w = (flip->Width > 0u && flip->Width <= d->Dp.Width) ? flip->Width : d->Dp.Width;
+    ULONG h = (flip->Height > 0u && flip->Height <= d->Dp.Height) ? flip->Height : d->Dp.Height;
+    ULONG surfW = (flip->SurfaceWidth >= w) ? flip->SurfaceWidth : w;
+    ULONG surfH = (flip->SurfaceHeight >= h) ? flip->SurfaceHeight : h;
+
+    ULONG srcFmt = 0u, unpack = 0u, hsub = 1u, vsub = 1u;
+    BOOLEAN isYuv = FALSE, hasAlpha = FALSE;
+    ComputeOverlayFormatRegs(flip->Format, flip->IsTiled, flip->IsUbwc,
+                             &srcFmt, &unpack, &isYuv, &hasAlpha, &hsub, &vsub);
+    if (isYuv) {
+        /* DMA2 only scans out RGB; fall back to X8R8G8B8 linear if unexpected */
+        srcFmt = 0x000236FFu;
+        unpack = 0x03020001u;
+    }
+
+    ULONG ubwcStatic = ComputeDpu12UbwcStatic(flip->Format,
+                                              d->PipeCount ? d->Pipes[0].OrigUbwcStatic44 : 0u);
+    ULONG fetchCfg = (d->PipeCount && d->Pipes[0].OrigFetchConfig48 &&
+                      d->Pipes[0].OrigFetchConfig48 != MAXULONG)
+                     ? d->Pipes[0].OrigFetchConfig48 : 0x00000087u;
+
+    ULONG base = DPU_DP_DMA_BASE;
+    ULONG srcSz = (h << 16) | w;
+    ULONG imgSz = flip->IsTiled ? ((surfH << 16) | surfW) : srcSz;
+    ULONG opMode = flip->IsUbwc ? 0x80000001u : 0x80000000u;
+
+    if (!d->Dp.PipeAttached) {
+        InitColdSsppPipe(d, base, flip->IsTiled, TRUE);
+    } else {
+        DpuWrite(d, base + 0x134u, flip->IsTiled ? 0x0000000Fu : 0x00000009u);
+    }
+
+    DpuWrite(d, base + 0x00u, srcSz);
+    DpuWrite(d, base + 0x04u, imgSz);
+    DpuWrite(d, base + 0x08u, 0u);
+    DpuWrite(d, base + 0x0Cu, srcSz);
+    DpuWrite(d, base + 0x10u, 0u);
+    DpuWrite(d, base + 0x14u, (ULONG)flip->Physical);
+    DpuWrite(d, base + 0x18u, 0u);
+    DpuWrite(d, base + 0x1Cu, flip->IsUbwc ? (ULONG)flip->MetaPhysical : 0u);
+    DpuWrite(d, base + 0x20u, 0u);
+    DpuWrite(d, base + 0x24u, flip->Pitch & 0xFFFFu);
+    DpuWrite(d, base + 0x28u, flip->IsUbwc ? (flip->MetaPitch & 0xFFFFu) : 0u);
+    DpuWrite(d, base + 0x48u, fetchCfg);
+    DpuWrite(d, base + 0x44u, ubwcStatic);
+    DpuWrite(d, base + 0x170u, 0u);
+    DpuWrite(d, base + 0x100u, 0u);
+    DpuWrite(d, base + 0x104u, 0u);
+    DpuWrite(d, base + 0x108u, srcSz);
+    DpuWrite(d, base + 0x110u, 0u);
+    DpuWrite(d, base + 0x114u, 0u);
+    DpuWrite(d, base + 0x118u, srcSz);
+    DpuWrite(d, base + 0x120u, 0u);
+    DpuWrite(d, base + 0x124u, 0u);
+    DpuWrite(d, base + 0x128u, srcSz);
+    DpuWrite(d, base + 0x30u, srcFmt);
+    DpuWrite(d, base + 0x34u, unpack);
+    DpuWrite(d, base + 0x38u, opMode);
+    if (flip->IsUbwc) {
+        DpuWrite(d, base + 0x138u, 0x80000000u);
+    }
+    if (IsFp16Format(flip->Format)) {
+        ProgramPipeFp16ToPq(d, base, TRUE, (ULONG)D3DDDI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, FALSE);
+    } else if (!d->Dp.PipeAttached) {
+        ProgramPipeFp16ToPq(d, base, FALSE, 0u, FALSE);
+    }
+
+    ULONG flushMask = DPU_DP_DMA_FLUSH_BIT | DPU_DP_CTL_FLUSH_BIT;
+    if (!d->Dp.PipeAttached) {
+        /* Stage SSPP_DMA2 (pipe_type=0, pipe_id=2 -> 0x02) on LM_2 Stage 0 opaque */
+        DpuWrite(d, DPU_DP_LM_BASE + 0x40u, 0x40000100u);
+        DpuWrite(d, DPU_DP_LM_BASE + 0x44u, 0x0000C002u);
+        DpuWrite(d, DPU_DP_LM_BASE + 0x48u, 0x03FF0000u);
+        DpuWrite(d, DPU_DP_CTL_BASE + 0x12Cu, DPU_DP_DMA_ACTIVE_BIT);
+        DpuWrite(d, DPU_DP_CTL_BASE + 0x0FCu, DPU_DP_DMA_ACTIVE_BIT);
+        flushMask |= DPU_DP_LM_FLUSH_BIT;
+        d->Dp.PipeAttached = TRUE;
+    }
+
+    KeMemoryBarrier();
+    DpuWrite(d, DPU_DP_CTL_BASE + 0x18u, flushMask);
+    InterlockedIncrement64(&d->Dp.FlipCount);
+}
+
+NTSTATUS QcdxDpuDpStart(QCDX_ADAPTER *a, const QCDX_DPU_DP_TIMING *timing) {
+    if (!a || !timing) return STATUS_INVALID_PARAMETER;
+    QCDX_DPU *d = a->Dpu;
+    if (!d || !d->Enabled || d->Stopping || !d->Registers || d->Platform.HwVersion != 0xC0000000u) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if (timing->HActive < 640u || timing->HActive > 8192u ||
+        timing->VActive < 480u || timing->VActive > 4320u ||
+        timing->HBlank <= (timing->HSyncOffset + timing->HSyncWidth) ||
+        timing->VBlank <= (timing->VSyncOffset + timing->VSyncWidth) ||
+        timing->HSyncWidth == 0u || timing->VSyncWidth == 0u) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    if (InterlockedCompareExchange(&d->Dp.Active, 0, 0) != 0) {
+        QcdxDpuDpStop(a);
+    }
+
+    /* Acquire exclusive access to DP pipeline registers */
+    for (ULONG spin = 0u; spin < 10000u; spin++) {
+        if (InterlockedCompareExchange(&d->Dp.Busy, 1, 0) == 0) break;
+        KeStallExecutionProcessor(10u);
+        if (spin == 9999u) return STATUS_DEVICE_BUSY;
+    }
+
+    ULONG w = timing->HActive;
+    ULONG h = timing->VActive;
+    ULONG hfp = timing->HSyncOffset;
+    ULONG hsw = timing->HSyncWidth;
+    ULONG hbp = timing->HBlank - hfp - hsw;
+    ULONG vfp = timing->VSyncOffset;
+    ULONG vsw = timing->VSyncWidth;
+    ULONG vbp = timing->VBlank - vfp - vsw;
+    ULONG hsyncPeriod = w + timing->HBlank;
+    ULONG vsyncPeriod = h + timing->VBlank;
+
+    /* 1. Ensure INTF_0 timing engine is stopped before reconfiguring */
+    DpuWrite(d, DPU_DP_INTF_BASE + 0x000u, 0u);
+    KeMemoryBarrier();
+
+    /* 2. Route INTF_0 <-> DP_PHY_0 in MDP_DP_PHY_INTF_SEL (0x460) */
+    ULONG curSel = DpuRead(d, DPU_DP_MDP_PHY_SEL);
+    if (!d->Dp.SavedDpPhyIntfSel && curSel != MAXULONG) {
+        d->Dp.OrigDpPhyIntfSel = curSel;
+        d->Dp.SavedDpPhyIntfSel = TRUE;
+    }
+    DpuWrite(d, DPU_DP_MDP_PHY_SEL, ((curSel != MAXULONG ? curSel : 0u) & ~0x1C7u) | 0x41u);
+
+    /* 3. Configure LM_2 (0x46000) single-mixer border-fill initially */
+    DpuWrite(d, DPU_DP_LM_BASE + 0x00u, 0u);
+    DpuWrite(d, DPU_DP_LM_BASE + 0x04u, (h << 16) | w);
+    DpuWrite(d, DPU_DP_LM_BASE + 0x14u, 0x0000C0C0u);
+    DpuWrite(d, DPU_DP_LM_BASE + 0x1Cu, 0u);
+    DpuWrite(d, DPU_DP_LM_BASE + 0x20u, 0u);
+    for (ULONG s = 0u; s < 11u; s++) {
+        ULONG off = 0x40u + s * 0x30u;
+        DpuWrite(d, DPU_DP_LM_BASE + off + 0x00u, 0u);
+        DpuWrite(d, DPU_DP_LM_BASE + off + 0x04u, 0x0000C0C0u);
+        DpuWrite(d, DPU_DP_LM_BASE + off + 0x08u, 0u);
+    }
+
+    /* 4. Configure INTF_0 (0x34000) DP video timing engine (non-widebus RGB888) */
+    ULONG displayVStart = ((vsw + vbp) * hsyncPeriod) + (hsw + hbp);
+    ULONG displayVEnd   = ((vsyncPeriod - vfp) * hsyncPeriod) - 1u - hfp;
+    ULONG hsyncStartX   = hbp + hsw;
+    ULONG hsyncEndX     = hsyncStartX + w - 1u;
+    ULONG activeHCtl    = (hsyncEndX << 16) | hsyncStartX;
+    ULONG activeVStart  = displayVStart;
+    ULONG activeVEnd    = activeVStart + (h * hsyncPeriod) - 1u;
+    ULONG polCtl        = ((timing->VSyncPositive ? 0u : 1u) << 1) |
+                          (timing->HSyncPositive ? 0u : 1u);
+    ULONG intfCfg       = (1u << 29) | (1u << 30); /* INTF_CFG_ACTIVE_H_EN | ACTIVE_V_EN */
+    ULONG intfCfg2      = (1u << 4);               /* INTF_CFG2_DATA_HCTL_EN (non-widebus) */
+
+    if ((vsw + vbp) < 24u && vfp > 1u) {
+        ULONG needLines = 24u - (vsw + vbp);
+        ULONG fetchLines = (needLines < (vfp - 1u)) ? needLines : (vfp - 1u);
+        if (fetchLines > 0u) {
+            ULONG fetchStart = (vsyncPeriod - fetchLines) * hsyncPeriod + 1u;
+            DpuWrite(d, DPU_DP_INTF_BASE + 0x170u, fetchStart);
+            intfCfg |= (1u << 31);
+        }
+    }
+
+    DpuWrite(d, DPU_DP_INTF_BASE + 0x008u, (hsyncPeriod << 16) | hsw);
+    DpuWrite(d, DPU_DP_INTF_BASE + 0x00Cu, vsyncPeriod * hsyncPeriod);
+    DpuWrite(d, DPU_DP_INTF_BASE + 0x014u, vsw * hsyncPeriod);
+    DpuWrite(d, DPU_DP_INTF_BASE + 0x03Cu, activeHCtl);
+    DpuWrite(d, DPU_DP_INTF_BASE + 0x01Cu, displayVStart);
+    DpuWrite(d, DPU_DP_INTF_BASE + 0x024u, displayVEnd);
+    DpuWrite(d, DPU_DP_INTF_BASE + 0x040u, activeHCtl);
+    DpuWrite(d, DPU_DP_INTF_BASE + 0x02Cu, activeVStart);
+    DpuWrite(d, DPU_DP_INTF_BASE + 0x034u, activeVEnd);
+    DpuWrite(d, DPU_DP_INTF_BASE + 0x044u, 0u);
+    DpuWrite(d, DPU_DP_INTF_BASE + 0x048u, 0u);
+    DpuWrite(d, DPU_DP_INTF_BASE + 0x04Cu, 0u);
+    DpuWrite(d, DPU_DP_INTF_BASE + 0x050u, polCtl);
+    DpuWrite(d, DPU_DP_INTF_BASE + 0x0A8u, 0x3u);        /* INTF_FRAME_LINE_COUNT_EN */
+    DpuWrite(d, DPU_DP_INTF_BASE + 0x004u, intfCfg);
+    DpuWrite(d, DPU_DP_INTF_BASE + 0x090u, 0x0000213Fu); /* 8bpc RGB888 */
+    DpuWrite(d, DPU_DP_INTF_BASE + 0x060u, intfCfg2);
+    DpuWrite(d, DPU_DP_INTF_BASE + 0x064u, activeHCtl);  /* INTF_DISPLAY_DATA_HCTL */
+    DpuWrite(d, DPU_DP_INTF_BASE + 0x068u, 0u);          /* INTF_ACTIVE_DATA_HCTL */
+
+    /* 5. Bind PINGPONG_2 -> INTF_0 */
+    ULONG mux = DpuRead(d, DPU_DP_INTF_BASE + 0x25Cu);
+    DpuWrite(d, DPU_DP_INTF_BASE + 0x25Cu, ((mux != MAXULONG ? mux : 0u) & ~0xFu) | DPU_DP_PP_INDEX);
+
+    /* 6. Configure CTL_1 (0x16000) for video mode, flush, start, then enable INTF_0 timing engine */
+    DpuWrite(d, DPU_DP_CTL_BASE + 0x014u, 0xF0000000u); /* CTL_TOP: group_id=0xF, video mode */
+    DpuWrite(d, DPU_DP_CTL_BASE + 0x0E4u, 0u);          /* MERGE_3D_ACTIVE */
+    DpuWrite(d, DPU_DP_CTL_BASE + 0x0E8u, 0u);          /* DSC_ACTIVE */
+    DpuWrite(d, DPU_DP_CTL_BASE + 0x0ECu, 0u);          /* WB_ACTIVE */
+    DpuWrite(d, DPU_DP_CTL_BASE + 0x0F0u, 0u);          /* CWB_ACTIVE */
+    DpuWrite(d, DPU_DP_CTL_BASE + 0x0F4u, DPU_DP_INTF0_BIT);
+    DpuWrite(d, DPU_DP_CTL_BASE + 0x0F8u, 0u);          /* CDM_ACTIVE */
+    DpuWrite(d, DPU_DP_CTL_BASE + 0x130u, DPU_DP_LM_ACTIVE_BIT);
+    DpuWrite(d, DPU_DP_CTL_BASE + 0x12Cu, 0u);
+    DpuWrite(d, DPU_DP_CTL_BASE + 0x0FCu, 0u);
+    DpuWrite(d, DPU_DP_CTL_BASE + 0x110u, DPU_DP_INTF0_BIT); /* CTL_INTF_FLUSH */
+    KeMemoryBarrier();
+    DpuWrite(d, DPU_DP_CTL_BASE + 0x018u, DPU_DP_LM_FLUSH_BIT | DPU_DP_INTF_FLUSH_BIT | DPU_DP_CTL_FLUSH_BIT);
+    KeMemoryBarrier();
+    DpuWrite(d, DPU_DP_CTL_BASE + 0x01Cu, 1u);          /* CTL_START */
+    KeMemoryBarrier();
+    DpuWrite(d, 0x018u, (1u << 24));                    /* Clear stale INTF_0 underrun bit */
+    DpuWrite(d, DPU_DP_INTF_BASE + 0x000u, 1u);         /* INTF_TIMING_ENGINE_EN */
+    KeMemoryBarrier();
+
+    d->Dp.Width = w;
+    d->Dp.Height = h;
+    d->Dp.PipeAttached = FALSE;
+    d->Dp.UnderrunCount = 0u;
+    InterlockedExchange(&d->Dp.Active, 1);
+    InterlockedExchange(&d->Dp.Busy, 0);
+
+    QcdxTraceRecord(a, 0xDFu, (w << 16) | (h & 0xFFFFu),
+                    DpuRead(d, DPU_DP_INTF_BASE + 0x26Cu),
+                    DpuRead(d, DPU_DP_INTF_BASE + 0x0ACu),
+                    STATUS_SUCCESS);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS QcdxDpuDpFlip(QCDX_ADAPTER *a, const QCDX_DPU_DP_FLIP *flip) {
+    if (!a || !flip) return STATUS_INVALID_PARAMETER;
+    QCDX_DPU *d = a->Dpu;
+    if (!d || !d->Enabled || d->Stopping || !d->Registers ||
+        InterlockedCompareExchange(&d->Dp.Active, 0, 0) == 0) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if (!flip->Physical || flip->Physical > MAXULONG || !flip->Pitch || flip->Pitch > 0xFFFFu) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (flip->IsUbwc && (!a->EnableDpuUbwc || !flip->MetaPhysical || flip->MetaPhysical > MAXULONG ||
+                         !flip->MetaPitch || flip->MetaPitch > 0xFFFFu)) {
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    if (InterlockedCompareExchange(&d->Dp.Busy, 1, 0) == 0) {
+        if (InterlockedCompareExchange(&d->Dp.Active, 0, 0) != 0) {
+            DpCommitPipeRegisters(d, flip);
+            InterlockedExchange64(&d->Dp.AppliedSeq, ReadAcquire64(&d->Dp.PendingSeq));
+        }
+        InterlockedExchange(&d->Dp.Busy, 0);
+        return STATUS_SUCCESS;
+    }
+
+    /* Rare contention: publish lock-free for QcdxDpuWork to drain */
+    InterlockedIncrement64(&d->Dp.PendingSeq);
+    d->Dp.PendingFlip = *flip;
+    KeMemoryBarrier();
+    InterlockedIncrement64(&d->Dp.PendingSeq);
+    QcdxWakeDisplay(a);
+    return STATUS_SUCCESS;
+}
+
+VOID QcdxDpuDpStop(QCDX_ADAPTER *a) {
+    if (!a) return;
+    QCDX_DPU *d = a->Dpu;
+    if (!d || !d->Registers) return;
+
+    LONG wasActive = InterlockedExchange(&d->Dp.Active, 0);
+    if (!wasActive && !d->Dp.PipeAttached && !d->Dp.SavedDpPhyIntfSel) {
+        return;
+    }
+
+    for (ULONG spin = 0u; spin < 10000u; spin++) {
+        if (InterlockedCompareExchange(&d->Dp.Busy, 1, 0) == 0) break;
+        KeStallExecutionProcessor(10u);
+    }
+
+    DpuWrite(d, DPU_DP_INTF_BASE + 0x000u, 0u); /* Disable INTF_0 timing engine */
+    KeMemoryBarrier();
+    if (wasActive && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        LARGE_INTEGER waitFrame;
+        waitFrame.QuadPart = -200000LL; /* 20 ms (~1.2 frames @ 60Hz) for clean timing disable latch */
+        KeDelayExecutionThread(KernelMode, FALSE, &waitFrame);
+    }
+
+    DpuWrite(d, DPU_DP_LM_BASE + 0x40u, 0u);
+    DpuWrite(d, DPU_DP_LM_BASE + 0x44u, 0x0000C0C0u);
+    DpuWrite(d, DPU_DP_LM_BASE + 0x48u, 0u);
+    DpuWrite(d, DPU_DP_CTL_BASE + 0x12Cu, 0u);
+    DpuWrite(d, DPU_DP_CTL_BASE + 0x0FCu, 0u);
+    DpuWrite(d, DPU_DP_CTL_BASE + 0x130u, 0u);
+    DpuWrite(d, DPU_DP_CTL_BASE + 0x0F4u, 0u);
+    DpuWrite(d, DPU_DP_CTL_BASE + 0x110u, DPU_DP_INTF0_BIT);
+    DpuWrite(d, DPU_DP_CTL_BASE + 0x018u,
+             DPU_DP_DMA_FLUSH_BIT | DPU_DP_LM_FLUSH_BIT | DPU_DP_INTF_FLUSH_BIT | DPU_DP_CTL_FLUSH_BIT);
+    ULONG mux = DpuRead(d, DPU_DP_INTF_BASE + 0x25Cu);
+    if (mux != MAXULONG) {
+        DpuWrite(d, DPU_DP_INTF_BASE + 0x25Cu, (mux & ~0xFu) | 0xFu);
+    }
+    if (d->Dp.SavedDpPhyIntfSel) {
+        DpuWrite(d, DPU_DP_MDP_PHY_SEL, d->Dp.OrigDpPhyIntfSel);
+        d->Dp.SavedDpPhyIntfSel = FALSE;
+    }
+    KeMemoryBarrier();
+
+    d->Dp.PipeAttached = FALSE;
+    d->Dp.Width = 0u;
+    d->Dp.Height = 0u;
+    InterlockedExchange(&d->Dp.Busy, 0);
+}
+
+BOOLEAN QcdxDpuDpActive(QCDX_ADAPTER *a) {
+    if (!a || !a->Dpu) return FALSE;
+    QCDX_DPU *d = a->Dpu;
+    return (d->Enabled && !d->Stopping && InterlockedCompareExchange(&d->Dp.Active, 0, 0) != 0) ? TRUE : FALSE;
+}
+
+VOID QcdxDpuDpQueryStatus(QCDX_ADAPTER *a, QCDX_DPU_DP_STATUS *out) {
+    if (!out) return;
+    RtlZeroMemory(out, sizeof(*out));
+    if (!a || !a->Dpu) return;
+    QCDX_DPU *d = a->Dpu;
+    if (!d->Enabled || d->Stopping || !d->Registers) return;
+    out->Active = (InterlockedCompareExchange(&d->Dp.Active, 0, 0) != 0) ? TRUE : FALSE;
+    out->PipeAttached = d->Dp.PipeAttached;
+    out->FlipCount = (ULONGLONG)InterlockedCompareExchange64(&d->Dp.FlipCount, 0, 0);
+    if (out->Active) {
+        out->FrameCount = DpuRead(d, DPU_DP_INTF_BASE + 0x0ACu);
+        out->LineCount  = DpuRead(d, DPU_DP_INTF_BASE + 0x0B0u);
+        out->IntfStatus = DpuRead(d, DPU_DP_INTF_BASE + 0x26Cu);
+        if (DpuRead(d, 0x014u) & (1u << 24)) {
+            d->Dp.UnderrunCount++;
+            DpuWrite(d, 0x018u, (1u << 24));
+        }
+        out->UnderrunCount = d->Dp.UnderrunCount;
+    }
 }

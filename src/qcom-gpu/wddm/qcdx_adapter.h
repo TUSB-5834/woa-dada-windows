@@ -369,6 +369,45 @@ typedef struct {
     ULONGLONG PresentId;
 } QCDX_MPO_LAYER_STATE;
 
+typedef struct {
+    ULONG HActive;
+    ULONG VActive;
+    ULONG HBlank;
+    ULONG HSyncOffset;
+    ULONG HSyncWidth;
+    ULONG VBlank;
+    ULONG VSyncOffset;
+    ULONG VSyncWidth;
+    ULONG HSyncPositive;
+    ULONG VSyncPositive;
+    ULONG PixelClockKhz;
+    ULONG RefreshHz;
+} QCDX_DPU_DP_TIMING;
+
+typedef struct {
+    ULONGLONG Physical;
+    ULONGLONG MetaPhysical;
+    ULONG Pitch;
+    ULONG MetaPitch;
+    ULONG Format;
+    ULONG Width;
+    ULONG Height;
+    ULONG SurfaceWidth;
+    ULONG SurfaceHeight;
+    BOOLEAN IsTiled;
+    BOOLEAN IsUbwc;
+} QCDX_DPU_DP_FLIP;
+
+typedef struct {
+    BOOLEAN Active;
+    BOOLEAN PipeAttached;
+    ULONG FrameCount;
+    ULONG LineCount;
+    ULONG IntfStatus;
+    ULONG UnderrunCount;
+    ULONGLONG FlipCount;
+} QCDX_DPU_DP_STATUS;
+
 struct QCDX_ADAPTER {
     GPU Hardware;
     PHYSICAL_ADDRESS GpuRegisters;
@@ -476,12 +515,24 @@ struct QCDX_ADAPTER {
     ULONG HdrMaxCllNits;
     ULONG HdrMaxFallNits;
 
-    /* Target 1 / Source 1: Native KMD virtual external DisplayPort (stepping stone for USB-C DP) */
+    /* Target 1 / Source 1: Native KMD external DisplayPort (physical USB-C DP + virtual fallback) */
     struct {
         BOOLEAN Connected;
         BOOLEAN Active;
         BOOLEAN Visible;
         BOOLEAN HdrActive;
+        BOOLEAN PhysDpMode;
+        BOOLEAN PhysDpActive;
+        BOOLEAN PhysDpAutoProbed;
+        BOOLEAN PhysEdidValid;
+        ULONG PhysEdidLen;
+        UCHAR PhysEdid[256];
+        QCDX_DPU_DP_TIMING PhysTiming;
+        ULONG PhysLinkRateMbps;
+        ULONG PhysActiveLanes;
+        ULONG PhysCcOrient;
+        ULONG PhysMlReady;
+        ULONG PhysIntr2;
         ULONG Width;
         ULONG Height;
         ULONG Stride;
@@ -891,6 +942,11 @@ VOID QcdxDpuDisableColor(QCDX_ADAPTER *adapter, BOOLEAN enableDither);
 ULONG QcdxDpuGetDscBpc(QCDX_ADAPTER *adapter);
 BOOLEAN QcdxDpuColorActive(QCDX_ADAPTER *adapter);
 VOID QcdxDpuFillInfo(QCDX_ADAPTER *adapter, qct_escape_dada_dpu_info_t *out);
+NTSTATUS QcdxDpuDpStart(QCDX_ADAPTER *adapter, const QCDX_DPU_DP_TIMING *timing);
+NTSTATUS QcdxDpuDpFlip(QCDX_ADAPTER *adapter, const QCDX_DPU_DP_FLIP *flip);
+VOID QcdxDpuDpStop(QCDX_ADAPTER *adapter);
+BOOLEAN QcdxDpuDpActive(QCDX_ADAPTER *adapter);
+VOID QcdxDpuDpQueryStatus(QCDX_ADAPTER *adapter, QCDX_DPU_DP_STATUS *out);
 
 /* dada-display/command.c & te.c */
 NTSTATUS DadaPanelPower(BOOLEAN on);

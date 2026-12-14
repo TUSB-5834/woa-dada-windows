@@ -1057,7 +1057,7 @@ NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION 
             info->PreferredSegment.SegmentId0 = 2;
             info->SupportedReadSegmentSet = 2;
             info->SupportedWriteSegmentSet = 2;
-        } else if (isVirtPrimary) {
+        } else if (isVirtPrimary && !a->VirtDisplay.PhysDpMode) {
             allocation->SegmentId = 2u;
             info->PreferredSegment.Value = 0;
             info->PreferredSegment.SegmentId0 = 2;
