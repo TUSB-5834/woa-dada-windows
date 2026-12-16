@@ -5,6 +5,9 @@
 #define S7_REO_PUSH_REASON_MASK 0x6u
 #define S7_REO_PUSH_REASON_SHIFT 1u
 #define S7_REO_PUSH_ROUTING 1u
+#define S7_RX_ENCRYPT_TKIP_MIC 4u
+#define S7_RX_ENCRYPT_CCMP_128 6u
+#define S7_RX_MSDU_TKIP_MIC_ERROR (1u<<28)
 
 /* Base128 plus three ext128 descriptors covers a 256-frame RX BA window. */
 #define S7_RX_BA_MAX 256u

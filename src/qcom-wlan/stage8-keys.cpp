@@ -7,6 +7,25 @@ extern "C" {
 #include "stage7-util.h"
 #include "security-policy.h"
 }
+extern "C" VOID WcnStage8TkipMicFailure(PWCN_DEVICE d,PWCN_JOIN j,ULONG keyId)
+{
+    auto s=S8Station(d,j);
+    if(!s||!s->LinkUp||!s->AssocIndicated)return;
+    WDI_INDICATION_TKIP_MIC_FAILURE_PARAMETERS params;
+    params.FailureInfo.DefaultKeyFailure=TRUE;
+    params.FailureInfo.KeyIndex=keyId;
+    RtlCopyMemory(params.FailureInfo.PeerMacAddress.Address,j->Ap.Bssid,6);
+    UCHAR *out=nullptr;
+    ULONG bytes=0;
+    if(GenerateWdiIndicationTkipMicFailureFromIhv(&params,0,&s->Tlv,&bytes,&out)!=NDIS_STATUS_SUCCESS){
+        WcnStage7Fail(j);
+        return;
+    }
+    NTSTATUS status=S8Indicate(s,&s->ConnectHeader,WDI_INDICATION_TKIP_MIC_FAILURE,STATUS_SUCCESS,out,bytes,true);
+    FreeGenerated(out);
+    if(!NT_SUCCESS(status))WcnStage7Fail(j);
+}
+
 template<bool Delete,class T>static NTSTATUS Kparse(S8 *S,const T &List)
 {
     if(!List.ElementCount||List.ElementCount>ARRAYSIZE(S->Keys)||(!Delete&&(S->Provisioning||S->J->Ap.Auth==WCN_AUTH_OPEN)))return STATUS_NOT_SUPPORTED;
@@ -18,13 +37,21 @@ template<bool Delete,class T>static NTSTATUS Kparse(S8 *S,const T &List)
            (!Delete&&Dir!=WDI_CIPHER_KEY_DIRECTION_BOTH&&Dir!=WDI_CIPHER_KEY_DIRECTION_INBOUND)||(Pair&&(Index||(!Delete&&Dir!=WDI_CIPHER_KEY_DIRECTION_BOTH)))||
            (Mgmt?(Index<4||Index>5||!S->J->Ap.Pmf):Index>3))return STATUS_NOT_SUPPORTED;
         if(Pair&&(!K->Optional.PeerMacAddress_IsPresent||!Jeq(K->PeerMacAddress.Address,S->J->Ap.Bssid,6)))return STATUS_INVALID_PARAMETER;
-        if(K->CipherKeyTypeInfo.CipherAlgorithm!=(Mgmt?WDI_CIPHER_ALGO_BIP:WDI_CIPHER_ALGO_CCMP))return STATUS_NOT_SUPPORTED;
+        bool tkip=Type==WDI_CIPHER_KEY_TYPE_GROUP_KEY&&S->J->Ap.GroupTkip;
+        WDI_CIPHER_ALGORITHM expected=Mgmt?WDI_CIPHER_ALGO_BIP:tkip?WDI_CIPHER_ALGO_TKIP:WDI_CIPHER_ALGO_CCMP;
+        if(K->CipherKeyTypeInfo.CipherAlgorithm!=expected)return STATUS_NOT_SUPPORTED;
         for(ULONG P=0;P<I;P++)if(S->Keys[P].Management==(BOOLEAN)Mgmt&&S->Keys[P].Group==(BOOLEAN)!Pair&&S->Keys[P].Index==Index)return STATUS_INVALID_PARAMETER;
-        To->Management=Mgmt;To->Group=!Pair;To->Index=(UCHAR)Index;
+        To->Management=Mgmt;To->Group=!Pair;To->Index=(UCHAR)Index;To->Tkip=tkip;
         if constexpr(!Delete){
-            auto &Bytes=Mgmt?K->BIPKey:K->CCMPKey;
-            if(!(Mgmt?K->Optional.BIPKey_IsPresent:K->Optional.CCMPKey_IsPresent)||Bytes.ElementCount!=16)return STATUS_NOT_SUPPORTED;
-            RtlCopyMemory(To->Bytes,Bytes.pElements,16);
+            if(tkip){
+                const auto &info=K->TKIPInfo;
+                if(!K->Optional.TKIPInfo_IsPresent||!WcnPackTkipGroupKey(To->Bytes,info.TKIPKey.pElements,
+                    info.TKIPKey.ElementCount,info.TKIPMIC.pElements,info.TKIPMIC.ElementCount))return STATUS_NOT_SUPPORTED;
+            }else{
+                auto &Bytes=Mgmt?K->BIPKey:K->CCMPKey;
+                if(!(Mgmt?K->Optional.BIPKey_IsPresent:K->Optional.CCMPKey_IsPresent)||Bytes.ElementCount!=16)return STATUS_NOT_SUPPORTED;
+                RtlCopyMemory(To->Bytes,Bytes.pElements,16);
+            }
             if(K->Optional.ReceiveSequenceCount_IsPresent)RtlCopyMemory(To->Rsc,K->ReceiveSequenceCount.ReceiveSequenceCount,6);
         }
     }
@@ -41,6 +68,10 @@ NTSTATUS S8ParseKeys(S8 *S,WIFIREQUEST R,const UCHAR *P,ULONG N,bool Delete)
     else{WDI_SET_ADD_CIPHER_KEYS_PARAMETERS K;auto Ns=ParseWdiSetAddCipherKeysToIhv(N,P,&S->Tlv,&K);
         St=Ns==NDIS_STATUS_SUCCESS?Kparse<false>(S,K.SetCipherKey):STATUS_INVALID_PARAMETER;CleanupParsedWdiSetAddCipherKeys(&K);}
     if(!NT_SUCCESS(St)){RtlSecureZeroMemory(S->Keys,sizeof(S->Keys));return St;}
+#ifdef DADA_WLAN
+    if(!Delete&&S->D->Stage8==S)for(ULONG i=0;i<S->KeyCount;i++)
+        if(S->Keys[i].Tkip)InterlockedIncrement(&S->D->DadaTkipKeysParsed);
+#endif
     S->KeyRequest=R;S->KeyAt=WcnNowMs();return STATUS_PENDING;
 }
 void S8KeysService(S8 *S)
@@ -53,9 +84,9 @@ void S8KeysService(S8 *S)
             if(K->Management){
                 if(S->KeyDelete){J->Igtk[K->Index-4].Valid=FALSE;if(J->Ap.Pmf&&!J->Igtk[0].Valid&&!J->Igtk[1].Valid)J->Authorized=FALSE;}
                 else St=WcnPmfInstall(S->D,J,K->Index,K->Bytes,K->Rsc);
-            }else St=S->KeyDelete?WcnStage8DeleteKey(S->D,J,K->Group,K->Index):WcnStage8Key(S->D,J,K->Group,K->Index,K->Bytes,K->Rsc);
+            }else St=S->KeyDelete?WcnStage8DeleteKey(S->D,J,K->Group,K->Index):WcnStage8Key(S->D,J,K->Group,K->Index,K->Bytes,K->Tkip?WCN_TKIP_KEY_BYTES:WCN_TEMPORAL_KEY_BYTES,K->Rsc);
             if(St==STATUS_DEVICE_BUSY)break;
-            if(St==STATUS_PENDING){K->Sent=TRUE;RtlSecureZeroMemory(K->Bytes,16);return;}
+            if(St==STATUS_PENDING){K->Sent=TRUE;RtlSecureZeroMemory(K->Bytes,sizeof(K->Bytes));return;}
             if(!NT_SUCCESS(St))break;
         }
         RtlSecureZeroMemory(K,sizeof(*K));S->KeyAt=WcnNowMs();

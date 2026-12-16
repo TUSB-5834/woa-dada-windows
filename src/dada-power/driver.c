@@ -32,6 +32,7 @@ typedef struct {
     WDFWAITLOCK McaIoLock;
     KSPIN_LOCK StatusLock;
     KEVENT WakeEvent;
+    KEVENT StopEvent;
     KEVENT McaDoneEvent;
     volatile LONG McaPending;
     DADA_POWER_MCA_REQ McaReq;
@@ -475,7 +476,8 @@ static VOID worker_tick(DP_CONTEXT *c, ULONG tick_no) {
 
     DADA_AUDIO_GPR_STATUS_REP gst;
     BOOLEAN ready = DpPmicQueryReady(&c->Pmic, &gst);
-    s.PmicOpen = (c->Pmic.SensorsHandle != NULL) ? 1u : 0u;
+    if (InterlockedCompareExchange(&c->Stopping, 0, 0) != 0) return;
+    s.PmicOpen = DpPmicIsSensorsOpen(&c->Pmic) ? 1u : 0u;
     s.PmicAcked = gst.ChannelAcked;
     s.PmicRcid = gst.Rcid;
     s.PmicRemoteFree = gst.RemoteFreeIntents;
@@ -540,6 +542,7 @@ static VOID worker_tick(DP_CONTEXT *c, ULONG tick_no) {
             }
         }
 
+        if (InterlockedCompareExchange(&c->Stopping, 0, 0) != 0) return;
         dp_i32 raw_uv = 0, raw_ua = 0;
         (void)DpPmicMcaReadI32(&c->Pmic, DP_PROP_USB_ONLINE, &s.UsbOnline, on_pmic_notify, c);
         (void)DpPmicMcaReadI32(&c->Pmic, DP_PROP_USB_REAL_TYPE, &s.UsbRealType, on_pmic_notify, c);
@@ -699,6 +702,7 @@ static VOID worker_tick(DP_CONTEXT *c, ULONG tick_no) {
     DpHwPollHotplug(&c->DpHw, &c->I2c3, dp_hpd_attached);
     WdfWaitLockRelease(c->Lock);
 
+    if (InterlockedCompareExchange(&c->Stopping, 0, 0) != 0) return;
     /* Battery gauge */
     DB_SAMPLE bs;
     if (DpReadBatterySnapshot(&c->Pmic, &bs)) {
@@ -910,25 +914,30 @@ static VOID DpWorkerThread(PVOID ctx) {
         ULONG period_ms = (c->FastChg.State == DP_FC_PPS_CP_ACTIVE || c->FastChg.State == DP_FC_PPS_PREPARE) ? 500u : 1000u;
         LARGE_INTEGER timeout;
         timeout.QuadPart = -(LONGLONG)period_ms * 10000LL;
-        if (c->Pmic.SensorsHandle) {
+        if (DpPmicIsSensorsOpen(&c->Pmic)) {
             if (InterlockedCompareExchange(&c->McaPending, 0, 0) != 0) continue;
             DpPmicDrainAsync(&c->Pmic, 50u, on_pmic_notify, c);
+            if (InterlockedCompareExchange(&c->Stopping, 0, 0) != 0) break;
             if (c->DirtyFromNotify || InterlockedCompareExchange(&c->McaPending, 0, 0) != 0) continue;
             timeout.QuadPart = -(LONGLONG)(period_ms > 50u ? period_ms - 50u : 50u) * 10000LL;
         }
         (void)KeWaitForSingleObject(&c->WakeEvent, Executive, KernelMode, FALSE, &timeout);
         KeClearEvent(&c->WakeEvent);
     }
-    /* Mandatory safe shutdown: disable SC8585 CP switching & return PD to 5V before exit */
-    if (c->Sc8585Present) {
+    if (InterlockedExchange(&c->McaPending, 0) != 0) {
+        RtlZeroMemory(&c->McaRep, sizeof(c->McaRep));
+        c->McaRep.PropId = c->McaReq.PropId;
+        c->McaRep.RemoteRc = 0xDEAD0002u;
+        KeSetEvent(&c->McaDoneEvent, IO_NO_INCREMENT, FALSE);
+    }
+    /* Mandatory safe shutdown: disable SC8585 CP switching over local I2C5 before exit.
+     * Never issue blocking GLINK IOCTLs to DadaSensorsRpc here, as DadaSensors may already
+     * be in D3 during system sleep/shutdown (causing BugCheck 0x9F). */
+    if (c->Sc8585Present && c->FastChg.State != DP_FC_IDLE) {
         WdfWaitLockAcquire(c->Lock, NULL);
         (void)DpSc8585EnableCharge(&c->I2c5, FALSE);
         WdfWaitLockRelease(c->Lock);
     }
-    if (c->Pmic.SensorsHandle && c->FastChg.State != DP_FC_IDLE && c->PdPropsDetected) {
-        (void)DpPmicMcaWriteI32(&c->Pmic, get_pd_map(c)->FixedPdVolt, 5000, NULL, NULL);
-    }
-    DpPmicClose(&c->Pmic);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
@@ -1263,7 +1272,7 @@ static NTSTATUS EvtD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE prev) {
     c->Dwc3    = map_io(DWC3_BASE_PHYS, DWC3_MAP_SIZE, TRUE);
     c->SpmiOk  = NT_SUCCESS(DpSpmiInit(&c->Spmi));
 
-    DpPmicInit(&c->Pmic);
+    DpPmicReset(&c->Pmic);
     (void)DpTypecInit(&c->Typec, &c->Spmi, c->SpmiOk);
     (void)DpHwInit(&c->DpHw);
     DpBuckInitState(&c->BuckState);
@@ -1277,6 +1286,7 @@ static NTSTATUS EvtD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE prev) {
     c->WlsFodApplied = FALSE;
     c->WlsAppliedIclMa = 0;
     InterlockedExchange(&c->Stopping, 0);
+    KeClearEvent(&c->StopEvent);
     KeClearEvent(&c->WakeEvent);
 
     HANDLE th = NULL;
@@ -1295,12 +1305,15 @@ static NTSTATUS EvtD0Exit(WDFDEVICE device, WDF_POWER_DEVICE_STATE target) {
     DP_CONTEXT *c = DpContext(device);
 
     InterlockedExchange(&c->Stopping, 1);
+    KeSetEvent(&c->StopEvent, IO_NO_INCREMENT, FALSE);
     KeSetEvent(&c->WakeEvent, IO_NO_INCREMENT, FALSE);
+    DpPmicCancelAll(&c->Pmic);
     if (c->WorkerThread) {
         (void)KeWaitForSingleObject(c->WorkerThread, Executive, KernelMode, FALSE, NULL);
         ObDereferenceObject(c->WorkerThread);
         c->WorkerThread = NULL;
     }
+    DpPmicClose(&c->Pmic);
 
     DpHwDisable(&c->DpHw, &c->I2c3);
     DpHwUninit(&c->DpHw);
@@ -1355,11 +1368,15 @@ static NTSTATUS EvtDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init) {
     DP_CONTEXT *c = DpContext(device);
     KeInitializeSpinLock(&c->StatusLock);
     KeInitializeEvent(&c->WakeEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&c->StopEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&c->McaDoneEvent, NotificationEvent, FALSE);
     c->AutoBuckEnabled = 1;
     c->ManualSuspend   = 0;
     c->FastChgEnabled  = 1;
     c->WlsEnabled      = 1;
+
+    st = DpPmicCreate(&c->Pmic, device, &c->Stopping, &c->StopEvent);
+    if (!NT_SUCCESS(st)) return st;
 
     st = WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &c->Lock);
     if (!NT_SUCCESS(st)) return st;

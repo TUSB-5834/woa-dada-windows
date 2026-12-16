@@ -166,7 +166,7 @@ Bad:D->Runtime.RuntimeErrors++;WcnStage7FailAll(D);
 
 /* NULL queue means REO could not perform reordering/PN validation. Do not
  * treat it as generic success: only the observed REO/NULL/MSDU class is
- * eligible, then hardware CCMP integrity plus our per-key/TID replay check
+ * eligible, then hardware cipher integrity plus our per-key/TID replay check
  * is mandatory. The same replay table is shared with normal REO delivery. */
 static ULONG DrxReplay(PWCN_DEVICE D,PWCN_JOIN J,const UCHAR *Buffer,const ULONG *B,BOOLEAN Error,ULONG Fc,const UCHAR *F)
 {
@@ -174,7 +174,7 @@ static ULONG DrxReplay(PWCN_DEVICE D,PWCN_JOIN J,const UCHAR *Buffer,const ULONG
     ULONG Mpdu=Error?B[3]:B[2],Meta=Error?B[4]:B[3],Group=Buffer[204]&1,Tid=(Fc&0x80)?((I2>>15)&15):16,Mask,Msdu=Error?B[5]:B[4];
     ULONG64 Pn=(ULONG64)Jle32(Buffer+160)|((ULONG64)(Jle32(Buffer+164)&65535)<<32),Last;
     if((!J->Authorized&&(Group||Jbe16(F+12)!=0x888e))||!J->PairwiseInstalled||!J->PeerMapped||J->KeyHold)return 14;
-    if((Valid&0x4020du)!=0x4020du||!(Mpdu&(1u<<12))||((I2>>2)&15)!=6)return 15;
+    if((Valid&0x4020du)!=0x4020du||!(Mpdu&(1u<<12)))return 15;
     if((Fc&0x80)&&!(Valid&(1u<<7)))return 15;
     if(D->Ce.PeerMetadataVersion>1)return 15;
     Mask=D->Ce.PeerMetadataVersion==1?0x3fff:0xffff;
@@ -182,12 +182,36 @@ static ULONG DrxReplay(PWCN_DEVICE D,PWCN_JOIN J,const UCHAR *Buffer,const ULONG
     if(!Group&&!Jeq(Buffer+204,J->Mac,6))return 15;
     ULONG Slot=Group?Key+1u:0;
     if(Key>3||(!Group&&Key)||!J->Cipher[Slot].Installed||J->KeyUpdate.Slot==Slot+1)return 15;
+    ULONG encryption=(I2>>2)&15;
+    if(J->Cipher[Slot].Tkip){
+        if(!Group||!J->Ap.GroupTkip||encryption!=S7_RX_ENCRYPT_TKIP_MIC||(Msdu&3)!=3||(Valid&0x3c00))return 15;
+    }else if(encryption!=S7_RX_ENCRYPT_CCMP_128)return 15;
     Last=J->RxPnValid[Slot][Tid]?J->RxPn[Slot][Tid]:J->Cipher[Slot].Floor;
     if(!WcnRxPnAccept(Pn,&Last,&J->RxPnValid[Slot][Tid],Msdu,!Error&&!Group&&(Fc&0x80)))return 16;
     J->RxPn[Slot][Tid]=Last;
+#ifdef DADA_WLAN
+    if(J==&D->Join&&J->Cipher[Slot].Tkip)InterlockedIncrement(&D->DadaTkipRx);
+#endif
     return 0;
 }
 ULONG WcnStage7RxReplay(PWCN_DEVICE D,PWCN_JOIN J,const UCHAR *Buffer,const ULONG *Desc,BOOLEAN Error,ULONG Fc,const UCHAR *F){return DrxReplay(D,J,Buffer,Desc,Error,Fc,F);}
+/* The error ring can lack REO metadata. QCC2072 also carries the peer
+ * metadata in MPDU_START, immediately after info4 (offset 176). */
+static VOID DtkipMicFailure(PWCN_DEVICE D,const UCHAR *buffer,ULONG valid,ULONG fc)
+{
+    ULONG meta=Jle32(buffer+180),keyId=Jle32(buffer+192)&255;
+    PWCN_JOIN j=WcnStation(D,(meta>>16)&255);
+    if(!j||!j->Authorized||!j->PeerMapped||!j->Ap.GroupTkip||j->KeyHold||j->Resetting||j->Failed)return;
+    if(D->Ce.PeerMetadataVersion>1||(meta&(D->Ce.PeerMetadataVersion?0x3fffu:0xffffu))!=j->PeerId)return;
+    if((valid&0x4020du)!=0x4020du||(fc&0x430cu)!=0x4208u||!(buffer[204]&1)||!Jeq(buffer+210,j->Ap.Bssid,6))return;
+    if(((Jle32(buffer+148)>>2)&15)!=S7_RX_ENCRYPT_TKIP_MIC||keyId>3)return;
+    ULONG slot=keyId+1;
+    if(!j->Cipher[slot].Installed||!j->Cipher[slot].Tkip||j->KeyUpdate.Slot==slot+1)return;
+#ifdef DADA_WLAN
+    if(j==&D->Join)InterlockedIncrement(&D->DadaTkipMicFailures);
+#endif
+    WcnStage8TkipMicFailure(D,j,keyId);
+}
 static VOID DrxDone(PWCN_DEVICE D,const ULONG *B,BOOLEAN Error)
 {
     PWCN_JOIN J=&D->Join;ULONG Cookie,Index,Length,Pad,Info13,Info14,Decap,Head,Route,Drop=0,Fc,Valid,Decrypt,Type=0,Mpdu,Msdu,Rbm;BOOLEAN NullQueue=FALSE;ULONG64 Pa;UCHAR *Buffer;
@@ -205,6 +229,8 @@ static VOID DrxDone(PWCN_DEVICE D,const ULONG *B,BOOLEAN Error)
     Rbm=Error?((B[2]&(1u<<16))?((B[2]>>9)&15):((B[1]>>8)&15)):0;
     if(Error)NullQueue=(B[2]&7)==2&&((B[2]>>6)&7)==0&&!(B[2]&0x80000000u)&&
         ((B[2]>>24)&3)==0&&((B[2]>>26)&31)==0&&Rbm==8;
+    if((Info13&S7_RX_MSDU_TKIP_MIC_ERROR)&&(Info14&(1u<<31))&&!(Info13&((1u<<31)|(1u<<27))))
+        DtkipMicFailure(D,Buffer,Valid,Fc);
     if(Error&&!NullQueue)Drop=1;
     else if(!Error&&((B[7]&1)||Route!=S7_REO_PUSH_ROUTING))Drop=2;
     else if((Mpdu&((1u<<8)|(1u<<13)|(1u<<14)))||(Fc&(1u<<10)))Drop=3;
