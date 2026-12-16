@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=Display
 ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=12/16/2026,32.0.8750.235
+DriverVer=12/16/2026,32.0.8750.237
 CatalogFile=qcdxkm8750.cat
 PnpLockdown=1
 
@@ -115,6 +115,8 @@ HKR,Parameters,SkipPtCacheFlush,0x00010003,1
 HKR,Parameters,Enable48BitGpuVa,0x00010003,1
 ; EnableFastDpuFlip: 1=on-demand CTL_START command-mode kickoff (AUTOREFRESH=0, full 120 FPS 1:1 with TE), 0=legacy gated autorefresh (60 FPS)
 HKR,Parameters,EnableFastDpuFlip,0x00010003,1
+; CursorRotMode: 2=passthrough physical bitmap+pos (required with VirtualModeSupport=1 / EnableLtpoVrr=1), 0=driver-rotate logical bitmap+pos
+HKR,Parameters,CursorRotMode,0x00010003,2
 
 [DestinationDirs]
 DriverFiles=13

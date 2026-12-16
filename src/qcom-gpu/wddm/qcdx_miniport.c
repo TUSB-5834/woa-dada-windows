@@ -848,6 +848,22 @@ VOID QcdxReloadGpuThermalConfig(QCDX_ADAPTER *a) {
     ULONG enableFastDpuFlip = 1u;
     (VOID)QcdxReadServiceDwordParam(L"EnableFastDpuFlip", &enableFastDpuFlip);
     a->EnableFastDpuFlip = (enableFastDpuFlip <= 2u) ? enableFastDpuFlip : 1u;
+
+    /*
+     * With DXGK_DISPLAY_DRIVERCAPS_EXTENSION.VirtualModeSupport=1 (EnableLtpoVrr!=0),
+     * Windows 11 pre-rotates both SetPointerShape pixels and SetPointerPosition (X,Y)
+     * into physical panel space across 0/90/180/270 deg -> default CursorRotMode=2
+     * (passthrough). When VirtualModeSupport=0, Windows passes logical coords+bitmap -> 0.
+     */
+    ULONG cursorRotMode = (a->EnableLtpoVrr != 0u) ? 2u : 0u;
+    (VOID)QcdxReadServiceDwordParam(L"CursorRotMode", &cursorRotMode);
+    if (cursorRotMode > 3u) cursorRotMode = (a->EnableLtpoVrr != 0u) ? 2u : 0u;
+    if (cursorRotMode != a->CursorRotMode) {
+        a->CursorRotMode = cursorRotMode;
+        if (a->DisplayActive && a->EnableHwCursor != 0u && !a->Stopping) {
+            QcdxDpuRefreshCursorColor(a);
+        }
+    }
 }
 
 VOID QcdxUbwcGuardTick(QCDX_ADAPTER *a) {

@@ -2685,6 +2685,18 @@ static VOID QcdxSyncRotationFromRegistry(QCDX_ADAPTER *a, BOOLEAN forceRescan) {
             subName.Buffer = keyBuf.info.Name;
             subName.Length = (USHORT)keyBuf.info.NameLength;
             subName.MaximumLength = (USHORT)keyBuf.info.NameLength;
+            /* Ignore multi-monitor (+ / *) configuration keys when Target 1 is disconnected */
+            if (!a->VirtDisplay.Connected) {
+                BOOLEAN isMulti = FALSE;
+                ULONG wchars = keyBuf.info.NameLength / sizeof(WCHAR);
+                for (ULONG ci = 0u; ci < wchars; ci++) {
+                    if (keyBuf.info.Name[ci] == L'+' || keyBuf.info.Name[ci] == L'*') {
+                        isMulti = TRUE;
+                        break;
+                    }
+                }
+                if (isMulti) continue;
+            }
             OBJECT_ATTRIBUTES subAttr;
             InitializeObjectAttributes(&subAttr, &subName, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, cfgKey, NULL);
             HANDLE subKey = NULL;
@@ -2866,7 +2878,8 @@ VOID QcdxDisplayWorker(PVOID context) {
         ULONGLONG colorWait = 0ULL;
         QcdxColorPoll(a, &colorWait);
         if (a->Stopping) break;
-        if (a->DisplayActive && a->EnableHwCursor != 0u && a->PanelOn && a->Visible && QcdxDpuEnabled(a)) {
+        if (a->DisplayActive && a->EnableHwCursor != 0u && a->CursorRotMode != 2u &&
+            a->PanelOn && a->Visible && QcdxDpuEnabled(a)) {
             BOOLEAN rescan = (InterlockedExchange(&a->RotRescanPending, 0) != 0);
             BOOLEAN pending = (InterlockedExchange(&a->RotSyncPending, 0) != 0);
             BOOLEAN curVis = QcdxDpuIsCursorVisible(a);
@@ -5634,8 +5647,10 @@ static NTSTATUS APIENTRY SetPointerShape(HANDLE adapter, const DXGKARG_SETPOINTE
         p->Width > 128u || p->Height > 128u || p->Pitch < p->Width * 4u) {
         return STATUS_NOT_SUPPORTED;
     }
-    InterlockedExchange(&a->RotSyncPending, 1);
-    QcdxWakeDisplay(a);
+    if (a->CursorRotMode != 2u) {
+        InterlockedExchange(&a->RotSyncPending, 1);
+        QcdxWakeDisplay(a);
+    }
     return QcdxDpuSetCursorShape(a, p->Width, p->Height, p->Pitch, (const UCHAR *)p->pPixels);
 }
 

@@ -2799,6 +2799,10 @@ static VOID TransformCursorLogicalPos(const QCDX_ADAPTER *a, LONG logX, LONG log
     LONG dispW = (a && a->DisplayInfo.Width) ? (LONG)a->DisplayInfo.Width : 1200;
     LONG dispH = (a && a->DisplayInfo.Height) ? (LONG)a->DisplayInfo.Height : 2670;
     ULONG rot = a ? a->VidPnRotation : (ULONG)D3DKMDT_VPPR_IDENTITY;
+    ULONG rotMode = a ? a->CursorRotMode : 0u;
+    if (rotMode == 2u || rotMode == 3u) {
+        rot = (ULONG)D3DKMDT_VPPR_IDENTITY;
+    }
     switch (rot) {
     case D3DKMDT_VPPR_ROTATE90:
         /* Windows DMDO_90 (Landscape, camera on RIGHT): 270 CW image -> physX = logY, physY = dispH - (logX + rawW) */
@@ -2847,6 +2851,10 @@ static VOID EncodeCursorBufferLocked(QCDX_ADAPTER *a, QCDX_DPU *d, ULONG *outSlo
     ULONG w = d->CursorRawWidth;
     ULONG h = d->CursorRawHeight;
     ULONG rot = a ? a->VidPnRotation : (ULONG)D3DKMDT_VPPR_IDENTITY;
+    ULONG rotMode = a ? a->CursorRotMode : 0u;
+    if (rotMode == 1u || rotMode == 2u) {
+        rot = (ULONG)D3DKMDT_VPPR_IDENTITY;
+    }
     BOOLEAN rot90 = (rot == (ULONG)D3DKMDT_VPPR_ROTATE90);
     BOOLEAN rot180 = (rot == (ULONG)D3DKMDT_VPPR_ROTATE180);
     BOOLEAN rot270 = (rot == (ULONG)D3DKMDT_VPPR_ROTATE270);
@@ -3012,9 +3020,11 @@ NTSTATUS QcdxDpuSetCursorShape(QCDX_ADAPTER *a, ULONG width, ULONG height, ULONG
     }
     ULONG curFlips = (ULONG)ReadAcquire64(&d->CursorFlipCount);
     ULONG rotDbg = a->VidPnRotation & 0xFu;
+    ULONG modeDbg = a->CursorRotMode & 0xFu;
     KeReleaseSpinLock(&a->QueueLock, old);
     QcdxTraceRecord(a, 0xFEu, (physW << 16) | (physH & 0xFFFFu),
-                    (hwPremult ? 1u : 0u) | (a->HdrActive ? 2u : 0u) | (premult ? 4u : 0u) | (rotDbg << 8),
+                    (hwPremult ? 1u : 0u) | (a->HdrActive ? 2u : 0u) | (premult ? 4u : 0u) |
+                    (rotDbg << 8) | (modeDbg << 12),
                     curFlips, STATUS_SUCCESS);
     return STATUS_SUCCESS;
 }
@@ -3032,7 +3042,8 @@ NTSTATUS QcdxDpuSetCursorPosition(QCDX_ADAPTER *a, LONG x, LONG y, BOOLEAN visib
     d->CursorLogX = x;
     d->CursorLogY = y;
     BOOLEAN needReencode = (d->CursorRawValid && d->CursorDmaVa && d->CursorRawBgra &&
-                            d->CursorEncodedRot != a->VidPnRotation) ? TRUE : FALSE;
+                            d->CursorEncodedRot != ((a->CursorRotMode == 1u || a->CursorRotMode == 2u)
+                                                    ? (ULONG)D3DKMDT_VPPR_IDENTITY : a->VidPnRotation)) ? TRUE : FALSE;
     ULONG slot = 0u, physW = d->PendingCursor.Width, physH = d->PendingCursor.Height;
     BOOLEAN hwPremult = d->PendingCursor.Premult;
     if (needReencode) {
