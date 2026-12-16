@@ -124,6 +124,10 @@ static VOID UnmapLocked(GPU *g,ULONG vm,GPU_BO *bo) {
 static NTSTATUS MmuStartLocked(GPU *g) {
     PUCHAR m=g->Registers+0xA0000;
     ULONG id=GpuRead(m,0x20),id1=GpuRead(m,0x24),id2=GpuRead(m,0x28);
+#ifdef QCDX_KM_8750
+    g->SmmuIdr0=id;g->SmmuIdr1=id1;g->SmmuIdr2=id2;
+    g->CoherentHtwActive=0u;g->SmmuTcr=0u;
+#endif
     g->CbBase=(1u<<(((id1>>28)&7)+1))*4096;
     if(g->CbBase+(id1&255)*4096>0x40000)return STATUS_DEVICE_CONFIGURATION_ERROR;
     if(!(id&(1u<<30)) || !(id2&0x1000) || (id1&255)<2 || (id1&0x80000000))return STATUS_NOT_SUPPORTED;
@@ -137,10 +141,28 @@ static NTSTATUS MmuStartLocked(GPU *g) {
         GpuWrite(cb,0x10,0x38000|((id2>>4)&15)|0x10);
         /* AArch64 stage-1, 4K granule, 39-bit input (T0SZ=25). */
 #ifdef QCDX_KM_8750
-        /* ORGN0=01 (Outer WB-RWA, 0x400) enables 512 KiB LLCC_GPUHTW page-table walks;
-         * IRGN0=00 preserves coherency with MmWriteCombined / dc-cvac page tables.
+        /* ORGN0=01 (Outer WB-RWA, 0x400) enables 512 KiB LLCC_GPUHTW page-table walks.
+         * When hardware SMMU_IDR0.CTTW (bit 14) is set and EnableCoherentHtw != 0, also enable
+         * IRGN0=01 (Inner WB-RWA, 0x100) so SMMU page-table walks snoop CPU L1/L2 caches:
+         *   EnableCoherentHtw=1: 0x00803519 (SH0=ISH, ORGN0=WBWA, IRGN0=WBWA — Linux arm-smmu default)
+         *   EnableCoherentHtw=2: 0x00802519 (SH0=OSH, ORGN0=WBWA, IRGN0=WBWA — Outer Shareable)
          * MAIR0 Attr0=0x44 (NC/NC), Attr1=0xFF (IWB/OWB), Attr2=0xF4 (Outer WB-RWA / Inner NC -> 5.5 MiB LLCC_GPU). */
-        GpuWrite(cb,0x30,g->EnableHtwLlcc?0x00803419u:0x00803019u);
+        ULONG tcr=g->EnableHtwLlcc?0x00803419u:0x00803019u;
+        ULONG cohActive=0u;
+        if((id&(1u<<14)) && g->EnableCoherentHtw!=0u) {
+            if(g->EnableCoherentHtw>=2u) {
+                tcr=0x00802519u;
+                cohActive=2u;
+            } else {
+                tcr=0x00803519u;
+                cohActive=1u;
+            }
+        }
+        GpuWrite(cb,0x30,tcr);
+        if(i==0) {
+            g->SmmuTcr=tcr;
+            g->CoherentHtwActive=cohActive;
+        }
         GpuWrite(cb,0x20,(ULONG)vm->Tables.Physical);GpuWrite(cb,0x24,(ULONG)(vm->Tables.Physical>>32));
         GpuWrite(cb,0x28,0);GpuWrite(cb,0x2C,0);
         GpuWrite(cb,0x38,0x00F4FF44u);GpuWrite(cb,0x3C,0);

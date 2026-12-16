@@ -698,6 +698,8 @@ struct QCDX_ADAPTER {
     ULONG EnableGpuLlccPte;
     ULONG EnableContig64kPte;
     ULONG EnableZeroPte;
+    ULONG SkipPtCacheFlush;   /* Hot-reloadable: 1 = skip dc cvac when CoherentHtwActive != 0 (uses dsb ishst) */
+    ULONG PtCacheLineBytes;   /* Detected ARM64 CTR_EL0 DminLine cache line size in bytes (64 on SM8750 Oryon) */
     KMUTEX PerfCtrLock;
     struct {
         ULONG Group;
@@ -718,6 +720,8 @@ struct QCDX_ADAPTER {
     volatile LONG SchedValAllocPropCnt;
     volatile LONG EscapePresentDurCnt;
     volatile LONG EscapePresentInfo2Cnt;
+    volatile LONG SchedPtFlushSkipCnt;
+    volatile LONG SchedPtFlushLinesCnt;
     ULONG LastResetKindNode;
     ULONG LastResetRingMask;
     ULONG LastResetQueues;

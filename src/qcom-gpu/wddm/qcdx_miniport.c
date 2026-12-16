@@ -705,6 +705,20 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     ULONG enableHtwLlcc = 1u;
     (VOID)QcdxReadServiceDwordParam(L"EnableHtwLlcc", &enableHtwLlcc);
     a->Hardware.EnableHtwLlcc = enableHtwLlcc ? 1u : 0u;
+    ULONG enableCoherentHtw = 1u;
+    (VOID)QcdxReadServiceDwordParam(L"EnableCoherentHtw", &enableCoherentHtw);
+    if (enableCoherentHtw > 2u) enableCoherentHtw = 2u;
+    a->Hardware.EnableCoherentHtw = enableCoherentHtw;
+#if defined(__clang__) && (defined(_M_ARM64) || defined(__aarch64__))
+    {
+        ULONGLONG ctr = 0;
+        __asm__ __volatile__("mrs %0, ctr_el0" : "=r"(ctr));
+        ULONG dline = 4u << ((ULONG)((ctr >> 16) & 0xFu));
+        a->PtCacheLineBytes = (dline >= 16u && dline <= 256u) ? dline : 64u;
+    }
+#else
+    a->PtCacheLineBytes = 64u;
+#endif
     ULONG smmuActlrOr = 0u;
     (VOID)QcdxReadServiceDwordParam(L"SmmuActlrOrMask", &smmuActlrOr);
     a->Hardware.SmmuActlrOrMask = smmuActlrOr;
@@ -823,6 +837,10 @@ VOID QcdxReloadGpuThermalConfig(QCDX_ADAPTER *a) {
     (VOID)QcdxReadServiceDwordParam(L"EnableIb1ListMarker", &enableIb1ListMarker);
     if (enableIb1ListMarker > 2u) enableIb1ListMarker = 2u;
     a->Hardware.EnableIb1ListMarker = enableIb1ListMarker;
+
+    ULONG skipPtCacheFlush = 1u;
+    (VOID)QcdxReadServiceDwordParam(L"SkipPtCacheFlush", &skipPtCacheFlush);
+    a->SkipPtCacheFlush = skipPtCacheFlush ? 1u : 0u;
 }
 
 VOID QcdxUbwcGuardTick(QCDX_ADAPTER *a) {

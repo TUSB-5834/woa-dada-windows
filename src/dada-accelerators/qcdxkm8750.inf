@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=Display
 ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=12/16/2026,32.0.8750.228
+DriverVer=12/16/2026,32.0.8750.229
 CatalogFile=qcdxkm8750.cat
 PnpLockdown=1
 
@@ -108,6 +108,9 @@ HKR,Parameters,EnableVirtualDisplay,0x00010003,1
 HKR,Parameters,EnableZeroPte,0x00010003,1
 ; PreemptLevel: 0=Drain-to-Idle, 1=Gen8 Level-1 hardware preemption (0x0141, default), 2=Level-2 (0x0181), 3=Hybrid RB3 L1
 HKR,Parameters,PreemptLevel,0x00010003,1
+; EnableCoherentHtw / SkipPtCacheFlush: use SMMU_IDR0.CTTW coherent table walks (CB0_TCR 0x00803519 + dsb ishst)
+HKR,Parameters,EnableCoherentHtw,0x00010003,1
+HKR,Parameters,SkipPtCacheFlush,0x00010003,1
 
 [DestinationDirs]
 DriverFiles=13

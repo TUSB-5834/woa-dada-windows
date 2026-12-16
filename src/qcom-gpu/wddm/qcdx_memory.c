@@ -9,21 +9,38 @@ struct QCDX_SHARED_BLOCK {
     ULONG Used;
 };
 
-static __inline VOID QcdxFlushPageTable(PVOID table) {
+static __inline VOID QcdxFlushPageTableRange(QCDX_ADAPTER *a, PVOID table,
+                                             ULONG startSlot, ULONG slotCount,
+                                             BOOLEAN forceFlush) {
+    if (!table || !slotCount || startSlot >= 512u) return;
+    if (startSlot + slotCount > 512u) slotCount = 512u - startSlot;
 #if defined(__clang__) && (defined(_M_ARM64) || defined(__aarch64__))
-    /*
-     * Adreno SMMUv2 walks WDDM per-process page tables with CB0_TCR IRGN0=0/ORGN0=0
-     * (Non-Cacheable DRAM reads), whereas dxgmms2 allocates CPU_VIRTUAL page tables in
-     * Write-Back Cached RAM and Windows ARM64 KeFlushIoBuffers is a no-op on coherent
-     * platforms. Clean every cache line to PoC explicitly before releasing the table.
-     */
+    if (!forceFlush && a && a->Hardware.CoherentHtwActive && a->SkipPtCacheFlush) {
+        /* Hardware SMMU_IDR0.CTTW=1 + CB0_TCR IRGN0=01 (Coherent HTW): ensure PTE stores
+         * are visible to Inner/Outer Shareable observers without per-line dc cvac. */
+        __asm__ __volatile__("dsb ishst" ::: "memory");
+        InterlockedIncrement(&a->SchedPtFlushSkipCnt);
+        return;
+    }
+    ULONG lineBytes = (a && a->PtCacheLineBytes >= 16u && a->PtCacheLineBytes <= 256u)
+                      ? a->PtCacheLineBytes : 64u;
+    ULONG startOff = (startSlot * 8u) & ~(lineBytes - 1u);
+    ULONG endOff = (startSlot + slotCount) * 8u;
+    if (endOff > PAGE_SIZE) endOff = PAGE_SIZE;
     const char *base = (const char *)table;
-    for (ULONG off = 0; off < PAGE_SIZE; off += 16u) {
+    ULONG lines = 0u;
+    for (ULONG off = startOff; off < endOff; off += lineBytes) {
         const char *line = base + off;
         __asm__ __volatile__("dc cvac, %0" :: "r"(line) : "memory");
+        lines++;
     }
     __asm__ __volatile__("dsb sy" ::: "memory");
+    if (a && lines) InterlockedExchangeAdd(&a->SchedPtFlushLinesCnt, (LONG)lines);
 #else
+    UNREFERENCED_PARAMETER(a);
+    UNREFERENCED_PARAMETER(startSlot);
+    UNREFERENCED_PARAMETER(slotCount);
+    UNREFERENCED_PARAMETER(forceFlush);
     struct {
         MDL Header;
         PFN_NUMBER Page;
@@ -343,19 +360,19 @@ static NTSTATUS QcdxZeroTablesStart(QCDX_ADAPTER *a) {
         return STATUS_INVALID_ADDRESS;
     }
 
-    QcdxFlushPageTable(a->Memory.ZeroPage.Cpu);
+    QcdxFlushPageTableRange(a, a->Memory.ZeroPage.Cpu, 0u, 512u, TRUE);
 
     PULONGLONG l0 = (PULONGLONG)a->Memory.ZeroL0Table.Cpu;
     ULONGLONG leafPte = zeroPhys | 0x60000000000E47ULL;
     for (ULONG i = 0; i < 512u; i++) l0[i] = leafPte;
     KeMemoryBarrier();
-    QcdxFlushPageTable(a->Memory.ZeroL0Table.Cpu);
+    QcdxFlushPageTableRange(a, a->Memory.ZeroL0Table.Cpu, 0u, 512u, TRUE);
 
     PULONGLONG l1 = (PULONGLONG)a->Memory.ZeroL1Table.Cpu;
     ULONGLONG l0Desc = l0Phys | 3ULL;
     for (ULONG i = 0; i < 512u; i++) l1[i] = l0Desc;
     KeMemoryBarrier();
-    QcdxFlushPageTable(a->Memory.ZeroL1Table.Cpu);
+    QcdxFlushPageTableRange(a, a->Memory.ZeroL1Table.Cpu, 0u, 512u, TRUE);
 
     a->Memory.ZeroPagePhys = zeroPhys;
     a->Memory.ZeroL0Phys = l0Phys;
@@ -464,7 +481,7 @@ NTSTATUS QcdxCopyKernelMappings(QCDX_ADAPTER *a, ULONGLONG physical) {
     if (NT_SUCCESS(status)) {
         for (ULONG i = 1; i < 4; i++) root[i] = global[i];
         KeMemoryBarrier();
-        QcdxFlushPageTable(root);
+        QcdxFlushPageTableRange(a, root, 1u, 3u, FALSE);
         InterlockedExchange(&a->TlbDirtyNonFlushed, 1);
     }
     KeReleaseMutex(&a->Hardware.MappingLock, FALSE);
@@ -1674,9 +1691,14 @@ static NTSTATUS UpdatePageTableLocked(QCDX_ADAPTER *a, const DXGK_BUILDPAGINGBUF
     }
     KeMemoryBarrier();
     volatile ULONGLONG *table = (PULONGLONG)p->PageTableAddress.CpuVirtual;
+    ULONG flushStart = startSlot;
+    ULONG flushEnd = startSlot + totalSlots;
     if (!p->Flags.Use64KBPages && p->PageTableLevel == 0) {
         ULONG firstGroup = startSlot & ~15u;
         ULONG lastGroup = (startSlot + totalSlots - 1u) & ~15u;
+        flushStart = firstGroup;
+        flushEnd = lastGroup + 16u;
+        if (flushEnd > 512u) flushEnd = 512u;
         for (ULONG grp = firstGroup; grp <= lastGroup; grp += 16u) {
             if (grp < startSlot || grp + 16u > startSlot + totalSlots) {
                 for (ULONG g = grp; g < grp + 16u; g++) {
@@ -1692,7 +1714,7 @@ static NTSTATUS UpdatePageTableLocked(QCDX_ADAPTER *a, const DXGK_BUILDPAGINGBUF
         table[slot] = (root && slot >= 1 && slot < 4) ? global[slot] : entries[s];
     }
     KeMemoryBarrier();
-    QcdxFlushPageTable(p->PageTableAddress.CpuVirtual);
+    QcdxFlushPageTableRange(a, p->PageTableAddress.CpuVirtual, flushStart, flushEnd - flushStart, FALSE);
     if (root) KeReleaseMutex(&a->Hardware.MappingLock, FALSE);
 
     if (p->PageTableLevel == 0 && p->hAllocation && a->EnableIrisVpu >= 2u) {
@@ -1861,7 +1883,12 @@ static NTSTATUS CopyPageTableEntries(QCDX_ADAPTER *a, const DXGK_BUILDPAGINGBUFF
                                    rng->NumPageTableEntries,
                                    1, NULL, NULL);
         KeMemoryBarrier();
-        QcdxFlushPageTable((PVOID)(ULONG_PTR)rng->DstPageTableAddress);
+        if (rng->NumPageTableEntries > 0u) {
+            ULONG cStart = rng->DstStartPteIndex & ~15u;
+            ULONG cEnd = ((rng->DstStartPteIndex + rng->NumPageTableEntries - 1u) & ~15u) + 16u;
+            if (cEnd > 512u) cEnd = 512u;
+            QcdxFlushPageTableRange(a, (PVOID)(ULONG_PTR)rng->DstPageTableAddress, cStart, cEnd - cStart, FALSE);
+        }
         totalEntries += rng->NumPageTableEntries;
     }
 

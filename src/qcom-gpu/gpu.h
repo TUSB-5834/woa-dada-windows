@@ -101,6 +101,12 @@ typedef struct {
     ULONG SmmuActlrOrMask;    /* Opt-in CB0 ACTLR OR mask (default 0 = hardware reset) */
     ULONG SmmuActlrOrig;      /* Observed CB0 ACTLR reset value */
     ULONG SmmuActlrCur;       /* Active CB0 ACTLR value */
+    ULONG SmmuIdr0;           /* Observed SMMU_IDR0 (bit14=CTTW coherent table walk) */
+    ULONG SmmuIdr1;           /* Observed SMMU_IDR1 (numcb/pagesize) */
+    ULONG SmmuIdr2;           /* Observed SMMU_IDR2 (IAS[3:0], OAS[7:4], UBS[11:8], PTFS4K[12]) */
+    ULONG SmmuTcr;            /* Active CB0_TCR value */
+    ULONG EnableCoherentHtw;  /* 0=off (IRGN0=0), 1=ISH+IWB/OWB (0x00803519), 2=OSH+IWB/OWB (0x00802519) */
+    ULONG CoherentHtwActive;  /* 0=off, 1=ISH coherent HTW active, 2=OSH coherent HTW active (gated by IDR0.CTTW) */
     volatile LONG64 FreqResidency[GPU_PERF_LEVELS]; /* 19.2 MHz ticks per OPP */
     volatile LONG64 PowerActiveTicks; /* 19.2 MHz busy ticks */
     volatile LONG64 PowerIdleTicks;   /* 19.2 MHz idle ticks */

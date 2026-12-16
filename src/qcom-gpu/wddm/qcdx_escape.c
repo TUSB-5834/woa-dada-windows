@@ -162,6 +162,18 @@ static NTSTATUS QcdxHandleMiniportEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size,
                 ext[9]  = (uint32_t)InterlockedCompareExchange(&a->SchedValAllocPropCnt, 0, 0);
                 ext[10] = (uint32_t)InterlockedCompareExchange(&a->EscapePresentDurCnt, 0, 0);
                 ext[11] = (uint32_t)InterlockedCompareExchange(&a->EscapePresentInfo2Cnt, 0, 0);
+                if (size >= sizeof(qct_escape_dada_sched_stats_t) + 80u) {
+                    ext[12] = (uint32_t)a->Hardware.SmmuIdr0;
+                    ext[13] = (uint32_t)a->Hardware.SmmuIdr1;
+                    ext[14] = (uint32_t)a->Hardware.SmmuIdr2;
+                    ext[15] = (uint32_t)a->Hardware.SmmuTcr;
+                    ext[16] = (uint32_t)a->Hardware.SmmuActlrOrig;
+                    ext[17] = (uint32_t)((a->Hardware.CoherentHtwActive & 0xFFu) |
+                                         ((a->SkipPtCacheFlush & 0xFFu) << 8) |
+                                         ((a->PtCacheLineBytes & 0xFFFFu) << 16));
+                    ext[18] = (uint32_t)InterlockedCompareExchange(&a->SchedPtFlushSkipCnt, 0, 0);
+                    ext[19] = (uint32_t)InterlockedCompareExchange(&a->SchedPtFlushLinesCnt, 0, 0);
+                }
             }
         }
         hdr->status = 0u;
