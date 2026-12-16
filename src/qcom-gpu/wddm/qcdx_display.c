@@ -2836,6 +2836,8 @@ VOID QcdxDisplayWorker(PVOID context) {
 
     for (;;) {
         if (a->Stopping) break;
+        /* Kick DPU timer first on flip wakeup before slower background ticks */
+        QcdxDpuWork(a);
         ULONGLONG panelRetryWait = 0ULL;
         if (a->DisplayActive) {
             BOOLEAN wantOn = (a->AdapterOn && a->MonitorOn && !a->Target0VidPnOff) ? TRUE : FALSE;

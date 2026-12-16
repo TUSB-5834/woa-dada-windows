@@ -704,6 +704,7 @@ struct QCDX_ADAPTER {
     ULONG EnableZeroPte;
     ULONG SkipPtCacheFlush;   /* Hot-reloadable: 1 = skip dc cvac when CoherentHtwActive != 0 (uses dsb ishst) */
     ULONG PtCacheLineBytes;   /* Detected ARM64 CTR_EL0 DminLine cache line size in bytes (64 on SM8750 Oryon) */
+    ULONG EnableFastDpuFlip;  /* Hot-reloadable: 1 = complete DPU flip at TE latch (FlushComplete + frame advance) for full 120 FPS */
     KMUTEX PerfCtrLock;
     struct {
         ULONG Group;

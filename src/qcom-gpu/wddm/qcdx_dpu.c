@@ -228,6 +228,7 @@ typedef struct {
     ULONG Intf;
     ULONG Frame;
     ULONG AutoRefresh;
+    ULONG OrigAutoRefresh;
     ULONG PpMask;
     ULONG DscBpc;
     ULONG OrigMdssUbwcCtrl2;
@@ -260,7 +261,12 @@ typedef struct {
     QCDX_DPU_FLIP LastCommittedFlip;
     LONG64 TxSequence;
     ULONGLONG TxDeadline;
+    ULONGLONG TxCommitTime;
     ULONG TxFrameStart;
+    ULONG TxTeStart;
+    ULONG TxDiagBudget;
+    ULONG LastFastMode;
+    BOOLEAN TxDiagLogged;
     ULONG TxState;
     ULONG TxSync;
     ULONG TxAuto;
@@ -298,6 +304,13 @@ static VOID DpuWrite(QCDX_DPU *d, ULONG offset, ULONG value) {
 
 static ULONG ReadTxFrame(QCDX_DPU *d) {
     return DpuRead(d, d->Intf + 0xACu);
+}
+
+static VOID DpuSetTimerExact(PEX_TIMER timer, LONGLONG dueTime) {
+    EXT_SET_PARAMETERS params;
+    ExInitializeSetTimerParameters(&params);
+    params.NoWakeTolerance = 0;
+    ExSetTimer(timer, dueTime, 0, &params);
 }
 
 static NTSTATUS WaitBranch(PUCHAR mapping, ULONG offset, PULONG observed) {
@@ -2149,6 +2162,12 @@ static VOID RecoverCursorTimeout(QCDX_DPU *d, ULONG failedState) {
         d->LastFlushMask[i] = cleanFlush;
         DpuWrite(d, d->Ctls[i].Base + 0x18u, cleanFlush);
     }
+    if (d->Adapter->EnableFastDpuFlip != 0u) {
+        KeMemoryBarrier();
+        for (ULONG i = 0; i < d->CtlCount; i++) {
+            DpuWrite(d, d->Ctls[i].Base + 0x1Cu, 1u);
+        }
+    }
     d->TxHasFlip = FALSE;
     d->TxHasCursor = FALSE;
     d->TxState = 0u;
@@ -2206,6 +2225,12 @@ static VOID RecoverOverlayTimeout(QCDX_DPU *d, ULONG failedState) {
         d->LastFlushMask[i] = cleanFlush;
         DpuWrite(d, d->Ctls[i].Base + 0x18u, cleanFlush);
     }
+    if (d->Adapter->EnableFastDpuFlip != 0u) {
+        KeMemoryBarrier();
+        for (ULONG i = 0; i < d->CtlCount; i++) {
+            DpuWrite(d, d->Ctls[i].Base + 0x1Cu, 1u);
+        }
+    }
     d->TxHasFlip = FALSE;
     d->TxHasCursor = FALSE;
     d->TxState = 0u;
@@ -2215,6 +2240,10 @@ static VOID FallbackToGopOnError(QCDX_DPU *d, NTSTATUS status) {
     ULONG origState = d->TxState;
     ULONG ctlFlush = d->CtlCount ? DpuRead(d, d->Ctls[0].Base + 0x18u) : 0u;
     RestoreTxGate(d);
+    if (d->Intf && d->OrigAutoRefresh) {
+        DpuWrite(d, d->Intf + 0x2B4u, d->OrigAutoRefresh);
+        KeMemoryBarrier();
+    }
     if (d->ActiveMpoStages > 1u) {
         UnstageAllMpoHardware(d, TRUE);
     }
@@ -2281,6 +2310,28 @@ static BOOLEAN AdvanceTransaction(PVOID context) {
         d->TxHasFlip = hasFlip;
         d->TxHasCursor = hasCursor;
 
+        ULONG fastMode = d->Adapter->EnableFastDpuFlip;
+        if (fastMode != d->LastFastMode || (d->Applied == 0 && d->TxDiagBudget == 0)) {
+            d->LastFastMode = fastMode;
+            d->TxDiagBudget = 4u;
+            if (d->Intf && d->OrigAutoRefresh) {
+                if (fastMode != 0u) {
+                    /*
+                     * Standard command-mode on-demand kickoff (Linux dpu_encoder_phys_cmd):
+                     * UEFI leaves INTF_TEAR_AUTOREFRESH_CONFIG = 0x80000001 (frame_count=1),
+                     * which skips every 2nd TE on SM8750 DPU 12 (capping flips to 60.8 Hz
+                     * on a 121.6 Hz TE panel). Clearing AUTOREFRESH_EN while keeping
+                     * TEAR_CHECK_EN (+0x284) and SYNC_CONFIG_VSYNC (+0x288) enabled lets
+                     * every CTL_FLUSH + CTL_START kick off 1:1 on the very next TE (121.6 FPS),
+                     * while the panel DDIC GRAM holds static frames with zero idle DSI traffic.
+                     */
+                    DpuWrite(d, d->Intf + 0x2B4u, d->OrigAutoRefresh & ~(1u << 31));
+                } else {
+                    DpuWrite(d, d->Intf + 0x2B4u, d->OrigAutoRefresh);
+                }
+                KeMemoryBarrier();
+            }
+        }
         d->TxSync = DpuRead(d, d->Intf + 0x288u);
         d->TxAuto = DpuRead(d, d->Intf + 0x2B4u);
         {
@@ -2295,15 +2346,19 @@ static BOOLEAN AdvanceTransaction(PVOID context) {
             if (budget > 35000000ULL) budget = 35000000ULL;
             d->TxDeadline = now + budget;
         }
-        d->TxGated = TRUE;
-        /* Prepare commit: gate automatic kickoff until atomic SSPP + CTL_FLUSH completes */
-        DpuWrite(d, d->Intf + 0x288u, d->TxSync & ~(1u << 20));
-        DpuWrite(d, d->Intf + 0x2B4u, d->TxAuto & ~(1u << 31));
-        KeMemoryBarrier();
-        if ((DpuRead(d, d->Intf + 0x288u) & (1u << 20)) ||
-            (DpuRead(d, d->Intf + 0x2B4u) & (1u << 31))) {
-            FallbackToGopOnError(d, STATUS_IO_DEVICE_ERROR);
-            return TRUE;
+        if (fastMode == 0u) {
+            d->TxGated = TRUE;
+            /* Legacy gated commit: disable TE counter + autorefresh until blanking flush */
+            DpuWrite(d, d->Intf + 0x288u, d->TxSync & ~(1u << 20));
+            DpuWrite(d, d->Intf + 0x2B4u, d->TxAuto & ~(1u << 31));
+            KeMemoryBarrier();
+            if ((DpuRead(d, d->Intf + 0x288u) & (1u << 20)) ||
+                (DpuRead(d, d->Intf + 0x2B4u) & (1u << 31))) {
+                FallbackToGopOnError(d, STATUS_IO_DEVICE_ERROR);
+                return TRUE;
+            }
+        } else {
+            d->TxGated = FALSE;
         }
         d->TxState = 1u;
     }
@@ -2316,6 +2371,10 @@ static BOOLEAN AdvanceTransaction(PVOID context) {
         DpuWrite(d, 0x18u, d->PpMask);
         KeMemoryBarrier();
         if ((DpuRead(d, d->Intf + 0x804u) & 1u) || (DpuRead(d, 0x14u) & d->PpMask)) {
+            if (!d->TxGated) {
+                /* TE arrived right as we checked blanking; retry cleanly on next poll */
+                return TRUE;
+            }
             FallbackToGopOnError(d, STATUS_IO_DEVICE_ERROR);
             return TRUE;
         }
@@ -2356,7 +2415,16 @@ static BOOLEAN AdvanceTransaction(PVOID context) {
             d->LastFlushMask[i] = mask;
             DpuWrite(d, d->Ctls[i].Base + 0x18u, mask);
         }
+        if (d->Adapter->EnableFastDpuFlip != 0u) {
+            KeMemoryBarrier();
+            for (ULONG i = 0; i < d->CtlCount; i++) {
+                DpuWrite(d, d->Ctls[i].Base + 0x1Cu, 1u); /* CTL_START on-demand kickoff */
+            }
+        }
         d->TxFrameStart = ReadTxFrame(d);
+        d->TxTeStart = d->TeCounter;
+        d->TxCommitTime = now;
+        d->TxDiagLogged = FALSE;
         RestoreTxGate(d);
         d->TxState = 2u;
         return TRUE;
@@ -2364,8 +2432,41 @@ static BOOLEAN AdvanceTransaction(PVOID context) {
 
     ULONG event = DpuRead(d, d->Intf + 0x804u);
     ULONG done = DpuRead(d, 0x14u) & d->PpMask;
-    if (d->TxState == 2u && A830DpuCommitComplete(d->TxFrameStart, ReadTxFrame(d),
-                                                   active, event, done, FlushComplete(d))) {
+    ULONG curTxFrame = ReadTxFrame(d);
+    BOOLEAN flushed = FlushComplete(d);
+    ULONG fastMode = d->Adapter->EnableFastDpuFlip;
+    ULONG teDelta = (d->TeCounter - d->TxTeStart) & 0xFFFFu;
+    ULONG frameDelta = (curTxFrame - d->TxFrameStart) & 0xFFFFu;
+    BOOLEAN latched = FALSE;
+    if (fastMode == 1u) {
+        /*
+         * Wait until CTL_FLUSH is consumed AND scanout has finished (!active, ~5.8 ms
+         * after TE, leaving ~2.4 ms blanking before the next TE). Guarantees zero UBWC
+         * buffer reuse overlap even on double-buffered mode switches while maintaining
+         * full 1:1 120 FPS (121.6 Hz).
+         */
+        latched = flushed && !active && (teDelta > 0u || frameDelta > 0u);
+    } else if (fastMode == 2u) {
+        latched = flushed && (teDelta > 0u || frameDelta > 0u);
+    }
+    if (d->TxState == 2u && !d->TxDiagLogged && latched && d->TxDiagBudget > 0u) {
+        d->TxDiagLogged = TRUE;
+        d->TxDiagBudget--;
+        ULONG waitUs = (now >= d->TxCommitTime) ? (ULONG)((now - d->TxCommitTime) / 10ULL) : 0u;
+        QcdxTraceRecord(d->Adapter, 0xF6u,
+                        ((fastMode & 0xFu) << 28) |
+                        ((teDelta & 0xFu) << 24) |
+                        ((frameDelta & 0xFu) << 20) |
+                        ((flushed ? 1u : 0u) << 19) |
+                        ((active ? 1u : 0u) << 18) |
+                        (line & 0xFFFFu),
+                        DpuRead(d, d->Intf + 0x2B4u),
+                        ((event & 0xFFFFu) << 16) | (done & 0xFFFFu),
+                        (NTSTATUS)waitUs);
+    }
+    if (d->TxState == 2u &&
+        (latched || A830DpuCommitComplete(d->TxFrameStart, curTxFrame,
+                                          active, event, done, flushed))) {
         if (d->TxHasFlip && d->ActiveIsUbwc) {
             for (ULONG i = 0; i < 8u; i++) {
                 if (!(d->ActiveMpoBits & PipeDescriptions[i].Active)) continue;
@@ -2399,6 +2500,14 @@ static VOID DpuTimerPoll(PEX_TIMER timer, PVOID context) {
     QCDX_DPU *d = context;
     if (d->Stopping || !d->Enabled) return;
 
+    /* Latch hardware TE edge BEFORE AdvanceTransaction so TxState==2 sees the new TE
+     * and completes MpoPresentId=N in time for this TE's VSync notification (1:1 = 120 FPS). */
+    if (DpuRead(d, d->Intf + 0x804u) & 8u) {
+        DpuWrite(d, d->Intf + 0x808u, 8u);
+        d->TeCounter++;
+        InterlockedIncrement64(&d->TeEdgeCount);
+    }
+
     LONG64 prevApplied = ReadAcquire64(&d->Applied);
     BOOLEAN advanced = FALSE;
     (VOID)d->Adapter->Dxgk.DxgkCbSynchronizeExecution(
@@ -2408,11 +2517,6 @@ static VOID DpuTimerPoll(PEX_TIMER timer, PVOID context) {
 
     ULONGLONG now = PreciseTime();
     d->CurTxFrame = ReadTxFrame(d);
-    if (DpuRead(d, d->Intf + 0x804u) & 8u) {
-        DpuWrite(d, d->Intf + 0x808u, 8u);
-        d->TeCounter++;
-        InterlockedIncrement64(&d->TeEdgeCount);
-    }
     ULONG frame = d->TeCounter;
     if (frame != d->Frame) {
         ULONG delta = (frame - d->Frame) & 0xFFFFu;
@@ -2442,7 +2546,10 @@ static VOID DpuTimerPoll(PEX_TIMER timer, PVOID context) {
             (VOID)d->Adapter->Dxgk.DxgkCbSynchronizeExecution(
                 d->Adapter->Dxgk.DeviceHandle, NotifyVsyncAtIrql, d, 0, &result);
         }
-    } else if (txCompleted && d->Vsync && d->Adapter->ScanoutPitch) {
+    } else if (txCompleted && d->Vsync &&
+               (d->Adapter->ScanoutPitch ||
+                InterlockedCompareExchange(&d->Adapter->VsyncInterruptType, 0, 0) ==
+                    (LONG)DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2)) {
         BOOLEAN result = FALSE;
         (VOID)d->Adapter->Dxgk.DxgkCbSynchronizeExecution(
             d->Adapter->Dxgk.DeviceHandle, NotifyVsyncAtIrql, d, 0, &result);
@@ -2473,7 +2580,7 @@ static VOID DpuTimerPoll(PEX_TIMER timer, PVOID context) {
         return;
     }
     if (!d->Stopping && d->Enabled) {
-        ExSetTimer(d->Timer, -(LONGLONG)wait, 0, NULL);
+        DpuSetTimerExact(d->Timer, -(LONGLONG)wait);
     }
 }
 
@@ -2499,7 +2606,7 @@ VOID QcdxDpuWork(QCDX_ADAPTER *a) {
         (InterlockedExchange(&d->Kick, 0) ||
          ReadAcquire64(&d->Queued) > ReadAcquire64(&d->Applied) ||
          (d->CursorPipesValid && ReadAcquire64(&d->CursorQueued) > ReadAcquire64(&d->CursorApplied)))) {
-        ExSetTimer(d->Timer, -1000LL, 0, NULL);
+        DpuSetTimerExact(d->Timer, -1000LL);
     }
     KeReleaseSpinLock(&a->QueueLock, old);
     if (a->Dpu) {
@@ -2901,7 +3008,7 @@ NTSTATUS QcdxDpuSetCursorShape(QCDX_ADAPTER *a, ULONG width, ULONG height, ULONG
     InterlockedIncrement64(&d->CursorQueued); /* Even: published */
     InterlockedExchange(&d->Kick, 1);
     if (d->Timer) {
-        ExSetTimer(d->Timer, -1000LL, 0, NULL);
+        DpuSetTimerExact(d->Timer, -1000LL);
     }
     ULONG curFlips = (ULONG)ReadAcquire64(&d->CursorFlipCount);
     ULONG rotDbg = a->VidPnRotation & 0xFu;
@@ -2948,7 +3055,7 @@ NTSTATUS QcdxDpuSetCursorPosition(QCDX_ADAPTER *a, LONG x, LONG y, BOOLEAN visib
     InterlockedIncrement64(&d->CursorQueued); /* Even: published */
     InterlockedExchange(&d->Kick, 1);
     if (d->Timer && d->TxState == 0u) {
-        ExSetTimer(d->Timer, -1000LL, 0, NULL);
+        DpuSetTimerExact(d->Timer, -1000LL);
     }
     KeReleaseSpinLock(&a->QueueLock, old);
     return STATUS_SUCCESS;
@@ -2986,7 +3093,7 @@ VOID QcdxDpuRefreshCursorColor(QCDX_ADAPTER *a) {
         InterlockedIncrement64(&d->CursorQueued);
         InterlockedExchange(&d->Kick, 1);
         if (d->Timer) {
-            ExSetTimer(d->Timer, -1000LL, 0, NULL);
+            DpuSetTimerExact(d->Timer, -1000LL);
         }
     }
     KeReleaseSpinLock(&a->QueueLock, old);
@@ -3005,7 +3112,7 @@ VOID QcdxDpuEnableVsync(QCDX_ADAPTER *a, BOOLEAN enabled) {
     QCDX_DPU *d = a->Dpu;
     if (d && !d->Stopping) {
         InterlockedExchange(&d->Vsync, enabled ? 1 : 0);
-        if (enabled && d->Enabled && d->Timer) ExSetTimer(d->Timer, -2000LL, 0, NULL);
+        if (enabled && d->Enabled && d->Timer) DpuSetTimerExact(d->Timer, -2000LL);
     }
     KeReleaseSpinLock(&a->QueueLock, old);
 }
@@ -3018,6 +3125,10 @@ VOID QcdxDpuRestoreRegisters(QCDX_ADAPTER *a) {
         QcdxDpuDpStop(a);
     }
     RestoreTxGate(d);
+    if (d->Intf && d->OrigAutoRefresh) {
+        DpuWrite(d, d->Intf + 0x2B4u, d->OrigAutoRefresh);
+        KeMemoryBarrier();
+    }
     if (d->Mdss && d->MdssUbwcUpdated) {
         WRITE_REGISTER_ULONG((PULONG)(d->Mdss + 0x150u), d->OrigMdssUbwcCtrl2);
         WRITE_REGISTER_ULONG((PULONG)(d->Mdss + 0x154u), d->OrigMdssUbwcPred);
@@ -3441,6 +3552,7 @@ NTSTATUS QcdxDpuInitialize(QCDX_ADAPTER *a) {
         status = STATUS_DEVICE_NOT_READY;
         goto failed;
     }
+    d->OrigAutoRefresh = DpuRead(d, d->Intf + 0x2B4u);
 
     /* Prove live hardware frame & TE edge counters before enabling DPU backend */
     ULONG initial = ReadTxFrame(d);
@@ -3492,7 +3604,7 @@ NTSTATUS QcdxDpuInitialize(QCDX_ADAPTER *a) {
     d->ClockAdded |= d->Platform.AddedAhb << 1;
     d->Platform.AddedAhb = 0u;
     InterlockedExchange(&d->Enabled, 1);
-    ExSetTimer(d->Timer, -10000LL, 0, NULL);
+    DpuSetTimerExact(d->Timer, -10000LL);
 
     a->DpuInitStatus = STATUS_SUCCESS;
     QcdxTraceRecord(a, 0xF3u, d->PipeCount, d->Intf, (uint32_t)d->Period, STATUS_SUCCESS);
@@ -3545,6 +3657,10 @@ NTSTATUS QcdxDpuStop(QCDX_ADAPTER *a) {
         d->Timer = NULL;
     }
     RestoreTxGate(d);
+    if (d->Registers && d->Intf && d->OrigAutoRefresh) {
+        DpuWrite(d, d->Intf + 0x2B4u, d->OrigAutoRefresh);
+        KeMemoryBarrier();
+    }
     if (d->Registers && d->PipeCount && !d->Restored) {
         /* Copy last linear scanout image to GOP framebuffer before restoring GOP address */
         if (!d->ActiveIsGop && !d->ActiveIsTiled && a->Framebuffer && a->ScanoutCpu &&
@@ -3631,7 +3747,7 @@ VOID QcdxDpuNotifyPanelOn(QCDX_ADAPTER *a) {
     KeAcquireSpinLock(&a->QueueLock, &old);
     QCDX_DPU *d = a->Dpu;
     if (d && d->Enabled && !d->Stopping && d->Timer) {
-        ExSetTimer(d->Timer, -1500LL, 0, NULL);
+        DpuSetTimerExact(d->Timer, -1500LL);
     }
     KeReleaseSpinLock(&a->QueueLock, old);
 }
@@ -3669,7 +3785,7 @@ VOID QcdxDpuSetPhysicalRate(QCDX_ADAPTER *a, ULONG hz) {
         if (d->Enabled && d->Timer &&
             (d->Vsync || d->TxState || ReadAcquire64(&d->Queued) > ReadAcquire64(&d->Applied) ||
              (d->CursorPipesValid && ReadAcquire64(&d->CursorQueued) > ReadAcquire64(&d->CursorApplied)))) {
-            ExSetTimer(d->Timer, -1500LL, 0, NULL);
+            DpuSetTimerExact(d->Timer, -1500LL);
         }
     }
     KeReleaseSpinLock(&a->QueueLock, old);
@@ -4052,7 +4168,7 @@ VOID QcdxDpuApplyColor(QCDX_ADAPTER *a, const DADA_COLOR_CONFIG *cfg) {
             InterlockedIncrement64(&d->Queued);
         }
         if (d->Timer) {
-            ExSetTimer(d->Timer, -1500LL, 0, NULL);
+            DpuSetTimerExact(d->Timer, -1500LL);
         }
     }
     KeReleaseSpinLock(&a->QueueLock, old);
@@ -4129,7 +4245,7 @@ static VOID QcdxDpuStageAndKickColor(QCDX_ADAPTER *a, QCDX_DPU *d, QCDX_DPU_COLO
             InterlockedIncrement64(&d->Queued);
         }
         if (d->Timer) {
-            ExSetTimer(d->Timer, -1500LL, 0, NULL);
+            DpuSetTimerExact(d->Timer, -1500LL);
         }
     }
     KeReleaseSpinLock(&a->QueueLock, old);

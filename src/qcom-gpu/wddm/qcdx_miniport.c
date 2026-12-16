@@ -844,6 +844,10 @@ VOID QcdxReloadGpuThermalConfig(QCDX_ADAPTER *a) {
     ULONG skipPtCacheFlush = 1u;
     (VOID)QcdxReadServiceDwordParam(L"SkipPtCacheFlush", &skipPtCacheFlush);
     a->SkipPtCacheFlush = skipPtCacheFlush ? 1u : 0u;
+
+    ULONG enableFastDpuFlip = 1u;
+    (VOID)QcdxReadServiceDwordParam(L"EnableFastDpuFlip", &enableFastDpuFlip);
+    a->EnableFastDpuFlip = (enableFastDpuFlip <= 2u) ? enableFastDpuFlip : 1u;
 }
 
 VOID QcdxUbwcGuardTick(QCDX_ADAPTER *a) {
