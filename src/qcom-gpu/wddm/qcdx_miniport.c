@@ -708,22 +708,23 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     ULONG smmuActlrOr = 0u;
     (VOID)QcdxReadServiceDwordParam(L"SmmuActlrOrMask", &smmuActlrOr);
     a->Hardware.SmmuActlrOrMask = smmuActlrOr;
-    /* Multi-ring with Drain-to-Idle switching (PreemptLevel=0): preserves per-ring TTBR0/context
-     * affinity for full Time Spy / 3D throughput while switching rings only when the active ring
-     * drains to rptr==HwWptr (~4 us, eliminating Adreno 830 0x0211 mid-IB1 BR/BV deadlocks). */
+    /* Multi-ring with Gen8 Level-1 hardware preemption (PreemptLevel=1 -> 0x0141):
+     * preserves per-ring TTBR0/context affinity across RB0..RB3 while preempting mid-IB1 at
+     * Draw/Bin/Dispatch boundaries (~0.5 ms switch, ~1.1 ms urgent turnaround; set 0 for Drain-to-Idle). */
     ULONG enableMultiRing = 1u;
     (VOID)QcdxReadServiceDwordParam(L"EnableMultiRing", &enableMultiRing);
     a->Hardware.EnableMultiRing = enableMultiRing ? 1u : 0u;
-    ULONG preemptLevel = 0u;
+    ULONG preemptLevel = 1u;
     (VOID)QcdxReadServiceDwordParam(L"PreemptLevel", &preemptLevel);
-    if (preemptLevel > 2u) preemptLevel = 2u;
+    if (preemptLevel > 3u) preemptLevel = 3u;
     a->Hardware.PreemptLevel = preemptLevel;
     ULONG preemptSkipSaveRestore = 0u;
     (VOID)QcdxReadServiceDwordParam(L"PreemptSkipSaveRestore", &preemptSkipSaveRestore);
     a->Hardware.PreemptSkipSaveRestore = preemptSkipSaveRestore ? 1u : 0u;
     ULONG enableIb1ListMarker = 1u;
     (VOID)QcdxReadServiceDwordParam(L"EnableIb1ListMarker", &enableIb1ListMarker);
-    a->Hardware.EnableIb1ListMarker = enableIb1ListMarker ? 1u : 0u;
+    if (enableIb1ListMarker > 2u) enableIb1ListMarker = 2u;
+    a->Hardware.EnableIb1ListMarker = enableIb1ListMarker;
     ULONG preemptTimeoutMs = 2000u;
     (VOID)QcdxReadServiceDwordParam(L"PreemptTimeoutMs", &preemptTimeoutMs);
     if (preemptTimeoutMs < 200u) preemptTimeoutMs = 200u;
@@ -810,6 +811,18 @@ VOID QcdxReloadGpuThermalConfig(QCDX_ADAPTER *a) {
     ULONG enableFastCtxSwitch = 1u;
     (VOID)QcdxReadServiceDwordParam(L"EnableFastCtxSwitch", &enableFastCtxSwitch);
     a->Hardware.EnableFastCtxSwitch = enableFastCtxSwitch ? 1u : 0u;
+
+    /* Hot-reload preemption mode (0=drain, 1=L1 default, 2=L2, 3=hybrid RB3 L1) and IB1LIST marker mode (0/1/2)
+     * so live A/B experiments can switch without rebooting (all 4 rings' preempt records are initialized at boot). */
+    ULONG preemptLevel = 1u;
+    (VOID)QcdxReadServiceDwordParam(L"PreemptLevel", &preemptLevel);
+    if (preemptLevel > 3u) preemptLevel = 3u;
+    a->Hardware.PreemptLevel = preemptLevel;
+
+    ULONG enableIb1ListMarker = 1u;
+    (VOID)QcdxReadServiceDwordParam(L"EnableIb1ListMarker", &enableIb1ListMarker);
+    if (enableIb1ListMarker > 2u) enableIb1ListMarker = 2u;
+    a->Hardware.EnableIb1ListMarker = enableIb1ListMarker;
 }
 
 VOID QcdxUbwcGuardTick(QCDX_ADAPTER *a) {

@@ -62,6 +62,7 @@ typedef struct {
     volatile LONG64 PreemptRecoveredCount;
     ULONG PreemptLastTimeoutCntl;
     ULONG PreemptLastTimeoutRbbm;
+    ULONG PreemptLastTimeoutLevelSt;
     volatile LONG64 PreemptTotal100ns;
     volatile LONG64 PreemptMax100ns;
     volatile LONG64 LastPreempt100ns;

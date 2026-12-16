@@ -42,6 +42,31 @@
 #define GPU_CTX_SW_CNTL_USES_GMEM          (1u << 8)
 #define GPU_CTX_SW_CNTL_SKIP_SAVE_RESTORE  (1u << 9)
 
+/* A8xx CP_SET_MARKER (0x65) values (adreno_pm4.xml & qcdxkm8480.sys 0x1400444e0..0x1400448d4) */
+#define GPU_MARKER_IB1LIST_START           0x00Du
+#define GPU_MARKER_IB1LIST_END             0x00Eu
+#define GPU_MARKER_RM8_PGMEM_OFF           0x024u
+#define GPU_MARKER_IFPC_ENABLE             0x100u
+#define GPU_MARKER_IFPC_DISABLE            0x101u
+
+/* PreemptLevel modes:
+ *   0 = Drain-to-Idle multi-ring (L0, waits for cur ring idle before switch)
+ *   1 = Gen8 Level-1 mid-flight preemption across all rings (Draw/Bin/Dispatch, 0x141)
+ *   2 = Gen8 Level-2 mid-flight preemption across all rings (Primitive/Fine, 0x181)
+ *   3 = Hybrid active preemption (L1 on RB3 Compute, L0 non-drain IB1-boundary on RB0..RB2) */
+static inline GPU_U32 GpuSelectPreemptLevelPure(GPU_U32 preemptLevel, GPU_U32 curRing) {
+    if (preemptLevel == 1u) return 1u;
+    if (preemptLevel == 2u) return 2u;
+    if (preemptLevel == 3u) return (curRing == 3u) ? 1u : 0u;
+    return 0u;
+}
+
+static inline int GpuUseIb1ListMarkerPure(GPU_U32 enableIb1ListMarker, GPU_U32 preemptLevel, GPU_U32 ring) {
+    if (enableIb1ListMarker == 0u || preemptLevel == 0u) return 0;
+    if (preemptLevel == 3u || enableIb1ListMarker >= 2u) return (ring == 3u) ? 1 : 0;
+    return 1;
+}
+
 /* CP_SET_AMBLE (0x55) KMD postamble type */
 #define GPU_AMBLE_TYPE_KMD                 3u
 

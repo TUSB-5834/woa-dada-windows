@@ -232,7 +232,7 @@ static BOOLEAN PreemptTriggerDirql(PVOID context) {
      * while GMU AHB_FENCE_STATUS (0x23B13) bit 1 indicates a dropped/fenced AHB write. */
     BOOLEAN curIdle=curDrained || ((memFence[cur]>=submitted[cur]) && (rptr[cur]==wptr[cur])) ||
                     (rptr[cur]==g->Rings[cur].HwWptr);
-    ULONG effLevel = (g->PreemptLevel >= 2u) ? g->PreemptLevel : 0u;
+    ULONG effLevel = GpuSelectPreemptLevelPure(g->PreemptLevel, cur);
     int skipSr = g->PreemptSkipSaveRestore ? 1 : 0;
     ULONG cntl = GpuBuildPreemptCntl(effLevel, (effLevel >= 1u) ? 1 : 0, skipSr);
     /* Clear any stale CP_SW bit left over from a prior inline-completed switch before arming STOP */
@@ -353,6 +353,7 @@ static BOOLEAN PreemptTimeoutDirql(PVOID context) {
     if(now>=g->PreemptTriggerTime && (now-g->PreemptTriggerTime)>=limit100ns) {
         g->PreemptLastTimeoutCntl=swCntl;
         g->PreemptLastTimeoutRbbm=rbbmInt;
+        g->PreemptLastTimeoutLevelSt=Gr(g,REG_A8XX_CP_CONTEXT_SWITCH_LEVEL_STATUS);
         InterlockedIncrement64(&g->PreemptTimeoutCount);
         InterlockedExchange(&g->PreemptState,GPU_PREEMPT_FAULTED);
         Gw(g,REG_A8XX_GMU_PWR_COL_PREEMPT_KEEPALIVE,0u);
@@ -479,12 +480,12 @@ static NTSTATUS SubmitRootBatchMultiRing(GPU *g,ULONG ring,const GPU_IB *entries
                                          g->EnableFastCtxSwitch?0ULL:fenceAddr,
                                          g->EnableFastCtxSwitch?0u:(ULONG)prevSub):0u;
     if((changed || switched) && !n){KeReleaseSpinLock(&g->RingLock,old);return STATUS_INVALID_PARAMETER;}
-    if(space<4u*count+420u+n || prevSub>=MAXULONG-1u){KeReleaseSpinLock(&g->RingLock,old);return STATUS_DEVICE_BUSY;}
+    if(space<4u*count+440u+n || prevSub>=MAXULONG-1u){KeReleaseSpinLock(&g->RingLock,old);return STATUS_DEVICE_BUSY;}
 
     ULONG w=curW;
     EmitRingWord(g,ring,&w,Packet(CP_THREAD_CONTROL,1u));
     EmitRingWord(g,ring,&w,g->EnableFastCtxSwitch?3u:0x80000003u);
-    EmitRingWord(g,ring,&w,Packet(CP_SET_MARKER,1u));EmitRingWord(g,ring,&w,0x101u);
+    EmitRingWord(g,ring,&w,Packet(CP_SET_MARKER,1u));EmitRingWord(g,ring,&w,GPU_MARKER_IFPC_DISABLE);
     for(ULONG i=0;i<n;i++)EmitRingWord(g,ring,&w,contextWords[i]);
     if(switched || changed) {
         static const ULONG kBothZeroRegs[]={
@@ -542,10 +543,11 @@ static NTSTATUS SubmitRootBatchMultiRing(GPU *g,ULONG ring,const GPU_IB *entries
      * Never overwrite SMMU_SCRATCH from CPU while ring may be executing; Core() initializes it once.
      * Optional RM6_IB1LIST_START/END markers (0x00D/0x00E) are gated by EnableIb1ListMarker. */
     EmitPseudoRegAndAmble(g,ring,&w,root,FALSE);
-    BOOLEAN useIb1Marker=(g->EnableIb1ListMarker && (g->PreemptLevel>=2u || (g->PreemptLevel>=1u && ring==3u)));
+    ULONG curPreemptLvl=g->PreemptLevel;
+    BOOLEAN useIb1Marker=(GpuUseIb1ListMarkerPure(g->EnableIb1ListMarker,curPreemptLvl,ring)!=0);
     if(useIb1Marker) {
         EmitRingWord(g,ring,&w,Packet(CP_THREAD_CONTROL,1u));EmitRingWord(g,ring,&w,3u);
-        EmitRingWord(g,ring,&w,Packet(CP_SET_MARKER,1u));EmitRingWord(g,ring,&w,0x00Du);
+        EmitRingWord(g,ring,&w,Packet(CP_SET_MARKER,1u));EmitRingWord(g,ring,&w,GPU_MARKER_IB1LIST_START);
     }
     for(ULONG i=0;i<count;i++) {
         const GPU_IB *s=entries+i;
@@ -556,7 +558,13 @@ static NTSTATUS SubmitRootBatchMultiRing(GPU *g,ULONG ring,const GPU_IB *entries
     }
     if(useIb1Marker) {
         EmitRingWord(g,ring,&w,Packet(CP_THREAD_CONTROL,1u));EmitRingWord(g,ring,&w,3u);
-        EmitRingWord(g,ring,&w,Packet(CP_SET_MARKER,1u));EmitRingWord(g,ring,&w,0x00Eu);
+        EmitRingWord(g,ring,&w,Packet(CP_SET_MARKER,1u));EmitRingWord(g,ring,&w,GPU_MARKER_IB1LIST_END);
+    }
+    if(curPreemptLvl>=1u) {
+        /* Match qcdxkm8480.sys (0x1400445dc -> 0x1400461c0): clear Gen8 PGMEM state on BR after IB1 list */
+        EmitRingWord(g,ring,&w,Packet(CP_THREAD_CONTROL,1u));EmitRingWord(g,ring,&w,1u);
+        EmitRingWord(g,ring,&w,Packet(CP_SET_MARKER,1u));EmitRingWord(g,ring,&w,GPU_MARKER_RM8_PGMEM_OFF);
+        EmitRingWord(g,ring,&w,Packet(CP_THREAD_CONTROL,1u));EmitRingWord(g,ring,&w,3u);
     }
     ULONGLONG newFence=prevSub+1ULL;
     ULONG seq=(ULONG)newFence;
@@ -571,10 +579,9 @@ static NTSTATUS SubmitRootBatchMultiRing(GPU *g,ULONG ring,const GPU_IB *entries
     EmitRingWord(g,ring,&w,(ULONG)bvFenceAddr);EmitRingWord(g,ring,&w,(ULONG)(bvFenceAddr>>32));EmitRingWord(g,ring,&w,seq);
     EmitRingWord(g,ring,&w,Packet(CP_EVENT_WRITE,4u));EmitRingWord(g,ring,&w,0x31u|(1u<<27)|(1u<<31));
     EmitRingWord(g,ring,&w,(ULONG)fenceAddr);EmitRingWord(g,ring,&w,(ULONG)(fenceAddr>>32));EmitRingWord(g,ring,&w,seq);
-    /* Sync BR & BV before CP_CONTEXT_SWITCH_YIELD (SYNC_THREADS | BOTH): without SYNC_THREADS,
-     * BV skips BR's CACHE_FLUSH_TS, crosses Yield while STOP==0 into Submission N+1's IB1, and
-     * stalls waiting for BR while BR stops at Submission N's Yield (CP_CONTEXT_SWITCH_CNTL=0x211). */
+    /* Sync BR & BV before IFPC_ENABLE (0x100) + CP_CONTEXT_SWITCH_YIELD (matches qcdxkm8480.sys 0x1400448c4) */
     EmitRingWord(g,ring,&w,Packet(CP_THREAD_CONTROL,1u));EmitRingWord(g,ring,&w,0x80000003u);
+    EmitRingWord(g,ring,&w,Packet(CP_SET_MARKER,1u));EmitRingWord(g,ring,&w,GPU_MARKER_IFPC_ENABLE);
     EmitYield(g,ring,&w);
 
     KeMemoryBarrier();

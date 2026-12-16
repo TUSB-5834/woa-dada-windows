@@ -176,8 +176,11 @@ static NTSTATUS QcdxHandleMiniportEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size,
         p->preemptLevel = a->Hardware.PreemptLevel;
         p->curRing = a->Hardware.CurRing;
         p->preemptState = (uint32_t)InterlockedCompareExchange(&a->Hardware.PreemptState, 0, 0);
-        if (a->Hardware.EnableMultiRing && a->Hardware.PreemptLevel >= 1u) {
+        if (a->Hardware.EnableMultiRing && (a->Hardware.PreemptLevel == 1u || a->Hardware.PreemptLevel == 2u)) {
             p->gfxPreemptGranularity = (uint32_t)D3DKMDT_GRAPHICS_PREEMPTION_PRIMITIVE_BOUNDARY;
+            p->computePreemptGranularity = (uint32_t)D3DKMDT_COMPUTE_PREEMPTION_DISPATCH_BOUNDARY;
+        } else if (a->Hardware.EnableMultiRing && a->Hardware.PreemptLevel == 3u) {
+            p->gfxPreemptGranularity = (uint32_t)D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
             p->computePreemptGranularity = (uint32_t)D3DKMDT_COMPUTE_PREEMPTION_DISPATCH_BOUNDARY;
         } else {
             p->gfxPreemptGranularity = (uint32_t)D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
@@ -196,7 +199,8 @@ static NTSTATUS QcdxHandleMiniportEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size,
         p->preemptMaxUs = (uint64_t)InterlockedCompareExchange64(&a->Hardware.PreemptMax100ns, 0, 0) / 10ULL;
         p->lastPreemptUs = (uint64_t)InterlockedCompareExchange64(&a->Hardware.LastPreempt100ns, 0, 0) / 10ULL;
         p->reserved = ((uint64_t)a->Hardware.PreemptLastTimeoutRbbm << 32) |
-                      (uint64_t)a->Hardware.PreemptLastTimeoutCntl;
+                      ((uint64_t)(a->Hardware.PreemptLastTimeoutLevelSt & 0xFFFFu) << 16) |
+                      (uint64_t)(a->Hardware.PreemptLastTimeoutCntl & 0xFFFFu);
         hdr->status = 0u;
         return STATUS_SUCCESS;
     }
