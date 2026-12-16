@@ -92,11 +92,29 @@ int DadaRpmbFrameIsReadOnly(const dm_u8 *frame512) {
             req_type == DADA_RPMB_REQ_READ_RESULT) ? 1 : 0;
 }
 
+int DadaRpmbFrameIsAuthWrite(const dm_u8 *frame512) {
+    if (!frame512) return 0;
+    dm_u16 req_type = rd16_be(frame512 + 510u);
+    return (req_type == DADA_RPMB_REQ_AUTH_WRITE) ? 1 : 0;
+}
+
 int DadaRpmbDispatch(
     dm_u8 *buf,
     dm_u32 buf_len,
     const DADA_RPMB_INFO *info,
     DADA_RPMB_IO_FN io_fn,
+    void *io_ctx,
+    DADA_RPMB_STATS *stats)
+{
+    return DadaRpmbDispatchEx(buf, buf_len, info, io_fn, (DADA_RPMB_WRITE_IO_FN)0, io_ctx, stats);
+}
+
+int DadaRpmbDispatchEx(
+    dm_u8 *buf,
+    dm_u32 buf_len,
+    const DADA_RPMB_INFO *info,
+    DADA_RPMB_IO_FN io_fn,
+    DADA_RPMB_WRITE_IO_FN write_io_fn,
     void *io_ctx,
     DADA_RPMB_STATS *stats)
 {
@@ -134,14 +152,74 @@ int DadaRpmbDispatch(
     }
 
     if (cmd_id == DADA_RPMB_CMD_WRITE) {
-        /* Hard read-only guard: NEVER permit RPMB writes! */
+        dm_u32 num_sectors = rd32_le(buf + 4u);
+        dm_u32 req_buff_len = rd32_le(buf + 8u);
+        dm_u32 req_buff_offset = rd32_le(buf + 12u);
         dm_u32 version = rd32_le(buf + 16u);
-        if (stats) stats->RejectedWrites++;
-        wr32_le(buf + 0u, cmd_id);
-        wr32_le(buf + 4u, (dm_u32)-1); /* status = -1 */
-        wr32_le(buf + 8u, 0u);         /* res_buff_len = 0 */
-        wr32_le(buf + 12u, 20u);       /* res_buff_offset = sizeof(tz_rpmb_rw_res_t) */
-        wr32_le(buf + 16u, version);
+        dm_u32 rel_wr = rd32_le(buf + 20u);
+        (void)req_buff_len;
+
+        if (!info->AllowAuthWrite || !write_io_fn ||
+            num_sectors == 0 || num_sectors > 16u ||
+            rel_wr == 0 || rel_wr > num_sectors || (num_sectors % rel_wr) != 0 ||
+            req_buff_offset > buf_len ||
+            num_sectors * DADA_RPMB_FRAME_SIZE > buf_len - req_buff_offset) {
+            if (stats) stats->RejectedWrites++;
+            wr32_le(buf + 0u, cmd_id);
+            wr32_le(buf + 4u, (dm_u32)-1); /* status = -1 */
+            wr32_le(buf + 8u, 0u);         /* res_buff_len = 0 */
+            wr32_le(buf + 12u, 20u);       /* res_buff_offset = sizeof(tz_rpmb_rw_res_t) */
+            wr32_le(buf + 16u, version);
+            return 0;
+        }
+
+        /* Validate EVERY frame is strictly 0x0003 AUTH_DATA_WRITE (NEVER 0x0001 KEY_PROVISION) */
+        const dm_u8 *req_frames_ptr = buf + req_buff_offset;
+        for (dm_u32 i = 0; i < num_sectors; i++) {
+            if (!DadaRpmbFrameIsAuthWrite(req_frames_ptr + i * DADA_RPMB_FRAME_SIZE)) {
+                if (stats) stats->RejectedWrites++;
+                wr32_le(buf + 0u, cmd_id);
+                wr32_le(buf + 4u, (dm_u32)-1);
+                wr32_le(buf + 8u, 0u);
+                wr32_le(buf + 12u, 20u);
+                wr32_le(buf + 16u, version);
+                return 0;
+            }
+        }
+
+        /* Copy request frames before writing response at buf + 20 (since req_buff_offset may be 24) */
+        dm_u8 req_copy[16u * DADA_RPMB_FRAME_SIZE];
+        qp_memcpy(req_copy, req_frames_ptr, num_sectors * DADA_RPMB_FRAME_SIZE);
+        dm_u8 resp_frame[DADA_RPMB_FRAME_SIZE];
+        qp_memset(resp_frame, sizeof(resp_frame));
+
+        dm_u32 num_txns = num_sectors / rel_wr;
+        int ok = 1;
+        for (dm_u32 t = 0; t < num_txns; t++) {
+            if (write_io_fn(io_ctx, req_copy + t * rel_wr * DADA_RPMB_FRAME_SIZE, rel_wr, resp_frame) != 0) {
+                ok = 0;
+                break;
+            }
+        }
+        if (ok) {
+            if (stats) {
+                stats->WriteCalls++;
+                stats->WriteFrames += num_sectors;
+            }
+            wr32_le(buf + 0u, cmd_id);
+            wr32_le(buf + 4u, 0u);
+            wr32_le(buf + 8u, DADA_RPMB_FRAME_SIZE);
+            wr32_le(buf + 12u, 20u);
+            wr32_le(buf + 16u, version);
+            qp_memcpy(buf + 20u, resp_frame, DADA_RPMB_FRAME_SIZE);
+        } else {
+            if (stats) stats->Errors++;
+            wr32_le(buf + 0u, cmd_id);
+            wr32_le(buf + 4u, (dm_u32)-1);
+            wr32_le(buf + 8u, 0u);
+            wr32_le(buf + 12u, 20u);
+            wr32_le(buf + 16u, version);
+        }
         return 0;
     }
 
