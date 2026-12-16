@@ -53,10 +53,10 @@ static __inline VOID QcdxFlushPageTableRange(QCDX_ADAPTER *a, PVOID table,
 #endif
 }
 
-/* WDDM level 0 is the leaf; SMMU stage-1 uses 4K, 512-entry tables (39-bit VA). */
+/* WDDM level 0 is the leaf; SMMU stage-1 uses 4K, 512-entry tables (39-bit 3-level or 48-bit 4-level VA). */
 static __inline BOOLEAN QcdxGpuPte(const DXGK_PTE *p, ULONG level, ULONGLONG physical,
                                    BOOLEAN useLlcc, BOOLEAN contig64k, PULONGLONG out) {
-    if (level > 2 || p->LargePage || p->PhysicalAdapterIndex ||
+    if (level > 3 || p->LargePage || p->PhysicalAdapterIndex ||
         p->PageTablePageSize != DXGK_PTE_PAGE_TABLE_PAGE_4KB) {
         return FALSE;
     }
@@ -98,8 +98,8 @@ static __inline BOOLEAN QcdxGpuPte(const DXGK_PTE *p, ULONG level, ULONGLONG phy
 }
 
 NTSTATUS QcdxResolveGpuAddress(QCDX_ADAPTER *a, ULONGLONG root, ULONGLONG address, PULONGLONG physical) {
-    if (address >> 39) return STATUS_INVALID_ADDRESS;
-    for (ULONG level = 2;; level--) {
+    if (address >= QcdxUserVaEnd(a)) return STATUS_INVALID_ADDRESS;
+    for (ULONG level = QcdxRootPtLevel(a);; level--) {
         if (!root || (root & 4095ULL) || (root >> 44)) return STATUS_INVALID_ADDRESS;
         ULONG index = (ULONG)((address >> (12 + 9 * level)) & 511);
         ULONGLONG entry = 0;
@@ -334,9 +334,11 @@ NTSTATUS QcdxMapSharedCpu(QCDX_ADAPTER *a, ULONGLONG address, SIZE_T bytes, PVOI
 }
 
 static VOID QcdxZeroTablesStop(QCDX_ADAPTER *a) {
+    a->Memory.ZeroL2Phys = 0;
     a->Memory.ZeroL1Phys = 0;
     a->Memory.ZeroL0Phys = 0;
     a->Memory.ZeroPagePhys = 0;
+    GpuFree(&a->Memory.ZeroL2Table);
     GpuFree(&a->Memory.ZeroL1Table);
     GpuFree(&a->Memory.ZeroL0Table);
     GpuFree(&a->Memory.ZeroPage);
@@ -346,6 +348,7 @@ static NTSTATUS QcdxZeroTablesStart(QCDX_ADAPTER *a) {
     NTSTATUS status = GpuAllocateCached(&a->Memory.ZeroPage, PAGE_SIZE);
     if (NT_SUCCESS(status)) status = GpuAllocateCached(&a->Memory.ZeroL0Table, PAGE_SIZE);
     if (NT_SUCCESS(status)) status = GpuAllocateCached(&a->Memory.ZeroL1Table, PAGE_SIZE);
+    if (NT_SUCCESS(status)) status = GpuAllocateCached(&a->Memory.ZeroL2Table, PAGE_SIZE);
     if (!NT_SUCCESS(status)) {
         QcdxZeroTablesStop(a);
         return status;
@@ -354,8 +357,9 @@ static NTSTATUS QcdxZeroTablesStart(QCDX_ADAPTER *a) {
     ULONGLONG zeroPhys = a->Memory.ZeroPage.Physical;
     ULONGLONG l0Phys = a->Memory.ZeroL0Table.Physical;
     ULONGLONG l1Phys = a->Memory.ZeroL1Table.Physical;
-    if (!zeroPhys || !l0Phys || !l1Phys ||
-        ((zeroPhys | l0Phys | l1Phys) & 4095ULL) || ((zeroPhys | l0Phys | l1Phys) >> 44)) {
+    ULONGLONG l2Phys = a->Memory.ZeroL2Table.Physical;
+    if (!zeroPhys || !l0Phys || !l1Phys || !l2Phys ||
+        ((zeroPhys | l0Phys | l1Phys | l2Phys) & 4095ULL) || ((zeroPhys | l0Phys | l1Phys | l2Phys) >> 44)) {
         QcdxZeroTablesStop(a);
         return STATUS_INVALID_ADDRESS;
     }
@@ -374,9 +378,16 @@ static NTSTATUS QcdxZeroTablesStart(QCDX_ADAPTER *a) {
     KeMemoryBarrier();
     QcdxFlushPageTableRange(a, a->Memory.ZeroL1Table.Cpu, 0u, 512u, TRUE);
 
+    PULONGLONG l2 = (PULONGLONG)a->Memory.ZeroL2Table.Cpu;
+    ULONGLONG l1Desc = l1Phys | 3ULL;
+    for (ULONG i = 0; i < 512u; i++) l2[i] = l1Desc;
+    KeMemoryBarrier();
+    QcdxFlushPageTableRange(a, a->Memory.ZeroL2Table.Cpu, 0u, 512u, TRUE);
+
     a->Memory.ZeroPagePhys = zeroPhys;
     a->Memory.ZeroL0Phys = l0Phys;
     a->Memory.ZeroL1Phys = l1Phys;
+    a->Memory.ZeroL2Phys = l2Phys;
     return STATUS_SUCCESS;
 }
 
@@ -441,55 +452,118 @@ VOID QcdxMemoryStop(QCDX_ADAPTER *a) {
     QcdxZeroTablesStop(a);
 }
 
-NTSTATUS QcdxCopyKernelMappings(QCDX_ADAPTER *a, ULONGLONG physical) {
-    if (!physical) return STATUS_DEVICE_NOT_READY;
-    if ((physical & 4095ULL) || (physical >> 44)) return STATUS_INVALID_ADDRESS;
-
-    PULONGLONG root = NULL;
-    PMDL mdl = NULL;
+static NTSTATUS QcdxMapSinglePhysPage(QCDX_ADAPTER *a, ULONGLONG physical, PULONGLONG *outCpu, PMDL *outMdl) {
+    *outCpu = NULL;
+    *outMdl = NULL;
+    if (!physical || (physical & 4095ULL) || (physical >> 44)) return STATUS_INVALID_ADDRESS;
     if (a->Memory.Segment.Cpu && physical >= a->Memory.Segment.Physical &&
         physical - a->Memory.Segment.Physical <= a->Memory.Segment.Size - PAGE_SIZE) {
-        root = (PVOID)(a->Memory.Segment.Cpu + (SIZE_T)(physical - a->Memory.Segment.Physical));
-    } else {
-        mdl = IoAllocateMdl(NULL, PAGE_SIZE, FALSE, FALSE, NULL);
-        if (!mdl) return STATUS_INSUFFICIENT_RESOURCES;
-        *MmGetMdlPfnArray(mdl) = (PFN_NUMBER)(physical >> 12);
-        mdl->MdlFlags |= MDL_PAGES_LOCKED;
-        __try {
-            root = MmMapLockedPagesSpecifyCache(mdl, KernelMode, MmCached, NULL, FALSE,
-                                               NormalPagePriority | MdlMappingNoExecute);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            IoFreeMdl(mdl);
-            return GetExceptionCode();
-        }
-        if (!root) {
-            IoFreeMdl(mdl);
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
+        *outCpu = (PVOID)(a->Memory.Segment.Cpu + (SIZE_T)(physical - a->Memory.Segment.Physical));
+        return STATUS_SUCCESS;
     }
+    PMDL mdl = IoAllocateMdl(NULL, PAGE_SIZE, FALSE, FALSE, NULL);
+    if (!mdl) return STATUS_INSUFFICIENT_RESOURCES;
+    *MmGetMdlPfnArray(mdl) = (PFN_NUMBER)(physical >> 12);
+    mdl->MdlFlags |= MDL_PAGES_LOCKED;
+    PULONGLONG cpu = NULL;
+    __try {
+        cpu = MmMapLockedPagesSpecifyCache(mdl, KernelMode, MmCached, NULL, FALSE,
+                                           NormalPagePriority | MdlMappingNoExecute);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        IoFreeMdl(mdl);
+        return GetExceptionCode();
+    }
+    if (!cpu) {
+        IoFreeMdl(mdl);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    *outCpu = cpu;
+    *outMdl = mdl;
+    return STATUS_SUCCESS;
+}
+
+static VOID QcdxUnmapSinglePhysPage(PULONGLONG cpu, PMDL mdl) {
+    if (mdl) {
+        if (cpu) MmUnmapLockedPages(cpu, mdl);
+        IoFreeMdl(mdl);
+    }
+}
+
+/* Must hold a->Hardware.MappingLock. Returns kernel L1 table (whose indices 1..3 map 0x40000000..0xFFFFFFFF),
+ * and in 48-bit 4-level mode also returns kernel L0[0] descriptor pointing to that kernel L1 table. */
+static NTSTATUS QcdxGetKernelTablesLocked(QCDX_ADAPTER *a, ULONGLONG *outL0Entry, PULONGLONG *outL1Table) {
+    if (outL0Entry) *outL0Entry = 0ULL;
+    if (outL1Table) *outL1Table = NULL;
+    PULONGLONG base = (PULONGLONG)a->Hardware.Vm[0].Tables.Cpu;
+    if (!base) return STATUS_DEVICE_NOT_READY;
+    if (!QcdxVa48Active(a)) {
+        if (base[0]) return STATUS_DEVICE_CONFIGURATION_ERROR;
+        if (outL1Table) *outL1Table = base;
+        return STATUS_SUCCESS;
+    }
+    ULONGLONG l0e = base[0];
+    if ((l0e & 3ULL) != 3ULL) return STATUS_DEVICE_NOT_READY;
+    ULONGLONG off = (l0e & 0xFFFFFFFFF000ULL) - a->Hardware.Vm[0].Tables.Physical;
+    if (off >= a->Hardware.Vm[0].Tables.Size) return STATUS_DEVICE_CONFIGURATION_ERROR;
+    PULONGLONG l1 = (PULONGLONG)(a->Hardware.Vm[0].Tables.Cpu + off);
+    if (l1[0]) return STATUS_DEVICE_CONFIGURATION_ERROR;
+    if (outL0Entry) *outL0Entry = l0e;
+    if (outL1Table) *outL1Table = l1;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS QcdxInjectKernelL1Locked(QCDX_ADAPTER *a, ULONGLONG userL1Phys, const ULONGLONG *kernelL1) {
+    PULONGLONG userL1 = NULL;
+    PMDL mdl = NULL;
+    NTSTATUS status = QcdxMapSinglePhysPage(a, userL1Phys, &userL1, &mdl);
+    if (!NT_SUCCESS(status)) return status;
+    for (ULONG i = 1u; i < 4u; i++) userL1[i] = kernelL1[i];
+    KeMemoryBarrier();
+    QcdxFlushPageTableRange(a, userL1, 1u, 3u, FALSE);
+    QcdxUnmapSinglePhysPage(userL1, mdl);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS QcdxCopyKernelMappings(QCDX_ADAPTER *a, ULONGLONG physical) {
+    if (!physical) return STATUS_DEVICE_NOT_READY;
+    PULONGLONG root = NULL;
+    PMDL mdl = NULL;
+    NTSTATUS status = QcdxMapSinglePhysPage(a, physical, &root, &mdl);
+    if (!NT_SUCCESS(status)) return status;
 
     KeWaitForSingleObject(&a->Hardware.MappingLock, Executive, KernelMode, FALSE, NULL);
-    PULONGLONG global = (PULONGLONG)a->Hardware.Vm[0].Tables.Cpu;
-    NTSTATUS status = !global ? STATUS_DEVICE_NOT_READY
-                              : (global[0] ? STATUS_DEVICE_CONFIGURATION_ERROR : STATUS_SUCCESS);
+    ULONGLONG kernelL0Entry = 0ULL;
+    PULONGLONG kernelL1 = NULL;
+    status = QcdxGetKernelTablesLocked(a, &kernelL0Entry, &kernelL1);
     /*
-     * Indices 1..3 (0x40000000..0xFFFFFFFF) are exclusively reserved for the miniport
-     * via DxgkCbReserveGpuVirtualAddressRange. Always refresh them from global[1..3]
-     * so existing processes seamlessly pick up new kernel page tables after TDR reset
-     * (GpuStop + GpuStart) instead of failing with STATUS_CONFLICTING_ADDRESSES.
+     * Indices 1..3 of L1 (0x40000000..0xFFFFFFFF) are exclusively reserved for the miniport
+     * via DxgkCbReserveGpuVirtualAddressRange. Always refresh them so existing processes
+     * seamlessly pick up new kernel page tables after TDR reset (GpuStop + GpuStart).
      */
     if (NT_SUCCESS(status)) {
-        for (ULONG i = 1; i < 4; i++) root[i] = global[i];
-        KeMemoryBarrier();
-        QcdxFlushPageTableRange(a, root, 1u, 3u, FALSE);
-        InterlockedExchange(&a->TlbDirtyNonFlushed, 1);
+        if (!QcdxVa48Active(a)) {
+            for (ULONG i = 1u; i < 4u; i++) root[i] = kernelL1[i];
+            KeMemoryBarrier();
+            QcdxFlushPageTableRange(a, root, 1u, 3u, FALSE);
+        } else {
+            ULONGLONG e0 = root[0];
+            ULONGLONG e0Phys = e0 & 0xFFFFFFFFF000ULL;
+            if ((e0 & 3ULL) != 3ULL ||
+                e0 == kernelL0Entry ||
+                (a->Hardware.PrevKernelL0Entry && e0 == a->Hardware.PrevKernelL0Entry) ||
+                (a->Memory.ZeroL2Phys && e0Phys == a->Memory.ZeroL2Phys)) {
+                root[0] = kernelL0Entry;
+                KeMemoryBarrier();
+                QcdxFlushPageTableRange(a, root, 0u, 1u, FALSE);
+            } else {
+                status = QcdxInjectKernelL1Locked(a, e0Phys, kernelL1);
+            }
+        }
+        if (NT_SUCCESS(status)) InterlockedExchange(&a->TlbDirtyNonFlushed, 1);
     }
     KeReleaseMutex(&a->Hardware.MappingLock, FALSE);
 
-    if (mdl) {
-        MmUnmapLockedPages(root, mdl);
-        IoFreeMdl(mdl);
-    }
+    QcdxUnmapSinglePhysPage(root, mdl);
     return status;
 }
 
@@ -1193,7 +1267,8 @@ static PVOID SegmentCpu(QCDX_ADAPTER *a, ULONGLONG offset, SIZE_T bytes) {
 static NTSTATUS MapVirtualCpu(QCDX_ADAPTER *a, ULONGLONG address, SIZE_T bytes, PVOID *map, PMDL *mapping) {
     *map = NULL;
     *mapping = NULL;
-    if (!bytes || bytes > QCDX_MAX_MDL_BYTES || address >= QCDX_USER_VA_END || bytes > QCDX_USER_VA_END - address) {
+    ULONGLONG vaEnd = QcdxUserVaEnd(a);
+    if (!bytes || bytes > QCDX_MAX_MDL_BYTES || address >= vaEnd || bytes > vaEnd - address) {
         return (bytes > QCDX_MAX_MDL_BYTES) ? STATUS_BUFFER_OVERFLOW : STATUS_INVALID_PARAMETER;
     }
     ULONG offset = (ULONG)(address & 4095ULL);
@@ -1258,8 +1333,9 @@ NTSTATUS QcdxMapUserGpuVaForVideo(QCDX_ADAPTER *a, ULONGLONG root, ULONGLONG add
     *map = NULL;
     *mapping = NULL;
     if (contigPhys32) *contigPhys32 = 0ULL;
+    ULONGLONG vaEnd = QcdxUserVaEnd(a);
     if (!a || !root || !bytes || bytes > (15u * 1024u * 1024u) ||
-        address >= QCDX_USER_VA_END || bytes > QCDX_USER_VA_END - address) {
+        address >= vaEnd || bytes > vaEnd - address) {
         return STATUS_INVALID_PARAMETER;
     }
     ULONG offset = (ULONG)(address & 4095ULL);
@@ -1467,7 +1543,8 @@ NTSTATUS QcdxFetchVideoVaPfns(QCDX_ADAPTER *a, ULONGLONG root, ULONGLONG videoVa
         ULONGLONG useRoot = mappedRoot ? mappedRoot : root;
         if (useRoot) {
             ULONGLONG gpuBase = mappedGpuVa + offInAlloc;
-            if (gpuBase >= QCDX_USER_VA_END || bytes > QCDX_USER_VA_END - gpuBase) {
+            ULONGLONG vaEnd = QcdxUserVaEnd(a);
+            if (gpuBase >= vaEnd || bytes > vaEnd - gpuBase) {
                 return STATUS_INVALID_ADDRESS;
             }
             for (SIZE_T k = 0; k < pageCount; k++) {
@@ -1599,8 +1676,10 @@ NTSTATUS QcdxExecuteChunkedTransfer(QCDX_ADAPTER *a, const QCDX_DMA *dma) {
 static NTSTATUS UpdatePageTableLocked(QCDX_ADAPTER *a, const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *p) {
     const DXGK_PTE *pteBase = p->pPageTableEntries ? p->pPageTableEntries : p->pPageTableEntries64KB;
     ULONG stride = p->Flags.Use64KBPages ? 16u : 1u;
+    BOOLEAN va48 = QcdxVa48Active(a);
+    ULONG rootLevel = va48 ? 3u : 2u;
     if (p->UpdateMode != DXGK_PAGETABLEUPDATE_CPU_VIRTUAL || !p->PageTableAddress.CpuVirtual ||
-        ((ULONG_PTR)p->PageTableAddress.CpuVirtual & 4095) || !pteBase || p->PageTableLevel > 2 ||
+        ((ULONG_PTR)p->PageTableAddress.CpuVirtual & 4095) || !pteBase || p->PageTableLevel > rootLevel ||
         (p->Flags.Use64KBPages && p->PageTableLevel != 0) ||
         !p->NumPageTableEntries || p->StartIndex >= (512u / stride) ||
         p->NumPageTableEntries > (512u / stride) - p->StartIndex) {
@@ -1609,10 +1688,18 @@ static NTSTATUS UpdatePageTableLocked(QCDX_ADAPTER *a, const DXGK_BUILDPAGINGBUF
 
     ULONGLONG entries[512];
     QCDX_PROCESS *process = p->hProcess;
-    BOOLEAN root = process && !process->System && p->PageTableLevel == 2 &&
-                   (p->Flags.InitialUpdate ||
-                    (process->Root &&
-                     (ULONGLONG)MmGetPhysicalAddress(p->PageTableAddress.CpuVirtual).QuadPart == process->Root));
+    ULONGLONG ptPhys = (process && !process->System && p->PageTableLevel >= 2u)
+                       ? (ULONGLONG)MmGetPhysicalAddress(p->PageTableAddress.CpuVirtual).QuadPart
+                       : 0ULL;
+    BOOLEAN isL0Root = va48 && process && !process->System && p->PageTableLevel == 3u &&
+                       (p->Flags.InitialUpdate || !process->Root || ptPhys == process->Root);
+    BOOLEAN isKernelL1 = (!va48 && process && !process->System && p->PageTableLevel == 2u &&
+                          (p->Flags.InitialUpdate || (process->Root && ptPhys == process->Root))) ||
+                         (va48 && process && !process->System && p->PageTableLevel == 2u &&
+                          process->UserLowL1Phys && ptPhys == process->UserLowL1Phys);
+    BOOLEAN needMappingLock = isL0Root || isKernelL1;
+    BOOLEAN l0Slot0Touched = FALSE;
+    ULONGLONG l0Slot0NewL1Phys = 0ULL;
 
     ULONG startSlot = p->StartIndex * stride;
     ULONG totalSlots = p->NumPageTableEntries * stride;
@@ -1658,7 +1745,7 @@ static NTSTATUS UpdatePageTableLocked(QCDX_ADAPTER *a, const DXGK_BUILDPAGINGBUF
         } else {
             ULONG slotOffset = i;
             ULONG slot = startSlot + slotOffset;
-            if (root && slot >= 1 && slot < 4) {
+            if (isKernelL1 && slot >= 1u && slot < 4u) {
                 if (entry->Valid && !entry->Zero) return STATUS_CONFLICTING_ADDRESSES;
                 entries[slotOffset] = 0;
                 continue;
@@ -1668,7 +1755,8 @@ static NTSTATUS UpdatePageTableLocked(QCDX_ADAPTER *a, const DXGK_BUILDPAGINGBUF
                 if (entry->Zero) {
                     physical = (p->PageTableLevel == 0) ? a->Memory.ZeroPagePhys
                              : (p->PageTableLevel == 1) ? a->Memory.ZeroL0Phys
-                                                        : a->Memory.ZeroL1Phys;
+                             : (p->PageTableLevel == 2) ? a->Memory.ZeroL1Phys
+                                                        : a->Memory.ZeroL2Phys;
                     InterlockedIncrement(&a->SchedZeroPteCnt);
                 } else {
                     ULONGLONG pfn = entry->PageAddress;
@@ -1680,14 +1768,29 @@ static NTSTATUS UpdatePageTableLocked(QCDX_ADAPTER *a, const DXGK_BUILDPAGINGBUF
             if (!QcdxGpuPte(entry, p->PageTableLevel, physical, useLlcc, FALSE, entries + slotOffset)) {
                 return STATUS_NOT_SUPPORTED;
             }
+            if (isL0Root && slot == 0u) {
+                l0Slot0Touched = TRUE;
+                l0Slot0NewL1Phys = (entry->Valid && !entry->Zero) ? physical : 0ULL;
+            }
         }
     }
 
-    if (root) KeWaitForSingleObject(&a->Hardware.MappingLock, Executive, KernelMode, FALSE, NULL);
-    PULONGLONG global = (PULONGLONG)a->Hardware.Vm[0].Tables.Cpu;
-    if (root && !global) {
-        KeReleaseMutex(&a->Hardware.MappingLock, FALSE);
-        return STATUS_DEVICE_NOT_READY;
+    ULONGLONG kernelL0Entry = 0ULL;
+    PULONGLONG kernelL1 = NULL;
+    if (needMappingLock) {
+        KeWaitForSingleObject(&a->Hardware.MappingLock, Executive, KernelMode, FALSE, NULL);
+        NTSTATUS kst = QcdxGetKernelTablesLocked(a, &kernelL0Entry, &kernelL1);
+        if (!NT_SUCCESS(kst)) {
+            KeReleaseMutex(&a->Hardware.MappingLock, FALSE);
+            return kst;
+        }
+        if (isL0Root && l0Slot0Touched && l0Slot0NewL1Phys) {
+            NTSTATUS ist = QcdxInjectKernelL1Locked(a, l0Slot0NewL1Phys, kernelL1);
+            if (!NT_SUCCESS(ist)) {
+                KeReleaseMutex(&a->Hardware.MappingLock, FALSE);
+                return ist;
+            }
+        }
     }
     KeMemoryBarrier();
     volatile ULONGLONG *table = (PULONGLONG)p->PageTableAddress.CpuVirtual;
@@ -1711,11 +1814,20 @@ static NTSTATUS UpdatePageTableLocked(QCDX_ADAPTER *a, const DXGK_BUILDPAGINGBUF
     }
     for (ULONG s = 0; s < totalSlots; s++) {
         ULONG slot = startSlot + s;
-        table[slot] = (root && slot >= 1 && slot < 4) ? global[slot] : entries[s];
+        if (isKernelL1 && slot >= 1u && slot < 4u) {
+            table[slot] = kernelL1[slot];
+        } else if (isL0Root && slot == 0u && !l0Slot0NewL1Phys) {
+            table[slot] = kernelL0Entry;
+        } else {
+            table[slot] = entries[s];
+        }
+    }
+    if (isL0Root && l0Slot0Touched) {
+        process->UserLowL1Phys = l0Slot0NewL1Phys;
     }
     KeMemoryBarrier();
     QcdxFlushPageTableRange(a, p->PageTableAddress.CpuVirtual, flushStart, flushEnd - flushStart, FALSE);
-    if (root) KeReleaseMutex(&a->Hardware.MappingLock, FALSE);
+    if (needMappingLock) KeReleaseMutex(&a->Hardware.MappingLock, FALSE);
 
     if (p->PageTableLevel == 0 && p->hAllocation && a->EnableIrisVpu >= 2u) {
         KIRQL oldIrql;
@@ -1743,22 +1855,26 @@ static NTSTATUS UpdatePageTableLocked(QCDX_ADAPTER *a, const DXGK_BUILDPAGINGBUF
     return STATUS_SUCCESS;
 }
 
-static BOOLEAN PageTableHasExistingValidPte(const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *p) {
+static BOOLEAN PageTableHasExistingValidPte(const QCDX_ADAPTER *a, const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *p) {
     ULONG stride = p->Flags.Use64KBPages ? 16u : 1u;
+    ULONG rootLevel = QcdxRootPtLevel(a);
     if (p->UpdateMode != DXGK_PAGETABLEUPDATE_CPU_VIRTUAL || !p->PageTableAddress.CpuVirtual ||
-        ((ULONG_PTR)p->PageTableAddress.CpuVirtual & 4095) || p->PageTableLevel > 2 ||
+        ((ULONG_PTR)p->PageTableAddress.CpuVirtual & 4095) || p->PageTableLevel > rootLevel ||
         !p->NumPageTableEntries || p->StartIndex >= (512u / stride) ||
         p->NumPageTableEntries > (512u / stride) - p->StartIndex) {
         return FALSE;
     }
     QCDX_PROCESS *process = p->hProcess;
-    BOOLEAN isRoot = process && !process->System && p->PageTableLevel == 2;
+    BOOLEAN isKernelL1 = process && !process->System && p->PageTableLevel == 2u &&
+                         (!QcdxVa48Active(a) ||
+                          (process->UserLowL1Phys &&
+                           (ULONGLONG)MmGetPhysicalAddress(p->PageTableAddress.CpuVirtual).QuadPart == process->UserLowL1Phys));
     const volatile ULONGLONG *table = (const volatile ULONGLONG *)p->PageTableAddress.CpuVirtual;
     ULONG startSlot = p->StartIndex * stride;
     ULONG totalSlots = p->NumPageTableEntries * stride;
     for (ULONG s = 0; s < totalSlots; s++) {
         ULONG slot = startSlot + s;
-        if (isRoot && slot >= 1u && slot < 4u) continue;
+        if (isKernelL1 && slot >= 1u && slot < 4u) continue;
         if ((table[slot] & 3ULL) == 3ULL) return TRUE;
     }
     return FALSE;
@@ -1791,7 +1907,7 @@ static BOOLEAN PageTableBreaksContig64k(const DXGK_BUILDPAGINGBUFFER_UPDATEPAGET
 
 static NTSTATUS UpdatePageTable(QCDX_ADAPTER *a, const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *p) {
     InterlockedIncrement(&a->SchedUpdatePtCnt);
-    BOOLEAN replacing = PageTableHasExistingValidPte(p);
+    BOOLEAN replacing = PageTableHasExistingValidPte(a, p);
     BOOLEAN breakingContig = PageTableBreaksContig64k(p);
     if (replacing) InterlockedIncrement(&a->SchedUpdatePtReplaceCnt);
     /*
@@ -1806,7 +1922,7 @@ static NTSTATUS UpdatePageTable(QCDX_ADAPTER *a, const DXGK_BUILDPAGINGBUFFER_UP
     QCDX_PROCESS *process = p->hProcess;
     if (process) KeWaitForSingleObject(&process->Lock, Executive, KernelMode, FALSE, NULL);
     NTSTATUS status = UpdatePageTableLocked(a, p);
-    if (NT_SUCCESS(status) && process && p->PageTableLevel == 2) {
+    if (NT_SUCCESS(status) && process && p->PageTableLevel == QcdxRootPtLevel(a)) {
         ULONGLONG physical = MmGetPhysicalAddress(p->PageTableAddress.CpuVirtual).QuadPart;
         if (process->System) {
             InterlockedExchange64((volatile LONG64 *)&process->Root, (LONG64)physical);

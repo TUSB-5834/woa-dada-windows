@@ -107,6 +107,9 @@ typedef struct {
     ULONG SmmuTcr;            /* Active CB0_TCR value */
     ULONG EnableCoherentHtw;  /* 0=off (IRGN0=0), 1=ISH+IWB/OWB (0x00803519), 2=OSH+IWB/OWB (0x00802519) */
     ULONG CoherentHtwActive;  /* 0=off, 1=ISH coherent HTW active, 2=OSH coherent HTW active (gated by IDR0.CTTW) */
+    ULONG Enable48BitVa;      /* 1 = enable 48-bit 4-level SMMU page tables (T0SZ=16) when IDR2.UBS >= 5 */
+    ULONG Va48Active;         /* 1 = 48-bit 4-level SMMU page tables active in hardware */
+    ULONGLONG PrevKernelL0Entry; /* Pre-TDR kernel L0[0] descriptor for safe refresh across GPU resets */
     volatile LONG64 FreqResidency[GPU_PERF_LEVELS]; /* 19.2 MHz ticks per OPP */
     volatile LONG64 PowerActiveTicks; /* 19.2 MHz busy ticks */
     volatile LONG64 PowerIdleTicks;   /* 19.2 MHz idle ticks */

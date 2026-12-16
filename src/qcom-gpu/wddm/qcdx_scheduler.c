@@ -143,7 +143,7 @@ static NTSTATUS ParsePrivDataSubmit(const QCDX_CONTEXT *ctx, const uint8_t *buf,
                             continue;
                         }
                         if (words > 0xFFFFFu || (ibVa & 3ULL) ||
-                            !QcdxValidUserGpuVaRange(ibVa, (ULONGLONG)words * 4ULL)) {
+                            !QcdxValidUserGpuVaRangeEx(ctx->Adapter, ibVa, (ULONGLONG)words * 4ULL)) {
                             dma->Ibs[0].Address = ibVa;
                             dma->Ibs[0].Words = words;
                             QcdxReleaseMappings(dma);
@@ -165,7 +165,7 @@ static NTSTATUS ParsePrivDataSubmit(const QCDX_CONTEXT *ctx, const uint8_t *buf,
                     }
                     ULONGLONG tsVa = ((ULONGLONG)ts->timestampGpuVaHi << 32) | ts->timestampGpuVaLo;
                     if (tsVa) {
-                        if ((tsVa & 7ULL) || !QcdxValidUserGpuVaRange(tsVa, QCT_A8X_TIMESTAMP_DATA_SIZE)) {
+                        if ((tsVa & 7ULL) || !QcdxValidUserGpuVaRangeEx(ctx->Adapter, tsVa, QCT_A8X_TIMESTAMP_DATA_SIZE)) {
                             QcdxReleaseMappings(dma);
                             return STATUS_INVALID_USER_BUFFER;
                         }
@@ -1831,7 +1831,7 @@ NTSTATUS APIENTRY QcdxSubmitCommandVirtual(HANDLE adapter, const DXGKARG_SUBMITC
         if (isVideoNode && p->DmaBufferSize && p->DmaBufferVirtualAddress && dma.VideoIbVa == 0ULL) {
             if ((p->DmaBufferSize & 3u) || p->DmaBufferSize / 4u > 0xFFFFFu ||
                 (p->DmaBufferVirtualAddress & 3ULL) ||
-                !QcdxValidUserGpuVaRange(p->DmaBufferVirtualAddress, p->DmaBufferSize)) {
+                !QcdxValidUserGpuVaRangeEx(a, p->DmaBufferVirtualAddress, p->DmaBufferSize)) {
                 diag0 = (uint32_t)p->DmaBufferVirtualAddress;
                 diag1 = (uint32_t)(p->DmaBufferVirtualAddress >> 32);
                 status = STATUS_INVALID_USER_BUFFER;
@@ -1847,7 +1847,7 @@ NTSTATUS APIENTRY QcdxSubmitCommandVirtual(HANDLE adapter, const DXGKARG_SUBMITC
     } else if (p->DmaBufferSize && p->DmaBufferVirtualAddress) {
         if ((p->DmaBufferSize & 3u) || p->DmaBufferSize / 4u > 0xFFFFFu ||
             (p->DmaBufferVirtualAddress & 3ULL) ||
-            !QcdxValidUserGpuVaRange(p->DmaBufferVirtualAddress, p->DmaBufferSize)) {
+            !QcdxValidUserGpuVaRangeEx(a, p->DmaBufferVirtualAddress, p->DmaBufferSize)) {
             diag0 = (uint32_t)p->DmaBufferVirtualAddress;
             diag1 = (uint32_t)(p->DmaBufferVirtualAddress >> 32);
             status = STATUS_INVALID_USER_BUFFER;
@@ -2276,7 +2276,7 @@ NTSTATUS APIENTRY QcdxSubmitCommandToHwQueue(HANDLE adapter, const DXGKARG_SUBMI
         if (isVideoNode && p->DmaBufferSize && p->DmaBufferVirtualAddress && dma.VideoIbVa == 0ULL) {
             if ((p->DmaBufferSize & 3u) || p->DmaBufferSize / 4u > 0xFFFFFu ||
                 (p->DmaBufferVirtualAddress & 3ULL) ||
-                !QcdxValidUserGpuVaRange(p->DmaBufferVirtualAddress, p->DmaBufferSize)) {
+                !QcdxValidUserGpuVaRangeEx(a, p->DmaBufferVirtualAddress, p->DmaBufferSize)) {
                 diag0 = (uint32_t)p->DmaBufferVirtualAddress;
                 diag1 = (uint32_t)(p->DmaBufferVirtualAddress >> 32);
                 status = STATUS_INVALID_USER_BUFFER;
@@ -2301,7 +2301,7 @@ NTSTATUS APIENTRY QcdxSubmitCommandToHwQueue(HANDLE adapter, const DXGKARG_SUBMI
         }
         if ((p->DmaBufferSize & 3u) || p->DmaBufferSize / 4u > 0xFFFFFu ||
             (p->DmaBufferVirtualAddress & 3ULL) ||
-            !QcdxValidUserGpuVaRange(p->DmaBufferVirtualAddress, p->DmaBufferSize)) {
+            !QcdxValidUserGpuVaRangeEx(a, p->DmaBufferVirtualAddress, p->DmaBufferSize)) {
             diag0 = (uint32_t)p->DmaBufferVirtualAddress;
             diag1 = (uint32_t)(p->DmaBufferVirtualAddress >> 32);
             status = STATUS_INVALID_USER_BUFFER;

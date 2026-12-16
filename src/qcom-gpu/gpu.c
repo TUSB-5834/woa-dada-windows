@@ -601,9 +601,10 @@ static NTSTATUS SubmitRootBatchMultiRing(GPU *g,ULONG ring,const GPU_IB *entries
 NTSTATUS GpuSubmitRootBatchRing(GPU *g,ULONG ring,const GPU_IB *entries,ULONG count,ULONGLONG root,ULONGLONG cookie,PULONGLONG outFence) {
     if(g->Fault)return (NTSTATUS)g->Fault;
     if(!g->Online || !entries || !count || count>GPU_MAX_COMMANDS)return STATUS_INVALID_PARAMETER;
+    ULONGLONG vaLimit=g->Va48Active?0x1000000000000ULL:0x8000000000ULL;
     for(ULONG i=0;i<count;i++)if(!entries[i].Words || entries[i].Words>0xfffff ||
-        (entries[i].Address&3) || !entries[i].Address || entries[i].Address>=0x8000000000ULL ||
-        (ULONGLONG)entries[i].Words*4>0x8000000000ULL-entries[i].Address)return STATUS_INVALID_PARAMETER;
+        (entries[i].Address&3) || !entries[i].Address || entries[i].Address>=vaLimit ||
+        (ULONGLONG)entries[i].Words*4>vaLimit-entries[i].Address)return STATUS_INVALID_PARAMETER;
     if(g->NrRings>1u) {
         return SubmitRootBatchMultiRing(g,ring<g->NrRings?ring:0u,entries,count,root,cookie,outFence);
     }
@@ -615,9 +616,13 @@ NTSTATUS GpuSubmitRootBatchRing(GPU *g,ULONG ring,const GPU_IB *entries,ULONG co
 NTSTATUS GpuSubmitRootBatch(GPU *g,const GPU_IB *entries,ULONG count,ULONGLONG root,ULONGLONG cookie) {
     if(g->Fault)return (NTSTATUS)g->Fault;
     if(!g->Online || !entries || !count || count>GPU_MAX_COMMANDS)return STATUS_INVALID_PARAMETER;
+    ULONGLONG vaLimit=0x8000000000ULL;
+#ifdef QCDX_KM_8750
+    if(g->Va48Active)vaLimit=0x1000000000000ULL;
+#endif
     for(ULONG i=0;i<count;i++)if(!entries[i].Words || entries[i].Words>0xfffff ||
-        (entries[i].Address&3) || !entries[i].Address || entries[i].Address>=0x8000000000ULL ||
-        (ULONGLONG)entries[i].Words*4>0x8000000000ULL-entries[i].Address)return STATUS_INVALID_PARAMETER;
+        (entries[i].Address&3) || !entries[i].Address || entries[i].Address>=vaLimit ||
+        (ULONGLONG)entries[i].Words*4>vaLimit-entries[i].Address)return STATUS_INVALID_PARAMETER;
 #ifdef QCDX_KM_8750
     if(g->NrRings>1u) {
         return SubmitRootBatchMultiRing(g,0u,entries,count,root,cookie,NULL);

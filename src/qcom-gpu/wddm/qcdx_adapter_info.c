@@ -265,8 +265,8 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
         c->PageTableUpdateRequireAddressSpaceIdle = 0;
         c->InvalidTlbEntriesNotCached = 1;
         c->PageTableUpdateMode = DXGK_PAGETABLEUPDATE_CPU_VIRTUAL;
-        c->VirtualAddressBitCount = 39;
-        c->PageTableLevelCount = 3;
+        c->VirtualAddressBitCount = QcdxVaBits(a);
+        c->PageTableLevelCount = QcdxPtLevels(a);
         return STATUS_SUCCESS;
     }
 
@@ -276,7 +276,7 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
             return STATUS_INVALID_PARAMETER;
         }
         const DXGK_QUERYPAGETABLELEVELDESCIN *in = q->pInputData;
-        if (in->PhysicalAdapterIndex || in->LevelIndex > 2) return STATUS_INVALID_PARAMETER;
+        if (in->PhysicalAdapterIndex || in->LevelIndex >= QcdxPtLevels(a)) return STATUS_INVALID_PARAMETER;
         DXGK_PAGE_TABLE_LEVEL_DESC *c = q->pOutputData;
         RtlZeroMemory(c, sizeof(*c));
         c->PageTableIndexBitCount = 9;
@@ -301,7 +301,7 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
             c->MonitoredValueStride = 8u;
             c->MapToGpuSystemProcess = TRUE;
             c->MinimumAddress = QCDX_USER_VA_BASE;
-            c->MaximumAddress = QCDX_USER_VA_END - 1ULL;
+            c->MaximumAddress = QcdxUserVaEnd(a) - 1ULL;
         }
         return STATUS_SUCCESS;
     }
@@ -559,12 +559,13 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
          */
         p->gpuVaMode = QCT_GPUVA_MODE_NON_SVM_39BIT;
         /*
-         * Adreno 830 SMMUv2 has 39-bit GPU virtual addressing (VirtualAddressBitCount = 39),
-         * whereas D3D12Core.dll enforces >= 40-bit GPU VA for Feature Level 12_2+.
-         * Keeping QCT_HW_FEATURE_BIT2 cleared instructs qcdx12arm64xum.dll (0x1800b7c6c)
-         * to advertise Feature Level 12_1 (3DPIPELINELEVEL_12_1), which is 100% valid on 39-bit SMMUv2.
+         * When 48-bit 4-level SMMUv2 is active (VirtualAddressBitCount = 48 >= 40), set
+         * QCT_HW_FEATURE_BIT2 (bit 2) so qcdx12arm64xum.dll (0x1800b7c6c) advertises full
+         * DirectX 12 Ultimate: Feature Level 12_2 (0xC200) + RaytracingTier 1.1 alongside
+         * MeshShaderTier 1, VRS Tier 2, SamplerFeedback Tier 1.0, and Shader Model 6.8.
+         * On 39-bit 3-level fallback, keep hwFeatureBits = 0 (Feature Level 12_1).
          */
-        p->hwFeatureBits = 0u;
+        p->hwFeatureBits = QcdxVa48Active(a) ? QCT_HW_FEATURE_BIT2 : 0u;
         p->smmuCaps = 1u;
         p->preemptionCaps = 1u;
 

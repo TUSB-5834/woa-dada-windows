@@ -26,7 +26,8 @@
 #define QCDX_COMMAND_ADDRESS (QCDX_SEGMENT_ADDRESS + QCDX_SEGMENT_BYTES)
 #define QCDX_SHARED_ADDRESS  A830_SHARED_ADDRESS
 #define QCDX_USER_VA_BASE    0x100000000ULL
-#define QCDX_USER_VA_END     0x8000000000ULL /* 39-bit SMMUv2 VA */
+#define QCDX_USER_VA_END     0x8000000000ULL    /* 39-bit SMMUv2 VA */
+#define QCDX_USER_VA_END_48  0x1000000000000ULL /* 48-bit 4-level SMMUv2 VA (256 TiB) */
 #define QCDX_GMEM_VA_BASE    0x04000000ULL   /* Matches gpu.c REG_A8XX_UCHE_CCHE_GC_GMEM_RANGE_MIN */
 #define QCDX_UCHE_TRAP_BASE  0x1FFFFFFFFF000ULL /* Matches gpu.c REG_A8XX_UCHE_TRAP_BASE */
 
@@ -99,6 +100,7 @@ typedef struct {
 typedef struct {
     PEPROCESS Owner;
     ULONGLONG Root;
+    ULONGLONG UserLowL1Phys; /* 48-bit mode: physical addr of WDDM-owned L1 table attached at L0[0], or 0 */
     volatile ULONGLONG KernelMappedRoot;
     volatile LONG KernelMappedGen;
     KMUTEX Lock;
@@ -120,14 +122,16 @@ typedef struct {
     GPU_BO ZeroPage;
     GPU_BO ZeroL0Table;
     GPU_BO ZeroL1Table;
+    GPU_BO ZeroL2Table;
     ULONGLONG ZeroPagePhys;
     ULONGLONG ZeroL0Phys;
     ULONGLONG ZeroL1Phys;
+    ULONGLONG ZeroL2Phys;
     QCDX_SHARED_MEMORY Shared;
 } QCDX_MEMORY;
 
-#define QCDX_VIDEO_VA_BASE    0x0000008000100000ULL /* 256 GiB high synthetic VA window above 39-bit GPU VA */
-#define QCDX_VIDEO_VA_END     0x000000C000000000ULL
+#define QCDX_VIDEO_VA_BASE    0x0000FE0000100000ULL /* 256 GiB high synthetic VA window at 254 TiB (safe for 39-bit & 48-bit GPU VA) */
+#define QCDX_VIDEO_VA_END     0x0000FE4000000000ULL
 #define QCDX_MAX_MDL_BYTES    (15u * 1024u * 1024u) /* Keep IoAllocateMdl Mdl->Size <= 30768 < 32767 */
 
 #define QCDX_PAGING_SEG1      1u
@@ -796,15 +800,40 @@ static __forceinline VOID QcdxWakeVsync(QCDX_ADAPTER *a) {
     else KeInsertQueueDpc(&a->VsyncWakeDpc, NULL, NULL);
 }
 
-static __forceinline BOOLEAN QcdxValidUserGpuVaRange(ULONGLONG address, ULONGLONG bytes) {
-    if (!bytes || address < 0x10000ULL || address >= QCDX_USER_VA_END) return FALSE;
-    if (bytes > (QCDX_USER_VA_END - address)) return FALSE;
+static __forceinline BOOLEAN QcdxVa48Active(const QCDX_ADAPTER *a) {
+    return (a && a->Hardware.Va48Active != 0u) ? TRUE : FALSE;
+}
+
+static __forceinline ULONG QcdxVaBits(const QCDX_ADAPTER *a) {
+    return QcdxVa48Active(a) ? 48u : 39u;
+}
+
+static __forceinline ULONG QcdxPtLevels(const QCDX_ADAPTER *a) {
+    return QcdxVa48Active(a) ? 4u : 3u;
+}
+
+static __forceinline ULONG QcdxRootPtLevel(const QCDX_ADAPTER *a) {
+    return QcdxVa48Active(a) ? 3u : 2u;
+}
+
+static __forceinline ULONGLONG QcdxUserVaEnd(const QCDX_ADAPTER *a) {
+    return QcdxVa48Active(a) ? QCDX_USER_VA_END_48 : QCDX_USER_VA_END;
+}
+
+static __forceinline BOOLEAN QcdxValidUserGpuVaRangeEx(const QCDX_ADAPTER *a, ULONGLONG address, ULONGLONG bytes) {
+    ULONGLONG vaEnd = QcdxUserVaEnd(a);
+    if (!bytes || address < 0x10000ULL || address >= vaEnd) return FALSE;
+    if (bytes > (vaEnd - address)) return FALSE;
     ULONGLONG end = address + bytes;
     const ULONGLONG gmemEnd = QCDX_GMEM_VA_BASE + (ULONGLONG)QCT_GMEM_SIZE_ADRENO_830;
     if (address < gmemEnd && end > QCDX_GMEM_VA_BASE) return FALSE;
     const ULONGLONG rsvEnd = QCDX_MINIPORT_RESERVED_ADDR_BASE + QCDX_MINIPORT_RESERVED_ADDR_SIZE;
     if (address < rsvEnd && end > QCDX_MINIPORT_RESERVED_ADDR_BASE) return FALSE;
     return TRUE;
+}
+
+static __forceinline BOOLEAN QcdxValidUserGpuVaRange(ULONGLONG address, ULONGLONG bytes) {
+    return QcdxValidUserGpuVaRangeEx(NULL, address, bytes);
 }
 
 static __forceinline uint32_t QcdxCrc32Dwords(const void *data, size_t dwordCount, uint32_t seed) {

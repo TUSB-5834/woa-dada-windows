@@ -709,6 +709,9 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     (VOID)QcdxReadServiceDwordParam(L"EnableCoherentHtw", &enableCoherentHtw);
     if (enableCoherentHtw > 2u) enableCoherentHtw = 2u;
     a->Hardware.EnableCoherentHtw = enableCoherentHtw;
+    ULONG enable48BitGpuVa = 1u;
+    (VOID)QcdxReadServiceDwordParam(L"Enable48BitGpuVa", &enable48BitGpuVa);
+    a->Hardware.Enable48BitVa = enable48BitGpuVa ? 1u : 0u;
 #if defined(__clang__) && (defined(_M_ARM64) || defined(__aarch64__))
     {
         ULONGLONG ctr = 0;
