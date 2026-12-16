@@ -1612,6 +1612,7 @@ static NTSTATUS UpdatePageTableLocked(QCDX_ADAPTER *a, const DXGK_BUILDPAGINGBUF
                 if (entry->Valid) {
                     if (entry->Zero) {
                         phys[sub] = a->Memory.ZeroPagePhys;
+                        if (sub == 0u) InterlockedIncrement(&a->SchedZeroPteCnt);
                     } else {
                         ULONGLONG pfn = entry->PageAddress + sub;
                         if (pfn >> 32) return STATUS_NOT_SUPPORTED;
@@ -1651,6 +1652,7 @@ static NTSTATUS UpdatePageTableLocked(QCDX_ADAPTER *a, const DXGK_BUILDPAGINGBUF
                     physical = (p->PageTableLevel == 0) ? a->Memory.ZeroPagePhys
                              : (p->PageTableLevel == 1) ? a->Memory.ZeroL0Phys
                                                         : a->Memory.ZeroL1Phys;
+                    InterlockedIncrement(&a->SchedZeroPteCnt);
                 } else {
                     ULONGLONG pfn = entry->PageAddress;
                     if (pfn >> 32) return STATUS_NOT_SUPPORTED;
@@ -1817,12 +1819,112 @@ static NTSTATUS UpdatePageTable(QCDX_ADAPTER *a, const DXGK_BUILDPAGINGBUFFER_UP
     return status;
 }
 
+static NTSTATUS CopyPageTableEntries(QCDX_ADAPTER *a, const DXGK_BUILDPAGINGBUFFER_COPYPAGETABLEENTRIES *p) {
+    if (!a || !p) return STATUS_INVALID_PARAMETER;
+    if (!p->NumRanges) return STATUS_SUCCESS;
+    if (!p->pRanges) return STATUS_INVALID_PARAMETER;
+
+    BOOLEAN anyReplaced = FALSE;
+    BOOLEAN anyBrokeContig = FALSE;
+    for (UINT r = 0u; r < p->NumRanges; r++) {
+        const DXGK_BUILDPAGINGBUFFER_COPY_RANGE *rng = &p->pRanges[r];
+        if (!rng->SrcPageTableAddress || !rng->DstPageTableAddress ||
+            (rng->SrcPageTableAddress & 4095ULL) || (rng->DstPageTableAddress & 4095ULL)) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        int replaced = 0, brokeContig = 0;
+        if (!QcdxCopyPteRangePure((const uint64_t *)(ULONG_PTR)rng->SrcPageTableAddress,
+                                  rng->SrcStartPteIndex,
+                                  (uint64_t *)(ULONG_PTR)rng->DstPageTableAddress,
+                                  rng->DstStartPteIndex,
+                                  rng->NumPageTableEntries,
+                                  0, &replaced, &brokeContig)) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        if (replaced) anyReplaced = TRUE;
+        if (brokeContig) anyBrokeContig = TRUE;
+    }
+
+    /* Break-Before-Make if any copy range partially splits an active ARMv8 64KB PTE_CONT group. */
+    if (anyBrokeContig) QcdxWaitGpuIdleForUnmap(a);
+    BOOLEAN needFlush = (anyReplaced || anyBrokeContig) ? TRUE : FALSE;
+    if (needFlush) InterlockedIncrement(&a->TlbInFlight);
+
+    KeMemoryBarrier();
+    ULONG totalEntries = 0u;
+    for (UINT r = 0u; r < p->NumRanges; r++) {
+        const DXGK_BUILDPAGINGBUFFER_COPY_RANGE *rng = &p->pRanges[r];
+        (VOID)QcdxCopyPteRangePure((const uint64_t *)(ULONG_PTR)rng->SrcPageTableAddress,
+                                   rng->SrcStartPteIndex,
+                                   (uint64_t *)(ULONG_PTR)rng->DstPageTableAddress,
+                                   rng->DstStartPteIndex,
+                                   rng->NumPageTableEntries,
+                                   1, NULL, NULL);
+        KeMemoryBarrier();
+        QcdxFlushPageTable((PVOID)(ULONG_PTR)rng->DstPageTableAddress);
+        totalEntries += rng->NumPageTableEntries;
+    }
+
+    if (needFlush) {
+        InterlockedIncrement(&a->SchedTlbFlushCnt);
+        (VOID)GpuFlushVaRange(&a->Hardware, 0, 0ULL, 0ULL);
+        InterlockedDecrement(&a->TlbInFlight);
+    }
+
+    InterlockedIncrement(&a->SchedCopyPtCnt);
+    if (totalEntries) {
+        InterlockedExchangeAdd(&a->SchedCopyPtEntries, (LONG)totalEntries);
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS APIENTRY QcdxValidateUpdateAllocationProperty(HANDLE adapter,
+                                                       const DXGKARG_VALIDATEUPDATEALLOCPROPERTY *p) {
+    QCDX_ADAPTER *a = adapter;
+    if (!a || !p || !p->hAllocation) return STATUS_INVALID_PARAMETER;
+    InterlockedIncrement(&a->SchedValAllocPropCnt);
+
+    if (p->PropertyMaskValue & ~7u) {
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    QCDX_ALLOCATION *alloc = (QCDX_ALLOCATION *)p->hAllocation;
+    BOOLEAN isSeg1Primary = (alloc->SegmentId == 1u && (alloc->Info.allocFlags & 3u) != 0u);
+
+    if (p->SetAccessedPhysically) {
+        if (!p->Flags.AccessedPhysically && isSeg1Primary) {
+            return STATUS_NOT_SUPPORTED;
+        }
+    }
+    if (p->SetSupportedSegmentSet) {
+        if (!p->SupportedSegmentSet || (p->SupportedSegmentSet & ~3u) != 0u) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        if (isSeg1Primary && !(p->SupportedSegmentSet & 1u)) {
+            return STATUS_NOT_SUPPORTED;
+        }
+    }
+    if (p->SetPreferredSegment) {
+        ULONG prefVal = p->PreferredSegment.Value;
+        for (ULONG idx = 0u; idx < 5u; idx++) {
+            ULONG segId = (prefVal >> (idx * 5u)) & 0x1Fu;
+            if (segId > 2u) {
+                return STATUS_INVALID_PARAMETER;
+            }
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS APIENTRY QcdxBuildPagingBuffer(HANDLE adapter, DXGKARG_BUILDPAGINGBUFFER *p) {
     QCDX_ADAPTER *a = adapter;
     if (!a || !p) return STATUS_INVALID_PARAMETER;
 
     if (p->Operation == DXGK_OPERATION_UPDATE_PAGE_TABLE && !p->pDmaBuffer) {
         return UpdatePageTable(a, &p->UpdatePageTable);
+    }
+    if (p->Operation == DXGK_OPERATION_COPY_PAGE_TABLE_ENTRIES && !p->pDmaBuffer) {
+        return CopyPageTableEntries(a, &p->CopyPageTableEntries);
     }
     if (p->Operation == DXGK_OPERATION_NOTIFY_FENCE_RESIDENCY && !p->pDmaBuffer) {
         return QcdxNotifyNativeFenceResidency(a, &p->NotifyFenceResidency);
@@ -1836,6 +1938,10 @@ NTSTATUS APIENTRY QcdxBuildPagingBuffer(HANDLE adapter, DXGKARG_BUILDPAGINGBUFFE
     if (p->Operation == DXGK_OPERATION_UPDATE_PAGE_TABLE) {
         NTSTATUS status = UpdatePageTable(a, &p->UpdatePageTable);
         if (!NT_SUCCESS(status)) return status;
+    } else if (p->Operation == DXGK_OPERATION_COPY_PAGE_TABLE_ENTRIES) {
+        NTSTATUS status = CopyPageTableEntries(a, &p->CopyPageTableEntries);
+        if (!NT_SUCCESS(status)) return status;
+        dma->Operation = QcdxDmaNop;
     } else if (p->Operation == DXGK_OPERATION_FLUSH_TLB) {
         /*
          * UpdatePageTable synchronously executes GpuFlushVaRange (TLBIVA/TLBIASID + TLBSYNC)

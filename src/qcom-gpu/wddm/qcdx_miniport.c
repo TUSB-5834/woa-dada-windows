@@ -803,6 +803,10 @@ VOID QcdxReloadGpuThermalConfig(QCDX_ADAPTER *a) {
     (VOID)QcdxReadServiceDwordParam(L"EnableContig64kPte", &enableContig64kPte);
     a->EnableContig64kPte = enableContig64kPte ? 1u : 0u;
 
+    ULONG enableZeroPte = 1u;
+    (VOID)QcdxReadServiceDwordParam(L"EnableZeroPte", &enableZeroPte);
+    a->EnableZeroPte = enableZeroPte ? 1u : 0u;
+
     ULONG enableFastCtxSwitch = 1u;
     (VOID)QcdxReadServiceDwordParam(L"EnableFastCtxSwitch", &enableFastCtxSwitch);
     a->Hardware.EnableFastCtxSwitch = enableFastCtxSwitch ? 1u : 0u;
@@ -2359,6 +2363,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT object, PUNICODE_STRING path) {
     d->DxgkDdiSubmitCommand = QcdxSubmitCommand;
     d->DxgkDdiEscape = QcdxEscape;
     d->DxgkDdiBuildPagingBuffer = QcdxBuildPagingBuffer;
+    d->DxgkDdiValidateUpdateAllocationProperty = QcdxValidateUpdateAllocationProperty;
     d->DxgkDdiPreemptCommand = PreemptCommand;
     d->DxgkDdiQueryCurrentFence = QueryCurrentFence;
     d->DxgkDdiGetNodeMetadata = GetNodeMetadata;
@@ -2375,6 +2380,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT object, PUNICODE_STRING path) {
     d->DxgkDdiSetupPriorityBands = QcdxSetupPriorityBands;
     d->DxgkDdiNotifyFocusPresent = QcdxNotifyFocusPresent;
     d->DxgkDdiSetContextSchedulingProperties = QcdxSetContextSchedulingProperties;
+    d->DxgkDdiNotifyContextPriorityChange = QcdxNotifyContextPriorityChange;
     d->DxgkDdiSuspendContext = QcdxSuspendContext;
     d->DxgkDdiResumeContext = QcdxResumeContext;
     d->DxgkDdiResumeHwEngine = ResumeHwEngine;

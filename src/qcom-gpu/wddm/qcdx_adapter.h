@@ -697,6 +697,7 @@ struct QCDX_ADAPTER {
     ULONGLONG LastThermalCfgPoll;
     ULONG EnableGpuLlccPte;
     ULONG EnableContig64kPte;
+    ULONG EnableZeroPte;
     KMUTEX PerfCtrLock;
     struct {
         ULONG Group;
@@ -711,6 +712,12 @@ struct QCDX_ADAPTER {
     volatile LONG SchedCpuBarrierStallCnt;
     volatile LONG SchedFenceRegressCnt;
     volatile LONG SchedResetCnt;
+    volatile LONG SchedCopyPtCnt;
+    volatile LONG SchedCopyPtEntries;
+    volatile LONG SchedZeroPteCnt;
+    volatile LONG SchedValAllocPropCnt;
+    volatile LONG EscapePresentDurCnt;
+    volatile LONG EscapePresentInfo2Cnt;
     ULONG LastResetKindNode;
     ULONG LastResetRingMask;
     ULONG LastResetQueues;
@@ -860,6 +867,8 @@ VOID QcdxReleaseMappings(QCDX_DMA *dma);
 NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION *args);
 NTSTATUS APIENTRY QcdxDestroyAllocation(HANDLE adapter, const DXGKARG_DESTROYALLOCATION *args);
 NTSTATUS APIENTRY QcdxBuildPagingBuffer(HANDLE adapter, DXGKARG_BUILDPAGINGBUFFER *args);
+NTSTATUS APIENTRY QcdxValidateUpdateAllocationProperty(HANDLE adapter,
+                                                       const DXGKARG_VALIDATEUPDATEALLOCPROPERTY *args);
 
 /* qcdx_miniport.c */
 BOOLEAN QcdxReadServiceDwordParam(PCWSTR valueName, PULONG outValue);
@@ -998,6 +1007,8 @@ NTSTATUS APIENTRY QcdxSubmitCommandToHwQueue(HANDLE adapter, const DXGKARG_SUBMI
 NTSTATUS APIENTRY QcdxSignalMonitoredFence(HANDLE context, DXGKARG_SIGNALMONITOREDFENCE *args);
 NTSTATUS APIENTRY QcdxSetupPriorityBands(HANDLE adapter, const DXGKARG_SETUPPRIORITYBANDS *args);
 NTSTATUS APIENTRY QcdxSetContextSchedulingProperties(HANDLE adapter, const DXGKARG_SETCONTEXTSCHEDULINGPROPERTIES *args);
+NTSTATUS APIENTRY QcdxNotifyContextPriorityChange(HANDLE adapter,
+                                                  const DXGKARG_NOTIFYCONTEXTPRIORITYCHANGE *args);
 NTSTATUS APIENTRY QcdxSuspendContext(HANDLE adapter, const DXGKARG_SUSPENDCONTEXT *args);
 NTSTATUS APIENTRY QcdxResumeContext(HANDLE adapter, const DXGKARG_RESUMECONTEXT *args);
 NTSTATUS APIENTRY QcdxSetSchedulingLogBuffer(HANDLE adapter, const DXGKARG_SETSCHEDULINGLOGBUFFER *args);

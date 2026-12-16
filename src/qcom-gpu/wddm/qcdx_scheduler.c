@@ -2437,6 +2437,24 @@ NTSTATUS APIENTRY QcdxSetContextSchedulingProperties(HANDLE adapter, const DXGKA
     return STATUS_SUCCESS;
 }
 
+NTSTATUS APIENTRY QcdxNotifyContextPriorityChange(HANDLE adapter,
+                                                  const DXGKARG_NOTIFYCONTEXTPRIORITYCHANGE *p) {
+    QCDX_ADAPTER *a = adapter;
+    if (!a || !p || !p->hContext) return STATUS_INVALID_PARAMETER;
+    QCDX_CONTEXT *c = p->hContext;
+    if (c->Adapter != a) return STATUS_INVALID_HANDLE;
+
+    ULONG prio = (p->SchedulingPriority < 0) ? 0u : (ULONG)p->SchedulingPriority;
+    if (prio > 31u) prio = 31u;
+
+    KIRQL old;
+    KeAcquireSpinLock(&a->ContextLock, &old);
+    c->Priority = prio;
+    c->InProcessPriority = p->InProcessPriority;
+    KeReleaseSpinLock(&a->ContextLock, old);
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS APIENTRY QcdxSuspendContext(HANDLE adapter, const DXGKARG_SUSPENDCONTEXT *p) {
     QCDX_ADAPTER *a = adapter;
     if (!a || !p || !p->hContext) return STATUS_INVALID_PARAMETER;

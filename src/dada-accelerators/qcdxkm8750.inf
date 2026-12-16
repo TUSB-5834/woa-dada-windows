@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=Display
 ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=12/15/2026,32.0.8750.226
+DriverVer=12/16/2026,32.0.8750.227
 CatalogFile=qcdxkm8750.cat
 PnpLockdown=1
 
@@ -104,6 +104,8 @@ HKR,Parameters,EnableHwCursor,0x00010003,1
 HKR,Parameters,EnableHdrFp16,0x00010003,1
 ; EnableVirtualDisplay: 0=single physical Target 0 only, 1=expose hotpluggable Target 1 virtual DisplayPort (default disconnected at boot)
 HKR,Parameters,EnableVirtualDisplay,0x00010003,1
+; EnableZeroPte: 1=advertise DXGK_GPUMMUCAPS.ZeroInPteSupported (maps zero-read PTEs to shared ZeroPage/ZeroL0/ZeroL1)
+HKR,Parameters,EnableZeroPte,0x00010003,1
 
 [DestinationDirs]
 DriverFiles=13

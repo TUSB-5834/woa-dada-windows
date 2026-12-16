@@ -25,6 +25,9 @@ BOOLEAN QcdxIsEscapeSupported(const QCDX_ADAPTER *a, uint32_t escapeCode) {
     case QCT_ESCAPE_GET_GPU_POWER_INFO:
     case QCT_ESCAPE_GET_GPU_STATIC_INFO_V2:
         return TRUE;
+    case QCT_ESCAPE_PRESENTINFO2:
+    case QCT_ESCAPE_DISPLIB_2:
+        return (a && a->DisplayActive) ? TRUE : FALSE;
     case QCT_ESCAPE_PERFCOUNTER_MULTISELECT:
     case QCT_ESCAPE_PERFCOUNTER_MULTIDESELECT:
     case QCT_ESCAPE_POWERSTATE_GET_NUM_STATES:
@@ -152,6 +155,14 @@ static NTSTATUS QcdxHandleMiniportEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size,
             ext[3] = (uint32_t)a->LastResetQueues;
             ext[4] = (uint32_t)InterlockedCompareExchange(&a->SchedFenceRegressCnt, 0, 0);
             ext[5] = (uint32_t)a->LastResetFlags;
+            if (size >= sizeof(qct_escape_dada_sched_stats_t) + 48u) {
+                ext[6]  = (uint32_t)InterlockedCompareExchange(&a->SchedCopyPtCnt, 0, 0);
+                ext[7]  = (uint32_t)InterlockedCompareExchange(&a->SchedCopyPtEntries, 0, 0);
+                ext[8]  = (uint32_t)InterlockedCompareExchange(&a->SchedZeroPteCnt, 0, 0);
+                ext[9]  = (uint32_t)InterlockedCompareExchange(&a->SchedValAllocPropCnt, 0, 0);
+                ext[10] = (uint32_t)InterlockedCompareExchange(&a->EscapePresentDurCnt, 0, 0);
+                ext[11] = (uint32_t)InterlockedCompareExchange(&a->EscapePresentInfo2Cnt, 0, 0);
+            }
         }
         hdr->status = 0u;
         return STATUS_SUCCESS;
@@ -270,6 +281,21 @@ static NTSTATUS QcdxHandleMiniportEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size,
         if (esc->inStructSize < minInSize || esc->outStructSize < minOutSize) return STATUS_SUCCESS;
         esc->outStatus = 0u;
         esc->secureMemInUse = 0ULL;
+        hdr->status = 0u;
+        return STATUS_SUCCESS;
+    }
+
+    case QCT_ESCAPE_PRESENTINFO2: {
+        /* Matches qcdxkm8480.sys 0x1407434c4..0x140743774: 1252B packet, inSize==0x4A0, numLayers<=10. */
+        if (!a->DisplayActive || size != QCT_ESCAPE_PRESENTINFO2_SIZE) return STATUS_SUCCESS;
+        const qct_escape_present_info2_t *esc = (const qct_escape_present_info2_t *)buf;
+        ULONG numSources = a->NumVidPnSources ? a->NumVidPnSources : 1u;
+        if (esc->inStructSize != QCT_ESCAPE_PRESENTINFO2_IN_SIZE ||
+            esc->vidPnSourceId >= numSources ||
+            esc->numLayers > QCT_ESCAPE_PRESENTINFO2_MAX_LAYERS) {
+            return STATUS_SUCCESS;
+        }
+        InterlockedIncrement(&a->EscapePresentInfo2Cnt);
         hdr->status = 0u;
         return STATUS_SUCCESS;
     }
@@ -850,6 +876,48 @@ static NTSTATUS QcdxHandleEngineEscape(QCDX_ADAPTER *a, PVOID ownerDevice, PVOID
     }
 }
 
+static NTSTATUS QcdxHandleDispLibEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size, qct_escape_header_t *hdr) {
+    switch (hdr->escapeCode) {
+    case QCT_ESCAPE_DISPLIB_2: {
+        /* QCT_DISPLAYESCAPE_CHECKPRESENTDURATION (0x20000002, 160B): matches qcdxkm8480.sys 0x14073aab4..0x14073abf0. */
+        if (!a->DisplayActive || size != QCT_ESCAPE_DISPLIB_CHECKPRESENTDURATION_SIZE) {
+            return STATUS_SUCCESS;
+        }
+        qct_escape_display_check_present_duration_t *esc = (qct_escape_display_check_present_duration_t *)buf;
+        ULONG numSources = a->NumVidPnSources ? a->NumVidPnSources : 1u;
+        if (esc->inStructSize != 8u || esc->outStructSize != 8u || esc->vidPnSourceId >= numSources) {
+            return STATUS_SUCCESS;
+        }
+        uint32_t smaller = 0u, larger = 0u;
+        if (esc->vidPnSourceId == 0u) {
+            if (a->EnableLtpoVrr != 0u) {
+                static const uint32_t kLtpoRates[] = { 120u, 90u, 60u, 40u, 30u, 24u, 10u };
+                QcdxComputePresentDurationPure(kLtpoRates, RTL_NUMBER_OF(kLtpoRates),
+                                               esc->desiredDuration100ns, &smaller, &larger);
+            } else {
+                uint32_t rate = a->RefreshRate ? a->RefreshRate : 120u;
+                QcdxComputePresentDurationPure(&rate, 1u, esc->desiredDuration100ns, &smaller, &larger);
+            }
+        } else {
+            if (!a->VirtDisplay.Connected) {
+                return STATUS_SUCCESS;
+            }
+            uint32_t rate = a->VirtDisplay.RefreshRate ? a->VirtDisplay.RefreshRate : 60u;
+            QcdxComputePresentDurationPure(&rate, 1u, esc->desiredDuration100ns, &smaller, &larger);
+        }
+        esc->closestSmaller100ns = smaller;
+        esc->closestLarger100ns = larger;
+        InterlockedIncrement(&a->EscapePresentDurCnt);
+        hdr->status = 0u;
+        return STATUS_SUCCESS;
+    }
+
+    default:
+        hdr->status = 1u;
+        return STATUS_SUCCESS;
+    }
+}
+
 NTSTATUS APIENTRY QcdxEscape(HANDLE adapter, const DXGKARG_ESCAPE *args) {
     QCDX_ADAPTER *a = adapter;
     if (!a || !args || !args->pPrivateDriverData || args->PrivateDriverDataSize < sizeof(qct_escape_header_t)) {
@@ -872,6 +940,8 @@ NTSTATUS APIENTRY QcdxEscape(HANDLE adapter, const DXGKARG_ESCAPE *args) {
         status = QcdxHandleEngineEscape(a, args->hDevice, args->pPrivateDriverData, args->PrivateDriverDataSize, hdr);
         break;
     case QCT_ESCAPE_TARGET_DISPLIB:
+        status = QcdxHandleDispLibEscape(a, args->pPrivateDriverData, args->PrivateDriverDataSize, hdr);
+        break;
     default:
         hdr->status = 1u;
         status = STATUS_SUCCESS;
