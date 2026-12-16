@@ -864,6 +864,10 @@ VOID QcdxReloadGpuThermalConfig(QCDX_ADAPTER *a) {
             QcdxDpuRefreshCursorColor(a);
         }
     }
+
+    ULONG enableGpuSvm = 1u;
+    (VOID)QcdxReadServiceDwordParam(L"EnableGpuSvm", &enableGpuSvm);
+    a->EnableGpuSvm = (enableGpuSvm <= 2u) ? enableGpuSvm : 1u;
 }
 
 VOID QcdxUbwcGuardTick(QCDX_ADAPTER *a) {

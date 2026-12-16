@@ -549,15 +549,23 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
         p->gpuVaRangeSize = QCDX_GMEM_VA_BASE;
 
         /*
-         * On Windows 11 ARM64, user CPU VA space is 47-bit while Adreno 830 SMMUv2 GPU VA
-         * space is 39-bit (512 GiB). If gpuVaMode <= 47 (e.g. 0), qcdx12arm64xum.dll
-         * (0x18002b3d0 / 0x180113184) enables 1:1 SVM and loops calling VirtualAlloc2()
-         * trying to map >39-bit CPU VAs via MapGpuVirtualAddressCb, leaking millions of VADs.
-         * Reporting QCT_GPUVA_MODE_NON_SVM_39BIT (49, >48) cleanly disables DX12 SVM and
-         * leaves [MinimumAddress, MaximumAddress] = [0, 0] so VidMm assigns valid 39-bit GPU VAs,
-         * while libgsluser.dll (0x1802b5cc4 / 0x1802b5e48) also skips unnecessary VirtualAlloc.
+         * When 48-bit 4-level SMMUv2 is active (VirtualAddressBitCount = 48) and
+         * EnableGpuSvm is enabled, report QCT_GPUVA_MODE_47BIT (47 = 48 - 1, matching
+         * official qcdxkm8480.sys 0x140736fb8) for 64-bit user processes so
+         * qcdx12arm64xum.dll (0x18002b3d0 / 0x180113184), qcdx11arm64xum.dll (0x180036ad0),
+         * and libgsluser.dll (0x180596cd8 / 0x18059c7c8) enable 1:1 47-bit SVM across
+         * [4 GiB .. 0x7FFEFFFFFFFF].
+         * Keep QCT_GPUVA_MODE_NON_SVM_39BIT (49, >48) for:
+         *   - 39-bit SMMUv2 fallback (Va48Active == 0, avoids VirtualAlloc2 VAD leak loop)
+         *   - EnableGpuSvm == 0 (safe fallback / hot-reloadable A/B switch)
+         *   - 32-bit WOW64 processes (IoIs32bitProcess(NULL) == TRUE), whose user VA space
+         *     lies entirely inside [0 .. 4 GiB), reserved by KMD for GMEM + kernel tables.
          */
-        p->gpuVaMode = QCT_GPUVA_MODE_NON_SVM_39BIT;
+        uint32_t gpuVaMode = QCT_GPUVA_MODE_NON_SVM_39BIT;
+        if (QcdxVa48Active(a) && a->EnableGpuSvm != 0u && !IoIs32bitProcess(NULL)) {
+            gpuVaMode = (a->EnableGpuSvm == 2u) ? QCT_GPUVA_MODE_48BIT : QCT_GPUVA_MODE_47BIT;
+        }
+        p->gpuVaMode = gpuVaMode;
         /*
          * When 48-bit 4-level SMMUv2 is active (VirtualAddressBitCount = 48 >= 40), set
          * QCT_HW_FEATURE_BIT2 (bit 2) so qcdx12arm64xum.dll (0x1800b7c6c) advertises full

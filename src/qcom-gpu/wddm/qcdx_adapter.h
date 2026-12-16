@@ -706,6 +706,7 @@ struct QCDX_ADAPTER {
     ULONG PtCacheLineBytes;   /* Detected ARM64 CTR_EL0 DminLine cache line size in bytes (64 on SM8750 Oryon) */
     ULONG EnableFastDpuFlip;  /* Hot-reloadable: 1 = on-demand CTL_START command-mode kickoff (full 120 FPS) */
     ULONG CursorRotMode;      /* Hot-reloadable: 0=rot pos+bmp, 1=rot pos only, 2=rot neither, 3=rot bmp only */
+    ULONG EnableGpuSvm;       /* Hot-reloadable: 0=non-SVM (gpuVaMode=49), 1=47-bit 1:1 SVM (47), 2=48-bit (48) */
     KMUTEX PerfCtrLock;
     struct {
         ULONG Group;
