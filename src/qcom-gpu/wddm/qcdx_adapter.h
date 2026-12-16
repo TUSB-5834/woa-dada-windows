@@ -7,6 +7,7 @@
 #include "memory-layout.h"
 #include "fence-order.h"
 #include "color-config.h"
+#include "qcdx_edid.h"
 
 #define QCDX_TAG 'XDCQ'
 #define QCDX_BASE_NODE_COUNT 2u
@@ -370,21 +371,6 @@ typedef struct {
 } QCDX_MPO_LAYER_STATE;
 
 typedef struct {
-    ULONG HActive;
-    ULONG VActive;
-    ULONG HBlank;
-    ULONG HSyncOffset;
-    ULONG HSyncWidth;
-    ULONG VBlank;
-    ULONG VSyncOffset;
-    ULONG VSyncWidth;
-    ULONG HSyncPositive;
-    ULONG VSyncPositive;
-    ULONG PixelClockKhz;
-    ULONG RefreshHz;
-} QCDX_DPU_DP_TIMING;
-
-typedef struct {
     ULONGLONG Physical;
     ULONGLONG MetaPhysical;
     ULONG Pitch;
@@ -528,6 +514,12 @@ struct QCDX_ADAPTER {
         ULONG PhysEdidLen;
         UCHAR PhysEdid[256];
         QCDX_DPU_DP_TIMING PhysTiming;
+        QCDX_DPU_DP_TIMING PhysModes[QCDX_MAX_PHYS_DP_MODES];
+        ULONG PhysModeCount;
+        ULONGLONG LastDpPollTime;
+        ULONG LastSeenCcOrient;
+        ULONGLONG CableAttachTime;
+        BOOLEAN CableProbePending;
         ULONG PhysLinkRateMbps;
         ULONG PhysActiveLanes;
         ULONG PhysCcOrient;

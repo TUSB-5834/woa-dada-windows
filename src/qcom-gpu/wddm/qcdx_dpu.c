@@ -3604,8 +3604,19 @@ VOID QcdxDpuPreparePanelOff(QCDX_ADAPTER *a) {
     if (!a || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
     QCDX_DPU *d = a->Dpu;
     if (!d || !d->Enabled || d->Stopping) return;
-    /* Wait up to 35 ms for any in-flight DPU flip commit to finish before DSI 0x28 Display Off. */
-    ULONGLONG deadline = KeQueryInterruptTime() + 350000ULL;
+    /*
+     * Wait for any in-flight DPU command-mode commit to finish before DSI 0x28 Display Off.
+     * At LTPO 10 Hz (100 ms TE) or 1 Hz (1000 ms TE), 35 ms is shorter than one frame period
+     * and causes DadaPanelPower(FALSE) to collide with an active DSI DMA transfer.
+     */
+    ULONGLONG waitSpan = 2000000ULL; /* 200 ms floor */
+    ULONGLONG period = d->Period;
+    if (period > 0ULL) {
+        ULONGLONG twoFrames = period * 2ULL + 200000ULL;
+        if (twoFrames > waitSpan) waitSpan = twoFrames;
+    }
+    if (waitSpan > 15000000ULL) waitSpan = 15000000ULL; /* cap at 1.5 s */
+    ULONGLONG deadline = KeQueryInterruptTime() + waitSpan;
     LARGE_INTEGER delay;
     delay.QuadPart = -10000LL; /* 1 ms */
     while (d->TxState != 0u && d->TxState != 4u && d->Enabled && !d->Stopping &&

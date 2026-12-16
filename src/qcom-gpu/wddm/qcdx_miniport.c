@@ -1358,11 +1358,14 @@ static NTSTATUS ResetToFence(QCDX_ADAPTER *a, ULONG aborted[QCDX_MAX_NODES], BOO
 }
 
 static NTSTATUS SetPowerState(PVOID context, ULONG uid, DEVICE_POWER_STATE state, POWER_ACTION action) {
+    QCDX_ADAPTER *a = context;
+    if (a) {
+        QcdxTraceRecord(a, 0xFCu, 0x10000000u | (uid & 0xFFFFu), (ULONG)state, (ULONG)action, STATUS_SUCCESS);
+    }
     if (action == PowerActionShutdown || action == PowerActionShutdownReset || action == PowerActionShutdownOff) {
         return STATUS_SUCCESS;
     }
     if (state < PowerDeviceD0 || state > PowerDeviceD3) return STATUS_INVALID_PARAMETER;
-    QCDX_ADAPTER *a = context;
     if (a && a->DisplayActive && uid == 0) {
         return QcdxDisplaySetPower(a, uid, state == PowerDeviceD0);
     }
