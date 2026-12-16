@@ -56,10 +56,16 @@ the `PMIC_RTR_ADSP_APPS` GLINK broker extension in `dada_sensors.sys` (`src/dada
   - `dada_power_cli.exe dppll`: `ok=1`, `mask=0x7` — RBR (1.62G), HBR (2.7G), and HBR2 (5.4G) PLLs
     all locked (`C_READY(0x2F0)=0x03`, `CMN_STATUS(0x2C8)=0xA3`, `DP_PHY_STATUS(0x0E4)=0x07`).
   - `dada_power_cli.exe dpedid`: `ok=1`, `conn=1`, `edidLen=256`, `mode=1920x1080@60Hz pclk=148500kHz`.
-  - `dada_power_cli.exe dpvid` + `qcdxkm8750.sys` `32.0.8750.224`: `LT(cr=1,eq=1)` on HBR2
-    `5400Mbps × 1-lane`, `mlRdy=0x00008001` (`READY_FOR_VIDEO=1`), `intr2=0x10000001`, real EDID
-    enumerated in Windows (`DISPLAY\EQV1080`), sustained 60.0 Hz DPU 12.0 `INTF_0` live scanout
-    alongside 120 Hz internal OLED.
+  - `dada_power_cli.exe dpvid 1080p` + `qcdxkm8750.sys` `32.0.8750.226` (`dada_power.sys` `26.12.14.57`):
+    - SM8750 3nm Combo DP PHY (`+0x034/+0x038=0x60`, `DP_PHY+0x074=0x10`, `DP_PHY+0x0C8=0x22`) verified
+      0 diffs across all 139 non-zero `dp_phy`/`dp_ln_tx0`/`dp_pll` registers vs Android golden.
+    - `LT(cr=1,eq=1)` on HBR2 `5400Mbps × 1-lane` (`Pin D`, `QMP_COM_PHY_MODE_CTRL=0x03`) on both `CC1`
+      and `CC2` with simultaneous USB 3.0 SuperSpeed dock coexistence (`PORTSC2=0x00000e03`).
+    - Real 256B EDID enumerated in Windows (`DISPLAY\IDVED11` `AOC28E850.HDR`, `1920x1080@72Hz`),
+      `dpuIntf0=1 dma2Pipe=1 intfFrames=9212`, `mlRdy=0x00008001`.
+    - Hardware HPD via ADSP `USBC_PAN` (`0xFF010016`) with lockstep `PAN_ACK` recovery: bare dock
+      reports `hpd=0` (no phantom monitor), plugging/unplugging HDMI sink into a live dock auto-adds
+      and auto-removes the external display within ~2 s without disturbing USB 3.0 storage.
 
 ## CLI Usage (`dada_power_cli.exe`)
 

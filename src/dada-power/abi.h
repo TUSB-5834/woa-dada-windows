@@ -33,7 +33,8 @@ enum {
     DADA_DP_VID_OP_PROBE_EDID   = 0,
     DADA_DP_VID_OP_ENABLE_VIDEO = 1,
     DADA_DP_VID_OP_DISABLE      = 2,
-    DADA_DP_VID_OP_STATUS       = 3
+    DADA_DP_VID_OP_STATUS       = 3,
+    DADA_DP_VID_OP_DIAG_DUMP    = 4
 };
 
 typedef struct {
@@ -91,7 +92,8 @@ enum {
     DADA_DP_OP_SELFTEST_PLL = 1,
     DADA_DP_OP_SELFTEST_SBU = 2,
     DADA_DP_OP_ENABLE_TPG   = 3,
-    DADA_DP_OP_DISABLE      = 4
+    DADA_DP_OP_DISABLE      = 4,
+    DADA_DP_OP_DUMP_DPCD    = 5
 };
 
 typedef struct {

@@ -97,6 +97,10 @@ typedef struct {
     dp_u32 PanOrient;
     dp_u32 PanMuxCtrl;
     dp_u32 PanSvid;
+    dp_u32 PanPin;
+    dp_u32 PanHpdState;
+    dp_u32 PanHpdIrq;
+    BOOLEAN PanHpdKnown;
     BOOLEAN UcsiValid;
     DP_UCSI_CONN_STATUS UcsiSt;
 
@@ -263,12 +267,26 @@ static VOID on_pmic_notify(void *ctx, dp_u32 owner, dp_u32 notify_type, const dp
     DP_CONTEXT *c = (DP_CONTEXT *)ctx;
     c->AsyncRxCount++;
 
-    if (owner == DP_OWNER_USBC_PAN && notify_type == DP_USBC_NOTIFY_IND && data && len >= 8u) {
+    if (owner == DP_OWNER_USBC_PAN && (notify_type & 0xFFu) == DP_USBC_NOTIFY_IND && data && len >= 8u) {
+        dp_u32 svid = (notify_type >> 16) & 0xFFFFu;
+        if (svid == 0u) svid = (dp_u32)data[6] | ((dp_u32)data[7] << 8);
         c->PanNotifyCount++;
         c->PanAckPort = data[0];
-        c->PanOrient  = data[1];
-        c->PanMuxCtrl = data[2];
-        c->PanSvid    = (dp_u32)data[6] | ((dp_u32)data[7] << 8);
+        c->PanOrient  = data[1]; /* 0=CC1(NORMAL), 1=CC2(REVERSE), 2=NONE */
+        c->PanMuxCtrl = data[2]; /* 0=NONE, 1=USB3, 2=DP4LN, 3=USB3_DP */
+        c->PanSvid    = svid;
+        if (svid == 0xFF01u && (data[2] & 0x02u) != 0u && len >= 9u) {
+            c->PanPin      = data[8] & 0x3Fu;
+            c->PanHpdState = (data[8] >> 6) & 1u;
+            c->PanHpdIrq   = (data[8] >> 7) & 1u;
+            c->PanHpdKnown = TRUE;
+        } else {
+            /* Detached (orient=2/mux=0), USB-only (mux=1), or non-DP SVID: HPD is definitely LOW! */
+            c->PanPin      = 0u;
+            c->PanHpdState = 0u;
+            c->PanHpdIrq   = 0u;
+            c->PanHpdKnown = TRUE;
+        }
         c->PanNeedAck = 1u;
         c->DirtyFromNotify = 1u;
         c->UcsiDirty = 1u;
@@ -319,8 +337,17 @@ static VOID run_adsp_init_sync(DP_CONTEXT *c) {
     if (!DpPmicMcaWriteI32(&c->Pmic, DP_PROP_CID_CFG, 0x708, on_pmic_notify, c)) errs++;
     if (!DpPmicMcaWriteU8(&c->Pmic, DP_PROP_EU_MODEL, 0u, on_pmic_notify, c)) errs++;
 
+    /* Unblock ADSP's lockstep PAN state machine if a prior driver instance unloaded with an un-ACKed PAN */
+    (void)DpPmicPanSendCmd(&c->Pmic, DP_ALTMODE_PAN_ACK, 0u);
+    DpPmicDrainAsync(&c->Pmic, 30u, on_pmic_notify, c);
     if (DpPmicPanSendCmd(&c->Pmic, DP_ALTMODE_PAN_EN, 0u)) {
         c->PanEnSent = TRUE;
+        DpPmicDrainAsync(&c->Pmic, 100u, on_pmic_notify, c);
+        if (c->PanNeedAck) {
+            c->PanNeedAck = 0u;
+            (void)DpPmicPanSendCmd(&c->Pmic, DP_ALTMODE_PAN_ACK, c->PanAckPort);
+            DpPmicDrainAsync(&c->Pmic, 50u, on_pmic_notify, c);
+        }
     }
 
     if (DpPmicUcsiInit(&c->Pmic, on_pmic_notify, c)) {
@@ -498,6 +525,12 @@ static VOID worker_tick(DP_CONTEXT *c, ULONG tick_no) {
             c->UcsiDirty = 1u;
         }
 
+        if (!c->UcsiInitDone && (tick_no % 5u) == 2u) {
+            if (DpPmicUcsiInit(&c->Pmic, on_pmic_notify, c)) {
+                c->UcsiInitDone = TRUE;
+                c->UcsiDirty = 1u;
+            }
+        }
         if (c->UcsiInitDone && (c->UcsiDirty || (tick_no % 5u) == 1u)) {
             c->UcsiDirty = 0u;
             DP_UCSI_CONN_STATUS ust;
@@ -621,7 +654,11 @@ static VOID worker_tick(DP_CONTEXT *c, ULONG tick_no) {
     s.PanNotifyCount = c->PanNotifyCount;
     s.PanOrient      = c->PanOrient;
     s.PanMuxCtrl     = c->PanMuxCtrl;
-    s.PanSvid        = c->PanSvid;
+    s.PanSvid        = (c->PanSvid & 0xFFFFu) |
+                       ((c->PanPin & 0x3Fu) << 16) |
+                       ((c->PanHpdState & 1u) << 24) |
+                       ((c->PanHpdIrq & 1u) << 25) |
+                       ((c->PanHpdKnown ? 1u : 0u) << 26);
     s.UcsiInitDone   = c->UcsiInitDone ? 1u : 0u;
     s.UcsiValid      = c->UcsiValid ? 1u : 0u;
     if (c->UcsiValid) {
@@ -652,8 +689,14 @@ static VOID worker_tick(DP_CONTEXT *c, ULONG tick_no) {
     BOOLEAN enable_eusb2_host = TRUE;
 
     dp_u32 desired_orient = compute_desired_orient(c, &s);
+    BOOLEAN cable_attached = (desired_orient == 1u || desired_orient == 2u ||
+                              host_dev_active || s.UsbOnline != 0 ||
+                              (c->UcsiValid && c->UcsiSt.Connected != 0));
+    BOOLEAN dp_hpd_attached = cable_attached && (!c->PanHpdKnown || c->PanHpdState != 0u);
     WdfWaitLockAcquire(c->Lock, NULL);
-    DpTypecSyncAndSample(&c->Typec, c->Dwc3, desired_orient, enable_eusb2_host, host_dev_active, &s);
+    /* Do not let usb_typec.c overwrite QMP_COM_TYPEC_CTRL (0x00 required by SM8750 DP PHY) while DP is active */
+    DpTypecSyncAndSample(&c->Typec, c->Dwc3, c->DpHw.DpActive ? 0u : desired_orient, enable_eusb2_host, host_dev_active, &s);
+    DpHwPollHotplug(&c->DpHw, &c->I2c3, dp_hpd_attached);
     WdfWaitLockRelease(c->Lock);
 
     /* Battery gauge */
@@ -1126,12 +1169,18 @@ static VOID EvtIoDeviceControl(WDFQUEUE queue, WDFREQUEST request, size_t out_le
         } else if (req->Op == DADA_DP_OP_SELFTEST_SBU) {
             DpHwSelfTestSbu(&c->DpHw, &c->I2c3, c->Gpio152, rep);
         } else if (req->Op == DADA_DP_OP_ENABLE_TPG) {
-            DpHwEnableTpg(&c->DpHw, &c->I2c3, req->ReverseCc2 != 0u, req->Lanes ? req->Lanes : 2u, rep);
+            BOOLEAN rev = (req->ReverseCc2 == 2u) || (req->ReverseCc2 == 1u) ||
+                          (req->ReverseCc2 == 0u && c->Snapshot.TypecCcOrient == 2);
+            DpHwEnableTpg(&c->DpHw, &c->I2c3, rev, req->Lanes ? req->Lanes : 2u, rep);
         } else if (req->Op == DADA_DP_OP_DISABLE) {
             DpHwDisable(&c->DpHw, &c->I2c3);
             DpHwProbe(&c->DpHw, &c->I2c3, c->Gpio152, rep);
             rep->Op = DADA_DP_OP_DISABLE;
             rep->Ok = 1u;
+        } else if (req->Op == DADA_DP_OP_DUMP_DPCD) {
+            BOOLEAN rev = (req->ReverseCc2 == 2u) ||
+                          (req->ReverseCc2 == 0u && c->Snapshot.TypecCcOrient == 2);
+            DpHwDumpDpcd(&c->DpHw, &c->I2c3, rev, rep);
         } else {
             RtlZeroMemory(rep, sizeof(*rep));
         }
@@ -1153,9 +1202,35 @@ static VOID EvtIoDeviceControl(WDFQUEUE queue, WDFREQUEST request, size_t out_le
         if (!NT_SUCCESS(st)) { WdfRequestComplete(request, st); return; }
 
         DADA_POWER_DP_VIDEO_REQ req_copy = *req;
-        dp_u32 det_orient = (c->Snapshot.TypecCcOrient == 1 || c->Snapshot.TypecCcOrient == 2)
-                            ? (dp_u32)c->Snapshot.TypecCcOrient
-                            : c->Typec.ActiveOrient;
+        BOOLEAN snap_attached = (c->Snapshot.TypecCcOrient == 1 || c->Snapshot.TypecCcOrient == 2 ||
+                                 c->Snapshot.UsbOnline != 0 || c->Snapshot.UcsiConnected != 0 ||
+                                 c->Snapshot.PdDataRole == 2 || c->Snapshot.OtgBoostEnStat != 0);
+        dp_u32 det_orient = 0u;
+        if (c->PanHpdKnown) {
+            if (c->PanHpdState != 0u && snap_attached) {
+                if (c->PanOrient == 0u || c->PanOrient == 1u) {
+                    det_orient = (c->PanOrient == 1u) ? 2u : 1u;
+                } else if (c->Snapshot.TypecCcOrient == 1 || c->Snapshot.TypecCcOrient == 2) {
+                    det_orient = (dp_u32)c->Snapshot.TypecCcOrient;
+                } else if (c->Typec.ActiveOrient == 1u || c->Typec.ActiveOrient == 2u) {
+                    det_orient = c->Typec.ActiveOrient;
+                }
+            }
+        } else if (c->Snapshot.TypecCcOrient == 1 || c->Snapshot.TypecCcOrient == 2) {
+            det_orient = (dp_u32)c->Snapshot.TypecCcOrient;
+        } else if (snap_attached && (c->Typec.ActiveOrient == 1u || c->Typec.ActiveOrient == 2u)) {
+            det_orient = c->Typec.ActiveOrient;
+        }
+        if (req_copy.Op == DADA_DP_VID_OP_PROBE_EDID && req_copy.ReverseCc2 == 0u &&
+            c->PanHpdKnown && c->PanHpdState == 0u) {
+            RtlZeroMemory(rep, sizeof(*rep));
+            rep->Size    = sizeof(*rep);
+            rep->Version = DADA_POWER_ABI_VERSION;
+            rep->Op      = DADA_DP_VID_OP_PROBE_EDID;
+            rep->Ok      = 0u;
+            WdfRequestCompleteWithInformation(request, STATUS_SUCCESS, sizeof(*rep));
+            return;
+        }
         WdfWaitLockAcquire(c->Lock, NULL);
         DpHwVideoControl(&c->DpHw, &c->I2c3, det_orient, &req_copy, rep);
         WdfWaitLockRelease(c->Lock);

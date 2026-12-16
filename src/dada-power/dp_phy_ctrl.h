@@ -31,8 +31,13 @@ typedef struct {
     dp_u32  CachedEdidLen;
     dp_u8   CachedEdid[256];
     DP_EDID_MODE CachedMode;
+    dp_u32  LinkDropCount;
+    dp_u32  HotplugPollDiv;
     dp_u32  SavedComMode;
     dp_u32  SavedComOvrd;
+    dp_u32  SavedComTypec;
+    dp_u8   ActivePhyLanes;
+    BOOLEAN ActivePhyReverse;
 } DP_HW_CTX;
 
 NTSTATUS DpHwInit(DP_HW_CTX *hw);
@@ -68,6 +73,10 @@ VOID DpHwEnableTpg(
 );
 
 VOID DpHwDisable(DP_HW_CTX *hw, DP_I2C_BUS *i2c3);
+
+VOID DpHwDumpDpcd(DP_HW_CTX *hw, DP_I2C_BUS *i2c3, BOOLEAN reverse_cc2, DADA_POWER_DP_REP *rep);
+
+VOID DpHwPollHotplug(DP_HW_CTX *hw, DP_I2C_BUS *i2c3, BOOLEAN cable_attached);
 
 VOID DpHwVideoControl(
     DP_HW_CTX *hw,

@@ -108,9 +108,10 @@ static VOID dispatch_async(const dp_u8 *pkt, dp_u32 len, DP_PMIC_NOTIFY_CB cb, v
     dp_u32 owner = rd_le32(pkt);
     dp_u32 type = rd_le32(pkt + 4u);
     dp_u32 op = rd_le32(pkt + 8u);
-    /* Both type==2 (NOTIFY) and USBC_PAN USBC_NOTIFY_IND (0x16) / UCSI NOTIFY_IND (0x13) */
-    if (type == 2u || (owner == DP_OWNER_USBC_PAN && op == DP_USBC_NOTIFY_IND) ||
-        (owner == DP_OWNER_USBC && op == DP_UCSI_NOTIFY_IND)) {
+    /* Both type==2 (NOTIFY) and USBC_PAN USBC_NOTIFY_IND (0x16, with SVID in bits 31:16 e.g. 0xFF010016)
+     * or UCSI NOTIFY_IND (0x13) */
+    if (type == 2u || (owner == DP_OWNER_USBC_PAN && (op & 0xFFu) == DP_USBC_NOTIFY_IND) ||
+        (owner == DP_OWNER_USBC && (op & 0xFFu) == DP_UCSI_NOTIFY_IND)) {
         cb(ctx, owner, op, pkt + 12u, len - 12u);
     }
 }

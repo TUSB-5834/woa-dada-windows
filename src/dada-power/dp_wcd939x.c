@@ -99,7 +99,20 @@ BOOLEAN DpWcd939xProbe(DP_I2C_BUS *bus, PUCHAR reset_gpio_base, DP_WCD939X_STATE
 }
 
 BOOLEAN DpWcd939xSetAuxMode(DP_I2C_BUS *bus, BOOLEAN enable_dp, BOOLEAN reverse_cc2, BOOLEAN keep_usb) {
-    /* Follow mainline wcd939x_usbss_set() cleanly while preserving device enable bit 7 */
+    /* Fast no-op path: if the switch matrix is already in the exact requested state,
+     * avoid pulsing WCD_USBSS_AUDIO_FSM_START (keeps USB 2.0 D+/D- 100% glitch-free). */
+    dp_u8 cur403 = 0u, cur404 = 0u;
+    dp_u8 want403 = WCD_SW_EN_DEVICE |
+                    (keep_usb ? (WCD_SW_EN_DNL | WCD_SW_EN_DPR) : 0u) |
+                    (enable_dp ? (WCD_SW_EN_DP_AUXP | WCD_SW_EN_DP_AUXM) : 0u);
+    dp_u8 want404 = (keep_usb ? (WCD_SW_SEL0_DNL_DN | WCD_SW_SEL0_DPR_DP) : 0u) |
+                    (enable_dp ? (reverse_cc2 ? WCD_SW_SEL0_DP_AUXP_MG2 : WCD_SW_SEL0_DP_AUXM_MG2) : 0u);
+    if (DpWcd939xReadReg(bus, WCD_USBSS_SWITCH_ENABLE, &cur403) &&
+        DpWcd939xReadReg(bus, WCD_USBSS_SWITCH_SELECT0, &cur404) &&
+        cur403 == want403 && cur404 == want404) {
+        return TRUE;
+    }
+
     if (!DpWcd939xUpdateBits(bus, WCD_USBSS_SWITCH_ENABLE,
                              WCD_SW_EN_DP_AUXP | WCD_SW_EN_DP_AUXM |
                              WCD_SW_EN_SENSE | WCD_SW_EN_MIC | WCD_SW_EN_AGND |
@@ -125,7 +138,7 @@ BOOLEAN DpWcd939xSetAuxMode(DP_I2C_BUS *bus, BOOLEAN enable_dp, BOOLEAN reverse_
     }
 
     if (keep_usb) {
-        (void)DpWcd939xUpdateBits(bus, WCD_USBSS_EQUALIZER1, WCD_EQ1_EN, WCD_EQ1_EN);
+        (void)DpWcd939xUpdateBits(bus, WCD_USBSS_EQUALIZER1, 0xC0u, 0xC0u);
         (void)DpWcd939xUpdateBits(bus, WCD_USBSS_SWITCH_SELECT0,
                                   WCD_SW_SEL0_DNL_MASK | WCD_SW_SEL0_DPR_MASK,
                                   WCD_SW_SEL0_DNL_DN | WCD_SW_SEL0_DPR_DP);
@@ -135,8 +148,8 @@ BOOLEAN DpWcd939xSetAuxMode(DP_I2C_BUS *bus, BOOLEAN enable_dp, BOOLEAN reverse_
     }
 
     if (enable_dp) {
-        /* Leakage canceller coefficient = 5 + OVPON_CM bits (wcd939x-usbss.c L495-528) */
-        if (!DpWcd939xUpdateBits(bus, WCD_USBSS_DISP_AUXP_CTL, WCD_USBSS_DISP_AUXP_LK_MASK, 5u)) return FALSE;
+        /* Leakage canceller coefficient = 1 (matching Android Xiaomi 15 2-000e reg 0x81=0xC1, 0x80=0xE0) */
+        if (!DpWcd939xUpdateBits(bus, WCD_USBSS_DISP_AUXP_CTL, WCD_USBSS_DISP_AUXP_LK_MASK, 1u)) return FALSE;
         if (!DpWcd939xUpdateBits(bus, WCD_USBSS_DISP_AUXP_THRESH, WCD_USBSS_DISP_AUXP_OVPON_CM, WCD_USBSS_DISP_AUXP_OVPON_CM)) return FALSE;
 
         /* Normal (CC1): AUXP->MG1 (0), AUXM->MG2 (1). Reverse (CC2): AUXP->MG2 (1), AUXM->MG1 (0). */
