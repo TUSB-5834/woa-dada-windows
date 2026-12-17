@@ -522,8 +522,13 @@ VOID GpuOobClear(GPU *g,ULONG oobType) {
         if(g->IfpcGpuOobRef==0u)return;
         if(--g->IfpcGpuOobRef > 0u)return;
     }
+    ULONG ackBit=1u<<(31u-oobType);
     ULONG clrBit=1u<<(31u-2u*oobType);
+    Gw(g,REG_A6XX_GMU_GMU2HOST_INTR_CLR,ackBit);
     Gw(g,REG_A6XX_GMU_HOST2GMU_INTR_SET,clrBit);
+    /* Match qcdxkm8480.sys A8xGmuSetGpuPower (0x140049bc0..0x140049c40): confirm clrBit
+     * drains from GMU_HOST2GMU_INTR_RAW_STATUS (0x1F996) so back-to-back Clear->Set cannot race. */
+    (VOID)GpuPoll(g->Registers,REG_A6XX_GMU_HOST2GMU_INTR_RAW_STATUS*4u,clrBit,0u,8000u);
 }
 NTSTATUS GpuFencedWrite(GPU *g,ULONG regWord,ULONG value,ULONG fenceMask) {
     if(!g || !g->Registers)return STATUS_INVALID_PARAMETER;
@@ -544,15 +549,20 @@ NTSTATUS GpuFencedWrite(GPU *g,ULONG regWord,ULONG value,ULONG fenceMask) {
     InterlockedIncrement(&g->IfpcFencedTimeouts);
     return STATUS_IO_TIMEOUT;
 }
-NTSTATUS GpuWaitActiveTransition(GPU *g) {
+NTSTATUS GpuWaitActiveTransitionEx(GPU *g,ULONG maxUs) {
     if(!g || !g->Registers)return STATUS_INVALID_PARAMETER;
-    /* Match Xiaomi 15 gen8_gmu_wait_for_active_transition (0x5a620): wait up to 50 ms for
-     * GMU_PWR_COL_STATE (0x1F7E9) [3:0] == 0 (active). */
-    for(ULONG tries=0u;tries<10000u;tries++) {
+    ULONG steps=(maxUs+4u)/5u;
+    if(steps==0u)steps=1u;
+    for(ULONG tries=0u;tries<steps;tries++) {
         if((Gr(g,REG_A8XX_GMU_PWR_COL_STATE) & 0xFu)==0u)return STATUS_SUCCESS;
         KeStallExecutionProcessor(5);
     }
     return STATUS_IO_TIMEOUT;
+}
+NTSTATUS GpuWaitActiveTransition(GPU *g) {
+    /* Match Xiaomi 15 gen8_gmu_wait_for_active_transition (0x5a620): wait up to 50 ms for
+     * GMU_PWR_COL_STATE (0x1F7E9) [3:0] == 0 (active). */
+    return GpuWaitActiveTransitionEx(g,50000u);
 }
 NTSTATUS GpuIfpcSetActive(GPU *g,BOOLEAN active) {
     if(!g || KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;

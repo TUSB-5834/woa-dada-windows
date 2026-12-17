@@ -95,7 +95,7 @@ static BOOLEAN PreemptTriggerDirql(PVOID context) {
     if(curState==GPU_PREEMPT_TRIGGERED) {
         /* If hardware already cleared STOP (missed/coalesced CP_SW IRQ), complete immediately.
          * Never complete while STOP is still 1 (a delayed CP_SW from a prior inline switch may still be latched). */
-        if(!GpuGxIsOn(g) || Gr(g,REG_A6XX_GMU_AO_AHB_FENCE_CTRL)!=0u)return TRUE;
+        if(!GpuGxIsOn(g) || (Gr(g,REG_A6XX_GMU_AO_AHB_FENCE_CTRL) & 3u)!=0u)return TRUE;
         ULONG prevAp0=PreemptEnterAperture0(g);
         ULONG sw0=Gr(g,REG_A8XX_CP_CONTEXT_SWITCH_CNTL);
         if(!(sw0 & GPU_CTX_SW_CNTL_STOP)) {
@@ -172,7 +172,7 @@ static BOOLEAN PreemptTriggerDirql(PVOID context) {
         Gw(g,REG_A8XX_GMU_PWR_COL_PREEMPT_KEEPALIVE,1u);
         (VOID)Gr(g,REG_A8XX_GMU_PWR_COL_PREEMPT_KEEPALIVE);
         heldPreemptKeepalive=TRUE;
-        if(Gr(g,REG_A6XX_GMU_AO_AHB_FENCE_CTRL)==0u && GpuGxIsOn(g)) {
+        if((Gr(g,REG_A6XX_GMU_AO_AHB_FENCE_CTRL) & 3u)==0u && GpuGxIsOn(g)) {
             ULONG prevApChk=PreemptEnterAperture0(g);
             BOOLEAN stopBusy=(Gr(g,REG_A8XX_CP_CONTEXT_SWITCH_CNTL) & GPU_CTX_SW_CNTL_STOP) != 0u;
             PreemptLeaveAperture0(g,prevApChk);
@@ -239,8 +239,15 @@ static BOOLEAN PreemptTriggerDirql(PVOID context) {
     ULONGLONG nonPrivAddr=privAddr+GPU_PREEMPT_NONPRIV_OFF;
     ULONGLONG smmuAddr=g->Rings[best].SmmuInfo.Address;
     (VOID)GpuFencedWrite(g,REG_A8XX_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE,(ULONG)privAddr,2u);
-    (VOID)GpuWaitActiveTransition(g);
-    for(ULONG fw=0u;fw<100u && Gr(g,REG_A6XX_GMU_AO_AHB_FENCE_CTRL)!=0u;fw++)KeStallExecutionProcessor(5);
+    /* Bound DIRQL active-transition wait to 2 ms and verify AHB fence [1:0] == 0 before touching
+     * CP_APERTURE_CNTL_HOST (0x81C, outside FENCE_RANGE_0); defer to worker if GX is still waking. */
+    NTSTATUS wakeSt=GpuWaitActiveTransitionEx(g,2000u);
+    for(ULONG fw=0u;fw<100u && (Gr(g,REG_A6XX_GMU_AO_AHB_FENCE_CTRL) & 3u)!=0u;fw++)KeStallExecutionProcessor(5);
+    if(!NT_SUCCESS(wakeSt) || (Gr(g,REG_A6XX_GMU_AO_AHB_FENCE_CTRL) & 3u)!=0u || !GpuGxIsOn(g)) {
+        Gw(g,REG_A8XX_GMU_PWR_COL_PREEMPT_KEEPALIVE,0u);
+        InterlockedExchange(&g->RingSwitchPending,1);
+        return TRUE;
+    }
     ULONG prevAp=PreemptEnterAperture0(g);
     (VOID)GpuFencedWrite(g,REG_A8XX_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE+1u,(ULONG)(privAddr>>32),2u);
     (VOID)GpuFencedWrite(g,REG_A8XX_CP_CONTEXT_SWITCH_SMMU_INFO,(ULONG)smmuAddr,2u);
@@ -352,7 +359,7 @@ static BOOLEAN PreemptTimeoutDirql(PVOID context) {
     GPU *g=(GPU *)context;
     if(!g || !g->Online || g->Fault || g->NrRings<=1u)return TRUE;
     if(InterlockedCompareExchange(&g->PreemptState,0,0)!=GPU_PREEMPT_TRIGGERED)return TRUE;
-    if(!GpuGxIsOn(g) || Gr(g,REG_A6XX_GMU_AO_AHB_FENCE_CTRL)!=0u)return TRUE;
+    if(!GpuGxIsOn(g) || (Gr(g,REG_A6XX_GMU_AO_AHB_FENCE_CTRL) & 3u)!=0u)return TRUE;
     ULONG prevAp=PreemptEnterAperture0(g);
     ULONG rbbmInt=Gr(g,REG_A8XX_RBBM_INT_0_STATUS);
     ULONG swCntl=Gr(g,REG_A8XX_CP_CONTEXT_SWITCH_CNTL);
@@ -1033,14 +1040,20 @@ NTSTATUS GpuPerfCounterWriteSelect(GPU *g,ULONG pipe,ULONG selReg,ULONG countabl
     if(g->Online && g->Registers && !g->Fault) {
         status=GpuOobSet(g,GPU_OOB_GPU_SET);
         if(NT_SUCCESS(status)) {
-            Pipe(g,0);
-            Gw(g,0x0460u,1u); /* RBBM_PERFCTR_CNTL */
-            Gw(g,0x0500u,1u); /* RBBM_SLICE_PERFCTR_CNTL */
-            if(pipe)Pipe(g,pipe);
-            Gw(g,selReg,countable);
-            if(selReg>=0x0441u && selReg<=0x0444u)Gw(g,0x05E0u+(selReg-0x0441u),countable);
-            else if(selReg>=0x9E30u && selReg<=0x9E3Fu)Gw(g,0x9F00u+(selReg-0x9E30u),countable);
-            if(pipe)Pipe(g,0);
+            (VOID)GpuWaitActiveTransitionEx(g,10000u);
+            for(ULONG fw=0u;fw<100u && (Gr(g,REG_A6XX_GMU_AO_AHB_FENCE_CTRL) & 3u)!=0u;fw++)KeStallExecutionProcessor(5);
+            if((Gr(g,REG_A6XX_GMU_AO_AHB_FENCE_CTRL) & 3u)==0u && GpuGxIsOn(g)) {
+                Pipe(g,0);
+                Gw(g,0x0460u,1u); /* RBBM_PERFCTR_CNTL */
+                Gw(g,0x0500u,1u); /* RBBM_SLICE_PERFCTR_CNTL */
+                if(pipe)Pipe(g,pipe);
+                Gw(g,selReg,countable);
+                if(selReg>=0x0441u && selReg<=0x0444u)Gw(g,0x05E0u+(selReg-0x0441u),countable);
+                else if(selReg>=0x9E30u && selReg<=0x9E3Fu)Gw(g,0x9F00u+(selReg-0x9E30u),countable);
+                if(pipe)Pipe(g,0);
+            } else {
+                status=STATUS_DEVICE_NOT_READY;
+            }
             GpuOobClear(g,GPU_OOB_GPU_SET);
         }
     }
@@ -1061,15 +1074,21 @@ NTSTATUS GpuPerfCounterRead(GPU *g,ULONG regLo,BOOLEAN doFlush,PULONG outLo,PULO
         } else {
             status=GpuOobSet(g,GPU_OOB_GPU_SET);
             if(NT_SUCCESS(status)) {
-                Pipe(g,0);
-                if(doFlush) {
-                    Gw(g,0x044Cu,1u); /* RBBM_PERFCTR_FLUSH_HOST_CMD */
-                    Gw(g,0x05EBu,1u); /* RBBM_SLICE_PERFCTR_FLUSH_HOST_CMD */
-                    KeMemoryBarrier();
-                    (VOID)GpuPoll(g->Registers,0x01A1u*4u,1u,1u,200u);
+                (VOID)GpuWaitActiveTransitionEx(g,10000u);
+                for(ULONG fw=0u;fw<100u && (Gr(g,REG_A6XX_GMU_AO_AHB_FENCE_CTRL) & 3u)!=0u;fw++)KeStallExecutionProcessor(5);
+                if((Gr(g,REG_A6XX_GMU_AO_AHB_FENCE_CTRL) & 3u)==0u && GpuGxIsOn(g)) {
+                    Pipe(g,0);
+                    if(doFlush) {
+                        Gw(g,0x044Cu,1u); /* RBBM_PERFCTR_FLUSH_HOST_CMD */
+                        Gw(g,0x05EBu,1u); /* RBBM_SLICE_PERFCTR_FLUSH_HOST_CMD */
+                        KeMemoryBarrier();
+                        (VOID)GpuPoll(g->Registers,0x01A1u*4u,1u,1u,200u);
+                    }
+                    *outLo=Gr(g,regLo);
+                    *outHi=Gr(g,regLo+1u);
+                } else {
+                    status=STATUS_DEVICE_NOT_READY;
                 }
-                *outLo=Gr(g,regLo);
-                *outHi=Gr(g,regLo+1u);
                 GpuOobClear(g,GPU_OOB_GPU_SET);
             }
         }
@@ -1300,7 +1319,12 @@ static NTSTATUS Core(GPU *g) {
     }
 #endif
     Pipe(g,0);Gw(g,REG_A8XX_CP_INTERRUPT_STATUS_MASK_GLOBAL,0xFFFFFFFF);
+#ifdef QCDX_KM_8750
+    g->RbbmIntMask=A8XX_RBBM_INT_0_MASK_DEFAULT;
+    Gw(g,REG_A8XX_RBBM_INT_0_MASK,g->RbbmIntMask);
+#else
     Gw(g,REG_A8XX_RBBM_INT_0_MASK,0xFFFFFFFF);
+#endif
     Gw64(g,REG_A8XX_CP_SQE_INSTR_BASE,g->Sqe.Address);
     Gw64(g,REG_A8XX_CP_AQE_INSTR_BASE_0,g->Aqe.Address);
 #ifdef QCDX_KM_8750
@@ -1436,6 +1460,7 @@ static NTSTATUS StartLocked(GPU *g) {
         g->Rings[r].HeadPacked=0;g->Rings[r].HwSubmitted=0ULL;
     }
     g->CurRing=0u;g->NextRing=GPU_MAX_RINGS;
+    g->RbbmIntMask=0u;
     InterlockedExchange(&g->PreemptState,GPU_PREEMPT_NONE);
     InterlockedExchange(&g->RingSwitchPending,0);
     g->RingSwitchWaitStart=0ULL;
@@ -1479,20 +1504,28 @@ static VOID StopLocked(GPU *g) {
             g->IfpcBootOobHeld=1u;
             g->IfpcActive=0u;
         }
+        (VOID)GpuWaitActiveTransitionEx(g,10000u);
         if(g->NrRings>1u) {
             Gw(g,REG_A8XX_GMU_PWR_COL_PREEMPT_KEEPALIVE,0u);
             InterlockedExchange(&g->PreemptState,GPU_PREEMPT_NONE);
             g->CurRing=0u;g->NextRing=GPU_MAX_RINGS;
         }
-#endif
-        Gw(g,REG_A8XX_CP_SQE_CNTL,3);Gw(g,REG_A6XX_GMU_HOST2GMU_INTR_SET,0x80000000);
-#ifdef QCDX_KM_8750
-        g->IfpcBootOobHeld=0u;
-#endif
+        Gw(g,REG_A8XX_CP_SQE_CNTL,3);
         for(ULONG bit=1;bit<=2;bit++) {
             Gw(g,REG_A6XX_GBIF_HALT,bit);GpuPoll(g->Registers,0x3C46*4,bit,bit,10000);
         }
         Gw(g,REG_A6XX_GBIF_HALT,0);
+        if(g->IfpcBootOobHeld) {
+            GpuOobClear(g,GPU_OOB_BOOT_SLUMBER);
+            g->IfpcBootOobHeld=0u;
+        }
+#else
+        Gw(g,REG_A8XX_CP_SQE_CNTL,3);Gw(g,REG_A6XX_GMU_HOST2GMU_INTR_SET,0x80000000);
+        for(ULONG bit=1;bit<=2;bit++) {
+            Gw(g,REG_A6XX_GBIF_HALT,bit);GpuPoll(g->Registers,0x3C46*4,bit,bit,10000);
+        }
+        Gw(g,REG_A6XX_GBIF_HALT,0);
+#endif
     }
     if(g->Powered && g->Stage>=3)GpuGmuStop(g);
     BOOLEAN powered=g->Powered;g->Powered=FALSE;KeMemoryBarrier();

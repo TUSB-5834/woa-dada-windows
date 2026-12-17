@@ -1302,25 +1302,18 @@ static BOOLEAN InterruptRoutine(PVOID context, ULONG message) {
     QCDX_ADAPTER *a = context;
     BOOLEAN handled = FALSE;
 
-    ULONG preFsr = 0, preFarLo = 0, preFarHi = 0, preRbbm = 0;
     a->Hardware.LastRbbmInt = 0u;
-    if (a->Hardware.Powered && a->Hardware.Registers) {
-        if (a->Hardware.Stage >= 3 && a->Hardware.Vm[0].Tables.Mdl) {
-            PUCHAR m = a->Hardware.Registers + 0xA0000;
-            ULONG cb = a->Hardware.CbBase;
-            ULONG fsr = GpuRead(m, cb + 0x58);
-            if (fsr & 0xC00001FEu) {
-                preFsr = fsr;
-                preFarLo = GpuRead(m, cb + 0x60);
-                preFarHi = GpuRead(m, cb + 0x64);
-            }
-        }
-    }
+    a->Hardware.LastPreFsr = 0u;
+    a->Hardware.LastPreFarLo = 0u;
+    a->Hardware.LastPreFarHi = 0u;
 
     for (ULONG i = 0; i < 4 + RTL_NUMBER_OF(a->Hardware.Vm); i++) {
         if (GpuInterrupt(&a->Hardware, i)) handled = TRUE;
     }
-    preRbbm = a->Hardware.LastRbbmInt;
+    ULONG preFsr = a->Hardware.LastPreFsr;
+    ULONG preFarLo = a->Hardware.LastPreFarLo;
+    ULONG preFarHi = a->Hardware.LastPreFarHi;
+    ULONG preRbbm = a->Hardware.LastRbbmInt;
     if (handled && a->Hardware.Fault && !InterlockedCompareExchange(&a->Failed, (LONG)a->Hardware.Fault, 0)) {
         InterlockedIncrement(&a->TraceFaultCount);
         a->LastFaultFsr = preFsr;
@@ -1507,9 +1500,8 @@ static NTSTATUS SetPowerState(PVOID context, ULONG uid, DEVICE_POWER_STATE state
     return status;
 }
 
-static VOID ResetDevice(PVOID context) {
-    QCDX_ADAPTER *a = context;
-    InterlockedExchange(&a->Failed, STATUS_DEVICE_HARDWARE_ERROR);
+static BOOLEAN ResetDeviceDirql(PVOID context) {
+    QCDX_ADAPTER *a = (QCDX_ADAPTER *)context;
     if (a->Hardware.Powered && a->Hardware.Stage >= 6 && GpuGxIsOn(&a->Hardware)) {
         BOOLEAN heldKa = FALSE;
         if (a->Hardware.IfpcActive) {
@@ -1517,13 +1509,32 @@ static VOID ResetDevice(PVOID context) {
             (VOID)Gr(&a->Hardware, REG_A8XX_GMU_PWR_COL_KEEPALIVE);
             heldKa = TRUE;
         }
-        if (!heldKa || (Gr(&a->Hardware, REG_A6XX_GMU_AO_AHB_FENCE_CTRL) == 0u && GpuGxIsOn(&a->Hardware))) {
+        if (!heldKa || ((Gr(&a->Hardware, REG_A6XX_GMU_AO_AHB_FENCE_CTRL) & 3u) == 0u && GpuGxIsOn(&a->Hardware))) {
             Gw(&a->Hardware, REG_A8XX_CP_SQE_CNTL, 3);
+            a->Hardware.RbbmIntMask = 0u;
             Gw(&a->Hardware, REG_A8XX_RBBM_INT_0_MASK, 0);
         }
         if (heldKa) {
             Gw(&a->Hardware, REG_A8XX_GMU_PWR_COL_KEEPALIVE, 0u);
         }
+    }
+    return TRUE;
+}
+
+static VOID ResetDevice(PVOID context) {
+    QCDX_ADAPTER *a = context;
+    InterlockedExchange(&a->Failed, STATUS_DEVICE_HARDWARE_ERROR);
+    if (!a->Hardware.Powered || a->Hardware.Stage < 6 || !a->Hardware.Registers) return;
+    /* Serialize with InterruptRoutine via SyncExec so GMU_PWR_COL_KEEPALIVE (0x1F7E4)
+     * is never clobbered concurrently across IRQLs. At > DISPATCH_LEVEL (crashdump),
+     * avoid writing 0x1F7E4 and only touch GX if already powered and unfenced. */
+    if (KeGetCurrentIrql() <= DISPATCH_LEVEL && a->Dxgk.DxgkCbSynchronizeExecution && a->Dxgk.DeviceHandle) {
+        BOOLEAN res = FALSE;
+        (VOID)a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, ResetDeviceDirql, a, 0, &res);
+    } else if (GpuGxIsOn(&a->Hardware) && (Gr(&a->Hardware, REG_A6XX_GMU_AO_AHB_FENCE_CTRL) & 3u) == 0u) {
+        Gw(&a->Hardware, REG_A8XX_CP_SQE_CNTL, 3);
+        a->Hardware.RbbmIntMask = 0u;
+        Gw(&a->Hardware, REG_A8XX_RBBM_INT_0_MASK, 0);
     }
 }
 
@@ -1767,14 +1778,31 @@ static NTSTATUS QcdxPopulateDbgInfo(QCDX_ADAPTER *a, UINT reason, PVOID buffer, 
     hdr->RbWptr = (ULONG)(a->Hardware.WriteIndex & 8191u);
     hdr->ActiveKgslRegFix = a->Hardware.KgslRegFix;
     if (a->Hardware.Powered && a->Hardware.Registers) {
-        if (a->Hardware.Stage >= 6 && GpuGxIsOn(&a->Hardware)) {
-            BOOLEAN heldKa = FALSE;
-            if (a->Hardware.IfpcActive) {
-                Gw(&a->Hardware, REG_A8XX_GMU_PWR_COL_KEEPALIVE, 1u);
-                (VOID)Gr(&a->Hardware, REG_A8XX_GMU_PWR_COL_KEEPALIVE);
-                heldKa = TRUE;
+        if (a->Hardware.Stage >= 6) {
+            /* Never touch DIRQL's private GMU_PWR_COL_KEEPALIVE (0x1F7E4) from PASSIVE/DISPATCH.
+             * At PASSIVE_LEVEL, take PowerLock + refcounted GPU_OOB_GPU_SET so GX stays powered
+             * throughout the 60+ register debug dump; at elevated IRQL (bugcheck), skip GX reads
+             * when IFPC is active to avoid any AHB fence / keepalive race. */
+            BOOLEAN lockedPower = FALSE;
+            BOOLEAN heldOob = FALSE;
+            BOOLEAN canReadGx = FALSE;
+            if (!a->Hardware.IfpcActive) {
+                canReadGx = GpuGxIsOn(&a->Hardware) &&
+                            ((Gr(&a->Hardware, REG_A6XX_GMU_AO_AHB_FENCE_CTRL) & 3u) == 0u);
+            } else if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+                KeWaitForSingleObject(&a->Hardware.PowerLock, Executive, KernelMode, FALSE, NULL);
+                lockedPower = TRUE;
+                if (NT_SUCCESS(GpuOobSet(&a->Hardware, GPU_OOB_GPU_SET))) {
+                    heldOob = TRUE;
+                    (VOID)GpuWaitActiveTransitionEx(&a->Hardware, 10000u);
+                    for (ULONG fw = 0u; fw < 100u && (Gr(&a->Hardware, REG_A6XX_GMU_AO_AHB_FENCE_CTRL) & 3u) != 0u; fw++) {
+                        KeStallExecutionProcessor(5);
+                    }
+                    canReadGx = ((Gr(&a->Hardware, REG_A6XX_GMU_AO_AHB_FENCE_CTRL) & 3u) == 0u) &&
+                                GpuGxIsOn(&a->Hardware);
+                }
             }
-            if (!heldKa || (Gr(&a->Hardware, REG_A6XX_GMU_AO_AHB_FENCE_CTRL) == 0u && GpuGxIsOn(&a->Hardware))) {
+            if (canReadGx) {
                 Gw(&a->Hardware, REG_A8XX_CP_APERTURE_CNTL_HOST, 0);
                 (VOID)Gr(&a->Hardware, REG_A8XX_CP_APERTURE_CNTL_HOST);
                 hdr->RbRptrReg = Gr(&a->Hardware, REG_A6XX_CP_RB_RPTR);
@@ -1818,8 +1846,11 @@ static NTSTATUS QcdxPopulateDbgInfo(QCDX_ADAPTER *a, UINT reason, PVOID buffer, 
                 Gw(&a->Hardware, REG_A8XX_CP_APERTURE_CNTL_HOST, 0);
                 (VOID)Gr(&a->Hardware, REG_A8XX_CP_APERTURE_CNTL_HOST);
             }
-            if (heldKa) {
-                Gw(&a->Hardware, REG_A8XX_GMU_PWR_COL_KEEPALIVE, 0u);
+            if (heldOob) {
+                GpuOobClear(&a->Hardware, GPU_OOB_GPU_SET);
+            }
+            if (lockedPower) {
+                KeReleaseMutex(&a->Hardware.PowerLock, FALSE);
             }
         }
         if (a->Hardware.Stage >= 3 && a->Hardware.Vm[0].Tables.Mdl) {

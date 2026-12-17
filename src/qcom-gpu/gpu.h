@@ -130,6 +130,11 @@ typedef struct {
     volatile LONG   IfpcFenceErrCount;  /* Count of non-fatal GMU AO FENCE_ERR (bit 3) IRQs */
     volatile LONG   IfpcAhbBusErrCount; /* Count of non-fatal GMU AO HOST_AHB_BUS_ERROR (bit 5) IRQs */
     ULONG           LastRbbmInt;        /* Last RBBM_INT_0_STATUS captured safely under keepalive in ISR */
+    ULONG           RbbmIntMask;        /* Active REG_A8XX_RBBM_INT_0_MASK shadow (for storm-guard auto-masking) */
+    volatile LONG   RbbmErrMaskCount;   /* Count of non-normal RBBM error bits auto-masked in DIRQL */
+    ULONG           LastPreFsr;         /* CB0 FSR captured in GpuInterrupt(4) on fault */
+    ULONG           LastPreFarLo;       /* CB0 FAR low captured in GpuInterrupt(4) on fault */
+    ULONG           LastPreFarHi;       /* CB0 FAR high captured in GpuInterrupt(4) on fault */
     ULONG           LastFenceStatus;    /* Last GMU_AHB_FENCE_STATUS (0x23B13) seen on FENCE_ERR */
     ULONG           EnableSmartDvfs;    /* 1 = EWMA target-util DVFS + CPU/GPU shared thermal budget, 0 = legacy */
     ULONG           SmartDvfsTargetPct; /* Target GPU busy % for proportional scaling (default 68, range 45..85) */
@@ -212,6 +217,7 @@ BOOLEAN GpuGxIsOn(GPU *gpu);
 NTSTATUS GpuOobSet(GPU *gpu,ULONG oobType);
 VOID GpuOobClear(GPU *gpu,ULONG oobType);
 NTSTATUS GpuFencedWrite(GPU *gpu,ULONG regWord,ULONG value,ULONG fenceMask);
+NTSTATUS GpuWaitActiveTransitionEx(GPU *gpu,ULONG maxUs);
 NTSTATUS GpuWaitActiveTransition(GPU *gpu);
 NTSTATUS GpuIfpcSetActive(GPU *gpu,BOOLEAN active);
 #endif

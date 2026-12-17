@@ -66,33 +66,65 @@ BOOLEAN GpuInterrupt(GPU *g,ULONG index) {
     if(index==0) {
         if(g->Stage<6)return FALSE;
 #ifdef QCDX_KM_8750
+        /* Match official A8xHwlDeviceHandleInterrupts (qcdxkm8480 0x140040ef4): check the
+         * always-on shadow REG_A6XX_GMU_AO_RBBM_INT_UNMASKED_STATUS (0x23B15) BEFORE asserting
+         * KEEPALIVE or touching GX so non-RBBM IRQs (GMU HFI/AO, SMMU) never stall or wake GX. */
+        ULONG rbbmMask=g->RbbmIntMask;
+        if(rbbmMask==0u)return FALSE;
+        ULONG aoRbbm=Gr(g,REG_A6XX_GMU_AO_RBBM_INT_UNMASKED_STATUS);
+        if(aoRbbm!=0xFFFFFFFFu && (aoRbbm & rbbmMask)==0u)return FALSE;
+
         BOOLEAN heldKeepalive=FALSE;
         if(g->IfpcActive) {
             /* GX already collapsed -> RBBM (inside GX) cannot have an active interrupt. */
             if(!GpuGxIsOn(g))return FALSE;
-            /* Match Xiaomi 15 gen8_irq_handler (0x553f8): assert GMU_PWR_COL_KEEPALIVE (0x1F7E4)
-             * and wait for GMU_AO_AHB_FENCE_CTRL (0x23B10) == 0 before reading any GX register. */
+            /* Assert GMU_PWR_COL_KEEPALIVE (0x1F7E4, owned exclusively by DIRQL ISR)
+             * and wait for GMU_AO_AHB_FENCE_CTRL (0x23B10) [1:0] == 0 before reading GX. */
             Gw(g,REG_A8XX_GMU_PWR_COL_KEEPALIVE,1u);
             (VOID)Gr(g,REG_A8XX_GMU_PWR_COL_KEEPALIVE);
             heldKeepalive=TRUE;
-            ULONG fenceCtrl=Gr(g,REG_A6XX_GMU_AO_AHB_FENCE_CTRL);
+            ULONG fenceCtrl=Gr(g,REG_A6XX_GMU_AO_AHB_FENCE_CTRL) & 3u;
             if(fenceCtrl!=0u) {
                 for(ULONG tries=0u;tries<40u && fenceCtrl!=0u;tries++) {
                     if(!GpuGxIsOn(g))break;
                     KeStallExecutionProcessor(5);
-                    fenceCtrl=Gr(g,REG_A6XX_GMU_AO_AHB_FENCE_CTRL);
+                    fenceCtrl=Gr(g,REG_A6XX_GMU_AO_AHB_FENCE_CTRL) & 3u;
                 }
                 if(fenceCtrl!=0u || !GpuGxIsOn(g)) {
                     Gw(g,REG_A8XX_GMU_PWR_COL_KEEPALIVE,0u);
                     return FALSE;
                 }
             }
+            /* Double-read stability check against transient 0x5C00BD00 fence-drop reads. */
+            ULONG v1=Gr(g,REG_A8XX_RBBM_INT_0_STATUS);
+            for(ULONG tries=0u;tries<40u;tries++) {
+                ULONG v2=Gr(g,REG_A8XX_RBBM_INT_0_STATUS);
+                if(v2!=0x5C00BD00u && v2!=0xFFFFFFFFu && v2==v1) {
+                    value=v2;
+                    break;
+                }
+                v1=v2;
+            }
+        } else {
+            value=Gr(g,REG_A8XX_RBBM_INT_0_STATUS);
+            if(value==0x5C00BD00u || value==0xFFFFFFFFu)value=0u;
         }
-        value=Gr(g,REG_A8XX_RBBM_INT_0_STATUS);
-        if(value==0x5C00BD00u || value==0xFFFFFFFFu)value=0u;
+        value &= rbbmMask;
         if(value) {
             g->LastRbbmInt=value;
             Gw(g,REG_A8XX_RBBM_INT_CLEAR_CMD,value);
+            KeMemoryBarrier();
+            /* Storm guard: level-wired sub-block error bits outside CP_CACHE_FLUSH_TS|CP_SW
+             * cannot be cleared by RBBM_INT_CLEAR_CMD alone; mask them in RBBM_INT_0_MASK so
+             * GSI 332 can never lock CPU0 in a 120 s DIRQL storm (0x133 1/0x1E00). */
+            ULONG errBits=value & ~A8XX_RBBM_INT_0_NORMAL_BITS;
+            if(errBits) {
+                ULONG nextMask=rbbmMask & ~errBits;
+                g->RbbmIntMask=nextMask;
+                Gw(g,REG_A8XX_RBBM_INT_0_MASK,nextMask);
+                (VOID)Gr(g,REG_A8XX_RBBM_INT_0_MASK);
+                InterlockedIncrement(&g->RbbmErrMaskCount);
+            }
             if(g->NrRings>1u)GpuPreemptHandleRbbmIntDirql(g,value);
         }
         if(heldKeepalive) {
@@ -136,6 +168,13 @@ BOOLEAN GpuInterrupt(GPU *g,ULONG index) {
         value=GpuRead(m,offset);
         if(index>3 && !(value&0xC00001FEu))return FALSE;
         if(value){
+#ifdef QCDX_KM_8750
+            if(index==4) {
+                g->LastPreFsr=value;
+                g->LastPreFarLo=GpuRead(m,offset+8u);
+                g->LastPreFarHi=GpuRead(m,offset+12u);
+            }
+#endif
             if(index>3) {
                 GpuWrite(m,offset-0x58,GpuRead(m,offset-0x58)&~0x40u);
 
