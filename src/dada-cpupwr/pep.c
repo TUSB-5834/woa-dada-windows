@@ -105,21 +105,26 @@ BOOLEAN SmProcessorNotification(PEPHANDLE handle, ULONG notification, PVOID data
     if (notification == PEP_NOTIFY_PPM_QUERY_VETO_REASONS) {
         if (!data)
             return FALSE;
-        ((PPEP_PPM_QUERY_VETO_REASONS)data)->VetoReasonCount = 1;
+        ((PPEP_PPM_QUERY_VETO_REASONS)data)->VetoReasonCount = 2;
         return TRUE;
     }
     if (notification == PEP_NOTIFY_PPM_QUERY_VETO_REASON) {
-        static const WCHAR reason[] = L"RetentionDisabled";
+        static const WCHAR reason_ret[] = L"RetentionDisabled";
+        static const WCHAR reason_cl5[] = L"ClusterIdleDisabled";
         PPEP_PPM_QUERY_VETO_REASON query = data;
-        if (!query || query->VetoReason != 1)
+        const WCHAR *src;
+        USHORT len;
+        if (!query || (query->VetoReason != 1 && query->VetoReason != 2))
             return FALSE;
+        src = (query->VetoReason == 1) ? reason_ret : reason_cl5;
+        len = (query->VetoReason == 1) ? sizeof(reason_ret) : sizeof(reason_cl5);
         if (!query->Name) {
-            query->NameSize = sizeof(reason);
+            query->NameSize = len;
             return TRUE;
         }
-        if (query->NameSize < sizeof(reason))
+        if (query->NameSize < len)
             return FALSE;
-        RtlCopyMemory(query->Name, reason, sizeof(reason));
+        RtlCopyMemory(query->Name, src, len);
         return TRUE;
     }
     if (notification == PEP_NOTIFY_PPM_PERF_CHECK_COMPLETE) {
@@ -148,7 +153,7 @@ BOOLEAN SmProcessorNotification(PEPHANDLE handle, ULONG notification, PVOID data
         PPEP_PPM_QUERY_CAPABILITIES capabilities = data;
         RtlZeroMemory(capabilities, sizeof(*capabilities));
         capabilities->FeedbackCounterCount = 2;
-        capabilities->IdleStateCount = 2;
+        capabilities->IdleStateCount = 3;
         capabilities->PerformanceStatesSupported = TRUE;
         capabilities->DiscretePerformanceStateCount = SM_LEVEL_COUNT;
         return TRUE;
@@ -239,11 +244,11 @@ BOOLEAN SmProcessorNotification(PEPHANDLE handle, ULONG notification, PVOID data
     case PEP_NOTIFY_PPM_QUERY_IDLE_STATES_V2: {
         PPEP_PPM_QUERY_IDLE_STATES_V2 states = data;
         PEP_PROCESSOR_IDLE_STATE_V2 *idle;
-        if (states->Count != 2)
+        if (states->Count != 3)
             return FALSE;
         idle = states->IdleStates;
-        RtlZeroMemory(idle, 2 * sizeof(*idle));
-        for (i = 0; i < 2; i++) {
+        RtlZeroMemory(idle, 3 * sizeof(*idle));
+        for (i = 0; i < 3; i++) {
             idle[i].Interruptible = TRUE;
             idle[i].CacheCoherent = TRUE;
             idle[i].ThreadContextRetained = TRUE;
@@ -255,15 +260,25 @@ BOOLEAN SmProcessorNotification(PEPHANDLE handle, ULONG notification, PVOID data
          * and large-cluster1-c4 (172+130 us, min 686 us), arm,psci-suspend-param = 0x4. */
         idle[1].Latency = domain ? 3020 : 2220;
         idle[1].BreakEvenDuration = domain ? 6860 : 5600;
+        /* Live dada DTB domain-idle-state: {medium,large}-cluster-cl5
+         * (2150+1983 = 4133 us, min 9144 us), arm,psci-suspend-param = 0x01000054. */
+        idle[2].Latency = 41330;
+        idle[2].BreakEvenDuration = 91440;
         return TRUE;
     }
     case PEP_NOTIFY_PPM_TEST_IDLE_STATE: {
         PPEP_PPM_TEST_IDLE_STATE state = data;
-        state->VetoReason = state->ProcessorState < 2 &&
-                            (!state->ProcessorState || InterlockedCompareExchange(&Sm.Retention, 0, 0)) &&
-                            state->PlatformState == PEP_PLATFORM_IDLE_STATE_NONE
-                                ? 0
-                                : 1;
+        if (state->PlatformState != PEP_PLATFORM_IDLE_STATE_NONE || state->ProcessorState >= 3) {
+            state->VetoReason = 1;
+        } else if (state->ProcessorState == 0) {
+            state->VetoReason = 0;
+        } else if (state->ProcessorState == 1) {
+            state->VetoReason = InterlockedCompareExchange(&Sm.Retention, 0, 0) ? 0 : 1;
+        } else {
+            LONG mask = InterlockedCompareExchange(&Sm.ClusterIdleMask, 0, 0);
+            state->VetoReason =
+                (InterlockedCompareExchange(&Sm.Retention, 0, 0) && ((mask & (1L << domain)) != 0)) ? 0 : 2;
+        }
         return TRUE;
     }
     case PEP_NOTIFY_PPM_IDLE_COMPLETE:
@@ -271,7 +286,7 @@ BOOLEAN SmProcessorNotification(PEPHANDLE handle, ULONG notification, PVOID data
     case PEP_NOTIFY_PPM_IDLE_PRE_EXECUTE:
     case PEP_NOTIFY_PPM_IDLE_EXECUTE: {
         PPEP_PPM_IDLE_EXECUTE state = data;
-        if (state->ProcessorState >= 2 || state->PlatformState != PEP_PLATFORM_IDLE_STATE_NONE ||
+        if (state->ProcessorState >= 3 || state->PlatformState != PEP_PLATFORM_IDLE_STATE_NONE ||
             KeGetCurrentProcessorNumber() != core->Number) {
             state->Status = STATUS_INVALID_PARAMETER;
             return TRUE;
@@ -281,7 +296,21 @@ BOOLEAN SmProcessorNotification(PEPHANDLE handle, ULONG notification, PVOID data
             __dsb(_ARM64_BARRIER_SY);
             if (!state->ProcessorState || !InterlockedCompareExchange(&Sm.Retention, 0, 0)) {
                 __wfi();
-            } else if (SmPsci(SM_CPU_SUSPEND, 4) < 0) {
+            } else if (state->ProcessorState == 2 &&
+                       ((InterlockedCompareExchange(&Sm.ClusterIdleMask, 0, 0) & (1L << domain)) != 0)) {
+                LONG rc = SmPsci(SM_CPU_SUSPEND, SM_PSCI_CL5_STATE);
+                if (rc < 0) {
+                    InterlockedExchange(&Sm.ClusterIdleLastErr, rc);
+                    InterlockedIncrement(&Sm.ClusterIdleRejects);
+                    InterlockedAnd(&Sm.ClusterIdleMask, ~(1L << domain));
+                    if (SmPsci(SM_CPU_SUSPEND, SM_PSCI_C4_STATE) < 0)
+                        __wfi();
+                    else
+                        InterlockedIncrement(&Sm.RetentionEntries);
+                } else {
+                    InterlockedIncrement(&Sm.ClusterIdleEntries[domain]);
+                }
+            } else if (SmPsci(SM_CPU_SUSPEND, SM_PSCI_C4_STATE) < 0) {
                 InterlockedIncrement(&Sm.RetentionRejects);
                 InterlockedExchange(&Sm.Retention, 0);
                 __wfi();

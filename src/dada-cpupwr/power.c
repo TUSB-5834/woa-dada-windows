@@ -235,10 +235,17 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path) {
     SmThermalInitialize();
     SmDdrInitialize();
     Sm.DisplayOn = 1;
+    Sm.PsciVersion = (ULONG)SmPsci(SM_PSCI_VERSION, 0u);
+    Sm.PsciSuspendFeatures = SmPsci(SM_PSCI_FEATURES, SM_CPU_SUSPEND);
+    Sm.PsciSetModeFeatures = SmPsci(SM_PSCI_FEATURES, SM_PSCI_SET_SUSPEND_MODE);
     if (SmReadUlongParam(L"EnableRetention", 1) != 0)
-        Sm.Retention = SmPsci(0x8400000Au, SM_CPU_SUSPEND) >= 0 ? 1 : 0;
+        Sm.Retention = Sm.PsciSuspendFeatures >= 0 ? 1 : 0;
     else
         Sm.Retention = 0;
+    {
+        ULONG cl5_mask = SmReadUlongParam(L"EnableClusterIdle", 0u) & 3u;
+        Sm.ClusterIdleMask = (Sm.Retention && cl5_mask) ? (LONG)cl5_mask : 0;
+    }
     NTSTATUS status = SmScmiInitialize();
     SmInitRecord(status);
     if (!NT_SUCCESS(status))

@@ -6,6 +6,11 @@
 #include "recovery.h"
 
 #define SM_CPU_SUSPEND 0xC4000001u
+#define SM_PSCI_VERSION 0x84000000u
+#define SM_PSCI_FEATURES 0x8400000Au
+#define SM_PSCI_SET_SUSPEND_MODE 0x8400000Fu
+#define SM_PSCI_C4_STATE 0x00000004u
+#define SM_PSCI_CL5_STATE 0x01000054u
 
 typedef struct {
     ULONG Count, Words[120];
@@ -48,6 +53,11 @@ typedef struct {
     SM_CORE Core[8];
     volatile LONG RegisteredMask, Fault, Stopping, Retention, DisplayOn, BoostWake;
     volatile LONG RetentionEntries, RetentionRejects;
+    volatile LONG ClusterIdleMask; /* bit 0 = Perf (D0), bit 1 = Prime (D1) */
+    volatile LONG ClusterIdleEntries[2], ClusterIdleRejects;
+    volatile LONG ClusterIdleLastErr;
+    ULONG PsciVersion;
+    LONG PsciSuspendFeatures, PsciSetModeFeatures;
     PVOID DisplayPowerHandle;
     BOOLEAN DisplayPowerTried;
     ULONG NominalKhz[2];
