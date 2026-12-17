@@ -195,6 +195,25 @@ static NTSTATUS QcdxHandleMiniportEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size,
                                                      ((a->Hardware.CpuAssistBand & 0xFFu) << 8) |
                                                      ((a->Hardware.SmoothUtilPct & 0xFFu) << 16) |
                                                      ((a->Hardware.SmartDvfsTargetPct & 0xFFu) << 24));
+                                if (size >= sizeof(qct_escape_dada_sched_stats_t) + 148u) {
+                                    ext[29] = cxUp ? (uint32_t)Gr(&a->Hardware, REG_A8XX_GMU_PWR_COL_KEEPALIVE) : 0xFFFFFFFFu;
+                                    ext[30] = cxUp ? (uint32_t)Gr(&a->Hardware, REG_A8XX_GMU_PWR_COL_PREEMPT_KEEPALIVE) : 0xFFFFFFFFu;
+                                    ext[31] = cxUp ? (uint32_t)Gr(&a->Hardware, REG_A6XX_GMU_HOST2GMU_INTR_RAW_STATUS) : 0xFFFFFFFFu;
+                                    ext[32] = cxUp ? (uint32_t)Gr(&a->Hardware, REG_A6XX_GMU_GMU2HOST_INTR_INFO) : 0xFFFFFFFFu;
+                                    ext[33] = a->Hardware.PwrupReglist.Cpu
+                                              ? ((const uint32_t *)a->Hardware.PwrupReglist.Cpu)[3]
+                                              : 0u;
+                                    ext[34] = (uint32_t)((a->Hardware.IfpcGpuOobRef & 0xFFu) |
+                                                         ((a->Hardware.IfpcBootOobHeld & 0xFFu) << 8) |
+                                                         ((a->Hardware.EnableIfpc & 0xFFu) << 16) |
+                                                         ((a->Hardware.IfpcActive & 0xFFu) << 24));
+                                    ext[35] = cxUp ? (uint32_t)Gr(&a->Hardware, REG_A6XX_GMU_AO_RBBM_INT_UNMASKED_STATUS) : 0xFFFFFFFFu;
+                                    BOOLEAN gxSafe = cxUp && a->Hardware.Stage >= 6 &&
+                                                     !a->Hardware.IfpcActive &&
+                                                     GpuGxIsOn(&a->Hardware) &&
+                                                     ((Gr(&a->Hardware, REG_A6XX_GMU_AO_AHB_FENCE_CTRL) & 3u) == 0u);
+                                    ext[36] = gxSafe ? (uint32_t)Gr(&a->Hardware, 0x0012u) : 0xDEAD0000u;
+                                }
                             }
                         }
                     }

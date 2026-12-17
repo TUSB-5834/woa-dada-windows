@@ -67,11 +67,11 @@ static VOID EmitPseudoRegAndAmble(GPU *g,ULONG ring,PULONG w,ULONGLONG root,BOOL
     EmitRingWord(g,ring,w,4u);EmitRingWord(g,ring,w,(ULONG)counterVa);EmitRingWord(g,ring,w,(ULONG)(counterVa>>32)&0x1FFFFu);
 }
 static VOID EmitYield(GPU *g,ULONG ring,PULONG w) {
-    /* Match qcdxkm8480.sys (0x140045cf0..0x140045d44): all-zero CP_CONTEXT_SWITCH_YIELD payload. */
+    /* Linux a6xx/a8xx yield payload (0, 0, 1, 0) — verified with 22,480 IFPC collapses in .243. */
     EmitRingWord(g,ring,w,Packet(CP_CONTEXT_SWITCH_YIELD,4u));
     EmitRingWord(g,ring,w,0u);
     EmitRingWord(g,ring,w,0u);
-    EmitRingWord(g,ring,w,0u);
+    EmitRingWord(g,ring,w,1u);
     EmitRingWord(g,ring,w,0u);
 }
 static __forceinline ULONG PreemptEnterAperture0(GPU *g) {
@@ -1469,6 +1469,10 @@ static NTSTATUS Core(GPU *g) {
     status=Idle(g);if(!NT_SUCCESS(status))return status;
     Pipe(g,1);Gw(g,REG_A8XX_RB_GC_GMEM_PROTECT,0x0C000000);Pipe(g,0);
 #ifdef QCDX_KM_8750
+    /* Re-snapshot PwrupReglist after CP_ME_INIT + CP_SET_SECURE_MODE 0 + RB_GC_GMEM_PROTECT
+     * while GPU is 100% idle so any CP registers initialized by CP_ME_INIT (0x8B2/0x84E/0x8AF/
+     * CP_PROTECT) are captured with their post-init values rather than pre-init reset values. */
+    PatchPwrupReglist(g);
     UpdateDynamicPwrupReglist(g,1u<<12,REG_A8XX_RB_GC_GMEM_PROTECT,0x0C000000u);
 #endif
     Gw(g,REG_A8XX_RBBM_CGC_0_PC,0x702);
