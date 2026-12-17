@@ -82,25 +82,129 @@
 #define DADA_HFI_CMD_OFE_ASYNC_CMD_DIRECT     0x0401000Au
 #define DADA_HFI_CMD_OFE_ASYNC_CMD_INDIRECT   0x0401000Eu
 
-/* Domain 1/4 Handle Types (verified against Qualcomm hfi_session_defs.h) */
+/* Domain 1 (IPE/BPS on ICP0) Handle Types (verified against SM8750 hfi_session_defs.h) */
 #define DADA_HFI_HANDLE_TYPE_BPS              0x00000001u
-#define DADA_HFI_HANDLE_TYPE_RT               0x00000002u /* IPE_RT / OFE_RT */
-#define DADA_HFI_HANDLE_TYPE_NRT              0x00000003u /* IPE_NON_RT / OFE_NON_RT */
-#define DADA_HFI_HANDLE_TYPE_SRT              0x00000004u /* IPE_SEMI_RT / OFE_SEMI_RT */
+#define DADA_HFI_HANDLE_TYPE_RT               0x00000002u /* IPE_RT */
+#define DADA_HFI_HANDLE_TYPE_NRT              0x00000003u /* IPE_NON_RT */
+#define DADA_HFI_HANDLE_TYPE_SRT              0x00000004u /* IPE_SEMI_RT */
+#define DADA_HFI_HANDLE_TYPE_BPS_RT           0x00000005u
+#define DADA_HFI_HANDLE_TYPE_BPS_SRT          0x00000006u
+
+/* Domain 4 (OFE on ICP1) Handle Types (verified against SM8750 hfi_session_defs.h & CAMERA_ICP_1) */
+#define DADA_HFI_OFE_HANDLE_TYPE_RT           0x00000001u /* OFE_RT */
+#define DADA_HFI_OFE_HANDLE_TYPE_NRT          0x00000002u /* OFE_NON_RT */
+#define DADA_HFI_OFE_HANDLE_TYPE_SRT          0x00000003u /* OFE_SEMI_RT */
+
+/* Domain 4 (OFE) Async Command Opcodes */
+#define DADA_HFI_OFE_OPCODE_CONFIG_IO         0x00000001u
+#define DADA_HFI_OFE_OPCODE_FRAME_PROCESS     0x00000002u
+#define DADA_HFI_OFE_OPCODE_ABORT             0x00000003u
+#define DADA_HFI_OFE_OPCODE_DESTROY           0x00000004u
+
+/* System Property IDs & Debug Levels (verified against SM8750 hfi_sys_defs.h & CAMERA_ICP*.elf) */
+#define DADA_HFI_PROP_SYS_DEBUG_CFG           0x00000001u
+#define DADA_HFI_PROP_SYS_UBWC_CONFIG         0x00000002u
+#define DADA_HFI_PROP_SYS_UBWC_CONFIG_EX      0x00000009u
+#define DADA_HFI_DEBUG_LVL_ALL                0x0000003Fu /* LOW|MED|HIGH|ERR|FATAL|PERF */
+#define DADA_HFI_DEBUG_MODE_QUEUE             0x00000001u
+
+/* Domain 1 (IPE on ICP0) Async Command Opcodes & Config constants */
+#define DADA_HFI_IPE_OPCODE_CONFIG_IO         0x00000001u
+#define DADA_HFI_IPE_OPCODE_FRAME_PROCESS     0x00000002u
+#define DADA_HFI_IPE_OPCODE_ABORT             0x00000003u
+#define DADA_HFI_IPE_OPCODE_DESTROY           0x00000004u
+
+#define DADA_IPE_MAX_IMAGES                   73u
+#define DADA_IPE_MAX_BATCH                    16u
+#define DADA_IPE_MAX_PASSES                   7u
+#define DADA_IPE_SLOUT_MAX_PORTS              43u
+#define DADA_IPE_IMG_IN_FULL                  0u  /* IPE_INPUT_IMAGE_FULL */
+#define DADA_IPE_IMG_OUT_DISPLAY              8u  /* IPE_OUTPUT_IMAGE_DISPLAY */
+#define DADA_IPE_IMG_OUT_VIDEO                9u  /* IPE_OUTPUT_IMAGE_VIDEO */
+#define DADA_IPE_IMG_OUT_REF_DS_64            13u /* IPE_OUTPUT_REF_DS_64 (required by SM8750 NPS_ONLY pass) */
+#define DADA_IPE_STRIPE_PORT_MAIN_FETCH       0u  /* IPE_MAIN_FETCH */
+#define DADA_IPE_STRIPE_PORT_DISP_OUT         21u /* IPE_DISP_OUT */
+#define DADA_IPE_STRIPE_PORT_VIDEO_OUT        22u /* IPE_VIDEO_OUT */
+#define DADA_IPE_SLOUT_FMT_IDX_VIDEO          0u  /* IPE_OUTPUT_VIDEO */
+#define DADA_IPE_SLOUT_FMT_IDX_DISPLAY        1u  /* IPE_OUTPUT_DISPLAY */
+#define DADA_IPE_OPMODE_RT                    0u
+#define DADA_IPE_OPMODE_NRT                   1u
+#define DADA_IPE_OPMODE_SRT                   2u
+#define DADA_IPE_TOPOLOGY_DEFAULT             0u
+#define DADA_IPE_TOPOLOGY_NPS_ONLY            13u /* CAMERA_ICP.elf 0x4f94 -> 0x52c54 -> single-pass 0x547f4 (no REF_DS_64) */
+#define DADA_IPE_IQ_SETTINGS_BYTES            0x1BACu
+#define DADA_IPE_ICA_GEO_PARAMS_BYTES         0x0260u
+
+/* Image formats (shared IPE/OFE HFI enum IDs verified against CAMERA_ICP.mdt 0x4fb8 / 0x103d4400) */
+#define DADA_OFE_FMT_MIPI_10                  2u
+#define DADA_OFE_FMT_PD_10                    10u
+#define DADA_OFE_FMT_LINEAR_PLAIN_8           11u
+#define DADA_OFE_FMT_UBWC_TP_10               14u
+#define DADA_OFE_FMT_UBWC_NV_12               15u
+#define DADA_OFE_FMT_UBWC_NV12_4R             16u
+#define DADA_OFE_FMT_UBWC_P010                17u
+#define DADA_OFE_FMT_LINEAR_TP_10             18u
+#define DADA_OFE_FMT_LINEAR_P010              19u
+#define DADA_OFE_FMT_LINEAR_NV12              20u
+#define DADA_OFE_FMT_LINEAR_PLAIN_16          21u
+#define DADA_OFE_FMT_ARGB_16_16_16_16         28u /* 0x1c: required by CAMERA_ICP 0x527cf for IPE_OUTPUT_REF_DS_4/16/64 */
+
+/* Default SM8750 dada.dtb UBWC static config values for IPE0 (ICP0) and OFE (ICP1) */
+#define DADA_SM8750_UBWC_FETCH_CFG            0x0003F083u
+#define DADA_SM8750_UBWC_WRITE_CFG            0x0001620Fu
+
+/* OFE Image Formats & Ports (verified against CAMERA_ICP_1.b08 .rodata tables 0x4418..0x4570) */
+#define DADA_OFE_MAX_PASSES                   10u
+#define DADA_OFE_MAX_BATCH                    16u
+#define DADA_OFE_MAX_IN_PORTS                 14u
+#define DADA_OFE_MAX_OUT_PORTS                23u
+#define DADA_OFE_MAX_PLANES                   3u
+#define DADA_OFE_IN_PORT_FE0                  0u
+#define DADA_OFE_OUT_PORT_VIDEO_FULL          0u
+#define DADA_OFE_OUT_PORT_DISPLAY_FULL        1u
+#define DADA_OFE_OPMODE_RT                    0u  /* OFE_REAL_TIME_STREAM */
+#define DADA_OFE_OPMODE_SRT                   1u  /* OFE_SEMI_REAL_TIME_STREAM */
+#define DADA_OFE_OPMODE_NRT                   2u  /* OFE_NON_REAL_TIME_STREAM */
+
+/* SHARED_MEM sub-allocations inside 704 KiB [0x140000..0x1F0000)
+ * Note: cdm_buf (>= 512 KiB) is allocated in a dedicated <4 GiB contiguous DMA buffer
+ * outside SHARED_MEM so HangDump (107 KiB) + CDM BL never overflow and 0x50000..0x90000 is free. */
+#define DADA_OFE_SHMEM_CONFIG_IO_OFF          0x00000u /* 41,456 B (64 KiB slot) */
+#define DADA_OFE_SHMEM_FRAME_PROC_OFF         0x10000u /* 255,144 B (256 KiB slot -> ends 0x4E4A8) */
+#define DADA_OFE_SHMEM_SLOUT_OFF              0x90000u /* 64 KiB Striping Library output */
+#define DADA_OFE_SHMEM_SLOUT_BYTES            0x10000u
+#define DADA_OFE_SHMEM_AUX_OFF                0xA0000u /* 64 KiB aux / CDM program array */
+#define DADA_OFE_SHMEM_AUX_BYTES              0x10000u
+
+#define DADA_HW_MAX_STRIPE_WIDTH              4096u
+#define DADA_OFE_SLOUT_STRIPE_OFFSET          1500u  /* +0x5DC */
+#define DADA_OFE_SLOUT_STRIPE_STRIDE          244u   /* +0xF4 (CAMERA_ICP_1.b17 0x440142e / 0x440171d) */
+#define DADA_OFE_SLOUT_MAX_STRIPES            16u
+
+/* IPE0 (ICP0) SHARED_MEM sub-allocations inside 704 KiB [0x140000..0x1F0000) */
+#define DADA_IPE_SHMEM_CONFIG_IO_OFF          0x00000u /* 14,264 B (64 KiB slot) */
+#define DADA_IPE_SHMEM_FRAME_PROC_OFF         0x10000u /* 69,592 B (128 KiB slot) */
+#define DADA_IPE_SHMEM_SLOUT_OFF              0x30000u /* 64 KiB MultiFrame + stripe[0] */
+#define DADA_IPE_SHMEM_SLOUT_BYTES            0x10000u
+#define DADA_IPE_SHMEM_IQ_OFF                 0x40000u /* 7,084 B IpeIQSettings (64 KiB slot) */
+#define DADA_IPE_SHMEM_IQ_BYTES               0x10000u
+#define DADA_ISP_CDM_BUF_BYTES                0x80000u /* Dedicated 512 KiB <4 GiB CDM + HangDump DMA buffer */
 
 #define DADA_HFI_MSG_SYS_INIT_DONE            0x00020001u
 #define DADA_HFI_MSG_SYS_PC_PREP_DONE         0x00020002u
-#define DADA_HFI_MSG_SYS_PROPERTY_INFO        0x00020003u
+#define DADA_HFI_MSG_SYS_DEBUG                0x00020003u
 #define DADA_HFI_MSG_SYS_IDLE                 0x00020004u
-#define DADA_HFI_MSG_SYS_EVENT_NOTIFY         0x00020005u
+#define DADA_HFI_MSG_SYS_PROPERTY_INFO        0x00020005u
 #define DADA_HFI_MSG_SYS_PING_ACK             0x00020006u
 #define DADA_HFI_MSG_SYS_RESET_ACK            0x00020007u
-#define DADA_HFI_MSG_SYS_DEBUG                0x00020008u
+#define DADA_HFI_MSG_SYS_EVENT_NOTIFY         0x00020008u
 
-#define DADA_HFI_MSG_IPEBPS_CREATE_HANDLE_ACK 0x01020008u
-#define DADA_HFI_MSG_IPEBPS_ASYNC_CMD_ACK     0x0102000Au
-#define DADA_HFI_MSG_OFE_CREATE_HANDLE_ACK    0x04020008u
-#define DADA_HFI_MSG_OFE_ASYNC_CMD_ACK        0x0402000Au
+#define DADA_HFI_MSG_IPEBPS_CREATE_HANDLE_ACK      0x01020008u
+#define DADA_HFI_MSG_IPEBPS_ASYNC_CMD_ACK          0x0102000Au
+#define DADA_HFI_MSG_IPEBPS_ASYNC_CMD_INDIRECT_ACK 0x0102000Eu
+#define DADA_HFI_MSG_OFE_CREATE_HANDLE_ACK         0x04020008u
+#define DADA_HFI_MSG_OFE_ASYNC_CMD_ACK             0x0402000Au
+#define DADA_HFI_MSG_OFE_ASYNC_CMD_INDIRECT_ACK    0x0402000Eu
 
 #pragma pack(push, 1)
 
@@ -178,6 +282,29 @@ typedef struct _DADA_HFI_PKT_SYS_RESET {
     uint64_t client_data;
 } DADA_HFI_PKT_SYS_RESET;
 
+typedef struct _DADA_HFI_PKT_SET_DEBUG_CFG {
+    uint32_t size;
+    uint32_t packet_type;
+    uint32_t num_prop;
+    uint32_t prop_id;
+    uint32_t debug_lvl;
+    uint32_t debug_mode;
+} DADA_HFI_PKT_SET_DEBUG_CFG;
+
+/* Verified against CAMERA_ICP_1.elf DWARF: HFI_UBWC_CONFIG_TYPE_EX (24 B payload, 40 B total packet) */
+typedef struct _DADA_HFI_PKT_SET_UBWC_CFG_EX {
+    uint32_t size;
+    uint32_t packet_type;
+    uint32_t num_prop;
+    uint32_t prop_id;
+    uint32_t bps_fetch_cfg;
+    uint32_t bps_write_cfg;
+    uint32_t ipe_fetch_cfg;
+    uint32_t ipe_write_cfg;
+    uint32_t ofe_fetch_cfg;
+    uint32_t ofe_write_cfg;
+} DADA_HFI_PKT_SET_UBWC_CFG_EX;
+
 typedef struct _DADA_HFI_PKT_CREATE_HANDLE {
     uint32_t size;
     uint32_t packet_type;
@@ -194,6 +321,216 @@ typedef struct _DADA_HFI_PKT_CREATE_HANDLE_ACK {
     uint64_t user_arg1;
     uint64_t user_arg2;
 } DADA_HFI_PKT_CREATE_HANDLE_ACK;
+
+/* Exact match to SM8750 struct hfi_cmd_dev_async (1 fw_handle, indirect IOVA payload = 40 B) */
+typedef struct _DADA_HFI_PKT_DEV_ASYNC_INDIRECT {
+    uint32_t size;
+    uint32_t packet_type;
+    uint32_t opcode;
+    uint64_t user_data1;
+    uint64_t user_data2;
+    uint32_t num_fw_handles;
+    uint32_t fw_handle;
+    uint32_t indirect_iova;
+} DADA_HFI_PKT_DEV_ASYNC_INDIRECT;
+
+/* Exact match to SM8750 struct hfi_cmd_dev_async + struct hfi_cmd_destroy (44 B) */
+typedef struct _DADA_HFI_PKT_DEV_ASYNC_DESTROY {
+    uint32_t size;
+    uint32_t packet_type;
+    uint32_t opcode;
+    uint64_t user_data1;
+    uint64_t user_data2;
+    uint32_t num_fw_handles;
+    uint32_t fw_handle;
+    uint64_t destroy_user_data;
+} DADA_HFI_PKT_DEV_ASYNC_DESTROY;
+
+/* Exact match to SM8750 struct hfi_msg_dev_async_ack header (32 B + msg_data[]) */
+typedef struct _DADA_HFI_PKT_DEV_ASYNC_ACK_HDR {
+    uint32_t size;
+    uint32_t packet_type;
+    uint32_t opcode;
+    uint64_t user_data1;
+    uint64_t user_data2;
+    uint32_t error_type;
+} DADA_HFI_PKT_DEV_ASYNC_ACK_HDR;
+
+typedef struct _DADA_OFE_BUF_LAYOUT {
+    uint32_t stride;
+    uint32_t slice_height;
+} DADA_OFE_BUF_LAYOUT;
+
+/* Verified against CAMERA_ICP_1.b08 & b17 (FE_PASS 0x4400c48..0x4400d0d, WE_PASS 0x4401c4d..0x4401d99): 112 (0x70) B */
+typedef struct _DADA_OFE_IMAGE_DESC {
+    uint32_t format;                               /* +0x00 */
+    uint32_t width;                                /* +0x04 */
+    uint32_t height;                               /* +0x08 */
+    uint32_t bayer_order;                          /* +0x0C (0=R,1=GR,2=B,3=GB) */
+    uint32_t pix_align;                            /* +0x10 (0=LSB,1=MSB) */
+    uint32_t yuv422_order;                         /* +0x14 */
+    uint32_t byte_swap;                            /* +0x18 */
+    uint32_t reserved_1c[9];                       /* +0x1C..+0x3F (36 B; crop/ubwc/misc) */
+    DADA_OFE_BUF_LAYOUT buf_layout[DADA_OFE_MAX_PLANES];      /* +0x40 (24 B: FE0 [0x9e4] & WE [0x1e14] stride!) */
+    DADA_OFE_BUF_LAYOUT meta_buf_layout[DADA_OFE_MAX_PLANES]; /* +0x58 (24 B) */
+} DADA_OFE_IMAGE_DESC;
+
+/* Verified against CAMERA_ICP_1.b08 (ofedomain.c 0x29ce8/0x29d4e & ofetopology.c 0x2703b): 0xA1F0 (41456 B) */
+typedef struct _DADA_OFE_CONFIG_IO {
+    DADA_OFE_IMAGE_DESC in_images[DADA_OFE_MAX_PASSES][DADA_OFE_MAX_IN_PORTS];   /* +0x0000 (15680 B) */
+    DADA_OFE_IMAGE_DESC out_images[DADA_OFE_MAX_PASSES][DADA_OFE_MAX_OUT_PORTS]; /* +0x3D40 (25760 B) */
+    uint32_t max_batch_size;                                                     /* +0xA1E0 (_OfeConfigIoData.maxBatchSize) */
+    uint32_t num_passes;                                                         /* +0xA1E4 */
+    uint64_t user_data;                                                          /* +0xA1E8 */
+} DADA_OFE_CONFIG_IO;
+
+/* Verified against CAMERA_ICP_1.b08 (ofedomain.c 0x2a64e..0x2a780): 36 (0x24) bytes per port */
+typedef struct _DADA_OFE_FRAME_BUF {
+    uint32_t buf_ptr[DADA_OFE_MAX_PLANES];      /* +0x00 */
+    uint32_t meta_buf_ptr[DADA_OFE_MAX_PLANES]; /* +0x0C */
+    uint32_t fence_or_aux[DADA_OFE_MAX_PLANES]; /* +0x18 */
+} DADA_OFE_FRAME_BUF;
+
+/* Verified against CAMERA_ICP_1.b08 (0x2a2c1..0x2a78d) & b17 (0x44004f8..0x44005c8):
+ * Each pass is 0x5370 (21360 B) with Structure-of-Arrays layout:
+ *   +0x0000 .. +0x002B (44 B): pass_hdr[11] (CDM external/internal program metadata)
+ *   +0x002C .. +0x1FAB (8064 B = 0x1F80): in_bufs[16][14]  (pass 0 starts at +0x0030)
+ *   +0x1FAC .. +0x536B (13248 B = 0x33C0): out_bufs[16][23] (pass 0 starts at +0x1FB0 = 0x1FB<<4)
+ *   +0x536C .. +0x536F (4 B): skip_pass (0 = run pass, 1 = skip pass; pass 0 at +0x5370) */
+typedef struct _DADA_OFE_PASS_DATA {
+    uint32_t pass_hdr[11];
+    DADA_OFE_FRAME_BUF in_bufs[DADA_OFE_MAX_BATCH][DADA_OFE_MAX_IN_PORTS];
+    DADA_OFE_FRAME_BUF out_bufs[DADA_OFE_MAX_BATCH][DADA_OFE_MAX_OUT_PORTS];
+    uint32_t skip_pass;
+} DADA_OFE_PASS_DATA;
+
+/* Verified against CAMERA_ICP_1.b08 (0x2a031..0x2a78d) & b17 (PassManager_FrameProcess 0x4402ec9..0x4403190): 0x3E4A8 (255144 B) */
+typedef struct _DADA_OFE_FRAME_PROCESS {
+    uint32_t num_passes;                              /* +0x00000 (checked at b08 0x2a612, 0x2a770 & b17 0x44004f8) */
+    DADA_OFE_PASS_DATA passes[DADA_OFE_MAX_PASSES];   /* +0x00004 .. +0x34263 (10 * 0x5370 = 0x34260 B) */
+    uint32_t hdr_34264;                               /* +0x34264 (targetCompletionTimeInNs) */
+    uint32_t max_num_cores;                           /* +0x34268 (domainId = 1) */
+    uint32_t request_id;                              /* +0x3426C */
+    uint32_t hdr_34270;                               /* +0x34270 (timestamp lo) */
+    uint32_t hdr_34274;                               /* +0x34274 (timestamp hi) */
+    uint32_t frame_op_mode;                           /* +0x34278 (_OfeOperationMode: 0=RT, 1=SRT, 2=NRT) */
+    uint32_t frames_in_batch;                         /* +0x3427C */
+    uint32_t reconfig_io_flag;                        /* +0x34280 (0 = skip inline re-configIO) */
+    uint8_t  reconfig_io[0xA1E8u];                    /* +0x34284 (41448 B inline OfeConfigIo) */
+    uint32_t aux0_addr;                               /* +0x3E46C */
+    uint32_t aux0_size;                               /* +0x3E470 */
+    uint32_t aux0_flags;                              /* +0x3E474 */
+    uint32_t reserved_3e478;                          /* +0x3E478 */
+    uint32_t strip_lib_out_addr;                      /* +0x3E47C (slout; slout+180 = int16 numStripes) */
+    uint32_t strip_lib_out_size;                      /* +0x3E480 */
+    uint32_t aux1_addr;                               /* +0x3E484 */
+    uint32_t aux1_size;                               /* +0x3E488 */
+    uint32_t field_3e48c;                             /* +0x3E48C */
+    uint32_t field_3e490;                             /* +0x3E490 */
+    uint32_t cdm_buf_addr;                            /* +0x3E494 */
+    uint32_t cdm_buf_size;                            /* +0x3E498 */
+    uint32_t field_3e49c;                             /* +0x3E49C */
+    uint32_t field_3e4a0;                             /* +0x3E4A0 */
+    uint32_t field_3e4a4;                             /* +0x3E4A4 */
+} DADA_OFE_FRAME_PROCESS;
+
+/* Verified against CAMERA_ICP.elf DWARF: _IpeConfigIoData (0x37AC B) + _IpeConfigIo (0x37B8 B) */
+typedef struct _DADA_IPE_CONFIG_IO_DATA {
+    DADA_OFE_IMAGE_DESC images[DADA_IPE_MAX_IMAGES]; /* +0x0000 (73 * 0x70 = 0x1FF0) */
+    uint32_t stab_margin_w;                           /* +0x1FF0 */
+    uint32_t stab_margin_h;                           /* +0x1FF4 */
+    uint32_t secure_mode;                             /* +0x1FF8 */
+    uint32_t ica_max_upscaling_q16;                   /* +0x1FFC */
+    uint32_t max_batch_size;                          /* +0x2000 */
+    uint32_t mux_mode;                                /* +0x2004 */
+    uint32_t topology_type;                           /* +0x2008 */
+    uint32_t num_extra_passes;                        /* +0x200C */
+    uint8_t  extra_pass_cfg[0x1618u];                 /* +0x2010 */
+    uint8_t  scratch_offset_size[0x180u];             /* +0x3628 */
+    uint32_t demo_src_sel;                            /* +0x37A8 */
+} DADA_IPE_CONFIG_IO_DATA;
+
+typedef struct _DADA_IPE_CONFIG_IO {
+    DADA_IPE_CONFIG_IO_DATA cmd_data;                 /* +0x0000 */
+    uint32_t                pad_37ac;                 /* +0x37AC (align FWUSERARG to 8B) */
+    uint64_t                user_arg;                 /* +0x37B0 */
+} DADA_IPE_CONFIG_IO;
+
+/* Verified against CAMERA_ICP.elf DWARF: _FrameSet (0x0CAC B) & _IpeFrameProcessData (0x10FD0 B) */
+typedef struct _DADA_IPE_FRAME_SET {
+    DADA_OFE_FRAME_BUF buffers[DADA_IPE_MAX_IMAGES];  /* +0x0000 (73 * 0x24 = 0x0A44) */
+    uint32_t cdm_prog_ica1;                           /* +0x0A44 */
+    uint32_t cdm_prog_ica2;                           /* +0x0A48 */
+    uint8_t  ica_geo_params[0x260u];                  /* +0x0A4C */
+} DADA_IPE_FRAME_SET;
+
+typedef struct _DADA_IPE_FRAME_PROCESS_DATA {
+    uint32_t striping_lib_out_addr;                   /* +0x00000 */
+    uint32_t iq_settings_addr;                        /* +0x00004 */
+    uint32_t ubwc_stats_addr;                         /* +0x00008 */
+    uint32_t ubwc_stats_size;                         /* +0x0000C */
+    uint32_t cdm_buf_addr;                            /* +0x00010 */
+    uint32_t cdm_buf_size;                            /* +0x00014 */
+    uint32_t max_num_cores;                           /* +0x00018 */
+    uint32_t target_completion_ns;                    /* +0x0001C */
+    uint32_t cdm_program_array[34];                   /* +0x00020 .. +0x000A4 */
+    uint32_t request_id;                              /* +0x000A8 */
+    uint64_t timestamp;                               /* +0x000AC */
+    uint32_t frame_op_mode;                           /* +0x000B4 */
+    uint32_t num_framesets;                           /* +0x000B8 */
+    DADA_IPE_FRAME_SET frame_sets[DADA_IPE_MAX_BATCH];/* +0x000BC .. +0x0CB7B */
+    uint32_t reconfig_io_valid;                       /* +0x0CB7C */
+    DADA_IPE_CONFIG_IO_DATA reconfig_io;              /* +0x0CB80 .. +0x1032B */
+    uint32_t extra_pass_run_mask;                     /* +0x1032C */
+    uint32_t domain_id;                               /* +0x10330 */
+    uint8_t  extra_pass_params[0xB7Cu];               /* +0x10334 .. +0x10EAF */
+    uint8_t  scratch_sc_params[0x120u];               /* +0x10EB0 .. +0x10FCF */
+} DADA_IPE_FRAME_PROCESS_DATA;
+
+typedef struct _DADA_IPE_FRAME_PROCESS {
+    DADA_IPE_FRAME_PROCESS_DATA cmd_data;             /* +0x00000 */
+    uint64_t                    user_arg;             /* +0x10FD0 */
+} DADA_IPE_FRAME_PROCESS;
+
+/* Verified against CAMERA_ICP.elf DWARF: _IpeStripingLibOutPass (0x05AC B),
+ * _IpeStripingLibOutFrame (0x27B8 B), _IpeStripingLibOutMultiFrame (0x3418 B),
+ * and _IpeStripingLibOutStripe (0x0958 B) */
+typedef struct _DADA_IPE_SLOUT_PASS {
+    uint8_t  raw_0000[0x29Cu];                        /* +0x0000 */
+    uint16_t line_range[DADA_IPE_SLOUT_MAX_PORTS][2]; /* +0x029C */
+    uint8_t  raw_0348[0x254u];                        /* +0x0348 */
+    uint32_t formats_array_offset;                    /* +0x059C */
+    uint16_t num_stripes;                             /* +0x05A0 */
+    int16_t  right_stripe_count;                      /* +0x05A2 */
+    uint32_t stripes_array_offset;                    /* +0x05A4 */
+    uint32_t tf_ds4_addr_offset;                      /* +0x05A8 */
+} DADA_IPE_SLOUT_PASS;
+
+typedef struct _DADA_IPE_SLOUT_FRAME {
+    uint32_t           num_passes_used;               /* +0x0000 */
+    DADA_IPE_SLOUT_PASS passes[DADA_IPE_MAX_PASSES];  /* +0x0004 */
+} DADA_IPE_SLOUT_FRAME;
+
+typedef struct _DADA_IPE_SLOUT_MULTI_FRAME {
+    uint8_t              recalculate;                 /* +0x0000 */
+    uint8_t              pad_01;                      /* +0x0001 */
+    int16_t              formats[27];                 /* +0x0002 */
+    uint16_t             num_stripes_used;            /* +0x0038 */
+    uint16_t             num_stripes_max;             /* +0x003A */
+    uint32_t             total_size;                  /* +0x003C */
+    DADA_IPE_SLOUT_FRAME frame;                       /* +0x0040 */
+    uint8_t              tail_27f8[0xBE4u];           /* +0x27F8 .. +0x33DB */
+    uint32_t             multi_frame_offset;          /* +0x33DC */
+    uint32_t             striping_out_size;           /* +0x33E0 */
+    uint32_t             striping_out_offset[4];      /* +0x33E4 */
+    uint8_t              tail_33f4[0x24u];            /* +0x33F4 .. +0x3417 */
+} DADA_IPE_SLOUT_MULTI_FRAME;
+
+typedef struct _DADA_IPE_SLOUT_STRIPE {
+    uint16_t pixel_range[DADA_IPE_SLOUT_MAX_PORTS][2];/* +0x0000 */
+    uint8_t  stripe[2][2];                            /* +0x00AC */
+    uint8_t  rest[0x8A8u];                            /* +0x00B0 .. +0x0957 */
+} DADA_IPE_SLOUT_STRIPE;
 
 typedef struct _DADA_HFI_SFR_HDR {
     uint32_t buf_size;
@@ -243,6 +580,43 @@ _Static_assert(sizeof(DADA_HFI_PKT_SYS_INIT_DONE) == 0x14u, "HFI_MSG_SYS_INIT_DO
 _Static_assert(sizeof(DADA_HFI_PKT_SYS_PING_ACK) == 0x10u, "HFI_MSG_SYS_PING_ACK size mismatch");
 _Static_assert(sizeof(DADA_HFI_PKT_CREATE_HANDLE) == 0x1Cu, "CREATE_HANDLE size mismatch");
 _Static_assert(sizeof(DADA_HFI_PKT_CREATE_HANDLE_ACK) == 0x20u, "CREATE_HANDLE_ACK size mismatch");
+_Static_assert(sizeof(DADA_HFI_PKT_DEV_ASYNC_INDIRECT) == 0x28u, "DEV_ASYNC_INDIRECT size mismatch");
+_Static_assert(sizeof(DADA_HFI_PKT_DEV_ASYNC_DESTROY) == 0x2Cu, "DEV_ASYNC_DESTROY size mismatch");
+_Static_assert(sizeof(DADA_HFI_PKT_DEV_ASYNC_ACK_HDR) == 0x20u, "DEV_ASYNC_ACK_HDR size mismatch");
+_Static_assert(sizeof(DADA_OFE_IMAGE_DESC) == 0x70u, "OFE_IMAGE_DESC size mismatch");
+_Static_assert(offsetof(DADA_OFE_CONFIG_IO, out_images) == 0x3D40u, "OFE_CONFIG_IO out_images offset mismatch");
+_Static_assert(offsetof(DADA_OFE_CONFIG_IO, num_passes) == 0xA1E4u, "OFE_CONFIG_IO num_passes offset mismatch");
+_Static_assert(sizeof(DADA_OFE_CONFIG_IO) == 0xA1F0u, "OFE_CONFIG_IO size mismatch");
+_Static_assert(sizeof(DADA_HFI_PKT_SET_DEBUG_CFG) == 0x18u, "SET_DEBUG_CFG size mismatch");
+_Static_assert(sizeof(DADA_HFI_PKT_SET_UBWC_CFG_EX) == 0x28u, "SET_UBWC_CFG_EX size mismatch");
+_Static_assert(sizeof(DADA_OFE_FRAME_BUF) == 0x24u, "OFE_FRAME_BUF size mismatch");
+_Static_assert(sizeof(DADA_OFE_PASS_DATA) == 0x5370u, "OFE_PASS_DATA size mismatch");
+_Static_assert(offsetof(DADA_OFE_FRAME_PROCESS, num_passes) == 0x00000u, "FP num_passes offset mismatch");
+_Static_assert(offsetof(DADA_OFE_FRAME_PROCESS, passes) == 0x00004u, "FP passes offset mismatch");
+_Static_assert(offsetof(DADA_OFE_FRAME_PROCESS, passes[0].in_bufs[0][0]) == 0x00030u, "FP in_bufs offset mismatch");
+_Static_assert(offsetof(DADA_OFE_FRAME_PROCESS, passes[0].out_bufs[0][0]) == 0x01FB0u, "FP out_bufs offset mismatch");
+_Static_assert(offsetof(DADA_OFE_FRAME_PROCESS, passes[0].skip_pass) == 0x05370u, "FP skip_pass offset mismatch");
+_Static_assert(offsetof(DADA_OFE_FRAME_PROCESS, hdr_34264) == 0x34264u, "FP hdr_34264 offset mismatch");
+_Static_assert(offsetof(DADA_OFE_FRAME_PROCESS, request_id) == 0x3426Cu, "FP request_id offset mismatch");
+_Static_assert(offsetof(DADA_OFE_FRAME_PROCESS, frames_in_batch) == 0x3427Cu, "FP frames_in_batch offset mismatch");
+_Static_assert(offsetof(DADA_OFE_FRAME_PROCESS, reconfig_io_flag) == 0x34280u, "FP reconfig_io_flag offset mismatch");
+_Static_assert(offsetof(DADA_OFE_FRAME_PROCESS, strip_lib_out_addr) == 0x3E47Cu, "FP slout offset mismatch");
+_Static_assert(offsetof(DADA_OFE_FRAME_PROCESS, cdm_buf_addr) == 0x3E494u, "FP cdm_buf_addr offset mismatch");
+_Static_assert(sizeof(DADA_OFE_FRAME_PROCESS) == 0x3E4A8u, "OFE_FRAME_PROCESS size mismatch");
+
+_Static_assert(sizeof(DADA_IPE_CONFIG_IO_DATA) == 0x37ACu, "IPE_CONFIG_IO_DATA size mismatch");
+_Static_assert(offsetof(DADA_IPE_CONFIG_IO_DATA, mux_mode) == 0x2004u, "IPE mux_mode offset mismatch");
+_Static_assert(offsetof(DADA_IPE_CONFIG_IO, user_arg) == 0x37B0u, "IPE_CONFIG_IO user_arg offset mismatch");
+_Static_assert(sizeof(DADA_IPE_CONFIG_IO) == 0x37B8u, "IPE_CONFIG_IO size mismatch");
+_Static_assert(sizeof(DADA_IPE_FRAME_SET) == 0x0CACu, "IPE_FRAME_SET size mismatch");
+_Static_assert(offsetof(DADA_IPE_FRAME_PROCESS_DATA, frame_sets) == 0x000BCu, "IPE frame_sets offset mismatch");
+_Static_assert(offsetof(DADA_IPE_FRAME_PROCESS_DATA, reconfig_io_valid) == 0x0CB7Cu, "IPE reconfig_io_valid offset mismatch");
+_Static_assert(sizeof(DADA_IPE_FRAME_PROCESS_DATA) == 0x10FD0u, "IPE_FRAME_PROCESS_DATA size mismatch");
+_Static_assert(sizeof(DADA_IPE_FRAME_PROCESS) == 0x10FD8u, "IPE_FRAME_PROCESS size mismatch");
+_Static_assert(sizeof(DADA_IPE_SLOUT_PASS) == 0x05ACu, "IPE_SLOUT_PASS size mismatch");
+_Static_assert(sizeof(DADA_IPE_SLOUT_FRAME) == 0x27B8u, "IPE_SLOUT_FRAME size mismatch");
+_Static_assert(sizeof(DADA_IPE_SLOUT_MULTI_FRAME) == 0x3418u, "IPE_SLOUT_MULTI_FRAME size mismatch");
+_Static_assert(sizeof(DADA_IPE_SLOUT_STRIPE) == 0x0958u, "IPE_SLOUT_STRIPE size mismatch");
 
 /* Shared HFI + Uncached region layout (2 MiB total, 4 KiB aligned, <4 GiB physical)
  * Strictly 4 non-overlapping MPU regions for Xtensa LX7 vSYS_MemMap / xthal_mpu_set_region_attribute:
@@ -302,8 +676,91 @@ int DadaHfiQueueRead(uint8_t *shared_va, uint32_t queue_index, void *out_buf, ui
 void DadaHfiBuildSysInit(DADA_HFI_PKT_SYS_INIT *pkt);
 void DadaHfiBuildSysPing(DADA_HFI_PKT_SYS_PING *pkt, uint64_t client_data);
 void DadaHfiBuildSysReset(DADA_HFI_PKT_SYS_RESET *pkt, uint64_t client_data);
+void DadaHfiBuildSetDebugCfg(DADA_HFI_PKT_SET_DEBUG_CFG *pkt, uint32_t debug_lvl, uint32_t debug_mode);
+void DadaHfiBuildSetUbwcCfgEx(DADA_HFI_PKT_SET_UBWC_CFG_EX *pkt,
+                              uint32_t bps_fetch, uint32_t bps_write,
+                              uint32_t ipe_fetch, uint32_t ipe_write,
+                              uint32_t ofe_fetch, uint32_t ofe_write);
 void DadaHfiBuildCreateHandle(DADA_HFI_PKT_CREATE_HANDLE *pkt, uint32_t packet_type,
                               uint32_t handle_type, uint64_t user_arg1, uint64_t user_arg2);
+void DadaHfiBuildDevAsyncIndirect(DADA_HFI_PKT_DEV_ASYNC_INDIRECT *pkt, uint32_t packet_type,
+                                  uint32_t opcode, uint32_t fw_handle, uint32_t indirect_iova,
+                                  uint64_t user_data1, uint64_t user_data2);
+void DadaHfiBuildDevAsyncDestroy(DADA_HFI_PKT_DEV_ASYNC_DESTROY *pkt, uint32_t packet_type,
+                                 uint32_t opcode, uint32_t fw_handle,
+                                 uint64_t user_data1, uint64_t user_data2, uint64_t destroy_user_data);
+int  DadaHfiBuildOfeConfigIo(DADA_OFE_CONFIG_IO *cfg, uint32_t width, uint32_t height,
+                             uint32_t in_port, uint32_t in_format, uint32_t in_bayer_order,
+                             uint32_t out_port, uint32_t out_format, uint64_t user_data);
+int  DadaHfiBuildOfeSlout(uint8_t *slout_va, uint32_t slout_bytes,
+                          uint32_t width, uint32_t height, uint32_t out_port, uint32_t skip_flags);
+int  DadaHfiBuildOfeFrameProcess(DADA_OFE_FRAME_PROCESS *fp, uint32_t request_id,
+                                 uint32_t in_port, uint32_t in_iova,
+                                 uint32_t out_port, uint32_t out_y_iova, uint32_t out_uv_iova,
+                                 uint32_t slout_iova, uint32_t slout_size,
+                                 uint32_t cdm_buf_iova, uint32_t cdm_buf_size);
+int  DadaHfiValidateOfeFrame(const DADA_OFE_CONFIG_IO *cfg,
+                             const uint8_t *slout_va, uint32_t slout_bytes,
+                             const DADA_OFE_FRAME_PROCESS *fp,
+                             uint32_t in_port, uint32_t out_port,
+                             uint32_t require_pa8_align);
+int  DadaHfiFormatIsTwoPlane(uint32_t fmt);
+int  DadaHfiFormatIsUbwc(uint32_t fmt);
+int  DadaHfiIpeDsFormatSupported(uint32_t fmt);
+int  DadaHfiConfigureIpeRefImages(DADA_IPE_CONFIG_IO *cfg, uint32_t width, uint32_t height,
+                                  uint32_t ds_fmt, uint32_t ref_flags);
+#define DADA_IPE_IQ_3A_META_OFF       0x8000u /* Safe trailing 3A IQ metadata inside 64 KiB IQ slot (past 7,084 B IpeIQSettings) */
+#define DADA_IPE_IQ_3A_META_MAGIC     0x51494133u /* '3AIQ' */
+
+typedef struct _DADA_HFI_IQ_3A_CFG {
+    uint32_t gain_r_q8;
+    uint32_t gain_g_q8;
+    uint32_t gain_b_q8;
+    uint32_t digital_gain_q8;
+    int32_t  ccm_q10[9];
+    uint32_t color_temp_k;
+} DADA_HFI_IQ_3A_CFG;
+
+typedef struct _DADA_HFI_IPE_3A_META {
+    uint32_t magic;
+    uint32_t version;
+    DADA_HFI_IQ_3A_CFG cfg;
+} DADA_HFI_IPE_3A_META;
+
+int  DadaHfiBuildIpeIqSettings(uint8_t *iq_va, uint32_t iq_bytes,
+                               uint32_t in_w, uint32_t in_h,
+                               uint32_t out_w, uint32_t out_h);
+int  DadaHfiBuildIpeIqSettingsWith3a(uint8_t *iq_va, uint32_t iq_bytes,
+                                     uint32_t in_w, uint32_t in_h,
+                                     uint32_t out_w, uint32_t out_h,
+                                     const DADA_HFI_IQ_3A_CFG *iq3a);
+int  DadaHfiSetIpeIcaGeo(DADA_IPE_FRAME_PROCESS *fp,
+                         uint32_t in_w, uint32_t in_h,
+                         uint32_t crop_x, uint32_t crop_y, uint32_t crop_w, uint32_t crop_h,
+                         uint32_t out_w, uint32_t out_h);
+void DadaHfiComputeAspectCrop(uint32_t in_w, uint32_t in_h,
+                              uint32_t out_w, uint32_t out_h,
+                              uint32_t *out_cx, uint32_t *out_cy,
+                              uint32_t *out_cw, uint32_t *out_ch);
+int  DadaHfiBuildIpeConfigIo(DADA_IPE_CONFIG_IO *cfg, uint32_t width, uint32_t height,
+                             uint32_t out_image_id, uint32_t mux_mode, uint64_t user_arg);
+int  DadaHfiBuildIpeConfigIoScaled(DADA_IPE_CONFIG_IO *cfg,
+                                   uint32_t in_w, uint32_t in_h,
+                                   uint32_t out_w, uint32_t out_h,
+                                   uint32_t out_image_id, uint32_t mux_mode, uint64_t user_arg);
+int  DadaHfiBuildIpeSlout(uint8_t *slout_va, uint32_t slout_bytes,
+                          uint32_t width, uint32_t height, uint32_t out_stripe_port);
+int  DadaHfiBuildIpeSloutScaled(uint8_t *slout_va, uint32_t slout_bytes,
+                                uint32_t in_w, uint32_t in_h,
+                                uint32_t out_w, uint32_t out_h,
+                                uint32_t out_stripe_port);
+int  DadaHfiBuildIpeFrameProcess(DADA_IPE_FRAME_PROCESS *fp, uint32_t request_id,
+                                 uint32_t in_y_iova, uint32_t in_uv_iova,
+                                 uint32_t out_image_id, uint32_t out_y_iova, uint32_t out_uv_iova,
+                                 uint32_t slout_iova, uint32_t iq_iova,
+                                 uint32_t cdm_buf_iova, uint32_t cdm_buf_size,
+                                 uint64_t user_arg);
+int  DadaHfiSetIpeRefDs64Buffer(DADA_IPE_FRAME_PROCESS *fp, uint32_t ds64_iova);
 
 /* Portable ELF32/MDT validator for CAMERA_ICP (PAS 0x21) and CAMERA_ICP_1 (PAS 0x32) */
 int DadaIspValidateElfHeader(const uint8_t *mdt, uint32_t mdt_bytes,

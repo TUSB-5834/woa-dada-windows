@@ -1,0 +1,3700 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/*
+ * Kernel-mode multi-lens sensor bus (CCI0 M1, CCI1 M0, QUPv3_2 SE0/SE1 GENI I2C FIFO),
+ * power/MCLK1..4/reset/CSIPHY1..4/CSID0..2/MC_TFE0..2 bring-up, EEPROM reader,
+ * paired-RDI single-frame capture, and ring-buffer streaming hooks.
+ *
+ * Safety contracts:
+ *  - NEVER writes directly to Apps SMMU (0x15000000); routes through \Device\DadaSmmu (0x00222604).
+ *  - NEVER resets or writes shared QUPv3_2 wrapper (0x008C0000); touches only SE0/SE1.
+ *  - Acquires PlatformGccVoteLockAcquire around GCC vote registers and never nests Platform*Locks.
+ *  - Keeps shared ldof1/ldog3 and RSC_DRV2 ARC/BCM votes active (restore_on_release = FALSE).
+ */
+#include "sensor_bus.h"
+#include "isp.h"
+#include "../platform/lock.h"
+#include "../qcom-cam/csiphy-regs.h"
+#include "../qcom-cam/cphy-lanes.h"
+
+/* Ref-counted camera top power & ICP/CPAS/CAMNOC/SMMU bus gates (icp_pas.c) */
+NTSTATUS DadaIspTopPowerAcquire(VOID);
+VOID     DadaIspTopPowerRelease(VOID);
+NTSTATUS DadaIspIcpBusAcquire(VOID);
+VOID     DadaIspIcpBusRelease(VOID);
+NTSTATUS DadaIspSmmuMapQup2Gpi(VOID);
+
+#define SB_TAG                          'sBdD'
+#define SB_CMD_DB_MAGIC                 0x0C0330DBu
+#define SB_RSC_TCS_OFF                  0x0D00u
+#define SB_RSC_TCS_STRIDE               0x02A0u
+#define SB_RSC_ACTIVE_TCS               3u
+#define SB_RSC_AMC_ENABLE               (1u << 16)
+#define SB_RSC_AMC_TRIGGER              (1u << 24)
+#define SB_RSC_MSGID_WRITE_ACK          (8u | (1u << 8) | (1u << 16))
+#define SB_RSC_MSGID_READ_ACK           (8u | (1u << 8))
+#define SB_RSC_CMD_DONE                 ((1u << 8) | (1u << 16))
+
+#define SB_GCC_CLK_OFF                  (1u << 31)
+#define SB_QUP2_SHARED_VOTE_MASK        0x0000000Fu /* CORE | S_AHB | M_AHB | CORE_2X */
+#define SB_MAX_ACTIVE_STREAMS           8u
+
+/* QUPv3 GENI SE I2C FIFO register offsets (matching dada-audio/i2c_cs35l43.c) */
+#define GENI_FORCE_DEFAULT_REG          0x020u
+#define GENI_OUTPUT_CTRL                0x024u
+#define SE_GENI_CGC_CTRL                0x028u
+#define SE_GENI_STATUS                  0x040u
+#define GENI_SER_M_CLK_CFG              0x048u
+#define GENI_FW_REVISION_RO             0x068u
+#define SE_GENI_IF_DISABLE_RO           0x064u
+#define SE_GENI_CLK_SEL                 0x07Cu
+#define SE_GENI_BYTE_GRAN               0x254u
+#define SE_GENI_DMA_MODE_EN             0x258u
+#define SE_GENI_TX_PACKING_CFG0         0x260u
+#define SE_GENI_TX_PACKING_CFG1         0x264u
+#define SE_I2C_TX_TRANS_LEN             0x26Cu
+#define SE_I2C_RX_TRANS_LEN             0x270u
+#define SE_I2C_SCL_COUNTERS             0x278u
+#define SE_GENI_RX_PACKING_CFG0         0x284u
+#define SE_GENI_RX_PACKING_CFG1         0x288u
+#define SE_GENI_M_CMD0                  0x600u
+#define SE_GENI_M_CMD_CTRL_REG          0x604u
+#define SE_GENI_M_IRQ_STATUS            0x610u
+#define SE_GENI_M_IRQ_EN                0x614u
+#define SE_GENI_M_IRQ_CLEAR             0x618u
+#define SE_GENI_S_IRQ_EN                0x644u
+#define SE_GENI_S_IRQ_CLEAR             0x648u
+#define SE_GENI_IOS                     0x908u
+#define SE_GENI_TX_FIFOn                0x700u
+#define SE_GENI_RX_FIFOn                0x780u
+#define SE_GENI_TX_FIFO_STATUS          0x800u
+#define SE_GENI_RX_FIFO_STATUS          0x804u
+#define SE_GENI_TX_WATERMARK_REG        0x80Cu
+#define SE_GENI_RX_WATERMARK_REG        0x810u
+#define SE_GENI_RX_RFR_WATERMARK_REG    0x814u
+#define SE_DMA_TX_IRQ_CLR               0xC44u
+#define SE_DMA_RX_IRQ_CLR               0xD44u
+#define SE_GSI_EVENT_EN                 0xE18u
+#define SE_IRQ_EN                       0xE1Cu
+#define SE_HW_PARAM_0                   0xE24u
+#define SE_DMA_GENERAL_CFG              0xE30u
+#define SE_DMA_IF_EN_RO                 0xE40u
+
+#define GENI_M_CMD_DONE                 (1u << 0)
+#define GENI_M_CMD_OVERRUN              (1u << 1)
+#define GENI_M_ILLEGAL_CMD              (1u << 2)
+#define GENI_M_CMD_FAILURE              (1u << 3)
+#define GENI_M_CMD_CANCEL               (1u << 4)
+#define GENI_M_CMD_ABORT                (1u << 5)
+#define GENI_M_GP_IRQ_1                 (1u << 10)
+#define GENI_M_GP_IRQ_3                 (1u << 12)
+#define GENI_M_GP_IRQ_4                 (1u << 13)
+#define GENI_M_RX_FIFO_WM               (1u << 26)
+#define GENI_M_RX_FIFO_LAST             (1u << 27)
+#define GENI_M_ERRORS                   (GENI_M_CMD_OVERRUN | GENI_M_ILLEGAL_CMD | GENI_M_CMD_FAILURE | \
+                                         GENI_M_CMD_CANCEL | GENI_M_CMD_ABORT | GENI_M_GP_IRQ_1 | \
+                                         GENI_M_GP_IRQ_3 | GENI_M_GP_IRQ_4)
+#define GENI_I2C_WRITE                  1u
+#define GENI_I2C_READ                   2u
+#define GENI_I2C_STOP_STRETCH           (1u << 2)
+#define GENI_I2C_ADDR_SHIFT             9u
+#define GENI_M_OPCODE_SHIFT             27u
+#define GENI_PROTO_I2C                  3u
+
+/* QUPv3_2 GPI/GSI DMA engine (dada.dtb: qcom,gpi-dma@800000, ee-off=0x10000, GPII 1..4 at +0x14000..+0x23FFF) */
+#define SB_QUP2_GPI_BASE_PHYS           0x00814000ULL
+#define SB_QUP2_GPI_MAP_SIZE            0x00010000u
+#define SB_GPI_EE_BASE_OFF              0x24000u
+#define SB_GPI_TRE_BYTES                16u
+#define SB_GPI_RING_ELEMS               16u
+#define SB_GPI_RING_BYTES               (SB_GPI_RING_ELEMS * SB_GPI_TRE_BYTES)
+#define SB_GPI_DATA_BYTES               256u
+#define SB_GPI_POOL_BYTES               4096u
+#define SB_GPI_POOL_EV_OFF              0u
+#define SB_GPI_POOL_TX_OFF              256u
+#define SB_GPI_POOL_RX_OFF              512u
+#define SB_GPI_POOL_TXDATA_OFF          768u
+#define SB_GPI_POOL_RXDATA_OFF          1024u
+#define SB_GPI_CH_CNTXT(n, k)           (0x20000u + 0x4000u * (n) + 0x80u * (k))
+#define SB_GPI_CH_QOS(n, k)             (0x2005Cu + 0x4000u * (n) + 0x80u * (k))
+#define SB_GPI_CH_SCRATCH(n, k)         (0x20060u + 0x4000u * (n) + 0x80u * (k))
+#define SB_GPI_CH_DB(n, k)              (0x22000u + 0x4000u * (n) + 0x8u * (k))
+#define SB_GPI_EE_STATUS(n)             (0x23000u + 0x4000u * (n))
+#define SB_GPI_CH_CMD(n)                (0x23008u + 0x4000u * (n))
+#define SB_GPI_EV_CNTXT(n)              (0x21000u + 0x4000u * (n))
+#define SB_GPI_EV_DB(n)                 (0x22100u + 0x4000u * (n))
+#define SB_GPI_EV_CMD(n)                (0x23010u + 0x4000u * (n))
+#define SB_GPI_TYPE_IRQ_MSK(n)          (0x23088u + 0x4000u * (n))
+#define SB_GPI_SRC_CH_IRQ(n)            (0x23090u + 0x4000u * (n))
+#define SB_GPI_SRC_EV_CH_IRQ(n)         (0x23094u + 0x4000u * (n))
+#define SB_GPI_SRC_CH_IRQ_MSK(n)        (0x23098u + 0x4000u * (n))
+#define SB_GPI_SRC_EV_IRQ_MSK(n)        (0x2309Cu + 0x4000u * (n))
+#define SB_GPI_SRC_CH_IRQ_CLR(n)        (0x230A0u + 0x4000u * (n))
+#define SB_GPI_SRC_EV_CH_IRQ_CLR(n)     (0x230A4u + 0x4000u * (n))
+#define SB_GPI_SRC_IEOB_MSK(n)          (0x230B8u + 0x4000u * (n))
+#define SB_GPI_SRC_IEOB_IRQ_CLR(n)      (0x230C0u + 0x4000u * (n))
+#define SB_GPI_GLOB_IRQ_STTS(n)         (0x23100u + 0x4000u * (n))
+#define SB_GPI_GLOB_IRQ_EN(n)           (0x23108u + 0x4000u * (n))
+#define SB_GPI_GLOB_IRQ_CLR(n)          (0x23110u + 0x4000u * (n))
+#define SB_GPI_GPII_IRQ_EN(n)           (0x23120u + 0x4000u * (n))
+#define SB_GPI_ERRL(n)                  (0x23200u + 0x4000u * (n))
+#define SB_GCC_QUP2_HALT_CORE_2X        0x000232B4u
+
+#define SB_GPI_TRE_DMA                  0x10u
+#define SB_GPI_TRE_GO                   0x20u
+#define SB_GPI_TRE_CONFIG0              0x22u
+#define SB_GPI_TRE_CHAIN                0x0001u
+#define SB_GPI_TRE_IEOT                 (1u << 9)
+#define SB_GPI_TRE_LINK                 (1u << 11)
+#define SB_GPI_EV_XFER_COMPLETE         0x22u
+#define SB_GPI_EV_I2C_STATUS            0x21u
+#define SB_GPI_TCE_SUCCESS              1u
+#define SB_GPI_TCE_EOT                  2u
+#define SB_GPI_TCE_EOB                  4u
+
+typedef struct {
+    ULONG Addr;
+    ULONG Orig[3];
+    ULONG Count;
+} SB_RPMH_VOTE;
+
+typedef struct {
+    PUCHAR  Base;
+    ULONG   Offset;
+    ULONG   Original;
+    ULONG   OriginalCfg;
+    BOOLEAN IsRcg;
+} SB_REG_SAVE;
+
+typedef struct {
+    BOOLEAN  Valid;
+    BOOLEAN  SmmuMapped;
+    ULONG    FailStage;     /* 1=smmu, 2=fw_rev, 3=if_disable, 4=gpi_map, 5=pool, 6=se_cfg, 7=gpii_busy, 8=gpi_cmd, 9=errl, 10=gpi_xfer, 11=fifo_xfer, 12=clks */
+    ULONG    FwRev;         /* 0x068 */
+    ULONG    IfDisableRo;   /* 0x064 */
+    ULONG    DmaModeEn;     /* 0x258 */
+    ULONG    GsiEventEn;    /* 0xE18 */
+    ULONG    DmaIfEn;       /* 0xE40 */
+    ULONG    CgcCtrl;       /* 0x028 */
+    ULONG    DmaGeneralCfg; /* 0xE30 */
+    ULONG    ClkSel;        /* 0x07C */
+    ULONG    SerMClkCfg;    /* 0x048 */
+    ULONG    SclCounters;   /* 0x278 */
+    ULONG    MIrqEn;        /* 0x614 */
+    ULONG    GeniStatus;    /* 0x040 */
+    ULONG    GeniIos;       /* 0x908 */
+    ULONG    Gpii;          /* 1..4 */
+    ULONG    Ch0State;      /* 0..15 */
+    ULONG    TxDelta;       /* 0..15 */
+    ULONG    EvDelta;       /* 0..15 */
+    ULONG    Errl;          /* SB_GPI_ERRL(gpii) */
+    ULONG    LastIrq;       /* raw IRQ / last_ev */
+    NTSTATUS SmmuStatus;    /* DadaIspSmmuMapQup2Gpi() status */
+} SB_QUP_DIAG;
+
+typedef struct {
+    PUCHAR  Gcc;
+    PUCHAR  Se;
+    PUCHAR  Tlmm;
+    PUCHAR  Gpi;
+    ULONG   SeIndex;
+    ULONG   Gpii;
+    ULONG   SavedSeVoteBit;
+    ULONG   SavedRcgCmd;
+    ULONG   SavedRcgCfg;
+    ULONG   SavedDfsCtrl;
+    ULONG   SavedPinCtl[2];
+    ULONG   SavedGpiMasks[6];
+    ULONG   TxFifoDepth;
+    PVOID   GpiPool;
+    PHYSICAL_ADDRESS GpiPoolPhys;
+    PVOID   GpiBufs[5]; /* 0=Ev (+0), 1=Tx (+256), 2=Rx (+512), 3=TxData (+768), 4=RxData (+1024) */
+    PHYSICAL_ADDRESS GpiPhys[5];
+    ULONG   EvRp;
+    ULONG   EvWp;
+    ULONG   TxWp;
+    ULONG   RxWp;
+    ULONG   GpiErrBefore;
+    SB_QUP_DIAG Diag;
+    BOOLEAN GpiMode;
+    BOOLEAN GpiRetried;
+    BOOLEAN GpiMasksSaved;
+    BOOLEAN GpiEventOwned;
+    BOOLEAN GpiChanOwned[2];
+    BOOLEAN GpiUncertain;
+    BOOLEAN SharedRefHeld;
+    BOOLEAN ClocksVoted;
+    BOOLEAN ClocksUngated;
+    BOOLEAN PinsSaved;
+    BOOLEAN RcgSaved;
+    BOOLEAN DfsSaved;
+} SB_QUP_SE_STATE;
+
+typedef struct {
+    PUCHAR  Db;
+    PUCHAR  Rsc;
+    PUCHAR  Gcc;
+    PUCHAR  Camcc;
+    BOOLEAN TopPowerHeld;
+} SB_BUS_POWER;
+
+struct _DADA_SENSOR_STREAM {
+    ULONG                 LensId;
+    const DADA_LENS_DESC *Lens;
+    DADA_PARSED_REG_BLOB  Parsed;
+    PUCHAR                BlobPool;
+    SB_BUS_POWER          Power;
+    SB_RPMH_VOTE          LensVotes[16];
+    ULONG                 LensVoteCount;
+    SB_REG_SAVE           LensSaves[96];
+    ULONG                 LensSaveCount;
+    SB_QUP_SE_STATE       Qup;
+    PUCHAR                Tlmm;
+    PUCHAR                Mclkcc;
+    PUCHAR                Ctrl;
+    PUCHAR                Phy;
+    PUCHAR                Csid;
+    PUCHAR                Tfe;
+    UCHAR                 ActiveSlave7;
+    USHORT                TnpVerifyWord;
+    USHORT                TnpIndInit;
+    USHORT                Bank2002Word;
+    BOOLEAN               TnpVerifyChecked;
+    BOOLEAN               RxOnly;
+    BOOLEAN               PhyOn;
+    BOOLEAN               RxOn;
+    BOOLEAN               DmaOn;
+    BOOLEAN               PairedOn;
+    BOOLEAN               StreamOn;
+    BOOLEAN               Registered;
+    BOOLEAN               HardwareStopped;
+    ULONG                 RegisteredSlot;
+    ULONG                 SlotCount;
+    ULONG                 ActiveSlot;
+    PEX_TIMER             PollTimer;
+    KEVENT                PollEvent;
+    DADA_SENSOR_RING_SLOT Slots[DADA_SENSOR_RING_MAX_SLOTS];
+};
+
+static WDFDEVICE gSbDevice = NULL;
+static WDFWAITLOCK gBusLocks[DADA_BUS_COUNT] = { NULL, NULL, NULL, NULL };
+static WDFWAITLOCK gStreamTableLock = NULL;
+static volatile LONG gBusLocksInit = 0;
+static DADA_SENSOR_STREAM *gActiveStreams[SB_MAX_ACTIVE_STREAMS] = {0};
+static ULONG gQup2SharedVoteRef = 0u;
+static ULONG gQup2SavedSharedBits = 0u;
+
+static VOID SbStreamQuiesceHardware(_Inout_ DADA_SENSOR_STREAM *stream);
+
+/* ---- MMIO & Delay Helpers ---- */
+static __forceinline ULONG SbRd32(PUCHAR base, ULONG off) {
+    return READ_REGISTER_ULONG((volatile ULONG *)(base + off));
+}
+static __forceinline USHORT SbRd16(PUCHAR base, ULONG off) {
+    return READ_REGISTER_USHORT((volatile USHORT *)(base + off));
+}
+static __forceinline VOID SbWr32(PUCHAR base, ULONG off, ULONG val) {
+    WRITE_REGISTER_ULONG((volatile ULONG *)(base + off), val);
+    KeMemoryBarrier();
+}
+
+static VOID SbSleepUs(ULONG us) {
+    if (us <= 50u) {
+        KeStallExecutionProcessor(us);
+        return;
+    }
+    LARGE_INTEGER d;
+    d.QuadPart = -(LONGLONG)us * 10LL;
+    KeDelayExecutionThread(KernelMode, FALSE, &d);
+}
+
+static VOID SbSleepMs(ULONG ms) {
+    if (ms > 0u) SbSleepUs(ms * 1000u);
+}
+
+static VOID SbPollTimerCallback(_In_ PEX_TIMER Timer, _In_opt_ PVOID Context) {
+    UNREFERENCED_PARAMETER(Timer);
+    if (Context) {
+        KeSetEvent((PKEVENT)Context, IO_NO_INCREMENT, FALSE);
+    }
+}
+
+static VOID SbWaitPollInterval(_In_ DADA_SENSOR_STREAM *stream, _In_ ULONG ms) {
+    if (stream && stream->PollTimer) {
+        EXT_SET_PARAMETERS params;
+        ExInitializeSetTimerParameters(&params);
+        params.NoWakeTolerance = 0;
+        KeClearEvent(&stream->PollEvent);
+        (VOID)ExSetTimer(stream->PollTimer, -((LONGLONG)ms * 10000LL), 0LL, &params);
+        KeWaitForSingleObject(&stream->PollEvent, Executive, KernelMode, FALSE, NULL);
+        return;
+    }
+    SbSleepMs(ms);
+}
+
+static NTSTATUS SbPollReg(PUCHAR base, ULONG off, ULONG mask, ULONG expected, ULONG timeout_us) {
+    const ULONGLONG deadline = KeQueryInterruptTime() + (ULONGLONG)timeout_us * 10ULL;
+    for (;;) {
+        if ((SbRd32(base, off) & mask) == expected) return STATUS_SUCCESS;
+        if (KeQueryInterruptTime() >= deadline) return STATUS_IO_TIMEOUT;
+        SbSleepUs(20u);
+    }
+}
+
+static PUCHAR SbMapMmio(ULONGLONG phys, ULONG size, BOOLEAN readonly) {
+    PHYSICAL_ADDRESS pa;
+    pa.QuadPart = (LONGLONG)phys;
+    return (PUCHAR)MmMapIoSpaceEx(pa, size, (readonly ? PAGE_READONLY : PAGE_READWRITE) | PAGE_NOCACHE);
+}
+
+static VOID SbUnmapMmio(PUCHAR *ptr, ULONG size) {
+    if (ptr && *ptr) {
+        MmUnmapIoSpace(*ptr, size);
+        *ptr = NULL;
+    }
+}
+
+/* ---- Per-Bus SensorBusLock Serialization ---- */
+static NTSTATUS SbEnsureLocks(VOID) {
+    if (InterlockedCompareExchange(&gBusLocksInit, 0, 0) == 2) return STATUS_SUCCESS;
+    if (InterlockedCompareExchange(&gBusLocksInit, 1, 0) == 0) {
+        WDF_OBJECT_ATTRIBUTES attrs;
+        for (ULONG i = 0; i < DADA_BUS_COUNT; i++) {
+            if (!gBusLocks[i]) {
+                WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
+                attrs.ParentObject = gSbDevice;
+                NTSTATUS st = WdfWaitLockCreate(&attrs, &gBusLocks[i]);
+                if (!NT_SUCCESS(st)) {
+                    for (ULONG j = 0; j < i; j++) {
+                        if (gBusLocks[j]) { WdfObjectDelete(gBusLocks[j]); gBusLocks[j] = NULL; }
+                    }
+                    InterlockedExchange(&gBusLocksInit, 0);
+                    return st;
+                }
+            }
+        }
+        if (!gStreamTableLock) {
+            WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
+            attrs.ParentObject = gSbDevice;
+            NTSTATUS st = WdfWaitLockCreate(&attrs, &gStreamTableLock);
+            if (!NT_SUCCESS(st)) {
+                for (ULONG j = 0; j < DADA_BUS_COUNT; j++) {
+                    if (gBusLocks[j]) { WdfObjectDelete(gBusLocks[j]); gBusLocks[j] = NULL; }
+                }
+                InterlockedExchange(&gBusLocksInit, 0);
+                return st;
+            }
+        }
+        InterlockedExchange(&gBusLocksInit, 2);
+        return STATUS_SUCCESS;
+    }
+    const ULONGLONG deadline = KeQueryInterruptTime() + 10000000ULL;
+    while (InterlockedCompareExchange(&gBusLocksInit, 0, 0) != 2) {
+        if (KeQueryInterruptTime() >= deadline) return STATUS_IO_TIMEOUT;
+        SbSleepUs(50u);
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS SbBusLockAcquire(DADA_BUS_TYPE bus_type) {
+    if ((ULONG)bus_type >= DADA_BUS_COUNT) return STATUS_INVALID_PARAMETER;
+    NTSTATUS st = SbEnsureLocks();
+    if (!NT_SUCCESS(st)) return st;
+    WdfWaitLockAcquire(gBusLocks[(ULONG)bus_type], NULL);
+    return STATUS_SUCCESS;
+}
+
+static VOID SbBusLockRelease(DADA_BUS_TYPE bus_type) {
+    if ((ULONG)bus_type < DADA_BUS_COUNT && gBusLocks[(ULONG)bus_type]) {
+        WdfWaitLockRelease(gBusLocks[(ULONG)bus_type]);
+    }
+}
+
+NTSTATUS DadaSensorBusInit(_In_opt_ WDFDEVICE device) {
+    gSbDevice = device;
+    return SbEnsureLocks();
+}
+
+VOID DadaSensorBusPowerDown(VOID) {
+    if (InterlockedCompareExchange(&gBusLocksInit, 0, 0) != 2 || !gStreamTableLock) {
+        return;
+    }
+    WdfWaitLockAcquire(gStreamTableLock, NULL);
+    for (ULONG i = 0; i < SB_MAX_ACTIVE_STREAMS; i++) {
+        DADA_SENSOR_STREAM *s = gActiveStreams[i];
+        if (s) {
+            SbStreamQuiesceHardware(s);
+        }
+    }
+    WdfWaitLockRelease(gStreamTableLock);
+}
+
+VOID DadaSensorBusCleanup(VOID) {
+    DadaSensorBusPowerDown();
+    if (InterlockedCompareExchange(&gBusLocksInit, 0, 0) == 2) {
+        if (gStreamTableLock) {
+            WdfWaitLockAcquire(gStreamTableLock, NULL);
+            for (ULONG i = 0; i < SB_MAX_ACTIVE_STREAMS; i++) {
+                DADA_SENSOR_STREAM *s = gActiveStreams[i];
+                if (s) {
+                    gActiveStreams[i] = NULL;
+                    s->Registered = FALSE;
+                    SbStreamQuiesceHardware(s);
+                    if (s->BlobPool) {
+                        ExFreePoolWithTag(s->BlobPool, SB_TAG);
+                        s->BlobPool = NULL;
+                    }
+                    ExFreePoolWithTag(s, SB_TAG);
+                }
+            }
+            WdfWaitLockRelease(gStreamTableLock);
+            WdfObjectDelete(gStreamTableLock);
+            gStreamTableLock = NULL;
+        }
+        for (ULONG i = 0; i < DADA_BUS_COUNT; i++) {
+            if (gBusLocks[i]) {
+                WdfObjectDelete(gBusLocks[i]);
+                gBusLocks[i] = NULL;
+            }
+        }
+        InterlockedExchange(&gBusLocksInit, 0);
+    }
+    gQup2SharedVoteRef = 0u;
+    gQup2SavedSharedBits = 0u;
+    gSbDevice = NULL;
+}
+
+/* ---- Register Save / Restore & Clock/GDSC/PLL Helpers ---- */
+static VOID SbSaveWr32(SB_REG_SAVE *saves, ULONG *cnt, ULONG cap, PUCHAR base, ULONG off, ULONG val) {
+    for (ULONG i = 0; i < *cnt; i++) {
+        if (saves[i].Base == base && saves[i].Offset == off) {
+            SbWr32(base, off, val);
+            return;
+        }
+    }
+    if (*cnt < cap) {
+        saves[*cnt].Base        = base;
+        saves[*cnt].Offset      = off;
+        saves[*cnt].Original    = SbRd32(base, off);
+        saves[*cnt].OriginalCfg = 0u;
+        saves[*cnt].IsRcg       = FALSE;
+        (*cnt)++;
+    }
+    SbWr32(base, off, val);
+}
+
+static VOID SbRestoreAllRegs(PUCHAR gcc, SB_REG_SAVE *saves, ULONG cnt) {
+    while (cnt > 0u) {
+        cnt--;
+        SB_REG_SAVE *s = &saves[cnt];
+        if (s->IsRcg) {
+            /* Park RCG back onto XO/original clock source BEFORE PLLs are disabled */
+            SbWr32(s->Base, s->Offset, SbRd32(s->Base, s->Offset) | 2u);
+            SbWr32(s->Base, s->Offset + 4u, s->OriginalCfg);
+            SbWr32(s->Base, s->Offset, SbRd32(s->Base, s->Offset) | 1u);
+            (VOID)SbPollReg(s->Base, s->Offset, 1u, 0u, 10000u);
+            SbWr32(s->Base, s->Offset, s->Original);
+        } else if (gcc && s->Base == gcc) {
+            PLATFORM_LOCK_GUARD gcc_guard = {0};
+            if (NT_SUCCESS(PlatformGccVoteLockAcquire(&gcc_guard))) {
+                SbWr32(s->Base, s->Offset, s->Original);
+                (VOID)PlatformLockRelease(&gcc_guard);
+            }
+        } else {
+            SbWr32(s->Base, s->Offset, s->Original);
+            if ((s->Offset == DADA_CAMCC_TITAN_TOP_GDSC ||
+                 s->Offset == DADA_CAMCC_TFE0_GDSC ||
+                 s->Offset == 0x11084u ||
+                 s->Offset == 0x110ECu) &&
+                (s->Original & 3u) == 1u) {
+                (VOID)SbPollReg(s->Base, s->Offset + 4u, 0x8000u, 0x8000u, 20000u);
+            }
+        }
+    }
+}
+
+static NTSTATUS SbEnableBranch(SB_REG_SAVE *saves, ULONG *cnt, ULONG cap, PUCHAR base, ULONG off, BOOLEAN forced) {
+    ULONG v = SbRd32(base, off) | 1u;
+    if (forced) v &= ~2u;
+    SbSaveWr32(saves, cnt, cap, base, off, v);
+    if (forced) return SbPollReg(base, off, SB_GCC_CLK_OFF, 0u, 10000u);
+    SbSleepUs(10u);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS SbEnableRcg(SB_REG_SAVE *saves, ULONG *cnt, ULONG cap, PUCHAR base,
+                            ULONG cmd_off, ULONG cfg_val, BOOLEAN clear_force) {
+    ULONG orig_cfg = SbRd32(base, cmd_off + 4u);
+    ULONG orig_cmd = SbRd32(base, cmd_off);
+    BOOLEAN found = FALSE;
+    for (ULONG i = 0; i < *cnt; i++) {
+        if (saves[i].Base == base && saves[i].Offset == cmd_off && saves[i].IsRcg) {
+            found = TRUE;
+            break;
+        }
+    }
+    if (!found && *cnt < cap) {
+        saves[*cnt].Base        = base;
+        saves[*cnt].Offset      = cmd_off;
+        saves[*cnt].Original    = orig_cmd;
+        saves[*cnt].OriginalCfg = orig_cfg;
+        saves[*cnt].IsRcg       = TRUE;
+        (*cnt)++;
+    }
+    SbWr32(base, cmd_off + 4u, cfg_val);
+    SbWr32(base, cmd_off, orig_cmd | 2u);
+    SbWr32(base, cmd_off, SbRd32(base, cmd_off) | 1u);
+    NTSTATUS st = SbPollReg(base, cmd_off, 1u, 0u, 10000u);
+    if (NT_SUCCESS(st) && clear_force) SbWr32(base, cmd_off, SbRd32(base, cmd_off) & ~2u);
+    return st;
+}
+
+static NTSTATUS SbEnablePll(SB_REG_SAVE *saves, ULONG *cnt, ULONG cap, PUCHAR camcc,
+                            ULONG base, ULONG l_val, ULONG alpha_val, ULONG user_val) {
+    ULONG mode = SbRd32(camcc, base);
+    if (mode & 0x80000000u) return STATUS_SUCCESS;
+    const struct { ULONG off; ULONG val; } regs[] = {
+        { base + 0x10u, 0x00440000u | l_val },
+        { base + 0x14u, alpha_val },
+        { base + 0x18u, user_val },
+        { base + 0x1Cu, 0x00000002u },
+        { base + 0x20u, 0x19660387u },
+        { base + 0x24u, 0x098060A0u },
+        { base + 0x28u, 0xB416CB20u },
+        { base + 0x04u, 0x00000000u },
+    };
+    for (ULONG i = 0; i < RTL_NUMBER_OF(regs); i++) {
+        SbSaveWr32(saves, cnt, cap, camcc, regs[i].off, regs[i].val);
+    }
+    SbSaveWr32(saves, cnt, cap, camcc, base + 0x00u, mode | 4u);
+    SbSaveWr32(saves, cnt, cap, camcc, base + 0x04u, 1u);
+    NTSTATUS st = SbPollReg(camcc, base + 0x00u, 0x80000000u, 0x80000000u, 10000u);
+    if (NT_SUCCESS(st)) {
+        SbSaveWr32(saves, cnt, cap, camcc, base + 0x18u, SbRd32(camcc, base + 0x18u) | 7u);
+        SbSaveWr32(saves, cnt, cap, camcc, base + 0x00u, SbRd32(camcc, base + 0x00u) | 1u);
+    }
+    return st;
+}
+
+static NTSTATUS SbEnableGdsc(SB_REG_SAVE *saves, ULONG *cnt, ULONG cap, PUCHAR camcc, ULONG gdsc_off) {
+    if (SbRd32(camcc, gdsc_off + 4u) & 0x10000u) return STATUS_SUCCESS;
+    SbSaveWr32(saves, cnt, cap, camcc, gdsc_off, (SbRd32(camcc, gdsc_off) & ~7u) | 0x800u);
+    SbSleepUs(1u);
+    return SbPollReg(camcc, gdsc_off + 4u, 0x10000u, 0x10000u, 20000u);
+}
+
+static VOID SbTlmmClaimPin(SB_REG_SAVE *saves, ULONG *cnt, ULONG cap, PUCHAR tlmm, ULONG pin, ULONG low10) {
+    ULONG off = pin * 0x1000u;
+    ULONG orig = SbRd32(tlmm, off);
+    ULONG ctl = (orig & ~0x3FFu) | (low10 & 0x3FFu);
+    /* SM8750 TLMM: BIT(11) EGPIO_PRESENT requires BIT(12)=1 for Apps ownership */
+    if (orig & (1u << 11)) ctl |= (1u << 12);
+    SbSaveWr32(saves, cnt, cap, tlmm, off, ctl);
+}
+
+/* ---- cmd-db & RPMh DRV2 AMC Helpers ---- */
+static NTSTATUS SbCmdDbLookup(PUCHAR db, const CHAR *name, ULONG *addr, ULONG *aux, ULONG *len) {
+    ULONG key[2] = { 0, 0 };
+    for (ULONG i = 0; i < 8u && name[i]; i++) key[i / 4u] |= (ULONG)(UCHAR)name[i] << (8u * (i & 3u));
+    if (SbRd32(db, 4u) != SB_CMD_DB_MAGIC) return STATUS_DEVICE_CONFIGURATION_ERROR;
+    for (ULONG h = 0; h < 8u; h++) {
+        ULONG sh = 8u + h * 16u;
+        USHORT slv = SbRd16(db, sh);
+        USHORT cnt = SbRd16(db, sh + 6u);
+        ULONG start = 144u + SbRd16(db, sh + 2u);
+        ULONG data  = 144u + SbRd16(db, sh + 4u);
+        if (!slv || cnt > 2048u || start + (ULONG)cnt * 24u > DADA_CMD_DB_SIZE) continue;
+        for (ULONG i = 0; i < cnt; i++) {
+            ULONG e = start + i * 24u;
+            if (SbRd32(db, e) != key[0] || SbRd32(db, e + 4u) != key[1]) continue;
+            *addr = SbRd32(db, e + 16u);
+            *len  = SbRd16(db, e + 20u);
+            *aux  = data + SbRd16(db, e + 22u);
+            if (!*addr || *aux + *len > DADA_CMD_DB_SIZE) return STATUS_DATA_ERROR;
+            return STATUS_SUCCESS;
+        }
+    }
+    return STATUS_NOT_FOUND;
+}
+
+static NTSTATUS SbRpmhXfer(PUCHAR rsc, ULONG addr, ULONG *vals, ULONG count, BOOLEAN write) {
+    if (!rsc || !count || count > 3u) return STATUS_INVALID_PARAMETER;
+    ULONG major = (SbRd32(rsc, 0u) >> 16) & 0xFFu;
+    ULONG wait = (major == 3u) ? 0x20u : 0x10u;
+    ULONG ctrl = wait + 4u, state = wait + 8u, enable = wait + 12u;
+    ULONG msg  = (major == 3u) ? 0x34u : 0x30u;
+    ULONG stride = (major == 3u) ? 24u : 20u;
+
+    PLATFORM_LOCK_GUARD guard = {0};
+    NTSTATUS st = PlatformLockAcquire(&guard, FALSE);
+    if (!NT_SUCCESS(st)) return st;
+
+    ULONG slot = MAXULONG;
+    for (ULONG i = 0; i < SB_RSC_ACTIVE_TCS; i++) {
+        ULONG b = SB_RSC_TCS_OFF + i * SB_RSC_TCS_STRIDE;
+        if (!SbRd32(rsc, b + ctrl) && !SbRd32(rsc, b + enable) && !SbRd32(rsc, b + wait) &&
+            (SbRd32(rsc, b + state) & 1u) && !(SbRd32(rsc, SB_RSC_TCS_OFF + 4u) & (1u << i))) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == MAXULONG) {
+        (VOID)PlatformLockRelease(&guard);
+        return STATUS_DEVICE_BUSY;
+    }
+
+    ULONG base = SB_RSC_TCS_OFF + slot * SB_RSC_TCS_STRIDE;
+    ULONG mask = (1u << count) - 1u;
+    ULONG saved_irq = SbRd32(rsc, SB_RSC_TCS_OFF);
+    SbWr32(rsc, SB_RSC_TCS_OFF, saved_irq & ~(1u << slot));
+
+    for (ULONG i = 0; i < count; i++) {
+        ULONG off = base + msg + i * stride;
+        SbWr32(rsc, off, write ? SB_RSC_MSGID_WRITE_ACK : SB_RSC_MSGID_READ_ACK);
+        SbWr32(rsc, off + 4u, addr + (count == 3u ? (i == 0u ? 0u : i == 1u ? 8u : 4u) : 0u));
+        SbWr32(rsc, off + 8u, write ? vals[i] : 0u);
+    }
+    SbWr32(rsc, base + wait, mask);
+    SbWr32(rsc, base + enable, mask);
+    SbWr32(rsc, base + ctrl, SB_RSC_AMC_ENABLE);
+    SbWr32(rsc, base + ctrl, SB_RSC_AMC_ENABLE | SB_RSC_AMC_TRIGGER);
+
+    BOOLEAN done = FALSE;
+    const ULONGLONG deadline = KeQueryInterruptTime() + 1000000ULL;
+    while (KeQueryInterruptTime() < deadline) {
+        done = TRUE;
+        for (ULONG i = 0; i < count; i++) {
+            if ((SbRd32(rsc, base + msg + 12u + i * stride) & SB_RSC_CMD_DONE) != SB_RSC_CMD_DONE) {
+                done = FALSE;
+                break;
+            }
+        }
+        if (done && SbRd32(rsc, base + state) != 0u) break;
+        done = FALSE;
+        SbSleepUs(100u);
+    }
+    if (done && !write) {
+        for (ULONG i = 0; i < count; i++) vals[i] = SbRd32(rsc, base + msg + 16u + i * stride);
+    }
+    SbWr32(rsc, base + ctrl, SB_RSC_AMC_ENABLE);
+    SbWr32(rsc, base + ctrl, 0u);
+    SbWr32(rsc, base + enable, 0u);
+    SbWr32(rsc, base + wait, 0u);
+    SbWr32(rsc, SB_RSC_TCS_OFF + 8u, 1u << slot);
+    (VOID)SbPollReg(rsc, SB_RSC_TCS_OFF + 4u, 1u << slot, 0u, 10000u);
+    SbWr32(rsc, SB_RSC_TCS_OFF, saved_irq);
+
+    NTSTATUS rel = PlatformLockRelease(&guard);
+    return done ? rel : STATUS_IO_TIMEOUT;
+}
+
+static NTSTATUS SbRpmhVoteRail(PUCHAR db, PUCHAR rsc, const CHAR *name, ULONG mv_or_lvl, BOOLEAN is_arc,
+                               BOOLEAN restore_on_release,
+                               SB_RPMH_VOTE *votes, ULONG *vote_cnt, ULONG vote_cap) {
+    if (restore_on_release && *vote_cnt >= vote_cap) return STATUS_INSUFFICIENT_RESOURCES;
+    ULONG addr = 0, aux = 0, len = 0;
+    NTSTATUS st = SbCmdDbLookup(db, name, &addr, &aux, &len);
+    if (!NT_SUCCESS(st)) return st;
+
+    ULONG req_val = mv_or_lvl;
+    if (is_arc) {
+        if (!len || (len & 1u) || len > 64u) return STATUS_DATA_ERROR;
+        ULONG idx = 0;
+        for (; idx < len / 2u; idx++) {
+            if (SbRd16(db, aux + idx * 2u) >= mv_or_lvl) break;
+        }
+        if (idx == len / 2u) return STATUS_NOT_SUPPORTED;
+        req_val = idx;
+    }
+
+    ULONG orig[3] = { 0, 0, 0 };
+    ULONG cnt = is_arc ? 1u : 3u;
+    st = SbRpmhXfer(rsc, addr, orig, cnt, FALSE);
+    if (!NT_SUCCESS(st)) return st;
+    ULONG vals[3] = { (req_val > orig[0]) ? req_val : orig[0], 7u, 1u };
+    if (restore_on_release) {
+        SB_RPMH_VOTE *v = &votes[*vote_cnt];
+        v->Addr  = addr;
+        v->Count = cnt;
+        for (ULONG i = 0; i < cnt; i++) v->Orig[i] = orig[i];
+        (*vote_cnt)++;
+    }
+    st = SbRpmhXfer(rsc, addr, vals, cnt, TRUE);
+    SbSleepUs(1000u);
+    return st;
+}
+
+static VOID SbRpmhRestoreAll(PUCHAR rsc, SB_RPMH_VOTE *votes, ULONG count) {
+    if (!rsc) return;
+    while (count > 0u) {
+        count--;
+        (VOID)SbRpmhXfer(rsc, votes[count].Addr, votes[count].Orig, votes[count].Count, TRUE);
+    }
+}
+
+/* ---- Ref-Counted TopPower Wrapper & Local Regulator/SE/CAMCC Handles ---- */
+static VOID SbPowerContextRelease(SB_BUS_POWER *p) {
+    if (!p) return;
+    SbUnmapMmio(&p->Camcc, DADA_CAMCC_SIZE);
+    SbUnmapMmio(&p->Gcc, DADA_GCC_SIZE);
+    SbUnmapMmio(&p->Rsc, DADA_RSC_DRV2_SIZE);
+    SbUnmapMmio(&p->Db, DADA_CMD_DB_SIZE);
+    if (p->TopPowerHeld) {
+        DadaIspTopPowerRelease();
+        p->TopPowerHeld = FALSE;
+    }
+}
+
+static NTSTATUS SbPowerContextAcquire(SB_BUS_POWER *p, BOOLEAN map_camcc) {
+    RtlZeroMemory(p, sizeof(*p));
+    NTSTATUS st = DadaIspTopPowerAcquire();
+    if (!NT_SUCCESS(st)) return st;
+    p->TopPowerHeld = TRUE;
+
+    p->Db  = SbMapMmio(DADA_CMD_DB_PHYS, DADA_CMD_DB_SIZE, TRUE);
+    p->Rsc = SbMapMmio(DADA_RSC_DRV2_PHYS, DADA_RSC_DRV2_SIZE, FALSE);
+    p->Gcc = SbMapMmio(DADA_GCC_PHYS, DADA_GCC_SIZE, FALSE);
+    if (map_camcc) {
+        p->Camcc = SbMapMmio(DADA_CAMCC_PHYS, DADA_CAMCC_SIZE, FALSE);
+    }
+    if (!p->Db || !p->Rsc || !p->Gcc || (map_camcc && !p->Camcc)) {
+        SbPowerContextRelease(p);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    return STATUS_SUCCESS;
+}
+
+/* ---- QUPv3_2 GPI/GSI DMA Helpers (matching verified dada-ir/hardware.c & hummer_spi.c) ---- */
+static __forceinline ULONG SbGpiRd(const SB_QUP_SE_STATE *q, ULONG off) {
+    if (!q || !q->Gpi || off < SB_GPI_EE_BASE_OFF || (off - SB_GPI_EE_BASE_OFF) >= SB_QUP2_GPI_MAP_SIZE) {
+        return MAXULONG;
+    }
+    return SbRd32(q->Gpi, off - SB_GPI_EE_BASE_OFF);
+}
+static __forceinline VOID SbGpiWr(const SB_QUP_SE_STATE *q, ULONG off, ULONG val) {
+    if (!q || !q->Gpi || off < SB_GPI_EE_BASE_OFF || (off - SB_GPI_EE_BASE_OFF) >= SB_QUP2_GPI_MAP_SIZE) {
+        return;
+    }
+    SbWr32(q->Gpi, off - SB_GPI_EE_BASE_OFF, val);
+}
+
+static ULONG SbPackGpiIrqWord(const SB_QUP_DIAG *d) {
+    return ((d->Ch0State & 0xFu) << 28) |
+           ((d->TxDelta & 0xFu) << 24) |
+           ((d->EvDelta & 0xFu) << 20) |
+           ((d->Gpii & 0xFu) << 16) |
+           ((d->DmaIfEn & 0xFu) << 12) |
+           ((d->GeniStatus & 0xFFu) << 4) |
+           (d->GeniIos & 0xFu);
+}
+
+static ULONG SbPackQupDiagWord(const SB_QUP_DIAG *d, BOOLEAN gpi_mode) {
+    ULONG smmu_ok = d->SmmuMapped ? 1u : 0u;
+    return 0xD0000000u |
+           ((d->IfDisableRo & 0xFu) << 24) |
+           ((d->GsiEventEn & 0xFu) << 20) |
+           ((d->DmaModeEn & 1u) << 19) |
+           ((d->DmaIfEn & 1u) << 18) |
+           ((gpi_mode ? 1u : 0u) << 17) |
+           (smmu_ok << 16) |
+           ((d->FailStage & 0xFu) << 12) |
+           (d->Errl & 0xFFFu);
+}
+
+static VOID SbQupCaptureDiag(SB_QUP_SE_STATE *q, ULONG fail_stage, ULONG last_irq, BOOLEAN force) {
+    if (!q) return;
+    if (!force && q->Diag.FailStage != 0u) return;
+    q->Diag.Valid = TRUE;
+    if (fail_stage != 0u || force) q->Diag.FailStage = fail_stage;
+    if (last_irq != 0u || force) q->Diag.LastIrq = last_irq;
+    if (q->Se && q->ClocksUngated) {
+        q->Diag.FwRev         = SbRd32(q->Se, GENI_FW_REVISION_RO);
+        q->Diag.IfDisableRo   = SbRd32(q->Se, SE_GENI_IF_DISABLE_RO);
+        q->Diag.DmaModeEn     = SbRd32(q->Se, SE_GENI_DMA_MODE_EN);
+        q->Diag.GsiEventEn    = SbRd32(q->Se, SE_GSI_EVENT_EN);
+        q->Diag.DmaIfEn       = SbRd32(q->Se, SE_DMA_IF_EN_RO);
+        q->Diag.CgcCtrl       = SbRd32(q->Se, SE_GENI_CGC_CTRL);
+        q->Diag.DmaGeneralCfg = SbRd32(q->Se, SE_DMA_GENERAL_CFG);
+        q->Diag.ClkSel        = SbRd32(q->Se, SE_GENI_CLK_SEL);
+        q->Diag.SerMClkCfg    = SbRd32(q->Se, GENI_SER_M_CLK_CFG);
+        q->Diag.SclCounters   = SbRd32(q->Se, SE_I2C_SCL_COUNTERS);
+        q->Diag.MIrqEn        = SbRd32(q->Se, SE_GENI_M_IRQ_EN);
+        q->Diag.GeniStatus    = SbRd32(q->Se, SE_GENI_STATUS);
+        q->Diag.GeniIos       = SbRd32(q->Se, SE_GENI_IOS);
+    }
+    q->Diag.Gpii = q->Gpii;
+    if (q->Gpi && q->Gpii >= 1u && q->Gpii <= 4u) {
+        q->Diag.Ch0State = (SbGpiRd(q, SB_GPI_CH_CNTXT(q->Gpii, 0u)) >> 20) & 0xFu;
+        if (q->GpiPhys[1].QuadPart != 0) {
+            ULONG tx_rp = SbGpiRd(q, SB_GPI_CH_CNTXT(q->Gpii, 0u) + 0x10u);
+            q->Diag.TxDelta = ((tx_rp - (ULONG)q->GpiPhys[1].QuadPart) / SB_GPI_TRE_BYTES) & 0xFu;
+        }
+        if (q->GpiPhys[0].QuadPart != 0) {
+            ULONG ev_rp = SbGpiRd(q, SB_GPI_EV_CNTXT(q->Gpii) + 0x10u);
+            q->Diag.EvDelta = ((ev_rp - (ULONG)q->GpiPhys[0].QuadPart) / SB_GPI_TRE_BYTES) & 0xFu;
+        }
+        q->Diag.Errl = SbGpiRd(q, SB_GPI_ERRL(q->Gpii));
+    }
+}
+
+static NTSTATUS SbGpiCmd(SB_QUP_SE_STATE *q, BOOLEAN is_ev, ULONG ch, ULONG opcode, ULONG want_state) {
+    if (!q || q->Gpii < 1u || q->Gpii > 4u) return STATUS_INVALID_PARAMETER;
+    ULONG src = is_ev ? SB_GPI_SRC_EV_CH_IRQ(q->Gpii) : SB_GPI_SRC_CH_IRQ(q->Gpii);
+    ULONG bit = is_ev ? 1u : (1u << ch);
+    SbGpiWr(q, is_ev ? SB_GPI_SRC_EV_CH_IRQ_CLR(q->Gpii) : SB_GPI_SRC_CH_IRQ_CLR(q->Gpii), bit);
+    if (is_ev) {
+        SbGpiWr(q, SB_GPI_EV_CMD(q->Gpii), (opcode << 24) | 0u); /* EV_CHID = 0 on QUPv3_2 (matching dada-ir/hardware.c) */
+    } else {
+        SbGpiWr(q, SB_GPI_CH_CMD(q->Gpii), (opcode << 24) | (ch & 0xFFu));
+    }
+    ULONG cntxt = is_ev ? SB_GPI_EV_CNTXT(q->Gpii) : SB_GPI_CH_CNTXT(q->Gpii, ch);
+    if (opcode == 10u) { /* DE_ALLOC */
+        for (ULONG i = 0; i < 1000u; i++) {
+            ULONG v = SbGpiRd(q, src);
+            if (v != MAXULONG && (v & bit)) return STATUS_SUCCESS;
+            ULONG cv = SbGpiRd(q, cntxt);
+            if (cv != MAXULONG && (((cv >> 20) & 0xFu) == 0u)) return STATUS_SUCCESS;
+            SbSleepUs(50u);
+        }
+        q->GpiUncertain = TRUE;
+        return STATUS_IO_TIMEOUT;
+    }
+    for (ULONG i = 0; i < 1000u; i++) {
+        ULONG v = SbGpiRd(q, cntxt);
+        if (v == MAXULONG) { q->GpiUncertain = TRUE; return STATUS_IO_DEVICE_ERROR; }
+        ULONG st = (v >> 20) & 0xFu;
+        if (st == want_state) return STATUS_SUCCESS;
+        if (st == 0xFu) return STATUS_IO_DEVICE_ERROR;
+        SbSleepUs(50u);
+    }
+    q->GpiUncertain = TRUE;
+    return STATUS_IO_TIMEOUT;
+}
+
+static VOID SbGpiWriteTre(PUCHAR ring, ULONG idx, ULONG type, ULONG flags, ULONG w0, ULONG w1, ULONG w2) {
+    PULONG w = (PULONG)(ring + (idx % SB_GPI_RING_ELEMS) * SB_GPI_TRE_BYTES);
+    w[0] = w0;
+    w[1] = w1;
+    w[2] = w2;
+    w[3] = (type << 16) | flags;
+}
+
+static NTSTATUS SbGpiStopAndFree(SB_QUP_SE_STATE *q) {
+    if (!q->Gpi) {
+        if (!q->GpiUncertain && q->GpiPool) {
+            MmFreeContiguousMemorySpecifyCache(q->GpiPool, SB_GPI_POOL_BYTES, MmNonCached);
+            q->GpiPool = NULL;
+            q->GpiPoolPhys.QuadPart = 0;
+            for (ULONG i = 0; i < 5u; i++) {
+                q->GpiBufs[i] = NULL;
+                q->GpiPhys[i].QuadPart = 0;
+            }
+        }
+        q->GpiMode = FALSE;
+        return STATUS_SUCCESS;
+    }
+    if (!q->GpiUncertain && q->Gpii >= 1u && q->Gpii <= 4u) {
+        if (q->GpiMasksSaved) {
+            SbGpiWr(q, SB_GPI_TYPE_IRQ_MSK(q->Gpii), 0u);
+        }
+        if (q->Se && q->ClocksUngated && (SbRd32(q->Se, SE_GENI_STATUS) & 1u)) {
+            for (ULONG cmd = 4u; cmd >= 2u && (SbRd32(q->Se, SE_GENI_STATUS) & 1u); cmd >>= 1) {
+                SbWr32(q->Se, SE_GENI_M_CMD_CTRL_REG, cmd);
+                for (ULONG i = 0u; i < 100u && (SbRd32(q->Se, SE_GENI_STATUS) & 1u); i++) {
+                    SbSleepUs(50u);
+                }
+            }
+        }
+        for (ULONG n = 2u; n > 0u; n--) {
+            ULONG ch = n - 1u;
+            if (!q->GpiChanOwned[ch]) continue;
+            ULONG st = (SbGpiRd(q, SB_GPI_CH_CNTXT(q->Gpii, ch)) >> 20) & 0xFu;
+            if (st == 2u || st == 4u) (VOID)SbGpiCmd(q, FALSE, ch, 2u /* STOP */, 3u);
+        }
+        for (ULONG ch = 0; ch < 2u; ch++) {
+            if (!q->GpiChanOwned[ch]) continue;
+            (VOID)SbGpiCmd(q, FALSE, ch, 9u /* RESET */, 1u);
+            (VOID)SbGpiCmd(q, FALSE, ch, 10u /* DE_ALLOC */, 0u);
+            SbGpiWr(q, SB_GPI_CH_CNTXT(q->Gpii, ch) + 0x04u, 0u);
+            SbGpiWr(q, SB_GPI_CH_CNTXT(q->Gpii, ch) + 0x08u, 0u);
+            SbGpiWr(q, SB_GPI_CH_CNTXT(q->Gpii, ch) + 0x0Cu, 0u);
+            q->GpiChanOwned[ch] = FALSE;
+        }
+        if (q->GpiEventOwned) {
+            (VOID)SbGpiCmd(q, TRUE, 0u, 9u, 1u);
+            (VOID)SbGpiCmd(q, TRUE, 0u, 10u, 0u);
+            SbGpiWr(q, SB_GPI_EV_CNTXT(q->Gpii) + 0x04u, 0u);
+            SbGpiWr(q, SB_GPI_EV_CNTXT(q->Gpii) + 0x08u, 0u);
+            SbGpiWr(q, SB_GPI_EV_CNTXT(q->Gpii) + 0x0Cu, 0u);
+            q->GpiEventOwned = FALSE;
+        }
+        /* If STOP timed out earlier yet RESET+DE_ALLOC cleanly returned CH0/CH1/EV to state 0, clear GpiUncertain */
+        if (q->GpiUncertain) {
+            ULONG ch0 = (SbGpiRd(q, SB_GPI_CH_CNTXT(q->Gpii, 0u)) >> 20) & 0xFu;
+            ULONG ch1 = (SbGpiRd(q, SB_GPI_CH_CNTXT(q->Gpii, 1u)) >> 20) & 0xFu;
+            ULONG ev  = (SbGpiRd(q, SB_GPI_EV_CNTXT(q->Gpii)) >> 20) & 0xFu;
+            if (ch0 == 0u && ch1 == 0u && ev == 0u) {
+                q->GpiUncertain = FALSE;
+            }
+        }
+        if (q->GpiMasksSaved) {
+            SbGpiWr(q, SB_GPI_SRC_CH_IRQ_CLR(q->Gpii), 3u);
+            SbGpiWr(q, SB_GPI_SRC_EV_CH_IRQ_CLR(q->Gpii), 1u);
+            SbGpiWr(q, SB_GPI_SRC_IEOB_IRQ_CLR(q->Gpii), 1u);
+            SbGpiWr(q, SB_GPI_GLOB_IRQ_CLR(q->Gpii), SbGpiRd(q, SB_GPI_GLOB_IRQ_STTS(q->Gpii)));
+            const ULONG offs[6] = {
+                SB_GPI_TYPE_IRQ_MSK(q->Gpii), SB_GPI_SRC_CH_IRQ_MSK(q->Gpii),
+                SB_GPI_SRC_EV_IRQ_MSK(q->Gpii), SB_GPI_SRC_IEOB_MSK(q->Gpii),
+                SB_GPI_GLOB_IRQ_EN(q->Gpii), SB_GPI_GPII_IRQ_EN(q->Gpii)
+            };
+            for (ULONG i = 0; i < 6u; i++) SbGpiWr(q, offs[i], q->SavedGpiMasks[i]);
+            q->GpiMasksSaved = FALSE;
+        }
+        if (q->Se && q->ClocksUngated) {
+            SbWr32(q->Se, SE_GSI_EVENT_EN, 0u);
+            SbWr32(q->Se, SE_GENI_DMA_MODE_EN, SbRd32(q->Se, SE_GENI_DMA_MODE_EN) & ~1u);
+        }
+    }
+    SbUnmapMmio(&q->Gpi, SB_QUP2_GPI_MAP_SIZE);
+    if (!q->GpiUncertain && q->GpiPool) {
+        MmFreeContiguousMemorySpecifyCache(q->GpiPool, SB_GPI_POOL_BYTES, MmNonCached);
+        q->GpiPool = NULL;
+        q->GpiPoolPhys.QuadPart = 0;
+        for (ULONG i = 0; i < 5u; i++) {
+            q->GpiBufs[i] = NULL;
+            q->GpiPhys[i].QuadPart = 0;
+        }
+    }
+    q->GpiMode = FALSE;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS SbGpiStart(SB_QUP_SE_STATE *q, ULONG se_index) {
+    q->SeIndex = se_index;
+    if (!q->Se || !q->ClocksUngated || q->GpiUncertain || q->GpiPool != NULL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    /* Validate IF_DISABLE_RO (0x06C): bit 1 DMA_IF_DISABLE must be 0 to use GPI DMA */
+    ULONG if_dis_init = SbRd32(q->Se, SE_GENI_IF_DISABLE_RO);
+    if ((if_dis_init & 2u) != 0u) {
+        SbQupCaptureDiag(q, 3u, 0u, TRUE);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+
+    NTSTATUS st = DadaIspSmmuMapQup2Gpi();
+    q->Diag.SmmuStatus = st;
+    if (!NT_SUCCESS(st)) {
+        SbQupCaptureDiag(q, 1u, (ULONG)st, TRUE);
+        return st;
+    }
+    q->Diag.SmmuMapped = TRUE;
+
+    q->Gpi = SbMapMmio(SB_QUP2_GPI_BASE_PHYS, SB_QUP2_GPI_MAP_SIZE, FALSE);
+    if (!q->Gpi) {
+        SbQupCaptureDiag(q, 4u, 0u, TRUE);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    /* Allocate single 4KB aligned contiguous pool (ev+0, tx+256, rx+512, txdata+768, rxdata+1024) matching dada-ir/hardware.c */
+    PHYSICAL_ADDRESS lo, hi, bd;
+    lo.QuadPart = 0; hi.QuadPart = MAXULONG; bd.QuadPart = 0;
+    q->GpiPool = MmAllocateContiguousMemorySpecifyCache(SB_GPI_POOL_BYTES, lo, hi, bd, MmNonCached);
+    if (!q->GpiPool) {
+        st = STATUS_INSUFFICIENT_RESOURCES;
+        SbQupCaptureDiag(q, 5u, 0u, TRUE);
+        goto fail;
+    }
+    q->GpiPoolPhys = MmGetPhysicalAddress(q->GpiPool);
+    if (q->GpiPoolPhys.QuadPart == 0 || q->GpiPoolPhys.HighPart != 0 ||
+        (q->GpiPoolPhys.LowPart & 0xFFFu) != 0u) {
+        st = STATUS_DEVICE_CONFIGURATION_ERROR;
+        SbQupCaptureDiag(q, 5u, 0u, TRUE);
+        goto fail;
+    }
+    RtlZeroMemory(q->GpiPool, SB_GPI_POOL_BYTES);
+    {
+        static const ULONG kPoolOffs[5] = {
+            SB_GPI_POOL_EV_OFF, SB_GPI_POOL_TX_OFF, SB_GPI_POOL_RX_OFF,
+            SB_GPI_POOL_TXDATA_OFF, SB_GPI_POOL_RXDATA_OFF
+        };
+        for (ULONG i = 0; i < 5u; i++) {
+            q->GpiBufs[i] = (PUCHAR)q->GpiPool + kPoolOffs[i];
+            q->GpiPhys[i].QuadPart = q->GpiPoolPhys.QuadPart + (LONGLONG)kPoolOffs[i];
+        }
+    }
+    KeMemoryBarrier();
+
+    /* Claim a free dynamic GPII instance (1..4 per dada.dtb gpii-mask=0x1e); NEVER touch GPII 0 (0x00810000) or SE7 (dada-ir) */
+    ULONG inst = 1u;
+    for (; inst <= 4u; inst++) {
+        ULONG ee = SbGpiRd(q, SB_GPI_EE_STATUS(inst));
+        if (ee == MAXULONG || (ee & 1u) == 0u) continue;
+        ULONG tx_st = (SbGpiRd(q, SB_GPI_CH_CNTXT(inst, 0u)) >> 20) & 0xFu;
+        ULONG rx_st = (SbGpiRd(q, SB_GPI_CH_CNTXT(inst, 1u)) >> 20) & 0xFu;
+        ULONG ev_st = (SbGpiRd(q, SB_GPI_EV_CNTXT(inst)) >> 20) & 0xFu;
+        if (tx_st == 0u && rx_st == 0u && ev_st == 0u) {
+            q->GpiUncertain = FALSE;
+            break;
+        }
+    }
+    if (inst > 4u) {
+        ULONG expected_scratch0 = (GENI_PROTO_I2C << 4) | (se_index & 0xFu);
+        for (ULONG r = 1u; r <= 4u; r++) {
+            ULONG ee = SbGpiRd(q, SB_GPI_EE_STATUS(r));
+            if (ee == MAXULONG || (ee & 1u) == 0u) continue;
+            ULONG scratch0 = SbGpiRd(q, SB_GPI_CH_SCRATCH(r, 0u));
+            /* Critical GPII safety: only reclaim stale slot owned by THIS SE (I2C proto + se_index), NEVER SE7 (dada-ir) */
+            if (scratch0 == MAXULONG || (scratch0 & 0x0Fu) == 7u || (scratch0 & 0xFFu) != expected_scratch0) {
+                continue;
+            }
+            q->Gpii = r;
+            for (ULONG ch = 0; ch < 2u; ch++) {
+                ULONG cst = (SbGpiRd(q, SB_GPI_CH_CNTXT(r, ch)) >> 20) & 0xFu;
+                if (cst == 2u || cst == 4u) (VOID)SbGpiCmd(q, FALSE, ch, 2u /* STOP */, 3u);
+                (VOID)SbGpiCmd(q, FALSE, ch, 9u /* RESET */, 1u);
+                (VOID)SbGpiCmd(q, FALSE, ch, 10u /* DE_ALLOC */, 0u);
+                SbGpiWr(q, SB_GPI_CH_CNTXT(r, ch) + 0x04u, 0u);
+                SbGpiWr(q, SB_GPI_CH_CNTXT(r, ch) + 0x08u, 0u);
+                SbGpiWr(q, SB_GPI_CH_CNTXT(r, ch) + 0x0Cu, 0u);
+            }
+            (VOID)SbGpiCmd(q, TRUE, 0u, 9u, 1u);
+            (VOID)SbGpiCmd(q, TRUE, 0u, 10u, 0u);
+            SbGpiWr(q, SB_GPI_EV_CNTXT(r) + 0x04u, 0u);
+            SbGpiWr(q, SB_GPI_EV_CNTXT(r) + 0x08u, 0u);
+            SbGpiWr(q, SB_GPI_EV_CNTXT(r) + 0x0Cu, 0u);
+            ULONG tx_st = (SbGpiRd(q, SB_GPI_CH_CNTXT(r, 0u)) >> 20) & 0xFu;
+            ULONG rx_st = (SbGpiRd(q, SB_GPI_CH_CNTXT(r, 1u)) >> 20) & 0xFu;
+            ULONG ev_st = (SbGpiRd(q, SB_GPI_EV_CNTXT(r)) >> 20) & 0xFu;
+            if (tx_st == 0u && rx_st == 0u && ev_st == 0u) { inst = r; q->GpiUncertain = FALSE; break; }
+            q->Gpii = 0u;
+        }
+    }
+    if (inst > 4u) {
+        st = STATUS_DEVICE_BUSY;
+        SbQupCaptureDiag(q, 7u, 0u, TRUE);
+        goto fail;
+    }
+    q->Gpii = inst;
+
+    /* Ensure serial clock is enabled before canceling any stale GENI command */
+    SbWr32(q->Se, SE_GENI_CLK_SEL, 0u);
+    SbWr32(q->Se, GENI_SER_M_CLK_CFG, (2u << 4) | 1u);
+    if (SbRd32(q->Se, SE_GENI_STATUS) & 1u) {
+        for (ULONG cmd = 4u; cmd >= 2u && (SbRd32(q->Se, SE_GENI_STATUS) & 1u); cmd >>= 1) {
+            SbWr32(q->Se, SE_GENI_M_CMD_CTRL_REG, cmd);
+            for (ULONG i = 0u; i < 100u && (SbRd32(q->Se, SE_GENI_STATUS) & 1u); i++) {
+                SbSleepUs(50u);
+            }
+        }
+    }
+
+    /* Configure SE into GSI/GPI DMA mode (matching dada-ir/hardware.c:480-499 & hummer_spi.c) */
+    SbWr32(q->Se, GENI_FORCE_DEFAULT_REG, 1u);
+    SbSleepUs(100u);
+    SbWr32(q->Se, SE_GSI_EVENT_EN, 0u);
+    SbWr32(q->Se, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFu);
+    SbWr32(q->Se, SE_GENI_S_IRQ_CLEAR, 0xFFFFFFFFu);
+    SbWr32(q->Se, SE_DMA_TX_IRQ_CLR, 0xFFFFFFFFu);
+    SbWr32(q->Se, SE_DMA_RX_IRQ_CLR, 0xFFFFFFFFu);
+    SbWr32(q->Se, SE_GENI_CGC_CTRL, SbRd32(q->Se, SE_GENI_CGC_CTRL) | 0x7Fu);
+    SbWr32(q->Se, SE_DMA_GENERAL_CFG, SbRd32(q->Se, SE_DMA_GENERAL_CFG) | 0xFu);
+    SbWr32(q->Se, GENI_OUTPUT_CTRL, 0x7Fu);
+    SbWr32(q->Se, SE_IRQ_EN, 0u);
+    SbWr32(q->Se, SE_GENI_M_IRQ_EN, (SbRd32(q->Se, SE_GENI_M_IRQ_EN) | 0x33C0007Eu | GENI_M_ERRORS) & ~0x4C000001u);
+    SbWr32(q->Se, SE_GENI_S_IRQ_EN, SbRd32(q->Se, SE_GENI_S_IRQ_EN) & ~1u);
+    SbWr32(q->Se, SE_GENI_DMA_MODE_EN, SbRd32(q->Se, SE_GENI_DMA_MODE_EN) | 1u);
+    SbWr32(q->Se, SE_GSI_EVENT_EN, SbRd32(q->Se, SE_GSI_EVENT_EN) | 0xFu);
+    SbWr32(q->Se, SE_GENI_CLK_SEL, 0u);
+    SbWr32(q->Se, GENI_SER_M_CLK_CFG, (2u << 4) | 1u);
+    SbWr32(q->Se, SE_I2C_SCL_COUNTERS, (5u << 20) | (11u << 10) | 22u);
+
+    /* Read back & validate GENI GPI configuration (matching dada-ir/hardware.c:495) */
+    {
+        ULONG if_dis  = SbRd32(q->Se, SE_GENI_IF_DISABLE_RO);
+        ULONG dma_en  = SbRd32(q->Se, SE_GENI_DMA_MODE_EN);
+        ULONG gsi_ev  = SbRd32(q->Se, SE_GSI_EVENT_EN);
+        ULONG cgc     = SbRd32(q->Se, SE_GENI_CGC_CTRL);
+        ULONG dma_cfg = SbRd32(q->Se, SE_DMA_GENERAL_CFG);
+        ULONG clk_sel = SbRd32(q->Se, SE_GENI_CLK_SEL);
+        ULONG ser_clk = SbRd32(q->Se, GENI_SER_M_CLK_CFG);
+        if ((if_dis & 2u) != 0u ||
+            (dma_en & 1u) == 0u ||
+            (gsi_ev & 0xFu) != 0xFu ||
+            (cgc & 0x7Fu) != 0x7Fu ||
+            (dma_cfg & 0xFu) != 0xFu ||
+            clk_sel != 0u ||
+            (ser_clk & 1u) == 0u) {
+            st = STATUS_IO_DEVICE_ERROR;
+            SbQupCaptureDiag(q, 6u, 0u, TRUE);
+            goto fail;
+        }
+    }
+
+    const ULONG offs[6] = {
+        SB_GPI_TYPE_IRQ_MSK(inst), SB_GPI_SRC_CH_IRQ_MSK(inst),
+        SB_GPI_SRC_EV_IRQ_MSK(inst), SB_GPI_SRC_IEOB_MSK(inst),
+        SB_GPI_GLOB_IRQ_EN(inst), SB_GPI_GPII_IRQ_EN(inst)
+    };
+    const ULONG vals[6] = { 0u, 3u, 1u, 1u, 0u, 0u };
+    for (ULONG i = 0; i < 6u; i++) {
+        q->SavedGpiMasks[i] = SbGpiRd(q, offs[i]);
+        if (q->SavedGpiMasks[i] == MAXULONG) {
+            st = STATUS_IO_DEVICE_ERROR;
+            SbQupCaptureDiag(q, 8u, 0u, TRUE);
+            goto fail;
+        }
+    }
+    q->GpiMasksSaved = TRUE;
+    for (ULONG i = 0; i < 6u; i++) SbGpiWr(q, offs[i], vals[i]);
+    SbGpiWr(q, SB_GPI_SRC_CH_IRQ_CLR(inst), 3u);
+    SbGpiWr(q, SB_GPI_SRC_EV_CH_IRQ_CLR(inst), 1u);
+    SbGpiWr(q, SB_GPI_SRC_IEOB_IRQ_CLR(inst), 1u);
+    SbGpiWr(q, SB_GPI_GLOB_IRQ_CLR(inst), SbGpiRd(q, SB_GPI_GLOB_IRQ_STTS(inst)));
+    q->GpiErrBefore = SbGpiRd(q, SB_GPI_ERRL(inst));
+
+    st = SbGpiCmd(q, TRUE, 0u, 0u /* ALLOCATE */, 1u);
+    if (!NT_SUCCESS(st)) { SbQupCaptureDiag(q, 8u, 0u, TRUE); goto fail; }
+    q->GpiEventOwned = TRUE;
+
+    {
+        ULONG evb = SB_GPI_EV_CNTXT(inst);
+        ULONG ev_keep = SbGpiRd(q, evb + 0x00u) & 0x00F00000u;
+        SbGpiWr(q, evb + 0x00u, ev_keep | (SB_GPI_TRE_BYTES << 24) | (1u << 16) | 2u);
+        SbGpiWr(q, evb + 0x04u, SB_GPI_RING_BYTES);
+        SbGpiWr(q, evb + 0x08u, (ULONG)q->GpiPhys[0].QuadPart);
+        SbGpiWr(q, evb + 0x0Cu, (ULONG)((ULONGLONG)q->GpiPhys[0].QuadPart >> 32));
+        SbGpiWr(q, SB_GPI_EV_DB(inst) + 4u, (ULONG)((ULONGLONG)q->GpiPhys[0].QuadPart >> 32));
+        for (ULONG off = 0x20u; off <= 0x34u; off += 4u) {
+            SbGpiWr(q, evb + off, 0u);
+        }
+        q->EvRp = 0u;
+        q->EvWp = SB_GPI_RING_ELEMS - 1u;
+        SbGpiWr(q, SB_GPI_EV_DB(inst), (ULONG)(q->GpiPhys[0].QuadPart + q->EvWp * SB_GPI_TRE_BYTES));
+    }
+
+    for (ULONG ch = 0; ch < 2u; ch++) {
+        st = SbGpiCmd(q, FALSE, ch, 0u /* ALLOCATE */, 1u);
+        if (!NT_SUCCESS(st)) { SbQupCaptureDiag(q, 8u, 0u, TRUE); goto fail; }
+        q->GpiChanOwned[ch] = TRUE;
+
+        ULONG cb = SB_GPI_CH_CNTXT(inst, ch);
+        ULONG keep = SbGpiRd(q, cb + 0x00u) & 0x00F00000u;
+        ULONGLONG rpa = (ULONGLONG)q->GpiPhys[1u + ch].QuadPart;
+        SbGpiWr(q, cb + 0x00u, keep | (SB_GPI_TRE_BYTES << 24) | (ch == 0u ? 8u : 0u) | 2u);
+        SbGpiWr(q, cb + 0x04u, SB_GPI_RING_BYTES);
+        SbGpiWr(q, cb + 0x08u, (ULONG)rpa);
+        SbGpiWr(q, cb + 0x0Cu, (ULONG)(rpa >> 32));
+        SbGpiWr(q, SB_GPI_CH_DB(inst, ch) + 4u, (ULONG)(rpa >> 32));
+        for (ULONG off = 0x20u; off <= 0x34u; off += 4u) {
+            SbGpiWr(q, cb + off, 0u);
+        }
+        /* SCRATCH0: pair_ch[19:16] | proto[7:4]=3 (I2C) | se_id[3:0] */
+        SbGpiWr(q, SB_GPI_CH_SCRATCH(inst, ch) + 0x0u, ((ch ? 0u : 1u) << 16) | (GENI_PROTO_I2C << 4) | (se_index & 0xFu));
+        SbGpiWr(q, SB_GPI_CH_SCRATCH(inst, ch) + 0x4u, 0u);
+        SbGpiWr(q, SB_GPI_CH_SCRATCH(inst, ch) + 0x8u, 0u);
+        SbGpiWr(q, SB_GPI_CH_SCRATCH(inst, ch) + 0xCu, 0u);
+        SbGpiWr(q, SB_GPI_CH_QOS(inst, ch), 1u);
+    }
+
+    for (ULONG ch = 0; ch < 2u; ch++) {
+        st = SbGpiCmd(q, FALSE, ch, 1u /* START */, 2u);
+        if (!NT_SUCCESS(st)) { SbQupCaptureDiag(q, 8u, 0u, TRUE); goto fail; }
+    }
+
+    ULONG err_after = SbGpiRd(q, SB_GPI_ERRL(inst));
+    if (q->GpiErrBefore == MAXULONG || err_after != q->GpiErrBefore) {
+        st = STATUS_IO_DEVICE_ERROR;
+        SbQupCaptureDiag(q, 9u, err_after, TRUE);
+        goto fail;
+    }
+
+    q->TxWp = 0u;
+    q->RxWp = 0u;
+    q->GpiMode = TRUE;
+    SbQupCaptureDiag(q, 0u, 0u, FALSE);
+    return STATUS_SUCCESS;
+
+fail:
+    (VOID)SbGpiStopAndFree(q);
+    return st;
+}
+
+static NTSTATUS SbGpiPollDone(SB_QUP_SE_STATE *q, BOOLEAN wait_tx, BOOLEAN wait_rx, PULONG out_irq) {
+    BOOLEAN tx_done = !wait_tx, rx_done = !wait_rx;
+    NTSTATUS err_st = STATUS_SUCCESS;
+    ULONG last_ev = 0u;
+    ULONG rx_got = 0u;
+    ULONG qup_irq = 0u;
+
+    for (ULONG tries = 0; tries < 120u; tries++) {
+        ULONG hw_ptr = SbGpiRd(q, SB_GPI_EV_CNTXT(q->Gpii) + 0x10u);
+        ULONG delta = hw_ptr - (ULONG)q->GpiPhys[0].QuadPart;
+        if (delta < SB_GPI_RING_BYTES && (delta % SB_GPI_TRE_BYTES) == 0u) {
+            ULONG hw_idx = delta / SB_GPI_TRE_BYTES;
+            ULONG guard = 0u;
+            while (q->EvRp != hw_idx && guard++ < SB_GPI_RING_ELEMS) {
+                KeMemoryBarrier();
+                PULONG ev = (PULONG)((PUCHAR)q->GpiBufs[0] + q->EvRp * SB_GPI_TRE_BYTES);
+                ULONG w0 = ev[0], w2 = ev[2], w3 = ev[3];
+                ULONG type = (w3 >> 16) & 0xFFu;
+                ULONG ch   = (w3 >> 24) & 0xFFu;
+                ULONG code = (w2 >> 24) & 0xFFu;
+                q->EvRp = (q->EvRp + 1u) % SB_GPI_RING_ELEMS;
+                q->EvWp = (q->EvWp + 1u) % SB_GPI_RING_ELEMS;
+                SbGpiWr(q, SB_GPI_EV_DB(q->Gpii), (ULONG)(q->GpiPhys[0].QuadPart + q->EvWp * SB_GPI_TRE_BYTES));
+
+                if (type == 0x24u || type == SB_GPI_EV_I2C_STATUS) {
+                    /* GPI_QUP_NOTIFY (0x24): w0 holds GENI M_IRQ_STATUS (bit 10 = GP_IRQ_1 = NACK) */
+                    qup_irq |= w0;
+                    last_ev = (0x50u << 24) | (w0 & 0x00FFFFFFu);
+                    if (w0 & GENI_M_GP_IRQ_1) err_st = STATUS_NO_SUCH_DEVICE;
+                    else if (w0 & GENI_M_ERRORS) err_st = STATUS_IO_DEVICE_ERROR;
+                } else if (type == SB_GPI_EV_XFER_COMPLETE) {
+                    if (!qup_irq) {
+                        last_ev = (0x40u << 24) | ((code & 0xFFu) << 16) | ((w2 & 0xFFu) << 8) | (ch & 0xFFu);
+                    }
+                    if (code != SB_GPI_TCE_SUCCESS && code != SB_GPI_TCE_EOT && code != SB_GPI_TCE_EOB) {
+                        if (NT_SUCCESS(err_st)) err_st = STATUS_IO_DEVICE_ERROR;
+                    }
+                    if (ch == 0u) tx_done = TRUE;
+                    else if (ch == 1u) {
+                        rx_got = w2 & 0xFFFFFFu;
+                        rx_done = TRUE;
+                    }
+                }
+            }
+        }
+        if (tx_done && rx_done) {
+            if (NT_SUCCESS(err_st) && wait_rx && rx_got == 0u) {
+                err_st = STATUS_NO_SUCH_DEVICE;
+            }
+            if (NT_SUCCESS(err_st)) {
+                q->Diag.FailStage = 0u;
+            } else {
+                SbQupCaptureDiag(q, 10u, last_ev, TRUE);
+            }
+            if (out_irq) *out_irq = last_ev;
+            return err_st;
+        }
+        if (tries < 80u) {
+            KeStallExecutionProcessor(25u);
+        } else {
+            SbSleepUs(250u);
+        }
+    }
+    SbQupCaptureDiag(q, 10u, last_ev, TRUE);
+    if (out_irq) {
+        if (last_ev) {
+            *out_irq = last_ev;
+        } else if (q->Diag.Errl != q->GpiErrBefore && q->Diag.Errl != 0u) {
+            *out_irq = q->Diag.Errl;
+        } else {
+            *out_irq = SbPackGpiIrqWord(&q->Diag);
+        }
+    }
+    return STATUS_IO_TIMEOUT;
+}
+
+static NTSTATUS SbGpiI2cWrite(SB_QUP_SE_STATE *q, UCHAR slave7, const UCHAR *tx, ULONG tx_len, BOOLEAN stretch, PULONG out_irq) {
+    if (tx_len == 0u || tx_len > SB_GPI_DATA_BYTES) return STATUS_INVALID_PARAMETER;
+    RtlCopyMemory(q->GpiBufs[3], tx, tx_len);
+    KeMemoryBarrier();
+
+    ULONG t0 = q->TxWp;
+    ULONG t1 = (t0 + 1u) % SB_GPI_RING_ELEMS;
+    ULONG t2 = (t0 + 2u) % SB_GPI_RING_ELEMS;
+    /* CONFIG0: t_low=11, t_high=5, t_cycle=22, TX_PACK|RX_PACK, clk_div=2 (400 kHz from 19.2 MHz TCXO) */
+    SbGpiWriteTre((PUCHAR)q->GpiBufs[1], t0, SB_GPI_TRE_CONFIG0, SB_GPI_TRE_CHAIN,
+                  11u | (5u << 8) | (22u << 16) | (3u << 24), 0u, 2u);
+    /* GO: I2C_WRITE (1), slave7, optional stretch */
+    SbGpiWriteTre((PUCHAR)q->GpiBufs[1], t1, SB_GPI_TRE_GO, SB_GPI_TRE_CHAIN,
+                  GENI_I2C_WRITE | ((ULONG)slave7 << 8) | (stretch ? (1u << 26) : 0u), 0u, 0u);
+    /* DMA TX */
+    SbGpiWriteTre((PUCHAR)q->GpiBufs[1], t2, SB_GPI_TRE_DMA, SB_GPI_TRE_IEOT,
+                  (ULONG)q->GpiPhys[3].QuadPart, (ULONG)((ULONGLONG)q->GpiPhys[3].QuadPart >> 32), tx_len);
+    q->TxWp = (t0 + 3u) % SB_GPI_RING_ELEMS;
+    KeMemoryBarrier();
+    SbGpiWr(q, SB_GPI_CH_DB(q->Gpii, 0u), (ULONG)(q->GpiPhys[1].QuadPart + q->TxWp * SB_GPI_TRE_BYTES));
+    NTSTATUS st = SbGpiPollDone(q, TRUE, FALSE, out_irq);
+    if (st == STATUS_IO_TIMEOUT && !q->GpiRetried) {
+        /* Cold-boot QUPv3_2 SE0/SE1 GPI channel can stall on its first transaction; reset & retry once */
+        ULONG se_idx = q->SeIndex;
+        q->GpiRetried = TRUE;
+        (VOID)SbGpiStopAndFree(q);
+        if (!q->GpiUncertain && NT_SUCCESS(SbGpiStart(q, se_idx))) {
+            q->GpiRetried = TRUE;
+            RtlCopyMemory(q->GpiBufs[3], tx, tx_len);
+            KeMemoryBarrier();
+            t0 = q->TxWp;
+            t1 = (t0 + 1u) % SB_GPI_RING_ELEMS;
+            t2 = (t0 + 2u) % SB_GPI_RING_ELEMS;
+            SbGpiWriteTre((PUCHAR)q->GpiBufs[1], t0, SB_GPI_TRE_CONFIG0, SB_GPI_TRE_CHAIN,
+                          11u | (5u << 8) | (22u << 16) | (3u << 24), 0u, 2u);
+            SbGpiWriteTre((PUCHAR)q->GpiBufs[1], t1, SB_GPI_TRE_GO, SB_GPI_TRE_CHAIN,
+                          GENI_I2C_WRITE | ((ULONG)slave7 << 8) | (stretch ? (1u << 26) : 0u), 0u, 0u);
+            SbGpiWriteTre((PUCHAR)q->GpiBufs[1], t2, SB_GPI_TRE_DMA, SB_GPI_TRE_IEOT,
+                          (ULONG)q->GpiPhys[3].QuadPart, (ULONG)((ULONGLONG)q->GpiPhys[3].QuadPart >> 32), tx_len);
+            q->TxWp = (t0 + 3u) % SB_GPI_RING_ELEMS;
+            KeMemoryBarrier();
+            SbGpiWr(q, SB_GPI_CH_DB(q->Gpii, 0u), (ULONG)(q->GpiPhys[1].QuadPart + q->TxWp * SB_GPI_TRE_BYTES));
+            st = SbGpiPollDone(q, TRUE, FALSE, out_irq);
+        }
+    }
+    return st;
+}
+
+static VOID SbGpiRecoverIfError(SB_QUP_SE_STATE *q) {
+    ULONG st0 = (SbGpiRd(q, SB_GPI_CH_CNTXT(q->Gpii, 0u)) >> 20) & 0xFu;
+    ULONG st1 = (SbGpiRd(q, SB_GPI_CH_CNTXT(q->Gpii, 1u)) >> 20) & 0xFu;
+    if (st0 == 0xFu || st1 == 0xFu) {
+        ULONG se_idx = q->SeIndex;
+        (VOID)SbGpiStopAndFree(q);
+        if (!q->GpiUncertain) {
+            (VOID)SbGpiStart(q, se_idx);
+        }
+    }
+}
+
+static NTSTATUS SbGpiI2cRead(SB_QUP_SE_STATE *q, UCHAR slave7, PUCHAR out, ULONG rx_len, PULONG out_irq) {
+    if (rx_len == 0u || rx_len > SB_GPI_DATA_BYTES) return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(q->GpiBufs[4], rx_len);
+    KeMemoryBarrier();
+
+    ULONG r0 = q->RxWp;
+    ULONG t0 = q->TxWp;
+    /* RX DMA TRE gets IEOT; TX GO TRE for I2C_READ uses LINK only (matching Linux gpi.c) */
+    SbGpiWriteTre((PUCHAR)q->GpiBufs[2], r0, SB_GPI_TRE_DMA, SB_GPI_TRE_IEOT,
+                  (ULONG)q->GpiPhys[4].QuadPart, (ULONG)((ULONGLONG)q->GpiPhys[4].QuadPart >> 32), rx_len);
+    SbGpiWriteTre((PUCHAR)q->GpiBufs[1], t0, SB_GPI_TRE_GO, SB_GPI_TRE_LINK,
+                  GENI_I2C_READ | ((ULONG)slave7 << 8), 0u, rx_len);
+    q->RxWp = (r0 + 1u) % SB_GPI_RING_ELEMS;
+    q->TxWp = (t0 + 1u) % SB_GPI_RING_ELEMS;
+    KeMemoryBarrier();
+    SbGpiWr(q, SB_GPI_CH_DB(q->Gpii, 1u), (ULONG)(q->GpiPhys[2].QuadPart + q->RxWp * SB_GPI_TRE_BYTES));
+    SbGpiWr(q, SB_GPI_CH_DB(q->Gpii, 0u), (ULONG)(q->GpiPhys[1].QuadPart + q->TxWp * SB_GPI_TRE_BYTES));
+    NTSTATUS st = SbGpiPollDone(q, FALSE, TRUE, out_irq);
+    if (NT_SUCCESS(st)) {
+        KeMemoryBarrier();
+        RtlCopyMemory(out, q->GpiBufs[4], rx_len);
+    } else {
+        SbGpiRecoverIfError(q);
+    }
+    return st;
+}
+
+static VOID SbGpiI2cStopOnBus(SB_QUP_SE_STATE *q) {
+    ULONG st0 = (SbGpiRd(q, SB_GPI_CH_CNTXT(q->Gpii, 0u)) >> 20) & 0xFu;
+    if (st0 == 0xFu) {
+        SbGpiRecoverIfError(q);
+        return;
+    }
+    ULONG t0 = q->TxWp;
+    SbGpiWriteTre((PUCHAR)q->GpiBufs[1], t0, SB_GPI_TRE_GO, SB_GPI_TRE_IEOT, 7u /* I2C_STOP_ON_BUS */, 0u, 0u);
+    q->TxWp = (t0 + 1u) % SB_GPI_RING_ELEMS;
+    KeMemoryBarrier();
+    SbGpiWr(q, SB_GPI_CH_DB(q->Gpii, 0u), (ULONG)(q->GpiPhys[1].QuadPart + q->TxWp * SB_GPI_TRE_BYTES));
+    (VOID)SbGpiPollDone(q, TRUE, FALSE, NULL);
+    SbGpiRecoverIfError(q);
+}
+
+/* ---- QUPv3_2 SE0 (0x00880000) & SE1 (0x00884000) GENI I2C (GPI DMA + FIFO) Transport ---- */
+static NTSTATUS SbQupSeAcquire(SB_QUP_SE_STATE *q, const DADA_LENS_DESC *lens, PUCHAR gcc, PUCHAR tlmm, PUCHAR se) {
+    RtlZeroMemory(q, sizeof(*q));
+    const DADA_QUP_SE_DESC *qd = DadaSensorGetQupSeDesc(lens->bus_type);
+    if (!qd || !gcc || !tlmm || !se) return STATUS_INVALID_PARAMETER;
+
+    q->Gcc  = gcc;
+    q->Tlmm = tlmm;
+    q->Se   = se;
+
+    /* 1. Vote SE-specific bit + ref-counted shared CORE/AHB [3:0] under PlatformGccVoteLockAcquire FIRST (matching uart.c) */
+    NTSTATUS st = STATUS_SUCCESS;
+    {
+        PLATFORM_LOCK_GUARD gcc_guard = {0};
+        st = PlatformGccVoteLockAcquire(&gcc_guard);
+        if (!NT_SUCCESS(st)) goto fail;
+        ULONG cur = SbRd32(gcc, qd->gcc_vote_reg);
+        ULONG shared_want = (qd->gcc_vote_mask & SB_QUP2_SHARED_VOTE_MASK);
+        ULONG se_bit = qd->gcc_se_vote_bit;
+        ULONG set_bits = 0u;
+
+        if (gQup2SharedVoteRef == 0u) {
+            ULONG missing_shared = shared_want & ~cur;
+            gQup2SavedSharedBits = missing_shared;
+            set_bits |= missing_shared;
+        }
+        gQup2SharedVoteRef++;
+        q->SharedRefHeld = TRUE;
+
+        if ((cur & se_bit) == 0u) {
+            set_bits |= se_bit;
+            q->SavedSeVoteBit = se_bit;
+        }
+        if (set_bits != 0u) {
+            SbWr32(gcc, qd->gcc_vote_reg, cur | set_bits);
+        }
+        q->ClocksVoted = TRUE;
+        NTSTATUS rel_st = PlatformLockRelease(&gcc_guard);
+        if (!NT_SUCCESS(rel_st)) { st = rel_st; goto fail; }
+    }
+
+    for (ULONG i = 0; i < 300u; i++) {
+        ULONG core   = SbRd32(gcc, qd->gcc_halt_core);
+        ULONG sahb   = SbRd32(gcc, qd->gcc_halt_s_ahb);
+        ULONG mahb   = SbRd32(gcc, qd->gcc_halt_m_ahb);
+        ULONG core2x = SbRd32(gcc, SB_GCC_QUP2_HALT_CORE_2X);
+        ULONG sclk   = SbRd32(gcc, qd->gcc_halt_se);
+        if ((core & SB_GCC_CLK_OFF) == 0u &&
+            (core2x & SB_GCC_CLK_OFF) == 0u &&
+            ((sahb & 2u) != 0u || (sahb & SB_GCC_CLK_OFF) == 0u) &&
+            ((mahb & 2u) != 0u || (mahb & SB_GCC_CLK_OFF) == 0u) &&
+            (sclk & SB_GCC_CLK_OFF) == 0u) {
+            st = STATUS_SUCCESS;
+            break;
+        }
+        st = STATUS_IO_TIMEOUT;
+        SbSleepUs(100u);
+    }
+    if (!NT_SUCCESS(st)) {
+        q->Diag.Valid = TRUE;
+        q->Diag.FailStage = 12u;
+        goto fail;
+    }
+    q->ClocksUngated = TRUE;
+
+    /* 2. Disable DFS_EN (cmd_rcgr + 0x14 bit 0, matching dada-bluetooth/uart.c) and park RCG onto 19.2 MHz TCXO */
+    q->SavedDfsCtrl = SbRd32(gcc, qd->gcc_rcg_cmd + 0x14u);
+    q->DfsSaved = TRUE;
+    if (q->SavedDfsCtrl & 1u) {
+        SbWr32(gcc, qd->gcc_rcg_cmd + 0x14u, q->SavedDfsCtrl & ~1u);
+    }
+    q->SavedRcgCmd = SbRd32(gcc, qd->gcc_rcg_cmd);
+    q->SavedRcgCfg = SbRd32(gcc, qd->gcc_rcg_cmd + 4u);
+    q->RcgSaved = TRUE;
+    SbWr32(gcc, qd->gcc_rcg_cmd + 4u, 0u);
+    SbWr32(gcc, qd->gcc_rcg_cmd, q->SavedRcgCmd | 1u);
+    st = SbPollReg(gcc, qd->gcc_rcg_cmd, 1u, 0u, 10000u);
+    if (!NT_SUCCESS(st)) goto fail;
+
+    /* 3. Save & mux SDA/SCL TLMM pins to qup2_se0_l0/l1 or qup2_se1_l0/l1 */
+    q->SavedPinCtl[0] = SbRd32(tlmm, lens->sda_gpio * 0x1000u);
+    q->SavedPinCtl[1] = SbRd32(tlmm, lens->scl_gpio * 0x1000u);
+    q->PinsSaved = TRUE;
+    {
+        ULONG c0 = (q->SavedPinCtl[0] & ~0x3FFu) | (lens->i2c_tlmm_ctl_low10 & 0x3FFu);
+        ULONG c1 = (q->SavedPinCtl[1] & ~0x3FFu) | (lens->i2c_tlmm_ctl_low10 & 0x3FFu);
+        if (q->SavedPinCtl[0] & (1u << 11)) c0 |= (1u << 12);
+        if (q->SavedPinCtl[1] & (1u << 11)) c1 |= (1u << 12);
+        SbWr32(tlmm, lens->sda_gpio * 0x1000u, c0);
+        SbWr32(tlmm, lens->scl_gpio * 0x1000u, c1);
+    }
+
+    /* 4. Verify GENI SE protocol == I2C (3) and choose GPI DMA if FIFO_IF_DISABLE_RO (0x064 bit 0) is set */
+    ULONG fw = SbRd32(se, GENI_FW_REVISION_RO);
+    if (fw == MAXULONG || ((fw >> 8) & 0xFFu) != GENI_PROTO_I2C) {
+        st = STATUS_DEVICE_CONFIGURATION_ERROR;
+        SbQupCaptureDiag(q, 2u, fw, TRUE);
+        goto fail;
+    }
+    ULONG if_dis = SbRd32(se, SE_GENI_IF_DISABLE_RO);
+    if ((if_dis & 1u) != 0u) {
+        st = SbGpiStart(q, qd->se_index);
+        if (!NT_SUCCESS(st)) goto fail;
+        return STATUS_SUCCESS;
+    }
+    ULONG param0 = SbRd32(se, SE_HW_PARAM_0);
+    q->TxFifoDepth = (param0 >> 16) & 0xFFu;
+    if (q->TxFifoDepth < 4u || q->TxFifoDepth > 64u) q->TxFifoDepth = 16u;
+
+    /* Enable serial clock BEFORE any cancel/abort so the GENI state machine can retire stale commands */
+    SbWr32(se, SE_GENI_CLK_SEL, 0u);
+    SbWr32(se, GENI_SER_M_CLK_CFG, (2u << 4) | 1u);
+    if (SbRd32(se, SE_GENI_STATUS) & 1u) {
+        SbWr32(se, SE_GENI_M_CMD_CTRL_REG, 1u << 2); /* M_GENI_CMD_CANCEL */
+        for (ULONG i = 0; i < 200u && (SbRd32(se, SE_GENI_STATUS) & 1u) != 0u; i++) {
+            SbSleepUs(25u);
+        }
+        if (SbRd32(se, SE_GENI_STATUS) & 1u) {
+            SbWr32(se, SE_GENI_M_CMD_CTRL_REG, 1u << 1); /* M_GENI_CMD_ABORT */
+            for (ULONG i = 0; i < 200u && (SbRd32(se, SE_GENI_STATUS) & 1u) != 0u; i++) {
+                SbSleepUs(25u);
+            }
+        }
+    }
+
+    /* Reset GENI protocol state via GENI_FORCE_DEFAULT_REG BEFORE programming SCL/clock/packing registers */
+    SbWr32(se, SE_GSI_EVENT_EN, 0u);
+    SbWr32(se, SE_IRQ_EN, 0u);
+    SbWr32(se, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFu);
+    SbWr32(se, SE_GENI_S_IRQ_CLEAR, 0xFFFFFFFFu);
+    SbWr32(se, SE_DMA_TX_IRQ_CLR, 0xFFFFFFFFu);
+    SbWr32(se, SE_DMA_RX_IRQ_CLR, 0xFFFFFFFFu);
+    SbWr32(se, SE_GENI_CGC_CTRL, SbRd32(se, SE_GENI_CGC_CTRL) | 0x7Fu);
+    SbWr32(se, SE_DMA_GENERAL_CFG, SbRd32(se, SE_DMA_GENERAL_CFG) | 0xFu);
+    SbWr32(se, GENI_OUTPUT_CTRL, 0x7Fu);
+    SbWr32(se, GENI_FORCE_DEFAULT_REG, 1u);
+    SbWr32(se, SE_GENI_DMA_MODE_EN, SbRd32(se, SE_GENI_DMA_MODE_EN) & ~1u);
+    SbWr32(se, SE_GENI_RX_WATERMARK_REG, 15u);
+    SbWr32(se, SE_GENI_RX_RFR_WATERMARK_REG, 16u);
+    SbWr32(se, SE_GENI_TX_PACKING_CFG0, 0x7F8FEu);
+    SbWr32(se, SE_GENI_TX_PACKING_CFG1, 0xFFEFEu);
+    SbWr32(se, SE_GENI_RX_PACKING_CFG0, 0x7F8FEu);
+    SbWr32(se, SE_GENI_RX_PACKING_CFG1, 0xFFEFEu);
+    SbWr32(se, SE_GENI_BYTE_GRAN, 0u);
+    SbWr32(se, SE_GENI_TX_WATERMARK_REG, 0u);
+    /* Must come AFTER GENI_FORCE_DEFAULT_REG=1 so SCL counters & serial clock are not wiped */
+    SbWr32(se, SE_GENI_CLK_SEL, 0u);
+    SbWr32(se, GENI_SER_M_CLK_CFG, (2u << 4) | 1u);
+    SbWr32(se, SE_I2C_SCL_COUNTERS, (5u << 20) | (11u << 10) | 22u);
+    SbWr32(se, SE_GENI_M_IRQ_EN, GENI_M_CMD_DONE | GENI_M_ERRORS | GENI_M_RX_FIFO_WM | GENI_M_RX_FIFO_LAST);
+    SbWr32(se, SE_GENI_S_IRQ_EN, 0u);
+    SbQupCaptureDiag(q, 0u, 0u, FALSE);
+    return STATUS_SUCCESS;
+
+fail:
+    return st;
+}
+
+static VOID SbQupSeRelease(SB_QUP_SE_STATE *q, const DADA_LENS_DESC *lens) {
+    if (!q || !lens) return;
+    const DADA_QUP_SE_DESC *qd = DadaSensorGetQupSeDesc(lens->bus_type);
+    if (q->GpiMode || q->Gpi || q->GpiPool) {
+        (VOID)SbGpiStopAndFree(q);
+    }
+    if (q->Se && q->ClocksUngated) {
+        SbWr32(q->Se, SE_IRQ_EN, 0u);
+        SbWr32(q->Se, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFu);
+        SbWr32(q->Se, GENI_FORCE_DEFAULT_REG, 1u);
+    }
+    if (q->PinsSaved && q->Tlmm) {
+        SbWr32(q->Tlmm, lens->sda_gpio * 0x1000u, q->SavedPinCtl[0]);
+        SbWr32(q->Tlmm, lens->scl_gpio * 0x1000u, q->SavedPinCtl[1]);
+        q->PinsSaved = FALSE;
+    }
+    if (q->RcgSaved && q->Gcc && qd) {
+        SbWr32(q->Gcc, qd->gcc_rcg_cmd + 4u, q->SavedRcgCfg);
+        SbWr32(q->Gcc, qd->gcc_rcg_cmd, q->SavedRcgCmd | 1u);
+        (VOID)SbPollReg(q->Gcc, qd->gcc_rcg_cmd, 1u, 0u, 10000u);
+        q->RcgSaved = FALSE;
+    }
+    if (q->DfsSaved && q->Gcc && qd) {
+        if (q->SavedDfsCtrl & 1u) {
+            SbWr32(q->Gcc, qd->gcc_rcg_cmd + 0x14u, q->SavedDfsCtrl);
+        }
+        q->DfsSaved = FALSE;
+    }
+    if (q->ClocksVoted && q->Gcc && qd) {
+        PLATFORM_LOCK_GUARD gcc_guard = {0};
+        if (NT_SUCCESS(PlatformGccVoteLockAcquire(&gcc_guard))) {
+            ULONG cur = SbRd32(q->Gcc, qd->gcc_vote_reg);
+            /* Only clear our SE-private bit; keep shared QUPv3_2 wrapper bits (0x000F) active (matching dada-ir) */
+            ULONG clr_bits = q->SavedSeVoteBit;
+            if (q->SharedRefHeld) {
+                if (gQup2SharedVoteRef > 0u) {
+                    gQup2SharedVoteRef--;
+                }
+                q->SharedRefHeld = FALSE;
+            }
+            if (clr_bits != 0u) {
+                SbWr32(q->Gcc, qd->gcc_vote_reg, cur & ~clr_bits);
+            }
+            (VOID)PlatformLockRelease(&gcc_guard);
+        }
+        q->SavedSeVoteBit = 0u;
+        q->ClocksVoted = FALSE;
+    }
+}
+
+static NTSTATUS SbQupI2cWaitDone(SB_QUP_SE_STATE *q, UCHAR *rx_out, ULONG rx_len, PULONG out_irq, BOOLEAN clear_diag) {
+    PUCHAR se = q->Se;
+    ULONG got = 0u;
+    if (out_irq) *out_irq = 0u;
+    for (ULONG i = 0; i < 25000u; i++) {
+        ULONG irq = SbRd32(se, SE_GENI_M_IRQ_STATUS);
+        if (rx_out != NULL && (irq & (GENI_M_RX_FIFO_WM | GENI_M_RX_FIFO_LAST)) != 0u) {
+            ULONG words = SbRd32(se, SE_GENI_RX_FIFO_STATUS) & 0x1FFFFFFu;
+            while (words-- > 0u) {
+                ULONG w = SbRd32(se, SE_GENI_RX_FIFOn);
+                for (ULONG b = 0; b < 4u && got < rx_len; b++) {
+                    rx_out[got++] = (UCHAR)(w & 0xFFu);
+                    w >>= 8;
+                }
+            }
+        }
+        if ((irq & (GENI_M_ERRORS | GENI_M_CMD_DONE)) != 0u) {
+            SbWr32(se, SE_GENI_M_IRQ_CLEAR, irq);
+            if ((irq & GENI_M_ERRORS) != 0u) {
+                ULONG stv = SbRd32(se, SE_GENI_STATUS) & 0xFFu;
+                ULONG ios = SbRd32(se, SE_GENI_IOS) & 0x3Fu;
+                ULONG ifd = (SbRd32(se, SE_GENI_IF_DISABLE_RO) & 1u) << 7;
+                ULONG dma = (SbRd32(se, SE_GENI_DMA_MODE_EN) & 1u) << 6;
+                ULONG diag_irq = (stv << 24) | ((ifd | dma | ios) << 16) | (irq & 0xFFFFu);
+                if (clear_diag) SbQupCaptureDiag(q, 11u, diag_irq, TRUE);
+                if (out_irq) *out_irq = diag_irq;
+                return (irq & GENI_M_GP_IRQ_1) != 0u ? STATUS_NO_SUCH_DEVICE : STATUS_IO_DEVICE_ERROR;
+            }
+            if (clear_diag) q->Diag.FailStage = 0u;
+            if (out_irq) *out_irq = irq;
+            if (rx_out != NULL && got < rx_len) return STATUS_DATA_ERROR;
+            return STATUS_SUCCESS;
+        }
+        if (irq != 0u) {
+            SbWr32(se, SE_GENI_M_IRQ_CLEAR, irq & ~(GENI_M_RX_FIFO_WM | GENI_M_RX_FIFO_LAST));
+        }
+        SbSleepUs(5u);
+    }
+    {
+        ULONG ios = SbRd32(se, SE_GENI_IOS) & 0xFFu;
+        ULONG stv = SbRd32(se, SE_GENI_STATUS) & 0xFFFFu;
+        ULONG diag_irq = 0x80000000u | (ios << 16) | stv;
+        if (clear_diag) SbQupCaptureDiag(q, 11u, diag_irq, TRUE);
+        if (out_irq) *out_irq = diag_irq;
+    }
+    SbWr32(se, SE_GENI_M_CMD_CTRL_REG, 1u << 2); /* M_GENI_CMD_CANCEL */
+    for (ULONG i = 0; i < 80u && (SbRd32(se, SE_GENI_STATUS) & 1u) != 0u; i++) {
+        SbSleepUs(25u);
+    }
+    if (SbRd32(se, SE_GENI_STATUS) & 1u) {
+        SbWr32(se, SE_GENI_M_CMD_CTRL_REG, 1u << 1); /* M_GENI_CMD_ABORT */
+        for (ULONG i = 0; i < 80u && (SbRd32(se, SE_GENI_STATUS) & 1u) != 0u; i++) {
+            SbSleepUs(25u);
+        }
+    }
+    SbWr32(se, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFu);
+    return STATUS_IO_TIMEOUT;
+}
+
+static NTSTATUS SbQupI2cTxWords(PUCHAR se, ULONG depth, const UCHAR *tx, ULONG tx_len) {
+    ULONG off = 0u;
+    while (off < tx_len) {
+        ULONG used = SbRd32(se, SE_GENI_TX_FIFO_STATUS) & 0xFFFFFFFu;
+        if (used >= depth) {
+            ULONG irq = SbRd32(se, SE_GENI_M_IRQ_STATUS);
+            if (irq & GENI_M_ERRORS) {
+                SbWr32(se, SE_GENI_M_IRQ_CLEAR, irq);
+                return (irq & GENI_M_GP_IRQ_1) ? STATUS_NO_SUCH_DEVICE : STATUS_IO_DEVICE_ERROR;
+            }
+            SbSleepUs(5u);
+            continue;
+        }
+        ULONG word = 0u;
+        for (ULONG b = 0; b < 4u && off < tx_len; b++, off++) {
+            word |= (ULONG)tx[off] << (b * 8u);
+        }
+        SbWr32(se, SE_GENI_TX_FIFOn, word);
+    }
+    return STATUS_SUCCESS;
+}
+
+static VOID SbQupEnsureIdle(PUCHAR se) {
+    if (!se) return;
+    if (SbRd32(se, SE_GENI_STATUS) & 1u) {
+        SbWr32(se, SE_GENI_M_CMD_CTRL_REG, 1u << 2); /* M_GENI_CMD_CANCEL */
+        for (ULONG i = 0; i < 200u; i++) {
+            if ((SbRd32(se, SE_GENI_STATUS) & 1u) == 0u) break;
+            SbSleepUs(25u);
+        }
+        if (SbRd32(se, SE_GENI_STATUS) & 1u) {
+            SbWr32(se, SE_GENI_M_CMD_CTRL_REG, 1u << 1); /* M_GENI_CMD_ABORT */
+            for (ULONG i = 0; i < 200u; i++) {
+                if ((SbRd32(se, SE_GENI_STATUS) & 1u) == 0u) break;
+                SbSleepUs(25u);
+            }
+        }
+    }
+    SbWr32(se, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFu);
+}
+
+static NTSTATUS SbQupI2cRead16(SB_QUP_SE_STATE *q, UCHAR slave7, USHORT reg_addr, PUCHAR out, ULONG len, PULONG out_irq) {
+    if (out_irq) *out_irq = 0u;
+    if (!q || !q->Se || !out || len == 0u || len > 128u || slave7 > 0x7Fu) return STATUS_INVALID_PARAMETER;
+    UCHAR hdr[2] = { (UCHAR)(reg_addr >> 8), (UCHAR)(reg_addr & 0xFFu) };
+    if (!q->GpiMode && (SbRd32(q->Se, SE_GENI_IF_DISABLE_RO) & 1u) != 0u) {
+        /* FIFO interface is disabled by QUPv3 firmware; never fall back to FIFO mode */
+        if (!q->GpiUncertain && q->GpiPool == NULL) {
+            (VOID)SbGpiStart(q, q->SeIndex);
+        }
+        if (!q->GpiMode) {
+            return STATUS_IO_TIMEOUT;
+        }
+    }
+    if (q->GpiMode) {
+        NTSTATUS gst = SbGpiI2cWrite(q, slave7, hdr, 2u, TRUE, out_irq);
+        if (!NT_SUCCESS(gst)) {
+            if (gst == STATUS_IO_TIMEOUT) {
+                SbGpiI2cStopOnBus(q);
+            } else {
+                SbGpiRecoverIfError(q);
+            }
+            return gst;
+        }
+        return SbGpiI2cRead(q, slave7, out, len, out_irq);
+    }
+    SbQupEnsureIdle(q->Se);
+    ULONG param = ((ULONG)slave7 << GENI_I2C_ADDR_SHIFT) | GENI_I2C_STOP_STRETCH;
+    SbWr32(q->Se, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFu);
+    SbWr32(q->Se, SE_I2C_TX_TRANS_LEN, 2u);
+    SbWr32(q->Se, SE_GENI_M_CMD0, (GENI_I2C_WRITE << GENI_M_OPCODE_SHIFT) | param);
+    NTSTATUS st = SbQupI2cTxWords(q->Se, q->TxFifoDepth, hdr, 2u);
+    if (NT_SUCCESS(st)) st = SbQupI2cWaitDone(q, NULL, 0u, out_irq, TRUE);
+    if (!NT_SUCCESS(st)) {
+        /* Release stretched bus cleanly before any retry or next candidate address */
+        SbWr32(q->Se, SE_GENI_M_CMD0, (7u << GENI_M_OPCODE_SHIFT)); /* I2C_STOP_ON_BUS */
+        (VOID)SbQupI2cWaitDone(q, NULL, 0u, NULL, FALSE);
+        SbQupEnsureIdle(q->Se);
+        return st;
+    }
+
+    SbWr32(q->Se, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFu);
+    SbWr32(q->Se, SE_I2C_RX_TRANS_LEN, len);
+    SbWr32(q->Se, SE_GENI_M_CMD0, (GENI_I2C_READ << GENI_M_OPCODE_SHIFT) | ((ULONG)slave7 << GENI_I2C_ADDR_SHIFT));
+    st = SbQupI2cWaitDone(q, out, len, out_irq, TRUE);
+    if (!NT_SUCCESS(st)) {
+        SbQupEnsureIdle(q->Se);
+    }
+    return st;
+}
+
+static NTSTATUS SbQupI2cWrite16(SB_QUP_SE_STATE *q, UCHAR slave7, USHORT reg_addr, USHORT value, UCHAR val_bytes) {
+    if (!q || !q->Se || slave7 > 0x7Fu || (val_bytes != 1u && val_bytes != 2u)) return STATUS_INVALID_PARAMETER;
+    UCHAR tx[4];
+    tx[0] = (UCHAR)(reg_addr >> 8);
+    tx[1] = (UCHAR)(reg_addr & 0xFFu);
+    if (val_bytes == 2u) {
+        tx[2] = (UCHAR)(value >> 8);
+        tx[3] = (UCHAR)(value & 0xFFu);
+    } else {
+        tx[2] = (UCHAR)(value & 0xFFu);
+        tx[3] = 0u;
+    }
+    ULONG tx_len = 2u + (ULONG)val_bytes;
+    if (!q->GpiMode && (SbRd32(q->Se, SE_GENI_IF_DISABLE_RO) & 1u) != 0u) {
+        if (!q->GpiUncertain && q->GpiPool == NULL) {
+            (VOID)SbGpiStart(q, q->SeIndex);
+        }
+        if (!q->GpiMode) {
+            return STATUS_IO_TIMEOUT;
+        }
+    }
+    if (q->GpiMode) {
+        NTSTATUS gst = SbGpiI2cWrite(q, slave7, tx, tx_len, FALSE, NULL);
+        if (!NT_SUCCESS(gst)) {
+            if (gst == STATUS_IO_TIMEOUT) {
+                SbGpiI2cStopOnBus(q);
+            } else {
+                SbGpiRecoverIfError(q);
+            }
+        }
+        return gst;
+    }
+    SbQupEnsureIdle(q->Se);
+    SbWr32(q->Se, SE_GENI_M_IRQ_CLEAR, 0xFFFFFFFFu);
+    SbWr32(q->Se, SE_I2C_TX_TRANS_LEN, tx_len);
+    SbWr32(q->Se, SE_GENI_M_CMD0, (GENI_I2C_WRITE << GENI_M_OPCODE_SHIFT) | ((ULONG)slave7 << GENI_I2C_ADDR_SHIFT));
+    NTSTATUS st = SbQupI2cTxWords(q->Se, q->TxFifoDepth, tx, tx_len);
+    if (!NT_SUCCESS(st)) {
+        SbQupEnsureIdle(q->Se);
+        return st;
+    }
+    st = SbQupI2cWaitDone(q, NULL, 0u, NULL, TRUE);
+    if (!NT_SUCCESS(st)) SbQupEnsureIdle(q->Se);
+    return st;
+}
+
+/* ---- CCI0 / CCI1 Master 0/1 Helpers ---- */
+static VOID SbCciMasterParams(UCHAR master, ULONG *mbase, ULONG *qbase, ULONG *qtrig,
+                              ULONG *rd_done, ULONG *rep_done, ULONG *err_mask, ULONG *clr_mask) {
+    if (master == 0u) {
+        *mbase = 0x100u; *qbase = 0x300u; *qtrig = 1u;
+        *rd_done = 0x00000001u; *rep_done = 0x00000010u;
+        *err_mask = 0x18000EE6u; *clr_mask = 0x1A000FF7u;
+    } else {
+        *mbase = 0x200u; *qbase = 0x500u; *qtrig = 4u;
+        *rd_done = 0x00001000u; *rep_done = 0x00010000u;
+        *err_mask = 0x60EE6000u; *clr_mask = 0x60FFF000u;
+    }
+}
+
+static NTSTATUS SbCciInit(PUCHAR cci, UCHAR master, PULONG out_ver) {
+    ULONG ver = SbRd32(cci, 0u);
+    if (out_ver) *out_ver = ver;
+    if (ver < 0x10000000u || ver == MAXULONG) return STATUS_REVISION_MISMATCH;
+
+    SbWr32(cci, 0xC08u, 0x01000000u);
+    SbWr32(cci, 0xC00u, 1u);
+    SbWr32(cci, 4u, (master == 0u) ? 0x3F1u : 0x3F001u);
+    NTSTATUS st = SbPollReg(cci, 0xC0Cu, 0x01000000u, 0x01000000u, 20000u);
+    if (!NT_SUCCESS(st)) return st;
+
+    ULONG mbase, qbase, qtrig, rd_done, rep_done, err_mask, clr_mask;
+    SbCciMasterParams(master, &mbase, &qbase, &qtrig, &rd_done, &rep_done, &err_mask, &clr_mask);
+    SbWr32(cci, 0xC08u, clr_mask | 0x01000000u);
+    SbWr32(cci, 0xC00u, 1u);
+    SbWr32(cci, mbase + 0x00u, (0x26u << 16) | 0x38u);
+    SbWr32(cci, mbase + 0x04u, (0x28u << 16) | 0x28u);
+    SbWr32(cci, mbase + 0x08u, (0x16u << 16) | 0x23u);
+    SbWr32(cci, mbase + 0x0Cu, 0x3Eu);
+    SbWr32(cci, mbase + 0x10u, 0x63u);
+    return STATUS_SUCCESS;
+}
+
+static VOID SbCciRecover(PUCHAR cci, UCHAR master) {
+    ULONG mbase, qbase, qtrig, rd_done, rep_done, err_mask, clr_mask;
+    SbCciMasterParams(master, &mbase, &qbase, &qtrig, &rd_done, &rep_done, &err_mask, &clr_mask);
+    ULONG halt_bit = (master == 0u) ? 1u : 2u;
+    ULONG halt_ack = (master == 0u) ? 0x02000000u : 0x04000000u;
+    SbWr32(cci, 0x34u, halt_bit);
+    (VOID)SbPollReg(cci, 0xC0Cu, halt_ack, halt_ack, 20000u);
+    SbWr32(cci, 0xC08u, halt_ack);
+    SbWr32(cci, 0xC00u, 1u);
+    SbWr32(cci, 4u, (master == 0u) ? 0x3F1u : 0x3F001u);
+    (VOID)SbPollReg(cci, 0xC0Cu, 0x01000000u, 0x01000000u, 20000u);
+    SbWr32(cci, 0xC08u, clr_mask | 0x01000000u);
+    SbWr32(cci, 0xC00u, 1u);
+    SbWr32(cci, 0x34u, 0u);
+    SbWr32(cci, mbase + 0x00u, (0x26u << 16) | 0x38u);
+    SbWr32(cci, mbase + 0x04u, (0x28u << 16) | 0x28u);
+    SbWr32(cci, mbase + 0x08u, (0x16u << 16) | 0x23u);
+    SbWr32(cci, mbase + 0x0Cu, 0x3Eu);
+    SbWr32(cci, mbase + 0x10u, 0x63u);
+}
+
+static NTSTATUS SbCciRead16(PUCHAR cci, UCHAR master, UCHAR slave7, USHORT reg_addr,
+                            PUCHAR out, ULONG len, PULONG out_irq) {
+    if (!cci || !out || len == 0u || len > 32u || slave7 > 0x7Fu) return STATUS_INVALID_PARAMETER;
+    ULONG mbase, qbase, qtrig, rd_done, rep_done, err_mask, clr_mask;
+    SbCciMasterParams(master, &mbase, &qbase, &qtrig, &rd_done, &rep_done, &err_mask, &clr_mask);
+
+    ULONG lvl = SbRd32(cci, mbase + 0x1Cu);
+    if (lvl <= 16u) {
+        while (lvl--) (VOID)SbRd32(cci, mbase + 0x18u);
+    }
+
+    SbWr32(cci, 0xC08u, clr_mask);
+    SbWr32(cci, 0xC00u, 1u);
+
+    uint32_t words[5] = {0};
+    ULONG wcnt = DadaCciEncodeRead16(slave7, reg_addr, len, words);
+    if (wcnt == 0u) return STATUS_INVALID_PARAMETER;
+    for (ULONG i = 0; i < wcnt; i++) SbWr32(cci, qbase + 0x10u, words[i]);
+    SbWr32(cci, qbase + 0x00u, wcnt);
+    SbWr32(cci, 8u, qtrig);
+
+    const ULONGLONG deadline = KeQueryInterruptTime() + 500000ULL;
+    NTSTATUS st = STATUS_IO_TIMEOUT;
+    ULONG irq = 0u;
+    while (KeQueryInterruptTime() < deadline) {
+        irq = SbRd32(cci, 0xC0Cu);
+        if (irq & err_mask) {
+            st = (irq & ((master == 0u) ? 0x18000000u : 0x60000000u)) ? STATUS_NO_SUCH_DEVICE : STATUS_IO_DEVICE_ERROR;
+            break;
+        }
+        if (irq & rd_done) {
+            st = STATUS_SUCCESS;
+            break;
+        }
+        SbSleepUs(20u);
+    }
+    if (out_irq) *out_irq = irq;
+    if (!NT_SUCCESS(st)) {
+        SbCciRecover(cci, master);
+        return st;
+    }
+
+    SbWr32(cci, 0xC08u, irq & clr_mask);
+    SbWr32(cci, 0xC00u, 1u);
+
+    ULONG rx_lvl = SbRd32(cci, mbase + 0x1Cu);
+    ULONG offset = 0u;
+    for (ULONG i = 0; i < rx_lvl && offset < len; i++) {
+        ULONG val = SbRd32(cci, mbase + 0x18u);
+        for (ULONG j = 0; j < 4u && offset < len; j++) {
+            if (i == 0u && j == 0u) continue; /* CCI RX FIFO leading dummy/count byte */
+            out[offset++] = (UCHAR)((val >> (8u * j)) & 0xFFu);
+        }
+    }
+    while (rx_lvl > 0u) {
+        ULONG rem = SbRd32(cci, mbase + 0x1Cu);
+        if (rem == 0u || rem > 16u) break;
+        (VOID)SbRd32(cci, mbase + 0x18u);
+        rx_lvl--;
+    }
+    return (offset == len) ? STATUS_SUCCESS : STATUS_DATA_ERROR;
+}
+
+static NTSTATUS SbCciWrite16(PUCHAR cci, UCHAR master, UCHAR slave7, USHORT reg_addr, USHORT value, UCHAR val_bytes) {
+    if (!cci || slave7 > 0x7Fu || (val_bytes != 1u && val_bytes != 2u)) return STATUS_INVALID_PARAMETER;
+    ULONG mbase, qbase, qtrig, rd_done, rep_done, err_mask, clr_mask;
+    SbCciMasterParams(master, &mbase, &qbase, &qtrig, &rd_done, &rep_done, &err_mask, &clr_mask);
+
+    SbWr32(cci, 0xC08u, clr_mask);
+    SbWr32(cci, 0xC00u, 1u);
+
+    uint32_t words[6] = {0};
+    ULONG cnt = (val_bytes == 2u)
+        ? DadaCciEncodeWrite16x16(slave7, reg_addr, value, words)
+        : DadaCciEncodeWrite16x8(slave7, reg_addr, (uint8_t)(value & 0xFFu), words);
+    if (cnt == 0u) return STATUS_INVALID_PARAMETER;
+
+    for (ULONG i = 0; i < cnt; i++) SbWr32(cci, qbase + 0x10u, words[i]);
+    SbWr32(cci, qbase + 0x00u, cnt);
+    SbWr32(cci, 8u, qtrig);
+
+    const ULONGLONG deadline = KeQueryInterruptTime() + 1000000ULL;
+    while (KeQueryInterruptTime() < deadline) {
+        ULONG irq = SbRd32(cci, 0xC0Cu);
+        if (irq & err_mask) {
+            SbCciRecover(cci, master);
+            return (irq & ((master == 0u) ? 0x18000000u : 0x60000000u)) ? STATUS_NO_SUCH_DEVICE : STATUS_IO_DEVICE_ERROR;
+        }
+        if (irq & rep_done) {
+            SbWr32(cci, 0xC08u, irq & clr_mask);
+            SbWr32(cci, 0xC00u, 1u);
+            return STATUS_SUCCESS;
+        }
+        SbSleepUs(20u);
+    }
+    {
+        ULONG irq = SbRd32(cci, 0xC0Cu);
+        if (irq & err_mask) {
+            SbCciRecover(cci, master);
+            return (irq & ((master == 0u) ? 0x18000000u : 0x60000000u)) ? STATUS_NO_SUCH_DEVICE : STATUS_IO_DEVICE_ERROR;
+        }
+        if (irq & rep_done) {
+            SbWr32(cci, 0xC08u, irq & clr_mask);
+            SbWr32(cci, 0xC00u, 1u);
+            return STATUS_SUCCESS;
+        }
+    }
+    SbCciRecover(cci, master);
+    return STATUS_IO_TIMEOUT;
+}
+
+static NTSTATUS SbCciWriteBurst16(PUCHAR cci, UCHAR master, UCHAR slave7,
+                                  USHORT start_addr, const USHORT *values, ULONG count) {
+    if (!cci || !values || slave7 > 0x7Fu || count == 0u || count > 4u) return STATUS_INVALID_PARAMETER;
+    ULONG mbase, qbase, qtrig, rd_done, rep_done, err_mask, clr_mask;
+    SbCciMasterParams(master, &mbase, &qbase, &qtrig, &rd_done, &rep_done, &err_mask, &clr_mask);
+
+    SbWr32(cci, 0xC08u, clr_mask);
+    SbWr32(cci, 0xC00u, 1u);
+
+    uint32_t words[7] = {0};
+    ULONG cnt = DadaCciEncodeWriteBurst16(slave7, start_addr, values, count, words);
+    if (cnt == 0u) return STATUS_INVALID_PARAMETER;
+
+    for (ULONG i = 0; i < cnt; i++) SbWr32(cci, qbase + 0x10u, words[i]);
+    SbWr32(cci, qbase + 0x00u, cnt);
+    SbWr32(cci, 8u, qtrig);
+
+    const ULONGLONG deadline = KeQueryInterruptTime() + 1000000ULL;
+    while (KeQueryInterruptTime() < deadline) {
+        ULONG irq = SbRd32(cci, 0xC0Cu);
+        if (irq & err_mask) {
+            SbCciRecover(cci, master);
+            return (irq & ((master == 0u) ? 0x18000000u : 0x60000000u)) ? STATUS_NO_SUCH_DEVICE : STATUS_IO_DEVICE_ERROR;
+        }
+        if (irq & rep_done) {
+            SbWr32(cci, 0xC08u, irq & clr_mask);
+            SbWr32(cci, 0xC00u, 1u);
+            return STATUS_SUCCESS;
+        }
+        SbSleepUs(20u);
+    }
+    {
+        ULONG irq = SbRd32(cci, 0xC0Cu);
+        if (irq & err_mask) {
+            SbCciRecover(cci, master);
+            return (irq & ((master == 0u) ? 0x18000000u : 0x60000000u)) ? STATUS_NO_SUCH_DEVICE : STATUS_IO_DEVICE_ERROR;
+        }
+        if (irq & rep_done) {
+            SbWr32(cci, 0xC08u, irq & clr_mask);
+            SbWr32(cci, 0xC00u, 1u);
+            return STATUS_SUCCESS;
+        }
+    }
+    SbCciRecover(cci, master);
+    return STATUS_IO_TIMEOUT;
+}
+
+/* ---- Unified Bus Read/Write Dispatch (Requires SensorBusLock Held) ---- */
+static NTSTATUS SbRawRead16Locked(const DADA_LENS_DESC *lens, SB_QUP_SE_STATE *qup, PUCHAR ctrl,
+                                  UCHAR slave7, USHORT reg_addr, PUCHAR out, ULONG len, PULONG out_irq) {
+    if (lens->bus_type == DADA_BUS_CCI0_M1 || lens->bus_type == DADA_BUS_CCI1_M0) {
+        return SbCciRead16(ctrl, lens->cci_master, slave7, reg_addr, out, len, out_irq);
+    }
+    return SbQupI2cRead16(qup, slave7, reg_addr, out, len, out_irq);
+}
+
+static NTSTATUS SbRawWrite16Locked(const DADA_LENS_DESC *lens, SB_QUP_SE_STATE *qup, PUCHAR ctrl,
+                                   UCHAR slave7, USHORT reg_addr, USHORT value, UCHAR val_bytes) {
+    if (lens->bus_type == DADA_BUS_CCI0_M1 || lens->bus_type == DADA_BUS_CCI1_M0) {
+        return SbCciWrite16(ctrl, lens->cci_master, slave7, reg_addr, value, val_bytes);
+    }
+    return SbQupI2cWrite16(qup, slave7, reg_addr, value, val_bytes);
+}
+
+/* ---- Lens Power / MCLK / Reset / Bus Setup & Teardown ---- */
+static NTSTATUS SbPowerUpLensSensor(const DADA_LENS_DESC *lens, const SB_BUS_POWER *bp,
+                                    PUCHAR tlmm, PUCHAR mclkcc,
+                                    SB_RPMH_VOTE *votes, ULONG *vote_cnt, ULONG vote_cap,
+                                    SB_REG_SAVE *saves, ULONG *save_cnt, ULONG save_cap,
+                                    BOOLEAN enable_phy_rails) {
+    NTSTATUS st = STATUS_SUCCESS;
+
+    /* 1. Hold sensor RESET LOW first so clean rising edge occurs after rails & MCLK */
+    SbTlmmClaimPin(saves, save_cnt, save_cap, tlmm, lens->reset_gpio, 0x201u);
+    SbSaveWr32(saves, save_cnt, save_cap, tlmm, lens->reset_gpio * 0x1000u + 4u, 0u);
+
+    /* 2. CSIPHY rails if streaming/capturing (shared ldof1/ldog3 stay active!) */
+    if (enable_phy_rails) {
+        for (ULONG i = 0; i < 2u && NT_SUCCESS(st); i++) {
+            const DADA_REGULATOR_DESC *pr = &lens->csiphy.rails[i];
+            if (pr->name) {
+                st = SbRpmhVoteRail(bp->Db, bp->Rsc, pr->name, pr->mv, FALSE,
+                                    pr->restore_on_release != 0u, votes, vote_cnt, vote_cap);
+            }
+        }
+    }
+
+    /* 3. Sensor power rails + optional AVDD GPIO in verified power-up sequence */
+    for (ULONG i = 0; i < lens->rail_count && NT_SUCCESS(st); i++) {
+        if (lens->has_avdd_gpio && i == lens->avdd_rail_insert_idx) {
+            SbTlmmClaimPin(saves, save_cnt, save_cap, tlmm, lens->avdd_gpio, 0x203u);
+            SbSaveWr32(saves, save_cnt, save_cap, tlmm, lens->avdd_gpio * 0x1000u + 4u, 2u);
+            SbSleepMs(1u);
+        }
+        const DADA_REGULATOR_DESC *r = &lens->rails[i];
+        st = SbRpmhVoteRail(bp->Db, bp->Rsc, r->name, r->mv, FALSE,
+                            r->restore_on_release != 0u, votes, vote_cnt, vote_cap);
+        if (NT_SUCCESS(st) && r->post_delay_ms) SbSleepMs(r->post_delay_ms);
+    }
+    if (!NT_SUCCESS(st)) return st;
+
+    /* 4/5. Power-up RESET & MCLK ordering:
+     *  - S5KJN5 (Tele 3x): stock order is rails -> RESET LOW->HIGH (1ms) -> MCLK 19.2MHz (8ms)
+     *  - Siblings (Wide OVX9100, Ultra S5KJN1, Front OV32B40): preserve existing working MCLK -> RESET order */
+    if (lens->lens_id == DADA_LENS_TELE3X) {
+        SbSaveWr32(saves, save_cnt, save_cap, tlmm, lens->reset_gpio * 0x1000u + 4u, 0u);
+        SbSleepMs(1u);
+        SbTlmmClaimPin(saves, save_cnt, save_cap, tlmm, lens->reset_gpio, 0x203u);
+        SbSaveWr32(saves, save_cnt, save_cap, tlmm, lens->reset_gpio * 0x1000u + 4u, 2u);
+        SbSleepMs(1u);
+
+        st = SbEnableRcg(saves, save_cnt, save_cap, mclkcc, lens->mclk_rcg_off, 1u, FALSE);
+        if (NT_SUCCESS(st)) st = SbEnableBranch(saves, save_cnt, save_cap, mclkcc, lens->mclk_cbcr_off, TRUE);
+        if (!NT_SUCCESS(st)) return st;
+
+        SbTlmmClaimPin(saves, save_cnt, save_cap, tlmm, lens->mclk_gpio, lens->mclk_tlmm_ctl_low10);
+        SbTlmmClaimPin(saves, save_cnt, save_cap, tlmm, lens->sda_gpio, lens->i2c_tlmm_ctl_low10);
+        SbTlmmClaimPin(saves, save_cnt, save_cap, tlmm, lens->scl_gpio, lens->i2c_tlmm_ctl_low10);
+        SbSleepMs(8u);
+
+        /* Ensure clean RESET LOW->HIGH rising edge with MCLK3 actively oscillating */
+        SbSaveWr32(saves, save_cnt, save_cap, tlmm, lens->reset_gpio * 0x1000u + 4u, 0u);
+        SbSleepMs(2u);
+        SbSaveWr32(saves, save_cnt, save_cap, tlmm, lens->reset_gpio * 0x1000u + 4u, 2u);
+        SbSleepMs(10u);
+        return STATUS_SUCCESS;
+    }
+
+    /* 4. Configure MCLK1..4 (19.2 MHz XO) & TLMM mux */
+    st = SbEnableRcg(saves, save_cnt, save_cap, mclkcc, lens->mclk_rcg_off, 1u, FALSE);
+    if (NT_SUCCESS(st)) st = SbEnableBranch(saves, save_cnt, save_cap, mclkcc, lens->mclk_cbcr_off, TRUE);
+    if (!NT_SUCCESS(st)) return st;
+
+    SbTlmmClaimPin(saves, save_cnt, save_cap, tlmm, lens->mclk_gpio, lens->mclk_tlmm_ctl_low10);
+    if (lens->bus_type == DADA_BUS_CCI0_M1 || lens->bus_type == DADA_BUS_CCI1_M0) {
+        SbTlmmClaimPin(saves, save_cnt, save_cap, tlmm, lens->sda_gpio, lens->i2c_tlmm_ctl_low10);
+        SbTlmmClaimPin(saves, save_cnt, save_cap, tlmm, lens->scl_gpio, lens->i2c_tlmm_ctl_low10);
+    }
+    SbSleepMs(2u);
+
+    /* 5. Crisp hardware reset pulse AFTER rails & MCLK are active, then release RESET HIGH */
+    SbSaveWr32(saves, save_cnt, save_cap, tlmm, lens->reset_gpio * 0x1000u + 4u, 0u);
+    SbSleepMs(3u);
+    SbTlmmClaimPin(saves, save_cnt, save_cap, tlmm, lens->reset_gpio, 0x203u);
+    SbSaveWr32(saves, save_cnt, save_cap, tlmm, lens->reset_gpio * 0x1000u + 4u, 2u);
+    SbSleepMs(15u);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS SbInitControlBusLocked(const DADA_LENS_DESC *lens, const SB_BUS_POWER *bp,
+                                       PUCHAR tlmm, PUCHAR ctrl, SB_QUP_SE_STATE *qup,
+                                       PULONG out_bus_ver) {
+    if (lens->bus_type == DADA_BUS_CCI0_M1 || lens->bus_type == DADA_BUS_CCI1_M0) {
+        return SbCciInit(ctrl, lens->cci_master, out_bus_ver);
+    }
+    NTSTATUS st = SbQupSeAcquire(qup, lens, bp->Gcc, tlmm, ctrl);
+    if (out_bus_ver) {
+        if (NT_SUCCESS(st)) {
+            *out_bus_ver = SbRd32(ctrl, GENI_FW_REVISION_RO);
+        } else if (qup->Diag.Valid && qup->Diag.FwRev != 0u) {
+            *out_bus_ver = qup->Diag.FwRev;
+        }
+    }
+    return st;
+}
+
+/* ---- File Reader for External DSRG / DSR2 Blobs (graceful fallback if missing) ---- */
+static NTSTATUS SbReadKernelFile(const WCHAR *nt_path, PUCHAR *out_buf, ULONG *out_size, ULONG max_bytes) {
+    *out_buf = NULL;
+    *out_size = 0u;
+    UNICODE_STRING u;
+    RtlInitUnicodeString(&u, nt_path);
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &u, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    HANDLE h = NULL;
+    IO_STATUS_BLOCK iosb = {0};
+    NTSTATUS st = ZwCreateFile(&h, FILE_READ_DATA | SYNCHRONIZE, &oa, &iosb, NULL,
+                               FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_OPEN,
+                               FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+    if (!NT_SUCCESS(st)) return st;
+
+    FILE_STANDARD_INFORMATION fsi = {0};
+    st = ZwQueryInformationFile(h, &iosb, &fsi, sizeof(fsi), FileStandardInformation);
+    if (!NT_SUCCESS(st) || fsi.EndOfFile.QuadPart <= 0 || (ULONGLONG)fsi.EndOfFile.QuadPart > max_bytes) {
+        ZwClose(h);
+        return NT_SUCCESS(st) ? STATUS_FILE_TOO_LARGE : st;
+    }
+
+    ULONG sz = (ULONG)fsi.EndOfFile.QuadPart;
+    PUCHAR buf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, sz, SB_TAG);
+    if (!buf) {
+        ZwClose(h);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    LARGE_INTEGER off = {0};
+    st = ZwReadFile(h, NULL, NULL, NULL, &iosb, buf, sz, &off, NULL);
+    ZwClose(h);
+    if (!NT_SUCCESS(st) || iosb.Information != sz) {
+        ExFreePoolWithTag(buf, SB_TAG);
+        return NT_SUCCESS(st) ? STATUS_END_OF_FILE : st;
+    }
+    *out_buf = buf;
+    *out_size = sz;
+    return STATUS_SUCCESS;
+}
+
+static BOOLEAN SbAsciiStrEqual(_In_opt_ const CHAR *a, _In_opt_ const CHAR *b) {
+    if (!a || !b) return (a == b);
+    while (*a && *b) {
+        if (*a != *b) return FALSE;
+        a++;
+        b++;
+    }
+    return (*a == *b);
+}
+
+static NTSTATUS SbTryLoadRegBlobFile(const DADA_LENS_DESC *lens, const CHAR *blob_name,
+                                     PUCHAR *out_pool, DADA_PARSED_REG_BLOB *out_parsed) {
+    if (!lens || !blob_name || !blob_name[0]) return STATUS_OBJECT_NAME_NOT_FOUND;
+
+    static const WCHAR kPrefix[] = L"\\??\\C:\\ProgramData\\Dada\\Isp\\";
+    WCHAR path[260];
+    ULONG pos = 0u;
+    for (ULONG i = 0; kPrefix[i] && pos + 2u < RTL_NUMBER_OF(path); i++) path[pos++] = kPrefix[i];
+    for (ULONG i = 0; blob_name[i] && pos + 1u < RTL_NUMBER_OF(path); i++) {
+        path[pos++] = (WCHAR)(UCHAR)blob_name[i];
+    }
+    path[pos] = L'\0';
+
+    PUCHAR raw = NULL;
+    ULONG raw_sz = 0u;
+    NTSTATUS st = SbReadKernelFile(path, &raw, &raw_sz, DADA_SENSOR_MAX_REG_BLOB_BYTES);
+    if (NT_SUCCESS(st) && raw) {
+        if (DadaSensorParseRegBlob(raw, raw_sz, lens, out_parsed) == 0) {
+            *out_pool = raw;
+            return STATUS_SUCCESS;
+        }
+        ExFreePoolWithTag(raw, SB_TAG);
+        return STATUS_INVALID_IMAGE_FORMAT;
+    }
+    return NT_SUCCESS(st) ? STATUS_OBJECT_NAME_NOT_FOUND : st;
+}
+
+static NTSTATUS SbLoadLensRegBlobOrFallback(const DADA_LENS_DESC *lens,
+                                            ULONG req_w, ULONG req_h, ULONG req_fps,
+                                            PUCHAR *out_pool, DADA_PARSED_REG_BLOB *out_parsed) {
+    *out_pool = NULL;
+    const CHAR *mode_blob = DadaSensorGetRegBlobName(lens->lens_id, req_w, req_h, req_fps);
+    if (mode_blob && NT_SUCCESS(SbTryLoadRegBlobFile(lens, mode_blob, out_pool, out_parsed))) {
+        return STATUS_SUCCESS;
+    }
+
+    if (lens->reg_blob_name && !SbAsciiStrEqual(mode_blob, lens->reg_blob_name)) {
+        if (NT_SUCCESS(SbTryLoadRegBlobFile(lens, lens->reg_blob_name, out_pool, out_parsed))) {
+            return STATUS_SUCCESS;
+        }
+    }
+
+    if (DadaSensorGetBuiltinFallback(lens->lens_id, out_parsed) == 0) {
+        return STATUS_SUCCESS;
+    }
+    return STATUS_INVALID_IMAGE_FORMAT;
+}
+
+/* ---- CSIPHY1..4 (C-PHY & D-PHY), CSID0..2, MC_TFE0..2 Programming ---- */
+static VOID SbWriteCphyTable(PUCHAR phy, const PHY_REG *tbl, ULONG cnt, ULONG settle) {
+    for (ULONG i = 0; i < cnt; i++) {
+        ULONG val = tbl[i].Value;
+        if (tbl[i].Kind == 1u && settle) val = settle & 0xFFu;
+        if (tbl[i].Kind == 2u && settle) val = (settle >> 8) & 0xFFu;
+        if (tbl[i].Kind == 3u) continue;
+        SbWr32(phy, tbl[i].Address, val);
+        if (tbl[i].Delay) SbSleepUs(tbl[i].Delay);
+    }
+}
+
+static VOID SbWriteDphyTable(PUCHAR phy, const DADA_CSIPHY_REG_OP *tbl, ULONG cnt,
+                             ULONG settle, BOOLEAN skew_cal_en) {
+    for (ULONG i = 0; i < cnt; i++) {
+        ULONG val = tbl[i].value;
+        if (tbl[i].kind == 1u && settle) val = settle & 0xFFu;
+        else if (tbl[i].kind == 2u && settle) val = (settle >> 8) & 0xFFu;
+        else if (tbl[i].kind == 3u) continue;
+        else if (tbl[i].kind == 4u && !skew_cal_en) val = 0u;
+        SbWr32(phy, tbl[i].addr, val);
+        if (tbl[i].delay_us) SbSleepUs(tbl[i].delay_us);
+    }
+}
+
+static NTSTATUS SbConfigureCsiphy(PUCHAR phy, const DADA_LENS_DESC *lens,
+                                  const DADA_SENSOR_MODE_INFO *mode,
+                                  ULONG explicit_rate_mbps, ULONG explicit_settle,
+                                  PULONG out_rate_idx) {
+    ULONG settle = explicit_settle ? explicit_settle : mode->settle_cnt;
+    ULONG lanes_mask = 0u;
+    if (mode->phy_type == DADA_PHY_CPHY) {
+        lanes_mask = CamCphyLaneMask(lens->csiphy.lane_assign, mode->lanes);
+    } else {
+        lanes_mask = DadaSensorDphyLaneEnableMask(mode->lanes);
+    }
+    if (lanes_mask == 0u) return STATUS_INVALID_PARAMETER;
+
+    SbWr32(phy, 0x1014u, 0u);
+    SbWriteCphyTable(phy, PhyReset, RTL_NUMBER_OF(PhyReset), 0u);
+    SbWr32(phy, 0x1014u, lanes_mask);
+
+    /* Clear AON CAM mux select bits (important on AON-capable CSIPHY2/4) */
+    SbWr32(phy, 0x01E0u, SbRd32(phy, 0x01E0u) & ~0x101u);
+    SbWr32(phy, 0x01E4u, SbRd32(phy, 0x01E4u) & ~0x101u);
+
+    if (mode->phy_type == DADA_PHY_CPHY) {
+        ULONG base_rate = explicit_rate_mbps ? explicit_rate_mbps
+                                             : ((mode->data_rate_mbps * 228u + 50u) / 100u);
+        ULONGLONG rate_bps = (ULONGLONG)base_rate * 1000000ULL;
+        ULONG r_idx = 0u;
+        for (; r_idx < RTL_NUMBER_OF(PhyRates); r_idx++) {
+            if (rate_bps <= PhyRates[r_idx].Bandwidth) break;
+        }
+        if (r_idx >= RTL_NUMBER_OF(PhyRates)) r_idx = RTL_NUMBER_OF(PhyRates) - 1u;
+        if (out_rate_idx) *out_rate_idx = r_idx;
+
+        SbWriteCphyTable(phy, PhyCommon, RTL_NUMBER_OF(PhyCommon), 0u);
+        SbWriteCphyTable(phy, PhyRates[r_idx].Registers, PhyRates[r_idx].Count, settle);
+        SbWriteCphyTable(phy, PhyCphy, RTL_NUMBER_OF(PhyCphy), settle);
+        SbWriteCphyTable(phy, PhyResetExit, RTL_NUMBER_OF(PhyResetExit), 0u);
+    } else {
+        if (out_rate_idx) *out_rate_idx = 0u;
+        uint32_t cmn_cnt = 0u, dphy_cnt = 0u, exit_cnt = 0u;
+        const DADA_CSIPHY_REG_OP *cmn_tbl  = DadaCsiphyGetCommon2PhRegs(&cmn_cnt);
+        const DADA_CSIPHY_REG_OP *dphy_tbl = DadaCsiphyGet2PhRegs(&dphy_cnt);
+        const DADA_CSIPHY_REG_OP *exit_tbl = DadaCsiphyGetResetExit2PhRegs(&exit_cnt);
+        BOOLEAN skew = (mode->skew_cal_en != 0u) || (explicit_rate_mbps > 1500u);
+
+        SbWriteDphyTable(phy, cmn_tbl, cmn_cnt, 0u, FALSE);
+        SbWriteDphyTable(phy, dphy_tbl, dphy_cnt, settle, skew);
+        SbWriteDphyTable(phy, exit_tbl, exit_cnt, 0u, FALSE);
+    }
+
+    for (ULONG i = 0; i < 22u; i++) SbWr32(phy, 0x102Cu + 4u * i, 0u);
+    SbWr32(phy, 0x1014u, lanes_mask);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS SbResetCsid(PUCHAR csid) {
+    SbWr32(csid, 0x88u, 0u);
+    SbWr32(csid, 0x8Cu, 1u);
+    SbWr32(csid, 0x14u, 1u);
+    SbWr32(csid, 0x0Cu, 0x11u);
+    SbWr32(csid, 0x10u, 1u);
+    NTSTATUS st = SbPollReg(csid, 0x84u, 1u, 1u, 50000u);
+    if (NT_SUCCESS(st)) {
+        SbWr32(csid, 0x8Cu, 1u);
+        SbWr32(csid, 0x14u, 1u);
+    }
+    return st;
+}
+
+static NTSTATUS SbEnableRxAndTfeClocks(const DADA_LENS_DESC *lens, PUCHAR camcc,
+                                       SB_REG_SAVE *saves, ULONG *save_cnt, ULONG save_cap) {
+    NTSTATUS st;
+    /* Lock TFE PLL (PLL3/4/5 = 360.28 MHz) and enable TFE0/1/2 GDSC */
+    st = SbEnablePll(saves, save_cnt, save_cap, camcc, lens->tfe.pll_off, 0x25u, 0x8777u, 0x0400u);
+    if (NT_SUCCESS(st)) st = SbEnableGdsc(saves, save_cnt, save_cap, camcc, lens->tfe.gdsc_off);
+    if (NT_SUCCESS(st)) st = SbEnableRcg(saves, save_cnt, save_cap, camcc, lens->csid.cphy_rx_rcg_off, 0x100105u, TRUE);
+    if (NT_SUCCESS(st)) st = SbEnableRcg(saves, save_cnt, save_cap, camcc, lens->csid.csid_rcg_off, 0x100105u, TRUE);
+    if (NT_SUCCESS(st)) st = SbEnableRcg(saves, save_cnt, save_cap, camcc, lens->tfe.rcg_off, 0x100601u, TRUE);
+    if (NT_SUCCESS(st)) st = SbEnableRcg(saves, save_cnt, save_cap, camcc, lens->csiphy.timer_rcg_off, 0x100105u, TRUE);
+
+    const ULONG branches[] = {
+        lens->csiphy.timer_cbcr_off,
+        lens->csiphy.phy_cbcr_off,
+        lens->csid.cphy_rx_cbcr_off,
+        lens->csid.csid_cbcr_off,
+        lens->tfe.main_cbcr_off,
+        lens->tfe.rt_main_cbcr_off,
+        lens->tfe.bayer_cbcr_off,
+        lens->tfe.rt_bayer_cbcr_off,
+        lens->tfe.main_ahb_cbcr_off,
+        lens->tfe.bayer_ahb_cbcr_off,
+    };
+    for (ULONG i = 0; i < RTL_NUMBER_OF(branches) && NT_SUCCESS(st); i++) {
+        st = SbEnableBranch(saves, save_cnt, save_cap, camcc, branches[i], FALSE);
+    }
+    return st;
+}
+
+static VOID SbProgramCsidAndTfe(PUCHAR csid, PUCHAR tfe, const DADA_LENS_DESC *lens,
+                                const DADA_SENSOR_MODE_INFO *mode,
+                                UCHAR vc, UCHAR dt, BOOLEAN rx_only,
+                                ULONGLONG buf0_pa, ULONGLONG buf1_pa) {
+    SbWr32(csid, 0x88u, 0u);  SbWr32(csid, 0x98u, 0u);  SbWr32(csid, 0xA8u, 0u);
+    SbWr32(csid, 0xB8u, 0u);  SbWr32(csid, 0xC8u, 0u);  SbWr32(csid, 0x118u, 0u);
+    SbWr32(csid, 0x8Cu, MAXULONG); SbWr32(csid, 0x9Cu, MAXULONG); SbWr32(csid, 0xACu, MAXULONG);
+    SbWr32(csid, 0xBCu, MAXULONG); SbWr32(csid, 0xCCu, MAXULONG); SbWr32(csid, 0x11Cu, MAXULONG);
+    SbWr32(csid, 0x14u, 1u);
+
+    DADA_CSIPHY_DESC eff_phy = lens->csiphy;
+    eff_phy.phy_type = mode->phy_type;
+    eff_phy.lanes    = mode->lanes;
+    if (mode->phy_type == DADA_PHY_DPHY && mode->lanes == 2u) eff_phy.lane_assign = 0x0010u;
+
+    SbWr32(csid, 0x400u, DadaSensorBuildCsidRxCfg0(&eff_phy));
+    SbWr32(csid, 0x404u, DadaSensorBuildCsidRxCfg1(&eff_phy));
+    SbWr32(csid, 0x408u, DadaSensorBuildCsidCaptureCtrl(&eff_phy, vc, dt));
+
+    const ULONG csid_cfg1 = 0x00001991u;
+    SbWr32(csid, 0xE0Cu, 0u);
+    SbWr32(csid, 0xE10u, csid_cfg1);
+    SbWr32(csid, 0xE14u, 0x09u);
+    SbWr32(csid, 0xE48u, 0u); SbWr32(csid, 0xE4Cu, 1u); SbWr32(csid, 0xE50u, 1u); SbWr32(csid, 0xE54u, 0u);
+    SbWr32(csid, 0xE58u, ((ULONG)mode->width - 1u) << 16);
+    SbWr32(csid, 0xE5Cu, ((ULONG)mode->height - 1u) << 16);
+    SbWr32(csid, 0xE60u, 0u); SbWr32(csid, 0xE64u, 0u); SbWr32(csid, 0xE68u, 0u); SbWr32(csid, 0xE6Cu, 0u);
+    SbWr32(csid, 0xE88u, 3u);
+    SbWr32(csid, 0xE8Cu, ((ULONG)mode->height << 16) | (ULONG)mode->width);
+
+    if (rx_only) {
+        SbWr32(csid, 0xE04u, 0u);
+        SbWr32(csid, 0xE00u, SbRd32(csid, 0xE00u) & ~0x80000000u);
+        return;
+    }
+
+    const ULONG rdi_cfg0 = DadaSensorBuildCsidRdiCfg0(vc, dt);
+    SbWr32(csid, 0xE00u, rdi_cfg0);
+
+    SbWr32(tfe, 0x80u, 0u);
+    SbWr32(tfe, 0x818u, 0u);
+    SbWr32(tfe, 0x81Cu, 0u);
+    SbWr32(tfe, 0x84u, MAXULONG); SbWr32(tfe, 0x7Cu, 1u);
+    SbWr32(tfe, 0x820u, MAXULONG); SbWr32(tfe, 0x824u, MAXULONG); SbWr32(tfe, 0x830u, 1u);
+    SbWr32(tfe, 0x808u, 0x07FFFFFFu);
+    SbWr32(tfe, 0x924u, 0u);
+    SbWr32(tfe, 0x858u, 0x1036u);
+    SbWr32(tfe, 0x240Cu, ((ULONG)mode->height << 16) | (ULONG)mode->width);
+    SbWr32(tfe, 0x2410u, 0u);
+    SbWr32(tfe, 0x2414u, mode->stride);
+    SbWr32(tfe, 0x2418u, 0x0Cu);
+    SbWr32(tfe, 0x2408u, mode->frame_bytes >> 8);
+    SbWr32(tfe, 0x2428u, 0u);
+    SbWr32(tfe, 0x247Cu, 11u << 8);
+    SbWr32(tfe, 0x2430u, 0u); SbWr32(tfe, 0x2434u, 1u); SbWr32(tfe, 0x2438u, 0u); SbWr32(tfe, 0x243Cu, 1u);
+    SbWr32(tfe, 0x2460u, 1u);
+    SbWr32(tfe, 0x2464u, MAXULONG);
+    SbWr32(tfe, 0x1ECu, 3u);
+    SbWr32(tfe, 0x2468u, 0u); SbWr32(tfe, 0x2470u, 0u); SbWr32(tfe, 0x2478u, 0u);
+    SbWr32(tfe, 0x2404u, (ULONG)(buf0_pa >> 8));
+    SbWr32(tfe, 0x2400u, 1u);
+
+    /* Paired RDI1 / WM24 at buf1_pa (PA[8]==1) */
+    static const ULONG kWmCopyOffs[16] = {
+        0x2408u, 0x240Cu, 0x2410u, 0x2414u, 0x2418u, 0x2428u,
+        0x2430u, 0x2434u, 0x2438u, 0x243Cu, 0x2460u, 0x2464u,
+        0x2468u, 0x2470u, 0x2478u, 0x247Cu
+    };
+    for (ULONG i = 0; i < RTL_NUMBER_OF(kWmCopyOffs); i++) {
+        SbWr32(tfe, kWmCopyOffs[i] + 0x100u, SbRd32(tfe, kWmCopyOffs[i]));
+    }
+    SbWr32(tfe, 0x2504u, (ULONG)(buf1_pa >> 8));
+    SbWr32(tfe, 0x2500u, 1u);
+
+    static const ULONG kCsidRdiCopyOffs[13] = {
+        0xE0Cu, 0xE48u, 0xE4Cu, 0xE50u, 0xE54u, 0xE58u, 0xE5Cu,
+        0xE60u, 0xE64u, 0xE68u, 0xE6Cu, 0xE88u, 0xE8Cu
+    };
+    for (ULONG i = 0; i < RTL_NUMBER_OF(kCsidRdiCopyOffs); i++) {
+        SbWr32(csid, kCsidRdiCopyOffs[i] + 0x200u, SbRd32(csid, kCsidRdiCopyOffs[i]));
+    }
+    SbWr32(csid, 0x128u, 0u);
+    SbWr32(csid, 0x12Cu, MAXULONG);
+    SbWr32(csid, 0x14u, 1u);
+    SbWr32(csid, 0x1010u, csid_cfg1 & ~1u);
+    SbWr32(csid, 0x1014u, 0u);
+    SbWr32(csid, 0x1000u, rdi_cfg0);
+    SbWr32(csid, 0x1004u, 1u);
+
+    SbWr32(csid, 0x28u, 0u);
+    SbWr32(csid, 0xE04u, 1u);
+    SbWr32(csid, 0x18u, 0x300u);
+    SbWr32(csid, 0x1Cu, 0x300u);
+    SbWr32(csid, 0x20u, 1u);
+}
+
+static BOOLEAN SbRegOpHasSpecialDelay(const DADA_SENSOR_REG_OP *op) {
+    if (op->delay_ms != 0u) return TRUE;
+    if (op->addr == 0x0103u && (op->val & 0xFFu) == 1u) return TRUE;
+    if (op->addr == 0x6014u && op->val == 1u) return TRUE;
+    return FALSE;
+}
+
+static NTSTATUS SbApplyRegSectionLocked(const DADA_LENS_DESC *lens, SB_QUP_SE_STATE *qup, PUCHAR ctrl,
+                                        UCHAR slave7, const DADA_PARSED_REG_BLOB *parsed,
+                                        DADA_REG_SECTION sec, PULONG regs_written, BOOLEAN allow_burst) {
+    ULONG cnt = 0u;
+    if (sec == DADA_REG_SEC_INIT) cnt = parsed->init_count;
+    else if (sec == DADA_REG_SEC_MODE) cnt = parsed->mode_count;
+    else if (sec == DADA_REG_SEC_ON) cnt = parsed->on_count;
+    else if (sec == DADA_REG_SEC_OFF) cnt = parsed->off_count;
+
+    const BOOLEAN use_cci_burst = allow_burst &&
+                                  (lens->bus_type == DADA_BUS_CCI0_M1 || lens->bus_type == DADA_BUS_CCI1_M0);
+
+    for (ULONG i = 0; i < cnt; i++) {
+        DADA_SENSOR_REG_OP op;
+        if (DadaSensorGetRegOp(parsed, sec, i, &op) != 0) return STATUS_DATA_ERROR;
+
+        if (use_cci_burst && op.val_bytes == DADA_REG_VAL_WIDTH_16 &&
+            !SbRegOpHasSpecialDelay(&op) && op.addr != 0xFCFCu) {
+            USHORT burst_vals[4];
+            burst_vals[0] = op.val;
+            ULONG run = 1u;
+            while (run < 4u && (i + run) < cnt) {
+                DADA_SENSOR_REG_OP next;
+                if (DadaSensorGetRegOp(parsed, sec, i + run, &next) != 0) return STATUS_DATA_ERROR;
+                if (next.val_bytes != DADA_REG_VAL_WIDTH_16 ||
+                    SbRegOpHasSpecialDelay(&next) ||
+                    next.addr == 0xFCFCu ||
+                    ((ULONG)op.addr + 2u * run) != (ULONG)next.addr) {
+                    break;
+                }
+                burst_vals[run++] = next.val;
+            }
+            if (run > 1u) {
+                NTSTATUS st = SbCciWriteBurst16(ctrl, lens->cci_master, slave7, op.addr, burst_vals, run);
+                if (!NT_SUCCESS(st)) return st;
+                if (regs_written) *regs_written += run;
+                i += run - 1u;
+                continue;
+            }
+        }
+
+        NTSTATUS st = SbRawWrite16Locked(lens, qup, ctrl, slave7, op.addr, op.val, op.val_bytes);
+        if (!NT_SUCCESS(st)) return st;
+        if (regs_written) (*regs_written)++;
+        if (op.delay_ms) SbSleepMs(op.delay_ms);
+        else if (op.addr == 0x0103u && (op.val & 0xFFu) == 1u) SbSleepMs(5u);
+        if (op.addr == 0x6014u && (op.val & 1u) != 0u) {
+            if (op.delay_ms == 0u) SbSleepMs(10u);
+            for (ULONG p = 0u; p < 50u; p++) {
+                UCHAR rst_b[2] = { 0u, 0u };
+                if (!NT_SUCCESS(SbRawRead16Locked(lens, qup, ctrl, slave7, 0x6014u, rst_b, 2u, NULL))) {
+                    break;
+                }
+                if ((((USHORT)rst_b[0] << 8) | (USHORT)rst_b[1]) == 0u) {
+                    break;
+                }
+                SbSleepMs(1u);
+            }
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS SbApplyS5kIndirectSectionLocked(const DADA_LENS_DESC *lens, SB_QUP_SE_STATE *qup, PUCHAR ctrl,
+                                                 UCHAR slave7, const DADA_PARSED_REG_BLOB *parsed,
+                                                 DADA_REG_SECTION sec, PULONG regs_written) {
+    ULONG cnt = 0u;
+    if (sec == DADA_REG_SEC_INIT) cnt = parsed->init_count;
+    else if (sec == DADA_REG_SEC_MODE) cnt = parsed->mode_count;
+    else if (sec == DADA_REG_SEC_ON) cnt = parsed->on_count;
+    else if (sec == DADA_REG_SEC_OFF) cnt = parsed->off_count;
+
+    USHORT cur_page = 0x4000u;
+    USHORT hw_page = 0xFFFFu;
+    BOOLEAN have_ind_page = FALSE;
+    USHORT ind_page = 0u;
+    USHORT next_ind_addr = 0xFFFFu;
+
+    for (ULONG i = 0; i < cnt; i++) {
+        DADA_SENSOR_REG_OP op;
+        if (DadaSensorGetRegOp(parsed, sec, i, &op) != 0) return STATUS_DATA_ERROR;
+
+        if (op.addr == 0xFCFCu) {
+            cur_page = op.val;
+            if (regs_written) (*regs_written)++;
+            if (op.delay_ms) SbSleepMs(op.delay_ms);
+            continue;
+        }
+
+        if (cur_page == 0x4000u || cur_page == 0x4001u || op.val_bytes != DADA_REG_VAL_WIDTH_16) {
+            if (hw_page != cur_page) {
+                NTSTATUS pst = SbRawWrite16Locked(lens, qup, ctrl, slave7, 0xFCFCu, cur_page, DADA_REG_VAL_WIDTH_16);
+                if (!NT_SUCCESS(pst)) return pst;
+                hw_page = cur_page;
+            }
+            if (op.addr == 0x6028u || op.addr == 0x602Au || op.addr == 0x6014u || op.addr == 0x0103u) {
+                have_ind_page = FALSE;
+                next_ind_addr = 0xFFFFu;
+            }
+            NTSTATUS st = SbRawWrite16Locked(lens, qup, ctrl, slave7, op.addr, op.val, op.val_bytes);
+            if (!NT_SUCCESS(st)) return st;
+        } else {
+            if (hw_page != 0x4000u) {
+                NTSTATUS pst = SbRawWrite16Locked(lens, qup, ctrl, slave7, 0xFCFCu, 0x4000u, DADA_REG_VAL_WIDTH_16);
+                if (!NT_SUCCESS(pst)) return pst;
+                hw_page = 0x4000u;
+            }
+            if (!have_ind_page || ind_page != cur_page) {
+                NTSTATUS pst = SbRawWrite16Locked(lens, qup, ctrl, slave7, 0x6028u, cur_page, DADA_REG_VAL_WIDTH_16);
+                if (!NT_SUCCESS(pst)) return pst;
+                ind_page = cur_page;
+                have_ind_page = TRUE;
+                next_ind_addr = 0xFFFFu;
+            }
+            if (op.addr != next_ind_addr || cur_page == 0x2006u) {
+                NTSTATUS ast = SbRawWrite16Locked(lens, qup, ctrl, slave7, 0x602Au, op.addr, DADA_REG_VAL_WIDTH_16);
+                if (!NT_SUCCESS(ast)) return ast;
+            }
+            NTSTATUS wst = SbRawWrite16Locked(lens, qup, ctrl, slave7, 0x6F12u, op.val, DADA_REG_VAL_WIDTH_16);
+            if (!NT_SUCCESS(wst)) return wst;
+            next_ind_addr = (op.addr <= 0xFFFDu) ? (USHORT)(op.addr + 2u) : 0xFFFFu;
+        }
+
+        if (regs_written) (*regs_written)++;
+        if (op.delay_ms) SbSleepMs(op.delay_ms);
+        else if (op.addr == 0x0103u && (op.val & 0xFFu) == 1u) SbSleepMs(5u);
+        if (op.addr == 0x6014u && (op.val & 1u) != 0u) {
+            if (op.delay_ms == 0u) SbSleepMs(10u);
+            for (ULONG p = 0u; p < 50u; p++) {
+                UCHAR rst_b[2] = { 0u, 0u };
+                if (!NT_SUCCESS(SbRawRead16Locked(lens, qup, ctrl, slave7, 0x6014u, rst_b, 2u, NULL))) {
+                    break;
+                }
+                if ((((USHORT)rst_b[0] << 8) | (USHORT)rst_b[1]) == 0u) {
+                    break;
+                }
+                SbSleepMs(1u);
+            }
+            hw_page = 0xFFFFu;
+            have_ind_page = FALSE;
+            next_ind_addr = 0xFFFFu;
+        }
+    }
+
+    if (hw_page != 0x4000u) {
+        NTSTATUS pst = SbRawWrite16Locked(lens, qup, ctrl, slave7, 0xFCFCu, 0x4000u, DADA_REG_VAL_WIDTH_16);
+        if (!NT_SUCCESS(pst)) return pst;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS SbWriteKernelFile(const WCHAR *nt_path, const UCHAR *buf, ULONG size) {
+    UNICODE_STRING u;
+    RtlInitUnicodeString(&u, nt_path);
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &u, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    HANDLE h = NULL;
+    IO_STATUS_BLOCK iosb = {0};
+    NTSTATUS st = ZwCreateFile(&h, FILE_WRITE_DATA | SYNCHRONIZE, &oa, &iosb, NULL,
+                               FILE_ATTRIBUTE_NORMAL, 0, FILE_OVERWRITE_IF,
+                               FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE | FILE_WRITE_THROUGH, NULL, 0);
+    if (!NT_SUCCESS(st)) return st;
+    LARGE_INTEGER off = {0};
+    st = ZwWriteFile(h, NULL, NULL, NULL, &iosb, (PVOID)buf, size, &off, NULL);
+    ZwClose(h);
+    return (NT_SUCCESS(st) && iosb.Information == size) ? STATUS_SUCCESS : (NT_SUCCESS(st) ? STATUS_IO_DEVICE_ERROR : st);
+}
+
+static VOID SbAllocRingSlotFree(DADA_SENSOR_RING_SLOT *slot) {
+    if (slot->Va) {
+        MmFreeContiguousMemorySpecifyCache(slot->Va, slot->AllocBytes, MmNonCached);
+        slot->Va = NULL;
+    }
+    slot->Pa.QuadPart = 0;
+    slot->AllocBytes = 0u;
+    slot->Buf1Offset = 0u;
+}
+
+static NTSTATUS SbAllocRingSlot(DADA_SENSOR_RING_SLOT *slot, ULONG frame_bytes) {
+    RtlZeroMemory(slot, sizeof(*slot));
+    if (frame_bytes == 0u || frame_bytes > 0x08000000u) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    const ULONG buf1_off = ((frame_bytes + 0xFFFu) & ~0xFFFu) | 0x100u;
+    const ULONG alloc_sz = buf1_off + frame_bytes + 0x1000u;
+    PHYSICAL_ADDRESS low = {0}, high = {0}, boundary = {0};
+    high.QuadPart = 0xFFFF0000ULL;
+    PUCHAR va = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(alloc_sz, low, high, boundary, MmNonCached);
+    if (!va) return STATUS_INSUFFICIENT_RESOURCES;
+    PHYSICAL_ADDRESS pa = MmGetPhysicalAddress(va);
+    if (pa.HighPart != 0 ||
+        (ULONGLONG)pa.QuadPart + alloc_sz > 0x100000000ULL ||
+        (pa.LowPart & 0xFFFu) != 0u) {
+        MmFreeContiguousMemorySpecifyCache(va, alloc_sz, MmNonCached);
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    RtlZeroMemory(va, alloc_sz);
+    slot->Va         = va;
+    slot->Pa         = pa;
+    slot->AllocBytes = alloc_sz;
+    slot->Buf1Offset = buf1_off;
+    return STATUS_SUCCESS;
+}
+
+static BOOLEAN SbStitchPairedSlot(const DADA_SENSOR_RING_SLOT *slot, ULONG frame_bytes,
+                                  PULONG out_even, PULONG out_odd) {
+    KeMemoryBarrier();
+    const PUCHAR buf1_va = slot->Va + slot->Buf1Offset;
+    ULONG even_nz = 0u, odd_nz = 0u;
+    const ULONG expected_even = (frame_bytes + 0x1FFu) >> 9;
+    const ULONG expected_odd  = frame_bytes >> 9;
+
+    for (ULONG off = 0u; off < frame_bytes; off += 0x200u) {
+        const ULONG lim = (frame_bytes - off < 0x100u) ? (frame_bytes - off) : 0x100u;
+        for (ULONG j = 0u; j < lim; j += 4u) {
+            if (*(const ULONG *)(slot->Va + off + j) != 0u) { even_nz++; break; }
+        }
+    }
+    for (ULONG off = 0x100u; off < frame_bytes; off += 0x200u) {
+        const ULONG lim = (frame_bytes - off < 0x100u) ? (frame_bytes - off) : 0x100u;
+        for (ULONG j = 0u; j < lim; j += 4u) {
+            if (*(const ULONG *)(buf1_va + off + j) != 0u) { odd_nz++; break; }
+        }
+    }
+    if (out_even) *out_even = even_nz;
+    if (out_odd)  *out_odd  = odd_nz;
+
+    if (even_nz > 0u && odd_nz > 0u) {
+        for (ULONG off = 0x100u; off < frame_bytes; off += 0x200u) {
+            const ULONG chunk = (frame_bytes - off < 0x100u) ? (frame_bytes - off) : 0x100u;
+            RtlCopyMemory(slot->Va + off, buf1_va + off, chunk);
+        }
+        return (even_nz == expected_even && odd_nz == expected_odd);
+    }
+    return FALSE;
+}
+
+/* ---- Public API: Multi-Lens Probe (CCI0/CCI1/QUPv3_2 SE0/SE1) ---- */
+NTSTATUS DadaSensorBusProbeLens(_In_ ULONG lens_id, _Out_ DADA_ISP_SENSOR_REPLY *reply) {
+    RtlZeroMemory(reply, sizeof(*reply));
+    reply->Size        = sizeof(*reply);
+    reply->Abi         = DADA_ISP_ABI_VERSION;
+    reply->SensorIndex = lens_id;
+
+    const DADA_LENS_DESC *lens = DadaSensorGetLensDesc(lens_id);
+    if (!lens) {
+        reply->NtStatus = STATUS_INVALID_PARAMETER;
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    reply->SlaveAddress7Bit = lens->slave_addr_7bit;
+    reply->IdRegister       = lens->chip_id_reg;
+    reply->ExpectedChipId   = lens->expected_chip_id;
+
+    SB_BUS_POWER bp = {0};
+    NTSTATUS status = SbPowerContextAcquire(&bp, FALSE);
+    if (!NT_SUCCESS(status)) {
+        reply->NtStatus = status;
+        return status;
+    }
+
+    PUCHAR tlmm   = SbMapMmio(DADA_TLMM_PHYS, DADA_TLMM_SIZE, FALSE);
+    PUCHAR mclkcc = SbMapMmio(DADA_CAM_MCLKCC_PHYS, DADA_CAM_MCLKCC_SIZE, FALSE);
+    PUCHAR ctrl   = SbMapMmio(lens->ctrl_mmio_phys, lens->ctrl_mmio_size, FALSE);
+    if (!tlmm || !mclkcc || !ctrl) {
+        SbUnmapMmio(&ctrl, lens->ctrl_mmio_size);
+        SbUnmapMmio(&mclkcc, DADA_CAM_MCLKCC_SIZE);
+        SbUnmapMmio(&tlmm, DADA_TLMM_SIZE);
+        SbPowerContextRelease(&bp);
+        reply->NtStatus = STATUS_INSUFFICIENT_RESOURCES;
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    SB_RPMH_VOTE votes[16];
+    ULONG vote_cnt = 0u;
+    SB_REG_SAVE saves[32];
+    ULONG save_cnt = 0u;
+    SB_QUP_SE_STATE qup = {0};
+    BOOLEAN bus_locked = FALSE;
+
+    reply->Step = 1u;
+    status = SbPowerUpLensSensor(lens, &bp, tlmm, mclkcc,
+                                   votes, &vote_cnt, RTL_NUMBER_OF(votes),
+                                   saves, &save_cnt, RTL_NUMBER_OF(saves), FALSE);
+    if (!NT_SUCCESS(status)) goto cleanup;
+
+    reply->Step = 2u;
+    status = SbBusLockAcquire(lens->bus_type);
+    if (!NT_SUCCESS(status)) goto cleanup;
+    bus_locked = TRUE;
+
+    status = SbInitControlBusLocked(lens, &bp, tlmm, ctrl, &qup, &reply->CciVersion);
+    if (!NT_SUCCESS(status)) goto cleanup;
+
+    reply->Step = 3u;
+    UCHAR candidates[3] = { lens->slave_addr_7bit, lens->alt_slave_addr_7bit, 0x7Au };
+    ULONG cand_cnt = (lens->bus_type == DADA_BUS_QUP2_SE0 && lens->slave_addr_7bit == 0x3Du) ? 3u
+                   : (lens->alt_slave_addr_7bit ? 2u : 1u);
+
+    const ULONG max_attempts = (lens->bus_type == DADA_BUS_QUP2_SE0 || lens->bus_type == DADA_BUS_QUP2_SE1) ? 2u : 1u;
+    NTSTATUS probe_st = STATUS_NO_SUCH_DEVICE;
+    for (ULONG att = 0; att < max_attempts; att++) {
+        if (att > 0u) {
+            SbQupSeRelease(&qup, lens);
+            SbSleepMs(5u);
+            status = SbInitControlBusLocked(lens, &bp, tlmm, ctrl, &qup, &reply->CciVersion);
+            if (!NT_SUCCESS(status)) goto cleanup;
+        }
+        probe_st = STATUS_NO_SUCH_DEVICE;
+        for (ULONG c = 0; c < cand_cnt; c++) {
+            if (candidates[c] == 0u) continue;
+            UCHAR id_bytes[2] = { 0, 0 };
+            ULONG irq = 0u;
+            probe_st = SbRawRead16Locked(lens, &qup, ctrl, candidates[c], lens->chip_id_reg, id_bytes, 2u, &irq);
+            reply->CciIrq = irq;
+            if (NT_SUCCESS(probe_st)) {
+                ULONG obs = ((ULONG)id_bytes[0] << 8) | (ULONG)id_bytes[1];
+                reply->SlaveAddress7Bit = candidates[c];
+                reply->ObservedChipId   = obs;
+                if (obs == lens->expected_chip_id || (lens->alt_chip_id && obs == lens->alt_chip_id)) {
+                    reply->ChipIdMatched = 1u;
+                }
+                break;
+            }
+            if (probe_st == STATUS_IO_TIMEOUT && (att + 1u) < max_attempts) {
+                break;
+            }
+        }
+        if (NT_SUCCESS(probe_st) || probe_st != STATUS_IO_TIMEOUT) break;
+    }
+    status = probe_st;
+
+    /* Diagnostic EEPROM ACK check if primary sensor probe NACKed (skip on bus timeout so SE diag stays intact) */
+    if (!NT_SUCCESS(status) && status != STATUS_IO_TIMEOUT && lens->eeprom_slave_7bit) {
+        UCHAR ee_buf[2] = { 0, 0 };
+        ULONG irq = 0u;
+        if (NT_SUCCESS(SbRawRead16Locked(lens, &qup, ctrl, lens->eeprom_slave_7bit, 0x0000u, ee_buf, 2u, &irq))) {
+            reply->ObservedChipId = 0xE000u | ((ULONG)ee_buf[0] << 8) | (ULONG)ee_buf[1];
+        }
+    }
+
+cleanup:
+    if (lens->bus_type == DADA_BUS_QUP2_SE0 || lens->bus_type == DADA_BUS_QUP2_SE1) {
+        if (!NT_SUCCESS(status) && qup.Diag.Valid) {
+            if (reply->CciVersion == 0u && qup.Diag.FwRev != 0u) {
+                reply->CciVersion = qup.Diag.FwRev;
+            }
+            if (reply->CciIrq == 0u) {
+                reply->CciIrq = (qup.Diag.LastIrq != 0u) ? qup.Diag.LastIrq : SbPackGpiIrqWord(&qup.Diag);
+            }
+            if (reply->ObservedChipId == 0u) {
+                reply->ObservedChipId = SbPackQupDiagWord(&qup.Diag, qup.GpiMode || qup.Diag.Gpii != 0u);
+            }
+        }
+        SbQupSeRelease(&qup, lens);
+    }
+    if (bus_locked) SbBusLockRelease(lens->bus_type);
+
+    SbRestoreAllRegs(bp.Gcc, saves, save_cnt);
+    SbRpmhRestoreAll(bp.Rsc, votes, vote_cnt);
+    SbUnmapMmio(&ctrl, lens->ctrl_mmio_size);
+    SbUnmapMmio(&mclkcc, DADA_CAM_MCLKCC_SIZE);
+    SbUnmapMmio(&tlmm, DADA_TLMM_SIZE);
+    SbPowerContextRelease(&bp);
+
+    reply->NtStatus = status;
+    return status;
+}
+
+/* ---- Public API: Multi-Lens EEPROM Reader ---- */
+NTSTATUS DadaSensorBusReadEeprom(_In_ ULONG lens_id, _In_ USHORT offset,
+                                 _Out_writes_bytes_(len) PUCHAR buf, _In_ ULONG len,
+                                 _Out_opt_ UCHAR *used_addr7) {
+    if (used_addr7) *used_addr7 = 0u;
+    if (!buf || len == 0u || len > 32768u) return STATUS_INVALID_PARAMETER;
+    const DADA_LENS_DESC *lens = DadaSensorGetLensDesc(lens_id);
+    if (!lens || !lens->eeprom_slave_7bit) return STATUS_NOT_SUPPORTED;
+    if ((ULONG)offset + len > lens->eeprom_size_bytes) return STATUS_BUFFER_OVERFLOW;
+
+    SB_BUS_POWER bp = {0};
+    NTSTATUS status = SbPowerContextAcquire(&bp, FALSE);
+    if (!NT_SUCCESS(status)) return status;
+
+    PUCHAR tlmm   = SbMapMmio(DADA_TLMM_PHYS, DADA_TLMM_SIZE, FALSE);
+    PUCHAR mclkcc = SbMapMmio(DADA_CAM_MCLKCC_PHYS, DADA_CAM_MCLKCC_SIZE, FALSE);
+    PUCHAR ctrl   = SbMapMmio(lens->ctrl_mmio_phys, lens->ctrl_mmio_size, FALSE);
+    if (!tlmm || !mclkcc || !ctrl) {
+        SbUnmapMmio(&ctrl, lens->ctrl_mmio_size);
+        SbUnmapMmio(&mclkcc, DADA_CAM_MCLKCC_SIZE);
+        SbUnmapMmio(&tlmm, DADA_TLMM_SIZE);
+        SbPowerContextRelease(&bp);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    SB_RPMH_VOTE votes[16];
+    ULONG vote_cnt = 0u;
+    SB_REG_SAVE saves[32];
+    ULONG save_cnt = 0u;
+    SB_QUP_SE_STATE qup = {0};
+    BOOLEAN bus_locked = FALSE;
+
+    status = SbPowerUpLensSensor(lens, &bp, tlmm, mclkcc,
+                                   votes, &vote_cnt, RTL_NUMBER_OF(votes),
+                                   saves, &save_cnt, RTL_NUMBER_OF(saves), FALSE);
+    if (!NT_SUCCESS(status)) goto cleanup;
+
+    status = SbBusLockAcquire(lens->bus_type);
+    if (!NT_SUCCESS(status)) goto cleanup;
+    bus_locked = TRUE;
+
+    status = SbInitControlBusLocked(lens, &bp, tlmm, ctrl, &qup, NULL);
+    if (!NT_SUCCESS(status)) goto cleanup;
+
+    const ULONG chunk_max = 32u;
+    UCHAR addr_cands[3] = { lens->eeprom_slave_7bit, 0x52u, 0x54u };
+    UCHAR active_ee = lens->eeprom_slave_7bit;
+
+    ULONG first_chunk = (len < chunk_max) ? len : chunk_max;
+    status = STATUS_NO_SUCH_DEVICE;
+    for (ULONG a = 0; a < RTL_NUMBER_OF(addr_cands); a++) {
+        status = SbRawRead16Locked(lens, &qup, ctrl, addr_cands[a], offset, buf, first_chunk, NULL);
+        if (NT_SUCCESS(status)) {
+            active_ee = addr_cands[a];
+            if (used_addr7) *used_addr7 = active_ee;
+            break;
+        }
+        if (lens->bus_type == DADA_BUS_QUP2_SE0 || lens->bus_type == DADA_BUS_QUP2_SE1) break;
+    }
+    if (NT_SUCCESS(status)) {
+        for (ULONG done = first_chunk; done < len;) {
+            ULONG chunk = len - done;
+            if (chunk > chunk_max) chunk = chunk_max;
+            status = SbRawRead16Locked(lens, &qup, ctrl, active_ee, (USHORT)(offset + done), buf + done, chunk, NULL);
+            if (!NT_SUCCESS(status)) break;
+            done += chunk;
+        }
+    }
+
+cleanup:
+    if (lens->bus_type == DADA_BUS_QUP2_SE0 || lens->bus_type == DADA_BUS_QUP2_SE1) {
+        SbQupSeRelease(&qup, lens);
+    }
+    if (bus_locked) SbBusLockRelease(lens->bus_type);
+    SbRestoreAllRegs(bp.Gcc, saves, save_cnt);
+    SbRpmhRestoreAll(bp.Rsc, votes, vote_cnt);
+    SbUnmapMmio(&ctrl, lens->ctrl_mmio_size);
+    SbUnmapMmio(&mclkcc, DADA_CAM_MCLKCC_SIZE);
+    SbUnmapMmio(&tlmm, DADA_TLMM_SIZE);
+    SbPowerContextRelease(&bp);
+    return status;
+}
+
+typedef struct {
+    BOOLEAN TnpChecked;
+    USHORT  TnpWord;
+    USHORT  TnpIndirectWord;
+    USHORT  Pll0306Word;
+    ULONG   RegsWritten;
+    ULONG   MclkTlmm;
+} SB_START_TNP_DIAG;
+
+static NTSTATUS SbReadS5kjn5TnpDiag(const DADA_LENS_DESC *lens, SB_QUP_SE_STATE *qup, PUCHAR ctrl,
+                                    UCHAR slave7, USHORT *out_direct, USHORT *out_indirect,
+                                    USHORT *out_pll0306, USHORT *out_2002_1e84) {
+    UCHAR b_dir[2] = { 0u, 0u }, b_ind[2] = { 0u, 0u }, b_pll[2] = { 0u, 0u }, b_2002[2] = { 0u, 0u };
+    NTSTATUS st = SbRawWrite16Locked(lens, qup, ctrl, slave7, 0xFCFCu, 0x2006u, 2u);
+    if (NT_SUCCESS(st)) {
+        st = SbRawRead16Locked(lens, qup, ctrl, slave7, 0x0000u, b_dir, 2u, NULL);
+    }
+    if (NT_SUCCESS(st)) {
+        st = SbRawWrite16Locked(lens, qup, ctrl, slave7, 0xFCFCu, 0x2002u, 2u);
+        if (NT_SUCCESS(st)) {
+            (VOID)SbRawRead16Locked(lens, qup, ctrl, slave7, 0x1E84u, b_2002, 2u, NULL);
+        }
+    }
+    if (NT_SUCCESS(st)) {
+        st = SbRawWrite16Locked(lens, qup, ctrl, slave7, 0xFCFCu, 0x4000u, 2u);
+    }
+    if (NT_SUCCESS(st)) {
+        (VOID)SbRawRead16Locked(lens, qup, ctrl, slave7, 0x0306u, b_pll, 2u, NULL);
+        if (NT_SUCCESS(SbRawWrite16Locked(lens, qup, ctrl, slave7, 0x602Cu, 0x2006u, 2u)) &&
+            NT_SUCCESS(SbRawWrite16Locked(lens, qup, ctrl, slave7, 0x602Eu, 0x0000u, 2u))) {
+            (VOID)SbRawRead16Locked(lens, qup, ctrl, slave7, 0x6F12u, b_ind, 2u, NULL);
+        }
+    } else {
+        (VOID)SbRawWrite16Locked(lens, qup, ctrl, slave7, 0xFCFCu, 0x4000u, 2u);
+    }
+    if (out_direct)    *out_direct    = (USHORT)(((USHORT)b_dir[0] << 8) | (USHORT)b_dir[1]);
+    if (out_indirect)  *out_indirect  = (USHORT)(((USHORT)b_ind[0] << 8) | (USHORT)b_ind[1]);
+    if (out_pll0306)   *out_pll0306   = (USHORT)(((USHORT)b_pll[0] << 8) | (USHORT)b_pll[1]);
+    if (out_2002_1e84) *out_2002_1e84 = (USHORT)(((USHORT)b_2002[0] << 8) | (USHORT)b_2002[1]);
+    return st;
+}
+
+/* ---- Streaming Ring-Buffer Engine ---- */
+static NTSTATUS SbSensorStreamStartInternal(_Out_ DADA_SENSOR_STREAM **out_stream,
+                                            _In_ ULONG lens_id,
+                                            _In_ ULONG req_w,
+                                            _In_ ULONG req_h,
+                                            _In_ ULONG req_fps,
+                                            _In_opt_ const DADA_SENSOR_STREAM_CFG *cfg,
+                                            _Out_opt_ SB_QUP_DIAG *out_qup_diag,
+                                            _Out_opt_ BOOLEAN *out_gpi_mode,
+                                            _Out_opt_ SB_START_TNP_DIAG *out_tnp_diag) {
+    if (out_qup_diag) RtlZeroMemory(out_qup_diag, sizeof(*out_qup_diag));
+    if (out_gpi_mode) *out_gpi_mode = FALSE;
+    if (out_tnp_diag) RtlZeroMemory(out_tnp_diag, sizeof(*out_tnp_diag));
+    if (!out_stream) return STATUS_INVALID_PARAMETER;
+    *out_stream = NULL;
+
+    const DADA_LENS_DESC *lens = DadaSensorGetLensDesc(lens_id);
+    if (!lens) return STATUS_INVALID_PARAMETER;
+
+    DADA_SENSOR_STREAM *s = (DADA_SENSOR_STREAM *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*s), SB_TAG);
+    if (!s) return STATUS_INSUFFICIENT_RESOURCES;
+    RtlZeroMemory(s, sizeof(*s));
+    s->LensId = lens_id;
+    s->Lens   = lens;
+    KeInitializeEvent(&s->PollEvent, SynchronizationEvent, FALSE);
+    s->PollTimer = ExAllocateTimer(SbPollTimerCallback, &s->PollEvent, EX_TIMER_HIGH_RESOLUTION);
+    s->RxOnly = (cfg && (cfg->Flags & 1u) != 0u);
+    s->SlotCount = (cfg && cfg->SlotCount >= 1u && cfg->SlotCount <= DADA_SENSOR_RING_MAX_SLOTS)
+                   ? cfg->SlotCount : 3u;
+
+    NTSTATUS status = SbLoadLensRegBlobOrFallback(lens, req_w, req_h, req_fps, &s->BlobPool, &s->Parsed);
+    if (!NT_SUCCESS(status)) goto fail;
+
+    if (s->Parsed.mode.width > 4096u || s->Parsed.mode.height > 4096u ||
+        s->Parsed.mode.frame_bytes > (32u * 1024u * 1024u)) {
+        /* 50MP/32MP RAW10 (~63-126 MiB per paired slot) must stay 1-slot to fit <4 GiB DMA budget */
+        s->SlotCount = 1u;
+    }
+
+    if (!s->RxOnly) {
+        for (ULONG i = 0; i < s->SlotCount; i++) {
+            status = SbAllocRingSlot(&s->Slots[i], s->Parsed.mode.frame_bytes);
+            if (!NT_SUCCESS(status)) goto fail;
+        }
+    }
+
+    s->Tlmm   = SbMapMmio(DADA_TLMM_PHYS, DADA_TLMM_SIZE, FALSE);
+    s->Mclkcc = SbMapMmio(DADA_CAM_MCLKCC_PHYS, DADA_CAM_MCLKCC_SIZE, FALSE);
+    s->Ctrl   = SbMapMmio(lens->ctrl_mmio_phys, lens->ctrl_mmio_size, FALSE);
+    s->Phy    = SbMapMmio(lens->csiphy.mmio_phys, lens->csiphy.mmio_size, FALSE);
+    s->Csid   = SbMapMmio(lens->csid.mmio_phys, lens->csid.mmio_size, FALSE);
+    s->Tfe    = SbMapMmio(lens->tfe.mmio_phys, lens->tfe.mmio_size, FALSE);
+    if (!s->Tlmm || !s->Mclkcc || !s->Ctrl || !s->Phy || !s->Csid || !s->Tfe) {
+        status = STATUS_INSUFFICIENT_RESOURCES;
+        goto fail;
+    }
+
+    status = SbPowerContextAcquire(&s->Power, TRUE);
+    if (!NT_SUCCESS(status)) goto fail;
+
+    status = SbPowerUpLensSensor(lens, &s->Power, s->Tlmm, s->Mclkcc,
+                                   s->LensVotes, &s->LensVoteCount, RTL_NUMBER_OF(s->LensVotes),
+                                   s->LensSaves, &s->LensSaveCount, RTL_NUMBER_OF(s->LensSaves), TRUE);
+    if (!NT_SUCCESS(status)) goto fail;
+
+    status = SbEnableRxAndTfeClocks(lens, s->Power.Camcc, s->LensSaves, &s->LensSaveCount, RTL_NUMBER_OF(s->LensSaves));
+    if (!NT_SUCCESS(status)) goto fail;
+
+    status = SbBusLockAcquire(lens->bus_type);
+    if (!NT_SUCCESS(status)) goto fail;
+
+    status = SbInitControlBusLocked(lens, &s->Power, s->Tlmm, s->Ctrl, &s->Qup, NULL);
+    if (!NT_SUCCESS(status)) {
+        SbBusLockRelease(lens->bus_type);
+        goto fail;
+    }
+
+    /* Probe & identify sensor slave address (retry once with full SE cycle on cold QUPv3_2 timeout) */
+    UCHAR cands[3] = { lens->slave_addr_7bit, lens->alt_slave_addr_7bit, 0x7Au };
+    ULONG cand_cnt = (lens->bus_type == DADA_BUS_QUP2_SE0 && lens->slave_addr_7bit == 0x3Du) ? 3u
+                   : (lens->alt_slave_addr_7bit ? 2u : 1u);
+    NTSTATUS id_st = STATUS_NO_SUCH_DEVICE;
+    const ULONG max_attempts = (lens->bus_type == DADA_BUS_QUP2_SE0 || lens->bus_type == DADA_BUS_QUP2_SE1) ? 2u : 1u;
+    for (ULONG att = 0; att < max_attempts && !s->ActiveSlave7; att++) {
+        if (att > 0u) {
+            SbQupSeRelease(&s->Qup, lens);
+            SbSleepMs(5u);
+            status = SbInitControlBusLocked(lens, &s->Power, s->Tlmm, s->Ctrl, &s->Qup, NULL);
+            if (!NT_SUCCESS(status)) {
+                SbBusLockRelease(lens->bus_type);
+                goto fail;
+            }
+        }
+        for (ULONG c = 0; c < cand_cnt; c++) {
+            if (!cands[c]) continue;
+            UCHAR id_bytes[2] = { 0, 0 };
+            id_st = SbRawRead16Locked(lens, &s->Qup, s->Ctrl, cands[c], lens->chip_id_reg, id_bytes, 2u, NULL);
+            if (NT_SUCCESS(id_st)) {
+                ULONG obs = ((ULONG)id_bytes[0] << 8) | (ULONG)id_bytes[1];
+                if (obs == lens->expected_chip_id || (lens->alt_chip_id && obs == lens->alt_chip_id)) {
+                    s->ActiveSlave7 = cands[c];
+                    break;
+                }
+                id_st = STATUS_REVISION_MISMATCH;
+            }
+        }
+        if (id_st != STATUS_IO_TIMEOUT) break;
+    }
+    if (!s->ActiveSlave7) {
+        SbBusLockRelease(lens->bus_type);
+        status = id_st;
+        goto fail;
+    }
+
+    /* Program sensor init + S5KJN5 readback verification + mode registers */
+    ULONG regs_written = 0u;
+    USHORT tnp_indirect_word = 0u;
+    USHORT pll0306_word = 0u;
+    /* Use single 16-bit CCI writes for S5KJN5 Tele3x (2822-word 0x2006 TNP SRAM + MODE) */
+    BOOLEAN use_burst = (lens_id != DADA_LENS_TELE3X);
+    UCHAR target_dt = (cfg && ((cfg->Flags >> 8) & 0x3Fu)) ? (UCHAR)((cfg->Flags >> 8) & 0x3Fu) : s->Parsed.mode.mipi_dt;
+    if (target_dt == 0u) target_dt = lens->default_mipi_dt ? lens->default_mipi_dt : 0x2Bu;
+    UCHAR target_vc = (cfg && ((cfg->Flags >> 16) & 0x1Fu)) ? (UCHAR)((cfg->Flags >> 16) & 0x1Fu) : s->Parsed.mode.mipi_vc;
+
+    BOOLEAN use_indirect = FALSE;
+    status = SbApplyRegSectionLocked(lens, &s->Qup, s->Ctrl, s->ActiveSlave7, &s->Parsed, DADA_REG_SEC_INIT, &regs_written, use_burst);
+    if (NT_SUCCESS(status) && lens_id == DADA_LENS_TELE3X &&
+        s->Parsed.magic != 0u && s->Parsed.init_count > 0u) {
+        USHORT tnp_direct = 0u, tnp_ind = 0u, pll_w = 0u, bank2002_w = 0u;
+        NTSTATUS vst = SbReadS5kjn5TnpDiag(lens, &s->Qup, s->Ctrl, s->ActiveSlave7, &tnp_direct, &tnp_ind, &pll_w, &bank2002_w);
+        if (!NT_SUCCESS(vst)) {
+            status = vst;
+        } else {
+            s->TnpVerifyWord = (tnp_direct == 0x535Au) ? tnp_direct : ((tnp_ind == 0x535Au) ? tnp_ind : tnp_direct);
+            s->TnpIndInit = tnp_ind;
+            s->Bank2002Word = bank2002_w;
+            s->TnpVerifyChecked = TRUE;
+            tnp_indirect_word = tnp_ind;
+            pll0306_word = pll_w;
+            if (tnp_direct != 0x535Au && tnp_ind != 0x535Au) {
+                DbgPrint("dada_isp: S5KJN5 direct INIT readback: tnp_dir=0x%04x tnp_ind=0x%04x 2002:1e84=0x%04x pll0306=0x%04x regs=%u; retrying via 0x6028/0x602A/0x6F12\n",
+                         (ULONG)tnp_direct, (ULONG)tnp_ind, (ULONG)bank2002_w, (ULONG)pll_w, regs_written);
+                if (s->Tlmm) {
+                    SbWr32(s->Tlmm, lens->reset_gpio * 0x1000u + 4u, 0u);
+                    SbSleepMs(2u);
+                    SbWr32(s->Tlmm, lens->reset_gpio * 0x1000u + 4u, 2u);
+                    SbSleepMs(10u);
+                }
+                ULONG ind_regs_written = 0u;
+                NTSTATUS ist = SbApplyS5kIndirectSectionLocked(lens, &s->Qup, s->Ctrl, s->ActiveSlave7, &s->Parsed, DADA_REG_SEC_INIT, &ind_regs_written);
+                if (!NT_SUCCESS(ist)) {
+                    status = ist;
+                } else {
+                    regs_written = ind_regs_written;
+                    use_indirect = TRUE;
+                    vst = SbReadS5kjn5TnpDiag(lens, &s->Qup, s->Ctrl, s->ActiveSlave7, &tnp_direct, &tnp_ind, &pll_w, &bank2002_w);
+                    if (!NT_SUCCESS(vst)) {
+                        status = vst;
+                    } else {
+                        s->TnpVerifyWord = (tnp_direct == 0x535Au) ? tnp_direct : ((tnp_ind == 0x535Au) ? tnp_ind : tnp_direct);
+                        s->TnpIndInit = tnp_ind;
+                        s->Bank2002Word = bank2002_w;
+                        tnp_indirect_word = tnp_ind;
+                        pll0306_word = pll_w;
+                        DbgPrint("dada_isp: S5KJN5 indirect INIT readback: tnp_dir=0x%04x tnp_ind=0x%04x 2002:1e84=0x%04x pll0306=0x%04x regs=%u\n",
+                                 (ULONG)tnp_direct, (ULONG)tnp_ind, (ULONG)bank2002_w, (ULONG)pll_w, regs_written);
+                        if (pll_w != 0x00C0u) {
+                            tnp_indirect_word = bank2002_w;
+                            status = STATUS_DATA_ERROR;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (NT_SUCCESS(status)) {
+        if (use_indirect) {
+            status = SbApplyS5kIndirectSectionLocked(lens, &s->Qup, s->Ctrl, s->ActiveSlave7, &s->Parsed, DADA_REG_SEC_MODE, &regs_written);
+        } else {
+            status = SbApplyRegSectionLocked(lens, &s->Qup, s->Ctrl, s->ActiveSlave7, &s->Parsed, DADA_REG_SEC_MODE, &regs_written, use_burst);
+        }
+    }
+    if (NT_SUCCESS(status) && lens_id == DADA_LENS_WIDE) {
+        status = SbRawWrite16Locked(lens, &s->Qup, s->Ctrl, s->ActiveSlave7, 0x4684u, target_dt, 1u);
+    } else if (NT_SUCCESS(status) && lens_id == DADA_LENS_FRONT) {
+        /* OV32B40 MODE tables emit VC=2/0x10 in 0x4813; align sensor MIPI VC to CSID target_vc */
+        status = SbRawWrite16Locked(lens, &s->Qup, s->Ctrl, s->ActiveSlave7, 0x4813u, target_vc, 1u);
+    } else if (NT_SUCCESS(status) && lens_id == DADA_LENS_TELE3X &&
+               s->Parsed.magic != 0u && target_vc == 0u) {
+        /* Disable S5KJN5 PDAF VC1 stream split (0x0E00=0) when capturing single VC0 Bayer RDI0/1 */
+        status = SbRawWrite16Locked(lens, &s->Qup, s->Ctrl, s->ActiveSlave7, 0xFCFCu, 0x4000u, 2u);
+        if (NT_SUCCESS(status)) {
+            status = SbRawWrite16Locked(lens, &s->Qup, s->Ctrl, s->ActiveSlave7, 0x0E00u, 0x0000u, 2u);
+        }
+    }
+    SbBusLockRelease(lens->bus_type);
+    if (!NT_SUCCESS(status)) goto fail;
+
+    /* Verify CSID & MC_TFE versions, reset CSID, configure CSIPHY1..4 & CSID/TFE paired RDI0/RDI1 */
+    if (SbRd32(s->Csid, 0u) != lens->csid.expected_version ||
+        SbRd32(s->Tfe, 0u)  != lens->tfe.expected_version) {
+        status = STATUS_REVISION_MISMATCH;
+        goto fail;
+    }
+    status = SbResetCsid(s->Csid);
+    if (!NT_SUCCESS(status)) goto fail;
+
+    status = SbConfigureCsiphy(s->Phy, lens, &s->Parsed.mode,
+                               cfg ? cfg->DataRateMbps : 0u,
+                               cfg ? cfg->SettleCount : 0u, NULL);
+    if (!NT_SUCCESS(status)) goto fail;
+    s->PhyOn = TRUE;
+
+    ULONGLONG buf0_pa = s->RxOnly ? 0ULL : (ULONGLONG)s->Slots[0].Pa.QuadPart;
+    ULONGLONG buf1_pa = s->RxOnly ? 0ULL : (ULONGLONG)(s->Slots[0].Pa.QuadPart + s->Slots[0].Buf1Offset);
+
+    SbProgramCsidAndTfe(s->Csid, s->Tfe, lens, &s->Parsed.mode, target_vc, target_dt, s->RxOnly, buf0_pa, buf1_pa);
+    s->RxOn = TRUE;
+    if (!s->RxOnly) {
+        s->DmaOn    = TRUE;
+        s->PairedOn = TRUE;
+    }
+
+    /* Stream ON */
+    status = SbBusLockAcquire(lens->bus_type);
+    if (!NT_SUCCESS(status)) goto fail;
+    status = SbApplyRegSectionLocked(lens, &s->Qup, s->Ctrl, s->ActiveSlave7, &s->Parsed, DADA_REG_SEC_ON, NULL, use_burst);
+    SbBusLockRelease(lens->bus_type);
+    if (!NT_SUCCESS(status)) goto fail;
+    s->StreamOn = TRUE;
+
+    status = SbEnsureLocks();
+    if (!NT_SUCCESS(status)) goto fail;
+    WdfWaitLockAcquire(gStreamTableLock, NULL);
+    BOOLEAN registered = FALSE;
+    for (ULONG i = 0; i < SB_MAX_ACTIVE_STREAMS; i++) {
+        if (gActiveStreams[i] == NULL) {
+            gActiveStreams[i] = s;
+            s->Registered = TRUE;
+            s->RegisteredSlot = i;
+            registered = TRUE;
+            break;
+        }
+    }
+    WdfWaitLockRelease(gStreamTableLock);
+    if (!registered) {
+        status = STATUS_INSUFFICIENT_RESOURCES;
+        goto fail;
+    }
+
+    *out_stream = s;
+    return STATUS_SUCCESS;
+
+fail:
+    if (out_qup_diag && s->Qup.Diag.Valid) *out_qup_diag = s->Qup.Diag;
+    if (out_gpi_mode) *out_gpi_mode = (s->Qup.GpiMode || s->Qup.Diag.Gpii != 0u);
+    if (out_tnp_diag) {
+        out_tnp_diag->TnpChecked      = s->TnpVerifyChecked;
+        out_tnp_diag->TnpWord         = s->TnpVerifyWord;
+        out_tnp_diag->TnpIndirectWord = tnp_indirect_word;
+        out_tnp_diag->Pll0306Word     = pll0306_word;
+        out_tnp_diag->RegsWritten     = regs_written;
+        out_tnp_diag->MclkTlmm        = s->Tlmm ? (SbRd32(s->Tlmm, lens->mclk_gpio * 0x1000u) & 0xFFFFu) : 0xFFFFu;
+    }
+    DadaSensorStreamStop(s);
+    return status;
+}
+
+NTSTATUS DadaSensorStreamStart(_Out_ DADA_SENSOR_STREAM **out_stream,
+                               _In_ ULONG lens_id,
+                               _In_opt_ const DADA_SENSOR_STREAM_CFG *cfg) {
+    return SbSensorStreamStartInternal(out_stream, lens_id, 0u, 0u, 0u, cfg, NULL, NULL, NULL);
+}
+
+NTSTATUS DadaSensorStreamStartMode(_Out_ DADA_SENSOR_STREAM **out_stream,
+                                   _In_ ULONG lens_id,
+                                   _In_ ULONG req_width,
+                                   _In_ ULONG req_height,
+                                   _In_ ULONG req_fps,
+                                   _In_opt_ const DADA_SENSOR_STREAM_CFG *cfg) {
+    return SbSensorStreamStartInternal(out_stream, lens_id, req_width, req_height, req_fps, cfg, NULL, NULL, NULL);
+}
+
+BOOLEAN DadaSensorStreamGetModeInfo(_In_ const DADA_SENSOR_STREAM *stream,
+                                    _Out_ DADA_SENSOR_MODE_INFO *out_mode) {
+    if (!out_mode) return FALSE;
+    RtlZeroMemory(out_mode, sizeof(*out_mode));
+    if (!stream || stream->HardwareStopped) return FALSE;
+    *out_mode = stream->Parsed.mode;
+    return TRUE;
+}
+
+NTSTATUS DadaSensorStreamPollFrame(_In_ DADA_SENSOR_STREAM *stream,
+                                   _In_ ULONG timeout_ms,
+                                   _Out_ DADA_SENSOR_FRAME_INFO *out_frame) {
+    if (!stream || !out_frame) return STATUS_INVALID_PARAMETER;
+    if (stream->HardwareStopped || !stream->Csid) return STATUS_DEVICE_NOT_READY;
+    RtlZeroMemory(out_frame, sizeof(*out_frame));
+
+    const ULONG eff_ms = (timeout_ms >= 20u && timeout_ms <= 10000u) ? timeout_ms : 1000u;
+    const ULONGLONG deadline = KeQueryInterruptTime() + (ULONGLONG)eff_ms * 10000ULL;
+
+    while (KeQueryInterruptTime() < deadline) {
+        ULONG pkts = SbRd32(stream->Csid, 0x440u);
+        ULONG msz  = SbRd32(stream->Csid, 0xE94u);
+        if (stream->RxOnly) {
+            if (pkts >= 100u) {
+                out_frame->Packets      = pkts;
+                out_frame->MeasuredSize = msz;
+                out_frame->Width        = stream->Parsed.mode.width;
+                out_frame->Height       = stream->Parsed.mode.height;
+                out_frame->Stride       = stream->Parsed.mode.stride;
+                out_frame->BayerOrder   = stream->Parsed.mode.bayer_order;
+                return STATUS_SUCCESS;
+            }
+            SbWaitPollInterval(stream, 1u);
+            continue;
+        }
+
+        ULONG rdi0_irq = SbRd32(stream->Csid, 0x114u);
+        ULONG rdi1_irq = SbRd32(stream->Csid, 0x124u);
+        if ((rdi0_irq & rdi1_irq) & 0x08u) {
+            ULONGLONG sof0 = ((ULONGLONG)SbRd32(stream->Csid, 0xEA4u) << 32) | (ULONGLONG)SbRd32(stream->Csid, 0xEA0u);
+            ULONGLONG sof1 = ((ULONGLONG)SbRd32(stream->Csid, 0x10A4u) << 32) | (ULONGLONG)SbRd32(stream->Csid, 0x10A0u);
+            ULONGLONG eof0 = ((ULONGLONG)SbRd32(stream->Csid, 0xEB4u) << 32) | (ULONGLONG)SbRd32(stream->Csid, 0xEB0u);
+            ULONGLONG eof1 = ((ULONGLONG)SbRd32(stream->Csid, 0x10B4u) << 32) | (ULONGLONG)SbRd32(stream->Csid, 0x10B0u);
+            BOOLEAN paired_match = (sof0 == sof1 && eof0 == eof1 && sof0 != 0ULL && eof0 > sof0);
+
+            /* Clear RDI0/RDI1 EOF & rotate WM23/WM24 to next ring slot */
+            SbWr32(stream->Csid, 0x118u, 0x08u);
+            SbWr32(stream->Csid, 0x128u, 0x08u);
+            SbWr32(stream->Csid, 0x14u, 1u);
+
+            ULONG completed_idx = stream->ActiveSlot;
+            ULONG next_idx = (completed_idx + 1u) % stream->SlotCount;
+            if (stream->SlotCount > 1u) {
+                ULONGLONG next_pa0 = (ULONGLONG)stream->Slots[next_idx].Pa.QuadPart;
+                ULONGLONG next_pa1 = next_pa0 + (ULONGLONG)stream->Slots[next_idx].Buf1Offset;
+                SbWr32(stream->Tfe, 0x2404u, (ULONG)(next_pa0 >> 8));
+                SbWr32(stream->Tfe, 0x2504u, (ULONG)(next_pa1 >> 8));
+                SbWr32(stream->Csid, 0x18u, 0x300u);
+                SbWr32(stream->Csid, 0x1Cu, 0x300u);
+                SbWr32(stream->Csid, 0x20u, 1u);
+                stream->ActiveSlot = next_idx;
+            }
+
+            DADA_SENSOR_RING_SLOT *done_slot = &stream->Slots[completed_idx];
+            ULONG even_cnt = 0u, odd_cnt = 0u;
+            (VOID)SbStitchPairedSlot(done_slot, stream->Parsed.mode.frame_bytes, &even_cnt, &odd_cnt);
+
+            out_frame->SlotIndex    = completed_idx;
+            out_frame->FrameVa      = done_slot->Va;
+            out_frame->FramePa      = (ULONGLONG)done_slot->Pa.QuadPart;
+            out_frame->Width        = stream->Parsed.mode.width;
+            out_frame->Height       = stream->Parsed.mode.height;
+            out_frame->Stride       = stream->Parsed.mode.stride;
+            out_frame->FrameBytes   = stream->Parsed.mode.frame_bytes;
+            out_frame->BayerOrder   = stream->Parsed.mode.bayer_order;
+            out_frame->Packets      = pkts;
+            out_frame->MeasuredSize = msz;
+            out_frame->PairedMatch  = (paired_match && even_cnt > 0u && odd_cnt > 0u) ? 1u : 0u;
+            out_frame->SofTimestamp = sof0;
+            out_frame->EofTimestamp = eof0;
+            return STATUS_SUCCESS;
+        }
+        SbWaitPollInterval(stream, 1u);
+    }
+    return STATUS_IO_TIMEOUT;
+}
+
+static VOID SbStreamQuiesceHardware(_Inout_ DADA_SENSOR_STREAM *stream) {
+    if (!stream || stream->HardwareStopped) return;
+    stream->HardwareStopped = TRUE;
+    const DADA_LENS_DESC *lens = stream->Lens;
+
+    /* 1. Sensor stream-off under SensorBusLock */
+    if (stream->StreamOn && stream->Ctrl && lens && stream->ActiveSlave7) {
+        if (NT_SUCCESS(SbBusLockAcquire(lens->bus_type))) {
+            (VOID)SbApplyRegSectionLocked(lens, &stream->Qup, stream->Ctrl, stream->ActiveSlave7,
+                                          &stream->Parsed, DADA_REG_SEC_OFF, NULL, TRUE);
+            SbBusLockRelease(lens->bus_type);
+        }
+        stream->StreamOn = FALSE;
+    }
+
+    /* 2. Assert sensor RESET LOW */
+    if (stream->Tlmm && lens) {
+        SbSaveWr32(stream->LensSaves, &stream->LensSaveCount, RTL_NUMBER_OF(stream->LensSaves),
+                   stream->Tlmm, lens->reset_gpio * 0x1000u + 4u, 0u);
+        SbSleepMs(20u);
+    }
+
+    /* 3. Stop CSID RDI0/RDI1 -> TFE WM24/WM23 -> CSIPHY lanes -> CSID idle/reset */
+    if (stream->RxOn && stream->Csid) {
+        SbWr32(stream->Csid, 0xE04u, 0u);
+        SbWr32(stream->Csid, 0xE00u, SbRd32(stream->Csid, 0xE00u) & ~0x80000000u);
+        stream->RxOn = FALSE;
+    }
+    if (stream->PairedOn && stream->Csid && stream->Tfe) {
+        SbWr32(stream->Csid, 0x1004u, 0u);
+        SbWr32(stream->Csid, 0x1000u, SbRd32(stream->Csid, 0x1000u) & ~0x80000000u);
+        SbWr32(stream->Tfe, 0x2500u, 0u);
+        (VOID)SbPollReg(stream->Tfe, 0x2500u, 1u, 0u, 50000u);
+        stream->PairedOn = FALSE;
+    }
+    if (stream->DmaOn && stream->Tfe) {
+        SbWr32(stream->Tfe, 0x2400u, 0u);
+        (VOID)SbPollReg(stream->Tfe, 0x2400u, 1u, 0u, 50000u);
+        stream->DmaOn = FALSE;
+    }
+    if (stream->PhyOn && stream->Phy) {
+        SbWr32(stream->Phy, 0x1014u, 0u);
+        stream->PhyOn = FALSE;
+    }
+    if (stream->Csid) {
+        if (!NT_SUCCESS(SbPollReg(stream->Csid, 0xE74u, 1u, 1u, 50000u))) {
+            (VOID)SbResetCsid(stream->Csid);
+        }
+    }
+
+    /* 4. Release QUPv3_2 SE (if used), restore TLMM/CAMCC/MCLKCC/non-shared rails & TopPower */
+    if (lens && (lens->bus_type == DADA_BUS_QUP2_SE0 || lens->bus_type == DADA_BUS_QUP2_SE1)) {
+        SbQupSeRelease(&stream->Qup, lens);
+    }
+    SbRestoreAllRegs(stream->Power.Gcc, stream->LensSaves, stream->LensSaveCount);
+    stream->LensSaveCount = 0u;
+    SbRpmhRestoreAll(stream->Power.Rsc, stream->LensVotes, stream->LensVoteCount);
+    stream->LensVoteCount = 0u;
+    SbPowerContextRelease(&stream->Power);
+
+    /* 5. Unmap MMIO & free ring buffers */
+    if (lens) {
+        SbUnmapMmio(&stream->Tfe, lens->tfe.mmio_size);
+        SbUnmapMmio(&stream->Csid, lens->csid.mmio_size);
+        SbUnmapMmio(&stream->Phy, lens->csiphy.mmio_size);
+        SbUnmapMmio(&stream->Ctrl, lens->ctrl_mmio_size);
+    }
+    SbUnmapMmio(&stream->Mclkcc, DADA_CAM_MCLKCC_SIZE);
+    SbUnmapMmio(&stream->Tlmm, DADA_TLMM_SIZE);
+
+    for (ULONG i = 0; i < DADA_SENSOR_RING_MAX_SLOTS; i++) {
+        SbAllocRingSlotFree(&stream->Slots[i]);
+    }
+}
+
+VOID DadaSensorStreamStop(_In_opt_ _Post_invalid_ DADA_SENSOR_STREAM *stream) {
+    if (!stream) return;
+    if (stream->Registered && gStreamTableLock) {
+        WdfWaitLockAcquire(gStreamTableLock, NULL);
+        if (stream->Registered &&
+            stream->RegisteredSlot < SB_MAX_ACTIVE_STREAMS &&
+            gActiveStreams[stream->RegisteredSlot] == stream) {
+            gActiveStreams[stream->RegisteredSlot] = NULL;
+        }
+        stream->Registered = FALSE;
+        SbStreamQuiesceHardware(stream);
+        WdfWaitLockRelease(gStreamTableLock);
+    } else {
+        SbStreamQuiesceHardware(stream);
+    }
+
+    if (stream->PollTimer) {
+        ExDeleteTimer(stream->PollTimer, TRUE, TRUE, NULL);
+        stream->PollTimer = NULL;
+    }
+    if (stream->BlobPool) {
+        ExFreePoolWithTag(stream->BlobPool, SB_TAG);
+        stream->BlobPool = NULL;
+    }
+    ExFreePoolWithTag(stream, SB_TAG);
+}
+
+/* ---- Public API: Single-Frame Capture Across All 4 Lenses ---- */
+NTSTATUS DadaSensorBusCaptureSingleFrame(_In_ ULONG lens_id, _In_ const DADA_ISP_CAPTURE_REQ *req,
+                                         _Out_ DADA_ISP_CAPTURE_REPLY *reply) {
+    const DADA_ISP_CAPTURE_REQ in_req = *req;
+    RtlZeroMemory(reply, sizeof(*reply));
+    reply->Size = sizeof(*reply);
+    reply->Abi  = DADA_ISP_ABI_VERSION;
+    reply->FirstNonZeroOff = MAXULONG;
+
+    const DADA_LENS_DESC *lens = DadaSensorGetLensDesc(lens_id);
+    if (!lens) {
+        reply->NtStatus = STATUS_INVALID_PARAMETER;
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    const BOOLEAN rx_only = ((in_req.Flags & 1u) != 0u);
+    const ULONG timeout_ms = (in_req.TimeoutMs >= 100u && in_req.TimeoutMs <= 10000u) ? in_req.TimeoutMs : 1000u;
+
+    BOOLEAN icp_bus_held = FALSE;
+    NTSTATUS status = STATUS_SUCCESS;
+    if (!rx_only) {
+        status = DadaIspIcpBusAcquire();
+        if (!NT_SUCCESS(status)) {
+            reply->NtStatus = status;
+            return status;
+        }
+        icp_bus_held = TRUE;
+    }
+
+    DADA_SENSOR_STREAM *stream = NULL;
+    DADA_SENSOR_STREAM_CFG cfg;
+    RtlZeroMemory(&cfg, sizeof(cfg));
+    cfg.Flags        = in_req.Flags;
+    cfg.SettleCount  = in_req.SettleCount;
+    cfg.DataRateMbps = in_req.DataRateMbps;
+    cfg.SlotCount    = 1u;
+
+    reply->Step = 1u;
+    SB_QUP_DIAG qup_diag = {0};
+    BOOLEAN qup_gpi_mode = FALSE;
+    SB_START_TNP_DIAG tnp_diag = {0};
+    status = SbSensorStreamStartInternal(&stream, lens_id, 0u, 0u, 0u, &cfg, &qup_diag, &qup_gpi_mode, &tnp_diag);
+    if (!NT_SUCCESS(status) || !stream) {
+        if (tnp_diag.TnpChecked && tnp_diag.TnpWord != 0x535Au) {
+            reply->Step           = 4u;
+            reply->SensorChipId   = lens->expected_chip_id;
+            reply->RegsWritten    = tnp_diag.RegsWritten;
+            reply->MeasuredSize   = ((ULONG)tnp_diag.Pll0306Word << 16) | (ULONG)tnp_diag.TnpIndirectWord;
+            reply->TfeTopSplitter = (tnp_diag.MclkTlmm << 16) | (ULONG)tnp_diag.TnpWord;
+        } else if (qup_diag.Valid && (lens->bus_type == DADA_BUS_QUP2_SE0 || lens->bus_type == DADA_BUS_QUP2_SE1)) {
+            reply->CsidVersion    = qup_diag.FwRev;
+            reply->CsidIrq        = (qup_diag.LastIrq != 0u) ? qup_diag.LastIrq : SbPackGpiIrqWord(&qup_diag);
+            reply->CsidRxIrq      = SbPackQupDiagWord(&qup_diag, qup_gpi_mode);
+            reply->CsidRdi0Irq    = qup_diag.Errl;
+            reply->CsidRdi1Irq    = ((qup_diag.ClkSel & 0xFFFFu) << 16) | (qup_diag.SerMClkCfg & 0xFFFFu);
+            reply->CsidRdi0Status = ((qup_diag.CgcCtrl & 0xFFFFu) << 16) | (qup_diag.DmaGeneralCfg & 0xFFFFu);
+        }
+        if (icp_bus_held) DadaIspIcpBusRelease();
+        reply->NtStatus = status;
+        return status;
+    }
+
+    reply->Width         = stream->Parsed.mode.width;
+    reply->Height        = stream->Parsed.mode.height;
+    reply->Stride        = stream->Parsed.mode.stride;
+    reply->FrameBytes    = stream->Parsed.mode.frame_bytes;
+    reply->SensorChipId  = lens->expected_chip_id;
+    reply->RegsWritten   = stream->Parsed.init_count + stream->Parsed.mode_count + stream->Parsed.on_count;
+    reply->CsidVersion   = SbRd32(stream->Csid, 0u);
+    reply->TfeVersion    = SbRd32(stream->Tfe, 0u);
+    if (icp_bus_held) {
+        PUCHAR cpas_ro = SbMapMmio(DADA_CPAS_PHYS, DADA_CPAS_SIZE, TRUE);
+        if (cpas_ro) {
+            reply->CpasRtStatus  = SbRd32(cpas_ro, 0xF0u);
+            reply->CpasNrtStatus = SbRd32(cpas_ro, 0xF8u);
+            SbUnmapMmio(&cpas_ro, DADA_CPAS_SIZE);
+        }
+    }
+
+    reply->Step = 8u;
+    DADA_SENSOR_FRAME_INFO finfo = {0};
+    status = DadaSensorStreamPollFrame(stream, timeout_ms, &finfo);
+
+    reply->CsidIrq        = SbRd32(stream->Csid, 0x84u);
+    reply->CsidRxIrq      = SbRd32(stream->Csid, 0xB4u);
+    reply->CsidRdi0Irq    = SbRd32(stream->Csid, 0x114u);
+    reply->CsidRdi1Irq    = SbRd32(stream->Csid, 0x124u);
+    reply->CsidRdi0Status = SbRd32(stream->Csid, 0xE74u);
+    reply->CsidShortPkt   = SbRd32(stream->Csid, 0x418u);
+    reply->CsidLongPkt    = SbRd32(stream->Csid, 0x420u);
+    reply->TfeIrq         = SbRd32(stream->Tfe, 0x88u);
+    reply->TfeBusIrq      = SbRd32(stream->Tfe, 0x828u);
+    reply->TfeWmConsumed  = SbRd32(stream->Tfe, 0x2490u);
+    reply->TfeWmClient    = SbRd32(stream->Tfe, 0x249Cu);
+    reply->TfeTopSplitter = SbRd32(stream->Tfe, 0x1BCu);
+    reply->Packets        = SbRd32(stream->Csid, 0x440u);
+    reply->MeasuredSize   = SbRd32(stream->Csid, 0xE94u);
+    if (reply->Packets == 0u && reply->MeasuredSize == 0u && stream->StreamOn && stream->ActiveSlave7) {
+        /* Diagnostic readback when 0 CSI packets arrived:
+         * MeasuredSize: [31:24]=reg 0x0005 hi (frame cnt), [23:16]=MCLK_CBCR[31:24], [15:0]=reg 0x0100
+         * TfeTopSplitter: [31:16]=TLMM mclk ctl, [15:0]=0x2006:0x0000 (TNP header check for S5K) */
+        UCHAR b0[2] = { 0xEE, 0xEE }, b1[2] = { 0xEE, 0xEE }, b2[2] = { 0xEE, 0xEE };
+        UCHAR b_ind[2] = { 0xEE, 0xEE }, b_6014[2] = { 0xEE, 0xEE }, b_7002[2] = { 0xEE, 0xEE };
+        if (NT_SUCCESS(SbBusLockAcquire(lens->bus_type))) {
+            (VOID)SbRawRead16Locked(lens, &stream->Qup, stream->Ctrl, stream->ActiveSlave7, 0x0005u, b0, 2u, NULL);
+            (VOID)SbRawRead16Locked(lens, &stream->Qup, stream->Ctrl, stream->ActiveSlave7, 0x0100u, b1, 2u, NULL);
+            if (lens->reg_val_width == DADA_REG_VAL_WIDTH_16) {
+                (VOID)SbRawWrite16Locked(lens, &stream->Qup, stream->Ctrl, stream->ActiveSlave7, 0xFCFCu, 0x2006u, 2u);
+                (VOID)SbRawRead16Locked(lens, &stream->Qup, stream->Ctrl, stream->ActiveSlave7, 0x0000u, b2, 2u, NULL);
+                (VOID)SbRawWrite16Locked(lens, &stream->Qup, stream->Ctrl, stream->ActiveSlave7, 0xFCFCu, 0x4000u, 2u);
+                if (lens_id == DADA_LENS_TELE3X) {
+                    (VOID)SbRawRead16Locked(lens, &stream->Qup, stream->Ctrl, stream->ActiveSlave7, 0x6014u, b_6014, 2u, NULL);
+                    (VOID)SbRawRead16Locked(lens, &stream->Qup, stream->Ctrl, stream->ActiveSlave7, 0x7002u, b_7002, 2u, NULL);
+                    if (NT_SUCCESS(SbRawWrite16Locked(lens, &stream->Qup, stream->Ctrl, stream->ActiveSlave7, 0x602Cu, 0x2006u, 2u)) &&
+                        NT_SUCCESS(SbRawWrite16Locked(lens, &stream->Qup, stream->Ctrl, stream->ActiveSlave7, 0x602Eu, 0x0000u, 2u))) {
+                        (VOID)SbRawRead16Locked(lens, &stream->Qup, stream->Ctrl, stream->ActiveSlave7, 0x6F12u, b_ind, 2u, NULL);
+                    }
+                }
+            }
+            SbBusLockRelease(lens->bus_type);
+        }
+        ULONG mclk_cbcr = stream->Mclkcc ? SbRd32(stream->Mclkcc, lens->mclk_cbcr_off) : 0xFF000000u;
+        ULONG mclk_cfg  = stream->Mclkcc ? SbRd32(stream->Mclkcc, lens->mclk_rcg_off + 4u) : 0xFFFFu;
+        ULONG mclk_tlmm = stream->Tlmm ? (SbRd32(stream->Tlmm, lens->mclk_gpio * 0x1000u) & 0xFFFFu) : 0xFFFFu;
+        if (lens_id == DADA_LENS_TELE3X && stream->Tlmm) {
+            if (reply->TfeWmClient == 0u) {
+                ULONG avdd_ctl = lens->has_avdd_gpio ? SbRd32(stream->Tlmm, lens->avdd_gpio * 0x1000u) : 0xFFu;
+                ULONG avdd_io  = lens->has_avdd_gpio ? SbRd32(stream->Tlmm, lens->avdd_gpio * 0x1000u + 4u) : 0xFu;
+                ULONG rst_io   = SbRd32(stream->Tlmm, lens->reset_gpio * 0x1000u + 4u);
+                reply->TfeWmClient = ((avdd_ctl & 0xFFu) << 24) | ((avdd_io & 0xFu) << 20) |
+                                     ((rst_io & 0xFu) << 16) | (ULONG)stream->Bank2002Word;
+            }
+            if (reply->TfeWmConsumed == 0u) {
+                reply->TfeWmConsumed = ((ULONG)stream->TnpIndInit << 16) | (((ULONG)b_ind[0] << 8) | (ULONG)b_ind[1]);
+            }
+            if (reply->Rdi0EvenSectors == 0u) {
+                reply->Rdi0EvenSectors = ((ULONG)stream->TnpVerifyWord << 16) | (((ULONG)b_6014[0] << 8) | (ULONG)b_6014[1]);
+            }
+            if (reply->Rdi1OddSectors == 0u) {
+                reply->Rdi1OddSectors = ((mclk_cfg & 0xFFFFu) << 16) | (((ULONG)b_7002[0] << 8) | (ULONG)b_7002[1]);
+            }
+        }
+        reply->MeasuredSize = ((ULONG)b0[0] << 24) | (((mclk_cbcr >> 24) & 0xFFu) << 16) | ((ULONG)b1[0] << 8) | (ULONG)b1[1];
+        reply->TfeTopSplitter = (mclk_tlmm << 16) | ((ULONG)b2[0] << 8) | (ULONG)b2[1];
+    }
+    reply->PairedMatch    = finfo.PairedMatch;
+
+    if (!rx_only && stream->Slots[0].Va) {
+        const PUCHAR va = stream->Slots[0].Va;
+        const ULONGLONG dma_pa = (ULONGLONG)stream->Slots[0].Pa.QuadPart;
+        const ULONG frame_bytes = stream->Parsed.mode.frame_bytes;
+        reply->FramePhys = dma_pa;
+        reply->FirstWord0 = *(const ULONG *)(va + 0u);
+        reply->FirstWord1 = *(const ULONG *)(va + 4u);
+
+        ULONG nz = 0u, even_nz = 0u, odd_nz = 0u;
+        ULONG first_nz = MAXULONG, last_nz = 0u;
+        for (ULONG i = 0; i < frame_bytes; i += 4u) {
+            if (*(const ULONG *)(va + i) != 0u) {
+                nz += 4u;
+                if (((dma_pa + (ULONGLONG)i) & 0x100ULL) == 0ULL) even_nz += 4u;
+                else odd_nz += 4u;
+                if (first_nz == MAXULONG) first_nz = i;
+                last_nz = i + 4u;
+            }
+        }
+        reply->NonZeroBytes    = nz;
+        reply->Even256NonZero  = even_nz;
+        reply->Odd256NonZero   = odd_nz;
+        reply->FirstNonZeroOff = first_nz;
+        reply->LastNonZeroOff  = last_nz;
+
+        if (nz > 0u) {
+            if (NT_SUCCESS(SbWriteKernelFile(L"\\??\\C:\\ProgramData\\Dada\\Isp\\capture_raw10.bin", va, frame_bytes))) {
+                reply->FrameSavedOk = 1u;
+            }
+        }
+        if (NT_SUCCESS(status)) reply->Step = 9u;
+    }
+
+    DadaSensorStreamStop(stream);
+    if (icp_bus_held) {
+        DadaIspIcpBusRelease();
+    }
+    reply->NtStatus = status;
+    return status;
+}
+
+/* ---- Public API: Serialized Runtime Register Access (3A Exposure/Gain/AWB) ---- */
+NTSTATUS DadaSensorBusWriteReg(_In_opt_ DADA_SENSOR_STREAM *stream, _In_ ULONG lens_id,
+                               _In_ USHORT reg_addr, _In_ USHORT value, _In_ UCHAR val_bytes) {
+    const DADA_LENS_DESC *lens = DadaSensorGetLensDesc(lens_id);
+    if (!lens) return STATUS_INVALID_PARAMETER;
+    if (!stream || stream->HardwareStopped || stream->LensId != lens_id || !stream->Ctrl || !stream->ActiveSlave7) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    NTSTATUS st = SbBusLockAcquire(lens->bus_type);
+    if (!NT_SUCCESS(st)) return st;
+    st = SbRawWrite16Locked(lens, &stream->Qup, stream->Ctrl, stream->ActiveSlave7,
+                            reg_addr, value, val_bytes ? val_bytes : lens->reg_val_width);
+    SbBusLockRelease(lens->bus_type);
+    return st;
+}
+
+NTSTATUS DadaSensorBusReadReg(_In_opt_ DADA_SENSOR_STREAM *stream, _In_ ULONG lens_id,
+                              _In_ USHORT reg_addr, _Out_writes_bytes_(len) PUCHAR buf, _In_ ULONG len) {
+    const DADA_LENS_DESC *lens = DadaSensorGetLensDesc(lens_id);
+    if (!lens || !buf || len == 0u) return STATUS_INVALID_PARAMETER;
+    if (!stream || stream->HardwareStopped || stream->LensId != lens_id || !stream->Ctrl || !stream->ActiveSlave7) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    NTSTATUS st = SbBusLockAcquire(lens->bus_type);
+    if (!NT_SUCCESS(st)) return st;
+    st = SbRawRead16Locked(lens, &stream->Qup, stream->Ctrl, stream->ActiveSlave7, reg_addr, buf, len, NULL);
+    SbBusLockRelease(lens->bus_type);
+    return st;
+}
+
+NTSTATUS DadaSensorBusApplyExposureGain(_In_opt_ DADA_SENSOR_STREAM *stream, _In_ ULONG lens_id,
+                                        _In_ ULONG exposure_lines, _In_ ULONG gain_q8) {
+    const DADA_LENS_DESC *lens = DadaSensorGetLensDesc(lens_id);
+    if (!lens) return STATUS_INVALID_PARAMETER;
+    if (!stream || stream->HardwareStopped || stream->LensId != lens_id || !stream->Ctrl || !stream->ActiveSlave7) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if (exposure_lines < 1u) exposure_lines = 1u;
+    if (exposure_lines > 0xFFFFu) exposure_lines = 0xFFFFu;
+    if (gain_q8 < 0x100u) gain_q8 = 0x100u; /* min 1.0x */
+
+    NTSTATUS st = SbBusLockAcquire(lens->bus_type);
+    if (!NT_SUCCESS(st)) return st;
+
+    if (lens->reg_val_width == DADA_REG_VAL_WIDTH_16) {
+        /* Samsung S5KJN5 (0x0226/0x0206) / S5KJN1 (0x0202/0x0204): CIT (lines), analogue gain (1x = 32 = gain_q8>>3) */
+        const USHORT exp_reg  = lens->exp_reg  ? lens->exp_reg  : 0x0202u;
+        const USHORT gain_reg = lens->gain_reg ? lens->gain_reg : 0x0204u;
+        USHORT sam_gain = (USHORT)(gain_q8 >> 3);
+        if (sam_gain < 32u) sam_gain = 32u;
+        st = SbRawWrite16Locked(lens, &stream->Qup, stream->Ctrl, stream->ActiveSlave7,
+                                exp_reg, (USHORT)exposure_lines, 2u);
+        if (NT_SUCCESS(st)) {
+            st = SbRawWrite16Locked(lens, &stream->Qup, stream->Ctrl, stream->ActiveSlave7,
+                                    gain_reg, sam_gain, 2u);
+        }
+    } else {
+        /* OmniVision OVX9100 / OV32B40: honor DADA_LENS_DESC overrides if set, else 0x3501/0x3502 exp & 0x3508/0x3509 gain (1x = 0x100) */
+        const USHORT exp_base = (lens->exp_reg != 0u && lens->exp_reg != 0x0202u)
+            ? ((lens->exp_reg == 0x3500u) ? 0x3501u : lens->exp_reg)
+            : 0x3501u;
+        const USHORT gain_base = (lens->gain_reg != 0u && lens->gain_reg != 0x0204u)
+            ? lens->gain_reg
+            : 0x3508u;
+        USHORT ov_gain = (USHORT)(gain_q8 > 0x1FFFu ? 0x1FFFu : gain_q8);
+        st = SbRawWrite16Locked(lens, &stream->Qup, stream->Ctrl, stream->ActiveSlave7,
+                                exp_base, (USHORT)((exposure_lines >> 8) & 0xFFu), 1u);
+        if (NT_SUCCESS(st)) {
+            st = SbRawWrite16Locked(lens, &stream->Qup, stream->Ctrl, stream->ActiveSlave7,
+                                    (USHORT)(exp_base + 1u), (USHORT)(exposure_lines & 0xFFu), 1u);
+        }
+        if (NT_SUCCESS(st)) {
+            st = SbRawWrite16Locked(lens, &stream->Qup, stream->Ctrl, stream->ActiveSlave7,
+                                    gain_base, (USHORT)((ov_gain >> 8) & 0xFFu), 1u);
+        }
+        if (NT_SUCCESS(st)) {
+            st = SbRawWrite16Locked(lens, &stream->Qup, stream->Ctrl, stream->ActiveSlave7,
+                                    (USHORT)(gain_base + 1u), (USHORT)(ov_gain & 0xFFu), 1u);
+        }
+    }
+
+    SbBusLockRelease(lens->bus_type);
+    return st;
+}

@@ -10,7 +10,8 @@ DRIVER_INITIALIZE FxDriverEntry;
 void __security_init_cookie(void);
 
 typedef struct {
-    ULONG Active;
+    ULONG    Active;
+    WDFQUEUE DefaultQueue;
 } ISP_DEVICE_CONTEXT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(ISP_DEVICE_CONTEXT, IspContext);
 
@@ -34,9 +35,14 @@ static VOID IspIoControl(WDFQUEUE queue, WDFREQUEST request, size_t out_len, siz
         DADA_ISP_CORE_REQ *req = NULL;
         DADA_ISP_BOOT_REPLY *rep = NULL;
         ULONG mask = DADA_ISP_CORE_BOTH;
-        if (in_len >= sizeof(*req) &&
-            NT_SUCCESS(WdfRequestRetrieveInputBuffer(request, sizeof(*req), (PVOID *)&req, NULL))) {
-            if (req->Size == sizeof(*req) && req->Abi == DADA_ISP_ABI_VERSION) mask = req->CoreMask;
+        if (in_len > 0) {
+            status = WdfRequestRetrieveInputBuffer(request, sizeof(*req), (PVOID *)&req, NULL);
+            if (!NT_SUCCESS(status)) break;
+            if (in_len != sizeof(*req) || req->Size != sizeof(*req) || req->Abi != DADA_ISP_ABI_VERSION) {
+                status = STATUS_INVALID_PARAMETER;
+                break;
+            }
+            mask = req->CoreMask;
         }
         status = WdfRequestRetrieveOutputBuffer(request, sizeof(*rep), (PVOID *)&rep, NULL);
         if (NT_SUCCESS(status)) {
@@ -68,9 +74,14 @@ static VOID IspIoControl(WDFQUEUE queue, WDFREQUEST request, size_t out_len, siz
         DADA_ISP_CORE_REQ *req = NULL;
         DADA_ISP_BOOT_REPLY *rep = NULL;
         ULONG mask = DADA_ISP_CORE_BOTH;
-        if (in_len >= sizeof(*req) &&
-            NT_SUCCESS(WdfRequestRetrieveInputBuffer(request, sizeof(*req), (PVOID *)&req, NULL))) {
-            if (req->Size == sizeof(*req) && req->Abi == DADA_ISP_ABI_VERSION) mask = req->CoreMask;
+        if (in_len > 0) {
+            status = WdfRequestRetrieveInputBuffer(request, sizeof(*req), (PVOID *)&req, NULL);
+            if (!NT_SUCCESS(status)) break;
+            if (in_len != sizeof(*req) || req->Size != sizeof(*req) || req->Abi != DADA_ISP_ABI_VERSION) {
+                status = STATUS_INVALID_PARAMETER;
+                break;
+            }
+            mask = req->CoreMask;
         }
         status = WdfRequestRetrieveOutputBuffer(request, sizeof(*rep), (PVOID *)&rep, NULL);
         if (NT_SUCCESS(status)) {
@@ -134,6 +145,172 @@ static VOID IspIoControl(WDFQUEUE queue, WDFREQUEST request, size_t out_len, siz
         }
         break;
     }
+    case DADA_ISP_OFE_CONFIG_IOCTL: {
+        DADA_ISP_OFE_CONFIG_REQ *req = NULL;
+        DADA_ISP_OFE_CONFIG_REPLY *rep = NULL;
+        status = WdfRequestRetrieveInputBuffer(request, sizeof(*req), (PVOID *)&req, NULL);
+        if (NT_SUCCESS(status)) {
+            if (in_len != sizeof(*req) || req->Size != sizeof(*req) || req->Abi != DADA_ISP_ABI_VERSION) {
+                status = STATUS_INVALID_PARAMETER;
+            } else {
+                status = WdfRequestRetrieveOutputBuffer(request, sizeof(*rep), (PVOID *)&rep, NULL);
+                if (NT_SUCCESS(status)) {
+                    (VOID)DadaIspOfeConfig(req, rep);
+                    info = sizeof(*rep);
+                    status = STATUS_SUCCESS;
+                }
+            }
+        }
+        break;
+    }
+    case DADA_ISP_OFE_FRAME_IOCTL: {
+        DADA_ISP_OFE_FRAME_REQ *req = NULL;
+        DADA_ISP_OFE_FRAME_REPLY *rep = NULL;
+        status = WdfRequestRetrieveInputBuffer(request, sizeof(*req), (PVOID *)&req, NULL);
+        if (NT_SUCCESS(status)) {
+            if (in_len != sizeof(*req) || req->Size != sizeof(*req) || req->Abi != DADA_ISP_ABI_VERSION) {
+                status = STATUS_INVALID_PARAMETER;
+            } else {
+                status = WdfRequestRetrieveOutputBuffer(request, sizeof(*rep), (PVOID *)&rep, NULL);
+                if (NT_SUCCESS(status)) {
+                    (VOID)DadaIspOfeFrame(req, rep);
+                    info = sizeof(*rep);
+                    status = STATUS_SUCCESS;
+                }
+            }
+        }
+        break;
+    }
+    case DADA_ISP_IPE_FRAME_IOCTL: {
+        DADA_ISP_IPE_FRAME_REQ *req = NULL;
+        DADA_ISP_IPE_FRAME_REPLY *rep = NULL;
+        status = WdfRequestRetrieveInputBuffer(request, sizeof(*req), (PVOID *)&req, NULL);
+        if (NT_SUCCESS(status)) {
+            if (in_len != sizeof(*req) || req->Size != sizeof(*req) || req->Abi != DADA_ISP_ABI_VERSION) {
+                status = STATUS_INVALID_PARAMETER;
+            } else {
+                status = WdfRequestRetrieveOutputBuffer(request, sizeof(*rep), (PVOID *)&rep, NULL);
+                if (NT_SUCCESS(status)) {
+                    (VOID)DadaIspIpeFrame(req, rep);
+                    info = sizeof(*rep);
+                    status = STATUS_SUCCESS;
+                }
+            }
+        }
+        break;
+    }
+    case DADA_ISP_ACTUATOR_IOCTL: {
+        DADA_ISP_ACTUATOR_REQ *req = NULL;
+        DADA_ISP_ACTUATOR_REPLY *rep = NULL;
+        status = WdfRequestRetrieveInputBuffer(request, sizeof(*req), (PVOID *)&req, NULL);
+        if (NT_SUCCESS(status)) {
+            if (in_len != sizeof(*req) || req->Size != sizeof(*req) || req->Abi != DADA_ISP_ABI_VERSION) {
+                status = STATUS_INVALID_PARAMETER;
+            } else {
+                status = WdfRequestRetrieveOutputBuffer(request, sizeof(*rep), (PVOID *)&rep, NULL);
+                if (NT_SUCCESS(status)) {
+                    (VOID)DadaIspActuator(req, rep);
+                    info = sizeof(*rep);
+                    status = STATUS_SUCCESS;
+                }
+            }
+        }
+        break;
+    }
+    case DADA_ISP_FLASH_IOCTL: {
+        DADA_ISP_FLASH_REQ *req = NULL;
+        DADA_ISP_FLASH_REPLY *rep = NULL;
+        status = WdfRequestRetrieveInputBuffer(request, sizeof(*req), (PVOID *)&req, NULL);
+        if (NT_SUCCESS(status)) {
+            if (in_len != sizeof(*req) || req->Size != sizeof(*req) || req->Abi != DADA_ISP_ABI_VERSION) {
+                status = STATUS_INVALID_PARAMETER;
+            } else {
+                status = WdfRequestRetrieveOutputBuffer(request, sizeof(*rep), (PVOID *)&rep, NULL);
+                if (NT_SUCCESS(status)) {
+                    (VOID)DadaIspFlash(req, rep);
+                    info = sizeof(*rep);
+                    status = STATUS_SUCCESS;
+                }
+            }
+        }
+        break;
+    }
+    case DADA_ISP_STREAM_OPEN_IOCTL: {
+        DADA_ISP_STREAM_OPEN_REQ *req = NULL;
+        DADA_ISP_STREAM_OPEN_REPLY *rep = NULL;
+        status = WdfRequestRetrieveInputBuffer(request, sizeof(*req), (PVOID *)&req, NULL);
+        if (NT_SUCCESS(status)) {
+            if (in_len != sizeof(*req) || req->Size != sizeof(*req) || req->Abi != DADA_ISP_ABI_VERSION) {
+                status = STATUS_INVALID_PARAMETER;
+            } else {
+                status = WdfRequestRetrieveOutputBuffer(request, sizeof(*rep), (PVOID *)&rep, NULL);
+                if (NT_SUCCESS(status)) {
+                    (VOID)DadaIspStreamOpen(WdfRequestGetFileObject(request), req, rep);
+                    info = sizeof(*rep);
+                    status = STATUS_SUCCESS;
+                }
+            }
+        }
+        break;
+    }
+    case DADA_ISP_STREAM_FRAME_IOCTL: {
+        DADA_ISP_STREAM_FRAME_REQ *req = NULL;
+        PVOID out_buf = NULL;
+        size_t out_avail = 0;
+        status = WdfRequestRetrieveInputBuffer(request, sizeof(*req), (PVOID *)&req, NULL);
+        if (NT_SUCCESS(status)) {
+            if (in_len != sizeof(*req) || req->Size != sizeof(*req) || req->Abi != DADA_ISP_ABI_VERSION ||
+                out_len < sizeof(DADA_ISP_STREAM_FRAME_REPLY) || out_len > 0x10000000u) {
+                status = STATUS_INVALID_PARAMETER;
+            } else {
+                status = WdfRequestRetrieveOutputBuffer(request, sizeof(DADA_ISP_STREAM_FRAME_REPLY), &out_buf, &out_avail);
+                if (NT_SUCCESS(status)) {
+                    ULONG written = 0u;
+                    ULONG cap = (out_avail > 0x10000000u) ? 0x10000000u : (ULONG)out_avail;
+                    (VOID)DadaIspStreamFrame(req, out_buf, cap, &written);
+                    info = written ? written : sizeof(DADA_ISP_STREAM_FRAME_REPLY);
+                    status = STATUS_SUCCESS;
+                }
+            }
+        }
+        break;
+    }
+    case DADA_ISP_STREAM_CLOSE_IOCTL: {
+        DADA_ISP_STREAM_CLOSE_REQ *req = NULL;
+        DADA_ISP_STREAM_CLOSE_REPLY *rep = NULL;
+        status = WdfRequestRetrieveInputBuffer(request, sizeof(*req), (PVOID *)&req, NULL);
+        if (NT_SUCCESS(status)) {
+            if (in_len != sizeof(*req) || req->Size != sizeof(*req) || req->Abi != DADA_ISP_ABI_VERSION) {
+                status = STATUS_INVALID_PARAMETER;
+            } else {
+                status = WdfRequestRetrieveOutputBuffer(request, sizeof(*rep), (PVOID *)&rep, NULL);
+                if (NT_SUCCESS(status)) {
+                    (VOID)DadaIspStreamClose(req, rep);
+                    info = sizeof(*rep);
+                    status = STATUS_SUCCESS;
+                }
+            }
+        }
+        break;
+    }
+    case DADA_ISP_3A_CTRL_IOCTL: {
+        DADA_ISP_3A_REQ *req = NULL;
+        DADA_ISP_3A_REPLY *rep = NULL;
+        status = WdfRequestRetrieveInputBuffer(request, sizeof(*req), (PVOID *)&req, NULL);
+        if (NT_SUCCESS(status)) {
+            if (in_len != sizeof(*req) || req->Size != sizeof(*req) || req->Abi != DADA_ISP_ABI_VERSION) {
+                status = STATUS_INVALID_PARAMETER;
+            } else {
+                status = WdfRequestRetrieveOutputBuffer(request, sizeof(*rep), (PVOID *)&rep, NULL);
+                if (NT_SUCCESS(status)) {
+                    (VOID)DadaIsp3aCtrl(req, rep);
+                    info = sizeof(*rep);
+                    status = STATUS_SUCCESS;
+                }
+            }
+        }
+        break;
+    }
     default:
         status = STATUS_INVALID_DEVICE_REQUEST;
         break;
@@ -144,15 +321,27 @@ static VOID IspIoControl(WDFQUEUE queue, WDFREQUEST request, size_t out_len, siz
 
 static NTSTATUS IspD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
     UNREFERENCED_PARAMETER(previous);
-    IspContext(device)->Active = 1u;
+    ISP_DEVICE_CONTEXT *ctx = IspContext(device);
+    ctx->Active = 1u;
+    if (ctx->DefaultQueue != NULL) {
+        WdfIoQueueStart(ctx->DefaultQueue);
+    }
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS IspD0Exit(WDFDEVICE device, WDF_POWER_DEVICE_STATE target) {
     UNREFERENCED_PARAMETER(target);
-    IspContext(device)->Active = 0u;
-    DadaIspCleanupAll();
+    ISP_DEVICE_CONTEXT *ctx = IspContext(device);
+    ctx->Active = 0u;
+    if (ctx->DefaultQueue != NULL) {
+        WdfIoQueueStopSynchronously(ctx->DefaultQueue);
+    }
+    DadaIspPowerDown();
     return STATUS_SUCCESS;
+}
+
+static VOID IspFileClose(WDFFILEOBJECT file_obj) {
+    DadaIspOnFileClose(file_obj);
 }
 
 static VOID IspCleanup(WDFOBJECT object) {
@@ -168,6 +357,10 @@ static NTSTATUS IspDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init) {
     DECLARE_CONST_UNICODE_STRING(sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
 
     WdfDeviceInitSetIoType(init, WdfDeviceIoBuffered);
+    WDF_FILEOBJECT_CONFIG fcfg;
+    WDF_FILEOBJECT_CONFIG_INIT(&fcfg, WDF_NO_EVENT_CALLBACK, IspFileClose, WDF_NO_EVENT_CALLBACK);
+    WdfDeviceInitSetFileObjectConfig(init, &fcfg, WDF_NO_OBJECT_ATTRIBUTES);
+
     NTSTATUS st = WdfDeviceInitAssignName(init, &dev_name);
     if (!NT_SUCCESS(st)) return st;
     st = WdfDeviceInitAssignSDDLString(init, &sddl);
@@ -194,10 +387,15 @@ static NTSTATUS IspDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init) {
     if (!NT_SUCCESS(st)) return st;
 
     WDF_IO_QUEUE_CONFIG qcfg;
-    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qcfg, WdfIoQueueDispatchSequential);
+    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qcfg, WdfIoQueueDispatchParallel);
     qcfg.PowerManaged = WdfFalse;
     qcfg.EvtIoDeviceControl = IspIoControl;
-    return WdfIoQueueCreate(device, &qcfg, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
+    WDFQUEUE queue = NULL;
+    st = WdfIoQueueCreate(device, &qcfg, WDF_NO_OBJECT_ATTRIBUTES, &queue);
+    if (NT_SUCCESS(st)) {
+        IspContext(device)->DefaultQueue = queue;
+    }
+    return st;
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path) {

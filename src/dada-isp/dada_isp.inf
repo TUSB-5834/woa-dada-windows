@@ -1,9 +1,11 @@
+; Xiaomi 15 (dada) Hardware ISP Driver (Dual ICP0/ICP1 + Camera Control)
+; Note: dada has 4 RGB Bayer cameras only; diagnostic L8 stream mode is opt-in only.
 [Version]
 Signature="$WINDOWS NT$"
 Class=Camera
 ClassGuid={ca3e7ab9-b4c3-4ae6-8251-579ef933890f}
 Provider=%Provider%
-DriverVer=12/13/2026,26.12.13.1
+DriverVer=12/16/2026,26.12.16.28
 CatalogFile=dada_isp.cat
 PnpLockdown=1
 

@@ -6,7 +6,8 @@
  *   dada_isp_collector boot-icp [0|1|both]
  *   dada_isp_collector ping [0|1]
  *   dada_isp_collector shutdown [0|1|both]
- *   dada_isp_collector probe-sensor [wide|tele]
+ *   dada_isp_collector probe-sensor [wide|tele|ultra|front]
+ *   dada_isp_collector stream-test [wide|tele|ultra|front] [ofe] [ipe] [isp|hw] [still] [flash] [l8] [ois] [w=N] [h=N] [fps=N] [slots=N] [frames=N]
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -30,6 +31,13 @@ __declspec(dllimport) uint32_t __stdcall GetLastError(void);
 __declspec(dllimport) BOOL     __stdcall DeviceIoControl(HANDLE h, uint32_t code, void *inb, uint32_t inl, void *outb, uint32_t outl, uint32_t *ret, void *ov);
 __declspec(dllimport) const WCHAR *__stdcall GetCommandLineW(void);
 __declspec(dllimport) void     __stdcall ExitProcess(uint32_t code);
+__declspec(dllimport) void    *__stdcall VirtualAlloc(void *addr, size_t size, uint32_t type, uint32_t prot);
+__declspec(dllimport) BOOL     __stdcall VirtualFree(void *addr, size_t size, uint32_t type);
+
+#define MEM_COMMIT           0x00001000u
+#define MEM_RESERVE          0x00002000u
+#define MEM_RELEASE          0x00008000u
+#define PAGE_READWRITE       0x04u
 
 static char gOut[32768];
 static size_t gPos = 0;
@@ -53,6 +61,34 @@ static void PutU32(uint32_t v) {
     while (v && n < sizeof(tmp)) { tmp[n++] = (char)('0' + (v % 10u)); v /= 10u; }
     while (n) { if (gPos + 1u < sizeof(gOut)) gOut[gPos++] = tmp[--n]; }
 }
+static void PutU64(uint64_t v) {
+    char tmp[24];
+    unsigned n = 0;
+    if (!v) { PutStr("0"); return; }
+    while (v && n < sizeof(tmp)) { tmp[n++] = (char)('0' + (unsigned)(v % 10ULL)); v /= 10ULL; }
+    while (n) { if (gPos + 1u < sizeof(gOut)) gOut[gPos++] = tmp[--n]; }
+}
+static void PutFpsX100(uint64_t fps_x100) {
+    uint32_t whole = (uint32_t)(fps_x100 / 100ULL);
+    uint32_t frac  = (uint32_t)(fps_x100 % 100ULL);
+    PutU32(whole);
+    PutStr(".");
+    if (frac < 10u) PutStr("0");
+    PutU32(frac);
+}
+static uint64_t ReadInterruptTime100Ns(void) {
+    const volatile uint32_t *low = (const volatile uint32_t *)(uintptr_t)0x7FFE0008ULL;
+    const volatile int32_t  *hi1 = (const volatile int32_t *)(uintptr_t)0x7FFE000CULL;
+    const volatile int32_t  *hi2 = (const volatile int32_t *)(uintptr_t)0x7FFE0010ULL;
+    int32_t h1, h2;
+    uint32_t lo;
+    do {
+        h1 = *hi1;
+        lo = *low;
+        h2 = *hi2;
+    } while (h1 != h2);
+    return ((uint64_t)(uint32_t)h1 << 32) | (uint64_t)lo;
+}
 static void FlushOut(void) {
     uint32_t w = 0;
     WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), gOut, (uint32_t)gPos, &w, NULL);
@@ -68,6 +104,34 @@ static int WstrContains(const WCHAR *hay, const char *needle) {
     return 0;
 }
 
+static int ParseU32Param(const WCHAR *hay, const char *key, uint32_t *out) {
+    for (size_t i = 0; hay[i]; i++) {
+        size_t j = 0;
+        while (key[j] && hay[i + j] == (WCHAR)(unsigned char)key[j]) j++;
+        if (!key[j] && hay[i + j] == L'=') {
+            uint32_t v = 0;
+            const WCHAR *q = hay + i + j + 1;
+            if (*q < L'0' || *q > L'9') return 0;
+            while (*q >= L'0' && *q <= L'9') {
+                v = v * 10u + (uint32_t)(*q - L'0');
+                q++;
+            }
+            *out = v;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static uint32_t ParseLensId(const WCHAR *cmd) {
+    uint32_t lens = 0u;
+    if (ParseU32Param(cmd, "lens", &lens)) return lens;
+    if (WstrContains(cmd, "tele")) return DADA_ISP_SENSOR_TELE_S5KJN5;
+    if (WstrContains(cmd, "ultra")) return DADA_ISP_SENSOR_ULTRA_S5KJN1;
+    if (WstrContains(cmd, "front")) return DADA_ISP_SENSOR_FRONT_OV32B40;
+    return DADA_ISP_SENSOR_WIDE_OVX9100;
+}
+
 static void PutJsonStr(const UCHAR *s, size_t max_len) {
     for (size_t i = 0; i < max_len && s[i]; i++) {
         char c = (char)s[i];
@@ -77,6 +141,47 @@ static void PutJsonStr(const UCHAR *s, size_t max_len) {
             if (gPos + 1u < sizeof(gOut)) gOut[gPos++] = c;
         }
     }
+}
+
+static void EmitQupDiagJson(uint32_t diag_word, uint32_t gpi_word,
+                            uint32_t errl_full, int has_errl_full,
+                            uint32_t clk_word, int has_clk_word) {
+    uint32_t if_dis    = (diag_word >> 24) & 0xFu;
+    uint32_t gsi_ev    = (diag_word >> 20) & 0xFu;
+    uint32_t dma_mode  = (diag_word >> 19) & 1u;
+    uint32_t dma_if    = (diag_word >> 18) & 1u;
+    uint32_t gpi_mode  = (diag_word >> 17) & 1u;
+    uint32_t smmu_ok   = (diag_word >> 16) & 1u;
+    uint32_t stage     = (diag_word >> 12) & 0xFu;
+    uint32_t errl_val  = has_errl_full ? errl_full : (diag_word & 0xFFFu);
+    uint32_t top_byte  = (gpi_word >> 24) & 0xFFu;
+    int decode_gpi_st  = (gpi_mode != 0u && top_byte != 0x40u && top_byte != 0x50u && top_byte != 0x80u);
+
+    PutStr(",\n  \"qupDiag\": {\n");
+    PutStr("    \"failStage\": "); PutU32(stage);
+    PutStr(",\n    \"ifDisableRo\": \""); PutHex(if_dis, 2);
+    PutStr("\",\n    \"fifoIfDisable\": "); PutU32(if_dis & 1u);
+    PutStr(",\n    \"dmaIfDisable\": "); PutU32((if_dis >> 1) & 1u);
+    PutStr(",\n    \"dmaModeEn\": "); PutU32(dma_mode);
+    PutStr(",\n    \"gsiEventEn\": \""); PutHex(gsi_ev, 2);
+    PutStr("\",\n    \"dmaIfEn\": "); PutU32(dma_if);
+    PutStr(",\n    \"gpiMode\": "); PutU32(gpi_mode);
+    PutStr(",\n    \"smmuOk\": "); PutU32(smmu_ok);
+    if (decode_gpi_st) {
+        PutStr(",\n    \"gpii\": "); PutU32((gpi_word >> 16) & 0xFu);
+        PutStr(",\n    \"ch0St\": "); PutU32((gpi_word >> 28) & 0xFu);
+        PutStr(",\n    \"txDelta\": "); PutU32((gpi_word >> 24) & 0xFu);
+        PutStr(",\n    \"evDelta\": "); PutU32((gpi_word >> 20) & 0xFu);
+        PutStr(",\n    \"dmaIfEnWord\": "); PutU32((gpi_word >> 12) & 0xFu);
+        PutStr(",\n    \"seSt\": \""); PutHex((gpi_word >> 4) & 0xFFu, 2);
+        PutStr("\",\n    \"ios\": \""); PutHex(gpi_word & 0xFu, 1); PutStr("\"");
+    }
+    if (has_clk_word) {
+        PutStr(",\n    \"clkSel\": \""); PutHex((clk_word >> 16) & 0xFFFFu, 4);
+        PutStr("\",\n    \"serMClkCfg\": \""); PutHex(clk_word & 0xFFFFu, 4); PutStr("\"");
+    }
+    PutStr(",\n    \"errl\": \""); PutHex(errl_val, has_errl_full ? 8u : 4u);
+    PutStr("\"\n  }");
 }
 
 static void EmitCoreJson(const char *name, const DADA_ISP_CORE_STATE *c, int comma) {
@@ -95,7 +200,7 @@ static void EmitCoreJson(const char *name, const DADA_ISP_CORE_STATE *c, int com
     PutStr("      \"sharedMemIova\": \""); PutHex(c->SharedMemIova, 8); PutStr("\",\n");
     PutStr("      \"qtblIova\": \""); PutHex(c->QtblOffset, 8); PutStr("\",\n");
     PutStr("      \"pfaultInfo\": \""); PutHex(c->Reserved, 8); PutStr("\",\n");
-    PutStr("      \"carveoutPhys\": \""); PutHex(c->CarveoutPhys, 8); PutStr("\",\n");
+    PutStr("      \"carveoutPhys\": \""); PutHex(c->CarveoutPhys, 16); PutStr("\",\n");
     PutStr("      \"carveoutReservedOk\": "); PutU32(c->CarveoutReservedOk); PutStr(",\n");
     PutStr("      \"loadedSegments\": "); PutU32(c->LoadedSegments); PutStr(",\n");
     PutStr("      \"loadedBytes\": "); PutU32(c->LoadedBytes); PutStr(",\n");
@@ -163,8 +268,7 @@ void mainCRTStartup(void) {
         PutStr("{\n  \"op\": \"shutdown\",\n  \"overallStatus\": \"");
         PutHex((uint32_t)rep.OverallStatus, 8); PutStr("\"\n}\n");
     } else if (WstrContains(cmd, "probe-sensor")) {
-        DADA_ISP_SENSOR_REQ req = { sizeof(req), DADA_ISP_ABI_VERSION, DADA_ISP_SENSOR_WIDE_OVX9100, 0 };
-        if (WstrContains(cmd, "tele")) req.SensorIndex = DADA_ISP_SENSOR_TELE_S5KJN5;
+        DADA_ISP_SENSOR_REQ req = { sizeof(req), DADA_ISP_ABI_VERSION, ParseLensId(cmd), 0 };
         DADA_ISP_SENSOR_REPLY rep = {0};
         if (!DeviceIoControl(h, DADA_ISP_PROBE_SENSOR_IOCTL, &req, sizeof(req), &rep, sizeof(rep), &ret, NULL)) {
             PutStr("{\"error\":\"ioctl_failed\",\"win32\":"); PutU32(GetLastError()); PutStr("}\n");
@@ -178,8 +282,12 @@ void mainCRTStartup(void) {
         PutStr("\",\n  \"slave7\": \""); PutHex(rep.SlaveAddress7Bit, 2);
         PutStr("\",\n  \"idReg\": \""); PutHex(rep.IdRegister, 4);
         PutStr("\",\n  \"expectedChipId\": \""); PutHex(rep.ExpectedChipId, 4);
-        PutStr("\",\n  \"observedChipId\": \""); PutHex(rep.ObservedChipId, 4);
+        PutStr("\",\n  \"observedChipId\": \""); PutHex(rep.ObservedChipId, (rep.ObservedChipId > 0xFFFFu) ? 8u : 4u);
         PutStr("\",\n  \"matched\": "); PutU32(rep.ChipIdMatched);
+        if ((rep.SensorIndex == DADA_ISP_SENSOR_ULTRA_S5KJN1 || rep.SensorIndex == DADA_ISP_SENSOR_FRONT_OV32B40) &&
+            rep.NtStatus != 0 && ((rep.ObservedChipId >> 28) == 0xDu)) {
+            EmitQupDiagJson(rep.ObservedChipId, rep.CciIrq, 0u, 0, 0u, 0);
+        }
         PutStr("\n}\n");
     } else if (WstrContains(cmd, "create-handle")) {
         DADA_ISP_HANDLE_REQ req = {
@@ -188,11 +296,17 @@ void mainCRTStartup(void) {
         };
         if (WstrContains(cmd, " 1")) {
             req.CoreIndex = 1u;
+            req.HandleType = 1u; /* OFE_RT */
             req.UserArg1 = 0x444144414F464531ULL;
         }
-        if (WstrContains(cmd, "nrt")) req.HandleType = 3u;
-        else if (WstrContains(cmd, "srt")) req.HandleType = 4u;
-        else if (WstrContains(cmd, "bps")) req.HandleType = 1u;
+        if (req.CoreIndex == 1u) {
+            if (WstrContains(cmd, "nrt")) req.HandleType = 2u;      /* OFE_NON_RT */
+            else if (WstrContains(cmd, "srt")) req.HandleType = 3u; /* OFE_SEMI_RT */
+        } else {
+            if (WstrContains(cmd, "nrt")) req.HandleType = 3u;      /* IPE_NON_RT */
+            else if (WstrContains(cmd, "srt")) req.HandleType = 4u; /* IPE_SEMI_RT */
+            else if (WstrContains(cmd, "bps")) req.HandleType = 1u; /* BPS_NON_RT */
+        }
         DADA_ISP_HANDLE_REPLY rep = {0};
         if (!DeviceIoControl(h, DADA_ISP_CREATE_HANDLE_IOCTL, &req, sizeof(req), &rep, sizeof(rep), &ret, NULL)) {
             PutStr("{\"error\":\"ioctl_failed\",\"win32\":"); PutU32(GetLastError()); PutStr("}\n");
@@ -211,8 +325,178 @@ void mainCRTStartup(void) {
         PutStr(",\n  \"msgWriteIdx\": "); PutU32(rep.MsgWriteIdx);
         PutStr(",\n  \"msgReadIdx\": "); PutU32(rep.MsgReadIdx);
         PutStr("\n}\n");
+    } else if (WstrContains(cmd, "ofe-config")) {
+        DADA_ISP_OFE_CONFIG_REQ req = {
+            sizeof(req), DADA_ISP_ABI_VERSION,
+            2u,     /* OFE_NON_RT */
+            2560u,  /* Width */
+            1920u,  /* Height */
+            2u,     /* MIPI_10 */
+            20u,    /* LINEAR_NV12 */
+            0u,     /* VIDEO_FULL */
+            0u,     /* Flags */
+            1500u   /* TimeoutMs */
+        };
+        if (WstrContains(cmd, " rt")) req.HandleType = 1u;
+        else if (WstrContains(cmd, " srt")) req.HandleType = 3u;
+        if (WstrContains(cmd, " keep")) req.Flags |= 1u;
+        if (WstrContains(cmd, " disp")) req.OutPort = 1u;
+        for (const WCHAR *p = cmd; *p; p++) {
+            if (p[0] == L'w' && p[1] == L'=') {
+                ULONG v = 0; const WCHAR *q = p + 2;
+                while (*q >= L'0' && *q <= L'9') { v = v * 10u + (ULONG)(*q - L'0'); q++; }
+                if (v) req.Width = v;
+            } else if (p[0] == L'h' && p[1] == L'=') {
+                ULONG v = 0; const WCHAR *q = p + 2;
+                while (*q >= L'0' && *q <= L'9') { v = v * 10u + (ULONG)(*q - L'0'); q++; }
+                if (v) req.Height = v;
+            }
+        }
+        DADA_ISP_OFE_CONFIG_REPLY rep = {0};
+        if (!DeviceIoControl(h, DADA_ISP_OFE_CONFIG_IOCTL, &req, sizeof(req), &rep, sizeof(rep), &ret, NULL)) {
+            PutStr("{\"error\":\"ioctl_failed\",\"win32\":"); PutU32(GetLastError()); PutStr("}\n");
+            FlushOut(); CloseHandle(h); ExitProcess(2u);
+        }
+        PutStr("{\n  \"op\": \"ofe-config\",\n  \"step\": "); PutU32(rep.Step);
+        PutStr(",\n  \"ntStatus\": \""); PutHex((uint32_t)rep.NtStatus, 8);
+        PutStr("\",\n  \"initDoneError\": \""); PutHex(rep.InitDoneError, 8);
+        PutStr("\",\n  \"handle\": \""); PutHex(rep.Handle, 8);
+        PutStr("\",\n  \"handleErrType\": \""); PutHex(rep.HandleErrType, 8);
+        PutStr("\",\n  \"configAckType\": \""); PutHex(rep.ConfigAckType, 8);
+        PutStr("\",\n  \"configErrType\": \""); PutHex(rep.ConfigErrType, 8);
+        PutStr("\",\n  \"configRc\": \""); PutHex(rep.ConfigRc, 8);
+        PutStr("\",\n  \"destroyAckType\": \""); PutHex(rep.DestroyAckType, 8);
+        PutStr("\",\n  \"destroyErrType\": \""); PutHex(rep.DestroyErrType, 8);
+        PutStr("\",\n  \"destroyStatus\": \""); PutHex(rep.DestroyStatus, 8);
+        PutStr("\",\n  \"configIova\": \""); PutHex(rep.ConfigIova, 8);
+        PutStr("\",\n  \"cmdWriteIdx\": "); PutU32(rep.CmdWriteIdx);
+        PutStr(",\n  \"cmdReadIdx\": "); PutU32(rep.CmdReadIdx);
+        PutStr(",\n  \"msgWriteIdx\": "); PutU32(rep.MsgWriteIdx);
+        PutStr(",\n  \"msgReadIdx\": "); PutU32(rep.MsgReadIdx);
+        PutStr(",\n  \"debugLog\": \""); PutJsonStr(rep.DebugLog, sizeof(rep.DebugLog));
+        PutStr("\"\n}\n");
+    } else if (WstrContains(cmd, "ofe-frame")) {
+        DADA_ISP_OFE_FRAME_REQ req = {
+            sizeof(req), DADA_ISP_ABI_VERSION,
+            2560u, 1920u, 0u, 1500u, 1u, 0u
+        };
+        if (WstrContains(cmd, " disp")) req.OutPort = 1u;
+        if (WstrContains(cmd, " cfgonly")) req.Flags |= DADA_ISP_OFE_FLAG_CFG_ONLY;
+        if (WstrContains(cmd, " dryrun")) req.Flags |= DADA_ISP_OFE_FLAG_DRYRUN;
+        if (WstrContains(cmd, " pa8")) req.Flags |= DADA_ISP_OFE_FLAG_PA8_CROSS;
+        if (WstrContains(cmd, " nofe")) req.Flags |= 0x10u;
+        if (WstrContains(cmd, " nowe")) req.Flags |= 0x20u;
+        req.Flags |= (ParseLensId(cmd) & 0xFu) << 24;
+        for (const WCHAR *p = cmd; *p; p++) {
+            if (p[0] == L'w' && p[1] == L'=') {
+                ULONG v = 0; const WCHAR *q = p + 2;
+                while (*q >= L'0' && *q <= L'9') { v = v * 10u + (ULONG)(*q - L'0'); q++; }
+                if (v) req.Width = v;
+            } else if (p[0] == L'h' && p[1] == L'=') {
+                ULONG v = 0; const WCHAR *q = p + 2;
+                while (*q >= L'0' && *q <= L'9') { v = v * 10u + (ULONG)(*q - L'0'); q++; }
+                if (v) req.Height = v;
+            } else if (p[0] == L't' && p[1] == L'i' && p[2] == L'm' && p[3] == L'e' && p[4] == L'o' && p[5] == L'u' && p[6] == L't' && p[7] == L'=') {
+                ULONG v = 0; const WCHAR *q = p + 8;
+                while (*q >= L'0' && *q <= L'9') { v = v * 10u + (ULONG)(*q - L'0'); q++; }
+                if (v) req.TimeoutMs = v;
+            }
+        }
+        DADA_ISP_OFE_FRAME_REPLY rep = {0};
+        if (!DeviceIoControl(h, DADA_ISP_OFE_FRAME_IOCTL, &req, sizeof(req), &rep, sizeof(rep), &ret, NULL)) {
+            PutStr("{\"error\":\"ioctl_failed\",\"win32\":"); PutU32(GetLastError()); PutStr("}\n");
+            FlushOut(); CloseHandle(h); ExitProcess(2u);
+        }
+        PutStr("{\n  \"op\": \"ofe-frame\",\n  \"step\": "); PutU32(rep.Step);
+        PutStr(",\n  \"ntStatus\": \""); PutHex((uint32_t)rep.NtStatus, 8);
+        PutStr("\",\n  \"handle\": \""); PutHex(rep.Handle, 8);
+        PutStr("\",\n  \"configErrType\": \""); PutHex(rep.ConfigErrType, 8);
+        PutStr("\",\n  \"configRc\": \""); PutHex(rep.ConfigRc, 8);
+        PutStr("\",\n  \"frameAckType\": \""); PutHex(rep.FrameAckType, 8);
+        PutStr("\",\n  \"frameErrType\": \""); PutHex(rep.FrameErrType, 8);
+        PutStr("\",\n  \"frameResult\": \""); PutHex(rep.FrameResult, 8);
+        PutStr("\",\n  \"destroyAckType\": \""); PutHex(rep.DestroyAckType, 8);
+        PutStr("\",\n  \"destroyErrType\": \""); PutHex(rep.DestroyErrType, 8);
+        PutStr("\",\n  \"rawLoadedOk\": "); PutU32(rep.RawLoadedOk);
+        PutStr(",\n  \"nonZeroY\": "); PutU32(rep.NonZeroY);
+        PutStr(",\n  \"nonZeroUV\": "); PutU32(rep.NonZeroUV);
+        PutStr(",\n  \"nv12SavedOk\": "); PutU32(rep.Nv12SavedOk);
+        PutStr(",\n  \"logSavedOk\": "); PutU32(rep.LogSavedOk);
+        PutStr(",\n  \"dbgBytesTotal\": "); PutU32(rep.DbgBytesTotal);
+        PutStr(",\n  \"rawPhys\": \""); PutHex(rep.RawPhys, 16);
+        PutStr("\",\n  \"nv12Phys\": \""); PutHex(rep.Nv12Phys, 16);
+        PutStr("\",\n  \"debugLog\": \""); PutJsonStr(rep.DebugLog, sizeof(rep.DebugLog));
+        PutStr("\"\n}\n");
+    } else if (WstrContains(cmd, "ipe-frame") || WstrContains(cmd, "isp-chain")) {
+        const ULONG is_chain = WstrContains(cmd, "isp-chain") ? DADA_ISP_IPE_FLAG_CHAIN_OFE : 0u;
+        DADA_ISP_IPE_FRAME_REQ req = {
+            sizeof(req), DADA_ISP_ABI_VERSION,
+            2560u, 1920u, 0u, 3000u,
+            is_chain | DADA_ISP_IPE_FLAG_SYNTHETIC, 0u
+        };
+        if (WstrContains(cmd, " video")) req.OutPort = 1u;
+        if (WstrContains(cmd, " pa8")) req.Flags |= DADA_ISP_IPE_FLAG_PA8_CROSS;
+        if (WstrContains(cmd, " cfgonly")) req.Flags |= DADA_ISP_IPE_FLAG_CFG_ONLY;
+        if (WstrContains(cmd, " refds")) req.Flags |= 0x0040u;
+        if (WstrContains(cmd, " inds")) req.Flags |= 0x0020u;
+        if (WstrContains(cmd, " inref")) req.Flags |= 0x0010u;
+        if (WstrContains(cmd, " mux0")) req.Flags |= 0x0080u;
+        {
+            uint32_t topo = 0u, dsfmt = 0u;
+            if (ParseU32Param(cmd, "topo", &topo)) req.Flags |= (topo & 0xFFu) << 8;
+            if (ParseU32Param(cmd, "dsfmt", &dsfmt)) req.Flags |= (dsfmt & 0x3Fu) << 16;
+        }
+        req.Flags |= (ParseLensId(cmd) & 0xFu) << 24;
+        for (const WCHAR *p = cmd; *p; p++) {
+            if (p[0] == L'w' && p[1] == L'=') {
+                ULONG v = 0; const WCHAR *q = p + 2;
+                while (*q >= L'0' && *q <= L'9') { v = v * 10u + (ULONG)(*q - L'0'); q++; }
+                if (v) req.Width = v;
+            } else if (p[0] == L'h' && p[1] == L'=') {
+                ULONG v = 0; const WCHAR *q = p + 2;
+                while (*q >= L'0' && *q <= L'9') { v = v * 10u + (ULONG)(*q - L'0'); q++; }
+                if (v) req.Height = v;
+            } else if (p[0] == L'm' && p[1] == L'u' && p[2] == L'x' && p[3] == L'=') {
+                ULONG v = 0; const WCHAR *q = p + 4;
+                while (*q >= L'0' && *q <= L'9') { v = v * 10u + (ULONG)(*q - L'0'); q++; }
+                req.MuxMode = v;
+            } else if (p[0] == L't' && p[1] == L'i' && p[2] == L'm' && p[3] == L'e' && p[4] == L'o' && p[5] == L'u' && p[6] == L't' && p[7] == L'=') {
+                ULONG v = 0; const WCHAR *q = p + 8;
+                while (*q >= L'0' && *q <= L'9') { v = v * 10u + (ULONG)(*q - L'0'); q++; }
+                if (v) req.TimeoutMs = v;
+            }
+        }
+        DADA_ISP_IPE_FRAME_REPLY rep = {0};
+        if (!DeviceIoControl(h, DADA_ISP_IPE_FRAME_IOCTL, &req, sizeof(req), &rep, sizeof(rep), &ret, NULL)) {
+            PutStr("{\"error\":\"ioctl_failed\",\"win32\":"); PutU32(GetLastError()); PutStr("}\n");
+            FlushOut(); CloseHandle(h); ExitProcess(2u);
+        }
+        PutStr("{\n  \"op\": \""); PutStr(is_chain ? "isp-chain" : "ipe-frame");
+        PutStr("\",\n  \"step\": "); PutU32(rep.Step);
+        PutStr(",\n  \"ntStatus\": \""); PutHex((uint32_t)rep.NtStatus, 8);
+        PutStr("\",\n  \"ofeHandle\": \""); PutHex(rep.OfeHandle, 8);
+        PutStr("\",\n  \"ipeHandle\": \""); PutHex(rep.IpeHandle, 8);
+        PutStr("\",\n  \"configErrType\": \""); PutHex(rep.ConfigErrType, 8);
+        PutStr("\",\n  \"configRc\": \""); PutHex(rep.ConfigRc, 8);
+        PutStr("\",\n  \"frameAckType\": \""); PutHex(rep.FrameAckType, 8);
+        PutStr("\",\n  \"frameErrType\": \""); PutHex(rep.FrameErrType, 8);
+        PutStr("\",\n  \"frameResult\": \""); PutHex(rep.FrameResult, 8);
+        PutStr("\",\n  \"destroyAckType\": \""); PutHex(rep.DestroyAckType, 8);
+        PutStr("\",\n  \"destroyErrType\": \""); PutHex(rep.DestroyErrType, 8);
+        PutStr("\",\n  \"ofeNonZeroY\": "); PutU32(rep.OfeNonZeroY);
+        PutStr(",\n  \"ofeNonZeroUV\": "); PutU32(rep.OfeNonZeroUV);
+        PutStr(",\n  \"nonZeroY\": "); PutU32(rep.NonZeroY);
+        PutStr(",\n  \"nonZeroUV\": "); PutU32(rep.NonZeroUV);
+        PutStr(",\n  \"nv12SavedOk\": "); PutU32(rep.Nv12SavedOk);
+        PutStr(",\n  \"logSavedOk\": "); PutU32(rep.LogSavedOk);
+        PutStr(",\n  \"dbgBytesTotal\": "); PutU32(rep.DbgBytesTotal);
+        PutStr(",\n  \"inPhys\": \""); PutHex(rep.InPhys, 16);
+        PutStr("\",\n  \"outPhys\": \""); PutHex(rep.OutPhys, 16);
+        PutStr("\",\n  \"debugLog\": \""); PutJsonStr(rep.DebugLog, sizeof(rep.DebugLog));
+        PutStr("\"\n}\n");
     } else if (WstrContains(cmd, "capture-raw")) {
-        DADA_ISP_CAPTURE_REQ req = { sizeof(req), DADA_ISP_ABI_VERSION, 0u, 0u, 1200u, 0u };
+        const uint32_t lens_id = ParseLensId(cmd);
+        DADA_ISP_CAPTURE_REQ req = { sizeof(req), DADA_ISP_ABI_VERSION, (lens_id & 0xFu) << 24, 0u, 1200u, 0u };
         if (WstrContains(cmd, " rx")) req.Flags |= 1u;
         /* Parse optional rate=<dec>, settle=<dec>, dt=<dec>, vc=<dec>, timeout=<dec> */
         for (const wchar_t *p = cmd; *p; p++) {
@@ -243,7 +527,8 @@ void mainCRTStartup(void) {
             PutStr("{\"error\":\"ioctl_failed\",\"win32\":"); PutU32(GetLastError()); PutStr("}\n");
             FlushOut(); CloseHandle(h); ExitProcess(2u);
         }
-        PutStr("{\n  \"op\": \"capture-raw\",\n  \"step\": "); PutU32(rep.Step);
+        PutStr("{\n  \"op\": \"capture-raw\",\n  \"lensId\": "); PutU32(lens_id);
+        PutStr(",\n  \"step\": "); PutU32(rep.Step);
         PutStr(",\n  \"ntStatus\": \""); PutHex((uint32_t)rep.NtStatus, 8);
         PutStr("\",\n  \"width\": "); PutU32(rep.Width);
         PutStr(",\n  \"height\": "); PutU32(rep.Height);
@@ -281,8 +566,221 @@ void mainCRTStartup(void) {
         PutStr("\",\n  \"firstWord0\": \""); PutHex(rep.FirstWord0, 8);
         PutStr("\",\n  \"firstWord1\": \""); PutHex(rep.FirstWord1, 8);
         PutStr("\",\n  \"frameSavedOk\": "); PutU32(rep.FrameSavedOk);
-        PutStr(",\n  \"framePhys\": \""); PutHex(rep.FramePhys, 16);
+        PutStr(",\n  \"framePhys\": \""); PutHex(rep.FramePhys, 16); PutStr("\"");
+        if ((lens_id == DADA_ISP_SENSOR_ULTRA_S5KJN1 || lens_id == DADA_ISP_SENSOR_FRONT_OV32B40) &&
+            rep.NtStatus != 0 && rep.Step == 1u && ((rep.CsidRxIrq >> 28) == 0xDu)) {
+            EmitQupDiagJson(rep.CsidRxIrq, rep.CsidIrq, rep.CsidRdi0Irq, 1, rep.CsidRdi1Irq, 1);
+        }
+        PutStr("\n}\n");
+    } else if (WstrContains(cmd, "stream-test")) {
+        DADA_ISP_STREAM_OPEN_REQ oreq = { sizeof(oreq), DADA_ISP_ABI_VERSION, ParseLensId(cmd), 0u, 0u, 30u, 0u, 3u, 2000u, 0u };
+        uint32_t frames = 5u;
+        uint32_t hdr_only = WstrContains(cmd, " hdr") ? 1u : 0u;
+        if (WstrContains(cmd, " raw")) oreq.Flags |= DADA_ISP_STREAM_FLAG_RAW_ONLY;
+        if (WstrContains(cmd, " ofe")) oreq.Flags |= DADA_ISP_STREAM_FLAG_USE_OFE;
+        if (WstrContains(cmd, " ipe")) oreq.Flags |= DADA_ISP_STREAM_FLAG_USE_IPE;
+        if (WstrContains(cmd, " isp") || WstrContains(cmd, " hw")) {
+            oreq.Flags |= DADA_ISP_STREAM_FLAG_USE_OFE | DADA_ISP_STREAM_FLAG_USE_IPE;
+        }
+        if (WstrContains(cmd, " no3a")) oreq.Flags |= DADA_ISP_STREAM_FLAG_DISABLE_3A;
+        if (WstrContains(cmd, " ois")) oreq.Flags |= DADA_ISP_STREAM_FLAG_ENABLE_OIS;
+        if (WstrContains(cmd, " synth")) oreq.Flags |= DADA_ISP_STREAM_FLAG_SYNTHETIC;
+        if (WstrContains(cmd, " still")) oreq.Flags |= DADA_ISP_STREAM_FLAG_STILL;
+        if (WstrContains(cmd, " flash")) oreq.Flags |= DADA_ISP_STREAM_FLAG_FLASH_SYNC;
+        if (WstrContains(cmd, " l8")) oreq.Flags |= DADA_ISP_STREAM_FLAG_GRAY_L8;
+        (void)ParseU32Param(cmd, "w", &oreq.Width);
+        (void)ParseU32Param(cmd, "h", &oreq.Height);
+        (void)ParseU32Param(cmd, "fps", &oreq.Fps);
+        (void)ParseU32Param(cmd, "slots", &oreq.SlotCount);
+        (void)ParseU32Param(cmd, "timeout", &oreq.TimeoutMs);
+        (void)ParseU32Param(cmd, "frames", &frames);
+        DADA_ISP_STREAM_OPEN_REPLY orep = {0};
+        if (!DeviceIoControl(h, DADA_ISP_STREAM_OPEN_IOCTL, &oreq, sizeof(oreq), &orep, sizeof(orep), &ret, NULL)) {
+            PutStr("{\"error\":\"stream_open_failed\",\"win32\":"); PutU32(GetLastError()); PutStr("}\n");
+            FlushOut(); CloseHandle(h); ExitProcess(2u);
+        }
+        uint32_t ok_frames = 0u, last_nz = 0u;
+        DADA_ISP_STREAM_FRAME_REPLY last_rep = {0};
+        uint64_t t0_100ns = ReadInterruptTime100Ns();
+        uint64_t t1_100ns = t0_100ns;
+        uint64_t total_bytes64 = (uint64_t)sizeof(DADA_ISP_STREAM_FRAME_REPLY) + (hdr_only ? 0ULL : (uint64_t)orep.OutputFrameBytes);
+        uint32_t buf_bytes = (total_bytes64 <= 0x40000000ULL) ? (uint32_t)total_bytes64 : 0u;
+        uint8_t *fbuf = (buf_bytes >= sizeof(DADA_ISP_STREAM_FRAME_REPLY))
+                            ? (uint8_t *)VirtualAlloc(NULL, buf_bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+                            : NULL;
+        if (orep.NtStatus == 0 && fbuf != NULL) {
+            DADA_ISP_STREAM_FRAME_REQ freq = { sizeof(freq), DADA_ISP_ABI_VERSION, orep.StreamHandle, oreq.TimeoutMs, hdr_only, 0u };
+            t0_100ns = ReadInterruptTime100Ns();
+            for (uint32_t i = 0u; i < frames; i++) {
+                if (DeviceIoControl(h, DADA_ISP_STREAM_FRAME_IOCTL, &freq, sizeof(freq), fbuf, buf_bytes, &ret, NULL)) {
+                    const DADA_ISP_STREAM_FRAME_REPLY *fr = (const DADA_ISP_STREAM_FRAME_REPLY *)fbuf;
+                    last_rep = *fr;
+                    if (fr->NtStatus == 0) {
+                        ok_frames++;
+                        if (fr->FrameOffset != 0u && fr->FrameOffset + fr->FrameBytes <= ret) {
+                            uint32_t nz = 0u;
+                            const uint8_t *pix = fbuf + fr->FrameOffset;
+                            uint32_t step = (fr->FrameBytes > 4096u) ? (fr->FrameBytes / 1024u) : 1u;
+                            for (uint32_t k = 0u; k < fr->FrameBytes; k += step) {
+                                if (pix[k] != 0u) nz++;
+                            }
+                            last_nz = nz;
+                        }
+                    }
+                }
+            }
+            t1_100ns = ReadInterruptTime100Ns();
+        }
+        if (fbuf) VirtualFree(fbuf, 0, MEM_RELEASE);
+        DADA_ISP_STREAM_CLOSE_REQ creq = { sizeof(creq), DADA_ISP_ABI_VERSION, orep.StreamHandle, 0u };
+        DADA_ISP_STREAM_CLOSE_REPLY crep = {0};
+        if (orep.StreamHandle != 0u) {
+            (void)DeviceIoControl(h, DADA_ISP_STREAM_CLOSE_IOCTL, &creq, sizeof(creq), &crep, sizeof(crep), &ret, NULL);
+        }
+        uint64_t elapsed_100ns = (t1_100ns >= t0_100ns) ? (t1_100ns - t0_100ns) : 0ULL;
+        uint32_t elapsed_ms = (uint32_t)(elapsed_100ns / 10000ULL);
+        uint64_t fps_x100 = (elapsed_100ns > 0ULL && ok_frames > 0u)
+                                ? (((uint64_t)ok_frames * 1000000000ULL) / elapsed_100ns)
+                                : 0ULL;
+        PutStr("{\n  \"op\": \"stream-test\",\n  \"lensId\": "); PutU32(orep.LensId);
+        PutStr(",\n  \"openStatus\": \""); PutHex((uint32_t)orep.NtStatus, 8);
+        PutStr("\",\n  \"openStep\": "); PutU32(orep.Step);
+        PutStr(",\n  \"handle\": "); PutU32(orep.StreamHandle);
+        PutStr(",\n  \"flags\": \""); PutHex(oreq.Flags, 8);
+        PutStr("\",\n  \"requestedFps\": "); PutU32(oreq.Fps);
+        PutStr(",\n  \"outputWidth\": "); PutU32(orep.OutputWidth);
+        PutStr(",\n  \"outputHeight\": "); PutU32(orep.OutputHeight);
+        PutStr(",\n  \"outputFrameBytes\": "); PutU32(orep.OutputFrameBytes);
+        PutStr(",\n  \"requestedFrames\": "); PutU32(frames);
+        PutStr(",\n  \"okFrames\": "); PutU32(ok_frames);
+        PutStr(",\n  \"elapsedMs\": "); PutU32(elapsed_ms);
+        PutStr(",\n  \"achievedFps\": "); PutFpsX100(fps_x100);
+        PutStr(",\n  \"sampleNonZero\": "); PutU32(last_nz);
+        PutStr(",\n  \"lastFrameStatus\": \""); PutHex((uint32_t)last_rep.NtStatus, 8);
+        PutStr("\",\n  \"sensorPackets\": "); PutU32(last_rep.SensorPackets);
+        PutStr(",\n  \"pairedMatch\": "); PutU32(last_rep.PairedMatch);
+        PutStr(",\n  \"expLines\": "); PutU32(last_rep.ExpLines);
+        PutStr(",\n  \"gainQ8\": "); PutU32(last_rep.GainQ8);
+        PutStr(",\n  \"vcmDac\": "); PutU32(last_rep.VcmDac);
+        PutStr(",\n  \"meanLumaQ8\": "); PutU32(last_rep.MeanLumaQ8);
+        PutStr(",\n  \"sharpness\": "); PutU64(last_rep.Sharpness);
+        PutStr(",\n  \"aeConverged\": "); PutU32(last_rep.AeConverged);
+        PutStr(",\n  \"awbConverged\": "); PutU32(last_rep.AwbConverged);
+        PutStr(",\n  \"afConverged\": "); PutU32(last_rep.AfConverged);
+        PutStr(",\n  \"replyReserved\": \""); PutHex(last_rep.Reserved, 8);
+        PutStr("\",\n  \"framesDelivered\": "); PutU32(crep.FramesDelivered);
+        PutStr(",\n  \"droppedFrames\": "); PutU32(crep.DroppedFrames);
+        PutStr("\n}\n");
+    } else if (WstrContains(cmd, " vcm")) {
+        DADA_ISP_ACTUATOR_REQ req = { sizeof(req), DADA_ISP_ABI_VERSION, ParseLensId(cmd), DADA_ISP_ACTUATOR_OP_VCM_STATUS, 0u, 0u };
+        if (WstrContains(cmd, " init")) req.Op = DADA_ISP_ACTUATOR_OP_VCM_INIT;
+        else if (WstrContains(cmd, " set")) req.Op = DADA_ISP_ACTUATOR_OP_VCM_SET;
+        else if (WstrContains(cmd, " park")) req.Op = DADA_ISP_ACTUATOR_OP_VCM_PARK;
+        (void)ParseU32Param(cmd, "dac", &req.Value);
+        DADA_ISP_ACTUATOR_REPLY rep = {0};
+        if (!DeviceIoControl(h, DADA_ISP_ACTUATOR_IOCTL, &req, sizeof(req), &rep, sizeof(rep), &ret, NULL)) {
+            PutStr("{\"error\":\"ioctl_failed\",\"win32\":"); PutU32(GetLastError()); PutStr("}\n");
+            FlushOut(); CloseHandle(h); ExitProcess(2u);
+        }
+        PutStr("{\n  \"op\": \"vcm\",\n  \"lensId\": "); PutU32(rep.LensId);
+        PutStr(",\n  \"actOp\": "); PutU32(rep.Op);
+        PutStr(",\n  \"ntStatus\": \""); PutHex((uint32_t)rep.NtStatus, 8);
+        PutStr("\",\n  \"model\": "); PutU32(rep.Model);
+        PutStr(",\n  \"supported\": "); PutU32(rep.Supported);
+        PutStr(",\n  \"initialized\": "); PutU32(rep.Initialized);
+        PutStr(",\n  \"currentDac\": "); PutU32(rep.CurrentVal);
+        PutStr(",\n  \"minDac\": "); PutU32(rep.MinVal);
+        PutStr(",\n  \"maxDac\": "); PutU32(rep.MaxVal);
+        PutStr(",\n  \"slave7\": \""); PutHex(rep.SlaveAddress7Bit, 2);
+        PutStr("\",\n  \"cciVersion\": \""); PutHex(rep.CciVersion, 8);
+        PutStr("\",\n  \"cciIrq\": \""); PutHex(rep.CciIrq, 8);
         PutStr("\"\n}\n");
+    } else if (WstrContains(cmd, " ois")) {
+        DADA_ISP_ACTUATOR_REQ req = { sizeof(req), DADA_ISP_ABI_VERSION, ParseLensId(cmd), DADA_ISP_ACTUATOR_OP_OIS_STATUS, 0u, DADA_ISP_ACTUATOR_FLAG_LOAD_FW };
+        if (WstrContains(cmd, " init")) req.Op = DADA_ISP_ACTUATOR_OP_OIS_INIT;
+        else if (WstrContains(cmd, " mode")) req.Op = DADA_ISP_ACTUATOR_OP_OIS_SET_MODE;
+        else if (WstrContains(cmd, " off")) req.Op = DADA_ISP_ACTUATOR_OP_OIS_SHUTDOWN;
+        if (WstrContains(cmd, " nofw")) req.Flags &= ~DADA_ISP_ACTUATOR_FLAG_LOAD_FW;
+        (void)ParseU32Param(cmd, "val", &req.Value);
+        DADA_ISP_ACTUATOR_REPLY rep = {0};
+        if (!DeviceIoControl(h, DADA_ISP_ACTUATOR_IOCTL, &req, sizeof(req), &rep, sizeof(rep), &ret, NULL)) {
+            PutStr("{\"error\":\"ioctl_failed\",\"win32\":"); PutU32(GetLastError()); PutStr("}\n");
+            FlushOut(); CloseHandle(h); ExitProcess(2u);
+        }
+        PutStr("{\n  \"op\": \"ois\",\n  \"lensId\": "); PutU32(rep.LensId);
+        PutStr(",\n  \"actOp\": "); PutU32(rep.Op);
+        PutStr(",\n  \"ntStatus\": \""); PutHex((uint32_t)rep.NtStatus, 8);
+        PutStr("\",\n  \"model\": "); PutU32(rep.Model);
+        PutStr(",\n  \"supported\": "); PutU32(rep.Supported);
+        PutStr(",\n  \"mode\": "); PutU32(rep.CurrentVal);
+        PutStr(",\n  \"appsDirect\": "); PutU32(rep.AppsDirect);
+        PutStr(",\n  \"sscApoisManaged\": "); PutU32(rep.SscApoisManaged);
+        PutStr(",\n  \"fwFoundMask\": \""); PutHex(rep.FwFoundMask, 2);
+        PutStr("\",\n  \"fwLoaded\": "); PutU32(rep.FwLoaded);
+        PutStr(",\n  \"fallbackActive\": "); PutU32(rep.FallbackActive);
+        PutStr(",\n  \"cciVersion\": \""); PutHex(rep.CciVersion, 8);
+        PutStr("\",\n  \"cciIrq\": \""); PutHex(rep.CciIrq, 8);
+        PutStr("\"\n}\n");
+    } else if (WstrContains(cmd, " flash")) {
+        DADA_ISP_FLASH_REQ req = { sizeof(req), DADA_ISP_ABI_VERSION, DADA_ISP_FLASH_OP_STATUS, 0u, 0u, 0u };
+        uint32_t has_ma = ParseU32Param(cmd, "ma", &req.CurrentMa);
+        uint32_t has_ms = ParseU32Param(cmd, "ms", &req.DurationMs);
+        (void)ParseU32Param(cmd, "ch", &req.ChannelMask);
+        if (WstrContains(cmd, " off")) req.Mode = DADA_ISP_FLASH_OP_OFF;
+        else if (WstrContains(cmd, " torch")) req.Mode = DADA_ISP_FLASH_OP_TORCH;
+        else if (WstrContains(cmd, " status")) req.Mode = DADA_ISP_FLASH_OP_STATUS;
+        else if (WstrContains(cmd, " flash flash") || WstrContains(cmd, " strobe") || has_ma || has_ms) req.Mode = DADA_ISP_FLASH_OP_FLASH;
+        DADA_ISP_FLASH_REPLY rep = {0};
+        if (!DeviceIoControl(h, DADA_ISP_FLASH_IOCTL, &req, sizeof(req), &rep, sizeof(rep), &ret, NULL)) {
+            PutStr("{\"error\":\"ioctl_failed\",\"win32\":"); PutU32(GetLastError()); PutStr("}\n");
+            FlushOut(); CloseHandle(h); ExitProcess(2u);
+        }
+        PutStr("{\n  \"op\": \"flash\",\n  \"ntStatus\": \""); PutHex((uint32_t)rep.NtStatus, 8);
+        PutStr("\",\n  \"initialized\": "); PutU32(rep.Initialized);
+        PutStr(",\n  \"ownershipOk\": "); PutU32(rep.OwnershipOk);
+        PutStr(",\n  \"spmiOwner\": "); PutU32(rep.SpmiOwner);
+        PutStr(",\n  \"apid\": \""); PutHex(rep.Apid, 4);
+        PutStr("\",\n  \"mode\": "); PutU32(rep.Mode);
+        PutStr(",\n  \"activeMask\": \""); PutHex(rep.ActiveMask, 2);
+        PutStr("\",\n  \"safetyClamped\": "); PutU32(rep.SafetyClamped);
+        PutStr(",\n  \"ch0Ma\": "); PutU32(rep.AppliedCurrentMa[0]);
+        PutStr(",\n  \"ch1Ma\": "); PutU32(rep.AppliedCurrentMa[1]);
+        PutStr("\n}\n");
+    } else if (WstrContains(cmd, " 3a")) {
+        DADA_ISP_3A_REQ req = { sizeof(req), DADA_ISP_ABI_VERSION, ParseLensId(cmd), DADA_ISP_3A_OP_GET_STATUS, 1u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+        if (WstrContains(cmd, " set")) req.Op = DADA_ISP_3A_OP_SET_CTRL;
+        else if (WstrContains(cmd, " af")) req.Op = DADA_ISP_3A_OP_TRIGGER_AF;
+        if (ParseU32Param(cmd, "ae", &req.AeMode)) req.Flags |= DADA_ISP_3A_FLAG_SET_AE;
+        if (ParseU32Param(cmd, "awb", &req.AwbMode)) req.Flags |= DADA_ISP_3A_FLAG_SET_AWB;
+        if (ParseU32Param(cmd, "afmode", &req.AfMode)) req.Flags |= DADA_ISP_3A_FLAG_SET_AF;
+        if (ParseU32Param(cmd, "exp", &req.ManualExpLines)) req.Flags |= DADA_ISP_3A_FLAG_SET_AE;
+        if (ParseU32Param(cmd, "gain", &req.ManualGainQ8)) req.Flags |= DADA_ISP_3A_FLAG_SET_AE;
+        if (ParseU32Param(cmd, "dac", &req.ManualVcmDac)) req.Flags |= DADA_ISP_3A_FLAG_SET_AF;
+        DADA_ISP_3A_REPLY rep = {0};
+        if (!DeviceIoControl(h, DADA_ISP_3A_CTRL_IOCTL, &req, sizeof(req), &rep, sizeof(rep), &ret, NULL)) {
+            PutStr("{\"error\":\"ioctl_failed\",\"win32\":"); PutU32(GetLastError()); PutStr("}\n");
+            FlushOut(); CloseHandle(h); ExitProcess(2u);
+        }
+        PutStr("{\n  \"op\": \"3a\",\n  \"lensId\": "); PutU32(rep.LensId);
+        PutStr(",\n  \"ntStatus\": \""); PutHex((uint32_t)rep.NtStatus, 8);
+        PutStr("\",\n  \"aeMode\": "); PutU32(rep.AeMode);
+        PutStr(",\n  \"awbMode\": "); PutU32(rep.AwbMode);
+        PutStr(",\n  \"afMode\": "); PutU32(rep.AfMode);
+        PutStr(",\n  \"expLines\": "); PutU32(rep.ExpLines);
+        PutStr(",\n  \"gainQ8\": "); PutU32(rep.GainQ8);
+        PutStr(",\n  \"gainRQ8\": "); PutU32(rep.GainRQ8);
+        PutStr(",\n  \"gainGQ8\": "); PutU32(rep.GainGQ8);
+        PutStr(",\n  \"gainBQ8\": "); PutU32(rep.GainBQ8);
+        PutStr(",\n  \"vcmDac\": "); PutU32(rep.VcmDac);
+        PutStr(",\n  \"afState\": "); PutU32(rep.AfState);
+        PutStr(",\n  \"afBestDac\": "); PutU32(rep.AfBestDac);
+        PutStr(",\n  \"aeConverged\": "); PutU32(rep.AeConverged);
+        PutStr(",\n  \"awbConverged\": "); PutU32(rep.AwbConverged);
+        PutStr(",\n  \"afConverged\": "); PutU32(rep.AfConverged);
+        PutStr(",\n  \"frameCount\": "); PutU32(rep.FrameCount);
+        PutStr(",\n  \"meanLumaQ8\": "); PutU32(rep.MeanLumaQ8);
+        PutStr(",\n  \"sharpness\": "); PutU64(rep.Sharpness);
+        PutStr("\n}\n");
     } else {
         DADA_ISP_SNAPSHOT snap = {0};
         if (!DeviceIoControl(h, DADA_ISP_SNAPSHOT_IOCTL, NULL, 0, &snap, sizeof(snap), &ret, NULL)) {

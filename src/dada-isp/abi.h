@@ -24,6 +24,7 @@ typedef uint64_t ULONGLONG;
 #ifndef CTL_CODE
 #define FILE_DEVICE_UNKNOWN           0x00000022u
 #define METHOD_BUFFERED               0u
+#define METHOD_OUT_DIRECT             2u
 #define FILE_READ_ACCESS              0x0001u
 #define FILE_WRITE_ACCESS             0x0002u
 #define CTL_CODE(t, f, m, a)          (((t) << 16) | ((a) << 14) | ((f) << 2) | (m))
@@ -36,6 +37,15 @@ typedef uint64_t ULONGLONG;
 #define DADA_ISP_PROBE_SENSOR_IOCTL   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x964, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 #define DADA_ISP_CREATE_HANDLE_IOCTL  CTL_CODE(FILE_DEVICE_UNKNOWN, 0x965, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 #define DADA_ISP_CAPTURE_RAW_IOCTL    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x966, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+#define DADA_ISP_OFE_CONFIG_IOCTL     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x967, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+#define DADA_ISP_OFE_FRAME_IOCTL      CTL_CODE(FILE_DEVICE_UNKNOWN, 0x968, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+#define DADA_ISP_IPE_FRAME_IOCTL      CTL_CODE(FILE_DEVICE_UNKNOWN, 0x969, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+#define DADA_ISP_ACTUATOR_IOCTL       CTL_CODE(FILE_DEVICE_UNKNOWN, 0x96A, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+#define DADA_ISP_FLASH_IOCTL          CTL_CODE(FILE_DEVICE_UNKNOWN, 0x96B, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+#define DADA_ISP_STREAM_OPEN_IOCTL    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x96C, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+#define DADA_ISP_STREAM_FRAME_IOCTL   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x96D, METHOD_OUT_DIRECT, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+#define DADA_ISP_STREAM_CLOSE_IOCTL   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x96E, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+#define DADA_ISP_3A_CTRL_IOCTL        CTL_CODE(FILE_DEVICE_UNKNOWN, 0x96F, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 
 #define DADA_ISP_CORE_ICP0            0u
 #define DADA_ISP_CORE_ICP1            1u
@@ -43,6 +53,22 @@ typedef uint64_t ULONGLONG;
 
 #define DADA_ISP_SENSOR_WIDE_OVX9100  0u
 #define DADA_ISP_SENSOR_TELE_S5KJN5   1u
+#define DADA_ISP_SENSOR_ULTRA_S5KJN1  2u
+#define DADA_ISP_SENSOR_FRONT_OV32B40 3u
+#define DADA_ISP_SENSOR_MAX_COUNT     4u
+
+#define DADA_ISP_CAPTURE_LENS_SHIFT   24u
+#define DADA_ISP_CAPTURE_LENS_MASK    0x0F000000u
+
+#define DADA_ISP_OFE_FLAG_SYNTHETIC   0x00000001u
+#define DADA_ISP_OFE_FLAG_CFG_ONLY    0x00000002u
+#define DADA_ISP_OFE_FLAG_DRYRUN      0x00000004u
+#define DADA_ISP_OFE_FLAG_PA8_CROSS   0x00000008u
+
+#define DADA_ISP_IPE_FLAG_CHAIN_OFE   0x00000001u /* Run OFE (ICP1) RAW10->NV12 first, then feed NV12 into IPE0 (ICP0) */
+#define DADA_ISP_IPE_FLAG_SYNTHETIC   0x00000002u /* Use synthetic pattern if capture_raw10.bin missing */
+#define DADA_ISP_IPE_FLAG_PA8_CROSS   0x00000004u /* Force PA[8] crossing (+0x100 offset) on buffers */
+#define DADA_ISP_IPE_FLAG_CFG_ONLY    0x00000008u /* Stop after IPE0 CONFIG_IO */
 
 typedef struct _DADA_ISP_CORE_REQ {
     ULONG Size;
@@ -131,7 +157,7 @@ typedef struct _DADA_ISP_PING_REPLY {
 typedef struct _DADA_ISP_SENSOR_REQ {
     ULONG Size;
     ULONG Abi;
-    ULONG SensorIndex; /* 0 = Wide OVX9100, 1 = Tele S5KJN5 */
+    ULONG SensorIndex; /* 0 = Wide OVX9100, 1 = Tele S5KJN5, 2 = Ultra S5KJN1, 3 = Front OV32B40 */
     ULONG Reserved;
 } DADA_ISP_SENSOR_REQ;
 
@@ -181,7 +207,7 @@ typedef struct _DADA_ISP_HANDLE_REPLY {
 typedef struct _DADA_ISP_CAPTURE_REQ {
     ULONG Size;
     ULONG Abi;
-    ULONG Flags;        /* bit0:rx_only bits[13:8]:dt_override (0=0x2B) bits[20:16]:vc_override */
+    ULONG Flags;        /* bit0:rx_only bits[13:8]:dt_override bits[20:16]:vc_override bits[27:24]:lens (0..3) */
     ULONG SettleCount;  /* 0 = use sensor bin / PhyRates default */
     ULONG TimeoutMs;    /* 100..5000 (default 1000) */
     ULONG DataRateMbps; /* 0 = C-PHY default (hdr->data_rate_mbps * 2.28), else explicit Mbps */
@@ -230,3 +256,348 @@ typedef struct _DADA_ISP_CAPTURE_REPLY {
     ULONG FrameSavedOk;
     ULONGLONG FramePhys;
 } DADA_ISP_CAPTURE_REPLY;
+
+typedef struct _DADA_ISP_OFE_CONFIG_REQ {
+    ULONG Size;
+    ULONG Abi;
+    ULONG HandleType;   /* 1 = OFE_RT, 2 = OFE_NON_RT (default), 3 = OFE_SEMI_RT */
+    ULONG Width;        /* default 2560 */
+    ULONG Height;       /* default 1920 */
+    ULONG InFormat;     /* default 2 = MIPI_10 */
+    ULONG OutFormat;    /* default 20 = LINEAR_NV12 */
+    ULONG OutPort;      /* default 0 = VIDEO_FULL (1 = DISPLAY_FULL) */
+    ULONG Flags;        /* bit0: keep handle open (skip DESTROY) */
+    ULONG TimeoutMs;    /* default 1500 */
+} DADA_ISP_OFE_CONFIG_REQ;
+
+typedef struct _DADA_ISP_OFE_CONFIG_REPLY {
+    ULONG Size;
+    ULONG Abi;
+    ULONG Step;
+    LONG  NtStatus;
+    ULONG InitDoneError;
+    ULONG Handle;
+    ULONG HandleErrType;
+    ULONG ConfigAckType;
+    ULONG ConfigErrType;
+    ULONG ConfigRc;
+    ULONG DestroyAckType;
+    ULONG DestroyErrType;
+    ULONG DestroyStatus;
+    ULONG ConfigIova;
+    ULONG CmdWriteIdx;
+    ULONG CmdReadIdx;
+    ULONG MsgWriteIdx;
+    ULONG MsgReadIdx;
+    UCHAR DebugLog[512];
+} DADA_ISP_OFE_CONFIG_REPLY;
+
+typedef struct _DADA_ISP_OFE_FRAME_REQ {
+    ULONG Size;
+    ULONG Abi;
+    ULONG Width;      /* default 2560 */
+    ULONG Height;     /* default 1920 */
+    ULONG OutPort;    /* default 0 = VIDEO_FULL */
+    ULONG TimeoutMs;  /* default 3000 */
+    ULONG Flags;      /* bit0: synthetic test pattern if capture_raw10.bin missing */
+    ULONG Reserved;
+} DADA_ISP_OFE_FRAME_REQ;
+
+typedef struct _DADA_ISP_OFE_FRAME_REPLY {
+    ULONG Size;
+    ULONG Abi;
+    ULONG Step;
+    LONG  NtStatus;
+    ULONG Handle;
+    ULONG ConfigErrType;
+    ULONG ConfigRc;
+    ULONG FrameAckType;
+    ULONG FrameErrType;
+    ULONG FrameResult;
+    ULONG DestroyAckType;
+    ULONG DestroyErrType;
+    ULONG RawLoadedOk;
+    ULONG NonZeroY;
+    ULONG NonZeroUV;
+    ULONG Nv12SavedOk;
+    ULONG LogSavedOk;
+    ULONG DbgBytesTotal;
+    ULONGLONG RawPhys;
+    ULONGLONG Nv12Phys;
+    UCHAR DebugLog[512];
+} DADA_ISP_OFE_FRAME_REPLY;
+
+typedef struct _DADA_ISP_IPE_FRAME_REQ {
+    ULONG Size;
+    ULONG Abi;
+    ULONG Width;      /* default 2560 */
+    ULONG Height;     /* default 1920 */
+    ULONG OutPort;    /* 0 = IPE_OUTPUT_IMAGE_DISPLAY (8), 1 = IPE_OUTPUT_IMAGE_VIDEO (9) */
+    ULONG TimeoutMs;  /* default 3000 */
+    ULONG Flags;      /* DADA_ISP_IPE_FLAG_* (bit0 = chain OFE -> IPE0) */
+    ULONG MuxMode;    /* 0 = auto (1), else explicit muxMode */
+} DADA_ISP_IPE_FRAME_REQ;
+
+typedef struct _DADA_ISP_IPE_FRAME_REPLY {
+    ULONG Size;
+    ULONG Abi;
+    ULONG Step;
+    LONG  NtStatus;
+    ULONG OfeHandle;
+    ULONG IpeHandle;
+    ULONG ConfigErrType;
+    ULONG ConfigRc;
+    ULONG FrameAckType;
+    ULONG FrameErrType;
+    ULONG FrameResult;
+    ULONG DestroyAckType;
+    ULONG DestroyErrType;
+    ULONG OfeNonZeroY;
+    ULONG OfeNonZeroUV;
+    ULONG NonZeroY;
+    ULONG NonZeroUV;
+    ULONG Nv12SavedOk;
+    ULONG LogSavedOk;
+    ULONG DbgBytesTotal;
+    ULONGLONG InPhys;
+    ULONGLONG OutPhys;
+    UCHAR DebugLog[512];
+} DADA_ISP_IPE_FRAME_REPLY;
+
+/* 0x96A: DADA_ISP_ACTUATOR_IOCTL (VCM + OIS) */
+#define DADA_ISP_ACTUATOR_OP_VCM_INIT     0u
+#define DADA_ISP_ACTUATOR_OP_VCM_SET      1u
+#define DADA_ISP_ACTUATOR_OP_VCM_PARK     2u
+#define DADA_ISP_ACTUATOR_OP_VCM_STATUS   3u
+#define DADA_ISP_ACTUATOR_OP_OIS_INIT     4u
+#define DADA_ISP_ACTUATOR_OP_OIS_SET_MODE 5u
+#define DADA_ISP_ACTUATOR_OP_OIS_SHUTDOWN 6u
+#define DADA_ISP_ACTUATOR_OP_OIS_STATUS   7u
+
+#define DADA_ISP_ACTUATOR_FLAG_LOAD_FW    0x00000001u
+
+typedef struct _DADA_ISP_ACTUATOR_REQ {
+    ULONG Size;
+    ULONG Abi;
+    ULONG LensId; /* 0=WIDE, 1=TELE3X, 2=ULTRA, 3=FRONT */
+    ULONG Op;     /* DADA_ISP_ACTUATOR_OP_* */
+    ULONG Value;  /* VCM DAC position or OIS mode */
+    ULONG Flags;  /* DADA_ISP_ACTUATOR_FLAG_* */
+} DADA_ISP_ACTUATOR_REQ;
+
+typedef struct _DADA_ISP_ACTUATOR_REPLY {
+    ULONG Size;
+    ULONG Abi;
+    ULONG LensId;
+    ULONG Op;
+    LONG  NtStatus;
+    ULONG Model;
+    ULONG Supported;
+    ULONG Initialized;
+    ULONG CurrentVal;     /* VCM DAC or OIS mode */
+    ULONG MinVal;
+    ULONG MaxVal;
+    ULONG AppsDirect;
+    ULONG SscApoisManaged;
+    ULONG FwFoundMask;
+    ULONG FwLoaded;
+    ULONG FallbackActive;
+    UCHAR SlaveAddress7Bit;
+    UCHAR Reserved[3];
+    ULONG CciVersion;
+    ULONG CciIrq;
+    ULONG ProgBytes;
+    ULONG CoeffBytes;
+    ULONG MemBytes;
+} DADA_ISP_ACTUATOR_REPLY;
+
+/* 0x96B: DADA_ISP_FLASH_IOCTL (PM8550 SPMI 0x1EE) */
+#define DADA_ISP_FLASH_OP_OFF             0u
+#define DADA_ISP_FLASH_OP_TORCH           1u
+#define DADA_ISP_FLASH_OP_FLASH           2u
+#define DADA_ISP_FLASH_OP_STATUS          3u
+
+typedef struct _DADA_ISP_FLASH_REQ {
+    ULONG Size;
+    ULONG Abi;
+    ULONG Mode;        /* DADA_ISP_FLASH_OP_* */
+    ULONG ChannelMask; /* bits [3:0], 0 = default (0x03) */
+    ULONG CurrentMa;   /* mA per channel (0 = safe default, clamped to HW cap) */
+    ULONG DurationMs;  /* ms safety timer (clamped to HW cap; 0 = torch continuous) */
+} DADA_ISP_FLASH_REQ;
+
+typedef struct _DADA_ISP_FLASH_REPLY {
+    ULONG Size;
+    ULONG Abi;
+    LONG  NtStatus;
+    ULONG Initialized;
+    ULONG OwnershipOk;
+    ULONG SpmiOwner;
+    ULONG SpmiVersion;
+    ULONG Apid;
+    UCHAR PeriphType;
+    UCHAR PeriphSubtype;
+    UCHAR Status1;
+    UCHAR Status2;
+    UCHAR Status3;
+    UCHAR ActiveMask;
+    UCHAR SafetyClamped;
+    UCHAR Reserved;
+    ULONG Mode;
+    ULONG AppliedCurrentMa[4];
+    ULONG AppliedDurationMs[4];
+} DADA_ISP_FLASH_REPLY;
+
+/* 0x96C..0x96E: Streaming Session Engine */
+#define DADA_ISP_STREAM_FLAG_RAW_ONLY     0x00000001u /* Output packed RAW10 instead of OFE NV12 */
+#define DADA_ISP_STREAM_FLAG_USE_IPE      0x00000002u /* Chain OFE -> IPE0 inside stream */
+#define DADA_ISP_STREAM_FLAG_DISABLE_3A   0x00000004u /* Skip per-frame 3A analysis/control */
+#define DADA_ISP_STREAM_FLAG_ENABLE_OIS   0x00000008u /* Initialize lens OIS on STREAM_OPEN */
+#define DADA_ISP_STREAM_FLAG_SYNTHETIC    0x00000010u /* Generate synthetic NV12 frames if sensor offline */
+#define DADA_ISP_STREAM_FLAG_USE_OFE      0x00000020u /* Use hardware ICP1/OFE RAW10->NV12 instead of SW demosaic */
+#define DADA_ISP_STREAM_FLAG_STILL        0x00000040u /* High-resolution still capture stream */
+#define DADA_ISP_STREAM_FLAG_FLASH_SYNC   0x00000080u /* Synchronize LED flash strobe with capture frame */
+#define DADA_ISP_STREAM_FLAG_GRAY_L8      0x00000100u /* Output 8-bit luma-only (L8) plane */
+
+typedef struct _DADA_ISP_STREAM_OPEN_REQ {
+    ULONG Size;
+    ULONG Abi;
+    ULONG LensId;     /* 0=WIDE, 1=TELE3X, 2=ULTRA, 3=FRONT */
+    ULONG Width;      /* 0 = lens native width, else requested NV12 width */
+    ULONG Height;     /* 0 = lens native height, else requested NV12 height */
+    ULONG Fps;        /* 0 = 30 */
+    ULONG Flags;      /* DADA_ISP_STREAM_FLAG_* */
+    ULONG SlotCount;  /* 1..4 (0 = default 3) */
+    ULONG TimeoutMs;  /* Open/frame poll timeout (0 = default 2000) */
+    ULONG Reserved;
+} DADA_ISP_STREAM_OPEN_REQ;
+
+typedef struct _DADA_ISP_STREAM_OPEN_REPLY {
+    ULONG Size;
+    ULONG Abi;
+    ULONG StreamHandle;
+    LONG  NtStatus;
+    ULONG Step;
+    ULONG LensId;
+    ULONG Panel;          /* 0=Back, 1=Front */
+    ULONG OrientationDeg; /* 90=Back, 270=Front */
+    ULONG NativeWidth;
+    ULONG NativeHeight;
+    ULONG OutputWidth;
+    ULONG OutputHeight;
+    ULONG OutputStride;
+    ULONG OutputFrameBytes;
+    ULONG BayerOrder;
+    ULONG HasAf;
+    ULONG OisMode;
+    ULONG ActiveSlotCount;
+} DADA_ISP_STREAM_OPEN_REPLY;
+
+typedef struct _DADA_ISP_STREAM_FRAME_REQ {
+    ULONG Size;
+    ULONG Abi;
+    ULONG StreamHandle;
+    ULONG TimeoutMs; /* 0 = use open default */
+    ULONG Flags;     /* bit0 = header_only (skip pixel copy even if buffer larger) */
+    ULONG Reserved;
+} DADA_ISP_STREAM_FRAME_REQ;
+
+/* Returned via METHOD_OUT_DIRECT at output offset 0; if caller output buffer >=
+ * sizeof(DADA_ISP_STREAM_FRAME_REPLY) + FrameBytes, NV12 payload immediately follows
+ * at byte offset FrameOffset (= sizeof(DADA_ISP_STREAM_FRAME_REPLY)). */
+typedef struct _DADA_ISP_STREAM_FRAME_REPLY {
+    ULONG     Size;
+    ULONG     Abi;
+    ULONG     StreamHandle;
+    LONG      NtStatus;
+    ULONG     Step;
+    ULONG     FrameIndex;
+    ULONG     Width;
+    ULONG     Height;
+    ULONG     Stride;
+    ULONG     FrameOffset;
+    ULONG     FrameBytes;
+    ULONG     SensorPackets;
+    ULONG     PairedMatch;
+    ULONG     ExpLines;
+    ULONG     GainQ8;
+    ULONG     GainRQ8;
+    ULONG     GainGQ8;
+    ULONG     GainBQ8;
+    ULONG     VcmDac;
+    ULONG     AfState;
+    ULONG     AeConverged;
+    ULONG     AwbConverged;
+    ULONG     AfConverged;
+    ULONG     MeanLumaQ8;
+    ULONG     Reserved;
+    ULONGLONG Sharpness;
+    ULONGLONG TimestampUs;
+} DADA_ISP_STREAM_FRAME_REPLY;
+
+typedef struct _DADA_ISP_STREAM_CLOSE_REQ {
+    ULONG Size;
+    ULONG Abi;
+    ULONG StreamHandle;
+    ULONG Reserved;
+} DADA_ISP_STREAM_CLOSE_REQ;
+
+typedef struct _DADA_ISP_STREAM_CLOSE_REPLY {
+    ULONG Size;
+    ULONG Abi;
+    ULONG StreamHandle;
+    LONG  NtStatus;
+    ULONG FramesDelivered;
+    ULONG DroppedFrames;
+} DADA_ISP_STREAM_CLOSE_REPLY;
+
+/* 0x96F: DADA_ISP_3A_CTRL_IOCTL */
+#define DADA_ISP_3A_OP_GET_STATUS         0u
+#define DADA_ISP_3A_OP_SET_CTRL           1u
+#define DADA_ISP_3A_OP_TRIGGER_AF         2u
+
+#define DADA_ISP_3A_FLAG_SET_AE           0x0001u
+#define DADA_ISP_3A_FLAG_SET_AWB          0x0002u
+#define DADA_ISP_3A_FLAG_SET_AF           0x0004u
+
+typedef struct _DADA_ISP_3A_REQ {
+    ULONG  Size;
+    ULONG  Abi;
+    ULONG  LensId;
+    ULONG  Op;             /* DADA_ISP_3A_OP_* */
+    ULONG  AeMode;         /* 0=OFF, 1=AUTO, 2=MANUAL, 3=LOCKED */
+    ULONG  AwbMode;        /* 0=OFF, 1=AUTO, 2=MANUAL, 3=LOCKED */
+    ULONG  AfMode;         /* 0=OFF, 1=AUTO, 2=MANUAL, 3=LOCKED */
+    ULONG  ManualExpLines;
+    ULONG  ManualGainQ8;
+    ULONG  ManualGainRQ8;
+    ULONG  ManualGainGQ8;
+    ULONG  ManualGainBQ8;
+    ULONG  ManualVcmDac;
+    USHORT AfTrigger;
+    USHORT Flags;          /* DADA_ISP_3A_FLAG_SET_* (0 = update all domains) */
+} DADA_ISP_3A_REQ;
+
+typedef struct _DADA_ISP_3A_REPLY {
+    ULONG     Size;
+    ULONG     Abi;
+    ULONG     LensId;
+    LONG      NtStatus;
+    ULONG     AeMode;
+    ULONG     AwbMode;
+    ULONG     AfMode;
+    ULONG     ExpLines;
+    ULONG     GainQ8;
+    ULONG     GainRQ8;
+    ULONG     GainGQ8;
+    ULONG     GainBQ8;
+    ULONG     VcmDac;
+    ULONG     AfState;
+    ULONG     AfBestDac;
+    ULONG     AeConverged;
+    ULONG     AwbConverged;
+    ULONG     AfConverged;
+    ULONG     FrameCount;
+    ULONG     MeanLumaQ8;
+    ULONGLONG Sharpness;
+} DADA_ISP_3A_REPLY;
