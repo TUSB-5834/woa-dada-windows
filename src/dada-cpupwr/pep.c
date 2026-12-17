@@ -71,7 +71,8 @@ BOOLEAN SmDeviceNotification(ULONG notification, PVOID data) {
         return TRUE;
     }
     case PEP_DPM_SYSTEM_LATENCY_UPDATE:
-        /* The OS owns idle-state selection; acknowledge this legacy notice. */
+        if (data)
+            Sm.SystemLatency = ((PPEP_SYSTEM_LATENCY)data)->Latency;
         return TRUE;
     case PEP_DPM_WORK: {
         PPEP_WORK work = data;
@@ -256,13 +257,14 @@ BOOLEAN SmProcessorNotification(PEPHANDLE handle, ULONG notification, PVOID data
         }
         idle[0].Latency = 10;
         idle[0].BreakEvenDuration = 10;
-        /* Live dada DTB /cpus/idle-states: medium-cluster0-c4 (93+129 us, min 560 us)
-         * and large-cluster1-c4 (172+130 us, min 686 us), arm,psci-suspend-param = 0x4. */
-        idle[1].Latency = domain ? 3020 : 2220;
+        /* Live dada DTB /cpus/idle-states: medium-cluster0-c4 (exit 129 us, min 560 us)
+         * and large-cluster1-c4 (exit 130 us, min 686 us), arm,psci-suspend-param = 0x4. */
+        idle[1].Latency = domain ? 1300 : 1290;
         idle[1].BreakEvenDuration = domain ? 6860 : 5600;
         /* Live dada DTB domain-idle-state: {medium,large}-cluster-cl5
-         * (2150+1983 = 4133 us, min 9144 us), arm,psci-suspend-param = 0x01000054. */
-        idle[2].Latency = 41330;
+         * (exit-latency-us = 1983 -> 19830 in 100 ns, min-residency-us = 9144),
+         * arm,psci-suspend-param = 0x01000054. */
+        idle[2].Latency = Sm.ClusterIdleLatency ? Sm.ClusterIdleLatency : 19830u;
         idle[2].BreakEvenDuration = 91440;
         return TRUE;
     }
@@ -276,6 +278,7 @@ BOOLEAN SmProcessorNotification(PEPHANDLE handle, ULONG notification, PVOID data
             state->VetoReason = InterlockedCompareExchange(&Sm.Retention, 0, 0) ? 0 : 1;
         } else {
             LONG mask = InterlockedCompareExchange(&Sm.ClusterIdleMask, 0, 0);
+            InterlockedIncrement(&Sm.ClusterIdleTests[domain]);
             state->VetoReason =
                 (InterlockedCompareExchange(&Sm.Retention, 0, 0) && ((mask & (1L << domain)) != 0)) ? 0 : 2;
         }

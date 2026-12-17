@@ -245,6 +245,9 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path) {
     {
         ULONG cl5_mask = SmReadUlongParam(L"EnableClusterIdle", 0u) & 3u;
         Sm.ClusterIdleMask = (Sm.Retention && cl5_mask) ? (LONG)cl5_mask : 0;
+        Sm.ClusterIdleLatency = SmReadUlongParam(L"ClusterIdleLatency100ns", 19830u);
+        if (Sm.ClusterIdleLatency < 4000u || Sm.ClusterIdleLatency > 100000u)
+            Sm.ClusterIdleLatency = 19830u;
     }
     NTSTATUS status = SmScmiInitialize();
     SmInitRecord(status);

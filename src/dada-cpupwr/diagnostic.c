@@ -180,7 +180,15 @@ NTSTATUS SmControl(PDEVICE_OBJECT device, PIRP irp) {
                 out[9] = Sm.PsciVersion;
                 out[10] = (ULONG)Sm.PsciSuspendFeatures;
                 out[11] = (ULONG)Sm.PsciSetModeFeatures;
-                bytes = 12 * sizeof(ULONG);
+                if (out_len >= 16 * sizeof(ULONG)) {
+                    out[12] = (ULONG)InterlockedCompareExchange(&Sm.ClusterIdleTests[0], 0, 0);
+                    out[13] = (ULONG)InterlockedCompareExchange(&Sm.ClusterIdleTests[1], 0, 0);
+                    out[14] = (ULONG)(Sm.SystemLatency & 0xFFFFFFFFULL);
+                    out[15] = (ULONG)(Sm.SystemLatency >> 32);
+                    bytes = 16 * sizeof(ULONG);
+                } else {
+                    bytes = 12 * sizeof(ULONG);
+                }
             } else {
                 bytes = 4 * sizeof(ULONG);
             }
