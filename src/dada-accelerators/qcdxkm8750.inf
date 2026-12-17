@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=Display
 ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=12/17/2026,32.0.8750.243
+DriverVer=12/17/2026,32.0.8750.244
 CatalogFile=qcdxkm8750.cat
 PnpLockdown=1
 
@@ -119,7 +119,7 @@ HKR,Parameters,EnableFastDpuFlip,0x00010003,1
 HKR,Parameters,CursorRotMode,0x00010003,2
 ; EnableGpuSvm: 0=non-SVM (gpuVaMode=49), 1=47-bit 1:1 SVM (gpuVaMode=47 on 64-bit processes when 48-bit SMMU active), 2=48-bit upper aperture (48)
 HKR,Parameters,EnableGpuSvm,0x00010003,1
-; EnableGmuIfpc: 0=off, 1=active (GMU HFI IFPC + OOB_BOOT_SLUMBER cleared), 2=armed-safe (boot with OOB held, hot-flip to 1)
+; EnableGmuIfpc: 0=off, 1=active (persistent), 2=armed-safe (boot with OOB held), 3=one-shot live test (auto-disarms reg to 2), 4=disarm live -> 2
 HKR,Parameters,EnableGmuIfpc,0x00010003,2
 ; EnableSmartDvfs: 1=EWMA target-utilization DVFS + CPU/GPU shared thermal budget, 0=legacy responsive DVFS
 HKR,Parameters,EnableSmartDvfs,0x00010003,1

@@ -712,9 +712,12 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     ULONG enable48BitGpuVa = 1u;
     (VOID)QcdxReadServiceDwordParam(L"Enable48BitGpuVa", &enable48BitGpuVa);
     a->Hardware.Enable48BitVa = enable48BitGpuVa ? 1u : 0u;
-    ULONG enableGmuIfpc = 2u; /* 0=off, 1=active at boot, 2=armed-safe (HFI feat 9 sent, OOB held until hot-flipped) */
+    ULONG enableGmuIfpc = 2u; /* 0=off, 1=active at boot, 2=armed-safe, 3=one-shot live test (auto-disarms to 2) */
     (VOID)QcdxReadServiceDwordParam(L"EnableGmuIfpc", &enableGmuIfpc);
-    if (enableGmuIfpc > 2u) enableGmuIfpc = 2u;
+    if (enableGmuIfpc >= 3u) {
+        QcdxWriteServiceDwordParam(L"EnableGmuIfpc", 2u);
+        enableGmuIfpc = 2u;
+    }
     a->Hardware.EnableIfpc = enableGmuIfpc;
     ULONG ifpcHyst = 0x1680u; /* 5760 XO ticks = 300 us (matches stock Xiaomi 15 kgsl) */
     (VOID)QcdxReadServiceDwordParam(L"IfpcHyst", &ifpcHyst);
@@ -878,12 +881,31 @@ VOID QcdxReloadGpuThermalConfig(QCDX_ADAPTER *a) {
 
     ULONG enableGmuIfpc = a->Hardware.EnableIfpc;
     if (QcdxReadServiceDwordParam(L"EnableGmuIfpc", &enableGmuIfpc)) {
-        if (enableGmuIfpc > 2u) enableGmuIfpc = 2u;
-        a->Hardware.EnableIfpc = enableGmuIfpc;
-        if (a->Hardware.IfpcArmed) {
-            BOOLEAN wantActive = (enableGmuIfpc == 1u) ? TRUE : FALSE;
-            if ((wantActive && !a->Hardware.IfpcActive) || (!wantActive && a->Hardware.IfpcActive)) {
-                (VOID)GpuIfpcSetActive(&a->Hardware, wantActive);
+        if (enableGmuIfpc == 3u) {
+            /* Boot-safe one-shot test: disarm registry back to 2 BEFORE activating IFPC so any
+             * TDR reset or crash/reboot automatically boots cleanly in armed-safe mode. */
+            QcdxWriteServiceDwordParam(L"EnableGmuIfpc", 2u);
+            a->Hardware.EnableIfpc = 3u;
+            if (a->Hardware.IfpcArmed && !a->Hardware.IfpcActive) {
+                (VOID)GpuIfpcSetActive(&a->Hardware, TRUE);
+            }
+        } else if (enableGmuIfpc == 4u) {
+            /* Explicit live disarm from one-shot mode -> reset registry back to 2 */
+            QcdxWriteServiceDwordParam(L"EnableGmuIfpc", 2u);
+            a->Hardware.EnableIfpc = 2u;
+            if (a->Hardware.IfpcArmed && a->Hardware.IfpcActive) {
+                (VOID)GpuIfpcSetActive(&a->Hardware, FALSE);
+            }
+        } else {
+            if (enableGmuIfpc > 2u) enableGmuIfpc = 2u;
+            if (!(a->Hardware.EnableIfpc == 3u && enableGmuIfpc == 2u)) {
+                a->Hardware.EnableIfpc = enableGmuIfpc;
+                if (a->Hardware.IfpcArmed) {
+                    BOOLEAN wantActive = (enableGmuIfpc == 1u) ? TRUE : FALSE;
+                    if ((wantActive && !a->Hardware.IfpcActive) || (!wantActive && a->Hardware.IfpcActive)) {
+                        (VOID)GpuIfpcSetActive(&a->Hardware, wantActive);
+                    }
+                }
             }
         }
     }

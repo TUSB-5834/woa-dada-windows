@@ -67,10 +67,11 @@ static VOID EmitPseudoRegAndAmble(GPU *g,ULONG ring,PULONG w,ULONGLONG root,BOOL
     EmitRingWord(g,ring,w,4u);EmitRingWord(g,ring,w,(ULONG)counterVa);EmitRingWord(g,ring,w,(ULONG)(counterVa>>32)&0x1FFFFu);
 }
 static VOID EmitYield(GPU *g,ULONG ring,PULONG w) {
+    /* Match qcdxkm8480.sys (0x140045cf0..0x140045d44): all-zero CP_CONTEXT_SWITCH_YIELD payload. */
     EmitRingWord(g,ring,w,Packet(CP_CONTEXT_SWITCH_YIELD,4u));
     EmitRingWord(g,ring,w,0u);
     EmitRingWord(g,ring,w,0u);
-    EmitRingWord(g,ring,w,1u);
+    EmitRingWord(g,ring,w,0u);
     EmitRingWord(g,ring,w,0u);
 }
 static __forceinline ULONG PreemptEnterAperture0(GPU *g) {
@@ -844,11 +845,12 @@ NTSTATUS GpuRestoreDefaultRoot(GPU *g,ULONGLONG targetRoot) {
             ULONG curW=(ULONG)rb->WriteIndex;
             ULONG read=(*(volatile ULONG *)(g->Memory.Cpu+GpuRingRptrOff(r))) & GPU_RING_MASK;
             ULONG space=(read-curW-1u) & GPU_RING_MASK;
-            if(!nw || space<nw+96u || prevSub>=MAXULONG-1u) {
+            if(!nw || space<nw+104u || prevSub>=MAXULONG-1u) {
                 KeReleaseSpinLock(&g->RingLock,old);return STATUS_DEVICE_BUSY;
             }
             ULONG w=curW;
             EmitRingWord(g,r,&w,Packet(CP_THREAD_CONTROL,1u));EmitRingWord(g,r,&w,0x80000003u);
+            EmitRingWord(g,r,&w,Packet(CP_SET_MARKER,1u));EmitRingWord(g,r,&w,GPU_MARKER_IFPC_DISABLE);
             for(ULONG i=0;i<nw;i++)EmitRingWord(g,r,&w,restoreWords[i]);
             rb->LastRoot=defaultRoot;rb->LastContextValid=FALSE;
             EmitPseudoRegAndAmble(g,r,&w,defaultRoot,FALSE);
@@ -866,6 +868,7 @@ NTSTATUS GpuRestoreDefaultRoot(GPU *g,ULONGLONG targetRoot) {
             EmitRingWord(g,r,&w,Packet(CP_EVENT_WRITE,4u));EmitRingWord(g,r,&w,0x31u|(1u<<27)|(1u<<31));
             EmitRingWord(g,r,&w,(ULONG)fenceAddr);EmitRingWord(g,r,&w,(ULONG)(fenceAddr>>32));EmitRingWord(g,r,&w,seq);
             EmitRingWord(g,r,&w,Packet(CP_THREAD_CONTROL,1u));EmitRingWord(g,r,&w,0x80000003u);
+            EmitRingWord(g,r,&w,Packet(CP_SET_MARKER,1u));EmitRingWord(g,r,&w,GPU_MARKER_IFPC_ENABLE);
             EmitYield(g,r,&w);
             KeMemoryBarrier();
             LONG64 packed=(LONG64)((((ULONGLONG)(w & GPU_RING_MASK))<<32) | (newFence & 0xFFFFFFFFULL));
@@ -901,13 +904,16 @@ NTSTATUS GpuRestoreDefaultRoot(GPU *g,ULONGLONG targetRoot) {
     ULONG n=GpuBuildPageTablePreambleEx(restoreWords,RTL_NUMBER_OF(restoreWords),g->Memory.Address,(ULONG)g->Submitted,defaultRoot,g->PerfCtrActiveCount==0);
     ULONG read=(*(volatile ULONG *)(g->Memory.Cpu+64))&8191;
     ULONG space=(read-g->WriteIndex-1)&8191;
-    if(!n || space<n+48u || g->Submitted>=MAXULONG-1) {
+    if(!n || space<n+56u || g->Submitted>=MAXULONG-1) {
         KeReleaseSpinLock(&g->RingLock,old);return STATUS_DEVICE_BUSY;
     }
     Emit(g,Packet(CP_THREAD_CONTROL,1));Emit(g,0x80000003u);
+    Emit(g,Packet(CP_SET_MARKER,1));Emit(g,GPU_MARKER_IFPC_DISABLE);
     for(ULONG i=0;i<n;i++)Emit(g,restoreWords[i]);
     g->LastRoot=defaultRoot;g->LastContextValid=FALSE;
     g->LastSubmitTime=KeQueryInterruptTime();
+    Emit(g,Packet(CP_THREAD_CONTROL,1));Emit(g,0x80000003u);
+    Emit(g,Packet(CP_SET_MARKER,1));Emit(g,GPU_MARKER_IFPC_ENABLE);
     Fence(g);
     ULONGLONG f=g->Submitted;
     KeReleaseSpinLock(&g->RingLock,old);
@@ -1098,84 +1104,110 @@ NTSTATUS GpuPerfCounterRead(GPU *g,ULONG regLo,BOOLEAN doFlush,PULONG outLo,PULO
 }
 static VOID PatchPwrupReglist(GPU *g) {
     if(!g || !g->PwrupReglist.Cpu)return;
-    /* Populate A8xx CP_ME_INIT power-up / preemption register restore list so SQE restores
-     * non-context GMEM/UCHE/SP/TPL1/GRAS/PC/VFD/RB registers after every IFPC wakeup and
-     * hardware preemption (superset of Xiaomi 15 gen8_ifpc_pwrup_reglist / gen8_pwrup_reglist). */
+    /* Populate A8xx CP_ME_INIT power-up / preemption register restore list BEFORE CP_ME_INIT,
+     * matching official Qualcomm Gen8 Windows KMD (qcdxkm8480.sys 0x1407810ec..0x1407813dc):
+     *   1. IfpcList (68 pipe-0 pairs from 0x140577620): RBBM_NC, SP global/chicken/perfctr,
+     *      CP_INTERRUPT_STATUS_MASK_GLOBAL, CP_SQE_CNTL, CP_PROTECT_REG[0..49], CP_PROTECT_CNTL.
+     *   2. PreemptionList (43 pipe-0 pairs from 0x14051ea80 + A830 UCHE/VSC extras):
+     *      SP_HLSQ, UCHE/CCHE trap & write-thru bases, GMEM ranges, TPL1 eco/NC/bicubic weights.
+     *   3. DynamicList (pipe-aperture triplets from 0x14051e900 + pipe-0 perfctr enables):
+     *      active pipes {1,2,4,5,6,7} (skipping uninitialized Pipe 3 LPAC), BR/BV, BR-only,
+     *      plus (0, 0x0460, 1) and (0, 0x0500, 1).
+     * Any register reading the Qualcomm unimplemented-register poison sentinel (0xDEAFBEAD)
+     * is skipped so Gen8 silicon differences can never inject garbage on IFPC wakeup. */
     static const ULONG kIfpcPipe0Regs[]={
-        REG_A8XX_RBBM_NC_MODE_CNTL,
-        REG_A8XX_RBBM_SLICE_NC_MODE_CNTL,
-        0x05ECu, /* RBBM_SLICE_PERFCTR / gen8_ifpc_pwrup_reglist */
-        REG_A8XX_CP_INTERRUPT_STATUS_MASK_GLOBAL,
-        0x0460u, /* RBBM_PERFCTR_CNTL */
-        0x0500u, /* RBBM_SLICE_PERFCTR_CNTL */
-        0xAE12u, 0xAE13u, /* SP gen8_ifpc_pwrup_reglist */
+        REG_A8XX_RBBM_NC_MODE_CNTL,        /* 0x0440 */
+        0x058Fu,                           /* RBBM_SLICE (qcdxkm8480 0x140577620[1]) */
+        REG_A8XX_RBBM_SLICE_NC_MODE_CNTL,  /* 0x05EC */
+        0xAE03u,                           /* SP global (qcdxkm8480 [3]) */
+        REG_A7XX_SP_CHICKEN_BITS_1,        /* 0xAE08 */
+        REG_A7XX_SP_CHICKEN_BITS_2,        /* 0xAE09 */
+        REG_A7XX_SP_CHICKEN_BITS_3,        /* 0xAE0A */
+        0xAE0Bu,                           /* SP_CHICKEN_BITS_4 */
+        0xAE6Cu, 0xAE73u, 0xAE74u, 0xAE76u,/* SP HLSQ/global */
+        REG_A6XX_SP_PERFCTR_SHADER_MASK,   /* 0xAE0F */
+        REG_A6XX_SP_NC_MODE_CNTL,          /* 0xAE02 */
+        0xAE05u,                           /* SP global */
+        REG_A8XX_CP_INTERRUPT_STATUS_MASK_GLOBAL, /* 0x08B6 */
+        REG_A8XX_CP_SQE_CNTL,              /* 0x0815 */
+        /* CP_PROTECT_REG[0..49] (0x0850..0x0881) + CP_PROTECT_CNTL (0x088F) */
+        0x0850u,0x0851u,0x0852u,0x0853u,0x0854u,0x0855u,0x0856u,0x0857u,
+        0x0858u,0x0859u,0x085Au,0x085Bu,0x085Cu,0x085Du,0x085Eu,0x085Fu,
+        0x0860u,0x0861u,0x0862u,0x0863u,0x0864u,0x0865u,0x0866u,0x0867u,
+        0x0868u,0x0869u,0x086Au,0x086Bu,0x086Cu,0x086Du,0x086Eu,0x086Fu,
+        0x0870u,0x0871u,0x0872u,0x0873u,0x0874u,0x0875u,0x0876u,0x0877u,
+        0x0878u,0x0879u,0x087Au,0x087Bu,0x087Cu,0x087Du,0x087Eu,0x087Fu,
+        0x0880u,0x0881u,
+        0x088Fu,
     };
     static const ULONG kPreemptPipe0Regs[]={
-        REG_A6XX_SP_NC_MODE_CNTL,
-        REG_A7XX_SP_CHICKEN_BITS_1,
-        REG_A7XX_SP_CHICKEN_BITS_2,
-        REG_A7XX_SP_CHICKEN_BITS_3,
-        REG_A6XX_SP_PERFCTR_SHADER_MASK,
-        REG_A6XX_UCHE_MODE_CNTL,
-        REG_A8XX_UCHE_VARB_IDLE_TIMEOUT,
-        REG_A8XX_UCHE_GBIF_GX_CONFIG,
-        0x0E04u, /* UCHE_CACHE_WAYS */
-        REG_A8XX_UCHE_CCHE_MODE_CNTL,
-        REG_A8XX_UCHE_CCHE_CACHE_WAYS,
-        REG_A8XX_UCHE_CCHE_GC_GMEM_RANGE_MIN, REG_A8XX_UCHE_CCHE_GC_GMEM_RANGE_MIN+1u,
-        0x0F0Au, 0x0F0Bu, /* UCHE_CCHE_GC_GMEM_RANGE_MAX (gen8_pwrup_reglist) */
-        REG_A8XX_UCHE_CCHE_TRAP_BASE,         REG_A8XX_UCHE_CCHE_TRAP_BASE+1u,
-        REG_A8XX_UCHE_CCHE_WRITE_THRU_BASE,   REG_A8XX_UCHE_CCHE_WRITE_THRU_BASE+1u,
-        REG_A8XX_UCHE_HW_DBG_CNTL,
-        REG_A8XX_UCHE_WRITE_THRU_BASE,        REG_A8XX_UCHE_WRITE_THRU_BASE+1u,
-        REG_A8XX_UCHE_TRAP_BASE,              REG_A8XX_UCHE_TRAP_BASE+1u,
-        REG_A8XX_VSC_KMD_DBG_ECO_CNTL,
-        REG_A7XX_SP_HLSQ_TIMEOUT_THRESHOLD_DP,
-        REG_A8XX_SP_HLSQ_GC_GMEM_RANGE_MIN,   REG_A8XX_SP_HLSQ_GC_GMEM_RANGE_MIN+1u,
-        0xAE6Du, /* gen8_pwrup_reglist */
-        REG_A6XX_TPL1_NC_MODE_CNTL,
-        REG_A6XX_TPL1_DBG_ECO_CNTL,
-        REG_A6XX_TPL1_DBG_ECO_CNTL1,
+        REG_A7XX_SP_HLSQ_TIMEOUT_THRESHOLD_DP, /* 0xAE6B */
+        0xAE6Du,
+        REG_A6XX_UCHE_MODE_CNTL,               /* 0x0E01 */
+        REG_A8XX_UCHE_CCHE_MODE_CNTL,          /* 0x0F01 */
+        REG_A8XX_UCHE_CCHE_CACHE_WAYS,         /* 0x0F02 */
+        REG_A8XX_UCHE_GBIF_GX_CONFIG,          /* 0x0E12 */
+        REG_A8XX_UCHE_VARB_IDLE_TIMEOUT,       /* 0x0E10 */
+        0x0E11u,                               /* UCHE (qcdxkm8480 0x14051ea80[7]) */
+        REG_A8XX_UCHE_TRAP_BASE,               REG_A8XX_UCHE_TRAP_BASE+1u,
+        REG_A8XX_UCHE_WRITE_THRU_BASE,         REG_A8XX_UCHE_WRITE_THRU_BASE+1u,
+        REG_A8XX_UCHE_CCHE_WRITE_THRU_BASE,    REG_A8XX_UCHE_CCHE_WRITE_THRU_BASE+1u,
+        REG_A8XX_UCHE_CCHE_TRAP_BASE,          REG_A8XX_UCHE_CCHE_TRAP_BASE+1u,
+        REG_A8XX_UCHE_CCHE_GC_GMEM_RANGE_MIN,  REG_A8XX_UCHE_CCHE_GC_GMEM_RANGE_MIN+1u,
+        REG_A8XX_SP_HLSQ_GC_GMEM_RANGE_MIN,    REG_A8XX_SP_HLSQ_GC_GMEM_RANGE_MIN+1u,
+        REG_A6XX_TPL1_DBG_ECO_CNTL,            /* 0xB600 */
+        REG_A6XX_TPL1_DBG_ECO_CNTL1,           /* 0xB602 */
+        REG_A6XX_TPL1_NC_MODE_CNTL,            /* 0xB604 */
         /* TPL1 bicubic filter weights 0xB606..0xB619 */
         0xB606u,0xB607u,0xB608u,0xB609u,0xB60Au,
         0xB60Bu,0xB60Cu,0xB60Du,0xB60Eu,0xB60Fu,
         0xB610u,0xB611u,0xB612u,0xB613u,0xB614u,
         0xB615u,0xB616u,0xB617u,0xB618u,0xB619u,
+        /* A830 extra non-context pipe-0 registers programmed in Core() */
+        0x0E04u,                               /* UCHE_CACHE_WAYS */
+        REG_A8XX_UCHE_HW_DBG_CNTL,             /* 0x0E16 */
+        0x0F0Au, 0x0F0Bu,                      /* UCHE_CCHE_GC_GMEM_RANGE_MAX */
+        REG_A8XX_VSC_KMD_DBG_ECO_CNTL,         /* 0x0DF0 */
     };
-    static const ULONG kAllPipes[]={1u,2u,3u,4u,5u,6u,7u};
+    /* Active pipes matching Core() (skip Pipe 3 LPAC when LPAC is not initialized, matching qcdxkm8480 0x1407811cc) */
+    static const ULONG kActivePipes[]={1u,2u,4u,5u,6u,7u};
     static const ULONG kAllPipeRegs[]={
-        REG_A8XX_CP_APRIV_CNTL_PIPE,
-        REG_A8XX_CP_HW_FAULT_STATUS_MASK_PIPE,
-        REG_A8XX_CP_INTERRUPT_STATUS_MASK_PIPE,
+        REG_A8XX_CP_APRIV_CNTL_PIPE,           /* 0x084D */
+        0x08B2u,                               /* CP_CHICKEN_DBG_PIPE */
+        REG_A8XX_CP_HW_FAULT_STATUS_MASK_PIPE, /* 0x08B4 */
+        REG_A8XX_CP_INTERRUPT_STATUS_MASK_PIPE,/* 0x08B8 */
     };
     static const ULONG kBrBvPipes[]={1u,2u};
     static const ULONG kBrBvRegs[]={
-        REG_A8XX_GRAS_NC_MODE_CNTL,
-        REG_A8XX_GRAS_DBG_ECO_CNTL,
-        REG_A8XX_VPC_FLATSHADE_MODE_CNTL,
-        REG_A8XX_PC_CHICKEN_BITS_1,
-        REG_A8XX_PC_CHICKEN_BITS_2,
-        REG_A8XX_PC_CHICKEN_BITS_3,
-        REG_A8XX_PC_CHICKEN_BITS_4,
-        REG_A6XX_PC_AUTO_VERTEX_STRIDE,
-        REG_A8XX_PC_VIS_STREAM_CNTL,
-        REG_A8XX_PC_CONTEXT_SWITCH_STABILIZE_CNTL_1,
-        REG_A8XX_VFD_CB_BV_THRESHOLD,
-        REG_A8XX_VFD_CB_BR_THRESHOLD,
-        REG_A8XX_VFD_CB_BUSY_REQ_CNT,
-        REG_A8XX_VFD_CB_LP_REQ_CNT,
-        REG_A7XX_VFD_DBG_ECO_CNTL,
+        REG_A8XX_GRAS_DBG_ECO_CNTL,            /* 0x8702 */
+        0x8600u,                               /* GRAS (qcdxkm8480 0x14051e900[1]) */
+        REG_A6XX_PC_AUTO_VERTEX_STRIDE,        /* 0x9E0A */
+        REG_A8XX_PC_VIS_STREAM_CNTL,           /* 0x9E0D */
+        REG_A8XX_PC_CONTEXT_SWITCH_STABILIZE_CNTL_1, /* 0x9E64 */
+        REG_A8XX_PC_CHICKEN_BITS_1,            /* 0x9E50 */
+        REG_A8XX_PC_CHICKEN_BITS_2,            /* 0x9F20 */
+        REG_A8XX_PC_CHICKEN_BITS_3,            /* 0x9E22 */
+        REG_A8XX_PC_CHICKEN_BITS_4,            /* 0x9E23 */
+        REG_A7XX_VFD_DBG_ECO_CNTL,             /* 0xA600 */
+        REG_A8XX_VFD_CB_BV_THRESHOLD,          /* 0xA639 */
+        REG_A8XX_VFD_CB_BR_THRESHOLD,          /* 0xA63A */
+        REG_A8XX_VFD_CB_BUSY_REQ_CNT,          /* 0xA63B */
+        REG_A8XX_VFD_CB_LP_REQ_CNT,            /* 0xA63C */
+        REG_A8XX_VPC_FLATSHADE_MODE_CNTL,      /* 0x9741 */
+        REG_A8XX_GRAS_NC_MODE_CNTL,            /* 0x8700 */
+        0x084Eu,                               /* CP pipe reg (qcdxkm8480 0x14051e900[27]) */
     };
     static const ULONG kBrOnlyRegs[]={
-        REG_A7XX_RB_CCU_CNTL,
-        REG_A7XX_RB_CCU_DBG_ECO_CNTL,
-        REG_A8XX_RB_CCU_NC_MODE_CNTL,
-        REG_A8XX_RB_CMP_NC_MODE_CNTL,
-        REG_A8XX_RB_RESOLVE_PREFETCH_CNTL,
-        REG_A8XX_RB_CMP_DBG_ECO_CNTL,
-        REG_A8XX_RB_GC_GMEM_PROTECT,
-        REG_A8XX_RB_GC_GMEM_PROTECT+1u,
-        REG_A6XX_RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE,
+        REG_A7XX_RB_CCU_CNTL,                  /* 0x8E07 */
+        REG_A8XX_RB_RESOLVE_PREFETCH_CNTL,     /* 0x8F01 */
+        REG_A8XX_RB_CMP_DBG_ECO_CNTL,          /* 0x8F02 */
+        REG_A7XX_RB_CCU_DBG_ECO_CNTL,          /* 0x8E06 */
+        REG_A8XX_RB_CCU_NC_MODE_CNTL,          /* 0x8E08 */
+        REG_A8XX_RB_CMP_NC_MODE_CNTL,          /* 0x8F00 */
+        REG_A6XX_RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE, /* 0x8E50 */
+        REG_A8XX_RB_GC_GMEM_PROTECT,           /* 0x8E09 (32-bit) */
+        0x08AFu,                               /* CP BR reg (qcdxkm8480 0x14051e900[29]) */
+        0x8E01u,                               /* RB reg (qcdxkm8480 0x14051e900[30]) */
     };
     RtlZeroMemory(g->PwrupReglist.Cpu,GPU_PWRUP_REGLIST_SIZE);
     GPU_PWRUP_REGLIST_HDR *hdr=(GPU_PWRUP_REGLIST_HDR *)g->PwrupReglist.Cpu;
@@ -1186,22 +1218,31 @@ static VOID PatchPwrupReglist(GPU *g) {
 
     Pipe(g,0);
     for(ULONG i=0u;i<RTL_NUMBER_OF(kIfpcPipe0Regs) && w+2u<=maxWords && ifpcCnt<255u;i++) {
-        out[w++]=kIfpcPipe0Regs[i];
-        out[w++]=Gr(g,kIfpcPipe0Regs[i]);
+        ULONG reg=kIfpcPipe0Regs[i];
+        ULONG val=(reg==REG_A8XX_CP_SQE_CNTL)?1u:Gr(g,reg);
+        if(val==0xDEAFBEADu)continue;
+        out[w++]=reg;
+        out[w++]=val;
         ifpcCnt++;
     }
     for(ULONG i=0u;i<RTL_NUMBER_OF(kPreemptPipe0Regs) && w+2u<=maxWords && preemptCnt<255u;i++) {
-        out[w++]=kPreemptPipe0Regs[i];
-        out[w++]=Gr(g,kPreemptPipe0Regs[i]);
+        ULONG reg=kPreemptPipe0Regs[i];
+        ULONG val=Gr(g,reg);
+        if(val==0xDEAFBEADu)continue;
+        out[w++]=reg;
+        out[w++]=val;
         preemptCnt++;
     }
-    for(ULONG pi=0u;pi<RTL_NUMBER_OF(kAllPipes);pi++) {
-        ULONG p=kAllPipes[pi];
+    for(ULONG pi=0u;pi<RTL_NUMBER_OF(kActivePipes);pi++) {
+        ULONG p=kActivePipes[pi];
         Pipe(g,p);
         for(ULONG i=0u;i<RTL_NUMBER_OF(kAllPipeRegs) && w+3u<=maxWords;i++) {
+            ULONG reg=kAllPipeRegs[i];
+            ULONG val=Gr(g,reg);
+            if(val==0xDEAFBEADu)continue;
             out[w++]=p<<12;
-            out[w++]=kAllPipeRegs[i];
-            out[w++]=Gr(g,kAllPipeRegs[i]);
+            out[w++]=reg;
+            out[w++]=val;
             dynCnt++;
         }
     }
@@ -1209,20 +1250,31 @@ static VOID PatchPwrupReglist(GPU *g) {
         ULONG p=kBrBvPipes[pi];
         Pipe(g,p);
         for(ULONG i=0u;i<RTL_NUMBER_OF(kBrBvRegs) && w+3u<=maxWords;i++) {
+            ULONG reg=kBrBvRegs[i];
+            ULONG val=Gr(g,reg);
+            if(val==0xDEAFBEADu)continue;
             out[w++]=p<<12;
-            out[w++]=kBrBvRegs[i];
-            out[w++]=Gr(g,kBrBvRegs[i]);
+            out[w++]=reg;
+            out[w++]=val;
             dynCnt++;
         }
     }
     Pipe(g,1);
     for(ULONG i=0u;i<RTL_NUMBER_OF(kBrOnlyRegs) && w+3u<=maxWords;i++) {
+        ULONG reg=kBrOnlyRegs[i];
+        ULONG val=(reg==REG_A8XX_RB_GC_GMEM_PROTECT)?0x0C000000u:Gr(g,reg);
+        if(val==0xDEAFBEADu)continue;
         out[w++]=1u<<12;
-        out[w++]=kBrOnlyRegs[i];
-        out[w++]=Gr(g,kBrOnlyRegs[i]);
+        out[w++]=reg;
+        out[w++]=val;
         dynCnt++;
     }
     Pipe(g,0);
+    /* Match qcdxkm8480.sys (0x140781360..0x1407813cc): append pipe-0 perfctr enables to DynamicList */
+    if(w+6u<=maxWords) {
+        out[w++]=0u; out[w++]=0x0460u; out[w++]=1u; dynCnt++;
+        out[w++]=0u; out[w++]=0x0500u; out[w++]=1u; dynCnt++;
+    }
     hdr->GpuReq=0u;
     hdr->CpuReq=0u;
     hdr->Turn=0u;
@@ -1230,6 +1282,28 @@ static VOID PatchPwrupReglist(GPU *g) {
     hdr->PreemptionListLen=(unsigned char)preemptCnt;
     hdr->DynamicListLen=(unsigned short)dynCnt;
     KeMemoryBarrier();
+}
+static VOID UpdateDynamicPwrupReglist(GPU *g,ULONG aperture,ULONG reg,ULONG value) {
+    if(!g || !g->PwrupReglist.Cpu)return;
+    GPU_PWRUP_REGLIST_HDR *hdr=(GPU_PWRUP_REGLIST_HDR *)g->PwrupReglist.Cpu;
+    GPU_U32 *out=(GPU_U32 *)(g->PwrupReglist.Cpu+sizeof(GPU_PWRUP_REGLIST_HDR));
+    ULONG dynOff=((ULONG)hdr->IfpcListLen+(ULONG)hdr->PreemptionListLen)*2u;
+    ULONG dynCnt=(ULONG)hdr->DynamicListLen;
+    ULONG maxWords=(GPU_PWRUP_REGLIST_SIZE-sizeof(GPU_PWRUP_REGLIST_HDR))/4u;
+    for(ULONG i=0u;i<dynCnt && dynOff+i*3u+3u<=maxWords;i++) {
+        if(out[dynOff+i*3u]==aperture && out[dynOff+i*3u+1u]==reg) {
+            out[dynOff+i*3u+2u]=value;
+            KeMemoryBarrier();
+            return;
+        }
+    }
+    if(dynOff+dynCnt*3u+3u<=maxWords) {
+        out[dynOff+dynCnt*3u]=aperture;
+        out[dynOff+dynCnt*3u+1u]=reg;
+        out[dynOff+dynCnt*3u+2u]=value;
+        hdr->DynamicListLen=(unsigned short)(dynCnt+1u);
+        KeMemoryBarrier();
+    }
 }
 #endif
 static NTSTATUS Core(GPU *g) {
@@ -1378,11 +1452,10 @@ static NTSTATUS Core(GPU *g) {
     g->WriteIndex=0;Gw(g,REG_A8XX_CP_SQE_CNTL,1);
     Emit(g,Packet(CP_THREAD_CONTROL,1));Emit(g,1u<<27);
 #ifdef QCDX_KM_8750
+    /* Match qcdxkm8480.sys (0x1407810ec..0x1407813dc): populate PwrupReglist BEFORE CP_ME_INIT
+     * so SQE sees the final IfpcListLen/PreemptionListLen/DynamicListLen on boot. */
     ULONGLONG pwrupVa=(g->PwrupReglist.Address)?g->PwrupReglist.Address:(g->Memory.Address+256ULL);
-    if(g->PwrupReglist.Cpu) {
-        RtlZeroMemory(g->PwrupReglist.Cpu,GPU_PWRUP_REGLIST_SIZE);
-        KeMemoryBarrier();
-    }
+    PatchPwrupReglist(g);
     Emit(g,Packet(CP_ME_INIT,7));Emit(g,0x14B);Emit(g,3);Emit(g,0x20000000);Emit(g,2);
     Emit(g,(ULONG)pwrupVa);Emit(g,(ULONG)(pwrupVa>>32));Emit(g,0x80000000);
 #else
@@ -1396,7 +1469,7 @@ static NTSTATUS Core(GPU *g) {
     status=Idle(g);if(!NT_SUCCESS(status))return status;
     Pipe(g,1);Gw(g,REG_A8XX_RB_GC_GMEM_PROTECT,0x0C000000);Pipe(g,0);
 #ifdef QCDX_KM_8750
-    PatchPwrupReglist(g);
+    UpdateDynamicPwrupReglist(g,1u<<12,REG_A8XX_RB_GC_GMEM_PROTECT,0x0C000000u);
 #endif
     Gw(g,REG_A8XX_RBBM_CGC_0_PC,0x702);
 #ifdef QCDX_KM_8750
