@@ -250,6 +250,9 @@ static BOOLEAN PreemptTriggerDirql(PVOID context) {
         return TRUE;
     }
     ULONG prevAp=PreemptEnterAperture0(g);
+    if(prevAp!=0u) {
+        (VOID)GpuFencedWrite(g,REG_A8XX_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE,(ULONG)privAddr,2u);
+    }
     (VOID)GpuFencedWrite(g,REG_A8XX_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE+1u,(ULONG)(privAddr>>32),2u);
     (VOID)GpuFencedWrite(g,REG_A8XX_CP_CONTEXT_SWITCH_SMMU_INFO,(ULONG)smmuAddr,2u);
     (VOID)GpuFencedWrite(g,REG_A8XX_CP_CONTEXT_SWITCH_SMMU_INFO+1u,(ULONG)(smmuAddr>>32),2u);

@@ -213,6 +213,10 @@ static NTSTATUS QcdxHandleMiniportEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size,
                                                      GpuGxIsOn(&a->Hardware) &&
                                                      ((Gr(&a->Hardware, REG_A6XX_GMU_AO_AHB_FENCE_CTRL) & 3u) == 0u);
                                     ext[36] = gxSafe ? (uint32_t)Gr(&a->Hardware, 0x0012u) : 0xDEAD0000u;
+                                    if (size >= sizeof(qct_escape_dada_sched_stats_t) + 156u) {
+                                        ext[37] = (uint32_t)a->Hardware.LastFenceStatus;
+                                        ext[38] = cxUp ? (uint32_t)Gr(&a->Hardware, REG_A6XX_GMU_AHB_FENCE_RANGE_0) : 0xFFFFFFFFu;
+                                    }
                                 }
                             }
                         }

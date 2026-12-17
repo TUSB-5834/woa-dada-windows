@@ -449,8 +449,12 @@ NTSTATUS GpuGmuStart(GPU *g) {
     Gw(g,REG_A6XX_GMU_CM3_BOOT_CONFIG,2);
     Gw(g,REG_A6XX_GMU_HFI_QTBL_ADDR,(ULONG)g->Hfi.Address);Gw(g,REG_A6XX_GMU_HFI_QTBL_INFO,1);
 #ifdef QCDX_KM_8750
-    /* Match Xiaomi 15 Android gen8_gmu_register_config (0x57780): fence range [0x8A0..0x8C8]. */
-    Gw(g,REG_A6XX_GMU_AHB_FENCE_RANGE_0,0x80C808A0u);
+    /* Match Linux mainline a6xx_gmu.c (A8xx) & qcdxkm8480.sys A8xx (0x14079252c):
+     * BIT(31) | (0x32 << 18) | 0x8C0 = 0x80C808C0 -> fence range [0x8C0..0x8CC] covering
+     * CP_CONTEXT_SWITCH_CNTL (0x8C0) through CP_CONTEXT_SWITCH_LEVEL_STATUS (0x8CB).
+     * Note: 0x80C808A0 (A7xx lower=0x8A0) only covered [0x8A0..0x8AC], leaving 0x8C3 outside
+     * FENCE_RANGE_0 and causing FENCE_ERR storms without waking GX on multi-ring preemption. */
+    Gw(g,REG_A6XX_GMU_AHB_FENCE_RANGE_0,0x80C808C0u);
 #else
     Gw(g,REG_A6XX_GMU_AHB_FENCE_RANGE_0,0x80C808C0);
 #endif
