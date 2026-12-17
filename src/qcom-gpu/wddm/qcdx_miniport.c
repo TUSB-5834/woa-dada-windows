@@ -712,6 +712,13 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     ULONG enable48BitGpuVa = 1u;
     (VOID)QcdxReadServiceDwordParam(L"Enable48BitGpuVa", &enable48BitGpuVa);
     a->Hardware.Enable48BitVa = enable48BitGpuVa ? 1u : 0u;
+    ULONG enableGmuIfpc = 2u; /* 0=off, 1=active at boot, 2=armed-safe (HFI feat 9 sent, OOB held until hot-flipped) */
+    (VOID)QcdxReadServiceDwordParam(L"EnableGmuIfpc", &enableGmuIfpc);
+    if (enableGmuIfpc > 2u) enableGmuIfpc = 2u;
+    a->Hardware.EnableIfpc = enableGmuIfpc;
+    ULONG ifpcHyst = 0x1680u; /* 5760 XO ticks = 300 us (matches stock Xiaomi 15 kgsl) */
+    (VOID)QcdxReadServiceDwordParam(L"IfpcHyst", &ifpcHyst);
+    a->Hardware.IfpcHyst = ifpcHyst;
 #if defined(__clang__) && (defined(_M_ARM64) || defined(__aarch64__))
     {
         ULONGLONG ctr = 0;
@@ -868,6 +875,46 @@ VOID QcdxReloadGpuThermalConfig(QCDX_ADAPTER *a) {
     ULONG enableGpuSvm = 1u;
     (VOID)QcdxReadServiceDwordParam(L"EnableGpuSvm", &enableGpuSvm);
     a->EnableGpuSvm = (enableGpuSvm <= 2u) ? enableGpuSvm : 1u;
+
+    ULONG enableGmuIfpc = a->Hardware.EnableIfpc;
+    if (QcdxReadServiceDwordParam(L"EnableGmuIfpc", &enableGmuIfpc)) {
+        if (enableGmuIfpc > 2u) enableGmuIfpc = 2u;
+        a->Hardware.EnableIfpc = enableGmuIfpc;
+        if (a->Hardware.IfpcArmed) {
+            BOOLEAN wantActive = (enableGmuIfpc == 1u) ? TRUE : FALSE;
+            if ((wantActive && !a->Hardware.IfpcActive) || (!wantActive && a->Hardware.IfpcActive)) {
+                (VOID)GpuIfpcSetActive(&a->Hardware, wantActive);
+            }
+        }
+    }
+
+    /* Hot-reload Smart DVFS + CPU-GPU Shared Thermal Budget controls (default enabled). */
+    ULONG enableSmartDvfs = 1u;
+    (VOID)QcdxReadServiceDwordParam(L"EnableSmartDvfs", &enableSmartDvfs);
+    a->Hardware.EnableSmartDvfs = enableSmartDvfs ? 1u : 0u;
+
+    ULONG smartTargetPct = 68u;
+    if (QcdxReadServiceDwordParam(L"SmartDvfsTargetPct", &smartTargetPct)) {
+        if (smartTargetPct < 45u) smartTargetPct = 45u;
+        if (smartTargetPct > 85u) smartTargetPct = 85u;
+    }
+    a->Hardware.SmartDvfsTargetPct = smartTargetPct;
+
+    ULONG cpuTargetC = 90u;
+    if (QcdxReadServiceDwordParam(L"CpuThermalTargetC", &cpuTargetC)) {
+        if (cpuTargetC != 0u) {
+            if (cpuTargetC < 75u) cpuTargetC = 75u;
+            if (cpuTargetC > 105u) cpuTargetC = 105u;
+        }
+    }
+    a->Hardware.CpuThermalTargetDeciC = cpuTargetC * 10u;
+
+    ULONG cpuFloorKhz = 660000u;
+    if (QcdxReadServiceDwordParam(L"CpuAssistFloorKhz", &cpuFloorKhz)) {
+        if (cpuFloorKhz < 342000u) cpuFloorKhz = 342000u;
+        if (cpuFloorKhz > 967000u) cpuFloorKhz = 967000u;
+    }
+    a->Hardware.CpuAssistFloorKhz = cpuFloorKhz;
 }
 
 VOID QcdxUbwcGuardTick(QCDX_ADAPTER *a) {
@@ -1256,10 +1303,8 @@ static BOOLEAN InterruptRoutine(PVOID context, ULONG message) {
     BOOLEAN handled = FALSE;
 
     ULONG preFsr = 0, preFarLo = 0, preFarHi = 0, preRbbm = 0;
+    a->Hardware.LastRbbmInt = 0u;
     if (a->Hardware.Powered && a->Hardware.Registers) {
-        if (a->Hardware.Stage >= 6) {
-            preRbbm = Gr(&a->Hardware, REG_A8XX_RBBM_INT_0_STATUS);
-        }
         if (a->Hardware.Stage >= 3 && a->Hardware.Vm[0].Tables.Mdl) {
             PUCHAR m = a->Hardware.Registers + 0xA0000;
             ULONG cb = a->Hardware.CbBase;
@@ -1275,6 +1320,7 @@ static BOOLEAN InterruptRoutine(PVOID context, ULONG message) {
     for (ULONG i = 0; i < 4 + RTL_NUMBER_OF(a->Hardware.Vm); i++) {
         if (GpuInterrupt(&a->Hardware, i)) handled = TRUE;
     }
+    preRbbm = a->Hardware.LastRbbmInt;
     if (handled && a->Hardware.Fault && !InterlockedCompareExchange(&a->Failed, (LONG)a->Hardware.Fault, 0)) {
         InterlockedIncrement(&a->TraceFaultCount);
         a->LastFaultFsr = preFsr;
@@ -1464,9 +1510,20 @@ static NTSTATUS SetPowerState(PVOID context, ULONG uid, DEVICE_POWER_STATE state
 static VOID ResetDevice(PVOID context) {
     QCDX_ADAPTER *a = context;
     InterlockedExchange(&a->Failed, STATUS_DEVICE_HARDWARE_ERROR);
-    if (a->Hardware.Powered && a->Hardware.Stage >= 6) {
-        Gw(&a->Hardware, REG_A8XX_CP_SQE_CNTL, 3);
-        Gw(&a->Hardware, REG_A8XX_RBBM_INT_0_MASK, 0);
+    if (a->Hardware.Powered && a->Hardware.Stage >= 6 && GpuGxIsOn(&a->Hardware)) {
+        BOOLEAN heldKa = FALSE;
+        if (a->Hardware.IfpcActive) {
+            Gw(&a->Hardware, REG_A8XX_GMU_PWR_COL_KEEPALIVE, 1u);
+            (VOID)Gr(&a->Hardware, REG_A8XX_GMU_PWR_COL_KEEPALIVE);
+            heldKa = TRUE;
+        }
+        if (!heldKa || (Gr(&a->Hardware, REG_A6XX_GMU_AO_AHB_FENCE_CTRL) == 0u && GpuGxIsOn(&a->Hardware))) {
+            Gw(&a->Hardware, REG_A8XX_CP_SQE_CNTL, 3);
+            Gw(&a->Hardware, REG_A8XX_RBBM_INT_0_MASK, 0);
+        }
+        if (heldKa) {
+            Gw(&a->Hardware, REG_A8XX_GMU_PWR_COL_KEEPALIVE, 0u);
+        }
     }
 }
 
@@ -1710,49 +1767,60 @@ static NTSTATUS QcdxPopulateDbgInfo(QCDX_ADAPTER *a, UINT reason, PVOID buffer, 
     hdr->RbWptr = (ULONG)(a->Hardware.WriteIndex & 8191u);
     hdr->ActiveKgslRegFix = a->Hardware.KgslRegFix;
     if (a->Hardware.Powered && a->Hardware.Registers) {
-        if (a->Hardware.Stage >= 6) {
-            Gw(&a->Hardware, REG_A8XX_CP_APERTURE_CNTL_HOST, 0);
-            (VOID)Gr(&a->Hardware, REG_A8XX_CP_APERTURE_CNTL_HOST);
-            hdr->RbRptrReg = Gr(&a->Hardware, REG_A6XX_CP_RB_RPTR);
-            hdr->RbbmIntNow = Gr(&a->Hardware, REG_A8XX_RBBM_INT_0_STATUS);
-            for (ULONG i = 0; i < 6; i++) {
-                hdr->RbbmStatus[i] = Gr(&a->Hardware, 0x12u + i);
+        if (a->Hardware.Stage >= 6 && GpuGxIsOn(&a->Hardware)) {
+            BOOLEAN heldKa = FALSE;
+            if (a->Hardware.IfpcActive) {
+                Gw(&a->Hardware, REG_A8XX_GMU_PWR_COL_KEEPALIVE, 1u);
+                (VOID)Gr(&a->Hardware, REG_A8XX_GMU_PWR_COL_KEEPALIVE);
+                heldKa = TRUE;
             }
-            hdr->RbbmBrStatus = Gr(&a->Hardware, 0x1Au);
-            hdr->RbbmBvStatus = Gr(&a->Hardware, 0x1Cu);
-            hdr->RbbmMiscStatus = Gr(&a->Hardware, 0x1Eu);
-            hdr->CpIntGlobal = Gr(&a->Hardware, 0x8B5u);
-            static const ULONG dbgPipes[3] = { 1u, 2u, 6u };
-            for (ULONG idx = 0; idx < 3; idx++) {
-                ULONG pipe = dbgPipes[idx];
-                Gw(&a->Hardware, REG_A8XX_CP_APERTURE_CNTL_HOST, pipe << 12);
+            if (!heldKa || (Gr(&a->Hardware, REG_A6XX_GMU_AO_AHB_FENCE_CTRL) == 0u && GpuGxIsOn(&a->Hardware))) {
+                Gw(&a->Hardware, REG_A8XX_CP_APERTURE_CNTL_HOST, 0);
                 (VOID)Gr(&a->Hardware, REG_A8XX_CP_APERTURE_CNTL_HOST);
-                if (pipe == 1u) {
-                    hdr->RbCtxSwitchGmem = Gr(&a->Hardware, 0x8E50u);
+                hdr->RbRptrReg = Gr(&a->Hardware, REG_A6XX_CP_RB_RPTR);
+                hdr->RbbmIntNow = Gr(&a->Hardware, REG_A8XX_RBBM_INT_0_STATUS);
+                for (ULONG i = 0; i < 6; i++) {
+                    hdr->RbbmStatus[i] = Gr(&a->Hardware, 0x12u + i);
                 }
-                hdr->PipeDbg[idx].HwFault = Gr(&a->Hardware, 0x8B3u);
-                hdr->PipeDbg[idx].IntPipe = Gr(&a->Hardware, 0x8B7u);
-                hdr->PipeDbg[idx].PipeStatus = Gr(&a->Hardware, 0x8B9u);
-                hdr->PipeDbg[idx].SqeStatus = Gr(&a->Hardware, 0x8BBu);
-                hdr->PipeDbg[idx].ChickenDbg = Gr(&a->Hardware, 0x8B2u);
-                hdr->PipeDbg[idx].RoqAvailIb1 = Gr(&a->Hardware, 0x919u);
-                hdr->PipeDbg[idx].RoqAvailIb2 = Gr(&a->Hardware, 0x91Au);
-                hdr->PipeDbg[idx].Ib1Lo = Gr(&a->Hardware, 0x900u);
-                hdr->PipeDbg[idx].Ib1Hi = Gr(&a->Hardware, 0x901u);
-                hdr->PipeDbg[idx].Ib1Rem = Gr(&a->Hardware, 0x902u);
-                hdr->PipeDbg[idx].Ib2Lo = Gr(&a->Hardware, 0x904u);
-                hdr->PipeDbg[idx].Ib2Hi = Gr(&a->Hardware, 0x905u);
-                hdr->PipeDbg[idx].Ib2Rem = Gr(&a->Hardware, 0x906u);
-                hdr->PipeDbg[idx].Ib3Lo = Gr(&a->Hardware, 0x908u);
-                hdr->PipeDbg[idx].Ib3Hi = Gr(&a->Hardware, 0x909u);
-                hdr->PipeDbg[idx].Ib3Rem = Gr(&a->Hardware, 0x90Au);
-                for (ULONG s = 0; s < 36u; s++) {
-                    Gw(&a->Hardware, 0x8F0u, s);
-                    hdr->PipeDbg[idx].SqeStat[s] = Gr(&a->Hardware, 0x8F1u);
+                hdr->RbbmBrStatus = Gr(&a->Hardware, 0x1Au);
+                hdr->RbbmBvStatus = Gr(&a->Hardware, 0x1Cu);
+                hdr->RbbmMiscStatus = Gr(&a->Hardware, 0x1Eu);
+                hdr->CpIntGlobal = Gr(&a->Hardware, 0x8B5u);
+                static const ULONG dbgPipes[3] = { 1u, 2u, 6u };
+                for (ULONG idx = 0; idx < 3; idx++) {
+                    ULONG pipe = dbgPipes[idx];
+                    Gw(&a->Hardware, REG_A8XX_CP_APERTURE_CNTL_HOST, pipe << 12);
+                    (VOID)Gr(&a->Hardware, REG_A8XX_CP_APERTURE_CNTL_HOST);
+                    if (pipe == 1u) {
+                        hdr->RbCtxSwitchGmem = Gr(&a->Hardware, 0x8E50u);
+                    }
+                    hdr->PipeDbg[idx].HwFault = Gr(&a->Hardware, 0x8B3u);
+                    hdr->PipeDbg[idx].IntPipe = Gr(&a->Hardware, 0x8B7u);
+                    hdr->PipeDbg[idx].PipeStatus = Gr(&a->Hardware, 0x8B9u);
+                    hdr->PipeDbg[idx].SqeStatus = Gr(&a->Hardware, 0x8BBu);
+                    hdr->PipeDbg[idx].ChickenDbg = Gr(&a->Hardware, 0x8B2u);
+                    hdr->PipeDbg[idx].RoqAvailIb1 = Gr(&a->Hardware, 0x919u);
+                    hdr->PipeDbg[idx].RoqAvailIb2 = Gr(&a->Hardware, 0x91Au);
+                    hdr->PipeDbg[idx].Ib1Lo = Gr(&a->Hardware, 0x900u);
+                    hdr->PipeDbg[idx].Ib1Hi = Gr(&a->Hardware, 0x901u);
+                    hdr->PipeDbg[idx].Ib1Rem = Gr(&a->Hardware, 0x902u);
+                    hdr->PipeDbg[idx].Ib2Lo = Gr(&a->Hardware, 0x904u);
+                    hdr->PipeDbg[idx].Ib2Hi = Gr(&a->Hardware, 0x905u);
+                    hdr->PipeDbg[idx].Ib2Rem = Gr(&a->Hardware, 0x906u);
+                    hdr->PipeDbg[idx].Ib3Lo = Gr(&a->Hardware, 0x908u);
+                    hdr->PipeDbg[idx].Ib3Hi = Gr(&a->Hardware, 0x909u);
+                    hdr->PipeDbg[idx].Ib3Rem = Gr(&a->Hardware, 0x90Au);
+                    for (ULONG s = 0; s < 36u; s++) {
+                        Gw(&a->Hardware, 0x8F0u, s);
+                        hdr->PipeDbg[idx].SqeStat[s] = Gr(&a->Hardware, 0x8F1u);
+                    }
                 }
+                Gw(&a->Hardware, REG_A8XX_CP_APERTURE_CNTL_HOST, 0);
+                (VOID)Gr(&a->Hardware, REG_A8XX_CP_APERTURE_CNTL_HOST);
             }
-            Gw(&a->Hardware, REG_A8XX_CP_APERTURE_CNTL_HOST, 0);
-            (VOID)Gr(&a->Hardware, REG_A8XX_CP_APERTURE_CNTL_HOST);
+            if (heldKa) {
+                Gw(&a->Hardware, REG_A8XX_GMU_PWR_COL_KEEPALIVE, 0u);
+            }
         }
         if (a->Hardware.Stage >= 3 && a->Hardware.Vm[0].Tables.Mdl) {
             PUCHAR m = a->Hardware.Registers + 0xA0000;

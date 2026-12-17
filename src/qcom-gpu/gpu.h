@@ -118,6 +118,26 @@ typedef struct {
     volatile LONG   SubSwitchedSameProc;/* Submits switching context within same TTBR0 */
     volatile LONG   SubChangedProc;     /* Submits switching TTBR0 (cross-process) */
     ULONG           EnableFastCtxSwitch;/* 1 = skip CP_WAIT_TIMESTAMP on same-TTBR0 ctx switch & SYNC_THREADS on same-ctx */
+    ULONG           EnableIfpc;         /* 0=off, 1=active (HFI feat 9 + OOB_BOOT_SLUMBER cleared), 2=armed-safe (OOB held) */
+    ULONG           IfpcHyst;           /* IFPC hysteresis in 19.2 MHz XO ticks (default 0x1680 = 300 us) */
+    ULONG           IfpcArmed;          /* 1 = GMU HFI_FEATURE_IFPC (9) ACKed at boot */
+    ULONG           IfpcActive;         /* 1 = OOB_BOOT_SLUMBER cleared (GX free to IFPC-collapse when idle) */
+    ULONG           IfpcBootOobHeld;    /* 1 = OOB_BOOT_SLUMBER currently held by KMD */
+    ULONG           IfpcGpuOobRef;      /* Refcount for OOB_GPU_SET (protected by PowerLock) */
+    volatile LONG   IfpcCount;          /* Hardware XOCLK_4 IFPC collapse counter snapshot */
+    volatile LONG   IfpcFencedRetries;  /* Count of AHB fence dropped writes retried on IFPC wake */
+    volatile LONG   IfpcFencedTimeouts; /* Count of AHB fence write timeouts (must remain 0) */
+    volatile LONG   IfpcFenceErrCount;  /* Count of non-fatal GMU AO FENCE_ERR (bit 3) IRQs */
+    volatile LONG   IfpcAhbBusErrCount; /* Count of non-fatal GMU AO HOST_AHB_BUS_ERROR (bit 5) IRQs */
+    ULONG           LastRbbmInt;        /* Last RBBM_INT_0_STATUS captured safely under keepalive in ISR */
+    ULONG           LastFenceStatus;    /* Last GMU_AHB_FENCE_STATUS (0x23B13) seen on FENCE_ERR */
+    ULONG           EnableSmartDvfs;    /* 1 = EWMA target-util DVFS + CPU/GPU shared thermal budget, 0 = legacy */
+    ULONG           SmartDvfsTargetPct; /* Target GPU busy % for proportional scaling (default 68, range 45..85) */
+    ULONG           CpuThermalTargetDeciC; /* CPU TSENS threshold to assist CPU thermal budget (default 900 = 90.0 C, 0 = off) */
+    ULONG           CpuAssistFloorKhz;  /* Soft GPU floor under CPU thermal assist (default 660000 kHz = 660 MHz / SVS_L0) */
+    ULONG           SmoothUtilPct;      /* EWMA smoothed GPU utilization (0..100%) */
+    ULONG           CpuAssistBand;      /* Current CPU-assist cooling band (0 = no cap) */
+    ULONGLONG       CpuAssistLast;      /* Timestamp (100ns) of last CPU-assist step */
 #endif
 } GPU;
 VOID GpuInitialize(GPU *gpu,GPU_SYNCHRONIZE synchronize,PVOID host);
@@ -186,6 +206,15 @@ NTSTATUS GpuWait(GPU *gpu,ULONGLONG fence,ULONGLONG timeout);
 VOID GpuSmc(ULONGLONG *registers);
 NTSTATUS GpuGmuStart(GPU *gpu);
 VOID GpuGmuStop(GPU *gpu);
+#ifdef QCDX_KM_8750
+NTSTATUS GpuGmuNotifyGpuStart(GPU *gpu);
+BOOLEAN GpuGxIsOn(GPU *gpu);
+NTSTATUS GpuOobSet(GPU *gpu,ULONG oobType);
+VOID GpuOobClear(GPU *gpu,ULONG oobType);
+NTSTATUS GpuFencedWrite(GPU *gpu,ULONG regWord,ULONG value,ULONG fenceMask);
+NTSTATUS GpuWaitActiveTransition(GPU *gpu);
+NTSTATUS GpuIfpcSetActive(GPU *gpu,BOOLEAN active);
+#endif
 NTSTATUS GpuSetFrequency(GPU *gpu,ULONG index);
 VOID GpuGovern(GPU *gpu);
 LONG GpuTemperature(GPU *gpu);

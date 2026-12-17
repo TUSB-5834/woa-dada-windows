@@ -19,7 +19,12 @@ static VOID Emit(GPU *g,ULONG value) {
     ((PULONG)g->Ring.Cpu)[g->WriteIndex++&8191]=value;
 }
 static VOID Flush(GPU *g) {
-    KeMemoryBarrier();Gw(g,REG_A6XX_CP_RB_WPTR,g->WriteIndex&8191);
+    KeMemoryBarrier();
+#ifdef QCDX_KM_8750
+    (VOID)GpuFencedWrite(g,REG_A6XX_CP_RB_WPTR,g->WriteIndex&8191,1u);
+#else
+    Gw(g,REG_A6XX_CP_RB_WPTR,g->WriteIndex&8191);
+#endif
 }
 static NTSTATUS Idle(GPU *g) {
     Flush(g);
@@ -90,6 +95,7 @@ static BOOLEAN PreemptTriggerDirql(PVOID context) {
     if(curState==GPU_PREEMPT_TRIGGERED) {
         /* If hardware already cleared STOP (missed/coalesced CP_SW IRQ), complete immediately.
          * Never complete while STOP is still 1 (a delayed CP_SW from a prior inline switch may still be latched). */
+        if(!GpuGxIsOn(g) || Gr(g,REG_A6XX_GMU_AO_AHB_FENCE_CTRL)!=0u)return TRUE;
         ULONG prevAp0=PreemptEnterAperture0(g);
         ULONG sw0=Gr(g,REG_A8XX_CP_CONTEXT_SWITCH_CNTL);
         if(!(sw0 & GPU_CTX_SW_CNTL_STOP)) {
@@ -122,7 +128,6 @@ static BOOLEAN PreemptTriggerDirql(PVOID context) {
     }
     ULONG cur=g->CurRing;
     if(cur>=n)cur=0u;
-    ULONG prevAp=PreemptEnterAperture0(g);
     ULONG best=GpuSelectNextRingPure(n,cur,memFence,submitted,rptr,wptr);
     /* Anti-starvation aging (50 ms): if a lower-priority ring has pending work waiting
      * >= 50 ms without running while higher-priority rings keep busy (e.g. 144Hz DWM + WGC
@@ -152,18 +157,31 @@ static BOOLEAN PreemptTriggerDirql(PVOID context) {
         g->RingSwitchWaitStart=0ULL;
         if(wptr[cur]!=g->Rings[cur].HwWptr) {
             KeMemoryBarrier();
-            Gw(g,REG_A6XX_CP_RB_WPTR,wptr[cur]);
+            /* Fenced CP_RB_WPTR write wakes GX cleanly from IFPC without touching CP_APERTURE_CNTL_HOST */
+            (VOID)GpuFencedWrite(g,REG_A6XX_CP_RB_WPTR,wptr[cur],1u);
             g->Rings[cur].HwWptr=wptr[cur];
             g->Rings[cur].HwSubmitted=submitted[cur];
         }
-        PreemptLeaveAperture0(g,prevAp);
         return TRUE;
     }
-    /* Guard against hardware still clearing STOP from a prior transition */
-    if(Gr(g,REG_A8XX_CP_CONTEXT_SWITCH_CNTL) & GPU_CTX_SW_CNTL_STOP) {
-        InterlockedExchange(&g->RingSwitchPending,1);
-        PreemptLeaveAperture0(g,prevAp);
-        return TRUE;
+    /* Guard against hardware still clearing STOP from a prior transition.
+     * Assert PREEMPT_KEEPALIVE (0x1F7E5) BEFORE touching any GX register so GX cannot collapse
+     * mid-check; if GX is already collapsed or fenced, STOP cannot be asserted. */
+    BOOLEAN heldPreemptKeepalive=FALSE;
+    if(GpuGxIsOn(g)) {
+        Gw(g,REG_A8XX_GMU_PWR_COL_PREEMPT_KEEPALIVE,1u);
+        (VOID)Gr(g,REG_A8XX_GMU_PWR_COL_PREEMPT_KEEPALIVE);
+        heldPreemptKeepalive=TRUE;
+        if(Gr(g,REG_A6XX_GMU_AO_AHB_FENCE_CTRL)==0u && GpuGxIsOn(g)) {
+            ULONG prevApChk=PreemptEnterAperture0(g);
+            BOOLEAN stopBusy=(Gr(g,REG_A8XX_CP_CONTEXT_SWITCH_CNTL) & GPU_CTX_SW_CNTL_STOP) != 0u;
+            PreemptLeaveAperture0(g,prevApChk);
+            if(stopBusy) {
+                Gw(g,REG_A8XX_GMU_PWR_COL_PREEMPT_KEEPALIVE,0u);
+                InterlockedExchange(&g->RingSwitchPending,1);
+                return TRUE;
+            }
+        }
     }
     /* Drain-to-Idle Multi-Ring (PreemptLevel == 0): never arm STOP=1 while cur ring is still
      * mid-IB1 (avoids Adreno 830 SQE 0x0211 BR/BV deadlock with Qualcomm D3D11/WGC UMDs).
@@ -180,8 +198,8 @@ static BOOLEAN PreemptTriggerDirql(PVOID context) {
     if(g->PreemptLevel==0u && !curDrained) {
         if(!g->RingSwitchWaitStart) g->RingSwitchWaitStart=nowAge;
         if(nowAge>=g->RingSwitchWaitStart && (nowAge-g->RingSwitchWaitStart)<1000000ULL) {
+            if(heldPreemptKeepalive)Gw(g,REG_A8XX_GMU_PWR_COL_PREEMPT_KEEPALIVE,0u);
             InterlockedExchange(&g->RingSwitchPending,1);
-            PreemptLeaveAperture0(g,prevAp);
             return TRUE;
         }
     }
@@ -194,7 +212,7 @@ static BOOLEAN PreemptTriggerDirql(PVOID context) {
     GPU_SMMU_INFO *smmu=(GPU_SMMU_INFO *)g->Rings[best].SmmuInfo.Cpu;
     GPU_PREEMPT_RECORD *rec=(GPU_PREEMPT_RECORD *)g->Rings[best].PreemptRecord.Cpu;
     if(!smmu || !rec) {
-        PreemptLeaveAperture0(g,prevAp);
+        if(heldPreemptKeepalive)Gw(g,REG_A8XX_GMU_PWR_COL_PREEMPT_KEEPALIVE,0u);
         return TRUE;
     }
     smmu->Ttbr0=ttbr0;
@@ -211,25 +229,29 @@ static BOOLEAN PreemptTriggerDirql(PVOID context) {
     }
     KeMemoryBarrier();
 
-    /* Keep GX powered during preemption (posted-write readback), program restore buffers, then trigger 0x08C0 */
-    Gw(g,REG_A8XX_GMU_PWR_COL_PREEMPT_KEEPALIVE,1u);
-    (VOID)Gr(g,REG_A8XX_GMU_PWR_COL_PREEMPT_KEEPALIVE);
-    Gw64(g,REG_A8XX_CP_CONTEXT_SWITCH_SMMU_INFO,g->Rings[best].SmmuInfo.Address);
-    Gw64(g,REG_A8XX_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE,g->Rings[best].PreemptRecord.Address);
-    Gw64(g,REG_A8XX_CP_CONTEXT_SWITCH_NON_PRIV_RESTORE,g->Rings[best].PreemptRecord.Address+GPU_PREEMPT_NONPRIV_OFF);
+    /* Keep GX powered during preemption (posted-write readback), then wake GX via fenced write to
+     * 0x8C3 + active transition wait (exact match to Xiaomi 15 kgsl gen8_preemption_trigger 0x66400). */
+    if(!heldPreemptKeepalive) {
+        Gw(g,REG_A8XX_GMU_PWR_COL_PREEMPT_KEEPALIVE,1u);
+        (VOID)Gr(g,REG_A8XX_GMU_PWR_COL_PREEMPT_KEEPALIVE);
+    }
+    ULONGLONG privAddr=g->Rings[best].PreemptRecord.Address;
+    ULONGLONG nonPrivAddr=privAddr+GPU_PREEMPT_NONPRIV_OFF;
+    ULONGLONG smmuAddr=g->Rings[best].SmmuInfo.Address;
+    (VOID)GpuFencedWrite(g,REG_A8XX_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE,(ULONG)privAddr,2u);
+    (VOID)GpuWaitActiveTransition(g);
+    for(ULONG fw=0u;fw<100u && Gr(g,REG_A6XX_GMU_AO_AHB_FENCE_CTRL)!=0u;fw++)KeStallExecutionProcessor(5);
+    ULONG prevAp=PreemptEnterAperture0(g);
+    (VOID)GpuFencedWrite(g,REG_A8XX_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE+1u,(ULONG)(privAddr>>32),2u);
+    (VOID)GpuFencedWrite(g,REG_A8XX_CP_CONTEXT_SWITCH_SMMU_INFO,(ULONG)smmuAddr,2u);
+    (VOID)GpuFencedWrite(g,REG_A8XX_CP_CONTEXT_SWITCH_SMMU_INFO+1u,(ULONG)(smmuAddr>>32),2u);
+    (VOID)GpuFencedWrite(g,REG_A8XX_CP_CONTEXT_SWITCH_NON_PRIV_RESTORE,(ULONG)nonPrivAddr,2u);
+    (VOID)GpuFencedWrite(g,REG_A8XX_CP_CONTEXT_SWITCH_NON_PRIV_RESTORE+1u,(ULONG)(nonPrivAddr>>32),2u);
     g->NextRing=best;
     g->PreemptTriggerTime=KeQueryInterruptTime();
     InterlockedExchange(&g->PreemptState,GPU_PREEMPT_TRIGGERED);
     InterlockedIncrement64(&g->PreemptTriggerCount);
 
-    /* Level-0 IB1/Yield-boundary preemption by default across all rings (including RB3) to avoid
-     * SQE 0x0211/0x0351 mid-IB1 BR/BV stalls with Qualcomm closed-source UMD CP_SET_MARKER state.
-     * Keep SKIP_SAVE_RESTORE=0 by default (matching qcdxkm8480.sys 0x121/0x161): Qualcomm Windows
-     * D3D11/D3D12 UMDs rely on dirty-state tracking across submits within the same context, so
-     * skipping HW priv/non-priv save/restore while SubmitRootBatchMultiRing preserves per-ring
-     * LastContextCookie allows RB1 to corrupt RB0's registers and silently hang RB0 (ResetHwEngine).
-     * Also match qcdxkm8480.sys (0x1400454d0..0x140045568): retry CP_CONTEXT_SWITCH_CNTL write
-     * while GMU AHB_FENCE_STATUS (0x23B13) bit 1 indicates a dropped/fenced AHB write. */
     BOOLEAN curIdle=curDrained || ((memFence[cur]>=submitted[cur]) && (rptr[cur]==wptr[cur])) ||
                     (rptr[cur]==g->Rings[cur].HwWptr);
     ULONG effLevel = GpuSelectPreemptLevelPure(g->PreemptLevel, cur);
@@ -238,12 +260,7 @@ static BOOLEAN PreemptTriggerDirql(PVOID context) {
     /* Clear any stale CP_SW bit left over from a prior inline-completed switch before arming STOP */
     Gw(g,REG_A8XX_RBBM_INT_CLEAR_CMD,A8XX_RBBM_INT_0_CP_SW);
     KeMemoryBarrier();
-    for(ULONG ahbTry=0u; ahbTry<50u; ahbTry++) {
-        Gw(g,REG_A8XX_CP_CONTEXT_SWITCH_CNTL,cntl);
-        KeMemoryBarrier();
-        if(!(Gr(g,0x23B13u) & 2u)) break;
-        KeStallExecutionProcessor(1);
-    }
+    (VOID)GpuFencedWrite(g,REG_A8XX_CP_CONTEXT_SWITCH_CNTL,cntl,2u);
     ULONG swAfter=Gr(g,REG_A8XX_CP_CONTEXT_SWITCH_CNTL);
     if(curIdle) {
         /* Switching away from an already-idle ring completes in a few microseconds on A830
@@ -303,13 +320,13 @@ static VOID PreemptIrqDirql(GPU *g) {
      * before WC rec->Wptr is visible to CP fetch, skipping CP_RB_WPTR leaves the ring stalled
      * until WDDM ResetHwEngine fires 2 s later. */
     KeMemoryBarrier();
-    Gw(g,REG_A6XX_CP_RB_WPTR,curW);
+    (VOID)GpuFencedWrite(g,REG_A6XX_CP_RB_WPTR,curW,1u);
     (VOID)Gr(g,REG_A6XX_CP_RB_WPTR);
     g->Rings[cur].HwWptr=curW;
     g->Rings[cur].HwSubmitted=curSub;
     InterlockedExchange(&g->PreemptState,GPU_PREEMPT_NONE);
-    Gw(g,REG_A8XX_GMU_PWR_COL_PREEMPT_KEEPALIVE,0u);
     PreemptLeaveAperture0(g,prevAp);
+    Gw(g,REG_A8XX_GMU_PWR_COL_PREEMPT_KEEPALIVE,0u);
 
     /* Re-evaluate immediately in case higher-priority work arrived or curRing drained */
     (VOID)PreemptTriggerDirql(g);
@@ -335,6 +352,7 @@ static BOOLEAN PreemptTimeoutDirql(PVOID context) {
     GPU *g=(GPU *)context;
     if(!g || !g->Online || g->Fault || g->NrRings<=1u)return TRUE;
     if(InterlockedCompareExchange(&g->PreemptState,0,0)!=GPU_PREEMPT_TRIGGERED)return TRUE;
+    if(!GpuGxIsOn(g) || Gr(g,REG_A6XX_GMU_AO_AHB_FENCE_CTRL)!=0u)return TRUE;
     ULONG prevAp=PreemptEnterAperture0(g);
     ULONG rbbmInt=Gr(g,REG_A8XX_RBBM_INT_0_STATUS);
     ULONG swCntl=Gr(g,REG_A8XX_CP_CONTEXT_SWITCH_CNTL);
@@ -630,7 +648,11 @@ NTSTATUS GpuSubmitRootBatch(GPU *g,const GPU_IB *entries,ULONG count,ULONGLONG r
 #endif
     KIRQL old;KeAcquireSpinLock(&g->RingLock,&old);
     if(!g->Online || !g->Ring.Mdl || !g->Ring.Cpu || !g->Memory.Mdl || !g->Memory.Cpu){KeReleaseSpinLock(&g->RingLock,old);return STATUS_DEVICE_NOT_READY;}
+#ifdef QCDX_KM_8750
+    ULONG read=(*(volatile ULONG *)(g->Memory.Cpu+64))&8191;
+#else
     ULONG read=Gr(g,REG_A6XX_CP_RB_RPTR)&8191;
+#endif
     ULONG space=(read-g->WriteIndex-1)&8191;
     ULONGLONG defaultRoot=g->Vm[0].Tables.Physical;if(!root)root=defaultRoot;
     if(!root || (root&4095) || (root>>44)){KeReleaseSpinLock(&g->RingLock,old);return STATUS_INVALID_PARAMETER;}
@@ -736,6 +758,8 @@ NTSTATUS GpuSubmitRootBatch(GPU *g,const GPU_IB *entries,ULONG count,ULONGLONG r
         const GPU_IB *s=entries+i;
         Emit(g,Packet(CP_INDIRECT_BUFFER,3));Emit(g,(ULONG)s->Address);Emit(g,(ULONG)(s->Address>>32));Emit(g,s->Words);
     }
+    Emit(g,Packet(CP_THREAD_CONTROL,1));Emit(g,0x80000003u);
+    Emit(g,Packet(CP_SET_MARKER,1));Emit(g,GPU_MARKER_IFPC_ENABLE);
 #else
     if(space<4*count+48*(restore?2:1)+n+restore || g->Submitted>=MAXULONG-(restore?2:1)){KeReleaseSpinLock(&g->RingLock,old);return STATUS_DEVICE_BUSY;}
     Emit(g,Packet(CP_THREAD_CONTROL,1));Emit(g,0x80000001);
@@ -868,7 +892,7 @@ NTSTATUS GpuRestoreDefaultRoot(GPU *g,ULONGLONG targetRoot) {
     }
     GPU_U32 restoreWords[GPU_PAGETABLE_PREAMBLE_MAX_WORDS];
     ULONG n=GpuBuildPageTablePreambleEx(restoreWords,RTL_NUMBER_OF(restoreWords),g->Memory.Address,(ULONG)g->Submitted,defaultRoot,g->PerfCtrActiveCount==0);
-    ULONG read=Gr(g,REG_A6XX_CP_RB_RPTR)&8191;
+    ULONG read=(*(volatile ULONG *)(g->Memory.Cpu+64))&8191;
     ULONG space=(read-g->WriteIndex-1)&8191;
     if(!n || space<n+48u || g->Submitted>=MAXULONG-1) {
         KeReleaseSpinLock(&g->RingLock,old);return STATUS_DEVICE_BUSY;
@@ -942,6 +966,11 @@ static NTSTATUS Buffers(GPU *g) {
     if(NT_SUCCESS(status) && g->NrRings<=1u) {
         status=GpuAllocate(&g->CtxSave,0x200000u);
         if(NT_SUCCESS(status))status=GpuMap(g,0,&g->CtxSave,0x40100000ULL);
+        if(NT_SUCCESS(status) && g->EnableIfpc && !g->PwrupReglist.Cpu) {
+            NTSTATUS pSt=GpuAllocate(&g->PwrupReglist,GPU_PWRUP_REGLIST_SIZE);
+            if(NT_SUCCESS(pSt))pSt=GpuMap(g,0,&g->PwrupReglist,GPU_PWRUP_REGLIST_VA);
+            if(!NT_SUCCESS(pSt)){GpuUnmap(g,0,&g->PwrupReglist);GpuFree(&g->PwrupReglist);}
+        }
     }
 #endif
     return status;
@@ -1002,15 +1031,18 @@ NTSTATUS GpuPerfCounterWriteSelect(GPU *g,ULONG pipe,ULONG selReg,ULONG countabl
     KeWaitForSingleObject(&g->PowerLock,Executive,KernelMode,FALSE,NULL);
     NTSTATUS status=STATUS_DEVICE_NOT_READY;
     if(g->Online && g->Registers && !g->Fault) {
-        Pipe(g,0);
-        Gw(g,0x0460u,1u); /* RBBM_PERFCTR_CNTL */
-        Gw(g,0x0500u,1u); /* RBBM_SLICE_PERFCTR_CNTL */
-        if(pipe)Pipe(g,pipe);
-        Gw(g,selReg,countable);
-        if(selReg>=0x0441u && selReg<=0x0444u)Gw(g,0x05E0u+(selReg-0x0441u),countable);
-        else if(selReg>=0x9E30u && selReg<=0x9E3Fu)Gw(g,0x9F00u+(selReg-0x9E30u),countable);
-        if(pipe)Pipe(g,0);
-        status=STATUS_SUCCESS;
+        status=GpuOobSet(g,GPU_OOB_GPU_SET);
+        if(NT_SUCCESS(status)) {
+            Pipe(g,0);
+            Gw(g,0x0460u,1u); /* RBBM_PERFCTR_CNTL */
+            Gw(g,0x0500u,1u); /* RBBM_SLICE_PERFCTR_CNTL */
+            if(pipe)Pipe(g,pipe);
+            Gw(g,selReg,countable);
+            if(selReg>=0x0441u && selReg<=0x0444u)Gw(g,0x05E0u+(selReg-0x0441u),countable);
+            else if(selReg>=0x9E30u && selReg<=0x9E3Fu)Gw(g,0x9F00u+(selReg-0x9E30u),countable);
+            if(pipe)Pipe(g,0);
+            GpuOobClear(g,GPU_OOB_GPU_SET);
+        }
     }
     KeReleaseMutex(&g->PowerLock,FALSE);
     return status;
@@ -1020,36 +1052,44 @@ NTSTATUS GpuPerfCounterRead(GPU *g,ULONG regLo,BOOLEAN doFlush,PULONG outLo,PULO
     KeWaitForSingleObject(&g->PowerLock,Executive,KernelMode,FALSE,NULL);
     NTSTATUS status=STATUS_DEVICE_NOT_READY;
     if(g->Online && g->Registers && !g->Fault) {
-        Pipe(g,0);
         if(regLo==0x08E7u) {
-            ULONG hi1=Gr(g,0x08E8u),lo=Gr(g,0x08E7u),hi2=Gr(g,0x08E8u);
-            if(hi1!=hi2){lo=Gr(g,0x08E7u);hi1=hi2;}
+            /* Read GMU AO always-on counter (CX/AO domain, safe during IFPC without waking GX) */
+            ULONG hi1=Gr(g,REG_A6XX_GMU_ALWAYS_ON_COUNTER_L+1u),lo=Gr(g,REG_A6XX_GMU_ALWAYS_ON_COUNTER_L),hi2=Gr(g,REG_A6XX_GMU_ALWAYS_ON_COUNTER_L+1u);
+            if(hi1!=hi2){lo=Gr(g,REG_A6XX_GMU_ALWAYS_ON_COUNTER_L);hi1=hi2;}
             *outLo=lo;*outHi=hi1;
+            status=STATUS_SUCCESS;
         } else {
-            if(doFlush) {
-                Gw(g,0x044Cu,1u); /* RBBM_PERFCTR_FLUSH_HOST_CMD */
-                Gw(g,0x05EBu,1u); /* RBBM_SLICE_PERFCTR_FLUSH_HOST_CMD */
-                KeMemoryBarrier();
-                (VOID)GpuPoll(g->Registers,0x01A1u*4u,1u,1u,200u);
+            status=GpuOobSet(g,GPU_OOB_GPU_SET);
+            if(NT_SUCCESS(status)) {
+                Pipe(g,0);
+                if(doFlush) {
+                    Gw(g,0x044Cu,1u); /* RBBM_PERFCTR_FLUSH_HOST_CMD */
+                    Gw(g,0x05EBu,1u); /* RBBM_SLICE_PERFCTR_FLUSH_HOST_CMD */
+                    KeMemoryBarrier();
+                    (VOID)GpuPoll(g->Registers,0x01A1u*4u,1u,1u,200u);
+                }
+                *outLo=Gr(g,regLo);
+                *outHi=Gr(g,regLo+1u);
+                GpuOobClear(g,GPU_OOB_GPU_SET);
             }
-            *outLo=Gr(g,regLo);
-            *outHi=Gr(g,regLo+1u);
         }
-        status=STATUS_SUCCESS;
     }
     KeReleaseMutex(&g->PowerLock,FALSE);
     return status;
 }
 static VOID PatchPwrupReglist(GPU *g) {
-    if(!g || g->NrRings<=1u || !g->PwrupReglist.Cpu)return;
+    if(!g || !g->PwrupReglist.Cpu)return;
     /* Populate A8xx CP_ME_INIT power-up / preemption register restore list so SQE restores
-     * non-context GMEM/UCHE/SP/TPL1/GRAS/PC/VFD/RB registers after every hardware preemption. */
+     * non-context GMEM/UCHE/SP/TPL1/GRAS/PC/VFD/RB registers after every IFPC wakeup and
+     * hardware preemption (superset of Xiaomi 15 gen8_ifpc_pwrup_reglist / gen8_pwrup_reglist). */
     static const ULONG kIfpcPipe0Regs[]={
         REG_A8XX_RBBM_NC_MODE_CNTL,
         REG_A8XX_RBBM_SLICE_NC_MODE_CNTL,
+        0x05ECu, /* RBBM_SLICE_PERFCTR / gen8_ifpc_pwrup_reglist */
         REG_A8XX_CP_INTERRUPT_STATUS_MASK_GLOBAL,
         0x0460u, /* RBBM_PERFCTR_CNTL */
         0x0500u, /* RBBM_SLICE_PERFCTR_CNTL */
+        0xAE12u, 0xAE13u, /* SP gen8_ifpc_pwrup_reglist */
     };
     static const ULONG kPreemptPipe0Regs[]={
         REG_A6XX_SP_NC_MODE_CNTL,
@@ -1064,6 +1104,7 @@ static VOID PatchPwrupReglist(GPU *g) {
         REG_A8XX_UCHE_CCHE_MODE_CNTL,
         REG_A8XX_UCHE_CCHE_CACHE_WAYS,
         REG_A8XX_UCHE_CCHE_GC_GMEM_RANGE_MIN, REG_A8XX_UCHE_CCHE_GC_GMEM_RANGE_MIN+1u,
+        0x0F0Au, 0x0F0Bu, /* UCHE_CCHE_GC_GMEM_RANGE_MAX (gen8_pwrup_reglist) */
         REG_A8XX_UCHE_CCHE_TRAP_BASE,         REG_A8XX_UCHE_CCHE_TRAP_BASE+1u,
         REG_A8XX_UCHE_CCHE_WRITE_THRU_BASE,   REG_A8XX_UCHE_CCHE_WRITE_THRU_BASE+1u,
         REG_A8XX_UCHE_HW_DBG_CNTL,
@@ -1072,6 +1113,7 @@ static VOID PatchPwrupReglist(GPU *g) {
         REG_A8XX_VSC_KMD_DBG_ECO_CNTL,
         REG_A7XX_SP_HLSQ_TIMEOUT_THRESHOLD_DP,
         REG_A8XX_SP_HLSQ_GC_GMEM_RANGE_MIN,   REG_A8XX_SP_HLSQ_GC_GMEM_RANGE_MIN+1u,
+        0xAE6Du, /* gen8_pwrup_reglist */
         REG_A6XX_TPL1_NC_MODE_CNTL,
         REG_A6XX_TPL1_DBG_ECO_CNTL,
         REG_A6XX_TPL1_DBG_ECO_CNTL1,
@@ -1081,7 +1123,7 @@ static VOID PatchPwrupReglist(GPU *g) {
         0xB610u,0xB611u,0xB612u,0xB613u,0xB614u,
         0xB615u,0xB616u,0xB617u,0xB618u,0xB619u,
     };
-    static const ULONG kAllPipes[]={1u,2u,4u,5u,6u,7u};
+    static const ULONG kAllPipes[]={1u,2u,3u,4u,5u,6u,7u};
     static const ULONG kAllPipeRegs[]={
         REG_A8XX_CP_APRIV_CNTL_PIPE,
         REG_A8XX_CP_HW_FAULT_STATUS_MASK_PIPE,
@@ -1113,6 +1155,7 @@ static VOID PatchPwrupReglist(GPU *g) {
         REG_A8XX_RB_RESOLVE_PREFETCH_CNTL,
         REG_A8XX_RB_CMP_DBG_ECO_CNTL,
         REG_A8XX_RB_GC_GMEM_PROTECT,
+        REG_A8XX_RB_GC_GMEM_PROTECT+1u,
         REG_A6XX_RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE,
     };
     RtlZeroMemory(g->PwrupReglist.Cpu,GPU_PWRUP_REGLIST_SIZE);
@@ -1176,6 +1219,15 @@ static NTSTATUS Core(GPU *g) {
     NTSTATUS status=GpuPoll(g->Registers,REG_A6XX_GMU_GMU2HOST_INTR_INFO*4,0x80000000,0x80000000,100000);
     Gw(g,REG_A6XX_GMU_GMU2HOST_INTR_CLR,0x80000000);
     if(!NT_SUCCESS(status))return status;
+#ifdef QCDX_KM_8750
+    g->IfpcBootOobHeld=1u;
+    g->IfpcActive=0u;
+    g->IfpcGpuOobRef=0u;
+    /* Match Xiaomi 15 gen8_gpu_boot (0x5a868 -> 0x5a888): send HFI_MSG_START (10) and enable
+     * GMU power counters (0x1FC40/0x1FC41/0x1FC10) right after OOB_BOOT_SLUMBER is held. */
+    status=GpuGmuNotifyGpuStart(g);
+    if(!NT_SUCCESS(status))return status;
+#endif
     g->Stage=6;
     Pipe(g,0);Gw(g,REG_A6XX_GBIF_HALT,0);Gw(g,REG_A8XX_RBBM_GBIF_HALT,0);
     Gw(g,REG_A6XX_RBBM_SECVID_TSB_CNTL,0);Gw64(g,REG_A6XX_RBBM_SECVID_TSB_TRUSTED_BASE,0);Gw(g,REG_A6XX_RBBM_SECVID_TSB_TRUSTED_SIZE,0);
@@ -1302,8 +1354,8 @@ static NTSTATUS Core(GPU *g) {
     g->WriteIndex=0;Gw(g,REG_A8XX_CP_SQE_CNTL,1);
     Emit(g,Packet(CP_THREAD_CONTROL,1));Emit(g,1u<<27);
 #ifdef QCDX_KM_8750
-    ULONGLONG pwrupVa=(g->NrRings>1u && g->PwrupReglist.Address)?g->PwrupReglist.Address:(g->Memory.Address+256ULL);
-    if(g->NrRings>1u && g->PwrupReglist.Cpu) {
+    ULONGLONG pwrupVa=(g->PwrupReglist.Address)?g->PwrupReglist.Address:(g->Memory.Address+256ULL);
+    if(g->PwrupReglist.Cpu) {
         RtlZeroMemory(g->PwrupReglist.Cpu,GPU_PWRUP_REGLIST_SIZE);
         KeMemoryBarrier();
     }
@@ -1340,11 +1392,14 @@ static NTSTATUS Core(GPU *g) {
     if(NT_SUCCESS(status) && *(volatile ULONG *)(g->Memory.Cpu+128)!=0x08308750)status=STATUS_DEVICE_DATA_ERROR;
 #ifdef QCDX_KM_8750
     if(NT_SUCCESS(status) && g->NrRings>1u) {
-        /* Linux a8xx_preempt_start (a8xx_gpu.c:473-491): program RB0 pseudo-regs + postamble & yield */
+        /* Linux a8xx_preempt_start (a8xx_gpu.c:473-491): program RB0 pseudo-regs + postamble & yield,
+         * followed by IFPC_ENABLE (0x100) so CP permits IFPC collapse on idle boot. */
         ULONG w=g->WriteIndex;
         EmitRingWord(g,0u,&w,Packet(CP_THREAD_CONTROL,1u));EmitRingWord(g,0u,&w,1u);
         EmitRingWord(g,0u,&w,Packet(CP_SET_PROTECTED_MODE,1u));EmitRingWord(g,0u,&w,0u);
         EmitPseudoRegAndAmble(g,0u,&w,g->Vm[0].Tables.Physical,TRUE);
+        EmitRingWord(g,0u,&w,Packet(CP_THREAD_CONTROL,1u));EmitRingWord(g,0u,&w,0x80000003u);
+        EmitRingWord(g,0u,&w,Packet(CP_SET_MARKER,1u));EmitRingWord(g,0u,&w,GPU_MARKER_IFPC_ENABLE);
         EmitYield(g,0u,&w);
         g->WriteIndex=w;
         status=Idle(g);
@@ -1355,6 +1410,17 @@ static NTSTATUS Core(GPU *g) {
             g->Rings[0].HwSubmitted=g->Submitted;
             g->Rings[0].HeadPacked=(LONG64)((((ULONGLONG)(g->WriteIndex & GPU_RING_MASK))<<32) | (g->Submitted & 0xFFFFFFFFULL));
         }
+    } else if(NT_SUCCESS(status) && g->IfpcArmed) {
+        Emit(g,Packet(CP_THREAD_CONTROL,1u));Emit(g,0x80000003u);
+        Emit(g,Packet(CP_SET_MARKER,1u));Emit(g,GPU_MARKER_IFPC_ENABLE);
+        status=Idle(g);
+    }
+    /* Release OOB_BOOT_SLUMBER when IFPC is active (EnableIfpc == 1), matching gen8_gpu_boot 0x5a9f8.
+     * In EnableIfpc == 2 (boot-safe armed mode), keep OOB_BOOT_SLUMBER held until hot-flipped to 1. */
+    if(NT_SUCCESS(status) && g->IfpcArmed && g->EnableIfpc==1u && g->IfpcBootOobHeld) {
+        GpuOobClear(g,GPU_OOB_BOOT_SLUMBER);
+        g->IfpcBootOobHeld=0u;
+        g->IfpcActive=1u;
     }
 #endif
     return status;
@@ -1408,6 +1474,11 @@ static VOID StopLocked(GPU *g) {
     KIRQL old;KeAcquireSpinLock(&g->RingLock,&old);g->Online=FALSE;KeReleaseSpinLock(&g->RingLock,old);
     if(g->Powered && g->Stage>=6) {
 #ifdef QCDX_KM_8750
+        if(!g->IfpcBootOobHeld) {
+            (VOID)GpuOobSet(g,GPU_OOB_BOOT_SLUMBER);
+            g->IfpcBootOobHeld=1u;
+            g->IfpcActive=0u;
+        }
         if(g->NrRings>1u) {
             Gw(g,REG_A8XX_GMU_PWR_COL_PREEMPT_KEEPALIVE,0u);
             InterlockedExchange(&g->PreemptState,GPU_PREEMPT_NONE);
@@ -1415,6 +1486,9 @@ static VOID StopLocked(GPU *g) {
         }
 #endif
         Gw(g,REG_A8XX_CP_SQE_CNTL,3);Gw(g,REG_A6XX_GMU_HOST2GMU_INTR_SET,0x80000000);
+#ifdef QCDX_KM_8750
+        g->IfpcBootOobHeld=0u;
+#endif
         for(ULONG bit=1;bit<=2;bit++) {
             Gw(g,REG_A6XX_GBIF_HALT,bit);GpuPoll(g->Registers,0x3C46*4,bit,bit,10000);
         }

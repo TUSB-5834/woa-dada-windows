@@ -65,13 +65,45 @@ BOOLEAN GpuInterrupt(GPU *g,ULONG index) {
     if(index>=4+RTL_NUMBER_OF(g->Vm))return FALSE;
     if(index==0) {
         if(g->Stage<6)return FALSE;
+#ifdef QCDX_KM_8750
+        BOOLEAN heldKeepalive=FALSE;
+        if(g->IfpcActive) {
+            /* GX already collapsed -> RBBM (inside GX) cannot have an active interrupt. */
+            if(!GpuGxIsOn(g))return FALSE;
+            /* Match Xiaomi 15 gen8_irq_handler (0x553f8): assert GMU_PWR_COL_KEEPALIVE (0x1F7E4)
+             * and wait for GMU_AO_AHB_FENCE_CTRL (0x23B10) == 0 before reading any GX register. */
+            Gw(g,REG_A8XX_GMU_PWR_COL_KEEPALIVE,1u);
+            (VOID)Gr(g,REG_A8XX_GMU_PWR_COL_KEEPALIVE);
+            heldKeepalive=TRUE;
+            ULONG fenceCtrl=Gr(g,REG_A6XX_GMU_AO_AHB_FENCE_CTRL);
+            if(fenceCtrl!=0u) {
+                for(ULONG tries=0u;tries<40u && fenceCtrl!=0u;tries++) {
+                    if(!GpuGxIsOn(g))break;
+                    KeStallExecutionProcessor(5);
+                    fenceCtrl=Gr(g,REG_A6XX_GMU_AO_AHB_FENCE_CTRL);
+                }
+                if(fenceCtrl!=0u || !GpuGxIsOn(g)) {
+                    Gw(g,REG_A8XX_GMU_PWR_COL_KEEPALIVE,0u);
+                    return FALSE;
+                }
+            }
+        }
+        value=Gr(g,REG_A8XX_RBBM_INT_0_STATUS);
+        if(value==0x5C00BD00u || value==0xFFFFFFFFu)value=0u;
+        if(value) {
+            g->LastRbbmInt=value;
+            Gw(g,REG_A8XX_RBBM_INT_CLEAR_CMD,value);
+            if(g->NrRings>1u)GpuPreemptHandleRbbmIntDirql(g,value);
+        }
+        if(heldKeepalive) {
+            Gw(g,REG_A8XX_GMU_PWR_COL_KEEPALIVE,0u);
+        }
+#else
         value=Gr(g,REG_A8XX_RBBM_INT_0_STATUS);
         if(value){
             Gw(g,REG_A8XX_RBBM_INT_CLEAR_CMD,value);
-#ifdef QCDX_KM_8750
-            if(g->NrRings>1u)GpuPreemptHandleRbbmIntDirql(g,value);
-#endif
         }
+#endif
     } else if(index==1) {
         if(g->Stage<4)return FALSE;
         value=Gr(g,REG_A6XX_GMU_GMU2HOST_INTR_INFO)&3;
@@ -81,7 +113,20 @@ BOOLEAN GpuInterrupt(GPU *g,ULONG index) {
         value=Gr(g,REG_A6XX_GMU_AO_HOST_INTERRUPT_STATUS)&GMU_AO_INTERRUPT_STATUS_BITS;
         if(value) {
             Gw(g,REG_A6XX_GMU_AO_HOST_INTERRUPT_CLR,value);
+#ifdef QCDX_KM_8750
+            /* Match Xiaomi 15 gen8_gmu_irq_handler (0x59220): bit 3 (FENCE_ERR) and bit 5
+             * (HOST_AHB_BUS_ERROR) are non-fatal diagnostics; ONLY bit 0 (WDOG_BITE) is fatal. */
+            if(value & (1u<<3)) {
+                g->LastFenceStatus=Gr(g,REG_A6XX_GMU_AHB_FENCE_STATUS);
+                InterlockedIncrement(&g->IfpcFenceErrCount);
+            }
+            if(value & (1u<<5)) {
+                InterlockedIncrement(&g->IfpcAhbBusErrCount);
+            }
+            if(value & GMU_AO_FATAL_BITS)g->Fault=(ULONG)STATUS_DEVICE_HARDWARE_ERROR;
+#else
             if(value&GMU_AO_FAULT_BITS)g->Fault=(ULONG)STATUS_DEVICE_HARDWARE_ERROR;
+#endif
         }
     } else {
         if(g->Stage<3)return FALSE;
@@ -108,10 +153,17 @@ VOID GpuDpc(GPU *g) {
 }
 NTSTATUS GpuTimestamp(GPU *g,PULONGLONG counter) {
     if(!g->Online || !g->Powered)return STATUS_DEVICE_NOT_READY;
+#ifdef QCDX_KM_8750
+    /* Match Xiaomi 15 Android gen8_read_alwayson (0x53e70): read GMU AO counter
+     * (0x1F840/0x1F841, CX/AO domain) so timestamp reads never touch GX during IFPC. */
+    ULONG regLo = REG_A6XX_GMU_ALWAYS_ON_COUNTER_L;
+#else
+    ULONG regLo = REG_A8XX_CP_ALWAYS_ON_COUNTER;
+#endif
     for(ULONG i=0;i<8;i++) {
-        ULONG high=Gr(g,REG_A8XX_CP_ALWAYS_ON_COUNTER+1);
-        ULONG low=Gr(g,REG_A8XX_CP_ALWAYS_ON_COUNTER);
-        if(high==Gr(g,REG_A8XX_CP_ALWAYS_ON_COUNTER+1)) {
+        ULONG high=Gr(g,regLo+1u);
+        ULONG low=Gr(g,regLo);
+        if(high==Gr(g,regLo+1u)) {
             *counter=((ULONGLONG)high<<32)|low;return STATUS_SUCCESS;
         }
     }

@@ -1,5 +1,6 @@
 #include "qcdx_adapter.h"
 #include "qcdx_iris_vpu.h"
+#include "../regs.h"
 
 BOOLEAN QcdxIsEscapeSupported(const QCDX_ADAPTER *a, uint32_t escapeCode) {
     switch (escapeCode) {
@@ -129,7 +130,10 @@ static NTSTATUS QcdxHandleMiniportEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size,
                         (a->EnableGpuLlccPte ? 0x10u : 0u) |
                         (a->EnableContig64kPte ? 0x20u : 0u);
         t->llccHwInfo = (uint32_t)a->Hardware.LlccHwInfo;
-        t->clxStatus = (uint32_t)a->Hardware.ClxStatus;
+        t->clxStatus = (uint32_t)a->Hardware.ClxStatus |
+                       (a->Hardware.IfpcArmed ? 0x08u : 0u) |
+                       (a->Hardware.IfpcActive ? 0x10u : 0u) |
+                       (GpuGxIsOn(&a->Hardware) ? 0x20u : 0u);
         t->perfIndex = (uint32_t)a->Hardware.PerfIndex;
         t->perfCount = (uint32_t)a->Hardware.PerfCount;
         hdr->status = 0u;
@@ -173,6 +177,27 @@ static NTSTATUS QcdxHandleMiniportEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size,
                                          ((a->PtCacheLineBytes & 0xFFFFu) << 16));
                     ext[18] = (uint32_t)InterlockedCompareExchange(&a->SchedPtFlushSkipCnt, 0, 0);
                     ext[19] = (uint32_t)InterlockedCompareExchange(&a->SchedPtFlushLinesCnt, 0, 0);
+                    if (size >= sizeof(qct_escape_dada_sched_stats_t) + 96u) {
+                        BOOLEAN cxUp = (a->Hardware.Powered && a->Hardware.Registers && a->Hardware.Stage >= 4);
+                        ext[20] = cxUp ? (uint32_t)Gr(&a->Hardware, REG_A6XX_GMU_POWER_COUNTER_XOCLK_4_L)
+                                       : (uint32_t)InterlockedCompareExchange(&a->Hardware.IfpcCount, 0, 0);
+                        ext[21] = cxUp ? (uint32_t)Gr(&a->Hardware, REG_A8XX_GMU_GX_PWR_STATUS)
+                                       : 0xFFFFFFFFu;
+                        ext[22] = (uint32_t)InterlockedCompareExchange(&a->Hardware.IfpcFencedRetries, 0, 0);
+                        ext[23] = (uint32_t)InterlockedCompareExchange(&a->Hardware.IfpcFencedTimeouts, 0, 0);
+                        if (size >= sizeof(qct_escape_dada_sched_stats_t) + 112u) {
+                            ext[24] = (uint32_t)InterlockedCompareExchange(&a->Hardware.IfpcFenceErrCount, 0, 0);
+                            ext[25] = (uint32_t)InterlockedCompareExchange(&a->Hardware.IfpcAhbBusErrCount, 0, 0);
+                            ext[26] = cxUp ? (uint32_t)Gr(&a->Hardware, REG_A8XX_GMU_PWR_COL_STATE) : 0xFFFFFFFFu;
+                            ext[27] = cxUp ? (uint32_t)Gr(&a->Hardware, REG_A6XX_GMU_AO_AHB_FENCE_CTRL) : 0xFFFFFFFFu;
+                            if (size >= sizeof(qct_escape_dada_sched_stats_t) + 116u) {
+                                ext[28] = (uint32_t)((a->Hardware.EnableSmartDvfs & 0xFFu) |
+                                                     ((a->Hardware.CpuAssistBand & 0xFFu) << 8) |
+                                                     ((a->Hardware.SmoothUtilPct & 0xFFu) << 16) |
+                                                     ((a->Hardware.SmartDvfsTargetPct & 0xFFu) << 24));
+                            }
+                        }
+                    }
                 }
             }
         }

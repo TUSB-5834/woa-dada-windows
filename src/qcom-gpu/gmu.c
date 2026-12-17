@@ -195,6 +195,8 @@ static NTSTATUS Configure(GPU *g) {
     g->CoolingLast=0;
     g->GpuUtilPct=0;
     g->ClxStatus=0;
+    g->IfpcArmed=0;
+    g->IfpcActive=0;
 #else
     g->MaxKhz=g->FixedKhz=g->DownSamples=g->CoolingBand=0;
 #endif
@@ -230,17 +232,56 @@ static NTSTATUS Configure(GPU *g) {
             if(NT_SUCCESS(Send(g,8,clxTbl,RTL_NUMBER_OF(clxTbl))))g->ClxStatus|=2u;
         }
     }
+    /*
+     * Enable GMU IFPC (Feature 9 + hysteresis in 19.2 MHz XO ticks, default 0x1680 = 300 us),
+     * matching Xiaomi 15 Android msm_kgsl.ko gen8_hfi_send_ifpc_feature_ctrl (0x5d048).
+     * When EnableIfpc == 2 (boot-safe armed mode), HFI feature 9 is armed here while
+     * OOB_BOOT_SLUMBER stays held until hot-flipped to 1.
+     */
+    if(g->EnableIfpc!=0u) {
+        ULONG hyst=g->IfpcHyst?g->IfpcHyst:0x1680u;
+        if(hyst<0x0F00u)hyst=0x0F00u;
+        if(hyst>0xFFFFu)hyst=0xFFFFu;
+        ULONG ifpcFeat[]={0,9u,1u,hyst};
+        if(NT_SUCCESS(Send(g,11,ifpcFeat,RTL_NUMBER_OF(ifpcFeat)))) {
+            g->IfpcArmed=1u;
+            g->ClxStatus|=8u;
+        }
+    }
 #endif
     ULONG start[]={0,0};status=Send(g,14,start,2);
+#ifdef QCDX_KM_8750
+    /* Match Xiaomi 15 gen8_hfi_start (0x5d538 -> 0x5d558) + gen8_gpu_boot (0x5a868 -> 0x5a888):
+     * set initial DCVS vote here; HFI_MSG_START (10) and GMU power counters run in
+     * GpuGmuNotifyGpuStart() right after OOB_BOOT_SLUMBER is acquired in Core(). */
+    if(NT_SUCCESS(status))status=GpuSetFrequency(g,1);
+#else
     if(NT_SUCCESS(status))status=Send(g,10,start,1);
     if(NT_SUCCESS(status))status=GpuSetFrequency(g,1);
     if(NT_SUCCESS(status)) {
         Gw(g,REG_A6XX_GPU_GMU_AO_GPU_CX_BUSY_MASK,0xff000000u);
-        Gw(g,0x1fc40,(Gr(g,0x1fc40)&~255u)|32);Gw(g,0x1fc10,1);
+        Gw(g,REG_A6XX_GMU_POWER_COUNTER_SELECT_0,(Gr(g,REG_A6XX_GMU_POWER_COUNTER_SELECT_0)&~255u)|32u);
+        Gw(g,REG_A6XX_GMU_POWER_COUNTER_ENABLE,1u);
+        g->PerfLast=KeQueryInterruptTime();g->BusyLast=((ULONGLONG)Gr(g,0x1fca1)<<32)|Gr(g,0x1fca0);
+    }
+#endif
+    return status;
+}
+#ifdef QCDX_KM_8750
+NTSTATUS GpuGmuNotifyGpuStart(GPU *g) {
+    ULONG start[]={0,0};
+    NTSTATUS status=Send(g,10,start,1);
+    if(NT_SUCCESS(status)) {
+        Gw(g,REG_A6XX_GPU_GMU_AO_GPU_CX_BUSY_MASK,0xff000000u);
+        Gw(g,REG_A6XX_GMU_POWER_COUNTER_SELECT_0,(Gr(g,REG_A6XX_GMU_POWER_COUNTER_SELECT_0)&~255u)|32u);
+        /* Match Xiaomi 15 Android gen8_start (0x51980): select XOCLK_4 = 4 (hardware IFPC collapse count). */
+        Gw(g,REG_A6XX_GMU_POWER_COUNTER_SELECT_1,4u);
+        Gw(g,REG_A6XX_GMU_POWER_COUNTER_ENABLE,1u);
         g->PerfLast=KeQueryInterruptTime();g->BusyLast=((ULONGLONG)Gr(g,0x1fca1)<<32)|Gr(g,0x1fca0);
     }
     return status;
 }
+#endif
 NTSTATUS GpuSetFrequency(GPU *g,ULONG index) {
     if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !index || index>=g->PerfCount)return STATUS_INVALID_PARAMETER;
     ULONG message[]={0,1,index,index};NTSTATUS status=Send(g,30,message,4);
@@ -290,13 +331,31 @@ static VOID GovernLocked(GPU *g) {
     ULONGLONG busyTicks=delta<ticks?delta:ticks;
     InterlockedExchangeAdd64(&g->PowerActiveTicks,(LONG64)busyTicks);
     InterlockedExchangeAdd64(&g->PowerIdleTicks,(LONG64)(ticks-busyTicks));
+    InterlockedExchange(&g->IfpcCount,(LONG)Gr(g,REG_A6XX_GMU_POWER_COUNTER_XOCLK_4_L));
 #endif
     LONG temperature=GpuTemperature(g);
     ULONG maximum=g->PerfCount-1;
     if(g->MaxKhz)while(maximum>1 && g->PerfKhz[maximum]>g->MaxKhz)maximum--;
+    KIRQL old;KeAcquireSpinLock(&g->RingLock,&old);
+    ULONGLONG completed=g->Memory.Cpu?*(volatile ULONGLONG *)g->Memory.Cpu:0;
+    BOOLEAN pending=g->Submitted>completed;
+    ULONGLONG lastSubmit=g->LastSubmitTime;
+    KeReleaseSpinLock(&g->RingLock,old);
+    if(!pending)g->PendingSince=0;
+    else if(!g->PendingSince || completed!=g->PendingCompleted)g->PendingSince=now;
+    g->PendingCompleted=completed;
+    BOOLEAN slow=pending && g->PendingSince && now-g->PendingSince>=200000;
 #ifdef QCDX_KM_8750
+    BOOLEAN active=pending || (lastSubmit && now>=lastSubmit && (now-lastSubmit)<2500000ULL);
+    if(!active && utilization<=2u) {
+        g->SmoothUtilPct=utilization;
+    } else if(g->SmoothUtilPct==0u && utilization>2u) {
+        g->SmoothUtilPct=utilization;
+    } else {
+        g->SmoothUtilPct=(g->SmoothUtilPct*3u+utilization+2u)/4u;
+    }
+    ULONG maxBand=g->PerfCount>2?g->PerfCount-2:0;
     if(temperature!=MINLONG) {
-        ULONG maxBand=g->PerfCount>2?g->PerfCount-2:0;
         ULONG targetDeciC=g->ThermalTargetDeciC?g->ThermalTargetDeciC:1100u;
         ULONG emergDeciC=g->ThermalEmergDeciC?g->ThermalEmergDeciC:1180u;
         ULONG floorBand=maxBand;
@@ -310,26 +369,33 @@ static VOID GovernLocked(GPU *g) {
     }
     ULONG thermalMax=(g->PerfCount-1>g->CoolingBand)?(g->PerfCount-1-g->CoolingBand):1u;
     if(maximum>thermalMax)maximum=thermalMax;
+    if(g->EnableSmartDvfs && g->CpuThermalTargetDeciC) {
+        LONG cpuT=GpuCpuTemperature(g,NULL,NULL);
+        ULONG cpuFloorKhz=g->CpuAssistFloorKhz?g->CpuAssistFloorKhz:660000u;
+        ULONG cpuFloorIdx=GpuChooseLevel(g->PerfKhz,g->PerfCount-1,cpuFloorKhz);
+        ULONG cpuFloorBand=(g->PerfCount-1>cpuFloorIdx)?(g->PerfCount-1-cpuFloorIdx):0u;
+        if(cpuFloorBand>maxBand)cpuFloorBand=maxBand;
+        g->CpuAssistBand=GpuCpuSharedCooling8750(g->CpuAssistBand,maxBand,cpuFloorBand,
+                                                 (int)cpuT,(int)g->CpuThermalTargetDeciC,
+                                                 g->SmoothUtilPct,now,&g->CpuAssistLast);
+        ULONG cpuMax=(g->PerfCount-1>g->CpuAssistBand)?(g->PerfCount-1-g->CpuAssistBand):1u;
+        if(maximum>cpuMax)maximum=cpuMax;
+    } else {
+        g->CpuAssistBand=0u;
+    }
 #else
     if(temperature!=MINLONG)g->CoolingBand=GpuCoolingBand(g->CoolingBand,temperature);
     ULONG limit=GpuCoolingKhz(g->CoolingBand);
     if(limit)while(maximum>1 && g->PerfKhz[maximum]>limit)maximum--;
 #endif
     if(temperature==MINLONG)maximum=1;
-    KIRQL old;KeAcquireSpinLock(&g->RingLock,&old);
-    ULONGLONG completed=g->Memory.Cpu?*(volatile ULONGLONG *)g->Memory.Cpu:0;
-    BOOLEAN pending=g->Submitted>completed;
-    ULONGLONG lastSubmit=g->LastSubmitTime;
-    KeReleaseSpinLock(&g->RingLock,old);
-    if(!pending)g->PendingSince=0;
-    else if(!g->PendingSince || completed!=g->PendingCompleted)g->PendingSince=now;
-    g->PendingCompleted=completed;
-    BOOLEAN slow=pending && g->PendingSince && now-g->PendingSince>=200000;
 #ifdef QCDX_KM_8750
-    BOOLEAN active=pending || (lastSubmit && now>=lastSubmit && (now-lastSubmit)<2500000ULL);
     BOOLEAN hold=g->RaisedAt && now>=g->RaisedAt && (now-g->RaisedAt)<1000000ULL && active;
     ULONG target=g->FixedKhz?GpuChooseLevel(g->PerfKhz,maximum,g->FixedKhz):
-        GpuResponsiveDemand(g->PerfKhz,g->PerfIndex,utilization,maximum,slow,hold);
+        (g->EnableSmartDvfs?
+            GpuSmartDemand8750(g->PerfKhz,g->PerfIndex,utilization,g->SmoothUtilPct,
+                               maximum,g->SmartDvfsTargetPct?g->SmartDvfsTargetPct:68u,slow,hold):
+            GpuResponsiveDemand(g->PerfKhz,g->PerfIndex,utilization,maximum,slow,hold));
     target=g->FixedKhz?target:
         GpuDelayDown8750(target,g->PerfIndex,utilization,maximum,active,&g->DownSamples);
 #else
@@ -373,12 +439,22 @@ NTSTATUS GpuGmuStart(GPU *g) {
     status=GpuRscWrite(g,bw[6],bw[18]);
     for(ULONG i=0;i<2 && NT_SUCCESS(status);i++)status=GpuRscWrite(g,bw[24+i],bw[40+i]);
     if(!NT_SUCCESS(status))return status;
+#ifdef QCDX_KM_8750
+    /* Match Xiaomi 15 Android gen8_gmu_register_config (0x576fc): initialize GMU_PWR_COL_STATE = 0xF. */
+    Gw(g,REG_A8XX_GMU_PWR_COL_STATE,0xFu);
+#endif
     Gw(g,REG_A8XX_GPU_GMU_CX_GMU_CX_FALNEXT_INTF,1);
     Gw(g,REG_A8XX_GPU_GMU_CX_GMU_CX_FAL_INTF,1);
     Gw(g,REG_A6XX_GMU_CM3_SYSRESET,1);Gw(g,REG_A6XX_GMU_CM3_FW_INIT_RESULT,0);
     Gw(g,REG_A6XX_GMU_CM3_BOOT_CONFIG,2);
     Gw(g,REG_A6XX_GMU_HFI_QTBL_ADDR,(ULONG)g->Hfi.Address);Gw(g,REG_A6XX_GMU_HFI_QTBL_INFO,1);
-    Gw(g,REG_A6XX_GMU_AHB_FENCE_RANGE_0,0x80C808C0);Gw(g,REG_A6XX_GMU_CM3_CFG,0x4052);
+#ifdef QCDX_KM_8750
+    /* Match Xiaomi 15 Android gen8_gmu_register_config (0x57780): fence range [0x8A0..0x8C8]. */
+    Gw(g,REG_A6XX_GMU_AHB_FENCE_RANGE_0,0x80C808A0u);
+#else
+    Gw(g,REG_A6XX_GMU_AHB_FENCE_RANGE_0,0x80C808C0);
+#endif
+    Gw(g,REG_A6XX_GMU_CM3_CFG,0x4052);
     Gw(g,REG_A8XX_GMU_GENERAL_10,0x8000100);
     Gw(g,REG_A8XX_GMU_GENERAL_8,(ULONG)g->Log.Address|3);Gw(g,REG_A8XX_GMU_GENERAL_9,0);
     for(ULONG i=0;i<4;i++)Gw(g,REG_A6XX_GBIF_QSB_SIDE0+i,0x71E20);
@@ -397,7 +473,7 @@ NTSTATUS GpuGmuStart(GPU *g) {
     g->Stage=4;
     Gw(g,REG_A6XX_GMU_GMU2HOST_INTR_CLR,0xFFFFFFFF);Gw(g,REG_A6XX_GMU_GMU2HOST_INTR_MASK,0xFFFFFFFC);
     Gw(g,REG_A6XX_GMU_AO_HOST_INTERRUPT_CLR,0xFFFFFFFF);
-    Gw(g,REG_A6XX_GMU_AO_HOST_INTERRUPT_MASK,~GMU_AO_FAULT_BITS);
+    Gw(g,REG_A6XX_GMU_AO_HOST_INTERRUPT_MASK,~GMU_AO_IRQ_ENABLE_BITS);
     Gw(g,REG_A6XX_GMU_HFI_CTRL_INIT,1);
     status=GpuPoll(g->Registers,REG_A6XX_GMU_HFI_CTRL_STATUS*4,1,1,100000);
     if(NT_SUCCESS(status)){status=Configure(g);}
@@ -420,3 +496,82 @@ VOID GpuGmuStop(GPU *g) {
     }
     g->GmuResetReleased=FALSE;
 }
+#ifdef QCDX_KM_8750
+BOOLEAN GpuGxIsOn(GPU *g) {
+    if(!g || !g->Powered || !g->Registers || g->Stage<4)return FALSE;
+    return ((Gr(g,REG_A8XX_GMU_GX_PWR_STATUS) & 3u)==0u) ? TRUE : FALSE;
+}
+NTSTATUS GpuOobSet(GPU *g,ULONG oobType) {
+    if(!g || !g->Powered || !g->Registers || g->Stage<4 || oobType>=6u)return STATUS_INVALID_PARAMETER;
+    if(oobType==GPU_OOB_GPU_SET) {
+        if(g->IfpcGpuOobRef++ > 0u)return STATUS_SUCCESS;
+    }
+    ULONG setBit=1u<<(30u-2u*oobType);
+    ULONG ackBit=1u<<(31u-oobType);
+    Gw(g,REG_A6XX_GMU_HOST2GMU_INTR_SET,setBit);
+    NTSTATUS status=GpuPoll(g->Registers,REG_A6XX_GMU_GMU2HOST_INTR_INFO*4u,ackBit,ackBit,100000u);
+    Gw(g,REG_A6XX_GMU_GMU2HOST_INTR_CLR,ackBit);
+    if(!NT_SUCCESS(status) && oobType==GPU_OOB_GPU_SET) {
+        if(g->IfpcGpuOobRef>0u)g->IfpcGpuOobRef--;
+    }
+    return status;
+}
+VOID GpuOobClear(GPU *g,ULONG oobType) {
+    if(!g || !g->Powered || !g->Registers || g->Stage<4 || oobType>=6u)return;
+    if(oobType==GPU_OOB_GPU_SET) {
+        if(g->IfpcGpuOobRef==0u)return;
+        if(--g->IfpcGpuOobRef > 0u)return;
+    }
+    ULONG clrBit=1u<<(31u-2u*oobType);
+    Gw(g,REG_A6XX_GMU_HOST2GMU_INTR_SET,clrBit);
+}
+NTSTATUS GpuFencedWrite(GPU *g,ULONG regWord,ULONG value,ULONG fenceMask) {
+    if(!g || !g->Registers)return STATUS_INVALID_PARAMETER;
+    Gw(g,regWord,value);
+    for(ULONG tries=0u;tries<200u;tries++) {
+#if defined(__clang__) && (defined(_M_ARM64) || defined(__aarch64__))
+        /* Match Xiaomi 15 gen8_fenced_write (0x510f8): full system DSB so posted MMIO write hits
+         * the AHB fence before reading GMU_AHB_FENCE_STATUS (0x23B13). */
+        __asm__ volatile("dsb sy" ::: "memory");
+#else
+        KeMemoryBarrier();
+#endif
+        if((Gr(g,REG_A6XX_GMU_AHB_FENCE_STATUS) & fenceMask)==0u)return STATUS_SUCCESS;
+        if(tries==0u)InterlockedIncrement(&g->IfpcFencedRetries);
+        KeStallExecutionProcessor(10);
+        Gw(g,regWord,value);
+    }
+    InterlockedIncrement(&g->IfpcFencedTimeouts);
+    return STATUS_IO_TIMEOUT;
+}
+NTSTATUS GpuWaitActiveTransition(GPU *g) {
+    if(!g || !g->Registers)return STATUS_INVALID_PARAMETER;
+    /* Match Xiaomi 15 gen8_gmu_wait_for_active_transition (0x5a620): wait up to 50 ms for
+     * GMU_PWR_COL_STATE (0x1F7E9) [3:0] == 0 (active). */
+    for(ULONG tries=0u;tries<10000u;tries++) {
+        if((Gr(g,REG_A8XX_GMU_PWR_COL_STATE) & 0xFu)==0u)return STATUS_SUCCESS;
+        KeStallExecutionProcessor(5);
+    }
+    return STATUS_IO_TIMEOUT;
+}
+NTSTATUS GpuIfpcSetActive(GPU *g,BOOLEAN active) {
+    if(!g || KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
+    KeWaitForSingleObject(&g->PowerLock,Executive,KernelMode,FALSE,NULL);
+    NTSTATUS status=STATUS_SUCCESS;
+    if(g->Online && g->Powered && g->Stage>=6 && !g->Fault && g->IfpcArmed) {
+        if(active && g->IfpcBootOobHeld) {
+            GpuOobClear(g,GPU_OOB_BOOT_SLUMBER);
+            g->IfpcBootOobHeld=0u;
+            g->IfpcActive=1u;
+        } else if(!active && !g->IfpcBootOobHeld) {
+            status=GpuOobSet(g,GPU_OOB_BOOT_SLUMBER);
+            if(NT_SUCCESS(status)) {
+                g->IfpcBootOobHeld=1u;
+                g->IfpcActive=0u;
+            }
+        }
+    }
+    KeReleaseMutex(&g->PowerLock,FALSE);
+    return status;
+}
+#endif
