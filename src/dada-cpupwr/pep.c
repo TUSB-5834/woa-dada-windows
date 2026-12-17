@@ -301,18 +301,39 @@ BOOLEAN SmProcessorNotification(PEPHANDLE handle, ULONG notification, PVOID data
                 __wfi();
             } else if (state->ProcessorState == 2 &&
                        ((InterlockedCompareExchange(&Sm.ClusterIdleMask, 0, 0) & (1L << domain)) != 0)) {
-                LONG rc = SmPsci(SM_CPU_SUSPEND, SM_PSCI_CL5_STATE);
-                if (rc < 0) {
-                    InterlockedExchange(&Sm.ClusterIdleLastErr, rc);
-                    InterlockedIncrement(&Sm.ClusterIdleRejects);
-                    InterlockedAnd(&Sm.ClusterIdleMask, ~(1L << domain));
+                /* QTEE on SM8750 operates in PSCI OSI mode: earlier cores in a cluster enter C4
+                 * (0x00000004) and ONLY the last core completing the cluster mask requests CL5
+                 * (0x01000054). A transient PSCI_RET_DENIED (-3) race falls back to C4 without
+                 * disabling CL5; any other negative PSCI error auto-disables that domain. */
+                LONG local_bit = 1L << (domain ? (core->Number - 6u) : core->Number);
+                LONG full_mask = domain ? 0x03L : 0x3FL;
+                LONG prev = InterlockedOr(&Sm.ClusterCl5Cores[domain], local_bit);
+                if ((prev | local_bit) == full_mask) {
+                    LONG rc = SmPsci(SM_CPU_SUSPEND, SM_PSCI_CL5_STATE);
+                    if (rc == 0) {
+                        InterlockedIncrement(&Sm.ClusterIdleEntries[domain]);
+                    } else if (rc == -3) {
+                        InterlockedIncrement(&Sm.ClusterIdleDenied);
+                        if (SmPsci(SM_CPU_SUSPEND, SM_PSCI_C4_STATE) < 0)
+                            __wfi();
+                        else
+                            InterlockedIncrement(&Sm.RetentionEntries);
+                    } else {
+                        InterlockedExchange(&Sm.ClusterIdleLastErr, rc);
+                        InterlockedIncrement(&Sm.ClusterIdleRejects);
+                        InterlockedAnd(&Sm.ClusterIdleMask, ~(1L << domain));
+                        if (SmPsci(SM_CPU_SUSPEND, SM_PSCI_C4_STATE) < 0)
+                            __wfi();
+                        else
+                            InterlockedIncrement(&Sm.RetentionEntries);
+                    }
+                } else {
                     if (SmPsci(SM_CPU_SUSPEND, SM_PSCI_C4_STATE) < 0)
                         __wfi();
                     else
                         InterlockedIncrement(&Sm.RetentionEntries);
-                } else {
-                    InterlockedIncrement(&Sm.ClusterIdleEntries[domain]);
                 }
+                InterlockedAnd(&Sm.ClusterCl5Cores[domain], ~local_bit);
             } else if (SmPsci(SM_CPU_SUSPEND, SM_PSCI_C4_STATE) < 0) {
                 InterlockedIncrement(&Sm.RetentionRejects);
                 InterlockedExchange(&Sm.Retention, 0);

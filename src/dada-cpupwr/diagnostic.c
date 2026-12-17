@@ -184,7 +184,7 @@ NTSTATUS SmControl(PDEVICE_OBJECT device, PIRP irp) {
                     out[12] = (ULONG)InterlockedCompareExchange(&Sm.ClusterIdleTests[0], 0, 0);
                     out[13] = (ULONG)InterlockedCompareExchange(&Sm.ClusterIdleTests[1], 0, 0);
                     out[14] = (ULONG)(Sm.SystemLatency & 0xFFFFFFFFULL);
-                    out[15] = (ULONG)(Sm.SystemLatency >> 32);
+                    out[15] = (ULONG)InterlockedCompareExchange(&Sm.ClusterIdleDenied, 0, 0);
                     bytes = 16 * sizeof(ULONG);
                 } else {
                     bytes = 12 * sizeof(ULONG);
@@ -199,14 +199,17 @@ NTSTATUS SmControl(PDEVICE_OBJECT device, PIRP irp) {
             status = STATUS_BUFFER_TOO_SMALL;
         else {
             ULONG req = *(const ULONG *)irp->AssociatedIrp.SystemBuffer;
-            if (req > 3u) {
+            if (req > 7u) {
                 status = STATUS_INVALID_PARAMETER;
             } else if (!req) {
                 InterlockedExchange(&Sm.ClusterIdleMask, 0);
                 status = STATUS_SUCCESS;
             } else if (InterlockedCompareExchange(&Sm.Retention, 0, 0)) {
-                InterlockedExchange(&Sm.ClusterIdleLastErr, 0);
-                InterlockedExchange(&Sm.ClusterIdleMask, (LONG)req);
+                LONG mode_rc = 0;
+                if (req & 4u)
+                    mode_rc = SmPsci(SM_PSCI_SET_SUSPEND_MODE, 1u);
+                InterlockedExchange(&Sm.ClusterIdleLastErr, mode_rc);
+                InterlockedExchange(&Sm.ClusterIdleMask, (LONG)(req & 3u));
                 status = STATUS_SUCCESS;
             } else {
                 status = STATUS_NOT_SUPPORTED;

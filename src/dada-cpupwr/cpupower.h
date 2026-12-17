@@ -54,7 +54,8 @@ typedef struct {
     volatile LONG RegisteredMask, Fault, Stopping, Retention, DisplayOn, BoostWake;
     volatile LONG RetentionEntries, RetentionRejects;
     volatile LONG ClusterIdleMask; /* bit 0 = Perf (D0), bit 1 = Prime (D1) */
-    volatile LONG ClusterIdleEntries[2], ClusterIdleTests[2], ClusterIdleRejects;
+    volatile LONG ClusterCl5Cores[2];
+    volatile LONG ClusterIdleEntries[2], ClusterIdleTests[2], ClusterIdleDenied, ClusterIdleRejects;
     volatile LONG ClusterIdleLastErr;
     ULONG ClusterIdleLatency;
     ULONGLONG SystemLatency;
