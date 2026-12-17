@@ -40,8 +40,25 @@ VOID SmRequestPerf(ULONG domain, ULONG desired, ULONG ceiling) {
         clamped_desired = clamped_ceiling;
     LONG old_ceiling = InterlockedExchange(&Sm.Ceiling[domain], clamped_ceiling);
     LONG old_desired = InterlockedExchange(&Sm.Desired[domain], clamped_desired);
-    if (old_ceiling != clamped_ceiling || old_desired != clamped_desired)
+    if (clamped_desired > old_desired) {
+        InterlockedExchange(&Sm.BoostWake, 1);
         SmWake();
+    } else if (old_ceiling != clamped_ceiling) {
+        SmWake();
+    }
+}
+
+ULONGLONG SmPollInterval100ns(VOID) {
+    if (Sm.Fault)
+        return 1000000ULL; /* 100 ms recovery */
+    if (InterlockedCompareExchange(&Sm.BoostWake, 0, 0) != 0 ||
+        Sm.Busy[0] > 5u || Sm.Busy[1] > 5u ||
+        Sm.Applied[0] > 0 || Sm.Applied[1] > 0 ||
+        Sm.CoolingBand[0] || Sm.CoolingBand[1] ||
+        Sm.Ddr.CurrentTier > 0u ||
+        InterlockedCompareExchange(&Sm.Ddr.ForceRefresh, 0, 0) != 0)
+        return 200000ULL; /* 20 ms active/burst */
+    return InterlockedCompareExchange(&Sm.DisplayOn, 0, 0) ? 1500000ULL : 10000000ULL; /* 150 ms idle / 1 s screen-off */
 }
 
 static NTSTATUS ReadLoad(VOID) {
@@ -98,12 +115,13 @@ static VOID Worker(PVOID context) {
             (VOID)PoRegisterPowerSettingCallback(NULL, &kConsoleDisplayStateGuid, SmDisplayPowerCallback,
                                                  NULL, &Sm.DisplayPowerHandle);
         }
-        ULONGLONG interval = Sm.Fault ? 1000000 : 200000;
+        ULONGLONG interval = SmPollInterval100ns();
         ULONGLONG elapsed = KeQueryInterruptTime() - Sm.LastSample;
         if (elapsed < interval) {
             timeout.QuadPart = -(LONGLONG)(interval - elapsed);
             continue;
         }
+        InterlockedExchange(&Sm.BoostWake, 0);
         /* Even a failed load query must not turn PEP wakeups into a hot loop. */
         Sm.LastSample = KeQueryInterruptTime();
         NTSTATUS status = ReadLoad();
@@ -116,21 +134,30 @@ static VOID Worker(PVOID context) {
             healthy = healthy && safe && NT_SUCCESS(observed);
             down[0] = down[1] = 0;
         } else {
+            BOOLEAN opp_changed = FALSE;
             for (ULONG d = 0; d < 2; d++) {
                 ULONG current = Sm.Applied[d] < 0 ? SmClampLevel(Sm.ObservedLevel[d]) : (ULONG)Sm.Applied[d];
                 ULONG ceiling = SmEffectiveCeiling(d);
                 ULONG desired = (ULONG)InterlockedCompareExchange(&Sm.Desired[d], 0, 0);
                 ULONG target = SmDemand(d, current, Sm.Busy[d], desired, ceiling);
-                if (target < current && Sm.Busy[d] > 2 && current <= ceiling && ++down[d] < 2)
+                if (target < current && Sm.Busy[d] > 5 && current <= ceiling && ++down[d] < 2)
                     target = current;
                 else
                     down[d] = 0;
-                if ((LONG)target != Sm.Applied[d] && !NT_SUCCESS(SmScmiSet(d, target))) {
-                    healthy = FALSE;
-                    break;
+                if ((LONG)target != Sm.Applied[d]) {
+                    opp_changed = TRUE;
+                    if (!NT_SUCCESS(SmScmiSet(d, target))) {
+                        healthy = FALSE;
+                        break;
+                    }
                 }
             }
-            if (!NT_SUCCESS(SmObserve())) healthy = FALSE;
+            /* Avoid polling CPUCP mailbox on every idle tick when both domains stay at floor. */
+            BOOLEAN need_observe = opp_changed ||
+                                   Sm.Applied[0] > 0 || Sm.Applied[1] > 0 ||
+                                   !Sm.LastObservation ||
+                                   (KeQueryInterruptTime() - Sm.LastObservation) >= 5000000ULL;
+            if (healthy && need_observe && !NT_SUCCESS(SmObserve())) healthy = FALSE;
             if (!healthy) {
                 /* A failed observer must not leave the last high request in
                  * place forever. Keep cooling/polling while recovering. */
@@ -142,17 +169,7 @@ static VOID Worker(PVOID context) {
             }
         }
         InterlockedExchange(&Sm.Fault, SmRecoverySample(&Sm.Recovery, healthy));
-        if (Sm.Fault) {
-            timeout.QuadPart = -1000000;
-        } else if (Sm.Busy[0] > 2 || Sm.Busy[1] > 2 || Sm.Applied[0] > 0 || Sm.Applied[1] > 0 ||
-                   Sm.CoolingBand[0] || Sm.CoolingBand[1] || Sm.Ddr.CurrentTier > 0 ||
-                   InterlockedCompareExchange(&Sm.Ddr.ForceRefresh, 0, 0) != 0) {
-            timeout.QuadPart = -200000;
-        } else {
-            /* Coalesce idle worker wakeups: 400 ms screen-on (within 500 ms feedback window),
-             * 2000 ms screen-off so CPUCP mailbox/MMIO stays quiet during standby. */
-            timeout.QuadPart = InterlockedCompareExchange(&Sm.DisplayOn, 0, 0) ? -4000000 : -20000000;
-        }
+        timeout.QuadPart = -(LONGLONG)SmPollInterval100ns();
     }
     if (Sm.Runtime && Sm.RegisteredMask == 255) SafeLevels();
     PsTerminateSystemThread(STATUS_SUCCESS);

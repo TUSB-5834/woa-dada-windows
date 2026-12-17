@@ -123,7 +123,7 @@ BOOLEAN SmProcessorNotification(PEPHANDLE handle, ULONG notification, PVOID data
         return TRUE;
     }
     if (notification == PEP_NOTIFY_PPM_PERF_CHECK_COMPLETE) {
-        if (KeQueryInterruptTime() - Sm.LastSample >= 200000)
+        if (KeQueryInterruptTime() - Sm.LastSample >= SmPollInterval100ns())
             SmWake();
         return TRUE;
     }

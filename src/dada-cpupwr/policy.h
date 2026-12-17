@@ -113,7 +113,7 @@ static inline ULONG SmDemand(ULONG domain, ULONG current, ULONG busy, ULONG desi
     desired = SmClampLevel(desired);
     if (desired > ceiling)
         desired = ceiling;
-    if (busy <= 2)
+    if (busy <= 5)
         return 0;
     if (busy > 100)
         busy = 100;
@@ -129,4 +129,19 @@ static inline ULONG SmDemand(ULONG domain, ULONG current, ULONG busy, ULONG desi
         level = desired < slew_cap ? desired : slew_cap;
     }
     return level;
+}
+
+/* Select automatic LPDDR5X (MC0) + LLCC (SH0) bandwidth tier (0..3):
+ * - Gaming / heavy bursts (high CPU OPP or sustained load on boosted CPU) jump straight to Tier 3
+ *   (8533 MT/s LPDDR5X + 1066 MHz LLCC).
+ * - Desktop idle noise (a single 10 ms timer/DWM burst while CPU sits at 384/1017 MHz floor)
+ *   cannot pin DDR at Tier 3, keeping desktop idle at Tier 0 (0x80 floor) to save ~0.8 W. */
+static inline ULONG SmDdrSelectTargetTier(ULONG a0, ULONG a1, ULONG b0, ULONG b1) {
+    if (a0 >= 10u || a1 >= 6u || ((a0 >= 6u || a1 >= 2u) && (b0 >= 60u || b1 >= 55u)))
+        return 3u;
+    if (a0 >= 8u || a1 >= 4u || ((a0 >= 4u || a1 >= 1u) && (b0 >= 45u || b1 >= 40u)))
+        return 2u;
+    if (a0 >= 5u || a1 >= 2u || b0 >= 35u || b1 >= 30u)
+        return 1u;
+    return 0u;
 }

@@ -33,7 +33,8 @@
 #define DDR_BCM_TCS_CMD(x, y)   ((1u << 30) | (1u << 29) | (((x) & 0x3FFFu) << 14) | ((y) & 0x3FFFu))
 #define DDR_FLOOR_VOTE          0x80u
 #define DDR_BOOT_SETTLE_100NS   150000000ULL  /* 15 s after boot */
-#define DDR_DOWN_HOLD_100NS     6000000ULL    /* 600 ms hysteresis before stepping down */
+#define DDR_DOWN_HOLD_100NS     3000000ULL    /* 300 ms hysteresis before stepping down */
+#define DDR_ACV_HOLD_100NS      20000000ULL   /* 2 s at Tier 0 before releasing idle ACV */
 #define DDR_REFRESH_100NS       30000000ULL   /* 3 s periodic refresh while boosted */
 
 typedef struct {
@@ -280,6 +281,8 @@ static VOID DdrEnsureMapped(VOID) {
     }
 
     Sm.Ddr.Available = 1u;
+    if (Sm.Ddr.AcvAddr)
+        Sm.Ddr.AcvVote = 1u; /* Boot-time MPSS/UEFI leaves APPS DRV2 ACV asserted */
     Sm.Ddr.LastStatus = STATUS_SUCCESS;
     InterlockedExchange(&Sm.Ddr.ForceRefresh, 1);
 }
@@ -301,17 +304,7 @@ static ULONG DdrSelectTargetTier(VOID) {
     ULONG a0 = Sm.Applied[0] > 0 ? (ULONG)Sm.Applied[0] : 0u;
     ULONG a1 = Sm.Applied[1] > 0 ? (ULONG)Sm.Applied[1] : 0u;
 
-    /* Cap automatic DDR/LLCC scaling at Tier 3 (8533 MT/s LPDDR5X + 1066 MHz LLCC)
-     * during sustained gaming to keep full memory bandwidth while avoiding sustained
-     * Tier 4 (1211 MHz LLCC / 15872 vote) PMIC/uMCP stress alongside hot CPU+GPU+UFS.
-     * Explicit Mode 2 still allows manual Tier 4 override above. */
-    if (a0 >= 10u || a1 >= 6u || b0 >= 50u || b1 >= 45u)
-        return 3u;
-    if (a0 >= 8u || a1 >= 4u || b0 >= 30u || b1 >= 30u)
-        return 2u;
-    if (b0 > 10u || b1 > 10u || a0 >= 6u || a1 >= 2u)
-        return 1u;
-    return 0u;
+    return SmDdrSelectTargetTier(a0, a1, b0, b1);
 }
 
 VOID SmDdrInitialize(VOID) {
@@ -319,8 +312,11 @@ VOID SmDdrInitialize(VOID) {
     if (mode > 2u)
         mode = 1u;
     InterlockedExchange(&Sm.Ddr.Mode, (LONG)mode);
+    Sm.Ddr.AcvRelease = SmReadUlongParam(L"EnableIdleAcvRelease", 1u) ? 1u : 0u;
     Sm.Ddr.CurrentTier = 0u;
     Sm.Ddr.TargetTier = 0u;
+    Sm.Ddr.UpStreak = 0u;
+    Sm.Ddr.ZeroSince = 0ULL;
     Sm.Ddr.Sh0Vote = DDR_FLOOR_VOTE;
     Sm.Ddr.Mc0Vote = DDR_FLOOR_VOTE;
 }
@@ -344,14 +340,22 @@ VOID SmDdrUpdate(VOID) {
 
     ULONG desired_tier = Sm.Ddr.CurrentTier;
     BOOLEAN force = (InterlockedExchange(&Sm.Ddr.ForceRefresh, 0) != 0);
+    BOOLEAN display_on = (InterlockedCompareExchange(&Sm.DisplayOn, 0, 0) != 0);
+    ULONG a0 = Sm.Applied[0] > 0 ? (ULONG)Sm.Applied[0] : 0u;
+    ULONG a1 = Sm.Applied[1] > 0 ? (ULONG)Sm.Applied[1] : 0u;
 
     if (raw_target > Sm.Ddr.CurrentTier) {
-        /* Ramp up immediately on workload burst. */
-        desired_tier = raw_target;
+        /* Ramp up immediately whenever CPU OPP is boosted or explicit mode>=2;
+         * if CPU is still at floor (a0<5 && a1<2), require 2 consecutive ticks
+         * so a single noisy 20 ms desktop spike cannot pull DDR off idle floor. */
         Sm.Ddr.DownSince = 0ULL;
+        if (force || a0 >= 5u || a1 >= 2u || raw_target >= 2u || ++Sm.Ddr.UpStreak >= 2u) {
+            desired_tier = raw_target;
+            Sm.Ddr.UpStreak = 0u;
+        }
     } else if (raw_target < Sm.Ddr.CurrentTier) {
-        if (force || InterlockedCompareExchange(&Sm.DisplayOn, 0, 0) == 0 ||
-            InterlockedCompareExchange(&Sm.Ddr.Mode, 0, 0) == 0) {
+        Sm.Ddr.UpStreak = 0u;
+        if (force || !display_on || InterlockedCompareExchange(&Sm.Ddr.Mode, 0, 0) == 0) {
             desired_tier = raw_target;
             Sm.Ddr.DownSince = 0ULL;
         } else {
@@ -363,12 +367,25 @@ VOID SmDdrUpdate(VOID) {
             }
         }
     } else {
+        Sm.Ddr.UpStreak = 0u;
         Sm.Ddr.DownSince = 0ULL;
     }
 
+    if (desired_tier > 0u) {
+        Sm.Ddr.ZeroSince = 0ULL;
+    } else if (!Sm.Ddr.ZeroSince) {
+        Sm.Ddr.ZeroSince = now;
+    }
+
+    BOOLEAN want_acv_release = (desired_tier == 0u) &&
+                               (Sm.Ddr.AcvRelease != 0u) &&
+                               (Sm.Ddr.AcvAddr != 0u) &&
+                               (Sm.Ddr.AcvVote != 0u) &&
+                               (!display_on || (now - Sm.Ddr.ZeroSince) >= DDR_ACV_HOLD_100NS);
+
     BOOLEAN periodic_refresh = (desired_tier > 0u) &&
                                (Sm.Ddr.LastVoteTime == 0ULL || (now - Sm.Ddr.LastVoteTime) >= DDR_REFRESH_100NS);
-    if (!force && desired_tier == Sm.Ddr.CurrentTier && !periodic_refresh)
+    if (!force && desired_tier == Sm.Ddr.CurrentTier && !periodic_refresh && !want_acv_release)
         return;
 
     ULONG peak_kbps = kDdrTierPeakKbps[desired_tier < 5u ? desired_tier : 4u];
@@ -394,16 +411,24 @@ VOID SmDdrUpdate(VOID) {
         return;
     }
 
-    NTSTATUS st = DdrRpmhWriteSingleLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, Sm.Ddr.Sh0Addr,
-                                           DDR_BCM_TCS_CMD(sh0_vote, sh0_vote));
-    if (NT_SUCCESS(st)) {
-        st = DdrRpmhWriteSingleLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, Sm.Ddr.Mc0Addr,
-                                      DDR_BCM_TCS_CMD(mc0_vote, mc0_vote));
+    NTSTATUS st = STATUS_SUCCESS;
+    if (force || desired_tier != Sm.Ddr.CurrentTier || periodic_refresh) {
+        st = DdrRpmhWriteSingleLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, Sm.Ddr.Sh0Addr,
+                                      DDR_BCM_TCS_CMD(sh0_vote, sh0_vote));
+        if (NT_SUCCESS(st)) {
+            st = DdrRpmhWriteSingleLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, Sm.Ddr.Mc0Addr,
+                                          DDR_BCM_TCS_CMD(mc0_vote, mc0_vote));
+        }
     }
     if (NT_SUCCESS(st) && desired_tier >= 2u && Sm.Ddr.AcvAddr && !Sm.Ddr.AcvVote) {
         if (NT_SUCCESS(DdrRpmhWriteSingleLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, Sm.Ddr.AcvAddr,
                                                 DDR_BCM_TCS_CMD(0u, 1u)))) {
             Sm.Ddr.AcvVote = 1u;
+        }
+    } else if (NT_SUCCESS(st) && want_acv_release) {
+        if (NT_SUCCESS(DdrRpmhWriteSingleLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, Sm.Ddr.AcvAddr,
+                                                DDR_BCM_TCS_CMD(0u, 0u)))) {
+            Sm.Ddr.AcvVote = 0u;
         }
     }
 

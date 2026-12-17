@@ -46,7 +46,8 @@ int main(void) {
                 for (ULONG level = 0; level < SM_LEVEL_COUNT; level++) {
                     assert(SmDemand(d, level, 0, desired, ceiling) == 0);
                     assert(SmDemand(d, level, 2, desired, ceiling) == 0);
-                    for (ULONG busy = 3; busy <= 101; busy += 7)
+                    assert(SmDemand(d, level, 5, desired, ceiling) == 0);
+                    for (ULONG busy = 6; busy <= 101; busy += 7)
                         assert(SmDemand(d, level, busy, desired, ceiling) <= ceiling);
                 }
             }
@@ -107,5 +108,15 @@ int main(void) {
            SmCoolingCeiling(1, 6) == 3 && SmCoolingCeiling(1, 7) == 0);
     assert(SmStandbyCeiling(0, 1) == 15 && SmStandbyCeiling(1, 1) == 15);
     assert(SmStandbyCeiling(0, 0) == 3 && SmStandbyCeiling(1, 0) == 0);
+    /* Automatic DDR/LLCC tier selection: idle floor vs burst/gaming Tier 3. */
+    assert(SmDdrSelectTargetTier(0, 0, 0, 0) == 0);
+    assert(SmDdrSelectTargetTier(0, 0, 25, 20) == 0);
+    assert(SmDdrSelectTargetTier(0, 0, 50, 0) == 1); /* floor spike cannot pin Tier 3 */
+    assert(SmDdrSelectTargetTier(5, 0, 10, 0) == 1);
+    assert(SmDdrSelectTargetTier(4, 0, 45, 0) == 2);
+    assert(SmDdrSelectTargetTier(8, 0, 10, 0) == 2);
+    assert(SmDdrSelectTargetTier(6, 0, 60, 0) == 3);
+    assert(SmDdrSelectTargetTier(10, 0, 20, 0) == 3);
+    assert(SmDdrSelectTargetTier(0, 6, 20, 0) == 3);
     return 0;
 }

@@ -34,16 +34,19 @@ typedef struct {
     ULONG CurrentTier;
     ULONG TargetTier;
     ULONG Sh0Vote, Mc0Vote, AcvVote;
+    ULONG AcvRelease;
+    ULONG UpStreak;
     ULONG VotesOk, VotesFail, SkipsBusy;
     NTSTATUS LastStatus;
     ULONGLONG DownSince;
+    ULONGLONG ZeroSince;
     ULONGLONG LastVoteTime;
 } SM_DDR;
 typedef struct {
     PUCHAR Mailbox, Doorbell;
     ULONG Token;
     SM_CORE Core[8];
-    volatile LONG RegisteredMask, Fault, Stopping, Retention, DisplayOn;
+    volatile LONG RegisteredMask, Fault, Stopping, Retention, DisplayOn, BoostWake;
     volatile LONG RetentionEntries, RetentionRejects;
     PVOID DisplayPowerHandle;
     BOOLEAN DisplayPowerTried;
@@ -83,6 +86,7 @@ NTSTATUS SmScmiSet(ULONG domain, ULONG index);
 LONG SmPsci(ULONG function, ULONG state);
 VOID SmRequestPerf(ULONG domain, ULONG desired, ULONG ceiling);
 VOID SmWake(VOID);
+ULONGLONG SmPollInterval100ns(VOID);
 VOID SmThermalInitialize(VOID);
 VOID SmThermalClose(VOID);
 VOID SmThermalUpdate(VOID);
