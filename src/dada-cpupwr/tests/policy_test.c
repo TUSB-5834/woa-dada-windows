@@ -61,16 +61,20 @@ int main(void) {
     assert(SmDemand(0, 3, 50, 12, 15) == 8);
     assert(SmDemand(0, 8, 50, 12, 15) == 12);
     assert(SmDemand(0, 8, 50, 12, 10) == 10);
-    /* Domain 1 never skips smooth 2x stepping even when OS desired is 15. */
+    /* Domain 1 moderate-burst cooperation (>=40% busy) obeys strict 2x/tick slew cap;
+     * light background load (<40% busy) stays at floor to preserve battery. */
     assert(SmDemand(1, 0, 90, 15, 15) == 5);
-    assert(SmDemand(1, 0, 50, 15, 15) == 0);
+    assert(SmDemand(1, 0, 50, 15, 15) == 5);
+    assert(SmDemand(1, 5, 50, 15, 15) == 15);
+    assert(SmDemand(1, 5, 50, 15, 9) == 9);
+    assert(SmDemand(1, 0, 35, 15, 15) == 0);
     assert(SmFrequencyKhz[0][15] == 3532800 && SmFrequencyKhz[1][15] == 4320000);
     for (ULONG i = 0; i < 16; i++)
         assert(SmChooseState(i, 15, 0) == 15 - i);
     assert(SmChooseState(16, 15, 0) == UINT32_MAX);
     assert(SmChooseState(0, 16, 0) == UINT32_MAX);
     assert(SmChooseState(0, 0, 1) == UINT32_MAX);
-    /* Smooth 5-band thermal ladder (0..4) + standby screen-off ceiling. */
+    /* Smooth 8-band thermal ladder (0..7) + standby screen-off ceiling. */
     assert(SmCoolingBand(0, 869) == 0);
     assert(SmCoolingBand(0, 870) == 1);
     assert(SmCoolingBand(1, 830) == 1);
@@ -81,15 +85,26 @@ int main(void) {
     assert(SmCoolingBand(2, 960) == 3);
     assert(SmCoolingBand(3, 920) == 3);
     assert(SmCoolingBand(3, 910) == 2);
-    assert(SmCoolingBand(0, 990) == 4);
-    assert(SmCoolingBand(4, 860) == 4);
-    assert(SmCoolingBand(4, 850) == 3);
+    assert(SmCoolingBand(3, 990) == 4);
+    assert(SmCoolingBand(4, 970) == 4);
+    assert(SmCoolingBand(4, 960) == 3);
+    assert(SmCoolingBand(4, 1020) == 5);
+    assert(SmCoolingBand(5, 1000) == 5);
+    assert(SmCoolingBand(5, 990) == 4);
+    assert(SmCoolingBand(5, 1050) == 6);
+    assert(SmCoolingBand(6, 1030) == 6);
+    assert(SmCoolingBand(6, 1020) == 5);
+    assert(SmCoolingBand(0, 1080) == 7);
+    assert(SmCoolingBand(7, 990) == 7);
+    assert(SmCoolingBand(7, 980) == 6);
     assert(SmCoolingCeiling(0, 0) == 15 && SmCoolingCeiling(0, 1) == 13 &&
            SmCoolingCeiling(0, 2) == 11 && SmCoolingCeiling(0, 3) == 10 &&
-           SmCoolingCeiling(0, 4) == 0);
+           SmCoolingCeiling(0, 4) == 9 && SmCoolingCeiling(0, 5) == 8 &&
+           SmCoolingCeiling(0, 6) == 7 && SmCoolingCeiling(0, 7) == 0);
     assert(SmCoolingCeiling(1, 0) == 15 && SmCoolingCeiling(1, 1) == 11 &&
            SmCoolingCeiling(1, 2) == 9 && SmCoolingCeiling(1, 3) == 6 &&
-           SmCoolingCeiling(1, 4) == 0);
+           SmCoolingCeiling(1, 4) == 5 && SmCoolingCeiling(1, 5) == 4 &&
+           SmCoolingCeiling(1, 6) == 3 && SmCoolingCeiling(1, 7) == 0);
     assert(SmStandbyCeiling(0, 1) == 15 && SmStandbyCeiling(1, 1) == 15);
     assert(SmStandbyCeiling(0, 0) == 3 && SmStandbyCeiling(1, 0) == 0);
     return 0;

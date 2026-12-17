@@ -301,13 +301,15 @@ static ULONG DdrSelectTargetTier(VOID) {
     ULONG a0 = Sm.Applied[0] > 0 ? (ULONG)Sm.Applied[0] : 0u;
     ULONG a1 = Sm.Applied[1] > 0 ? (ULONG)Sm.Applied[1] : 0u;
 
-    if (a1 >= 14u && b1 >= 80u)
-        return 4u;
-    if (a0 >= 12u || a1 >= 10u || b0 >= 65u || b1 >= 65u)
+    /* Cap automatic DDR/LLCC scaling at Tier 3 (8533 MT/s LPDDR5X + 1066 MHz LLCC)
+     * during sustained gaming to keep full memory bandwidth while avoiding sustained
+     * Tier 4 (1211 MHz LLCC / 15872 vote) PMIC/uMCP stress alongside hot CPU+GPU+UFS.
+     * Explicit Mode 2 still allows manual Tier 4 override above. */
+    if (a0 >= 10u || a1 >= 6u || b0 >= 50u || b1 >= 45u)
         return 3u;
-    if (a0 >= 10u || a1 >= 7u || b0 >= 40u || b1 >= 40u)
+    if (a0 >= 8u || a1 >= 4u || b0 >= 30u || b1 >= 30u)
         return 2u;
-    if (b0 > 10u || b1 > 10u || a0 >= 6u || a1 >= 4u)
+    if (b0 > 10u || b1 > 10u || a0 >= 6u || a1 >= 2u)
         return 1u;
     return 0u;
 }
