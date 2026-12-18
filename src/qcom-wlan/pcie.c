@@ -93,6 +93,7 @@ WcnRead (
     KIRQL Irql;
     ULONG Value;
 
+    WcnMhiEnsureAwake (Dev);
     if (Offset < WCN_WINDOW_START) {
         return WcnBarRead (Dev, Offset);
     }
@@ -116,6 +117,7 @@ WcnWrite (
 {
     KIRQL Irql;
 
+    WcnMhiEnsureAwake (Dev);
     if (Offset < WCN_WINDOW_START) {
         WcnBarWrite (Dev, Offset, Value);
         return;
@@ -176,6 +178,71 @@ WcnDbiFindCapability (
     return 0;
 }
 
+static
+ULONG
+WcnCfgFindExtCapability (
+    _In_ PWCN_DEVICE Dev,
+    _In_ USHORT Id
+    )
+{
+    ULONG Offset = 0x100;
+    ULONG Count;
+    ULONG Header;
+
+    if (Dev->Config == NULL || Dev->ConfigLength < 0x104) {
+        return 0;
+    }
+    for (Count = 0; Offset >= 0x100 && Offset + 4 <= Dev->ConfigLength && Count < 48; Count++) {
+        Header = WcnCfgRead (Dev, Offset);
+        if (Header == 0 || Header == MAXULONG) {
+            return 0;
+        }
+        if ((Header & 0xFFFFUL) == Id) {
+            return Offset;
+        }
+        Offset = (Header >> 20) & 0xFFCUL;
+    }
+    return 0;
+}
+
+static
+ULONG
+WcnDbiFindExtCapability (
+    _In_ PWCN_DEVICE Dev,
+    _In_ USHORT Id
+    )
+{
+    ULONG Offset = 0x100;
+    ULONG Count;
+    ULONG Header;
+
+    if (Dev->Dbi == NULL || Dev->DbiLength < 0x104) {
+        return 0;
+    }
+    for (Count = 0; Offset >= 0x100 && Offset + 4 <= Dev->DbiLength && Count < 48; Count++) {
+        Header = WcnDbiRead (Dev, Offset);
+        if (Header == 0 || Header == MAXULONG) {
+            return 0;
+        }
+        if ((Header & 0xFFFFUL) == Id) {
+            return Offset;
+        }
+        Offset = (Header >> 20) & 0xFFCUL;
+    }
+    return 0;
+}
+
+static
+ULONG
+WcnPcieTpoUs (
+    _In_ ULONG Scale,
+    _In_ ULONG Value
+    )
+{
+    ULONG Mult = (Scale == 0) ? 2u : (Scale == 1) ? 10u : 100u;
+    return Value * Mult;
+}
+
 /*
  * Identity, bus mastering, ASPM off (ath12k_pci_aspm_disable) and MSI pointed
  * at the DWC iMSI-RX target UEFI programmed into the root port. All 32 vectors
@@ -230,14 +297,41 @@ WcnPcieSetup (
         Dev->PcieLnkCtlSaved = WcnCfgRead (Dev, Express + 0x10);
         WcnCfgWrite (Dev, Express + 0x10, Dev->PcieLnkCtlSaved & ~0x3UL);
         Dev->PcieLnkCtlNow = WcnCfgRead (Dev, Express + 0x10);
+        if (Express + 0x2C <= Dev->ConfigLength) {
+            Dev->PcieDevCap2 = WcnCfgRead (Dev, Express + 0x24);
+            Dev->PcieDevCtl2Saved = WcnCfgRead (Dev, Express + 0x28);
+            Dev->PcieDevCtl2Now = Dev->PcieDevCtl2Saved;
+        }
+    }
+    Dev->PcieL1ssCapOff = WcnCfgFindExtCapability (Dev, 0x001E);
+    if (Dev->PcieL1ssCapOff != 0 && Dev->PcieL1ssCapOff + 0x10 <= Dev->ConfigLength) {
+        Dev->PcieL1ssCap = WcnCfgRead (Dev, Dev->PcieL1ssCapOff + 0x04);
+        Dev->PcieL1ssCtl1Saved = WcnCfgRead (Dev, Dev->PcieL1ssCapOff + 0x08);
+        Dev->PcieL1ssCtl2Saved = WcnCfgRead (Dev, Dev->PcieL1ssCapOff + 0x0C);
+        Dev->PcieL1ssCtl1Now = Dev->PcieL1ssCtl1Saved;
+        Dev->PcieL1ssCtl2Now = Dev->PcieL1ssCtl2Saved;
     }
     Dev->PcieRpExpressCap = WcnDbiFindCapability (Dev, 0x10);
     if (Dev->PcieRpExpressCap != 0) {
         Dev->PcieRpLnkCap = WcnDbiRead (Dev, Dev->PcieRpExpressCap + 0x0C);
         Dev->PcieRpLnkCtlSaved = WcnDbiRead (Dev, Dev->PcieRpExpressCap + 0x10);
         Dev->PcieRpLnkCtlNow = Dev->PcieRpLnkCtlSaved;
+        if (Dev->PcieRpExpressCap + 0x2C <= Dev->DbiLength) {
+            Dev->PcieRpDevCap2 = WcnDbiRead (Dev, Dev->PcieRpExpressCap + 0x24);
+            Dev->PcieRpDevCtl2Saved = WcnDbiRead (Dev, Dev->PcieRpExpressCap + 0x28);
+            Dev->PcieRpDevCtl2Now = Dev->PcieRpDevCtl2Saved;
+        }
+    }
+    Dev->PcieRpL1ssCapOff = WcnDbiFindExtCapability (Dev, 0x001E);
+    if (Dev->PcieRpL1ssCapOff != 0 && Dev->PcieRpL1ssCapOff + 0x10 <= Dev->DbiLength) {
+        Dev->PcieRpL1ssCap = WcnDbiRead (Dev, Dev->PcieRpL1ssCapOff + 0x04);
+        Dev->PcieRpL1ssCtl1Saved = WcnDbiRead (Dev, Dev->PcieRpL1ssCapOff + 0x08);
+        Dev->PcieRpL1ssCtl2Saved = WcnDbiRead (Dev, Dev->PcieRpL1ssCapOff + 0x0C);
+        Dev->PcieRpL1ssCtl1Now = Dev->PcieRpL1ssCtl1Saved;
+        Dev->PcieRpL1ssCtl2Now = Dev->PcieRpL1ssCtl2Saved;
     }
     Dev->PcieAspmRestored = FALSE;
+    Dev->PcieL1ssRestored = FALSE;
 
     Msi = WcnCfgFindCapability (Dev, 0x05);
 #ifdef DADA_WLAN
@@ -344,12 +438,66 @@ WcnPcieAspmRestore (
     if (((Dev->PcieLnkCap >> 10) & 0x2UL) == 0 || ((Dev->PcieRpLnkCap >> 10) & 0x2UL) == 0) {
         return;
     }
+
+    /* Disable ASPM L1 on both ends while programming L1SS timing/enables (PCIe spec). */
+    WcnCfgWrite (Dev, Dev->PcieExpressCap + 0x10, WcnCfgRead (Dev, Dev->PcieExpressCap + 0x10) & ~0x3UL);
+    WcnDbiWrite (Dev, Dev->PcieRpExpressCap + 0x10, WcnDbiRead (Dev, Dev->PcieRpExpressCap + 0x10) & ~0x3UL);
+
+    if (Dev->EnablePcieL1ss && Dev->PcieL1ssCapOff && Dev->PcieRpL1ssCapOff &&
+        (Dev->PcieL1ssCap & 0x10UL) && (Dev->PcieRpL1ssCap & 0x10UL)) {
+        BOOLEAN LtrEnabled = FALSE;
+        if ((Dev->PcieDevCap2 & 0x800UL) && (Dev->PcieRpDevCap2 & 0x800UL)) {
+            WcnDbiWrite (Dev, Dev->PcieRpExpressCap + 0x28,
+                         WcnDbiRead (Dev, Dev->PcieRpExpressCap + 0x28) | 0x400UL);
+            Dev->PcieRpDevCtl2Now = WcnDbiRead (Dev, Dev->PcieRpExpressCap + 0x28);
+            WcnCfgWrite (Dev, Dev->PcieExpressCap + 0x28,
+                         WcnCfgRead (Dev, Dev->PcieExpressCap + 0x28) | 0x400UL);
+            Dev->PcieDevCtl2Now = WcnCfgRead (Dev, Dev->PcieExpressCap + 0x28);
+            LtrEnabled = ((Dev->PcieRpDevCtl2Now & 0x400UL) != 0) && ((Dev->PcieDevCtl2Now & 0x400UL) != 0);
+        }
+        ULONG EpTcm = (Dev->PcieL1ssCap >> 8) & 0xFFUL;
+        ULONG RpTcm = (Dev->PcieRpL1ssCap >> 8) & 0xFFUL;
+        ULONG Tcm = (EpTcm > RpTcm) ? EpTcm : RpTcm;
+
+        ULONG EpScale = (Dev->PcieL1ssCap >> 16) & 0x3UL;
+        ULONG EpVal = (Dev->PcieL1ssCap >> 19) & 0x1FUL;
+        ULONG RpScale = (Dev->PcieRpL1ssCap >> 16) & 0x3UL;
+        ULONG RpVal = (Dev->PcieRpL1ssCap >> 19) & 0x1FUL;
+        ULONG TpoCtl2 = (WcnPcieTpoUs (EpScale, EpVal) >= WcnPcieTpoUs (RpScale, RpVal))
+                            ? ((EpVal << 3) | EpScale)
+                            : ((RpVal << 3) | RpScale);
+
+        ULONG LtrTh = (Dev->PcieRpL1ssCtl1Saved & 0xFFFF0000UL)
+                          ? (Dev->PcieRpL1ssCtl1Saved & 0xFFFF0000UL)
+                          : ((2UL << 29) | (0x96UL << 16));
+        ULONG L1ssEn = Dev->PcieL1ssCap & Dev->PcieRpL1ssCap & 0x0FUL;
+        if (!LtrEnabled) {
+            L1ssEn &= ~0x05UL;
+        }
+        if (L1ssEn != 0) {
+            WcnDbiWrite (Dev, Dev->PcieRpL1ssCapOff + 0x0C, TpoCtl2);
+            WcnCfgWrite (Dev, Dev->PcieL1ssCapOff + 0x0C, TpoCtl2);
+            Dev->PcieRpL1ssCtl2Now = WcnDbiRead (Dev, Dev->PcieRpL1ssCapOff + 0x0C);
+            Dev->PcieL1ssCtl2Now = WcnCfgRead (Dev, Dev->PcieL1ssCapOff + 0x0C);
+
+            ULONG Ctl1 = LtrTh | (Tcm << 8) | L1ssEn;
+            WcnDbiWrite (Dev, Dev->PcieRpL1ssCapOff + 0x08, Ctl1);
+            WcnCfgWrite (Dev, Dev->PcieL1ssCapOff + 0x08, Ctl1);
+            Dev->PcieRpL1ssCtl1Now = WcnDbiRead (Dev, Dev->PcieRpL1ssCapOff + 0x08);
+            Dev->PcieL1ssCtl1Now = WcnCfgRead (Dev, Dev->PcieL1ssCapOff + 0x08);
+            Dev->PcieL1ssRestored = TRUE;
+        }
+    }
+
     /* PCIe spec order: enable ASPM L1 on upstream (Root Port) before downstream (Endpoint). */
     RpCtl = (WcnDbiRead (Dev, Dev->PcieRpExpressCap + 0x10) & ~0x3UL) | 0x2UL;
     WcnDbiWrite (Dev, Dev->PcieRpExpressCap + 0x10, RpCtl);
     Dev->PcieRpLnkCtlNow = WcnDbiRead (Dev, Dev->PcieRpExpressCap + 0x10);
 
     EpCtl = (WcnCfgRead (Dev, Dev->PcieExpressCap + 0x10) & ~0x3UL) | 0x2UL;
+    if (Dev->EnablePcieL1ss && (Dev->PcieLnkCap & (1UL << 18))) {
+        EpCtl |= 0x100UL; /* Enable Clock Power Management (CLKREQ#) */
+    }
     WcnCfgWrite (Dev, Dev->PcieExpressCap + 0x10, EpCtl);
     Dev->PcieLnkCtlNow = WcnCfgRead (Dev, Dev->PcieExpressCap + 0x10);
     Dev->PcieAspmRestored = TRUE;
@@ -363,18 +511,45 @@ WcnPcieAspmDisable (
     _In_ PWCN_DEVICE Dev
     )
 {
-    if (!Dev->PcieAspmRestored) {
+    if (!Dev->PcieAspmRestored && !Dev->PcieL1ssRestored) {
         return;
     }
     if (Dev->Config && Dev->PcieExpressCap) {
-        WcnCfgWrite (Dev, Dev->PcieExpressCap + 0x10, WcnCfgRead (Dev, Dev->PcieExpressCap + 0x10) & ~0x3UL);
+        WcnCfgWrite (Dev, Dev->PcieExpressCap + 0x10, WcnCfgRead (Dev, Dev->PcieExpressCap + 0x10) & ~0x103UL);
         Dev->PcieLnkCtlNow = WcnCfgRead (Dev, Dev->PcieExpressCap + 0x10);
     }
     if (Dev->Dbi && Dev->PcieRpExpressCap) {
         WcnDbiWrite (Dev, Dev->PcieRpExpressCap + 0x10, Dev->PcieRpLnkCtlSaved);
         Dev->PcieRpLnkCtlNow = WcnDbiRead (Dev, Dev->PcieRpExpressCap + 0x10);
     }
+    if (Dev->PcieL1ssRestored) {
+        if (Dev->Config && Dev->PcieL1ssCapOff) {
+            WcnCfgWrite (Dev, Dev->PcieL1ssCapOff + 0x08, Dev->PcieL1ssCtl1Saved);
+            WcnCfgWrite (Dev, Dev->PcieL1ssCapOff + 0x0C, Dev->PcieL1ssCtl2Saved);
+            Dev->PcieL1ssCtl1Now = WcnCfgRead (Dev, Dev->PcieL1ssCapOff + 0x08);
+            Dev->PcieL1ssCtl2Now = WcnCfgRead (Dev, Dev->PcieL1ssCapOff + 0x0C);
+        }
+        if (Dev->Dbi && Dev->PcieRpL1ssCapOff) {
+            WcnDbiWrite (Dev, Dev->PcieRpL1ssCapOff + 0x08, Dev->PcieRpL1ssCtl1Saved);
+            WcnDbiWrite (Dev, Dev->PcieRpL1ssCapOff + 0x0C, Dev->PcieRpL1ssCtl2Saved);
+            Dev->PcieRpL1ssCtl1Now = WcnDbiRead (Dev, Dev->PcieRpL1ssCapOff + 0x08);
+            Dev->PcieRpL1ssCtl2Now = WcnDbiRead (Dev, Dev->PcieRpL1ssCapOff + 0x0C);
+        }
+        Dev->PcieL1ssRestored = FALSE;
+    }
     Dev->PcieAspmRestored = FALSE;
+}
+
+VOID
+WcnPcieAspmReconfigure (
+    _In_ PWCN_DEVICE Dev
+    )
+{
+    WcnMhiEnsureAwake (Dev);
+    WcnPcieAspmDisable (Dev);
+    if (Dev->EnablePcieAspmL1) {
+        WcnPcieAspmRestore (Dev);
+    }
 }
 
 /* ath12k_pci_sw_reset */

@@ -7,6 +7,7 @@
  * 0 (BHI), 1 (control) and 2 (data).
  */
 #include "wcn7861.h"
+#include "hotspot.h"
 
 #define MHI_BHI_TIMEOUT_MS      10000
 #define MHI_BHIE_TIMEOUT_MS     20000
@@ -77,7 +78,7 @@ MhiCtxtGet (
 
 static
 VOID
-MhiWriteDoorbell (
+MhiWriteDoorbellRaw (
     _In_ PWCN_DEVICE Dev,
     _In_ ULONG Doorbell,
     _In_ ULONG64 Value
@@ -86,6 +87,162 @@ MhiWriteDoorbell (
     KeMemoryBarrier ();
     WcnBarWrite (Dev, Doorbell + 4, (ULONG)(Value >> 32));
     WcnBarWrite (Dev, Doorbell, (ULONG)Value);
+}
+
+static
+VOID
+MhiWriteDoorbell (
+    _In_ PWCN_DEVICE Dev,
+    _In_ ULONG Doorbell,
+    _In_ ULONG64 Value
+    )
+{
+    if (Doorbell != Dev->Mhi.ChDb + 8 * MHI_DEV_WAKE_DB) {
+        WcnMhiEnsureAwake (Dev);
+    }
+    MhiWriteDoorbellRaw (Dev, Doorbell, Value);
+}
+
+static
+BOOLEAN
+MhiRingsIdleInRam (
+    _In_ PWCN_DEVICE Dev
+    )
+{
+    PWCN_MHI Mhi = &Dev->Mhi;
+    ULONG Pipe;
+
+    KeMemoryBarrier ();
+    if (MhiCtxtGet (Mhi->Event[0].Ctxt, CTXT_RP) != Mhi->Event[0].Mem.La + Mhi->Event[0].Rp) {
+        return FALSE;
+    }
+    if (Mhi->Chan[1].Running &&
+        MhiCtxtGet (Mhi->Event[1].Ctxt, CTXT_RP) != Mhi->Event[1].Mem.La + Mhi->Event[1].Rp) {
+        return FALSE;
+    }
+    if (Dev->Ce.Initialized && Dev->Ce.Rdp.Va != NULL) {
+        for (Pipe = 1; Pipe <= 2; Pipe++) {
+            PWCN_CE_RING Ring = &Dev->Ce.Ring[Pipe];
+            ULONG HwHead = ((volatile ULONG *)Dev->Ce.Rdp.Va)[100 + Pipe] % (Ring->Entries * 4);
+            if (Ring->StatusHead * 4 != HwHead) {
+                return FALSE;
+            }
+        }
+        for (Pipe = 0; Pipe < WCN_CE_RING_COUNT; Pipe++) {
+            if (Dev->Ce.Ring[Pipe].Source && Dev->Ce.Ring[Pipe].Head != Dev->Ce.Ring[Pipe].Tail) {
+                return FALSE;
+            }
+        }
+    }
+    return TRUE;
+}
+
+static
+BOOLEAN
+MhiCanSleep (
+    _In_ PWCN_DEVICE Dev
+    )
+{
+    PWCN_MHI Mhi = &Dev->Mhi;
+
+    if (!Dev->EnableMhiLpm || !Mhi->MissionMode || !Dev->Ce.WmiReady || !Dev->PcieAspmRestored ||
+        Mhi->SysErr || Mhi->RddmFailed || Dev->Dp.Failed || Dev->Ce.SourceFailed ||
+        Dev->Scan.RuntimeScan || WcnHotspotActive (Dev)) {
+        return FALSE;
+    }
+    if (!MhiRingsIdleInRam (Dev)) {
+        return FALSE;
+    }
+    if (Dev->Runtime.Ready) {
+        if (!WcnStage7RxIdle (Dev)) {
+            return FALSE;
+        }
+        if (Dev->Join.Started && !WcnStage7DataIdle (Dev, &Dev->Join)) {
+            return FALSE;
+        }
+        if (Dev->Secondary.Started && !WcnStage7DataIdle (Dev, &Dev->Secondary)) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+VOID
+WcnMhiEnsureAwake (
+    _In_ PWCN_DEVICE Dev
+    )
+{
+    PWCN_MHI Mhi = &Dev->Mhi;
+    LONGLONG Start;
+
+    if (!Mhi->Ready || !Mhi->LpmActive) {
+        return;
+    }
+    if (Mhi->WakeAsserted && Mhi->DeviceState == MHI_STATE_M0) {
+        Mhi->LastActiveMs = WcnNowMs ();
+        return;
+    }
+    if (!Mhi->WakeAsserted) {
+        MhiWriteDoorbellRaw (Dev, Mhi->ChDb + 8 * MHI_DEV_WAKE_DB, 1);
+        Mhi->WakeAsserted = TRUE;
+    }
+    if (Mhi->DeviceState != MHI_STATE_M0) {
+        Start = WcnNowMs ();
+        for (;;) {
+            ULONG St = (WcnBarRead (Dev, MHI_STATUS) >> 8) & 0xFF;
+            if (St == MHI_STATE_M0) {
+                Mhi->DeviceState = MHI_STATE_M0;
+                Mhi->M0WakeCount++;
+                break;
+            }
+            if (St == MHI_STATE_SYS_ERR || St == 0xFF) {
+                Mhi->SysErr = TRUE;
+                Mhi->LpmActive = FALSE;
+                break;
+            }
+            if (WcnNowMs () - Start >= 100) {
+                Mhi->WakeTimeouts++;
+                Mhi->LpmActive = FALSE;
+                break;
+            }
+            KeStallExecutionProcessor (100);
+        }
+    }
+    Mhi->LastActiveMs = WcnNowMs ();
+}
+
+VOID
+WcnMhiLpmTick (
+    _In_ PWCN_DEVICE Dev
+    )
+{
+    PWCN_MHI Mhi = &Dev->Mhi;
+
+    if (!Mhi->Ready || !Mhi->MissionMode) {
+        return;
+    }
+    if (!Dev->EnableMhiLpm) {
+        if (Mhi->LpmActive || !Mhi->WakeAsserted || Mhi->DeviceState != MHI_STATE_M0) {
+            Mhi->LpmActive = TRUE;
+            WcnMhiEnsureAwake (Dev);
+            Mhi->LpmActive = FALSE;
+        }
+        return;
+    }
+    if (!Dev->Ce.WmiReady || !Dev->PcieAspmRestored || Mhi->SysErr || Mhi->RddmFailed || Dev->Dp.Failed) {
+        return;
+    }
+    if (!Mhi->LpmActive) {
+        Mhi->LpmActive = TRUE;
+        Mhi->DeviceState = MHI_STATE_M0;
+        Mhi->LastActiveMs = WcnNowMs ();
+    }
+    if (Mhi->DeviceState == MHI_STATE_M0 && Mhi->WakeAsserted &&
+        MhiCanSleep (Dev) && (WcnNowMs () - Mhi->LastActiveMs >= 200)) {
+        MhiWriteDoorbellRaw (Dev, Mhi->ChDb + 8 * MHI_DEV_WAKE_DB, 0);
+        Mhi->WakeAsserted = FALSE;
+        Mhi->WakeDeassertCount++;
+    }
 }
 
 static
@@ -625,15 +782,42 @@ MhiProcessControlEvents (
         switch (Type) {
         case MHI_PKT_STATE_CHANGE:
             if (Code == MHI_STATE_M0) {
+                BOOLEAN WasSleep = (Mhi->DeviceState == MHI_STATE_M1 || Mhi->DeviceState == MHI_STATE_M2);
+                Mhi->DeviceState = MHI_STATE_M0;
+                if (WasSleep) {
+                    Mhi->M0WakeCount++;
+                    Mhi->LastActiveMs = WcnNowMs ();
+                }
                 if (!Mhi->WakeAsserted) {
-                    MhiWriteDoorbell (Dev, Mhi->ChDb + 8 * MHI_DEV_WAKE_DB, 1);
+                    MhiWriteDoorbellRaw (Dev, Mhi->ChDb + 8 * MHI_DEV_WAKE_DB, 1);
                     Mhi->WakeAsserted = TRUE;
                 }
                 if (Mhi->MissionMode) {
                     MhiRingEventDoorbells (Dev);
                 }
+            } else if (Code == MHI_STATE_M1) {
+                Mhi->M1Count++;
+                Mhi->DeviceState = MHI_STATE_M1;
+                Ring->Wp = (Ring->Wp + sizeof (MHI_ELEMENT)) % Ring->Length;
+                MhiCtxtSet (Ring->Ctxt, CTXT_WP, Ring->Mem.La + Ring->Wp);
+                Ring->Rp = (Ring->Rp + sizeof (MHI_ELEMENT)) % Ring->Length;
+                Count++;
+                MhiWriteDoorbellRaw (Dev, Ring->Doorbell, Ring->Mem.La + Ring->Wp);
+                Count = 0;
+                if (Mhi->LpmActive && !Mhi->WakeAsserted && MhiCanSleep (Dev)) {
+                    MhiSetState (Dev, MHI_STATE_M2);
+                    Mhi->DeviceState = MHI_STATE_M2;
+                    Mhi->M2Count++;
+                    break;
+                }
+                if (!Mhi->WakeAsserted) {
+                    MhiWriteDoorbellRaw (Dev, Mhi->ChDb + 8 * MHI_DEV_WAKE_DB, 1);
+                    Mhi->WakeAsserted = TRUE;
+                    Mhi->LastActiveMs = WcnNowMs ();
+                }
+                continue;
             } else if (Code == MHI_STATE_SYS_ERR) {
-
+                Mhi->DeviceState = MHI_STATE_SYS_ERR;
                 Mhi->SysErr = TRUE;
             }
             break;
@@ -658,14 +842,17 @@ MhiProcessControlEvents (
             break;
         }
 
+        if (Mhi->DeviceState == MHI_STATE_M2) {
+            break;
+        }
         Ring->Wp = (Ring->Wp + sizeof (MHI_ELEMENT)) % Ring->Length;
         MhiCtxtSet (Ring->Ctxt, CTXT_WP, Ring->Mem.La + Ring->Wp);
         Ring->Rp = (Ring->Rp + sizeof (MHI_ELEMENT)) % Ring->Length;
         Count++;
     }
 
-    if (Count != 0) {
-        MhiWriteDoorbell (Dev, Ring->Doorbell, Ring->Mem.La + Ring->Wp);
+    if (Count != 0 && Mhi->DeviceState != MHI_STATE_M2) {
+        MhiWriteDoorbellRaw (Dev, Ring->Doorbell, Ring->Mem.La + Ring->Wp);
     }
 }
 
@@ -782,6 +969,8 @@ WcnMhiPowerDown (
     WcnPcieSwReset (Dev, FALSE);
     Dev->Mhi.MissionMode = FALSE;
     Dev->Mhi.WakeAsserted = FALSE;
+    Dev->Mhi.LpmActive = FALSE;
+    Dev->Mhi.DeviceState = MHI_STATE_RESET;
 }
 
 /* main.c mhi_prepare_channel: init.c mhi_init_chan_ctxt, then START and wait */
@@ -996,14 +1185,17 @@ MhiProcessDataEvents (
             MhiTransferEvent (Dev, Element);
         }
 
+        if (Mhi->DeviceState == MHI_STATE_M2) {
+            break;
+        }
         Ring->Wp = (Ring->Wp + sizeof (MHI_ELEMENT)) % Ring->Length;
         MhiCtxtSet (Ring->Ctxt, CTXT_WP, Ring->Mem.La + Ring->Wp);
         Ring->Rp = (Ring->Rp + sizeof (MHI_ELEMENT)) % Ring->Length;
         Count++;
     }
 
-    if (Count != 0) {
-        MhiWriteDoorbell (Dev, Ring->Doorbell, Ring->Mem.La + Ring->Wp);
+    if (Count != 0 && Mhi->DeviceState != MHI_STATE_M2) {
+        MhiWriteDoorbellRaw (Dev, Ring->Doorbell, Ring->Mem.La + Ring->Wp);
     }
 }
 
@@ -1028,7 +1220,8 @@ WcnMhiService (
     if (Mhi->Chan[1].Running) {
         MhiProcessDataEvents (Dev);
     }
-    if (!Mhi->RddmFailed && MhiExecEnv (Dev) == MHI_EE_RDDM) {
+    if (!Mhi->RddmFailed && Mhi->DeviceState == MHI_STATE_M0 && Mhi->WakeAsserted &&
+        MhiExecEnv (Dev) == MHI_EE_RDDM) {
         MhiLatchRddm (Dev);
     }
 }

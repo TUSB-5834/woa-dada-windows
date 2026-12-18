@@ -128,7 +128,12 @@
 #define BHIE_RXVECDB                0x70
 #define BHIE_RXVECSTATUS            0x78
 #define BHIE_STATUS_XFER_COMPL      2
+#define MHI_STATE_RESET             0x0
+#define MHI_STATE_READY             0x1
 #define MHI_STATE_M0                0x2
+#define MHI_STATE_M1                0x3
+#define MHI_STATE_M2                0x4
+#define MHI_STATE_M3                0x5
 #define MHI_STATE_SYS_ERR           0xFF
 
 #define MHI_EE_PBL                  0
@@ -269,7 +274,15 @@ typedef struct _WCN_MHI {
     BOOLEAN         WakeAsserted;
     BOOLEAN         MissionMode;
     BOOLEAN         SysErr;
+    BOOLEAN         LpmActive;
     ULONG           Ee;
+    ULONG           DeviceState;
+    LONGLONG        LastActiveMs;
+    ULONG           M1Count;
+    ULONG           M2Count;
+    ULONG           M0WakeCount;
+    ULONG           WakeDeassertCount;
+    ULONG           WakeTimeouts;
 } WCN_MHI, *PWCN_MHI;
 
 typedef struct _WCN_QRTR {
@@ -520,17 +533,39 @@ typedef struct _WCN_DEVICE {
 
     BOOLEAN         StaPsDisabled;
     BOOLEAN         EnablePcieAspmL1;
+    BOOLEAN         EnablePcieL1ss;
+    BOOLEAN         EnableMhiLpm;
+    volatile LONG   PendingLpmReconfig;
     BOOLEAN         PcieAspmRestored;
+    BOOLEAN         PcieL1ssRestored;
     ULONG           StaPsEntries;
     ULONG           StaPsExits;
     ULONG           PcieExpressCap;
     ULONG           PcieLnkCap;
     ULONG           PcieLnkCtlSaved;
     ULONG           PcieLnkCtlNow;
+    ULONG           PcieDevCap2;
+    ULONG           PcieDevCtl2Saved;
+    ULONG           PcieDevCtl2Now;
+    ULONG           PcieL1ssCapOff;
+    ULONG           PcieL1ssCap;
+    ULONG           PcieL1ssCtl1Saved;
+    ULONG           PcieL1ssCtl1Now;
+    ULONG           PcieL1ssCtl2Saved;
+    ULONG           PcieL1ssCtl2Now;
     ULONG           PcieRpExpressCap;
     ULONG           PcieRpLnkCap;
     ULONG           PcieRpLnkCtlSaved;
     ULONG           PcieRpLnkCtlNow;
+    ULONG           PcieRpDevCap2;
+    ULONG           PcieRpDevCtl2Saved;
+    ULONG           PcieRpDevCtl2Now;
+    ULONG           PcieRpL1ssCapOff;
+    ULONG           PcieRpL1ssCap;
+    ULONG           PcieRpL1ssCtl1Saved;
+    ULONG           PcieRpL1ssCtl1Now;
+    ULONG           PcieRpL1ssCtl2Saved;
+    ULONG           PcieRpL1ssCtl2Now;
 
     KEVENT          WorkEvent;
     PKTHREAD        Thread;
@@ -647,6 +682,9 @@ NTSTATUS WcnMhiPrepare (_In_ PWCN_DEVICE Dev);
 NTSTATUS WcnMhiPowerUp (_In_ PWCN_DEVICE Dev);
 VOID WcnMhiPowerDown (_In_ PWCN_DEVICE Dev);
 VOID WcnMhiService (_In_ PWCN_DEVICE Dev);
+VOID WcnMhiEnsureAwake (_In_ PWCN_DEVICE Dev);
+VOID WcnMhiLpmTick (_In_ PWCN_DEVICE Dev);
+VOID WcnPcieAspmReconfigure (_In_ PWCN_DEVICE Dev);
 NTSTATUS WcnMhiStartChannels (_In_ PWCN_DEVICE Dev);
 NTSTATUS WcnMhiSend (_In_ PWCN_DEVICE Dev, _In_reads_bytes_ (HeaderLength) const VOID *Header, _In_ ULONG HeaderLength,
                      _In_reads_bytes_opt_ (PayloadLength) const VOID *Payload, _In_ ULONG PayloadLength);

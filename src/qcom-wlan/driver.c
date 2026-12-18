@@ -246,7 +246,10 @@ WcnThread (
         if (Dev->Ce.WmiReady && Dev->EnablePcieAspmL1 && !Dev->PcieAspmRestored) {
             WcnPcieAspmRestore (Dev);
         }
-        WcnWait (Dev, 100);
+        if (Dev->Ce.WmiReady && InterlockedExchange (&Dev->PendingLpmReconfig, 0) != 0) {
+            WcnPcieAspmReconfigure (Dev);
+        }
+        WcnWait (Dev, (Dev->Mhi.DeviceState == MHI_STATE_M2 && !Dev->Mhi.WakeAsserted) ? 2000 : 100);
         if (Dev->Stop) {
             break;
         }
@@ -258,6 +261,7 @@ WcnThread (
         WcnStage8Service (Dev);
         WcnStage7Service (Dev);
         WcnTdlsService (Dev);
+        WcnMhiLpmTick (Dev);
     }
 
     PsTerminateSystemThread (STATUS_SUCCESS);
@@ -498,6 +502,7 @@ WcnEvtD0ExitPreInterruptsDisabled (
     WcnStage8Stop (Dev);
 
 #ifndef DADA_WLAN_AUDIT_ONLY
+    WcnMhiEnsureAwake (Dev);
     WcnPcieAspmDisable (Dev);
     WcnMhiPowerDown (Dev);
     WcnTdlsPowerDown (Dev);

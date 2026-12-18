@@ -35,4 +35,21 @@ static_assert(sizeof(DADA_WLAN_POWER_STATUS) == 88, "WLAN power diagnostic ABI c
 #else
 _Static_assert(sizeof(DADA_WLAN_POWER_STATUS) == 88, "WLAN power diagnostic ABI changed");
 #endif
+#define DADA_WLAN_LPM_IOCTL 0x0022200Cu
+#define DADA_WLAN_SET_LPM_IOCTL 0x0022A010u
+#define DADA_WLAN_LPM_VERSION 1u
+typedef struct {
+    uint32_t size, version;
+    uint32_t enable_mhi_lpm, enable_pcie_l1ss, mhi_lpm_active, pcie_l1ss_restored;
+    uint32_t mhi_state, wake_asserted, m1_count, m2_count, m0_wake_count, wake_deassert_count, wake_timeouts;
+    uint32_t ep_devcap2, ep_devctl2_now, rp_devcap2, rp_devctl2_now;
+    uint32_t ep_l1ss_off, ep_l1ss_cap, ep_l1ss_ctl1_now, ep_l1ss_ctl2_now;
+    uint32_t rp_l1ss_off, rp_l1ss_cap, rp_l1ss_ctl1_now, rp_l1ss_ctl2_now;
+    uint32_t ep_lnkctl_now, rp_lnkctl_now;
+} DADA_WLAN_LPM_STATUS;
+#ifdef __cplusplus
+static_assert(sizeof(DADA_WLAN_LPM_STATUS) == 108, "WLAN LPM diagnostic ABI changed");
+#else
+_Static_assert(sizeof(DADA_WLAN_LPM_STATUS) == 108, "WLAN LPM diagnostic ABI changed");
+#endif
 #endif

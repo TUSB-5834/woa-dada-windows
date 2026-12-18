@@ -15,11 +15,15 @@ static VOID DadaWlanReadFactoryMac(WDFDRIVER driver, PWCN_DEVICE d)
     DECLARE_CONST_UNICODE_STRING(value, L"FactoryMacAddress");
     DECLARE_CONST_UNICODE_STRING(psValue, L"EnableStaPowerSave");
     DECLARE_CONST_UNICODE_STRING(aspmValue, L"EnablePcieAspmL1");
+    DECLARE_CONST_UNICODE_STRING(l1ssValue, L"EnablePcieL1ss");
+    DECLARE_CONST_UNICODE_STRING(mhiLpmValue, L"EnableMhiLpm");
     WDFKEY key;
     ULONG bytes = 0, type = 0, dword = 0;
     d->DadaFactoryMacValid = FALSE;
     d->StaPsDisabled = FALSE;
     d->EnablePcieAspmL1 = FALSE;
+    d->EnablePcieL1ss = FALSE;
+    d->EnableMhiLpm = FALSE;
     RtlZeroMemory(d->DadaFactoryMac, sizeof(d->DadaFactoryMac));
     NTSTATUS status = WdfDriverOpenParametersRegistryKey(driver, KEY_READ,
                                                         WDF_NO_OBJECT_ATTRIBUTES, &key);
@@ -28,6 +32,10 @@ static VOID DadaWlanReadFactoryMac(WDFDRIVER driver, PWCN_DEVICE d)
             d->StaPsDisabled = (dword == 0);
         if (NT_SUCCESS(WdfRegistryQueryULong(key, &aspmValue, &dword)))
             d->EnablePcieAspmL1 = (dword != 0);
+        if (NT_SUCCESS(WdfRegistryQueryULong(key, &l1ssValue, &dword)))
+            d->EnablePcieL1ss = (dword != 0);
+        if (NT_SUCCESS(WdfRegistryQueryULong(key, &mhiLpmValue, &dword)))
+            d->EnableMhiLpm = (dword != 0);
         status = WdfRegistryQueryValue(key, &value, sizeof(d->DadaFactoryMac),
                                       d->DadaFactoryMac, &bytes, &type);
         WdfRegistryClose(key);
@@ -133,10 +141,67 @@ NTSTATUS DadaWlanDiagCreate(WDFDRIVER driver, WDFDEVICE target)
 VOID DadaWlanSnapshot(WDFQUEUE queue, WDFREQUEST request, size_t output, size_t input, ULONG code)
 {
     UNREFERENCED_PARAMETER(output);
+    PWCN_DEVICE d = WcnGetDevice(DadaWlanDiagContext(WdfIoQueueGetDevice(queue))->target);
+    if (code == DADA_WLAN_SET_LPM_IOCTL) {
+        ULONG *flags = NULL;
+        NTSTATUS status = WdfRequestRetrieveInputBuffer(request, sizeof(*flags), (PVOID *)&flags, NULL);
+        if (NT_SUCCESS(status)) {
+            if (input != sizeof(*flags) || (*flags & ~3u)) {
+                status = STATUS_INVALID_PARAMETER;
+            } else {
+                BOOLEAN want_mhi = ((*flags & 1u) != 0);
+                BOOLEAN want_l1ss = ((*flags & 2u) != 0);
+                BOOLEAN reconfig = (want_l1ss != d->EnablePcieL1ss);
+                d->EnableMhiLpm = want_mhi;
+                d->EnablePcieL1ss = want_l1ss;
+                if (reconfig)
+                    InterlockedExchange(&d->PendingLpmReconfig, 1);
+                KeSetEvent(&d->WorkEvent, IO_NO_INCREMENT, FALSE);
+            }
+        }
+        WdfRequestComplete(request, status);
+        return;
+    }
     if (input) {
         WdfRequestComplete(request, STATUS_INVALID_DEVICE_REQUEST); return;
     }
-    PWCN_DEVICE d = WcnGetDevice(DadaWlanDiagContext(WdfIoQueueGetDevice(queue))->target);
+    if (code == DADA_WLAN_LPM_IOCTL) {
+        DADA_WLAN_LPM_STATUS *l;
+        NTSTATUS status = WdfRequestRetrieveOutputBuffer(request, sizeof(*l), (PVOID *)&l, NULL);
+        if (NT_SUCCESS(status)) {
+            RtlZeroMemory(l, sizeof(*l));
+            l->size = sizeof(*l);
+            l->version = DADA_WLAN_LPM_VERSION;
+            l->enable_mhi_lpm = d->EnableMhiLpm ? 1u : 0u;
+            l->enable_pcie_l1ss = d->EnablePcieL1ss ? 1u : 0u;
+            l->mhi_lpm_active = d->Mhi.LpmActive ? 1u : 0u;
+            l->pcie_l1ss_restored = d->PcieL1ssRestored ? 1u : 0u;
+            l->mhi_state = d->Mhi.DeviceState;
+            l->wake_asserted = d->Mhi.WakeAsserted ? 1u : 0u;
+            l->m1_count = d->Mhi.M1Count;
+            l->m2_count = d->Mhi.M2Count;
+            l->m0_wake_count = d->Mhi.M0WakeCount;
+            l->wake_deassert_count = d->Mhi.WakeDeassertCount;
+            l->wake_timeouts = d->Mhi.WakeTimeouts;
+            l->ep_devcap2 = d->PcieDevCap2;
+            l->ep_devctl2_now = d->PcieDevCtl2Now;
+            l->rp_devcap2 = d->PcieRpDevCap2;
+            l->rp_devctl2_now = d->PcieRpDevCtl2Now;
+            l->ep_l1ss_off = d->PcieL1ssCapOff;
+            l->ep_l1ss_cap = d->PcieL1ssCap;
+            l->ep_l1ss_ctl1_now = d->PcieL1ssCtl1Now;
+            l->ep_l1ss_ctl2_now = d->PcieL1ssCtl2Now;
+            l->rp_l1ss_off = d->PcieRpL1ssCapOff;
+            l->rp_l1ss_cap = d->PcieRpL1ssCap;
+            l->rp_l1ss_ctl1_now = d->PcieRpL1ssCtl1Now;
+            l->rp_l1ss_ctl2_now = d->PcieRpL1ssCtl2Now;
+            l->ep_lnkctl_now = d->PcieLnkCtlNow;
+            l->rp_lnkctl_now = d->PcieRpLnkCtlNow;
+            WdfRequestSetInformation(request, sizeof(*l));
+        }
+        WdfRequestComplete(request, status);
+        return;
+    }
     if (code == DADA_WLAN_POWER_IOCTL) {
         DADA_WLAN_POWER_STATUS *p;
         NTSTATUS status = WdfRequestRetrieveOutputBuffer(request, sizeof(*p), (PVOID *)&p, NULL);

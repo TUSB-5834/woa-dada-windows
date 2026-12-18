@@ -337,7 +337,7 @@ VOID WcnStage7DpPoll(PWCN_DEVICE D)
             if(D->Runtime.RuntimeErrors)return;
             R->Head=(R->Head+R->EntryDwords)%(R->Entries*R->EntryDwords);
         }
-        Dpublish(D,R);
+        if(Count)Dpublish(D,R);
         if(R->Head!=Head)KeSetEvent(&D->WorkEvent,IO_NO_INCREMENT,FALSE);
     }
     Drefill(D);
