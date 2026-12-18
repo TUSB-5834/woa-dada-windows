@@ -11,12 +11,14 @@
 #define SM_PSCI_SET_SUSPEND_MODE 0x8400000Fu
 #define SM_PSCI_C4_STATE 0x00000004u
 #define SM_PSCI_CL5_STATE 0x01000054u
+#define SM_PSCI_SS3_STATE 0x0200C354u
 
 typedef struct {
     ULONG Count, Words[120];
 } SM_REPLY;
 typedef struct {
     ULONG Number;
+    POHANDLE KernelHandle;
 } SM_CORE;
 /* SystemProcessorPerformanceInformation: cumulative CPU times in 100 ns. */
 typedef struct {
@@ -60,6 +62,15 @@ typedef struct {
     volatile LONG ClusterIdleEntries[2], ClusterIdleTests[2], ClusterIdleDenied, ClusterIdleRejects;
     volatile LONG ClusterIdleLastErr;
     ULONG ClusterIdleLatency;
+    ULONG PlatformIdleSupported;
+    ULONG PlatformStateCount;
+    ULONG PlatformIdleMode;
+    volatile LONG PlatformIdleEnabled;
+    volatile LONG AppsPcEnabled;
+    volatile LONG AllCoresIdleMask;
+    volatile LONG PlatformIdleTests, PlatformIdlePreExec, PlatformIdleComplete, ResidencyQueries;
+    volatile LONG AppsPcAttempts, AppsPcEntries, AppsPcDenied, AppsPcRejects, AppsPcLastErr;
+    volatile LONG64 PlatformIdleResidency100ns, PlatformIdleTransitions;
     ULONGLONG SystemLatency;
     ULONG PsciVersion;
     LONG PsciSuspendFeatures, PsciSetModeFeatures;

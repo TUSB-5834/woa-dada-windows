@@ -248,6 +248,11 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path) {
         Sm.ClusterIdleLatency = SmReadUlongParam(L"ClusterIdleLatency100ns", 12000u);
         if (Sm.ClusterIdleLatency < 4000u || Sm.ClusterIdleLatency > 100000u)
             Sm.ClusterIdleLatency = 12000u;
+        ULONG plat_en = SmReadUlongParam(L"EnablePlatformIdle", 1u);
+        Sm.PlatformIdleSupported = (Sm.Retention && plat_en != 0u) ? 1u : 0u;
+        Sm.PlatformIdleEnabled = Sm.PlatformIdleSupported ? 1 : 0;
+        /* Hardware APSS-PC (0x0200C354) stays OFF at boot; opt-in live via SET_PLATFORM_IDLE IOCTL. */
+        Sm.AppsPcEnabled = 0;
     }
     NTSTATUS status = SmScmiInitialize();
     SmInitRecord(status);
