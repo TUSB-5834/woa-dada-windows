@@ -481,6 +481,7 @@ struct QCDX_ADAPTER {
     BOOLEAN Visible;
     BOOLEAN PanelReady;
     BOOLEAN PanelOn;
+    BOOLEAN PanelSleeping;
     BOOLEAN AdapterOn;
     BOOLEAN MonitorOn;
     BOOLEAN Target0VidPnOff;
@@ -987,6 +988,7 @@ VOID QcdxDpuDpQueryStatus(QCDX_ADAPTER *adapter, QCDX_DPU_DP_STATUS *out);
 
 /* dada-display/command.c & te.c */
 NTSTATUS DadaPanelPower(BOOLEAN on);
+NTSTATUS DadaPanelPowerEx(BOOLEAN on, BOOLEAN sleepMode);
 NTSTATUS DadaPanelRead(UCHAR command, PULONG response, PULONG irq);
 NTSTATUS DadaPanelBrightness(ULONG dbv, PULONG response, PULONG irq, PULONG previous);
 NTSTATUS DadaPanelBrightnessEx(ULONG dbv, BOOLEAN allowHbm, PULONG response, PULONG irq, PULONG previous);

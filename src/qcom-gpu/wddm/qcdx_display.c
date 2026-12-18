@@ -1204,23 +1204,27 @@ static VOID QcdxDisplaySyncPanelPowerLocked(QCDX_ADAPTER *a) {
             QcdxDpuPreparePanelOff(a);
             NTSTATUS clkSt = QcdxPanelStartClocksLocked(a);
             NTSTATUS pwrSt = clkSt;
+            ULONG enableSleepIn = 0u;
+            (VOID)QcdxReadServiceDwordParam(L"EnablePanelSleepIn", &enableSleepIn);
+            BOOLEAN wantSleep = (enableSleepIn != 0u) ? TRUE : FALSE;
             if (NT_SUCCESS(clkSt)) {
                 pwrSt = STATUS_DEVICE_BUSY;
                 for (ULONG attempt = 0; attempt < 25u; attempt++) {
-                    pwrSt = DadaPanelPower(FALSE);
+                    pwrSt = DadaPanelPowerEx(FALSE, wantSleep);
                     if (NT_SUCCESS(pwrSt)) break;
                     if (pwrSt != STATUS_DEVICE_BUSY && pwrSt != STATUS_IO_TIMEOUT) break;
                     KeDelayExecutionThread(KernelMode, FALSE, &retryDelay);
                     QcdxDpuPreparePanelOff(a);
                 }
             }
-            QcdxTraceRecord(a, 0xFCu, 0x00010000u | stateBits, (ULONG)clkSt, a->PhysicalRefreshRate, pwrSt);
+            QcdxTraceRecord(a, 0xFCu, 0x00010000u | stateBits | (wantSleep ? 64u : 0u), (ULONG)clkSt, a->PhysicalRefreshRate, pwrSt);
             if (!NT_SUCCESS(pwrSt)) {
                 a->PanelOn = TRUE;
                 KeMemoryBarrier();
                 InterlockedExchange(&a->PanelSyncPending, 1);
                 QcdxWakeDisplay(a);
             } else {
+                a->PanelSleeping = wantSleep;
                 a->RefreshSynced = FALSE;
                 a->LtpoActive = FALSE;
                 a->PhysicalRefreshRate = a->RefreshRate ? a->RefreshRate : 120u;
@@ -1228,16 +1232,20 @@ static VOID QcdxDisplaySyncPanelPowerLocked(QCDX_ADAPTER *a) {
         } else {
             NTSTATUS clkSt = QcdxPanelStartClocksLocked(a);
             NTSTATUS pwrSt = clkSt;
+            BOOLEAN wasSleeping = a->PanelSleeping;
             if (NT_SUCCESS(clkSt)) {
                 pwrSt = STATUS_DEVICE_BUSY;
                 for (ULONG attempt = 0; attempt < 20u; attempt++) {
-                    pwrSt = DadaPanelPower(TRUE);
+                    pwrSt = DadaPanelPowerEx(TRUE, wasSleeping);
                     if (NT_SUCCESS(pwrSt)) break;
                     if (pwrSt != STATUS_DEVICE_BUSY && pwrSt != STATUS_IO_TIMEOUT) break;
                     KeDelayExecutionThread(KernelMode, FALSE, &retryDelay);
                 }
             }
-            QcdxTraceRecord(a, 0xFCu, 0x00020000u | stateBits, (ULONG)clkSt, a->PhysicalRefreshRate, pwrSt);
+            if (NT_SUCCESS(pwrSt)) {
+                a->PanelSleeping = FALSE;
+            }
+            QcdxTraceRecord(a, 0xFCu, 0x00020000u | stateBits | (wasSleeping ? 64u : 0u), (ULONG)clkSt, a->PhysicalRefreshRate, pwrSt);
             a->PanelOn = TRUE;
             a->Visible = TRUE;
             a->LtpoActive = FALSE;
