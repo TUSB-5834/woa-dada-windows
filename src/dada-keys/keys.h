@@ -33,6 +33,8 @@ C_ASSERT(sizeof(DK_IRQ_SNAPSHOT) == 64);
 typedef struct {
     WDFDEVICE device;
     WDFTIMER timer;
+    PEX_TIMER wake_timer;
+    WDFWORKITEM poll_work;
     WDFWORKITEM work;
     WDFINTERRUPT interrupt;
     VHFHANDLE vhf;
@@ -48,6 +50,8 @@ typedef struct {
     WDFIOTARGET audio_target;
     ULONGLONG haptics_retry_after_ms;
     ULONGLONG audio_retry_after_ms;
+    ULONGLONG display_off_ms;
+    ULONGLONG last_power_release_ms;
     DK_SNAPSHOT hardware;
     DK_IRQ_SNAPSHOT irq_diag;
     PUCHAR map, cfg, intr, observer[2], channel[2], irq_reg[2];
@@ -63,6 +67,6 @@ VOID DkHardwareUnmap(DK_CONTEXT *);
 NTSTATUS DkHardwareRead(DK_CONTEXT *, UCHAR *);
 NTSTATUS DkHardwareSetInterrupts(DK_CONTEXT *, BOOLEAN);
 VOID DkHardwareMaskUnexpectedApids(DK_CONTEXT *, BOOLEAN);
-BOOLEAN DkHardwareHandleIrq(DK_CONTEXT *);
+BOOLEAN DkHardwareHandleIrq(DK_CONTEXT *, UCHAR *);
 VOID DkRecordInit(DK_CONTEXT *, NTSTATUS);
 VOID DkRecordIrqDiag(DK_CONTEXT *);

@@ -135,7 +135,9 @@ NTSTATUS DkHardwareSetInterrupts(DK_CONTEXT *c, BOOLEAN on) {
     }
     return result;
 }
-BOOLEAN DkHardwareHandleIrq(DK_CONTEXT *c) {
+BOOLEAN DkHardwareHandleIrq(DK_CONTEXT *c, UCHAR *pon_pending_out) {
+    if (pon_pending_out)
+        *pon_pending_out = 0u;
     if (!c->irq_mode)
         return FALSE;
     BOOLEAN handled = FALSE;
@@ -145,6 +147,8 @@ BOOLEAN DkHardwareHandleIrq(DK_CONTEXT *c) {
         UCHAR raw_pending = (UCHAR)Read(c->irq_reg[i], 0x104u);
         UCHAR pending = raw_pending & kKeyIrqMasks[i];
         if (pending) {
+            if (i == 0u && pon_pending_out)
+                *pon_pending_out = pending;
             Write(c->irq_reg[i], 0x108u, pending);
             KeMemoryBarrier();
             if (!NT_SUCCESS(SpmiTransfer(c->channel[i], 0x14u, &pending, TRUE))) {
