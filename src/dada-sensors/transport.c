@@ -1907,6 +1907,35 @@ VOID DadaTransportControlIo(WDFQUEUE queue, WDFREQUEST request, size_t out_len, 
     WdfRequestComplete(request, STATUS_INVALID_DEVICE_REQUEST);
 }
 
+ULONG DadaTransportReadAdspSmp2pBits(VOID) {
+    PUCHAR smp2p = gBus.Smp2pIn;
+    ULONG sz = gBus.Smp2pInSize;
+    if (!smp2p && gBus.Smem && gBus.Partition) {
+        smp2p = SmemFind(DADA_SMP2P_IN_ITEM, &sz);
+    }
+    if (!smp2p || sz < 20u || Rd32(smp2p, 0) != DADA_SMP2P_MAGIC) return 0u;
+    USHORT valid_entries = Rd16(smp2p, 14u);
+    if (valid_entries > 16u) valid_entries = 16u;
+    for (USHORT i = 0; i < valid_entries; i++) {
+        ULONG off = 20u + (ULONG)i * 20u;
+        if (off + 20u > sz) break;
+        CHAR name[17];
+        for (ULONG c = 0; c < 16u; c += 4u) {
+            ULONG w = Rd32(smp2p, off + c);
+            RtlCopyMemory(name + c, &w, 4u);
+        }
+        name[16] = 0;
+        if (RtlEqualMemory(name, "slave-kernel", 13u)) {
+            return Rd32(smp2p, off + 16u);
+        }
+    }
+    return 0u;
+}
+
+BOOLEAN DadaTransportIsAdspReady(VOID) {
+    return gBus.VersionReady ? TRUE : FALSE;
+}
+
 BOOLEAN DadaTransportIsAdspAlive(VOID) {
     if (gBus.VersionReady || gBus.RxFifo != NULL) return TRUE;
     if (gBus.Smem && gBus.Partition) {

@@ -800,7 +800,8 @@ NTSTATUS DadaAdspBootFromWindows(DADA_ADSP_BOOT_REPLY *reply) {
         reply->NtStatus = (ds_i32)STATUS_INVALID_LEVEL;
         return STATUS_INVALID_LEVEL;
     }
-    if (DadaTransportIsAdspAlive()) {
+    BOOLEAN adsp_handover_done = FALSE;
+    if (DadaTransportIsAdspReady()) {
         reply->Step = 100u;
         reply->NtStatus = (ds_i32)STATUS_SUCCESS;
         return STATUS_SUCCESS;
@@ -923,19 +924,39 @@ NTSTATUS DadaAdspBootFromWindows(DADA_ADSP_BOOT_REPLY *reply) {
 
     reply->Step = 40u;
     DadaTransportWake();
-    /* Wait up to 3 seconds for ADSP SMP2P/GLINK ready before releasing PAS metadata, matching qcom_q6v5_pas.c. */
-    for (ULONG w = 0; w < 150u && !DadaTransportIsAdspAlive(); w++) {
+    /* Wait up to 5 seconds for BOTH live GLINK VERSION_ACK (VersionReady) and SMP2P
+     * ready+handover (0x6) before releasing LPASS proxy votes (lcx/lmx/LP0).
+     * Never unvote on mere SMEM RX item creation, which occurs mid-boot before ADSP DRV takeover. */
+    ULONG smp2p_bits = 0u;
+    ULONG ready_ticks = 0u;
+    for (ULONG w = 0; w < 250u; w++) {
+        if ((w % 5u) == 0u) DadaTransportWake();
+        BOOLEAN ver_ready = DadaTransportIsAdspReady();
+        smp2p_bits = DadaTransportReadAdspSmp2pBits();
+        if (ver_ready) {
+            ready_ticks++;
+            if (((smp2p_bits & 0x6u) == 0x6u && ready_ticks >= 15u) || ready_ticks >= 50u) {
+                adsp_handover_done = TRUE;
+                break;
+            }
+        }
         PasSleepMs(20);
     }
-    TraceStep("ADSP_PAS_COMPLETE", reply->Step, reply->DtbCrc32, reply->AdspCrc32, DadaTransportIsAdspAlive() ? 1 : 0);
+    TraceStep("ADSP_PAS_COMPLETE", reply->Step, reply->DtbCrc32, reply->AdspCrc32,
+              (LONG)(((DadaTransportIsAdspReady() ? 1u : 0u) << 16) | (smp2p_bits & 0xFFFFu)));
 
 cleanup:
-    /* Release ADSP boot-time RPMh proxy votes after handover (or on boot failure).
-     * LPASS owns lcx.lvl / lmx.lvl via ADSP DRV once booted. */
+    /* Release ADSP boot-time RPMh proxy votes ONLY after confirmed GLINK+handover
+     * (or on boot failure). If ADSP booted but handover timed out, keep LPASS rails/LP0
+     * voted and only drop PIL boot-only BCMs (CE0/SN3) + restore SH1. */
     if (hw.CmdDb && hw.Rsc) {
+        BOOLEAN drop_lpass = (!NT_SUCCESS(st)) || adsp_handover_done;
         ULONG unvoted_bcm = 0, unvoted_arc = 0;
         for (ULONG i = 0; i < RTL_NUMBER_OF(bcm_slots); i++) {
             if (!bcm_slots[i].Voted || !bcm_slots[i].Addr) continue;
+            if (!drop_lpass && bcm_slots[i].Name && bcm_slots[i].Name[0] == 'L' && bcm_slots[i].Name[1] == 'P') {
+                continue;
+            }
             if (bcm_slots[i].DropToZero) {
                 if (NT_SUCCESS(RpmhWriteSingle(&hw, bcm_slots[i].Addr, BCM_TCS_UNVOTE))) unvoted_bcm++;
             } else if (bcm_slots[i].Saved) {
@@ -943,14 +964,18 @@ cleanup:
                 if (NT_SUCCESS(RpmhWriteSingle(&hw, bcm_slots[i].Addr, restore))) unvoted_bcm++;
             }
         }
-        for (LONG i = (LONG)RTL_NUMBER_OF(arc_slots) - 1; i >= 0; i--) {
-            if (!arc_slots[i].Voted || !arc_slots[i].Addr) continue;
-            if (arc_slots[i].DropToZero) {
-                if (NT_SUCCESS(RpmhWriteSingle(&hw, arc_slots[i].Addr, 0u))) unvoted_arc++;
+        if (drop_lpass) {
+            for (LONG i = (LONG)RTL_NUMBER_OF(arc_slots) - 1; i >= 0; i--) {
+                if (!arc_slots[i].Voted || !arc_slots[i].Addr) continue;
+                if (arc_slots[i].DropToZero) {
+                    if (NT_SUCCESS(RpmhWriteSingle(&hw, arc_slots[i].Addr, 0u))) unvoted_arc++;
+                }
             }
         }
         if (unvoted_arc || unvoted_bcm) {
-            TraceStep("after_proxy_unvote", 41u, unvoted_arc, unvoted_bcm, 0);
+            ULONG post_smp2p = DadaTransportReadAdspSmp2pBits();
+            TraceStep("after_proxy_unvote", 41u, unvoted_arc, unvoted_bcm,
+                      (LONG)(((DadaTransportIsAdspReady() ? 1u : 0u) << 16) | (post_smp2p & 0xFFFFu)));
         }
     }
     if (adsp_meta) MmFreeContiguousMemorySpecifyCache(adsp_meta, adsp_meta_sz, MmNonCached);
