@@ -29,7 +29,9 @@
 #define RSC_AMC_ENABLE          (1u << 16)
 #define RSC_AMC_TRIGGER         (1u << 24)
 #define RSC_MSGID_WRITE_ACK     (8u | (1u << 8) | (1u << 16))
+#define RSC_MSGID_READ_ACK      (8u | (1u << 8))
 #define RSC_CMD_DONE            ((1u << 8) | (1u << 16))
+#define BCM_TCS_UNVOTE          (1u << 30) /* commit=1, valid=0 */
 
 #define QMP_PHYS                0x0C300000ULL
 #define QMP_SIZE                0x00000400u
@@ -465,7 +467,7 @@ static BOOLEAN RscWriteSync(PUCHAR rsc, ULONG off, ULONG val) {
     return FALSE;
 }
 
-static NTSTATUS RpmhWriteSingle(CDSP_HW_MAP *hw, ULONG address, ULONG value) {
+static NTSTATUS RpmhXferSingle(CDSP_HW_MAP *hw, ULONG address, ULONG *value, BOOLEAN write) {
     PLATFORM_LOCK_GUARD guard = { 0 };
     NTSTATUS lock_st = PlatformLockAcquire(&guard, FALSE);
     if (!NT_SUCCESS(lock_st)) return lock_st;
@@ -500,9 +502,9 @@ static NTSTATUS RpmhWriteSingle(CDSP_HW_MAP *hw, ULONG address, ULONG value) {
     MmioWr32(hw->Rsc, base + layout->Control, MmioRd32(hw->Rsc, base + layout->Control) & ~RSC_AMC_TRIGGER);
     ok = ok && RscWriteSync(hw->Rsc, base + layout->Control, 0);
     ok = ok && RscWriteSync(hw->Rsc, base + layout->Enable, 0);
-    ok = ok && RscWriteSync(hw->Rsc, base + layout->MsgId, RSC_MSGID_WRITE_ACK);
+    ok = ok && RscWriteSync(hw->Rsc, base + layout->MsgId, write ? RSC_MSGID_WRITE_ACK : RSC_MSGID_READ_ACK);
     ok = ok && RscWriteSync(hw->Rsc, base + layout->MsgId + 4u, address);
-    ok = ok && RscWriteSync(hw->Rsc, base + layout->MsgId + 8u, value);
+    ok = ok && RscWriteSync(hw->Rsc, base + layout->MsgId + 8u, write ? *value : 0u);
     ok = ok && RscWriteSync(hw->Rsc, base + layout->Wait, 1u);
     ok = ok && RscWriteSync(hw->Rsc, base + layout->Enable, 1u);
     ok = ok && RscWriteSync(hw->Rsc, base + layout->Control, RSC_AMC_ENABLE);
@@ -515,6 +517,9 @@ static NTSTATUS RpmhWriteSingle(CDSP_HW_MAP *hw, ULONG address, ULONG value) {
             done = (MmioRd32(hw->Rsc, base + layout->Status) != 0) &&
                    ((MmioRd32(hw->Rsc, base + layout->MsgId + 12u) & RSC_CMD_DONE) == RSC_CMD_DONE);
         }
+        if (done && !write && value) {
+            *value = MmioRd32(hw->Rsc, base + layout->MsgId + 16u);
+        }
     }
 
     RscWriteSync(hw->Rsc, base + layout->Control, RSC_AMC_ENABLE);
@@ -526,6 +531,17 @@ static NTSTATUS RpmhWriteSingle(CDSP_HW_MAP *hw, ULONG address, ULONG value) {
 
     PlatformLockRelease(&guard);
     return (ok && done) ? STATUS_SUCCESS : STATUS_IO_TIMEOUT;
+}
+
+static NTSTATUS RpmhWriteSingle(CDSP_HW_MAP *hw, ULONG address, ULONG value) {
+    return RpmhXferSingle(hw, address, &value, TRUE);
+}
+
+static NTSTATUS RpmhReadSingle(CDSP_HW_MAP *hw, ULONG address, ULONG *value_out) {
+    ULONG v = 0;
+    NTSTATUS st = RpmhXferSingle(hw, address, &v, FALSE);
+    if (NT_SUCCESS(st) && value_out) *value_out = v;
+    return st;
 }
 
 static NTSTATUS VoteArcMinLevel(CDSP_HW_MAP *hw, const CHAR *name, USHORT min_level) {
@@ -955,6 +971,22 @@ NTSTATUS DadaBootCdsp(WDFDEVICE device, NPU *n, DADA_CDSP_BOOT_RESULT *reply) {
         return n->LastStatus;
     }
 
+    typedef struct {
+        const CHAR *Name;
+        ULONG Addr;
+        ULONG Orig;
+        BOOLEAN Saved;
+        BOOLEAN Voted;
+        BOOLEAN DropToZero;
+    } CDSP_PROXY_SLOT;
+    CDSP_PROXY_SLOT arc_slots[4] = {
+        { "xo.lvl",  0, 0, FALSE, FALSE, FALSE },
+        { "cx.lvl",  0, 0, FALSE, FALSE, FALSE },
+        { "mxc.lvl", 0, 0, FALSE, FALSE, FALSE },
+        { "nsp.lvl", 0, 0, FALSE, FALSE, TRUE  }, /* Dedicated CDSP rail: always unvote to 0 */
+    };
+    CDSP_PROXY_SLOT bcm_slots[7];
+    RtlZeroMemory(bcm_slots, sizeof(bcm_slots));
     HANDLE driverDir = NULL;
     PUCHAR dtbMeta = NULL, cdspMeta = NULL;
     ULONG dtbMetaSz = 0, cdspMetaSz = 0;
@@ -994,37 +1026,68 @@ NTSTATUS DadaBootCdsp(WDFDEVICE device, NPU *n, DADA_CDSP_BOOT_RESULT *reply) {
     TraceStep("after_QMP_cdsp_on", reply->Step, 0, 0, (LONG)st);
     if (!NT_SUCCESS(st)) goto cleanup;
 
-    /* 3. Vote XO + cx.lvl + mxc.lvl + nsp.lvl (level >= 384 -> selector 7 on Xiaomi 15) */
+    /* 3. Vote XO + cx.lvl + mxc.lvl + nsp.lvl (level >= 384 -> selector 7 on Xiaomi 15).
+     *    Save pre-boot APPS DRV votes for shared rails so cleanup releases proxy votes
+     *    after CDSP handover (matching upstream qcom_q6v5_pas.c) without dropping below
+     *    UEFI's baseline floor for active APPS peripherals. */
+    for (ULONG i = 0; i < RTL_NUMBER_OF(arc_slots); i++) {
+        arc_slots[i].Addr = CmdDbAddr(hw.CmdDb, arc_slots[i].Name);
+        if (arc_slots[i].Addr && !arc_slots[i].DropToZero) {
+            if (NT_SUCCESS(RpmhReadSingle(&hw, arc_slots[i].Addr, &arc_slots[i].Orig))) {
+                arc_slots[i].Saved = TRUE;
+            }
+        }
+    }
+    TraceStep("before_ARC_orig", 10u,
+              (arc_slots[0].Orig & 0xFFu) | ((arc_slots[1].Orig & 0xFFu) << 8) |
+              ((arc_slots[2].Orig & 0xFFu) << 16) |
+              ((arc_slots[0].Saved ? 1u : 0u) << 24) | ((arc_slots[1].Saved ? 1u : 0u) << 25) |
+              ((arc_slots[2].Saved ? 1u : 0u) << 26),
+              0, 0);
+
     reply->Step = 11u;
     st = VoteArcMinLevel(&hw, "xo.lvl", 0);
+    if (NT_SUCCESS(st)) arc_slots[0].Voted = TRUE;
     TraceStep("after_xo", reply->Step, 0, 0, (LONG)st);
     if (!NT_SUCCESS(st)) goto cleanup;
 
     reply->Step = 12u;
     st = VoteArcMinLevel(&hw, "cx.lvl", 384u);
+    if (NT_SUCCESS(st)) arc_slots[1].Voted = TRUE;
     TraceStep("after_cx", reply->Step, 0, 0, (LONG)st);
     if (!NT_SUCCESS(st)) goto cleanup;
 
     reply->Step = 13u;
     st = VoteArcMinLevel(&hw, "mxc.lvl", 384u);
+    if (NT_SUCCESS(st)) arc_slots[2].Voted = TRUE;
     TraceStep("after_mxc", reply->Step, 0, 0, (LONG)st);
     if (!NT_SUCCESS(st)) goto cleanup;
 
     reply->Step = 14u;
     st = VoteArcMinLevel(&hw, "nsp.lvl", 384u);
+    if (NT_SUCCESS(st)) arc_slots[3].Voted = TRUE;
     TraceStep("after_nsp", reply->Step, 0, 0, (LONG)st);
     if (!NT_SUCCESS(st)) goto cleanup;
 
     /* 4. Vote CDSP rproc_ddr + crypto_ddr BCMs */
-    static const struct { const CHAR *Name; ULONG Val; } kBcms[] = {
-        { "CO0", 0x80u }, { "CE0", 0x80u }, { "SN3", 0x80u }, { "SN0", 0x80u },
-        { "SH1", 1u }, { "SH0", 1u }, { "MC0", 0x80u }
+    static const struct { const CHAR *Name; ULONG Val; BOOLEAN DropToZero; } kBcms[] = {
+        { "CO0", 0x80u, TRUE  }, { "CE0", 0x80u, TRUE  }, { "SN3", 0x80u, TRUE  },
+        { "SN0", 0x80u, FALSE }, { "SH1", 1u,    FALSE }, { "SH0", 1u,    FALSE },
+        { "MC0", 0x80u, FALSE }
     };
+    _Static_assert(RTL_NUMBER_OF(kBcms) == RTL_NUMBER_OF(bcm_slots), "bcm_slots size");
     reply->Step = 15u;
     for (ULONG i = 0; i < RTL_NUMBER_OF(kBcms); i++) {
         ULONG addr = CmdDbAddr(hw.CmdDb, kBcms[i].Name);
+        bcm_slots[i].Name = kBcms[i].Name;
+        bcm_slots[i].Addr = addr;
+        bcm_slots[i].DropToZero = kBcms[i].DropToZero;
         if (!addr) continue;
+        if (!kBcms[i].DropToZero && NT_SUCCESS(RpmhReadSingle(&hw, addr, &bcm_slots[i].Orig))) {
+            bcm_slots[i].Saved = TRUE;
+        }
         st = RpmhWriteSingle(&hw, addr, BCM_TCS_CMD(kBcms[i].Val, kBcms[i].Val));
+        if (NT_SUCCESS(st)) bcm_slots[i].Voted = TRUE;
         if (!NT_SUCCESS(st)) break;
     }
     TraceStep("after_BCMs", reply->Step, 0, 0, (LONG)st);
@@ -1103,6 +1166,31 @@ NTSTATUS DadaBootCdsp(WDFDEVICE device, NPU *n, DADA_CDSP_BOOT_RESULT *reply) {
     if (NT_SUCCESS(st)) reply->Step = 60u;
 
 cleanup:
+    /* Release CDSP boot-time RPMh proxy votes after handover (or on boot failure).
+     * Drop nsp.lvl and boot-only BCMs (CO0/CE0/SN3) to 0; restore shared rails/BCMs
+     * to their pre-boot APPS DRV floor so CDSP can sleep ~98% when idle. */
+    if (hw.Rsc && hw.CmdDb) {
+        ULONG unvoted_bcm = 0, unvoted_arc = 0;
+        for (ULONG i = 0; i < RTL_NUMBER_OF(bcm_slots); i++) {
+            if (!bcm_slots[i].Voted || !bcm_slots[i].Addr) continue;
+            if (bcm_slots[i].DropToZero) {
+                if (NT_SUCCESS(RpmhWriteSingle(&hw, bcm_slots[i].Addr, BCM_TCS_UNVOTE))) unvoted_bcm++;
+            } else if (bcm_slots[i].Saved) {
+                ULONG restore = bcm_slots[i].Orig | BCM_TCS_UNVOTE;
+                if (NT_SUCCESS(RpmhWriteSingle(&hw, bcm_slots[i].Addr, restore))) unvoted_bcm++;
+            }
+        }
+        /* Release ARC rails in reverse order (nsp -> mxc -> cx -> xo) */
+        for (LONG i = (LONG)RTL_NUMBER_OF(arc_slots) - 1; i >= 0; i--) {
+            if (!arc_slots[i].Voted || !arc_slots[i].Addr) continue;
+            if (arc_slots[i].DropToZero) {
+                if (NT_SUCCESS(RpmhWriteSingle(&hw, arc_slots[i].Addr, 0u))) unvoted_arc++;
+            } else if (arc_slots[i].Saved) {
+                if (NT_SUCCESS(RpmhWriteSingle(&hw, arc_slots[i].Addr, arc_slots[i].Orig))) unvoted_arc++;
+            }
+        }
+        TraceStep("after_proxy_unvote", 61u, unvoted_arc, unvoted_bcm, 0);
+    }
     if (cdspMeta) MmFreeContiguousMemorySpecifyCache(cdspMeta, cdspMetaSz, MmNonCached);
     if (dtbMeta) MmFreeContiguousMemorySpecifyCache(dtbMeta, dtbMetaSz, MmNonCached);
     if (hw.Qmp) MmUnmapIoSpace(hw.Qmp, QMP_MAP_SIZE);

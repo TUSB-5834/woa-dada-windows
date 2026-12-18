@@ -159,7 +159,10 @@ VOID NpuTimer(WDFTIMER timer) {
     NPU *n = NpuContext((WDFDEVICE)WdfTimerGetParentObject(timer));
     NpuLinkPoll(n);
     NpuClientSweep(n);
-    if (n->Online) WdfTimerStart(timer, WDF_REL_TIMEOUT_IN_MS(20));
+    if (n->Online) {
+        ULONG period_ms = (IsListEmpty(&n->Clients) && n->PendingCommand == 0 && !n->Running && !n->Pending) ? 500u : 20u;
+        WdfTimerStart(timer, WDF_REL_TIMEOUT_IN_MS(period_ms));
+    }
 }
 VOID NpuFileCleanup(WDFFILEOBJECT file) {
     NPU_FILE *context = NpuFileContext(file);
@@ -211,6 +214,7 @@ VOID NpuControl(WDFQUEUE queue, WDFREQUEST request, SIZE_T output, SIZE_T input,
     if (code != QCOM_NPU_QUERY && code != QCOM_NPU_QUERY_MEMORY) {
         session = NpuClientGet(n, request, &status);
         if (!session) { WdfRequestComplete(request, status); return; }
+        if (n->Online) WdfTimerStart(n->Timer, WDF_REL_TIMEOUT_IN_MS(1));
     }
     if (code == QCOM_NPU_QUERY) {
         if (input) status = STATUS_INVALID_PARAMETER;
