@@ -248,14 +248,15 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path) {
         Sm.ClusterIdleLatency = SmReadUlongParam(L"ClusterIdleLatency100ns", 12000u);
         if (Sm.ClusterIdleLatency < 4000u || Sm.ClusterIdleLatency > 100000u)
             Sm.ClusterIdleLatency = 12000u;
-        /* Platform Idle State (DRIPS) defaults OFF: dada_keys polls the power button via a
-         * 30 ms WDFTIMER rather than a GIC wake IRQ, so Deep/Directed DRIPS timer suppression
-         * leaves the system deaf to short power-button presses until a real wake IRQ exists. */
+        /* Platform Idle State (DRIPS) and SM8750 APSS-PC (0x0200C354) are opt-in via registry
+         * (EnablePlatformIdle=1, EnableAppsPc=1) so devices without hardware wake-IRQ dada_keys
+         * (ACPI\DADK0001 GSIV 778) remain safe by default. Live IOCTL SET_PLATFORM_IDLE can
+         * toggle both at runtime. */
         ULONG plat_en = SmReadUlongParam(L"EnablePlatformIdle", 0u);
         Sm.PlatformIdleSupported = (Sm.Retention && plat_en != 0u) ? 1u : 0u;
         Sm.PlatformIdleEnabled = Sm.PlatformIdleSupported ? 1 : 0;
-        /* Hardware APSS-PC (0x0200C354) stays OFF at boot; opt-in live via SET_PLATFORM_IDLE IOCTL. */
-        Sm.AppsPcEnabled = 0;
+        ULONG apps_pc_en = SmReadUlongParam(L"EnableAppsPc", 0u);
+        Sm.AppsPcEnabled = (Sm.PlatformIdleSupported && apps_pc_en != 0u) ? 1 : 0;
     }
     NTSTATUS status = SmScmiInitialize();
     SmInitRecord(status);
