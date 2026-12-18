@@ -93,6 +93,55 @@ BOOLEAN SmDeviceNotification(ULONG notification, PVOID data) {
     }
 }
 
+static __forceinline BOOLEAN SmCoreInBounceCooldown(ULONG cpu, ULONGLONG now) {
+    ULONGLONG until = Sm.PsciBounceUntil[cpu];
+    return until != 0ULL && now < until;
+}
+
+/* Executes PSCI CPU_SUSPEND for C4/CL5 and guards against QTEE immediate-return
+ * bounces (rc==0 in <15 us with ISR_EL1==0). Real SM8750 C4 exit latency is
+ * >=31 us (Prime) / >=62 us (Perf), so a <15 us no-IRQ return means firmware
+ * aborted retention without sleeping. Falling back to WFI in-place prevents a
+ * 60k-195k/s PoIdle SMC + HROS IPI storm (~500 mW waste) while automatically
+ * re-probing every 500 ms so C4/CL5 resumes as soon as firmware allows it.
+ * Returns: 0 = hardware C4/CL5 sleep, 1 = bounced/cooldown WFI sleep, <0 = PSCI err. */
+static __forceinline LONG SmPsciSleepChecked(ULONG cpu, ULONG state, BOOLEAN is_cl5) {
+    ULONGLONG now = _ReadStatusReg(ARM64_SYSREG(3, 3, 14, 0, 2)); /* CNTVCT_EL0 @ 19.2 MHz */
+    if (SmCoreInBounceCooldown(cpu, now)) {
+        InterlockedIncrement(&Sm.PsciBounceSkipped[cpu]);
+        __dsb(_ARM64_BARRIER_SY);
+        __wfi();
+        return 1;
+    }
+    LONG rc = SmPsci(SM_CPU_SUSPEND, state);
+    if (rc == 0) {
+        ULONGLONG after = _ReadStatusReg(ARM64_SYSREG(3, 3, 14, 0, 2));
+        ULONGLONG dt = after - now;
+        ULONGLONG isr = _ReadStatusReg(ARM64_SYSREG(3, 0, 12, 1, 0)); /* ISR_EL1 */
+        if (dt < 288ULL && isr == 0ULL) {
+            LONG streak = InterlockedIncrement(&Sm.PsciBounceStreak[cpu]);
+            InterlockedIncrement(&Sm.PsciBounceCount[cpu]);
+            if (streak >= 4) {
+                Sm.PsciBounceUntil[cpu] = after + 9600000ULL; /* 500 ms @ 19.2 MHz */
+                InterlockedExchange(&Sm.PsciBounceStreak[cpu], 0);
+            }
+            __dsb(_ARM64_BARRIER_SY);
+            __wfi();
+            return 1;
+        }
+        if (Sm.PsciBounceStreak[cpu] != 0)
+            InterlockedExchange(&Sm.PsciBounceStreak[cpu], 0);
+        if (Sm.PsciBounceUntil[cpu] != 0ULL)
+            Sm.PsciBounceUntil[cpu] = 0ULL;
+        if (is_cl5)
+            InterlockedIncrement(&Sm.ClusterIdleEntries[SmDomain(cpu)]);
+        else
+            InterlockedIncrement(&Sm.RetentionEntries);
+        return 0;
+    }
+    return rc;
+}
+
 BOOLEAN SmProcessorNotification(PEPHANDLE handle, ULONG notification, PVOID data) {
     SM_CORE *core = CoreHandle(handle);
     ULONG domain, index, i;
@@ -305,41 +354,39 @@ BOOLEAN SmProcessorNotification(PEPHANDLE handle, ULONG notification, PVOID data
                  * (0x00000004) and ONLY the last core completing the cluster mask requests CL5
                  * (0x01000054). A transient PSCI_RET_DENIED (-3) race falls back to C4 without
                  * disabling CL5; any other negative PSCI error auto-disables that domain. */
-                LONG local_bit = 1L << (domain ? (core->Number - 6u) : core->Number);
-                LONG full_mask = domain ? 0x03L : 0x3FL;
-                LONG prev = InterlockedOr(&Sm.ClusterCl5Cores[domain], local_bit);
-                if ((prev | local_bit) == full_mask) {
-                    LONG rc = SmPsci(SM_CPU_SUSPEND, SM_PSCI_CL5_STATE);
-                    if (rc == 0) {
-                        InterlockedIncrement(&Sm.ClusterIdleEntries[domain]);
-                    } else if (rc == -3) {
-                        InterlockedIncrement(&Sm.ClusterIdleDenied);
-                        if (SmPsci(SM_CPU_SUSPEND, SM_PSCI_C4_STATE) < 0)
-                            __wfi();
-                        else
-                            InterlockedIncrement(&Sm.RetentionEntries);
-                    } else {
-                        InterlockedExchange(&Sm.ClusterIdleLastErr, rc);
-                        InterlockedIncrement(&Sm.ClusterIdleRejects);
-                        InterlockedAnd(&Sm.ClusterIdleMask, ~(1L << domain));
-                        if (SmPsci(SM_CPU_SUSPEND, SM_PSCI_C4_STATE) < 0)
-                            __wfi();
-                        else
-                            InterlockedIncrement(&Sm.RetentionEntries);
-                    }
+                ULONGLONG now = _ReadStatusReg(ARM64_SYSREG(3, 3, 14, 0, 2));
+                if (SmCoreInBounceCooldown(core->Number, now)) {
+                    InterlockedIncrement(&Sm.PsciBounceSkipped[core->Number]);
+                    __wfi();
                 } else {
-                    if (SmPsci(SM_CPU_SUSPEND, SM_PSCI_C4_STATE) < 0)
-                        __wfi();
-                    else
-                        InterlockedIncrement(&Sm.RetentionEntries);
+                    LONG local_bit = 1L << (domain ? (core->Number - 6u) : core->Number);
+                    LONG full_mask = domain ? 0x03L : 0x3FL;
+                    LONG prev = InterlockedOr(&Sm.ClusterCl5Cores[domain], local_bit);
+                    if ((prev | local_bit) == full_mask) {
+                        LONG rc = SmPsciSleepChecked(core->Number, SM_PSCI_CL5_STATE, TRUE);
+                        if (rc >= 0) {
+                            /* Slept in CL5 (rc==0) or bounced->WFI (rc==1). */
+                        } else if (rc == -3) {
+                            InterlockedIncrement(&Sm.ClusterIdleDenied);
+                            if (SmPsciSleepChecked(core->Number, SM_PSCI_C4_STATE, FALSE) < 0)
+                                __wfi();
+                        } else {
+                            InterlockedExchange(&Sm.ClusterIdleLastErr, rc);
+                            InterlockedIncrement(&Sm.ClusterIdleRejects);
+                            InterlockedAnd(&Sm.ClusterIdleMask, ~(1L << domain));
+                            if (SmPsciSleepChecked(core->Number, SM_PSCI_C4_STATE, FALSE) < 0)
+                                __wfi();
+                        }
+                    } else {
+                        if (SmPsciSleepChecked(core->Number, SM_PSCI_C4_STATE, FALSE) < 0)
+                            __wfi();
+                    }
+                    InterlockedAnd(&Sm.ClusterCl5Cores[domain], ~local_bit);
                 }
-                InterlockedAnd(&Sm.ClusterCl5Cores[domain], ~local_bit);
-            } else if (SmPsci(SM_CPU_SUSPEND, SM_PSCI_C4_STATE) < 0) {
+            } else if (SmPsciSleepChecked(core->Number, SM_PSCI_C4_STATE, FALSE) < 0) {
                 InterlockedIncrement(&Sm.RetentionRejects);
                 InterlockedExchange(&Sm.Retention, 0);
                 __wfi();
-            } else {
-                InterlockedIncrement(&Sm.RetentionEntries);
             }
         }
         return TRUE;
