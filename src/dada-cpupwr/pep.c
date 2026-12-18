@@ -187,18 +187,10 @@ BOOLEAN SmProcessorNotification(PEPHANDLE handle, ULONG notification, PVOID data
     if (notification == PEP_NOTIFY_PPM_QUERY_PLATFORM_STATES) {
         if (!data)
             return FALSE;
-        ULONG count = 0u;
-        if (Sm.PlatformIdleSupported && Sm.RegisteredMask == 255) {
-            BOOLEAN all_handles = TRUE;
-            for (i = 0; i < 8u; i++) {
-                if (!Sm.Core[i].KernelHandle) {
-                    all_handles = FALSE;
-                    break;
-                }
-            }
-            if (all_handles)
-                count = 1u;
-        }
+        /* PoFx queries PlatformStateCount during PoFxRegisterPlugin, BEFORE CPU0..7 register.
+         * Coordinated/platform state details & TargetProcessor handles are queried later after
+         * all processors have completed PEP_DPM_REGISTER_DEVICE. */
+        ULONG count = Sm.PlatformIdleSupported ? 1u : 0u;
         Sm.PlatformStateCount = count;
         ((PPEP_PPM_QUERY_PLATFORM_STATES)data)->PlatformStateCount = count;
         return TRUE;
