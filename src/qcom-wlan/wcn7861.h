@@ -536,6 +536,8 @@ typedef struct _WCN_DEVICE {
     BOOLEAN         EnablePcieL1ss;
     BOOLEAN         EnableMhiLpm;
     volatile LONG   PendingLpmReconfig;
+    volatile LONG   DisplayOn;
+    PVOID           DisplayPowerHandle;
     BOOLEAN         PcieAspmRestored;
     BOOLEAN         PcieL1ssRestored;
     ULONG           StaPsEntries;

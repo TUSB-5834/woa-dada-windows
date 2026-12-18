@@ -419,6 +419,27 @@ WcnEvtReleaseHardware (
     return STATUS_SUCCESS;
 }
 
+static const GUID kWlanDisplayStateGuid = {
+    0x6fe69556, 0x704a, 0x47a0, {0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47}};
+
+static NTSTATUS NTAPI WcnDisplayPowerCallback (
+    _In_ LPCGUID SettingGuid,
+    _In_reads_bytes_(ValueLength) PVOID Value,
+    _In_ ULONG ValueLength,
+    _Inout_opt_ PVOID Context
+    )
+{
+    PWCN_DEVICE Dev = (PWCN_DEVICE)Context;
+    if (Dev && SettingGuid && Value && ValueLength >= sizeof(ULONG) &&
+        RtlCompareMemory(SettingGuid, &kWlanDisplayStateGuid, sizeof(GUID)) == sizeof(GUID)) {
+        LONG On = (*(const ULONG *)Value != 0u) ? 1 : 0;
+        if (InterlockedExchange(&Dev->DisplayOn, On) != On) {
+            KeSetEvent(&Dev->WorkEvent, IO_NO_INCREMENT, FALSE);
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS
 WcnEvtD0EntryPostInterruptsEnabled (
     _In_ WDFDEVICE Device,
@@ -435,6 +456,11 @@ WcnEvtD0EntryPostInterruptsEnabled (
     DadaTrace(800, STATUS_SUCCESS);
 #endif
     Dev->Stop = FALSE;
+    InterlockedExchange (&Dev->DisplayOn, 1);
+    if (!Dev->DisplayPowerHandle) {
+        (VOID)PoRegisterPowerSettingCallback (NULL, &kWlanDisplayStateGuid, WcnDisplayPowerCallback,
+                                              Dev, &Dev->DisplayPowerHandle);
+    }
     Status = PsCreateSystemThread (&Thread, THREAD_ALL_ACCESS, NULL, NULL, NULL, WcnThread, Dev);
 #ifdef DADA_WLAN
     DadaTrace(801, Status);
@@ -491,6 +517,10 @@ WcnEvtD0ExitPreInterruptsDisabled (
     PWCN_DEVICE Dev = WcnGetDevice (Device);
     UNREFERENCED_PARAMETER(TargetState);
 
+    if (Dev->DisplayPowerHandle) {
+        (VOID)PoUnregisterPowerSettingCallback (Dev->DisplayPowerHandle);
+        Dev->DisplayPowerHandle = NULL;
+    }
     if (Dev->Thread != NULL) {
         Dev->Stop = TRUE;
         KeSetEvent (&Dev->WorkEvent, IO_NO_INCREMENT, FALSE);

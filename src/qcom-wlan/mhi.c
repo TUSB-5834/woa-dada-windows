@@ -237,8 +237,9 @@ WcnMhiLpmTick (
         Mhi->DeviceState = MHI_STATE_M0;
         Mhi->LastActiveMs = WcnNowMs ();
     }
+    LONGLONG IdleDelayMs = InterlockedCompareExchange (&Dev->DisplayOn, 0, 0) ? 1500LL : 150LL;
     if (Mhi->DeviceState == MHI_STATE_M0 && Mhi->WakeAsserted &&
-        MhiCanSleep (Dev) && (WcnNowMs () - Mhi->LastActiveMs >= 200)) {
+        MhiCanSleep (Dev) && (WcnNowMs () - Mhi->LastActiveMs >= IdleDelayMs)) {
         MhiWriteDoorbellRaw (Dev, Mhi->ChDb + 8 * MHI_DEV_WAKE_DB, 0);
         Mhi->WakeAsserted = FALSE;
         Mhi->WakeDeassertCount++;

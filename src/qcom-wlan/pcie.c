@@ -466,6 +466,10 @@ WcnPcieAspmRestore (
         ULONG TpoCtl2 = (WcnPcieTpoUs (EpScale, EpVal) >= WcnPcieTpoUs (RpScale, RpVal))
                             ? ((EpVal << 3) | EpScale)
                             : ((RpVal << 3) | RpScale);
+        if (TpoCtl2 == 0) {
+            TpoCtl2 = Dev->PcieRpL1ssCtl2Saved ? Dev->PcieRpL1ssCtl2Saved
+                                               : (Dev->PcieL1ssCtl2Saved ? Dev->PcieL1ssCtl2Saved : 0x28UL);
+        }
 
         ULONG LtrTh = (Dev->PcieRpL1ssCtl1Saved & 0xFFFF0000UL)
                           ? (Dev->PcieRpL1ssCtl1Saved & 0xFFFF0000UL)
