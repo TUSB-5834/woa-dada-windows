@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=11/29/2026,26.11.29.2
+DriverVer=12/18/2026,26.12.18.1
 CatalogFile=dada_keys.cat
 PnpLockdown=1
 
@@ -16,6 +16,7 @@ dada_keys.sys=1
 [Manufacturer]
 %Manufacturer%=Dada,NTarm64.10.0...26100
 [Dada.NTarm64.10.0...26100]
+%Device%=Keys,ACPI\DADK0001
 %Device%=Keys,ROOT\DADAKEYS
 [Keys.NT]
 CopyFiles=Files
