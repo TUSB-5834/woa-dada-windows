@@ -518,6 +518,20 @@ typedef struct _WCN_DEVICE {
     ULONG           Window;
     BOOLEAN         MultiMsi;
 
+    BOOLEAN         StaPsDisabled;
+    BOOLEAN         EnablePcieAspmL1;
+    BOOLEAN         PcieAspmRestored;
+    ULONG           StaPsEntries;
+    ULONG           StaPsExits;
+    ULONG           PcieExpressCap;
+    ULONG           PcieLnkCap;
+    ULONG           PcieLnkCtlSaved;
+    ULONG           PcieLnkCtlNow;
+    ULONG           PcieRpExpressCap;
+    ULONG           PcieRpLnkCap;
+    ULONG           PcieRpLnkCtlSaved;
+    ULONG           PcieRpLnkCtlNow;
+
     KEVENT          WorkEvent;
     PKTHREAD        Thread;
     volatile BOOLEAN Stop;
@@ -624,6 +638,8 @@ NTSTATUS WcnSmmuSetup (VOID);
 #endif
 VOID WcnPcieSwReset (_In_ PWCN_DEVICE Dev, _In_ BOOLEAN PowerOn);
 VOID WcnPcieMsiEnable (_In_ PWCN_DEVICE Dev, _In_ BOOLEAN Enable);
+VOID WcnPcieAspmRestore (_In_ PWCN_DEVICE Dev);
+VOID WcnPcieAspmDisable (_In_ PWCN_DEVICE Dev);
 
 /* mhi.c */
 NTSTATUS WcnMhiPrepare (_In_ PWCN_DEVICE Dev);

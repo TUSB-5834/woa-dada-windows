@@ -13,13 +13,21 @@ EVT_WDF_OBJECT_CONTEXT_CLEANUP DadaWlanDiagCleanup;
 static VOID DadaWlanReadFactoryMac(WDFDRIVER driver, PWCN_DEVICE d)
 {
     DECLARE_CONST_UNICODE_STRING(value, L"FactoryMacAddress");
+    DECLARE_CONST_UNICODE_STRING(psValue, L"EnableStaPowerSave");
+    DECLARE_CONST_UNICODE_STRING(aspmValue, L"EnablePcieAspmL1");
     WDFKEY key;
-    ULONG bytes = 0, type = 0;
+    ULONG bytes = 0, type = 0, dword = 0;
     d->DadaFactoryMacValid = FALSE;
+    d->StaPsDisabled = FALSE;
+    d->EnablePcieAspmL1 = FALSE;
     RtlZeroMemory(d->DadaFactoryMac, sizeof(d->DadaFactoryMac));
     NTSTATUS status = WdfDriverOpenParametersRegistryKey(driver, KEY_READ,
                                                         WDF_NO_OBJECT_ATTRIBUTES, &key);
     if (NT_SUCCESS(status)) {
+        if (NT_SUCCESS(WdfRegistryQueryULong(key, &psValue, &dword)))
+            d->StaPsDisabled = (dword == 0);
+        if (NT_SUCCESS(WdfRegistryQueryULong(key, &aspmValue, &dword)))
+            d->EnablePcieAspmL1 = (dword != 0);
         status = WdfRegistryQueryValue(key, &value, sizeof(d->DadaFactoryMac),
                                       d->DadaFactoryMac, &bytes, &type);
         WdfRegistryClose(key);
@@ -31,6 +39,7 @@ static VOID DadaWlanReadFactoryMac(WDFDRIVER driver, PWCN_DEVICE d)
     }
     if (!d->DadaFactoryMacValid) RtlZeroMemory(d->DadaFactoryMac, sizeof(d->DadaFactoryMac));
     DadaTrace(945, status);
+    DadaTrace(946, (d->StaPsDisabled ? 0u : 1u) | (d->EnablePcieAspmL1 ? 2u : 0u));
 }
 
 VOID DadaWlanUnmap(PWCN_DEVICE d)
@@ -124,13 +133,48 @@ NTSTATUS DadaWlanDiagCreate(WDFDRIVER driver, WDFDEVICE target)
 VOID DadaWlanSnapshot(WDFQUEUE queue, WDFREQUEST request, size_t output, size_t input, ULONG code)
 {
     UNREFERENCED_PARAMETER(output);
-    if (code != DADA_WLAN_SNAPSHOT_IOCTL || input) {
+    if (input) {
+        WdfRequestComplete(request, STATUS_INVALID_DEVICE_REQUEST); return;
+    }
+    PWCN_DEVICE d = WcnGetDevice(DadaWlanDiagContext(WdfIoQueueGetDevice(queue))->target);
+    if (code == DADA_WLAN_POWER_IOCTL) {
+        DADA_WLAN_POWER_STATUS *p;
+        NTSTATUS status = WdfRequestRetrieveOutputBuffer(request, sizeof(*p), (PVOID *)&p, NULL);
+        if (NT_SUCCESS(status)) {
+            RtlZeroMemory(p, sizeof(*p));
+            p->size = sizeof(*p);
+            p->version = DADA_WLAN_POWER_VERSION;
+            p->sta_ps_disabled = d->StaPsDisabled ? 1u : 0u;
+            p->enable_aspm_l1 = d->EnablePcieAspmL1 ? 1u : 0u;
+            p->twt_state = d->Join.TwtState;
+            p->twt_enable0 = d->Ce.TwtEnable[0];
+            p->twt_enable1 = d->Ce.TwtEnable[1];
+            p->ap_he_twt = (d->Join.Ap.He && (d->Join.Ap.HeCap[0] & 4)) ? 1u : 0u;
+            p->ps_entries = d->StaPsEntries;
+            p->ps_exits = d->StaPsExits;
+            p->tx_frames = d->Join.TxFrames;
+            p->rx_frames = d->Join.RxFrames;
+            p->ep_express_cap = d->PcieExpressCap;
+            p->ep_lnkcap = d->PcieLnkCap;
+            p->ep_lnkctl_saved = d->PcieLnkCtlSaved;
+            p->ep_lnkctl_now = d->PcieLnkCtlNow;
+            p->rp_express_cap = d->PcieRpExpressCap;
+            p->rp_lnkcap = d->PcieRpLnkCap;
+            p->rp_lnkctl_saved = d->PcieRpLnkCtlSaved;
+            p->rp_lnkctl_now = d->PcieRpLnkCtlNow;
+            p->aspm_restored = d->PcieAspmRestored ? 1u : 0u;
+            p->wake_asserted = d->Mhi.WakeAsserted ? 1u : 0u;
+            WdfRequestSetInformation(request, sizeof(*p));
+        }
+        WdfRequestComplete(request, status);
+        return;
+    }
+    if (code != DADA_WLAN_SNAPSHOT_IOCTL) {
         WdfRequestComplete(request, STATUS_INVALID_DEVICE_REQUEST); return;
     }
     DADA_WLAN_SNAPSHOT *s;
     NTSTATUS status = WdfRequestRetrieveOutputBuffer(request, sizeof(*s), (PVOID *)&s, NULL);
     if (NT_SUCCESS(status)) {
-        PWCN_DEVICE d = WcnGetDevice(DadaWlanDiagContext(WdfIoQueueGetDevice(queue))->target);
         RtlZeroMemory(s, sizeof(*s)); s->size = sizeof(*s); s->version = DADA_WLAN_SNAPSHOT_VERSION;
         s->stage = d->DadaStage; s->last_status = d->DadaStatus;
         s->interrupts = d->DadaInterrupts; s->worker_ticks = d->DadaWorkerTicks;

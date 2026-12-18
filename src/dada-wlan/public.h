@@ -18,4 +18,21 @@ static_assert(sizeof(DADA_WLAN_SNAPSHOT) == 232, "WLAN diagnostic ABI changed");
 #else
 _Static_assert(sizeof(DADA_WLAN_SNAPSHOT) == 232, "WLAN diagnostic ABI changed");
 #endif
+#define DADA_WLAN_POWER_IOCTL 0x00222008u
+#define DADA_WLAN_POWER_VERSION 1u
+typedef struct {
+    uint32_t size, version;
+    uint32_t sta_ps_disabled, enable_aspm_l1;
+    uint32_t twt_state, twt_enable0, twt_enable1, ap_he_twt;
+    uint32_t ps_entries, ps_exits;
+    uint32_t tx_frames, rx_frames;
+    uint32_t ep_express_cap, ep_lnkcap, ep_lnkctl_saved, ep_lnkctl_now;
+    uint32_t rp_express_cap, rp_lnkcap, rp_lnkctl_saved, rp_lnkctl_now;
+    uint32_t aspm_restored, wake_asserted;
+} DADA_WLAN_POWER_STATUS;
+#ifdef __cplusplus
+static_assert(sizeof(DADA_WLAN_POWER_STATUS) == 88, "WLAN power diagnostic ABI changed");
+#else
+_Static_assert(sizeof(DADA_WLAN_POWER_STATUS) == 88, "WLAN power diagnostic ABI changed");
+#endif
 #endif

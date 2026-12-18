@@ -151,6 +151,31 @@ WcnCfgFindCapability (
     return 0;
 }
 
+static
+ULONG
+WcnDbiFindCapability (
+    _In_ PWCN_DEVICE Dev,
+    _In_ UCHAR Id
+    )
+{
+    ULONG Offset;
+    ULONG Count;
+    ULONG Header;
+
+    if (Dev->Dbi == NULL || Dev->DbiLength < 0x100) {
+        return 0;
+    }
+    Offset = WcnDbiRead (Dev, 0x34) & 0xFC;
+    for (Count = 0; Offset >= 0x40 && Offset + 0x14 <= Dev->DbiLength && Count < 48; Count++) {
+        Header = WcnDbiRead (Dev, Offset);
+        if ((Header & 0xFF) == Id) {
+            return Offset;
+        }
+        Offset = (Header >> 8) & 0xFC;
+    }
+    return 0;
+}
+
 /*
  * Identity, bus mastering, ASPM off (ath12k_pci_aspm_disable) and MSI pointed
  * at the DWC iMSI-RX target UEFI programmed into the root port. All 32 vectors
@@ -199,9 +224,20 @@ WcnPcieSetup (
 #ifdef DADA_WLAN
     DadaTrace(844, Express);
 #endif
-    if (Express != 0) {
-        WcnCfgWrite (Dev, Express + 0x10, WcnCfgRead (Dev, Express + 0x10) & ~0x3UL);
+    if (Express != 0 && Express + 0x14 <= Dev->ConfigLength) {
+        Dev->PcieExpressCap = Express;
+        Dev->PcieLnkCap = WcnCfgRead (Dev, Express + 0x0C);
+        Dev->PcieLnkCtlSaved = WcnCfgRead (Dev, Express + 0x10);
+        WcnCfgWrite (Dev, Express + 0x10, Dev->PcieLnkCtlSaved & ~0x3UL);
+        Dev->PcieLnkCtlNow = WcnCfgRead (Dev, Express + 0x10);
     }
+    Dev->PcieRpExpressCap = WcnDbiFindCapability (Dev, 0x10);
+    if (Dev->PcieRpExpressCap != 0) {
+        Dev->PcieRpLnkCap = WcnDbiRead (Dev, Dev->PcieRpExpressCap + 0x0C);
+        Dev->PcieRpLnkCtlSaved = WcnDbiRead (Dev, Dev->PcieRpExpressCap + 0x10);
+        Dev->PcieRpLnkCtlNow = Dev->PcieRpLnkCtlSaved;
+    }
+    Dev->PcieAspmRestored = FALSE;
 
     Msi = WcnCfgFindCapability (Dev, 0x05);
 #ifdef DADA_WLAN
@@ -289,6 +325,56 @@ WcnPcieMsiEnable (
     Value = WcnCfgRead (Dev, Msi);
     Value = Enable ? (Value | (1UL << 16)) : (Value & ~(1UL << 16));
     WcnCfgWrite (Dev, Msi, Value);
+}
+
+VOID
+WcnPcieAspmRestore (
+    _In_ PWCN_DEVICE Dev
+    )
+{
+    ULONG EpCtl;
+    ULONG RpCtl;
+
+    if (!Dev->EnablePcieAspmL1 || Dev->PcieAspmRestored) {
+        return;
+    }
+    if (!Dev->Config || !Dev->Dbi || !Dev->PcieExpressCap || !Dev->PcieRpExpressCap) {
+        return;
+    }
+    if (((Dev->PcieLnkCap >> 10) & 0x2UL) == 0 || ((Dev->PcieRpLnkCap >> 10) & 0x2UL) == 0) {
+        return;
+    }
+    /* PCIe spec order: enable ASPM L1 on upstream (Root Port) before downstream (Endpoint). */
+    RpCtl = (WcnDbiRead (Dev, Dev->PcieRpExpressCap + 0x10) & ~0x3UL) | 0x2UL;
+    WcnDbiWrite (Dev, Dev->PcieRpExpressCap + 0x10, RpCtl);
+    Dev->PcieRpLnkCtlNow = WcnDbiRead (Dev, Dev->PcieRpExpressCap + 0x10);
+
+    EpCtl = (WcnCfgRead (Dev, Dev->PcieExpressCap + 0x10) & ~0x3UL) | 0x2UL;
+    WcnCfgWrite (Dev, Dev->PcieExpressCap + 0x10, EpCtl);
+    Dev->PcieLnkCtlNow = WcnCfgRead (Dev, Dev->PcieExpressCap + 0x10);
+    Dev->PcieAspmRestored = TRUE;
+#ifdef DADA_WLAN
+    DadaTrace(852, Dev->PcieLnkCtlNow);
+#endif
+}
+
+VOID
+WcnPcieAspmDisable (
+    _In_ PWCN_DEVICE Dev
+    )
+{
+    if (!Dev->PcieAspmRestored) {
+        return;
+    }
+    if (Dev->Config && Dev->PcieExpressCap) {
+        WcnCfgWrite (Dev, Dev->PcieExpressCap + 0x10, WcnCfgRead (Dev, Dev->PcieExpressCap + 0x10) & ~0x3UL);
+        Dev->PcieLnkCtlNow = WcnCfgRead (Dev, Dev->PcieExpressCap + 0x10);
+    }
+    if (Dev->Dbi && Dev->PcieRpExpressCap) {
+        WcnDbiWrite (Dev, Dev->PcieRpExpressCap + 0x10, Dev->PcieRpLnkCtlSaved);
+        Dev->PcieRpLnkCtlNow = WcnDbiRead (Dev, Dev->PcieRpExpressCap + 0x10);
+    }
+    Dev->PcieAspmRestored = FALSE;
 }
 
 /* ath12k_pci_sw_reset */

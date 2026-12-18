@@ -243,6 +243,9 @@ WcnThread (
         InterlockedIncrement((volatile LONG *)&Dev->DadaWorkerTicks);
         if (Dev->Ce.WmiReady && Dev->DadaStage < 10) WCN_RECORD(Dev, 10, STATUS_SUCCESS);
 #endif
+        if (Dev->Ce.WmiReady && Dev->EnablePcieAspmL1 && !Dev->PcieAspmRestored) {
+            WcnPcieAspmRestore (Dev);
+        }
         WcnWait (Dev, 100);
         if (Dev->Stop) {
             break;
@@ -495,6 +498,7 @@ WcnEvtD0ExitPreInterruptsDisabled (
     WcnStage8Stop (Dev);
 
 #ifndef DADA_WLAN_AUDIT_ONLY
+    WcnPcieAspmDisable (Dev);
     WcnMhiPowerDown (Dev);
     WcnTdlsPowerDown (Dev);
 #endif
