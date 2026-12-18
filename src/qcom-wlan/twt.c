@@ -84,6 +84,10 @@ VOID WcnTwtService(PWCN_DEVICE D,PWCN_JOIN J)
     if(St==STATUS_DEVICE_BUSY){if(Now-J->TwtAt>3000)WcnStage7Fail(J);}
     else if(!NT_SUCCESS(St))WcnStage7Fail(J);
 }
+BOOLEAN WcnStationPowerActive(const WCN_JOIN *J)
+{
+    return J&&(J->TwtState==TpsOnly||J->TwtState==Tadd||J->TwtState==Tadding||J->TwtState==Tactive);
+}
 NTSTATUS WcnTwtStop(PWCN_DEVICE D,PWCN_JOIN J)
 {
     NTSTATUS St;
