@@ -2498,7 +2498,10 @@ static BOOLEAN NotifyVsyncAtIrql(PVOID context) {
 static VOID DpuTimerPoll(PEX_TIMER timer, PVOID context) {
     UNREFERENCED_PARAMETER(timer);
     QCDX_DPU *d = context;
-    if (d->Stopping || !d->Enabled) return;
+    if (d->Stopping || !d->Enabled ||
+        InterlockedCompareExchange(&d->Adapter->MdssClocksGated, 0, 0) != 0) {
+        return;
+    }
 
     /* Latch hardware TE edge BEFORE AdvanceTransaction so TxState==2 sees the new TE
      * and completes MpoPresentId=N in time for this TE's VSync notification (1:1 = 120 FPS). */
@@ -2603,6 +2606,7 @@ VOID QcdxDpuWork(QCDX_ADAPTER *a) {
     KeAcquireSpinLock(&a->QueueLock, &old);
     QCDX_DPU *d = a->Dpu;
     if (d && d->Enabled && !d->Stopping && d->Timer &&
+        InterlockedCompareExchange(&a->MdssClocksGated, 0, 0) == 0 &&
         (InterlockedExchange(&d->Kick, 0) ||
          ReadAcquire64(&d->Queued) > ReadAcquire64(&d->Applied) ||
          (d->CursorPipesValid && ReadAcquire64(&d->CursorQueued) > ReadAcquire64(&d->CursorApplied)))) {
@@ -3103,7 +3107,7 @@ VOID QcdxDpuRefreshCursorColor(QCDX_ADAPTER *a) {
         KeMemoryBarrier();
         InterlockedIncrement64(&d->CursorQueued);
         InterlockedExchange(&d->Kick, 1);
-        if (d->Timer) {
+        if (d->Timer && InterlockedCompareExchange(&a->MdssClocksGated, 0, 0) == 0) {
             DpuSetTimerExact(d->Timer, -1000LL);
         }
     }
@@ -3123,7 +3127,10 @@ VOID QcdxDpuEnableVsync(QCDX_ADAPTER *a, BOOLEAN enabled) {
     QCDX_DPU *d = a->Dpu;
     if (d && !d->Stopping) {
         InterlockedExchange(&d->Vsync, enabled ? 1 : 0);
-        if (enabled && d->Enabled && d->Timer) DpuSetTimerExact(d->Timer, -2000LL);
+        if (enabled && d->Enabled && d->Timer &&
+            InterlockedCompareExchange(&a->MdssClocksGated, 0, 0) == 0) {
+            DpuSetTimerExact(d->Timer, -2000LL);
+        }
     }
     KeReleaseSpinLock(&a->QueueLock, old);
 }
@@ -3752,6 +3759,32 @@ VOID QcdxDpuPreparePanelOff(QCDX_ADAPTER *a) {
     }
 }
 
+static BOOLEAN DpuSyncBarrier(PVOID context) {
+    UNREFERENCED_PARAMETER(context);
+    return TRUE;
+}
+
+VOID QcdxDpuSuspendForClockGate(QCDX_ADAPTER *a) {
+    if (!a || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    InterlockedExchange(&a->MdssClocksGated, 1);
+    KeMemoryBarrier();
+    KIRQL old;
+    KeAcquireSpinLock(&a->QueueLock, &old);
+    QCDX_DPU *d = a->Dpu;
+    if (d && d->Timer) {
+        (VOID)ExCancelTimer(d->Timer, NULL);
+    }
+    KeReleaseSpinLock(&a->QueueLock, old);
+    if (a->Dxgk.DeviceHandle && a->Dxgk.DxgkCbSynchronizeExecution) {
+        BOOLEAN synced = FALSE;
+        (VOID)a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, DpuSyncBarrier, a, 0, &synced);
+    }
+    /* Wait 2 ms so any in-flight DpuTimerPoll callback has exited past all DPU MMIO reads. */
+    LARGE_INTEGER delay;
+    delay.QuadPart = -20000LL;
+    KeDelayExecutionThread(KernelMode, FALSE, &delay);
+}
+
 VOID QcdxDpuNotifyPanelOn(QCDX_ADAPTER *a) {
     if (!a) return;
     KIRQL old;
@@ -3794,6 +3827,7 @@ VOID QcdxDpuSetPhysicalRate(QCDX_ADAPTER *a, ULONG hz) {
             if (ext > d->TxDeadline) d->TxDeadline = ext;
         }
         if (d->Enabled && d->Timer &&
+            InterlockedCompareExchange(&a->MdssClocksGated, 0, 0) == 0 &&
             (d->Vsync || d->TxState || ReadAcquire64(&d->Queued) > ReadAcquire64(&d->Applied) ||
              (d->CursorPipesValid && ReadAcquire64(&d->CursorQueued) > ReadAcquire64(&d->CursorApplied)))) {
             DpuSetTimerExact(d->Timer, -1500LL);
@@ -4136,6 +4170,7 @@ static BOOLEAN StageDpuColorAtIrql(PVOID context) {
 
 VOID QcdxDpuApplyColor(QCDX_ADAPTER *a, const DADA_COLOR_CONFIG *cfg) {
     if (!a || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    if (InterlockedCompareExchange(&a->MdssClocksGated, 0, 0) != 0) return;
     QCDX_DPU *d = a->Dpu;
     if (!d || !d->Enabled || d->Stopping || d->Platform.HwVersion != 0xC0000000u || !d->ActiveMixers) {
         return;
@@ -4276,6 +4311,7 @@ static LONGLONG EvalPqEotfCentiNits12(const ULONG pqTable[17], ULONG x12) {
 
 VOID QcdxDpuApplyHdr10Color(QCDX_ADAPTER *a, ULONG peakNits, BOOLEAN enableDither, const DADA_COLOR_CONFIG *cfg) {
     if (!a || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    if (InterlockedCompareExchange(&a->MdssClocksGated, 0, 0) != 0) return;
     QCDX_DPU *d = a->Dpu;
     if (!d || !d->Enabled || d->Stopping || d->Platform.HwVersion != 0xC0000000u || !d->ActiveMixers) {
         return;
@@ -4560,6 +4596,7 @@ VOID QcdxDpuApplyHdr10Color(QCDX_ADAPTER *a, ULONG peakNits, BOOLEAN enableDithe
 
 VOID QcdxDpuDisableColor(QCDX_ADAPTER *a, BOOLEAN enableDither) {
     if (!a || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    if (InterlockedCompareExchange(&a->MdssClocksGated, 0, 0) != 0) return;
     QCDX_DPU *d = a->Dpu;
     if (!d || !d->Enabled || d->Stopping || d->Platform.HwVersion != 0xC0000000u || !d->ActiveMixers) {
         return;
@@ -4603,9 +4640,10 @@ VOID QcdxDpuFillInfo(QCDX_ADAPTER *a, qct_escape_dada_dpu_info_t *out) {
                                a->ChipIdOverride == QCT_CHIP_ID_ADRENO_830) ? 1u : 0u;
         out->dpuProofMask = d->Platform.ProofMask;
         out->hwVersion = d->Platform.HwVersion;
-        out->mdssUbwcStatic = d->Mdss ? READ_REGISTER_ULONG((PULONG)(d->Mdss + 0x144u)) : d->Platform.MdssUbwcStatic;
-        out->mdssUbwcCtrl2 = d->Mdss ? READ_REGISTER_ULONG((PULONG)(d->Mdss + 0x150u)) : d->Platform.MdssUbwcCtrl2;
-        out->mdssBwc = d->Mdss ? READ_REGISTER_ULONG((PULONG)(d->Mdss + 0x154u)) : d->Platform.MdssBwc;
+        BOOLEAN mdssGated = (InterlockedCompareExchange(&a->MdssClocksGated, 0, 0) != 0) ? TRUE : FALSE;
+        out->mdssUbwcStatic = (d->Mdss && !mdssGated) ? READ_REGISTER_ULONG((PULONG)(d->Mdss + 0x144u)) : d->Platform.MdssUbwcStatic;
+        out->mdssUbwcCtrl2 = (d->Mdss && !mdssGated) ? READ_REGISTER_ULONG((PULONG)(d->Mdss + 0x150u)) : d->Platform.MdssUbwcCtrl2;
+        out->mdssBwc = (d->Mdss && !mdssGated) ? READ_REGISTER_ULONG((PULONG)(d->Mdss + 0x154u)) : d->Platform.MdssBwc;
         out->pipeCount = d->PipeCount;
         out->ctlCount = d->CtlCount;
         out->intfBase = d->Intf;
@@ -4623,7 +4661,7 @@ VOID QcdxDpuFillInfo(QCDX_ADAPTER *a, qct_escape_dada_dpu_info_t *out) {
         out->lastFlipMode = (uint32_t)InterlockedCompareExchange(&d->LastFlipMode, 0, 0);
         {
             uint32_t err = (uint32_t)InterlockedCompareExchange(&d->LatchedUbwcErr, 0, 0);
-            if (d->Registers && d->ActiveIsUbwc) {
+            if (d->Registers && d->ActiveIsUbwc && !mdssGated) {
                 for (ULONG ei = 0; ei < 8u; ei++) {
                     if (!(d->ActiveMpoBits & PipeDescriptions[ei].Active)) continue;
                     ULONG liveErr = DpuRead(d, PipeDescriptions[ei].Base + 0x138u);

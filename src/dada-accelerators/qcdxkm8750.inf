@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=Display
 ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=12/18/2026,32.0.8750.247
+DriverVer=12/19/2026,32.0.8750.248
 CatalogFile=qcdxkm8750.cat
 PnpLockdown=1
 
@@ -125,6 +125,8 @@ HKR,Parameters,EnableGmuIfpc,0x00010003,2
 HKR,Parameters,EnableSmartDvfs,0x00010003,1
 HKR,Parameters,SmartDvfsTargetPct,0x00010003,68
 HKR,Parameters,CpuThermalTargetC,0x00010003,90
+; EnableMdssGating: 0=off, 1=screen-off DISP_CC+GCC_DISP branch clock gating + MDP dynamic clock gating, 2=+DSI0 CLK_CTRL idle + DISP_CC_PLL0 standby
+HKR,Parameters,EnableMdssGating,0x00010003,0
 HKR,Parameters,CpuAssistFloorKhz,0x00010003,660000
 
 [DestinationDirs]
