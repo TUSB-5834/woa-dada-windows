@@ -347,26 +347,24 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
             Sm.Ddr.Plan[2].Data[0] = Sm.Ddr.BcmOrig[4] | DDR_BCM_TCS_UNVOTE;
             Sm.Ddr.Plan[2].Count = 1u;
         }
-    } else if (target_level >= 2u) {
-        /* Mode 2: Non-DDR BCMs + ARC mmcx/mxc/cx/mx -> 0 (CXPC, MC0/SH0 & xo.lvl ON).
-         * Mode 3: Mode 2 + MC0/SH0 unvote + xo.lvl -> 0 (full CXPC + XO Shutdown). */
+    } else if (target_level == 2u) {
+        /* Mode 2: 9 non-DDR BCMs ONLY (TCS 3 sleep unvote, TCS 5 wake restore; ARCs untouched). */
         ULONG nb = 0u;
-        if (target_level >= 3u) {
-            if (Sm.Ddr.Mc0Addr) {
-                Sm.Ddr.Plan[0].Addr[nb] = Sm.Ddr.Mc0Addr;
-                Sm.Ddr.Plan[0].Data[nb] = DDR_BCM_TCS_UNVOTE;
-                Sm.Ddr.Plan[3].Addr[nb] = Sm.Ddr.Mc0Addr;
-                Sm.Ddr.Plan[3].Data[nb] = DDR_BCM_TCS_CMD(DDR_FLOOR_VOTE, DDR_FLOOR_VOTE);
-                nb++;
-            }
-            if (Sm.Ddr.Sh0Addr) {
-                Sm.Ddr.Plan[0].Addr[nb] = Sm.Ddr.Sh0Addr;
-                Sm.Ddr.Plan[0].Data[nb] = DDR_BCM_TCS_UNVOTE;
-                Sm.Ddr.Plan[3].Addr[nb] = Sm.Ddr.Sh0Addr;
-                Sm.Ddr.Plan[3].Data[nb] = DDR_BCM_TCS_CMD(DDR_FLOOR_VOTE, DDR_FLOOR_VOTE);
-                nb++;
-            }
+        for (ULONG i = 0; i < 9u && nb < 16u; i++) {
+            if (!Sm.Ddr.BcmAddr[i] || !(Sm.Ddr.BcmOrig[i] & (1u << 29)))
+                continue;
+            Sm.Ddr.Plan[0].Addr[nb] = Sm.Ddr.BcmAddr[i];
+            Sm.Ddr.Plan[0].Data[nb] = DDR_BCM_TCS_UNVOTE;
+            Sm.Ddr.Plan[2].Addr[nb] = Sm.Ddr.BcmAddr[i];
+            Sm.Ddr.Plan[2].Data[nb] = Sm.Ddr.BcmOrig[i] | DDR_BCM_TCS_UNVOTE;
+            nb++;
         }
+        Sm.Ddr.Plan[0].Count = nb;
+        Sm.Ddr.Plan[2].Count = nb;
+    } else if (target_level >= 3u) {
+        /* Mode 3: 9 non-DDR BCMs + ARC MIN_SVS (mmcx->0, mxc->1, cx->2, mx->2; keeps GICD powered).
+         * Mode 4: 9 non-DDR BCMs + ARC RETENTION (mmcx->0, mxc->1, cx->1, mx->1; no CXPC 0). */
+        ULONG nb = 0u;
         for (ULONG i = 0; i < 9u && nb < 16u; i++) {
             if (!Sm.Ddr.BcmAddr[i] || !(Sm.Ddr.BcmOrig[i] & (1u << 29)))
                 continue;
@@ -379,20 +377,23 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
         Sm.Ddr.Plan[0].Count = nb;
         Sm.Ddr.Plan[3].Count = nb;
 
-        /* Sleep ARC order: mmcx(4) -> mxc(3) -> cx(1) -> mx(2) [-> xo(0) if Mode 3].
-         * Wake ARC order (reverse): [xo(0) ->] mx(2) -> cx(1) -> mxc(3) -> mmcx(4). */
-        static const ULONG kSleepArcOrder[5] = {4u, 3u, 1u, 2u, 0u};
-        ULONG arc_count = (target_level >= 3u) ? 5u : 4u;
+        /* Sleep ARC order: mmcx(4) -> mxc(3) -> cx(1) -> mx(2).
+         * Wake ARC order (reverse): mx(2) -> cx(1) -> mxc(3) -> mmcx(4). */
+        static const ULONG kSleepArcOrder[4] = {4u, 3u, 1u, 2u};
+        ULONG cx_mx_lvl = (target_level >= 4u) ? 1u : 2u;
         ULONG na = 0u, nw = 0u;
-        for (ULONG k = 0; k < arc_count; k++) {
+        for (ULONG k = 0; k < 4u; k++) {
             ULONG idx = kSleepArcOrder[k];
             if (!Sm.Ddr.ArcAddr[idx])
                 continue;
+            ULONG slp_lvl = (idx == 4u) ? 0u : ((idx == 3u) ? 1u : cx_mx_lvl);
+            if (slp_lvl > Sm.Ddr.ArcOrig[idx])
+                slp_lvl = Sm.Ddr.ArcOrig[idx];
             Sm.Ddr.Plan[1].Addr[na] = Sm.Ddr.ArcAddr[idx];
-            Sm.Ddr.Plan[1].Data[na] = 0u;
+            Sm.Ddr.Plan[1].Data[na] = slp_lvl;
             na++;
         }
-        for (ULONG k = arc_count; k-- > 0u;) {
+        for (ULONG k = 4u; k-- > 0u;) {
             ULONG idx = kSleepArcOrder[k];
             if (!Sm.Ddr.ArcAddr[idx])
                 continue;
@@ -602,7 +603,7 @@ VOID SmDdrInitialize(VOID) {
     InterlockedExchange(&Sm.Ddr.Mode, (LONG)mode);
     Sm.Ddr.AcvRelease = SmReadUlongParam(L"EnableIdleAcvRelease", 1u) ? 1u : 0u;
     ULONG smode = SmReadUlongParam(L"EnableRpmhSleep", 0u);
-    if (smode > 3u)
+    if (smode > 4u)
         smode = 0u;
     InterlockedExchange(&Sm.Ddr.SleepMode, (LONG)smode);
     Sm.Ddr.CurrentTier = 0u;
@@ -622,7 +623,7 @@ VOID SmDdrSetMode(ULONG mode) {
 }
 
 VOID SmDdrSetSleepMode(ULONG mode) {
-    if (mode > 3u)
+    if (mode > 4u)
         mode = 0u;
     InterlockedExchange(&Sm.Ddr.SleepMode, (LONG)mode);
     InterlockedExchange(&Sm.Ddr.ForceRefresh, 1);
