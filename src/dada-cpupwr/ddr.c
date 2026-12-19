@@ -338,36 +338,101 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
     Sm.Ddr.Plan[3].RespReq = TRUE;  /* TCS 6 (WAKE1)  */
 
     if (target_level >= 1u) {
-        /* Surgical ARC cx/mx voltage scaling ONLY in TCS 3 (SLEEP0) + TCS 5 (WAKE0).
-         * Keeps mmcx.lvl untouched (MDSS_GDSC stays powered), mxc.lvl untouched, and all
-         * NoC BCMs untouched:
-         *   Mode 1: cx.lvl only  5 -> 3 (LOW_SVS)   [1 cmd]
-         *   Mode 2: cx + mx      5 -> 3 (LOW_SVS)   [2 cmds]
-         *   Mode 3: cx + mx      5 -> 2 (MIN_SVS)   [2 cmds]
-         *   Mode 4: cx + mx      5 -> 1 (RETENTION) [2 cmds] */
-        ULONG lvl = (target_level <= 2u) ? 3u : ((target_level == 3u) ? 2u : 1u);
+        /* Surgical XO Shutdown + DDR/LLCC Self-Refresh + CX/MX Retention ladder in TCS 3 + TCS 5.
+         * Keeps mmcx.lvl untouched (MDSS_GDSC stays powered) and core NoC BCMs (SH1/SN0/CN0/CN1)
+         * untouched:
+         *   Mode 1: xo.lvl ONLY          3 -> 0 (AOSD / XO Shutdown proof)     [1 cmd]
+         *   Mode 2: MC0 + SH0 ONLY       UNVOTE / FLOOR (DDR/LLCC self-ref)    [2 cmds]
+         *   Mode 3: MC0/SH0 + cx/mx->1 + xo->0 (DDR + CX/MX RET + XO Shutdown) [5 cmds]
+         *   Mode 4: Mode 3 + non-core BCMs (MM0, SN2, SN4, IP0, QUP1)          [10 cmds] */
         ULONG ns = 0u, nw = 0u;
-        /* Sleep order: cx(1) [-> mx(2)] */
-        if (Sm.Ddr.ArcAddr[1] && Sm.Ddr.ArcOrig[1] > lvl) {
-            Sm.Ddr.Plan[0].Addr[ns] = Sm.Ddr.ArcAddr[1];
-            Sm.Ddr.Plan[0].Data[ns] = lvl;
+        BOOLEAN do_xo   = (target_level == 1u || target_level >= 3u);
+        BOOLEAN do_ddr  = (target_level >= 2u);
+        BOOLEAN do_cxmx = (target_level >= 3u);
+        BOOLEAN do_ncb  = (target_level >= 4u);
+        /* Non-core BCM indices in Sm.Ddr.BcmAddr[]: 2=SN2, 3=SN4, 4=MM0, 7=IP0, 8=QUP1 */
+        static const ULONG kNonCoreBcms[5] = {4u, 2u, 3u, 7u, 8u};
+
+        /* Sleep order (TCS 3): non-core BCMs -> MC0/SH0 -> cx(1) -> mx(2) -> xo(0) LAST */
+        if (do_ncb) {
+            for (ULONG i = 0; i < 5u; i++) {
+                ULONG idx = kNonCoreBcms[i];
+                if (Sm.Ddr.BcmAddr[idx] && (Sm.Ddr.BcmOrig[idx] & (1u << 29))) {
+                    Sm.Ddr.Plan[0].Addr[ns] = Sm.Ddr.BcmAddr[idx];
+                    Sm.Ddr.Plan[0].Data[ns] = DDR_BCM_TCS_UNVOTE;
+                    ns++;
+                }
+            }
+        }
+        if (do_ddr) {
+            if (Sm.Ddr.Mc0Addr) {
+                Sm.Ddr.Plan[0].Addr[ns] = Sm.Ddr.Mc0Addr;
+                Sm.Ddr.Plan[0].Data[ns] = DDR_BCM_TCS_UNVOTE;
+                ns++;
+            }
+            if (Sm.Ddr.Sh0Addr) {
+                Sm.Ddr.Plan[0].Addr[ns] = Sm.Ddr.Sh0Addr;
+                Sm.Ddr.Plan[0].Data[ns] = DDR_BCM_TCS_UNVOTE;
+                ns++;
+            }
+        }
+        if (do_cxmx) {
+            if (Sm.Ddr.ArcAddr[1] && Sm.Ddr.ArcOrig[1] > 1u) {
+                Sm.Ddr.Plan[0].Addr[ns] = Sm.Ddr.ArcAddr[1];
+                Sm.Ddr.Plan[0].Data[ns] = 1u;
+                ns++;
+            }
+            if (Sm.Ddr.ArcAddr[2] && Sm.Ddr.ArcOrig[2] > 1u) {
+                Sm.Ddr.Plan[0].Addr[ns] = Sm.Ddr.ArcAddr[2];
+                Sm.Ddr.Plan[0].Data[ns] = 1u;
+                ns++;
+            }
+        }
+        if (do_xo && Sm.Ddr.ArcAddr[0] && Sm.Ddr.ArcOrig[0] > 0u) {
+            Sm.Ddr.Plan[0].Addr[ns] = Sm.Ddr.ArcAddr[0];
+            Sm.Ddr.Plan[0].Data[ns] = 0u;
             ns++;
         }
-        if (target_level >= 2u && Sm.Ddr.ArcAddr[2] && Sm.Ddr.ArcOrig[2] > lvl) {
-            Sm.Ddr.Plan[0].Addr[ns] = Sm.Ddr.ArcAddr[2];
-            Sm.Ddr.Plan[0].Data[ns] = lvl;
-            ns++;
-        }
-        /* Wake order (reverse): [mx(2) ->] cx(1) */
-        if (target_level >= 2u && Sm.Ddr.ArcAddr[2] && Sm.Ddr.ArcOrig[2] > lvl) {
-            Sm.Ddr.Plan[2].Addr[nw] = Sm.Ddr.ArcAddr[2];
-            Sm.Ddr.Plan[2].Data[nw] = Sm.Ddr.ArcOrig[2];
+
+        /* Wake order (TCS 5, exact reverse): xo(0) FIRST -> mx(2) -> cx(1) -> SH0/MC0 -> non-core BCMs */
+        if (do_xo && Sm.Ddr.ArcAddr[0] && Sm.Ddr.ArcOrig[0] > 0u) {
+            Sm.Ddr.Plan[2].Addr[nw] = Sm.Ddr.ArcAddr[0];
+            Sm.Ddr.Plan[2].Data[nw] = Sm.Ddr.ArcOrig[0];
             nw++;
         }
-        if (Sm.Ddr.ArcAddr[1] && Sm.Ddr.ArcOrig[1] > lvl) {
-            Sm.Ddr.Plan[2].Addr[nw] = Sm.Ddr.ArcAddr[1];
-            Sm.Ddr.Plan[2].Data[nw] = Sm.Ddr.ArcOrig[1];
-            nw++;
+        if (do_cxmx) {
+            if (Sm.Ddr.ArcAddr[2] && Sm.Ddr.ArcOrig[2] > 1u) {
+                Sm.Ddr.Plan[2].Addr[nw] = Sm.Ddr.ArcAddr[2];
+                Sm.Ddr.Plan[2].Data[nw] = Sm.Ddr.ArcOrig[2];
+                nw++;
+            }
+            if (Sm.Ddr.ArcAddr[1] && Sm.Ddr.ArcOrig[1] > 1u) {
+                Sm.Ddr.Plan[2].Addr[nw] = Sm.Ddr.ArcAddr[1];
+                Sm.Ddr.Plan[2].Data[nw] = Sm.Ddr.ArcOrig[1];
+                nw++;
+            }
+        }
+        if (do_ddr) {
+            if (Sm.Ddr.Sh0Addr) {
+                Sm.Ddr.Plan[2].Addr[nw] = Sm.Ddr.Sh0Addr;
+                Sm.Ddr.Plan[2].Data[nw] = DDR_BCM_TCS_CMD(DDR_FLOOR_VOTE, DDR_FLOOR_VOTE);
+                nw++;
+            }
+            if (Sm.Ddr.Mc0Addr) {
+                Sm.Ddr.Plan[2].Addr[nw] = Sm.Ddr.Mc0Addr;
+                Sm.Ddr.Plan[2].Data[nw] = DDR_BCM_TCS_CMD(DDR_FLOOR_VOTE, DDR_FLOOR_VOTE);
+                nw++;
+            }
+        }
+        if (do_ncb) {
+            for (ULONG i = 5u; i-- > 0u;) {
+                ULONG idx = kNonCoreBcms[i];
+                if (Sm.Ddr.BcmAddr[idx] && (Sm.Ddr.BcmOrig[idx] & (1u << 29))) {
+                    Sm.Ddr.Plan[2].Addr[nw] = Sm.Ddr.BcmAddr[idx];
+                    Sm.Ddr.Plan[2].Data[nw] = Sm.Ddr.BcmOrig[idx] | DDR_BCM_TCS_UNVOTE;
+                    nw++;
+                }
+            }
         }
         Sm.Ddr.Plan[0].Count = ns;
         Sm.Ddr.Plan[2].Count = nw;
