@@ -315,6 +315,40 @@ static VOID DdrInitSleepBaselineLocked(VOID) {
         Sm.Ddr.SleepBaselineReady = TRUE;
 }
 
+static VOID DdrApplyActiveCleanupLocked(BOOLEAN to_sleep) {
+    /* Match Stock Xiaomi 15 Android HyperOS ftrace:
+     * Android clears UEFI-stuck cx.lvl(5)->0, mx.lvl(5)->1, xo.lvl(3)->0 and unused
+     * UEFI BCMs (SN2, SN4, IP0, QUP1) in Active set so BCMs drive CX/MX/XO automatically.
+     * Keeps mmcx.lvl(1), mxc.lvl(2), MM0, CN1, and the 5 core BCMs intact. */
+    static const ULONG kUnusedBcms[4] = {2u, 3u, 7u, 8u}; /* SN2, SN4, IP0, QUP1 */
+    if (to_sleep) {
+        for (ULONG i = 0; i < 4u; i++) {
+            ULONG idx = kUnusedBcms[i];
+            if (Sm.Ddr.BcmAddr[idx] && (Sm.Ddr.BcmOrig[idx] & (1u << 29)))
+                (VOID)DdrRpmhWriteSingleLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, Sm.Ddr.BcmAddr[idx], DDR_BCM_TCS_UNVOTE);
+        }
+        if (Sm.Ddr.ArcAddr[1] && Sm.Ddr.ArcOrig[1] > 0u)
+            (VOID)DdrRpmhWriteSingleLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, Sm.Ddr.ArcAddr[1], 0u); /* cx.lvl -> 0 */
+        if (Sm.Ddr.ArcAddr[2] && Sm.Ddr.ArcOrig[2] > 1u)
+            (VOID)DdrRpmhWriteSingleLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, Sm.Ddr.ArcAddr[2], 1u); /* mx.lvl -> 1 */
+        if (Sm.Ddr.ArcAddr[0] && Sm.Ddr.ArcOrig[0] > 0u)
+            (VOID)DdrRpmhWriteSingleLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, Sm.Ddr.ArcAddr[0], 0u); /* xo.lvl -> 0 */
+    } else {
+        if (Sm.Ddr.ArcAddr[0] && Sm.Ddr.ArcOrig[0] > 0u)
+            (VOID)DdrRpmhWriteSingleLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, Sm.Ddr.ArcAddr[0], Sm.Ddr.ArcOrig[0]);
+        if (Sm.Ddr.ArcAddr[2] && Sm.Ddr.ArcOrig[2] > 1u)
+            (VOID)DdrRpmhWriteSingleLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, Sm.Ddr.ArcAddr[2], Sm.Ddr.ArcOrig[2]);
+        if (Sm.Ddr.ArcAddr[1] && Sm.Ddr.ArcOrig[1] > 0u)
+            (VOID)DdrRpmhWriteSingleLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, Sm.Ddr.ArcAddr[1], Sm.Ddr.ArcOrig[1]);
+        for (ULONG i = 0; i < 4u; i++) {
+            ULONG idx = kUnusedBcms[i];
+            if (Sm.Ddr.BcmAddr[idx] && (Sm.Ddr.BcmOrig[idx] & (1u << 29)))
+                (VOID)DdrRpmhWriteSingleLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, Sm.Ddr.BcmAddr[idx],
+                                               Sm.Ddr.BcmOrig[idx] | DDR_BCM_TCS_UNVOTE);
+        }
+    }
+}
+
 static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
     if (target_level == Sm.Ddr.SleepPlanMode)
         return;
@@ -322,6 +356,13 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
         DdrInitSleepBaselineLocked();
         if (!Sm.Ddr.SleepBaselineReady)
             return;
+    }
+
+    /* Apply/restore Android-style Active cleanup on transitions between 0 and >=1. */
+    if (target_level > 0u && Sm.Ddr.SleepPlanMode == 0u) {
+        DdrApplyActiveCleanupLocked(TRUE);
+    } else if (target_level == 0u && Sm.Ddr.SleepPlanMode > 0u) {
+        DdrApplyActiveCleanupLocked(FALSE);
     }
 
     /* Build TCS 3..6 plan strictly in RAM using odd/even seqlock.
@@ -332,110 +373,58 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
     __dmb(_ARM64_BARRIER_ISH);
 
     RtlZeroMemory(Sm.Ddr.Plan, sizeof(Sm.Ddr.Plan));
-    Sm.Ddr.Plan[0].RespReq = FALSE; /* TCS 3 (SLEEP0) */
-    Sm.Ddr.Plan[1].RespReq = FALSE; /* TCS 4 (SLEEP1) */
-    Sm.Ddr.Plan[2].RespReq = TRUE;  /* TCS 5 (WAKE0)  */
-    Sm.Ddr.Plan[3].RespReq = TRUE;  /* TCS 6 (WAKE1)  */
 
-    if (target_level >= 1u) {
-        /* Surgical XO Shutdown + DDR/LLCC Self-Refresh + CX/MX Retention ladder in TCS 3 + TCS 5.
-         * Keeps mmcx.lvl untouched (MDSS_GDSC stays powered) and core NoC BCMs (SH1/SN0/CN0/CN1)
-         * untouched:
-         *   Mode 1: xo.lvl ONLY          3 -> 0 (AOSD / XO Shutdown proof)     [1 cmd]
-         *   Mode 2: MC0 + SH0 ONLY       UNVOTE / FLOOR (DDR/LLCC self-ref)    [2 cmds]
-         *   Mode 3: MC0/SH0 + cx/mx->1 + xo->0 (DDR + CX/MX RET + XO Shutdown) [5 cmds]
-         *   Mode 4: Mode 3 + non-core BCMs (MM0, SN2, SN4, IP0, QUP1)          [10 cmds] */
-        ULONG ns = 0u, nw = 0u;
-        BOOLEAN do_xo   = (target_level == 1u || target_level >= 3u);
-        BOOLEAN do_ddr  = (target_level >= 2u);
-        BOOLEAN do_cxmx = (target_level >= 3u);
-        BOOLEAN do_ncb  = (target_level >= 4u);
-        /* Non-core BCM indices in Sm.Ddr.BcmAddr[]: 2=SN2, 3=SN4, 4=MM0, 7=IP0, 8=QUP1 */
-        static const ULONG kNonCoreBcms[5] = {4u, 2u, 3u, 7u, 8u};
-
-        /* Sleep order (TCS 3): non-core BCMs -> MC0/SH0 -> cx(1) -> mx(2) -> xo(0) LAST */
-        if (do_ncb) {
-            for (ULONG i = 0; i < 5u; i++) {
-                ULONG idx = kNonCoreBcms[i];
-                if (Sm.Ddr.BcmAddr[idx] && (Sm.Ddr.BcmOrig[idx] & (1u << 29))) {
-                    Sm.Ddr.Plan[0].Addr[ns] = Sm.Ddr.BcmAddr[idx];
-                    Sm.Ddr.Plan[0].Data[ns] = DDR_BCM_TCS_UNVOTE;
-                    ns++;
-                }
+    if (target_level >= 2u) {
+        /* Exact Stock Xiaomi 15 Android HyperOS ftrace TCS 3 (SLEEP0) + TCS 5 (WAKE0):
+         *   cmd 0: MC0 (0x50000) sleep=0x40000000 (commit=1) | wake=FLOOR (commit=1, ACK)
+         *   cmd 1: SH0 (0x50004) sleep=0x00000000 (commit=0) | wake=FLOOR (commit=0, NOACK!)
+         *   cmd 2: SH1 (0x50008) sleep=0x40000000            | wake=0x60000001 (ACK)
+         *   cmd 3: SN0 (0x50010) sleep=0x40000000            | wake=0x60004001 (ACK)
+         *   cmd 4: CN0 (0x50030) sleep=0x40000000            | wake=0x60000001 (ACK)
+         * Mode 3 additionally unvotes/restores MM0 (0x50028) as cmd 5. */
+        ULONG n = 0u;
+        ULONG wresp = 0u;
+        if (Sm.Ddr.Mc0Addr) {
+            Sm.Ddr.Plan[0].Addr[n] = Sm.Ddr.Mc0Addr;
+            Sm.Ddr.Plan[0].Data[n] = DDR_BCM_TCS_UNVOTE;
+            Sm.Ddr.Plan[2].Addr[n] = Sm.Ddr.Mc0Addr;
+            Sm.Ddr.Plan[2].Data[n] = DDR_BCM_TCS_CMD(DDR_FLOOR_VOTE, DDR_FLOOR_VOTE);
+            wresp |= (1u << n);
+            n++;
+        }
+        if (Sm.Ddr.Sh0Addr) {
+            Sm.Ddr.Plan[0].Addr[n] = Sm.Ddr.Sh0Addr;
+            Sm.Ddr.Plan[0].Data[n] = 0u; /* commit=0, valid=0 (exact Android SH0!) */
+            Sm.Ddr.Plan[2].Addr[n] = Sm.Ddr.Sh0Addr;
+            Sm.Ddr.Plan[2].Data[n] = DDR_BCM_TCS_CMD(DDR_FLOOR_VOTE, DDR_FLOOR_VOTE) & ~DDR_BCM_TCS_UNVOTE; /* commit=0, NOACK! */
+            n++;
+        }
+        /* SH1(0), SN0(1), CN0(5) in Sm.Ddr.BcmAddr[] */
+        static const ULONG kCoreIdx[3] = {0u, 1u, 5u};
+        static const ULONG kCoreWake[3] = {0x60000001u, 0x60004001u, 0x60000001u};
+        for (ULONG i = 0; i < 3u; i++) {
+            ULONG idx = kCoreIdx[i];
+            if (Sm.Ddr.BcmAddr[idx]) {
+                Sm.Ddr.Plan[0].Addr[n] = Sm.Ddr.BcmAddr[idx];
+                Sm.Ddr.Plan[0].Data[n] = DDR_BCM_TCS_UNVOTE;
+                Sm.Ddr.Plan[2].Addr[n] = Sm.Ddr.BcmAddr[idx];
+                Sm.Ddr.Plan[2].Data[n] = kCoreWake[i];
+                wresp |= (1u << n);
+                n++;
             }
         }
-        if (do_ddr) {
-            if (Sm.Ddr.Mc0Addr) {
-                Sm.Ddr.Plan[0].Addr[ns] = Sm.Ddr.Mc0Addr;
-                Sm.Ddr.Plan[0].Data[ns] = DDR_BCM_TCS_UNVOTE;
-                ns++;
-            }
-            if (Sm.Ddr.Sh0Addr) {
-                Sm.Ddr.Plan[0].Addr[ns] = Sm.Ddr.Sh0Addr;
-                Sm.Ddr.Plan[0].Data[ns] = DDR_BCM_TCS_UNVOTE;
-                ns++;
-            }
+        if (target_level >= 3u && Sm.Ddr.BcmAddr[4] && (Sm.Ddr.BcmOrig[4] & (1u << 29))) {
+            Sm.Ddr.Plan[0].Addr[n] = Sm.Ddr.BcmAddr[4];
+            Sm.Ddr.Plan[0].Data[n] = DDR_BCM_TCS_UNVOTE;
+            Sm.Ddr.Plan[2].Addr[n] = Sm.Ddr.BcmAddr[4];
+            Sm.Ddr.Plan[2].Data[n] = Sm.Ddr.BcmOrig[4] | DDR_BCM_TCS_UNVOTE;
+            wresp |= (1u << n);
+            n++;
         }
-        if (do_cxmx) {
-            if (Sm.Ddr.ArcAddr[1] && Sm.Ddr.ArcOrig[1] > 1u) {
-                Sm.Ddr.Plan[0].Addr[ns] = Sm.Ddr.ArcAddr[1];
-                Sm.Ddr.Plan[0].Data[ns] = 1u;
-                ns++;
-            }
-            if (Sm.Ddr.ArcAddr[2] && Sm.Ddr.ArcOrig[2] > 1u) {
-                Sm.Ddr.Plan[0].Addr[ns] = Sm.Ddr.ArcAddr[2];
-                Sm.Ddr.Plan[0].Data[ns] = 1u;
-                ns++;
-            }
-        }
-        if (do_xo && Sm.Ddr.ArcAddr[0] && Sm.Ddr.ArcOrig[0] > 0u) {
-            Sm.Ddr.Plan[0].Addr[ns] = Sm.Ddr.ArcAddr[0];
-            Sm.Ddr.Plan[0].Data[ns] = 0u;
-            ns++;
-        }
-
-        /* Wake order (TCS 5, exact reverse): xo(0) FIRST -> mx(2) -> cx(1) -> SH0/MC0 -> non-core BCMs */
-        if (do_xo && Sm.Ddr.ArcAddr[0] && Sm.Ddr.ArcOrig[0] > 0u) {
-            Sm.Ddr.Plan[2].Addr[nw] = Sm.Ddr.ArcAddr[0];
-            Sm.Ddr.Plan[2].Data[nw] = Sm.Ddr.ArcOrig[0];
-            nw++;
-        }
-        if (do_cxmx) {
-            if (Sm.Ddr.ArcAddr[2] && Sm.Ddr.ArcOrig[2] > 1u) {
-                Sm.Ddr.Plan[2].Addr[nw] = Sm.Ddr.ArcAddr[2];
-                Sm.Ddr.Plan[2].Data[nw] = Sm.Ddr.ArcOrig[2];
-                nw++;
-            }
-            if (Sm.Ddr.ArcAddr[1] && Sm.Ddr.ArcOrig[1] > 1u) {
-                Sm.Ddr.Plan[2].Addr[nw] = Sm.Ddr.ArcAddr[1];
-                Sm.Ddr.Plan[2].Data[nw] = Sm.Ddr.ArcOrig[1];
-                nw++;
-            }
-        }
-        if (do_ddr) {
-            if (Sm.Ddr.Sh0Addr) {
-                Sm.Ddr.Plan[2].Addr[nw] = Sm.Ddr.Sh0Addr;
-                Sm.Ddr.Plan[2].Data[nw] = DDR_BCM_TCS_CMD(DDR_FLOOR_VOTE, DDR_FLOOR_VOTE);
-                nw++;
-            }
-            if (Sm.Ddr.Mc0Addr) {
-                Sm.Ddr.Plan[2].Addr[nw] = Sm.Ddr.Mc0Addr;
-                Sm.Ddr.Plan[2].Data[nw] = DDR_BCM_TCS_CMD(DDR_FLOOR_VOTE, DDR_FLOOR_VOTE);
-                nw++;
-            }
-        }
-        if (do_ncb) {
-            for (ULONG i = 5u; i-- > 0u;) {
-                ULONG idx = kNonCoreBcms[i];
-                if (Sm.Ddr.BcmAddr[idx] && (Sm.Ddr.BcmOrig[idx] & (1u << 29))) {
-                    Sm.Ddr.Plan[2].Addr[nw] = Sm.Ddr.BcmAddr[idx];
-                    Sm.Ddr.Plan[2].Data[nw] = Sm.Ddr.BcmOrig[idx] | DDR_BCM_TCS_UNVOTE;
-                    nw++;
-                }
-            }
-        }
-        Sm.Ddr.Plan[0].Count = ns;
-        Sm.Ddr.Plan[2].Count = nw;
+        Sm.Ddr.Plan[0].Count = n;
+        Sm.Ddr.Plan[0].RespMask = 0u;
+        Sm.Ddr.Plan[2].Count = n;
+        Sm.Ddr.Plan[2].RespMask = wresp;
     }
 
     Sm.Ddr.SleepPlanMode = target_level;
@@ -518,10 +507,10 @@ BOOLEAN SmDdrPrepareAppsPcAtomic(VOID) {
             break;
         }
         ULONG b = DDR_RSC_TCS_OFF + (DDR_SLEEP_TCS0 + k) * DDR_RSC_TCS_STRIDE;
-        ULONG msgid = p->RespReq ? DDR_RSC_MSGID_WRITE_ACK : DDR_RSC_MSGID_WRITE_NOACK;
         ULONG mask = 0u;
         for (ULONG i = 0; i < cnt; i++) {
             ULONG c = b + layout->MsgId + i * layout->CmdStride;
+            ULONG msgid = (p->RespMask & (1u << i)) ? DDR_RSC_MSGID_WRITE_ACK : DDR_RSC_MSGID_WRITE_NOACK;
             DdrWr32(rsc, c, msgid);
             DdrWr32(rsc, c + 4u, p->Addr[i]);
             DdrWr32(rsc, c + 8u, p->Data[i]);
@@ -724,13 +713,6 @@ VOID SmDdrUpdate(VOID) {
                                (Sm.Ddr.LastVoteTime == 0ULL || (now - Sm.Ddr.LastVoteTime) >= DDR_REFRESH_100NS);
     if (!force && desired_tier == Sm.Ddr.CurrentTier && !periodic_refresh && !want_acv_release && !want_sleep_change)
         return;
-
-    /* If only clearing the RAM sleep plan (waking up), no RSC hardware access is needed. */
-    if (want_sleep_change && desired_sleep == 0u &&
-        !force && desired_tier == Sm.Ddr.CurrentTier && !periodic_refresh && !want_acv_release) {
-        DdrBuildSleepPlanLocked(0u);
-        return;
-    }
 
     ULONG peak_kbps = kDdrTierPeakKbps[desired_tier < 5u ? desired_tier : 4u];
     ULONG sh0_vote = DdrComputeVote(peak_kbps, 16u, Sm.Ddr.Sh0Width, Sm.Ddr.Sh0Unit);

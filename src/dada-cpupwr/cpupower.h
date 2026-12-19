@@ -30,7 +30,7 @@ NTSYSAPI NTSTATUS NTAPI ZwQuerySystemInformation(ULONG information, PVOID buffer
                                                  PULONG returned);
 typedef struct {
     ULONG Count;
-    BOOLEAN RespReq;
+    ULONG RespMask; /* bit i = 1 -> CMD_MSGID_RESP_REQ (0x10108), 0 -> NOACK (0x10008) */
     ULONG Addr[16];
     ULONG Data[16];
 } SM_TCS_PLAN;
