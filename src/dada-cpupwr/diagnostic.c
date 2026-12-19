@@ -338,12 +338,18 @@ NTSTATUS SmControl(PDEVICE_OBJECT device, PIRP irp) {
             out[4] = Sm.Ddr.SleepEnters;
             out[5] = Sm.Ddr.SleepExits;
             out[6] = Sm.Ddr.SleepFails;
-            for (ULONG i = 0; i < 5u; i++)
+            for (ULONG i = 0; i < 2u; i++)
                 out[7u + i] = Sm.Ddr.ArcOrig[i];
+            if (Sm.Ddr.RpmhStats) {
+                /* qcom,rpmh-stats (0x0C3F0000): offset 0x48, stride 0x20: aosd, cxsd, ddr counts at +4 */
+                out[9]  = READ_REGISTER_ULONG((PULONG)(Sm.Ddr.RpmhStats + 0x48u + 4u));
+                out[10] = READ_REGISTER_ULONG((PULONG)(Sm.Ddr.RpmhStats + 0x68u + 4u));
+                out[11] = READ_REGISTER_ULONG((PULONG)(Sm.Ddr.RpmhStats + 0x88u + 4u));
+            }
             out[12] = Sm.Ddr.PdcVersion;
             out[13] = Sm.Ddr.PdcPin1Cfg;
             out[14] = Sm.Ddr.PdcPin1Armed;
-            out[15] = Sm.Ddr.BcmOrig[4]; /* MM0 orig */
+            out[15] = Sm.Ddr.Rsc ? ((READ_REGISTER_ULONG((PULONG)(Sm.Ddr.Rsc + 0x0Cu)) >> 27) & 31u) : 0u; /* ncpt */
             bytes = 16u * sizeof(ULONG);
             status = STATUS_SUCCESS;
         }

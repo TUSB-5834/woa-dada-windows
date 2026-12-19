@@ -19,8 +19,10 @@
 
 #define DDR_RSC_PHYS            0x16520000ULL
 #define DDR_RSC_SIZE            0x00003000u
-#define DDR_PDC_PHYS            0x0B360000ULL
+#define DDR_PDC_PHYS            0x0B220000ULL /* SM8750 APPS PDC (sm8750.dtsi) */
 #define DDR_PDC_SIZE            0x00010000u
+#define DDR_RPMH_STATS_PHYS     0x0C3F0000ULL /* qcom,rpmh-stats (aosd/cxsd/ddr) */
+#define DDR_RPMH_STATS_SIZE     0x00000400u
 #define DDR_PDC_VERSION_REG     0x1000u
 #define DDR_PDC_IRQ_EN_BANK0    0x0010u
 #define DDR_PDC_IRQ_CFG_BASE    0x0110u
@@ -380,17 +382,21 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
         static const ULONG kCoreWake[3] = {0x60000001u, 0x60004001u, 0x60000001u};
         static const ULONG kUefiBcms[6] = {2u, 3u, 4u, 6u, 7u, 8u}; /* SN2, SN4, MM0, CN1, IP0, QUP1 */
 
-        /* Sleep order (TCS 3, all NOACK, <=14 cmds):
-         * [UEFI BCMs] -> MC0 -> SH0(commit=0) -> [SH1/SN0/CN0] -> cx -> mx -> [xo LAST] */
+        /* Sleep order:
+         *   TCS 3 (SLEEP0, <=8 cmds): MC0 -> SH0(commit=0) -> [SH1/SN0/CN0] -> cx -> mx -> [xo LAST]
+         *   TCS 4 (SLEEP1, 6 cmds in Mode 5): SN2, SN4, MM0, CN1, IP0, QUP1 */
         if (do_allbcm) {
+            ULONG ns1 = 0u;
             for (ULONG i = 0; i < 6u; i++) {
                 ULONG idx = kUefiBcms[i];
                 if (Sm.Ddr.BcmAddr[idx] && (Sm.Ddr.BcmOrig[idx] & (1u << 29))) {
-                    Sm.Ddr.Plan[0].Addr[ns] = Sm.Ddr.BcmAddr[idx];
-                    Sm.Ddr.Plan[0].Data[ns] = DDR_BCM_TCS_UNVOTE;
-                    ns++;
+                    Sm.Ddr.Plan[1].Addr[ns1] = Sm.Ddr.BcmAddr[idx];
+                    Sm.Ddr.Plan[1].Data[ns1] = DDR_BCM_TCS_UNVOTE;
+                    ns1++;
                 }
             }
+            Sm.Ddr.Plan[1].Count = ns1;
+            Sm.Ddr.Plan[1].RespMask = 0u;
         }
         if (Sm.Ddr.Mc0Addr) {
             Sm.Ddr.Plan[0].Addr[ns] = Sm.Ddr.Mc0Addr;
@@ -470,15 +476,18 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
             }
         }
         if (do_allbcm) {
+            ULONG nw1 = 0u, wresp1 = 0u;
             for (ULONG i = 6u; i-- > 0u;) {
                 ULONG idx = kUefiBcms[i];
                 if (Sm.Ddr.BcmAddr[idx] && (Sm.Ddr.BcmOrig[idx] & (1u << 29))) {
-                    Sm.Ddr.Plan[2].Addr[nw] = Sm.Ddr.BcmAddr[idx];
-                    Sm.Ddr.Plan[2].Data[nw] = Sm.Ddr.BcmOrig[idx] | DDR_BCM_TCS_UNVOTE;
-                    wresp |= (1u << nw);
-                    nw++;
+                    Sm.Ddr.Plan[3].Addr[nw1] = Sm.Ddr.BcmAddr[idx];
+                    Sm.Ddr.Plan[3].Data[nw1] = Sm.Ddr.BcmOrig[idx] | DDR_BCM_TCS_UNVOTE;
+                    wresp1 |= (1u << nw1);
+                    nw1++;
                 }
             }
+            Sm.Ddr.Plan[3].Count = nw1;
+            Sm.Ddr.Plan[3].RespMask = wresp1;
         }
         Sm.Ddr.Plan[0].Count = ns;
         Sm.Ddr.Plan[0].RespMask = 0u;
@@ -653,6 +662,8 @@ static VOID DdrEnsureMapped(VOID) {
         Sm.Ddr.PdcVersion = DdrRd32(Sm.Ddr.Pdc, DDR_PDC_VERSION_REG);
         Sm.Ddr.PdcPin1Cfg = DdrRd32(Sm.Ddr.Pdc, DDR_PDC_IRQ_CFG_BASE + 1u * 4u);
     }
+    pa.QuadPart = DDR_RPMH_STATS_PHYS;
+    Sm.Ddr.RpmhStats = (PUCHAR)MmMapIoSpaceEx(pa, DDR_RPMH_STATS_SIZE, PAGE_READONLY | PAGE_NOCACHE);
     if (!Sm.Ddr.CmdDb || !Sm.Ddr.Rsc) {
         Sm.Ddr.LastStatus = STATUS_INSUFFICIENT_RESOURCES;
         return;
@@ -883,6 +894,10 @@ VOID SmDdrUpdate(VOID) {
 }
 
 VOID SmDdrClose(VOID) {
+    if (Sm.Ddr.RpmhStats) {
+        MmUnmapIoSpace(Sm.Ddr.RpmhStats, DDR_RPMH_STATS_SIZE);
+        Sm.Ddr.RpmhStats = NULL;
+    }
     if (Sm.Ddr.Pdc) {
         MmUnmapIoSpace(Sm.Ddr.Pdc, DDR_PDC_SIZE);
         Sm.Ddr.Pdc = NULL;

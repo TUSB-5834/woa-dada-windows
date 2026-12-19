@@ -36,7 +36,7 @@ typedef struct {
 } SM_TCS_PLAN;
 
 typedef struct {
-    PUCHAR CmdDb, Rsc, Pdc;
+    PUCHAR CmdDb, Rsc, Pdc, RpmhStats;
     ULONG RscMajor;
     ULONG PdcVersion, PdcPin1Cfg, PdcPin1Armed;
     ULONG Sh0Addr, Sh0Unit, Sh0Width;
