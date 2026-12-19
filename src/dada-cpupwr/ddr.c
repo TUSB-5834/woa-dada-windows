@@ -379,15 +379,15 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
          *   TCS 5 (WAKE0):  ARC xo->3, mx->5, cx->5 (STRICTLY FIRST, ACK!)
          *   TCS 6 (WAKE1):  ALL BCMs restore (MC0 ACK, SH0 commit=0 NOACK, SH1/SN0/CN0 + UEFI BCMs)
          * Incremental UEFI BCM ladder (0=SH1,1=SN0,2=SN2,3=SN4,4=MM0,5=CN0,6=CN1,7=IP0,8=QUP1):
-         *   Mode 1: + MM0
-         *   Mode 2: + MM0, IP0, QUP1
-         *   Mode 3: + MM0, IP0, QUP1, SN4
-         *   Mode 4: + MM0, IP0, QUP1, SN4, SN2
-         *   Mode 5: + MM0, IP0, QUP1, SN4, SN2, CN1 (all 11 BCMs) */
+         *   Mode 1: + MM0 (UNVOTE)                                      [PROVEN SAFE]
+         *   Mode 2: + MM0, IP0, QUP1 (UNVOTE)                           [PROVEN SAFE]
+         *   Mode 3: + MM0, IP0, QUP1, SN4 (UNVOTE)                      [PROVEN SAFE]
+         *   Mode 4: Mode 3 + CN1 (UNVOTE) + SN2 (FLOOR 0x60000001)
+         *   Mode 5: Mode 3 + CN1 (FLOOR 0x60000001) + SN2 (FLOOR 0x60000001) */
         static const ULONG kCoreIdx[3]  = {0u, 1u, 5u}; /* SH1, SN0, CN0 */
         static const ULONG kCoreWake[3] = {0x60000001u, 0x60004001u, 0x60000001u};
-        static const ULONG kUefiOrder[6] = {4u, 7u, 8u, 3u, 2u, 6u}; /* MM0, IP0, QUP1, SN4, SN2, CN1 */
-        static const ULONG kUefiCount[6] = {0u, 1u, 3u, 4u, 5u, 6u};
+        static const ULONG kUefiOrder[6] = {4u, 7u, 8u, 3u, 6u, 2u}; /* MM0, IP0, QUP1, SN4, CN1, SN2 */
+        static const ULONG kUefiCount[6] = {0u, 1u, 3u, 4u, 6u, 6u};
         ULONG uefi_n = (target_level <= 5u) ? kUefiCount[target_level] : 6u;
 
         ULONG ns0 = 0u, nw1 = 0u, wresp1 = 0u;
@@ -413,8 +413,13 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
         for (ULONG i = 0; i < uefi_n; i++) {
             ULONG idx = kUefiOrder[i];
             if (Sm.Ddr.BcmAddr[idx] && (Sm.Ddr.BcmOrig[idx] & (1u << 29))) {
+                ULONG slp_val = DDR_BCM_TCS_UNVOTE;
+                if (idx == 2u) /* SN2: lower to floor (0x60000001), never OFF */
+                    slp_val = 0x60000001u;
+                else if (idx == 6u && target_level >= 5u) /* CN1: floor in Mode 5 */
+                    slp_val = 0x60000001u;
                 Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.BcmAddr[idx];
-                Sm.Ddr.Plan[0].Data[ns0] = DDR_BCM_TCS_UNVOTE;
+                Sm.Ddr.Plan[0].Data[ns0] = slp_val;
                 ns0++;
             }
         }
