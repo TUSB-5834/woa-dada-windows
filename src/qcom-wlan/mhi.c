@@ -167,6 +167,91 @@ MhiCanSleep (
     return TRUE;
 }
 
+static
+VOID
+WcnMhiSuspendToM3 (
+    _In_ PWCN_DEVICE Dev
+    )
+{
+    PWCN_MHI Mhi = &Dev->Mhi;
+    if (Mhi->InM3 || !Mhi->Ready || !Mhi->MissionMode || Mhi->SysErr) {
+        return;
+    }
+    WcnMhiEnsureAwake (Dev);
+    if (Mhi->DeviceState != MHI_STATE_M0) {
+        return;
+    }
+    ULONG Ctrl = WcnBarRead (Dev, MHI_CTRL);
+    WcnBarWrite (Dev, MHI_CTRL, (Ctrl & ~0xFF00UL) | ((ULONG)MHI_STATE_M3 << MHI_CTRL_STATE_SHIFT));
+    if (Mhi->WakeAsserted) {
+        MhiWriteDoorbellRaw (Dev, Mhi->ChDb + 8 * MHI_DEV_WAKE_DB, 0);
+        Mhi->WakeAsserted = FALSE;
+        Mhi->WakeDeassertCount++;
+    }
+    LONGLONG Start = WcnNowMs ();
+    BOOLEAN Ok = FALSE;
+    for (;;) {
+        ULONG St = (WcnBarRead (Dev, MHI_STATUS) >> 8) & 0xFF;
+        if (St == MHI_STATE_M3) {
+            Ok = TRUE;
+            break;
+        }
+        if (St == MHI_STATE_SYS_ERR || St == 0xFF || WcnNowMs () - Start >= 500) {
+            break;
+        }
+        WcnSleep (10);
+    }
+    if (Ok) {
+        Mhi->InM3 = TRUE;
+        Mhi->DeviceState = MHI_STATE_M3;
+        Mhi->M3Count++;
+        WcnPcieSetD3Hot (Dev, TRUE);
+    } else {
+        /* Rollback to M0 cleanly if firmware declined M3 */
+        MhiWriteDoorbellRaw (Dev, Mhi->ChDb + 8 * MHI_DEV_WAKE_DB, 1);
+        Mhi->WakeAsserted = TRUE;
+        ULONG c2 = WcnBarRead (Dev, MHI_CTRL);
+        WcnBarWrite (Dev, MHI_CTRL, (c2 & ~0xFF00UL) | ((ULONG)MHI_STATE_M0 << MHI_CTRL_STATE_SHIFT));
+    }
+}
+
+static
+VOID
+WcnMhiResumeFromM3 (
+    _In_ PWCN_DEVICE Dev
+    )
+{
+    PWCN_MHI Mhi = &Dev->Mhi;
+    if (!Mhi->InM3) {
+        return;
+    }
+    WcnPcieSetD3Hot (Dev, FALSE);
+    MhiWriteDoorbellRaw (Dev, Mhi->ChDb + 8 * MHI_DEV_WAKE_DB, 1);
+    Mhi->WakeAsserted = TRUE;
+    ULONG Ctrl = WcnBarRead (Dev, MHI_CTRL);
+    WcnBarWrite (Dev, MHI_CTRL, (Ctrl & ~0xFF00UL) | ((ULONG)MHI_STATE_M0 << MHI_CTRL_STATE_SHIFT));
+    LONGLONG Start = WcnNowMs ();
+    for (;;) {
+        ULONG St = (WcnBarRead (Dev, MHI_STATUS) >> 8) & 0xFF;
+        if (St == MHI_STATE_M0) {
+            Mhi->DeviceState = MHI_STATE_M0;
+            Mhi->M0WakeCount++;
+            break;
+        }
+        if (St == MHI_STATE_SYS_ERR || St == 0xFF) {
+            Mhi->SysErr = TRUE;
+            break;
+        }
+        if (WcnNowMs () - Start >= 500) {
+            Mhi->WakeTimeouts++;
+            break;
+        }
+        WcnSleep (5);
+    }
+    Mhi->InM3 = FALSE;
+    Mhi->LastActiveMs = WcnNowMs ();
+}
+
 VOID
 WcnMhiEnsureAwake (
     _In_ PWCN_DEVICE Dev
@@ -175,6 +260,10 @@ WcnMhiEnsureAwake (
     PWCN_MHI Mhi = &Dev->Mhi;
     LONGLONG Start;
 
+    if (Mhi->InM3) {
+        WcnMhiResumeFromM3 (Dev);
+        return;
+    }
     if (!Mhi->Ready || !Mhi->LpmActive) {
         return;
     }
@@ -237,7 +326,30 @@ WcnMhiLpmTick (
         Mhi->DeviceState = MHI_STATE_M0;
         Mhi->LastActiveMs = WcnNowMs ();
     }
-    LONGLONG IdleDelayMs = InterlockedCompareExchange (&Dev->DisplayOn, 0, 0) ? 1500LL : 150LL;
+    LONG DispOn = InterlockedCompareExchange (&Dev->DisplayOn, 0, 0);
+    if (DispOn != 0) {
+        Mhi->DisplayOffMs = 0;
+        if (Mhi->InM3) {
+            WcnMhiResumeFromM3 (Dev);
+        }
+    } else {
+        if (Mhi->DisplayOffMs == 0) {
+            Mhi->DisplayOffMs = WcnNowMs ();
+        }
+        if (Mhi->InM3) {
+            if (!Dev->EnableMhiM3) {
+                WcnMhiResumeFromM3 (Dev);
+            }
+            return;
+        }
+        if (Dev->EnableMhiM3 && (WcnNowMs () - Mhi->DisplayOffMs >= 3000LL)) {
+            WcnMhiSuspendToM3 (Dev);
+            if (Mhi->InM3) {
+                return;
+            }
+        }
+    }
+    LONGLONG IdleDelayMs = DispOn ? 1500LL : 150LL;
     if (Mhi->DeviceState == MHI_STATE_M0 && Mhi->WakeAsserted &&
         MhiCanSleep (Dev) && (WcnNowMs () - Mhi->LastActiveMs >= IdleDelayMs)) {
         MhiWriteDoorbellRaw (Dev, Mhi->ChDb + 8 * MHI_DEV_WAKE_DB, 0);

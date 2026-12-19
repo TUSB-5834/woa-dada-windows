@@ -17,6 +17,7 @@ static VOID DadaWlanReadFactoryMac(WDFDRIVER driver, PWCN_DEVICE d)
     DECLARE_CONST_UNICODE_STRING(aspmValue, L"EnablePcieAspmL1");
     DECLARE_CONST_UNICODE_STRING(l1ssValue, L"EnablePcieL1ss");
     DECLARE_CONST_UNICODE_STRING(mhiLpmValue, L"EnableMhiLpm");
+    DECLARE_CONST_UNICODE_STRING(mhiM3Value, L"EnableMhiM3");
     WDFKEY key;
     ULONG bytes = 0, type = 0, dword = 0;
     d->DadaFactoryMacValid = FALSE;
@@ -24,6 +25,7 @@ static VOID DadaWlanReadFactoryMac(WDFDRIVER driver, PWCN_DEVICE d)
     d->EnablePcieAspmL1 = FALSE;
     d->EnablePcieL1ss = FALSE;
     d->EnableMhiLpm = FALSE;
+    d->EnableMhiM3 = FALSE;
     RtlZeroMemory(d->DadaFactoryMac, sizeof(d->DadaFactoryMac));
     NTSTATUS status = WdfDriverOpenParametersRegistryKey(driver, KEY_READ,
                                                         WDF_NO_OBJECT_ATTRIBUTES, &key);
@@ -36,6 +38,8 @@ static VOID DadaWlanReadFactoryMac(WDFDRIVER driver, PWCN_DEVICE d)
             d->EnablePcieL1ss = (dword != 0);
         if (NT_SUCCESS(WdfRegistryQueryULong(key, &mhiLpmValue, &dword)))
             d->EnableMhiLpm = (dword != 0);
+        if (NT_SUCCESS(WdfRegistryQueryULong(key, &mhiM3Value, &dword)))
+            d->EnableMhiM3 = (dword != 0);
         status = WdfRegistryQueryValue(key, &value, sizeof(d->DadaFactoryMac),
                                       d->DadaFactoryMac, &bytes, &type);
         WdfRegistryClose(key);
@@ -146,14 +150,16 @@ VOID DadaWlanSnapshot(WDFQUEUE queue, WDFREQUEST request, size_t output, size_t 
         ULONG *flags = NULL;
         NTSTATUS status = WdfRequestRetrieveInputBuffer(request, sizeof(*flags), (PVOID *)&flags, NULL);
         if (NT_SUCCESS(status)) {
-            if (input != sizeof(*flags) || (*flags & ~3u)) {
+            if (input != sizeof(*flags) || (*flags & ~7u)) {
                 status = STATUS_INVALID_PARAMETER;
             } else {
                 BOOLEAN want_mhi = ((*flags & 1u) != 0);
                 BOOLEAN want_l1ss = ((*flags & 2u) != 0);
+                BOOLEAN want_m3 = ((*flags & 4u) != 0);
                 BOOLEAN reconfig = (want_l1ss != d->EnablePcieL1ss);
                 d->EnableMhiLpm = want_mhi;
                 d->EnablePcieL1ss = want_l1ss;
+                d->EnableMhiM3 = want_m3;
                 if (reconfig)
                     InterlockedExchange(&d->PendingLpmReconfig, 1);
                 KeSetEvent(&d->WorkEvent, IO_NO_INCREMENT, FALSE);

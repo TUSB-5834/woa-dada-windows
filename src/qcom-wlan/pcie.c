@@ -288,6 +288,7 @@ WcnPcieSetup (
 #endif
 
     Express = WcnCfgFindCapability (Dev, 0x10);
+    Dev->PciePmCap = WcnCfgFindCapability (Dev, 0x01);
 #ifdef DADA_WLAN
     DadaTrace(844, Express);
 #endif
@@ -419,6 +420,29 @@ WcnPcieMsiEnable (
     Value = WcnCfgRead (Dev, Msi);
     Value = Enable ? (Value | (1UL << 16)) : (Value & ~(1UL << 16));
     WcnCfgWrite (Dev, Msi, Value);
+}
+
+VOID
+WcnPcieSetD3Hot (
+    _In_ PWCN_DEVICE Dev,
+    _In_ BOOLEAN Enable
+    )
+{
+    if (!Dev->Config || !Dev->PciePmCap || Dev->PciePmCap + 0x08 > Dev->ConfigLength) {
+        return;
+    }
+    ULONG Pmcsr = WcnCfgRead (Dev, Dev->PciePmCap + 0x04);
+    if (Pmcsr == MAXULONG) {
+        return;
+    }
+    ULONG Next = Enable ? ((Pmcsr & ~0x3UL) | 0x3UL) : (Pmcsr & ~0x3UL);
+    if (Next != Pmcsr) {
+        WcnCfgWrite (Dev, Dev->PciePmCap + 0x04, Next);
+        (VOID)WcnCfgRead (Dev, Dev->PciePmCap + 0x04);
+        if (!Enable) {
+            WcnSleep (15);
+        }
+    }
 }
 
 VOID

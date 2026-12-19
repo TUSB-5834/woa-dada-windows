@@ -249,9 +249,13 @@ WcnThread (
         if (Dev->Ce.WmiReady && InterlockedExchange (&Dev->PendingLpmReconfig, 0) != 0) {
             WcnPcieAspmReconfigure (Dev);
         }
-        WcnWait (Dev, (Dev->Mhi.DeviceState == MHI_STATE_M2 && !Dev->Mhi.WakeAsserted) ? 2000 : 100);
+        WcnWait (Dev, (Dev->Mhi.InM3 || (Dev->Mhi.DeviceState == MHI_STATE_M2 && !Dev->Mhi.WakeAsserted)) ? 2000 : 100);
         if (Dev->Stop) {
             break;
+        }
+        if (Dev->Mhi.InM3) {
+            WcnMhiLpmTick (Dev);
+            continue;
         }
         WcnMhiService (Dev);
         WcnCeService (Dev);

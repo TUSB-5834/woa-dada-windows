@@ -283,6 +283,9 @@ typedef struct _WCN_MHI {
     ULONG           M0WakeCount;
     ULONG           WakeDeassertCount;
     ULONG           WakeTimeouts;
+    BOOLEAN         InM3;
+    LONGLONG        DisplayOffMs;
+    ULONG           M3Count;
 } WCN_MHI, *PWCN_MHI;
 
 typedef struct _WCN_QRTR {
@@ -535,6 +538,8 @@ typedef struct _WCN_DEVICE {
     BOOLEAN         EnablePcieAspmL1;
     BOOLEAN         EnablePcieL1ss;
     BOOLEAN         EnableMhiLpm;
+    BOOLEAN         EnableMhiM3;
+    ULONG           PciePmCap;
     volatile LONG   PendingLpmReconfig;
     volatile LONG   DisplayOn;
     PVOID           DisplayPowerHandle;
@@ -678,6 +683,7 @@ VOID WcnPcieSwReset (_In_ PWCN_DEVICE Dev, _In_ BOOLEAN PowerOn);
 VOID WcnPcieMsiEnable (_In_ PWCN_DEVICE Dev, _In_ BOOLEAN Enable);
 VOID WcnPcieAspmRestore (_In_ PWCN_DEVICE Dev);
 VOID WcnPcieAspmDisable (_In_ PWCN_DEVICE Dev);
+VOID WcnPcieSetD3Hot (_In_ PWCN_DEVICE Dev, _In_ BOOLEAN Enable);
 
 /* mhi.c */
 NTSTATUS WcnMhiPrepare (_In_ PWCN_DEVICE Dev);
