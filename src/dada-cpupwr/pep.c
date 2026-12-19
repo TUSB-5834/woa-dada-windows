@@ -521,16 +521,18 @@ BOOLEAN SmProcessorNotification(PEPHANDLE handle, ULONG notification, PVOID data
             BOOLEAN slept_ss3 = FALSE;
             if (is_plat && InterlockedCompareExchange(&Sm.AppsPcEnabled, 0, 0) &&
                 ((prev_all | all_bit) == 0xFFL)) {
-                InterlockedIncrement(&Sm.AppsPcAttempts);
-                LONG rc = SmPsciSleepChecked(core->Number, SM_PSCI_SS3_STATE, 2u);
-                if (rc >= 0) {
-                    slept_ss3 = TRUE;
-                } else if (rc == -3) {
-                    InterlockedIncrement(&Sm.AppsPcDenied);
-                } else {
-                    InterlockedExchange(&Sm.AppsPcLastErr, rc);
-                    InterlockedIncrement(&Sm.AppsPcRejects);
-                    InterlockedExchange(&Sm.AppsPcEnabled, 0);
+                if (SmDdrPrepareAppsPcAtomic()) {
+                    InterlockedIncrement(&Sm.AppsPcAttempts);
+                    LONG rc = SmPsciSleepChecked(core->Number, SM_PSCI_SS3_STATE, 2u);
+                    if (rc >= 0) {
+                        slept_ss3 = TRUE;
+                    } else if (rc == -3) {
+                        InterlockedIncrement(&Sm.AppsPcDenied);
+                    } else {
+                        InterlockedExchange(&Sm.AppsPcLastErr, rc);
+                        InterlockedIncrement(&Sm.AppsPcRejects);
+                        InterlockedExchange(&Sm.AppsPcEnabled, 0);
+                    }
                 }
             }
             if (!slept_ss3) {

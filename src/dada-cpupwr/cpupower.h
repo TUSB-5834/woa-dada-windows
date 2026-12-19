@@ -29,6 +29,13 @@ C_ASSERT(sizeof(SM_CPU_TIME) == 48);
 NTSYSAPI NTSTATUS NTAPI ZwQuerySystemInformation(ULONG information, PVOID buffer, ULONG length,
                                                  PULONG returned);
 typedef struct {
+    ULONG Count;
+    BOOLEAN RespReq;
+    ULONG Addr[16];
+    ULONG Data[16];
+} SM_TCS_PLAN;
+
+typedef struct {
     PUCHAR CmdDb, Rsc;
     ULONG RscMajor;
     ULONG Sh0Addr, Sh0Unit, Sh0Width;
@@ -36,6 +43,7 @@ typedef struct {
     ULONG AcvAddr;
     volatile LONG Mode;
     volatile LONG ForceRefresh;
+    volatile LONG RscBusy;
     ULONG Available;
     ULONG InitTried;
     ULONG CurrentTier;
@@ -48,17 +56,21 @@ typedef struct {
     ULONGLONG DownSince;
     ULONGLONG ZeroSince;
     ULONGLONG LastVoteTime;
-    /* Screen-off RPMh rail & Sleep/Wake TCS power-collapse state */
-    volatile LONG SleepMode;    /* 0=off, 1=active relax, 2=+CXPC TCS, 3=+XO TCS */
-    ULONG SleepApplied;         /* currently applied sleep level (0..3) */
+    /* Atomic last-CPU apps-pc RPMh Sleep/Wake TCS state (matches upstream rpmh-rsc.c) */
+    volatile LONG SleepMode;    /* 0=off, 1=MM0 proof, 2=CXPC, 3=CXPC+XO */
+    volatile LONG SleepPlanGen; /* odd=updating, even=published */
+    ULONG SleepFlushedGen;
+    ULONG SleepPlanMode;
+    ULONG SleepApplied;         /* currently flushed level in TCS 3..6 (0..3) */
     ULONG SleepEnters;
     ULONG SleepExits;
     ULONG SleepFails;
-    ULONG SleepTcsMask;         /* bitmask of TCS 3..6 currently armed (bits 0..3) */
+    ULONG SleepTcsMask;         /* bitmask of TCS 3..6 currently enabled (bits 0..3) */
     ULONG ArcAddr[5];           /* 0=xo, 1=cx, 2=mx, 3=mxc, 4=mmcx */
     ULONG ArcOrig[5];
     ULONG BcmAddr[9];           /* 0=SH1,1=SN0,2=SN2,3=SN4,4=MM0,5=CN0,6=CN1,7=IP0,8=QUP1 */
     ULONG BcmOrig[9];
+    SM_TCS_PLAN Plan[4];        /* 0=TCS3(SLP0), 1=TCS4(SLP1), 2=TCS5(WAK0), 3=TCS6(WAK1) */
     BOOLEAN SleepBaselineReady;
 } SM_DDR;
 typedef struct {
@@ -134,6 +146,7 @@ VOID SmDdrUpdate(VOID);
 VOID SmDdrClose(VOID);
 VOID SmDdrSetMode(ULONG mode);
 VOID SmDdrSetSleepMode(ULONG mode);
+BOOLEAN SmDdrPrepareAppsPcAtomic(VOID);
 NTSTATUS SmObserve(VOID);
 VOID SmRecordError(ULONG command, ULONG domain, ULONG index, NTSTATUS result, LONG firmware);
 ULONG SmReadRuntimeMode(PUNICODE_STRING);
