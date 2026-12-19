@@ -516,6 +516,23 @@ BOOLEAN SmProcessorNotification(PEPHANDLE handle, ULONG notification, PVOID data
         if (!state->ProcessorState || !InterlockedCompareExchange(&Sm.Retention, 0, 0)) {
             __wfi();
         } else {
+            ULONGLONG next_wake = MAXULONGLONG;
+            ULONGLONG vctl = _ReadStatusReg(ARM64_SYSREG(3, 3, 14, 3, 1)); /* CNTV_CTL_EL0 */
+            ULONGLONG pctl = _ReadStatusReg(ARM64_SYSREG(3, 3, 14, 2, 1)); /* CNTP_CTL_EL0 */
+            if ((vctl & 3ULL) == 1ULL) {
+                ULONGLONG vcval = _ReadStatusReg(ARM64_SYSREG(3, 3, 14, 3, 2)); /* CNTV_CVAL_EL0 */
+                ULONGLONG vct = _ReadStatusReg(ARM64_SYSREG(3, 3, 14, 0, 2));   /* CNTVCT_EL0 */
+                ULONGLONG pct = _ReadStatusReg(ARM64_SYSREG(3, 3, 14, 0, 1));   /* CNTPCT_EL0 */
+                ULONGLONG p_wake = (vcval > vct) ? (pct + (vcval - vct)) : pct;
+                if (p_wake < next_wake)
+                    next_wake = p_wake;
+            }
+            if ((pctl & 3ULL) == 1ULL) {
+                ULONGLONG pcval = _ReadStatusReg(ARM64_SYSREG(3, 3, 14, 2, 2)); /* CNTP_CVAL_EL0 */
+                if (pcval < next_wake)
+                    next_wake = pcval;
+            }
+            Sm.CoreWakeupCycles[core->Number] = next_wake;
             LONG all_bit = 1L << core->Number;
             LONG prev_all = InterlockedOr(&Sm.AllCoresIdleMask, all_bit);
             BOOLEAN slept_ss3 = FALSE;
@@ -578,6 +595,7 @@ BOOLEAN SmProcessorNotification(PEPHANDLE handle, ULONG notification, PVOID data
                 }
             }
             InterlockedAnd(&Sm.AllCoresIdleMask, ~all_bit);
+            Sm.CoreWakeupCycles[core->Number] = MAXULONGLONG;
         }
         if (is_plat) {
             ULONGLONG plat_t1 = _ReadStatusReg(ARM64_SYSREG(3, 3, 14, 0, 2));

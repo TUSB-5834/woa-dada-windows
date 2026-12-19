@@ -340,10 +340,10 @@ NTSTATUS SmControl(PDEVICE_OBJECT device, PIRP irp) {
             out[6] = Sm.Ddr.SleepFails;
             for (ULONG i = 0; i < 5u; i++)
                 out[7u + i] = Sm.Ddr.ArcOrig[i];
-            out[12] = Sm.Ddr.BcmOrig[4]; /* MM0 orig */
-            out[13] = Sm.Ddr.BcmOrig[2]; /* SN2 orig */
-            out[14] = Sm.Ddr.BcmOrig[7]; /* IP0 orig */
-            out[15] = Sm.Ddr.BcmOrig[6]; /* CN1 orig */
+            out[12] = Sm.Ddr.PdcVersion;
+            out[13] = Sm.Ddr.PdcPin1Cfg;
+            out[14] = Sm.Ddr.PdcPin1Armed;
+            out[15] = Sm.Ddr.BcmOrig[4]; /* MM0 orig */
             bytes = 16u * sizeof(ULONG);
             status = STATUS_SUCCESS;
         }

@@ -36,8 +36,9 @@ typedef struct {
 } SM_TCS_PLAN;
 
 typedef struct {
-    PUCHAR CmdDb, Rsc;
+    PUCHAR CmdDb, Rsc, Pdc;
     ULONG RscMajor;
+    ULONG PdcVersion, PdcPin1Cfg, PdcPin1Armed;
     ULONG Sh0Addr, Sh0Unit, Sh0Width;
     ULONG Mc0Addr, Mc0Unit, Mc0Width;
     ULONG AcvAddr;
@@ -92,6 +93,7 @@ typedef struct {
     volatile LONG PlatformIdleEnabled;
     volatile LONG AppsPcEnabled;
     volatile LONG AllCoresIdleMask;
+    volatile ULONGLONG CoreWakeupCycles[8];
     volatile LONG PlatformIdleTests, PlatformIdlePreExec, PlatformIdleComplete, ResidencyQueries;
     volatile LONG AppsPcAttempts, AppsPcEntries, AppsPcDenied, AppsPcRejects, AppsPcLastErr;
     volatile LONG64 PlatformIdleResidency100ns, PlatformIdleTransitions;
