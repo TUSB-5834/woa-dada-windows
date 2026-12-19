@@ -587,7 +587,6 @@ NTSTATUS DadaSensorReadSample(ULONG kind, DADA_SENSOR_SAMPLE *out_sample) {
 
 static BOOLEAN SeeSensorActive(ULONG kind, ULONGLONG now) {
     if (kind >= DadaSensorCount) return FALSE;
-    if (!InterlockedCompareExchange(&gBus.DisplayPowerOn, 0, 0)) return FALSE;
     ULONGLONG demand = (ULONGLONG)InterlockedCompareExchange64(&gBus.Demands[kind], 0, 0);
     return demand != 0 && (now >= demand ? (now - demand) < 50000000ULL : TRUE);
 }

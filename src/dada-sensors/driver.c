@@ -130,7 +130,6 @@ static BOOLEAN IsQuaternionKind(ULONG kind) {
 }
 
 static BOOLEAN IsSensorPolling(const HUB_SENSOR *s, ULONG kind) {
-    if (!DadaTransportIsDisplayOn()) return FALSE;
     return (s->Feature.Power == 2 || s->Feature.Power == 3) &&
            (kind <= DadaRotation || (s->Feature.Reporting != 1 && s->Feature.Reporting != 4));
 }
@@ -145,11 +144,6 @@ static NTSTATUS CopyOut(WDFREQUEST request, const VOID *data, size_t size) {
 
 static VOID ScheduleHub(HUB_CONTEXT *hub) {
     if (!hub->On) return;
-    if (!DadaTransportIsDisplayOn()) {
-        /* Quiet 1s check while display is off so sensors resume cleanly on wake without polling ADSP. */
-        WdfTimerStart(hub->Timer, -10000000LL);
-        return;
-    }
     ULONGLONG due = MAXULONGLONG, now = KeQueryInterruptTime();
     for (ULONG i = 0; i < RTL_NUMBER_OF(hub->Sensors); i++) {
         if (IsSensorPolling(&hub->Sensors[i], kConfigs[i].Kind)) due = min(due, hub->Sensors[i].Due);
