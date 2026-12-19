@@ -48,6 +48,18 @@ typedef struct {
     ULONGLONG DownSince;
     ULONGLONG ZeroSince;
     ULONGLONG LastVoteTime;
+    /* Screen-off RPMh rail & Sleep/Wake TCS power-collapse state */
+    volatile LONG SleepMode;    /* 0=off, 1=active relax, 2=+CXPC TCS, 3=+XO TCS */
+    ULONG SleepApplied;         /* currently applied sleep level (0..3) */
+    ULONG SleepEnters;
+    ULONG SleepExits;
+    ULONG SleepFails;
+    ULONG SleepTcsMask;         /* bitmask of TCS 3..6 currently armed (bits 0..3) */
+    ULONG ArcAddr[5];           /* 0=xo, 1=cx, 2=mx, 3=mxc, 4=mmcx */
+    ULONG ArcOrig[5];
+    ULONG BcmAddr[9];           /* 0=SH1,1=SN0,2=SN2,3=SN4,4=MM0,5=CN0,6=CN1,7=IP0,8=QUP1 */
+    ULONG BcmOrig[9];
+    BOOLEAN SleepBaselineReady;
 } SM_DDR;
 typedef struct {
     PUCHAR Mailbox, Doorbell;
@@ -121,6 +133,7 @@ VOID SmDdrInitialize(VOID);
 VOID SmDdrUpdate(VOID);
 VOID SmDdrClose(VOID);
 VOID SmDdrSetMode(ULONG mode);
+VOID SmDdrSetSleepMode(ULONG mode);
 NTSTATUS SmObserve(VOID);
 VOID SmRecordError(ULONG command, ULONG domain, ULONG index, NTSTATUS result, LONG firmware);
 ULONG SmReadRuntimeMode(PUNICODE_STRING);

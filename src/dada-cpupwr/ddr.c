@@ -28,7 +28,14 @@
 #define DDR_RSC_AMC_ENABLE      (1u << 16)
 #define DDR_RSC_AMC_TRIGGER     (1u << 24)
 #define DDR_RSC_MSGID_WRITE_ACK (8u | (1u << 8) | (1u << 16))
+#define DDR_RSC_MSGID_WRITE_NOACK (8u | (1u << 16))
+#define DDR_RSC_MSGID_READ_ACK  (8u | (1u << 8))
 #define DDR_RSC_CMD_DONE        ((1u << 8) | (1u << 16))
+#define DDR_BCM_TCS_UNVOTE      (1u << 30) /* commit=1, valid=0 */
+#define DDR_SLEEP_TCS0          3u
+#define DDR_SLEEP_TCS1          4u
+#define DDR_WAKE_TCS0           5u
+#define DDR_WAKE_TCS1           6u
 
 #define DDR_BCM_TCS_CMD(x, y)   ((1u << 30) | (1u << 29) | (((x) & 0x3FFFu) << 14) | ((y) & 0x3FFFu))
 #define DDR_FLOOR_VOTE          0x80u
@@ -155,6 +162,37 @@ static BOOLEAN DdrCmdDbFindBcm(PUCHAR db, const CHAR *name, ULONG *addr_out, ULO
     return FALSE;
 }
 
+static BOOLEAN DdrCmdDbFindArc(PUCHAR db, const CHAR *name, ULONG *addr_out) {
+    if (!db || DdrRd32(db, 4u) != DDR_CMD_DB_MAGIC)
+        return FALSE;
+    ULONG id[2] = {0, 0};
+    for (ULONG i = 0; i < 8u && name[i]; i++)
+        id[i / 4u] |= (ULONG)(UCHAR)name[i] << (8u * (i % 4u));
+    for (ULONG s = 0; s < 8u; s++) {
+        ULONG hdr = 8u + s * 16u;
+        ULONG slv = DdrRd16(db, hdr);
+        if (slv == 0u)
+            break;
+        if (slv != 3u)
+            continue; /* 3 = ARC */
+        ULONG base = 144u + DdrRd16(db, hdr + 2u);
+        ULONG count = DdrRd16(db, hdr + 6u);
+        for (ULONG i = 0; i < count; i++) {
+            ULONG e = base + i * 24u;
+            if (e + 24u > DDR_CMD_DB_SIZE)
+                return FALSE;
+            if (DdrRd32(db, e) != id[0] || DdrRd32(db, e + 4u) != id[1])
+                continue;
+            ULONG addr = DdrRd32(db, e + 16u);
+            if (!addr)
+                return FALSE;
+            *addr_out = addr;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 static BOOLEAN DdrRscWriteSync(PUCHAR rsc, ULONG off, ULONG val) {
     DdrWr32(rsc, off, val);
     for (ULONG i = 0; i < 1000u; i++) {
@@ -165,7 +203,7 @@ static BOOLEAN DdrRscWriteSync(PUCHAR rsc, ULONG off, ULONG val) {
     return FALSE;
 }
 
-static NTSTATUS DdrRpmhWriteSingleLocked(PUCHAR rsc, ULONG rsc_major, ULONG address, ULONG value) {
+static NTSTATUS DdrRpmhXferSingleLocked(PUCHAR rsc, ULONG rsc_major, ULONG address, ULONG *value, BOOLEAN write) {
     const DDR_RSC_LAYOUT *layout = (rsc_major >= 3u) ? &kDdrRscV3 : &kDdrRscV2;
     ULONG commands = (DdrRd32(rsc, 0x0Cu) >> 27) & 31u;
     if (commands > 16u)
@@ -208,9 +246,9 @@ static NTSTATUS DdrRpmhWriteSingleLocked(PUCHAR rsc, ULONG rsc_major, ULONG addr
     DdrWr32(rsc, base + layout->Control, DdrRd32(rsc, base + layout->Control) & ~DDR_RSC_AMC_TRIGGER);
     ok = ok && DdrRscWriteSync(rsc, base + layout->Control, 0u);
     ok = ok && DdrRscWriteSync(rsc, base + layout->Enable, 0u);
-    ok = ok && DdrRscWriteSync(rsc, base + layout->MsgId, DDR_RSC_MSGID_WRITE_ACK);
+    ok = ok && DdrRscWriteSync(rsc, base + layout->MsgId, write ? DDR_RSC_MSGID_WRITE_ACK : DDR_RSC_MSGID_READ_ACK);
     ok = ok && DdrRscWriteSync(rsc, base + layout->MsgId + 4u, address);
-    ok = ok && DdrRscWriteSync(rsc, base + layout->MsgId + 8u, value);
+    ok = ok && DdrRscWriteSync(rsc, base + layout->MsgId + 8u, write ? *value : 0u);
     ok = ok && DdrRscWriteSync(rsc, base + layout->Wait, 1u);
     ok = ok && DdrRscWriteSync(rsc, base + layout->Enable, 1u);
     ok = ok && DdrRscWriteSync(rsc, base + layout->Control, DDR_RSC_AMC_ENABLE);
@@ -223,6 +261,8 @@ static NTSTATUS DdrRpmhWriteSingleLocked(PUCHAR rsc, ULONG rsc_major, ULONG addr
             done = (DdrRd32(rsc, base + layout->Status) != 0u) &&
                    ((DdrRd32(rsc, base + layout->MsgId + 12u) & DDR_RSC_CMD_DONE) == DDR_RSC_CMD_DONE);
         }
+        if (done && !write && value)
+            *value = DdrRd32(rsc, base + layout->MsgId + 16u);
     }
 
     DdrRscWriteSync(rsc, base + layout->Control, DDR_RSC_AMC_ENABLE);
@@ -232,6 +272,210 @@ static NTSTATUS DdrRpmhWriteSingleLocked(PUCHAR rsc, ULONG rsc_major, ULONG addr
     DdrWr32(rsc, DDR_RSC_TCS_OFF + DDR_RSC_IRQ_CLEAR, 1u << chosen);
     DdrRscWriteSync(rsc, DDR_RSC_TCS_OFF + DDR_RSC_IRQ_ENABLE, irq_en);
     return (ok && done) ? STATUS_SUCCESS : STATUS_IO_TIMEOUT;
+}
+
+static NTSTATUS DdrRpmhWriteSingleLocked(PUCHAR rsc, ULONG rsc_major, ULONG address, ULONG value) {
+    return DdrRpmhXferSingleLocked(rsc, rsc_major, address, &value, TRUE);
+}
+
+static NTSTATUS DdrRpmhReadSingleLocked(PUCHAR rsc, ULONG rsc_major, ULONG address, ULONG *value_out) {
+    ULONG v = 0u;
+    NTSTATUS st = DdrRpmhXferSingleLocked(rsc, rsc_major, address, &v, FALSE);
+    if (NT_SUCCESS(st) && value_out)
+        *value_out = v;
+    return st;
+}
+
+static VOID DdrClearCtrlTcsLocked(PUCHAR rsc, ULONG rsc_major, ULONG tcs) {
+    const DDR_RSC_LAYOUT *layout = (rsc_major >= 3u) ? &kDdrRscV3 : &kDdrRscV2;
+    ULONG b = DDR_RSC_TCS_OFF + tcs * DDR_RSC_TCS_STRIDE;
+    (VOID)DdrRscWriteSync(rsc, b + layout->Control, 0u);
+    (VOID)DdrRscWriteSync(rsc, b + layout->Enable, 0u);
+    (VOID)DdrRscWriteSync(rsc, b + layout->Wait, 0u);
+}
+
+static BOOLEAN DdrProgramCtrlTcsLocked(PUCHAR rsc, ULONG rsc_major, ULONG tcs,
+                                       const ULONG *addrs, const ULONG *datas, ULONG count,
+                                       BOOLEAN wait_for_compl) {
+    if (count == 0u || count > 16u)
+        return FALSE;
+    const DDR_RSC_LAYOUT *layout = (rsc_major >= 3u) ? &kDdrRscV3 : &kDdrRscV2;
+    ULONG b = DDR_RSC_TCS_OFF + tcs * DDR_RSC_TCS_STRIDE;
+    ULONG msgid = wait_for_compl ? DDR_RSC_MSGID_WRITE_ACK : DDR_RSC_MSGID_WRITE_NOACK;
+    BOOLEAN ok = DdrRscWriteSync(rsc, b + layout->Control, 0u);
+    ok = ok && DdrRscWriteSync(rsc, b + layout->Enable, 0u);
+    ok = ok && DdrRscWriteSync(rsc, b + layout->Wait, 0u);
+    ULONG mask = 0u;
+    for (ULONG i = 0; i < count && ok; i++) {
+        ULONG c = b + layout->MsgId + i * layout->CmdStride;
+        ok = ok && DdrRscWriteSync(rsc, c, msgid);
+        ok = ok && DdrRscWriteSync(rsc, c + 4u, addrs[i]);
+        ok = ok && DdrRscWriteSync(rsc, c + 8u, datas[i]);
+        mask |= (1u << i);
+    }
+    if (ok && wait_for_compl)
+        ok = DdrRscWriteSync(rsc, b + layout->Wait, mask);
+    if (ok)
+        ok = DdrRscWriteSync(rsc, b + layout->Enable, mask);
+    if (!ok)
+        DdrClearCtrlTcsLocked(rsc, rsc_major, tcs);
+    return ok;
+}
+
+static VOID DdrInitSleepBaselineLocked(VOID) {
+    if (Sm.Ddr.SleepBaselineReady)
+        return;
+    static const CHAR *const kArcNames[5] = {"xo.lvl", "cx.lvl", "mx.lvl", "mxc.lvl", "mmcx.lvl"};
+    static const CHAR *const kBcmNames[9] = {"SH1", "SN0", "SN2", "SN4", "MM0", "CN0", "CN1", "IP0", "QUP1"};
+    for (ULONG i = 0; i < 5u; i++) {
+        ULONG addr = 0u;
+        if (DdrCmdDbFindArc(Sm.Ddr.CmdDb, kArcNames[i], &addr)) {
+            ULONG v = 0u;
+            if (NT_SUCCESS(DdrRpmhReadSingleLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, addr, &v))) {
+                Sm.Ddr.ArcAddr[i] = addr;
+                Sm.Ddr.ArcOrig[i] = v;
+            }
+        }
+    }
+    for (ULONG i = 0; i < 9u; i++) {
+        ULONG addr = 0u;
+        if (DdrCmdDbFindBcm(Sm.Ddr.CmdDb, kBcmNames[i], &addr, NULL, NULL)) {
+            ULONG v = 0u;
+            if (NT_SUCCESS(DdrRpmhReadSingleLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, addr, &v))) {
+                Sm.Ddr.BcmAddr[i] = addr;
+                Sm.Ddr.BcmOrig[i] = v;
+            }
+        }
+    }
+    if (Sm.Ddr.ArcAddr[0] && Sm.Ddr.ArcAddr[1] && Sm.Ddr.ArcAddr[2])
+        Sm.Ddr.SleepBaselineReady = TRUE;
+}
+
+static VOID DdrApplySleepStateLocked(ULONG target_level) {
+    if (target_level == Sm.Ddr.SleepApplied)
+        return;
+    DdrInitSleepBaselineLocked();
+    if (!Sm.Ddr.SleepBaselineReady)
+        return;
+
+    /* Step 1: Always clear Sleep/Wake TCS 3..6 before changing active votes or disarming. */
+    if (Sm.Ddr.SleepTcsMask) {
+        DdrClearCtrlTcsLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, DDR_SLEEP_TCS0);
+        DdrClearCtrlTcsLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, DDR_SLEEP_TCS1);
+        DdrClearCtrlTcsLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, DDR_WAKE_TCS0);
+        DdrClearCtrlTcsLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, DDR_WAKE_TCS1);
+        Sm.Ddr.SleepTcsMask = 0u;
+    }
+
+    if (target_level == 0u) {
+        /* Exit sleep: restore ARC rails (cx/mx) FIRST, then UEFI BCM votes. */
+        if (Sm.Ddr.ArcAddr[1])
+            (VOID)DdrRpmhWriteSingleLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, Sm.Ddr.ArcAddr[1], Sm.Ddr.ArcOrig[1]);
+        if (Sm.Ddr.ArcAddr[2])
+            (VOID)DdrRpmhWriteSingleLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, Sm.Ddr.ArcAddr[2], Sm.Ddr.ArcOrig[2]);
+        for (ULONG i = 0; i < 9u; i++) {
+            if (!Sm.Ddr.BcmAddr[i] || !(Sm.Ddr.BcmOrig[i] & (1u << 29)))
+                continue;
+            if (i == 1u || i == 2u || i == 3u || i == 4u || i == 6u) {
+                (VOID)DdrRpmhWriteSingleLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, Sm.Ddr.BcmAddr[i],
+                                               Sm.Ddr.BcmOrig[i] | DDR_BCM_TCS_UNVOTE);
+            }
+        }
+        Sm.Ddr.SleepApplied = 0u;
+        Sm.Ddr.SleepExits++;
+        return;
+    }
+
+    /* Mode >= 1: Active screen-off relaxation (drop MM0 + lower SN2/SN0/SN4/CN1 + lower cx/mx to LOW_SVS=2). */
+    ULONG active_cx = (Sm.Ddr.ArcOrig[1] > 2u) ? 2u : Sm.Ddr.ArcOrig[1];
+    ULONG active_mx = (Sm.Ddr.ArcOrig[2] > 2u) ? 2u : Sm.Ddr.ArcOrig[2];
+    ULONG bcm_active[9];
+    for (ULONG i = 0; i < 9u; i++) {
+        bcm_active[i] = Sm.Ddr.BcmOrig[i] | DDR_BCM_TCS_UNVOTE;
+        if (!Sm.Ddr.BcmAddr[i] || !(Sm.Ddr.BcmOrig[i] & (1u << 29)))
+            continue;
+        if (i == 4u) { /* MM0: display/multimedia interconnect unneeded while panel off + MDSS gated */
+            bcm_active[i] = DDR_BCM_TCS_UNVOTE;
+            (VOID)DdrRpmhWriteSingleLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, Sm.Ddr.BcmAddr[i], bcm_active[i]);
+        } else if (i == 1u || i == 2u || i == 3u) { /* SN0, SN2, SN4 -> minimal floor */
+            bcm_active[i] = DDR_BCM_TCS_CMD(1u, 1u);
+            (VOID)DdrRpmhWriteSingleLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, Sm.Ddr.BcmAddr[i], bcm_active[i]);
+        } else if (i == 6u) { /* CN1 -> minimal floor */
+            bcm_active[i] = DDR_BCM_TCS_CMD(0u, 1u);
+            (VOID)DdrRpmhWriteSingleLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, Sm.Ddr.BcmAddr[i], bcm_active[i]);
+        }
+    }
+    if (Sm.Ddr.ArcAddr[1] && active_cx < Sm.Ddr.ArcOrig[1])
+        (VOID)DdrRpmhWriteSingleLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, Sm.Ddr.ArcAddr[1], active_cx);
+    if (Sm.Ddr.ArcAddr[2] && active_mx < Sm.Ddr.ArcOrig[2])
+        (VOID)DdrRpmhWriteSingleLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, Sm.Ddr.ArcAddr[2], active_mx);
+
+    /* Mode >= 2: Program hardware SLEEP_TCS (TCS 3/4) + WAKE_TCS (TCS 5/6) for apps-pc CXPC (+ XO in Mode 3). */
+    if (target_level >= 2u) {
+        ULONG slp_bcm_a[16], slp_bcm_d[16], wak_bcm_a[16], wak_bcm_d[16], nb = 0u;
+        if (Sm.Ddr.Mc0Addr) {
+            slp_bcm_a[nb] = Sm.Ddr.Mc0Addr; slp_bcm_d[nb] = DDR_BCM_TCS_UNVOTE;
+            wak_bcm_a[nb] = Sm.Ddr.Mc0Addr; wak_bcm_d[nb] = DDR_BCM_TCS_CMD(DDR_FLOOR_VOTE, DDR_FLOOR_VOTE);
+            nb++;
+        }
+        if (Sm.Ddr.Sh0Addr) {
+            slp_bcm_a[nb] = Sm.Ddr.Sh0Addr; slp_bcm_d[nb] = DDR_BCM_TCS_UNVOTE;
+            wak_bcm_a[nb] = Sm.Ddr.Sh0Addr; wak_bcm_d[nb] = DDR_BCM_TCS_CMD(DDR_FLOOR_VOTE, DDR_FLOOR_VOTE);
+            nb++;
+        }
+        for (ULONG i = 0; i < 9u && nb < 16u; i++) {
+            if (!Sm.Ddr.BcmAddr[i] || !(Sm.Ddr.BcmOrig[i] & (1u << 29)) || i == 4u)
+                continue; /* MM0 already unvoted in Active set */
+            slp_bcm_a[nb] = Sm.Ddr.BcmAddr[i]; slp_bcm_d[nb] = DDR_BCM_TCS_UNVOTE;
+            wak_bcm_a[nb] = Sm.Ddr.BcmAddr[i]; wak_bcm_d[nb] = bcm_active[i];
+            nb++;
+        }
+
+        /* Sleep ARC order: mmcx(4) -> mxc(3) -> cx(1) -> mx(2) [-> xo(0) if Mode 3].
+         * Wake ARC order (reverse): [xo(0) ->] mx(2) -> cx(1) -> mxc(3) -> mmcx(4). */
+        ULONG slp_arc_a[5], slp_arc_d[5], wak_arc_a[5], wak_arc_d[5], na = 0u;
+        static const ULONG kSleepArcOrder[5] = {4u, 3u, 1u, 2u, 0u};
+        ULONG arc_count = (target_level >= 3u) ? 5u : 4u;
+        for (ULONG k = 0; k < arc_count; k++) {
+            ULONG idx = kSleepArcOrder[k];
+            if (!Sm.Ddr.ArcAddr[idx]) continue;
+            slp_arc_a[na] = Sm.Ddr.ArcAddr[idx];
+            slp_arc_d[na] = 0u;
+            na++;
+        }
+        ULONG nw = 0u;
+        for (ULONG k = arc_count; k-- > 0u;) {
+            ULONG idx = kSleepArcOrder[k];
+            if (!Sm.Ddr.ArcAddr[idx]) continue;
+            wak_arc_a[nw] = Sm.Ddr.ArcAddr[idx];
+            wak_arc_d[nw] = (idx == 1u) ? active_cx : (idx == 2u) ? active_mx : Sm.Ddr.ArcOrig[idx];
+            nw++;
+        }
+
+        BOOLEAN ok = TRUE;
+        if (nb > 0u)
+            ok = ok && DdrProgramCtrlTcsLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, DDR_SLEEP_TCS0, slp_bcm_a, slp_bcm_d, nb, FALSE);
+        if (na > 0u)
+            ok = ok && DdrProgramCtrlTcsLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, DDR_SLEEP_TCS1, slp_arc_a, slp_arc_d, na, FALSE);
+        if (nw > 0u)
+            ok = ok && DdrProgramCtrlTcsLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, DDR_WAKE_TCS0, wak_arc_a, wak_arc_d, nw, TRUE);
+        if (nb > 0u)
+            ok = ok && DdrProgramCtrlTcsLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, DDR_WAKE_TCS1, wak_bcm_a, wak_bcm_d, nb, TRUE);
+
+        if (ok) {
+            Sm.Ddr.SleepTcsMask = 0xFu;
+        } else {
+            DdrClearCtrlTcsLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, DDR_SLEEP_TCS0);
+            DdrClearCtrlTcsLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, DDR_SLEEP_TCS1);
+            DdrClearCtrlTcsLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, DDR_WAKE_TCS0);
+            DdrClearCtrlTcsLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, DDR_WAKE_TCS1);
+            Sm.Ddr.SleepTcsMask = 0u;
+            Sm.Ddr.SleepFails++;
+        }
+    }
+
+    Sm.Ddr.SleepApplied = target_level;
+    Sm.Ddr.SleepEnters++;
 }
 
 static ULONG DdrComputeVote(ULONG peak_kbps, ULONG buswidth, ULONG width, ULONG unit) {
@@ -313,6 +557,10 @@ VOID SmDdrInitialize(VOID) {
         mode = 1u;
     InterlockedExchange(&Sm.Ddr.Mode, (LONG)mode);
     Sm.Ddr.AcvRelease = SmReadUlongParam(L"EnableIdleAcvRelease", 1u) ? 1u : 0u;
+    ULONG smode = SmReadUlongParam(L"EnableRpmhSleep", 0u);
+    if (smode > 3u)
+        smode = 0u;
+    InterlockedExchange(&Sm.Ddr.SleepMode, (LONG)smode);
     Sm.Ddr.CurrentTier = 0u;
     Sm.Ddr.TargetTier = 0u;
     Sm.Ddr.UpStreak = 0u;
@@ -325,6 +573,14 @@ VOID SmDdrSetMode(ULONG mode) {
     if (mode > 2u)
         mode = 1u;
     InterlockedExchange(&Sm.Ddr.Mode, (LONG)mode);
+    InterlockedExchange(&Sm.Ddr.ForceRefresh, 1);
+    SmWake();
+}
+
+VOID SmDdrSetSleepMode(ULONG mode) {
+    if (mode > 3u)
+        mode = 0u;
+    InterlockedExchange(&Sm.Ddr.SleepMode, (LONG)mode);
     InterlockedExchange(&Sm.Ddr.ForceRefresh, 1);
     SmWake();
 }
@@ -383,9 +639,12 @@ VOID SmDdrUpdate(VOID) {
                                (Sm.Ddr.AcvVote != 0u) &&
                                (!display_on || (now - Sm.Ddr.ZeroSince) >= DDR_ACV_HOLD_100NS);
 
+    ULONG desired_sleep = (!display_on) ? (ULONG)InterlockedCompareExchange(&Sm.Ddr.SleepMode, 0, 0) : 0u;
+    BOOLEAN want_sleep_change = (desired_sleep != Sm.Ddr.SleepApplied);
+
     BOOLEAN periodic_refresh = (desired_tier > 0u) &&
                                (Sm.Ddr.LastVoteTime == 0ULL || (now - Sm.Ddr.LastVoteTime) >= DDR_REFRESH_100NS);
-    if (!force && desired_tier == Sm.Ddr.CurrentTier && !periodic_refresh && !want_acv_release)
+    if (!force && desired_tier == Sm.Ddr.CurrentTier && !periodic_refresh && !want_acv_release && !want_sleep_change)
         return;
 
     ULONG peak_kbps = kDdrTierPeakKbps[desired_tier < 5u ? desired_tier : 4u];
@@ -411,6 +670,11 @@ VOID SmDdrUpdate(VOID) {
         return;
     }
 
+    /* If waking up (desired_sleep == 0), restore active rails & clear TCS 3..6 BEFORE DDR votes. */
+    if (want_sleep_change && desired_sleep == 0u) {
+        DdrApplySleepStateLocked(0u);
+    }
+
     NTSTATUS st = STATUS_SUCCESS;
     if (force || desired_tier != Sm.Ddr.CurrentTier || periodic_refresh) {
         st = DdrRpmhWriteSingleLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, Sm.Ddr.Sh0Addr,
@@ -430,6 +694,11 @@ VOID SmDdrUpdate(VOID) {
                                                 DDR_BCM_TCS_CMD(0u, 0u)))) {
             Sm.Ddr.AcvVote = 0u;
         }
+    }
+
+    /* If entering screen-off sleep (desired_sleep > 0), apply after DDR drops to floor. */
+    if (want_sleep_change && desired_sleep > 0u) {
+        DdrApplySleepStateLocked(desired_sleep);
     }
 
     DdrLockRelease(&rsc_guard);

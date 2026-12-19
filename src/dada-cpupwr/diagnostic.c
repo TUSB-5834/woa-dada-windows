@@ -11,6 +11,8 @@
 #define SET_CLUSTER_IDLE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x835, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 #define SET_PLATFORM_IDLE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x836, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 #define GET_PLATFORM_IDLE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x837, METHOD_BUFFERED, FILE_READ_ACCESS)
+#define SET_RPMH_SLEEP CTL_CODE(FILE_DEVICE_UNKNOWN, 0x838, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+#define GET_RPMH_SLEEP CTL_CODE(FILE_DEVICE_UNKNOWN, 0x839, METHOD_BUFFERED, FILE_READ_ACCESS)
 static const GUID ControlGuid = {
     0xfca463e1, 0x4d56, 0x4a2c, {0xad, 0x6e, 0xa9, 0x43, 0x33, 0x08, 0x75, 0x01}};
 static UNICODE_STRING Parameters;
@@ -308,6 +310,40 @@ NTSTATUS SmControl(PDEVICE_OBJECT device, PIRP irp) {
             out[13] = (ULONG)InterlockedCompareExchange(&Sm.PlatformIdlePreExec, 0, 0);
             out[14] = (ULONG)InterlockedCompareExchange(&Sm.PlatformIdleComplete, 0, 0);
             out[15] = (ULONG)InterlockedCompareExchange(&Sm.ResidencyQueries, 0, 0);
+            bytes = 16u * sizeof(ULONG);
+            status = STATUS_SUCCESS;
+        }
+    } else if (stack->Parameters.DeviceIoControl.IoControlCode == SET_RPMH_SLEEP) {
+        if (stack->Parameters.DeviceIoControl.InputBufferLength < sizeof(ULONG))
+            status = STATUS_BUFFER_TOO_SMALL;
+        else {
+            ULONG req = *(const ULONG *)irp->AssociatedIrp.SystemBuffer;
+            if (req > 3u) {
+                status = STATUS_INVALID_PARAMETER;
+            } else {
+                SmDdrSetSleepMode(req);
+                status = STATUS_SUCCESS;
+            }
+        }
+    } else if (stack->Parameters.DeviceIoControl.IoControlCode == GET_RPMH_SLEEP) {
+        if (stack->Parameters.DeviceIoControl.OutputBufferLength < 16u * sizeof(ULONG))
+            status = STATUS_BUFFER_TOO_SMALL;
+        else {
+            ULONG *out = irp->AssociatedIrp.SystemBuffer;
+            RtlZeroMemory(out, 16u * sizeof(ULONG));
+            out[0] = (ULONG)InterlockedCompareExchange(&Sm.Ddr.SleepMode, 0, 0);
+            out[1] = Sm.Ddr.SleepApplied;
+            out[2] = Sm.Ddr.SleepBaselineReady ? 1u : 0u;
+            out[3] = Sm.Ddr.SleepTcsMask;
+            out[4] = Sm.Ddr.SleepEnters;
+            out[5] = Sm.Ddr.SleepExits;
+            out[6] = Sm.Ddr.SleepFails;
+            for (ULONG i = 0; i < 5u; i++)
+                out[7u + i] = Sm.Ddr.ArcOrig[i];
+            out[12] = Sm.Ddr.BcmOrig[4]; /* MM0 orig */
+            out[13] = Sm.Ddr.BcmOrig[2]; /* SN2 orig */
+            out[14] = Sm.Ddr.BcmOrig[7]; /* IP0 orig */
+            out[15] = Sm.Ddr.BcmOrig[6]; /* CN1 orig */
             bytes = 16u * sizeof(ULONG);
             status = STATUS_SUCCESS;
         }

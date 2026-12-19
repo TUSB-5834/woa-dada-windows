@@ -22,8 +22,11 @@ static NTSTATUS NTAPI SmDisplayPowerCallback(LPCGUID guid, PVOID value, ULONG le
     if (guid && value && len >= sizeof(ULONG) &&
         RtlCompareMemory(guid, &kConsoleDisplayStateGuid, sizeof(GUID)) == sizeof(GUID)) {
         LONG on = (*(const ULONG *)value != 0u) ? 1 : 0;
-        if (InterlockedExchange(&Sm.DisplayOn, on) != on)
+        if (InterlockedExchange(&Sm.DisplayOn, on) != on) {
+            if (InterlockedCompareExchange(&Sm.Ddr.SleepMode, 0, 0) != 0)
+                InterlockedExchange(&Sm.Ddr.ForceRefresh, 1);
             SmWake();
+        }
     }
     return STATUS_SUCCESS;
 }
