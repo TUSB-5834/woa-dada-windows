@@ -347,52 +347,33 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
             Sm.Ddr.Plan[2].Data[0] = Sm.Ddr.BcmOrig[4] | DDR_BCM_TCS_UNVOTE;
             Sm.Ddr.Plan[2].Count = 1u;
         }
-    } else if (target_level == 2u) {
-        /* Mode 2: 9 non-DDR BCMs ONLY (TCS 3 sleep unvote, TCS 5 wake restore; ARCs untouched). */
-        ULONG nb = 0u;
-        for (ULONG i = 0; i < 9u && nb < 16u; i++) {
-            if (!Sm.Ddr.BcmAddr[i] || !(Sm.Ddr.BcmOrig[i] & (1u << 29)))
-                continue;
-            Sm.Ddr.Plan[0].Addr[nb] = Sm.Ddr.BcmAddr[i];
-            Sm.Ddr.Plan[0].Data[nb] = DDR_BCM_TCS_UNVOTE;
-            Sm.Ddr.Plan[2].Addr[nb] = Sm.Ddr.BcmAddr[i];
-            Sm.Ddr.Plan[2].Data[nb] = Sm.Ddr.BcmOrig[i] | DDR_BCM_TCS_UNVOTE;
-            nb++;
+    } else if (target_level >= 2u) {
+        /* All modes >= 2 keep SH1/SN0/SN2/SN4/CN0/CN1/IP0/QUP1 untouched (unvoting core NoC
+         * BCMs like CN0/SN0/SH1 hangs wakeup) and use ONLY TCS 3 (SLEEP0) + TCS 5 (WAKE0):
+         *   Mode 2: MM0 unvote + ARC MIN_SVS   (mmcx->0, mxc->1, cx->2, mx->2)
+         *   Mode 3: MM0 unvote + ARC RETENTION (mmcx->0, mxc->1, cx->1, mx->1)
+         *   Mode 4: MM0 unvote + ARC CXPC      (mmcx->0, mxc->0, cx->0, mx->0) */
+        ULONG ns = 0u, nw = 0u;
+        if (Sm.Ddr.BcmAddr[4] && (Sm.Ddr.BcmOrig[4] & (1u << 29))) {
+            Sm.Ddr.Plan[0].Addr[ns] = Sm.Ddr.BcmAddr[4];
+            Sm.Ddr.Plan[0].Data[ns] = DDR_BCM_TCS_UNVOTE;
+            ns++;
         }
-        Sm.Ddr.Plan[0].Count = nb;
-        Sm.Ddr.Plan[2].Count = nb;
-    } else if (target_level >= 3u) {
-        /* Mode 3: 9 non-DDR BCMs + ARC MIN_SVS (mmcx->0, mxc->1, cx->2, mx->2; keeps GICD powered).
-         * Mode 4: 9 non-DDR BCMs + ARC RETENTION (mmcx->0, mxc->1, cx->1, mx->1; no CXPC 0). */
-        ULONG nb = 0u;
-        for (ULONG i = 0; i < 9u && nb < 16u; i++) {
-            if (!Sm.Ddr.BcmAddr[i] || !(Sm.Ddr.BcmOrig[i] & (1u << 29)))
-                continue;
-            Sm.Ddr.Plan[0].Addr[nb] = Sm.Ddr.BcmAddr[i];
-            Sm.Ddr.Plan[0].Data[nb] = DDR_BCM_TCS_UNVOTE;
-            Sm.Ddr.Plan[3].Addr[nb] = Sm.Ddr.BcmAddr[i];
-            Sm.Ddr.Plan[3].Data[nb] = Sm.Ddr.BcmOrig[i] | DDR_BCM_TCS_UNVOTE;
-            nb++;
-        }
-        Sm.Ddr.Plan[0].Count = nb;
-        Sm.Ddr.Plan[3].Count = nb;
-
-        /* Sleep ARC order: mmcx(4) -> mxc(3) -> cx(1) -> mx(2).
-         * Wake ARC order (reverse): mx(2) -> cx(1) -> mxc(3) -> mmcx(4). */
-        static const ULONG kSleepArcOrder[4] = {4u, 3u, 1u, 2u};
-        ULONG cx_mx_lvl = (target_level >= 4u) ? 1u : 2u;
-        ULONG na = 0u, nw = 0u;
+        static const ULONG kSleepArcOrder[4] = {4u, 3u, 1u, 2u}; /* mmcx, mxc, cx, mx */
+        ULONG cx_mx_lvl = (target_level == 2u) ? 2u : ((target_level == 3u) ? 1u : 0u);
+        ULONG mxc_lvl   = (target_level >= 4u) ? 0u : 1u;
         for (ULONG k = 0; k < 4u; k++) {
             ULONG idx = kSleepArcOrder[k];
             if (!Sm.Ddr.ArcAddr[idx])
                 continue;
-            ULONG slp_lvl = (idx == 4u) ? 0u : ((idx == 3u) ? 1u : cx_mx_lvl);
+            ULONG slp_lvl = (idx == 4u) ? 0u : ((idx == 3u) ? mxc_lvl : cx_mx_lvl);
             if (slp_lvl > Sm.Ddr.ArcOrig[idx])
                 slp_lvl = Sm.Ddr.ArcOrig[idx];
-            Sm.Ddr.Plan[1].Addr[na] = Sm.Ddr.ArcAddr[idx];
-            Sm.Ddr.Plan[1].Data[na] = slp_lvl;
-            na++;
+            Sm.Ddr.Plan[0].Addr[ns] = Sm.Ddr.ArcAddr[idx];
+            Sm.Ddr.Plan[0].Data[ns] = slp_lvl;
+            ns++;
         }
+        /* Wake order (reverse): mx -> cx -> mxc -> mmcx -> MM0 restore. */
         for (ULONG k = 4u; k-- > 0u;) {
             ULONG idx = kSleepArcOrder[k];
             if (!Sm.Ddr.ArcAddr[idx])
@@ -401,7 +382,12 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
             Sm.Ddr.Plan[2].Data[nw] = Sm.Ddr.ArcOrig[idx];
             nw++;
         }
-        Sm.Ddr.Plan[1].Count = na;
+        if (Sm.Ddr.BcmAddr[4] && (Sm.Ddr.BcmOrig[4] & (1u << 29))) {
+            Sm.Ddr.Plan[2].Addr[nw] = Sm.Ddr.BcmAddr[4];
+            Sm.Ddr.Plan[2].Data[nw] = Sm.Ddr.BcmOrig[4] | DDR_BCM_TCS_UNVOTE;
+            nw++;
+        }
+        Sm.Ddr.Plan[0].Count = ns;
         Sm.Ddr.Plan[2].Count = nw;
     }
 
