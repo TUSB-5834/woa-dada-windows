@@ -73,6 +73,8 @@ typedef struct {
     ULONG BcmOrig[9];
     SM_TCS_PLAN Plan[4];        /* 0=TCS3(SLP0), 1=TCS4(SLP1), 2=TCS5(WAK0), 3=TCS6(WAK1) */
     BOOLEAN SleepBaselineReady;
+    ULONG UfsAutoHibern8;
+    ULONG UfsAhitApplied;
 } SM_DDR;
 typedef struct {
     PUCHAR Mailbox, Doorbell;

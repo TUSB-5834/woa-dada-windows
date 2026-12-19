@@ -414,9 +414,7 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
             ULONG idx = kUefiOrder[i];
             if (Sm.Ddr.BcmAddr[idx] && (Sm.Ddr.BcmOrig[idx] & (1u << 29))) {
                 ULONG slp_val = DDR_BCM_TCS_UNVOTE;
-                if (idx == 2u) /* SN2: lower to floor (0x60000001), never OFF */
-                    slp_val = 0x60000001u;
-                else if (idx == 6u && target_level >= 5u) /* CN1: floor in Mode 5 */
+                if (idx == 2u && target_level < 5u) /* SN2: floor in Mode 4, full UNVOTE in Mode 5 (with UFS Auto-Hibern8) */
                     slp_val = 0x60000001u;
                 Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.BcmAddr[idx];
                 Sm.Ddr.Plan[0].Data[ns0] = slp_val;
@@ -426,10 +424,15 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
         Sm.Ddr.Plan[0].Count = ns0;
         Sm.Ddr.Plan[0].RespMask = 0u;
 
-        /* TCS 4 (SLEEP1): cx -> 0, mx -> 0, xo -> 0 (LAST!) */
+        /* TCS 4 (SLEEP1): cx -> 0, [mxc -> 0 in Mode 5], mx -> 0, xo -> 0 (LAST!) */
         ULONG ns1 = 0u;
         if (Sm.Ddr.ArcAddr[1] && Sm.Ddr.ArcOrig[1] > 0u) {
             Sm.Ddr.Plan[1].Addr[ns1] = Sm.Ddr.ArcAddr[1];
+            Sm.Ddr.Plan[1].Data[ns1] = 0u;
+            ns1++;
+        }
+        if (target_level >= 5u && Sm.Ddr.ArcAddr[3] && Sm.Ddr.ArcOrig[3] > 0u) {
+            Sm.Ddr.Plan[1].Addr[ns1] = Sm.Ddr.ArcAddr[3];
             Sm.Ddr.Plan[1].Data[ns1] = 0u;
             ns1++;
         }
@@ -446,7 +449,7 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
         Sm.Ddr.Plan[1].Count = ns1;
         Sm.Ddr.Plan[1].RespMask = 0u;
 
-        /* TCS 5 (WAKE0): xo -> 3, mx -> 5, cx -> 5 (FIRST, ACK!) */
+        /* TCS 5 (WAKE0): xo -> orig, mx -> orig, [mxc -> orig in Mode 5], cx -> orig (FIRST, ACK!) */
         ULONG nw0 = 0u, wresp0 = 0u;
         if (Sm.Ddr.ArcAddr[0] && Sm.Ddr.ArcOrig[0] > 0u) {
             Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.ArcAddr[0];
@@ -457,6 +460,12 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
         if (Sm.Ddr.ArcAddr[2] && Sm.Ddr.ArcOrig[2] > 0u) {
             Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.ArcAddr[2];
             Sm.Ddr.Plan[2].Data[nw0] = Sm.Ddr.ArcOrig[2];
+            wresp0 |= (1u << nw0);
+            nw0++;
+        }
+        if (target_level >= 5u && Sm.Ddr.ArcAddr[3] && Sm.Ddr.ArcOrig[3] > 0u) {
+            Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.ArcAddr[3];
+            Sm.Ddr.Plan[2].Data[nw0] = Sm.Ddr.ArcOrig[3];
             wresp0 |= (1u << nw0);
             nw0++;
         }
@@ -670,6 +679,27 @@ static VOID DdrEnsureMapped(VOID) {
         Sm.Ddr.PdcVersion = DdrRd32(Sm.Ddr.Pdc, DDR_PDC_VERSION_REG);
         Sm.Ddr.PdcPin1Cfg = DdrRd32(Sm.Ddr.Pdc, DDR_PDC_IRQ_CFG_BASE + 1u * 4u);
     }
+    /* Enable JEDEC UFSHCI 4.0 hardware Auto-Hibernate Idle Timer (15 ms = TS=3, AH8ITV=15)
+     * when supported (CAP.AUTOH8 bit 23) and left disabled by storufs.sys (AHIT == 0). */
+    if (Sm.Ddr.UfsAutoHibern8) {
+        PHYSICAL_ADDRESS upa;
+        upa.QuadPart = 0x01D84000ULL;
+        PUCHAR ufs = (PUCHAR)MmMapIoSpaceEx(upa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+        if (ufs) {
+            ULONG cap = READ_REGISTER_ULONG((PULONG)(ufs + 0x00u));
+            ULONG hce = READ_REGISTER_ULONG((PULONG)(ufs + 0x34u));
+            ULONG hcs = READ_REGISTER_ULONG((PULONG)(ufs + 0x30u));
+            ULONG ahit = READ_REGISTER_ULONG((PULONG)(ufs + 0x18u));
+            if ((cap & (1u << 23)) && (hce & 1u) && (hcs & 1u) && ahit == 0u) {
+                WRITE_REGISTER_ULONG((PULONG)(ufs + 0x18u), 0x00000C0Fu);
+                KeMemoryBarrier();
+                Sm.Ddr.UfsAhitApplied = READ_REGISTER_ULONG((PULONG)(ufs + 0x18u));
+            } else {
+                Sm.Ddr.UfsAhitApplied = ahit;
+            }
+            MmUnmapIoSpace(ufs, PAGE_SIZE);
+        }
+    }
     pa.QuadPart = DDR_RPMH_STATS_PHYS;
     Sm.Ddr.RpmhStats = (PUCHAR)MmMapIoSpaceEx(pa, DDR_RPMH_STATS_SIZE, PAGE_READONLY | PAGE_NOCACHE);
     if (!Sm.Ddr.CmdDb || !Sm.Ddr.Rsc) {
@@ -730,6 +760,7 @@ VOID SmDdrInitialize(VOID) {
     if (smode > 5u)
         smode = 0u;
     InterlockedExchange(&Sm.Ddr.SleepMode, (LONG)smode);
+    Sm.Ddr.UfsAutoHibern8 = SmReadUlongParam(L"EnableUfsAutoHibern8", 1u) ? 1u : 0u;
     Sm.Ddr.CurrentTier = 0u;
     Sm.Ddr.TargetTier = 0u;
     Sm.Ddr.UpStreak = 0u;
