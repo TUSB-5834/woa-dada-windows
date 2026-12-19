@@ -130,10 +130,9 @@ static BOOLEAN IsQuaternionKind(ULONG kind) {
 }
 
 static BOOLEAN IsSensorPolling(const HUB_SENSOR *s, ULONG kind) {
-    UNREFERENCED_PARAMETER(kind);
     if (!DadaTransportIsDisplayOn()) return FALSE;
     return (s->Feature.Power == 2 || s->Feature.Power == 3) &&
-           (s->Report.State != 2 || (s->Feature.Reporting != 1 && s->Feature.Reporting != 4));
+           (kind <= DadaRotation || (s->Feature.Reporting != 1 && s->Feature.Reporting != 4));
 }
 
 static NTSTATUS CopyOut(WDFREQUEST request, const VOID *data, size_t size) {

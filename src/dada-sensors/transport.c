@@ -166,7 +166,10 @@ static NTSTATUS DisplayPowerCallback(LPCGUID setting_guid, PVOID value, ULONG va
     if (setting_guid && value && value_len >= sizeof(ULONG) &&
         RtlCompareMemory(setting_guid, &kConsoleDisplayStateGuid, sizeof(GUID)) == sizeof(GUID)) {
         ULONG state = *(const ULONG *)value;
-        InterlockedExchange(&gBus.DisplayPowerOn, state != 0u ? 1 : 0);
+        LONG next = state != 0u ? 1 : 0;
+        if (InterlockedExchange(&gBus.DisplayPowerOn, next) != next && gBus.Running) {
+            KeSetEvent(&gBus.WakeEvent, IO_NO_INCREMENT, FALSE);
+        }
     }
     return STATUS_SUCCESS;
 }
@@ -1470,9 +1473,7 @@ static VOID WorkerThread(PVOID context) {
             if (SeeSensorActive(i, now)) { any_active = TRUE; break; }
         }
         LARGE_INTEGER wait;
-        BOOLEAN disp_on = InterlockedCompareExchange(&gBus.DisplayPowerOn, 0, 0) != 0;
-        wait.QuadPart = (audio_active || DadaPmicGlinkIsActive(now)) ? -10000LL
-                      : (any_active ? -50000LL : (disp_on ? -500000LL : -2500000LL)); /* 1 ms audio/pmic, 5 ms sensor, 50 ms idle on, 250 ms screen-off */
+        wait.QuadPart = (audio_active || DadaPmicGlinkIsActive(now)) ? -10000LL : (any_active ? -50000LL : -500000LL); /* 1 ms audio/pmic, 5 ms sensor, 50 ms idle */
         KeWaitForSingleObject(&gBus.WakeEvent, Executive, KernelMode, FALSE, &wait);
     }
     if (audio_boosted) {
