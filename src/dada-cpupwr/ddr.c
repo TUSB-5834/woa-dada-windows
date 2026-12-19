@@ -372,13 +372,26 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
 
     if (target_level >= 1u) {
         ULONG ns = 0u, nw = 0u, wresp = 0u;
-        BOOLEAN do_xo    = (target_level >= 2u);
-        BOOLEAN do_5bcm  = (target_level >= 3u);
-        ULONG cx_mx_lvl  = (target_level >= 4u) ? 0u : 1u;
+        BOOLEAN do_xo     = (target_level >= 2u);
+        BOOLEAN do_5bcm   = (target_level >= 3u);
+        ULONG cx_mx_lvl   = (target_level >= 4u) ? 0u : 1u;
+        BOOLEAN do_allbcm = (target_level >= 5u);
         static const ULONG kCoreIdx[3]  = {0u, 1u, 5u}; /* SH1, SN0, CN0 */
         static const ULONG kCoreWake[3] = {0x60000001u, 0x60004001u, 0x60000001u};
+        static const ULONG kUefiBcms[6] = {2u, 3u, 4u, 6u, 7u, 8u}; /* SN2, SN4, MM0, CN1, IP0, QUP1 */
 
-        /* Sleep order (TCS 3, all NOACK): MC0 -> SH0(commit=0) -> [SH1/SN0/CN0] -> cx -> mx -> [xo LAST] */
+        /* Sleep order (TCS 3, all NOACK, <=14 cmds):
+         * [UEFI BCMs] -> MC0 -> SH0(commit=0) -> [SH1/SN0/CN0] -> cx -> mx -> [xo LAST] */
+        if (do_allbcm) {
+            for (ULONG i = 0; i < 6u; i++) {
+                ULONG idx = kUefiBcms[i];
+                if (Sm.Ddr.BcmAddr[idx] && (Sm.Ddr.BcmOrig[idx] & (1u << 29))) {
+                    Sm.Ddr.Plan[0].Addr[ns] = Sm.Ddr.BcmAddr[idx];
+                    Sm.Ddr.Plan[0].Data[ns] = DDR_BCM_TCS_UNVOTE;
+                    ns++;
+                }
+            }
+        }
         if (Sm.Ddr.Mc0Addr) {
             Sm.Ddr.Plan[0].Addr[ns] = Sm.Ddr.Mc0Addr;
             Sm.Ddr.Plan[0].Data[ns] = DDR_BCM_TCS_UNVOTE;
@@ -451,6 +464,17 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
                 if (Sm.Ddr.BcmAddr[idx]) {
                     Sm.Ddr.Plan[2].Addr[nw] = Sm.Ddr.BcmAddr[idx];
                     Sm.Ddr.Plan[2].Data[nw] = kCoreWake[i];
+                    wresp |= (1u << nw);
+                    nw++;
+                }
+            }
+        }
+        if (do_allbcm) {
+            for (ULONG i = 6u; i-- > 0u;) {
+                ULONG idx = kUefiBcms[i];
+                if (Sm.Ddr.BcmAddr[idx] && (Sm.Ddr.BcmOrig[idx] & (1u << 29))) {
+                    Sm.Ddr.Plan[2].Addr[nw] = Sm.Ddr.BcmAddr[idx];
+                    Sm.Ddr.Plan[2].Data[nw] = Sm.Ddr.BcmOrig[idx] | DDR_BCM_TCS_UNVOTE;
                     wresp |= (1u << nw);
                     nw++;
                 }
@@ -684,7 +708,7 @@ VOID SmDdrInitialize(VOID) {
     InterlockedExchange(&Sm.Ddr.Mode, (LONG)mode);
     Sm.Ddr.AcvRelease = SmReadUlongParam(L"EnableIdleAcvRelease", 1u) ? 1u : 0u;
     ULONG smode = SmReadUlongParam(L"EnableRpmhSleep", 0u);
-    if (smode > 4u)
+    if (smode > 5u)
         smode = 0u;
     InterlockedExchange(&Sm.Ddr.SleepMode, (LONG)smode);
     Sm.Ddr.CurrentTier = 0u;
@@ -706,7 +730,7 @@ VOID SmDdrSetMode(ULONG mode) {
 }
 
 VOID SmDdrSetSleepMode(ULONG mode) {
-    if (mode > 4u)
+    if (mode > 5u)
         mode = 0u;
     InterlockedExchange(&Sm.Ddr.SleepMode, (LONG)mode);
     InterlockedExchange(&Sm.Ddr.ForceRefresh, 1);
