@@ -313,8 +313,8 @@ static BOOLEAN DdrProgramCtrlTcsLocked(PUCHAR rsc, ULONG rsc_major, ULONG tcs,
         ok = ok && DdrRscWriteSync(rsc, c + 8u, datas[i]);
         mask |= (1u << i);
     }
-    if (ok && wait_for_compl)
-        ok = DdrRscWriteSync(rsc, b + layout->Wait, mask);
+    /* Upstream Linux rpmh-rsc.c __tcs_buffer_write() NEVER sets RSC_DRV_CMD_WAIT_FOR_CMPL
+     * on Sleep/Wake TCS; CMD_MSGID_RESP_REQ (bit 8 in MsgId) governs wake ACK waiting. */
     if (ok)
         ok = DdrRscWriteSync(rsc, b + layout->Enable, mask);
     if (!ok)
@@ -375,27 +375,37 @@ static VOID DdrApplySleepStateLocked(ULONG target_level) {
     }
 
     /* Pure hardware SLEEP_TCS (TCS 3/4) + WAKE_TCS (TCS 5/6) triggered atomically by APPS RSC
-     * on 0x0200C354 (apps-pc) entry/exit:
-     *   Mode 1: BCMs only (MC0/SH0/SH1/SN0/SN2/SN4/MM0/CN0/CN1/IP0/QUP1)
-     *   Mode 2: Mode 1 + ARC rails mmcx/mxc/cx/mx -> 0 (CXPC, keeping xo.lvl ON)
-     *   Mode 3: Mode 2 + xo.lvl -> 0 (full CXPC + XO Shutdown / AOSD) */
+     * on 0x0200C354 (apps-pc) entry/exit (Wait=0, matching upstream rpmh-rsc.c):
+     *   Mode 1: 1-command MM0 proof (verifies TCS 3 / TCS 5 wake sequencer safely)
+     *   Mode 2: Non-DDR BCMs + ARC rails mmcx/mxc/cx/mx -> 0 (CXPC, keeping MC0/SH0 & xo.lvl ON)
+     *   Mode 3: Mode 2 + MC0/SH0 unvote + xo.lvl -> 0 (full CXPC + XO Shutdown / AOSD) */
     ULONG slp_bcm_a[16], slp_bcm_d[16], wak_bcm_a[16], wak_bcm_d[16], nb = 0u;
-    if (Sm.Ddr.Mc0Addr) {
-        slp_bcm_a[nb] = Sm.Ddr.Mc0Addr; slp_bcm_d[nb] = DDR_BCM_TCS_UNVOTE;
-        wak_bcm_a[nb] = Sm.Ddr.Mc0Addr; wak_bcm_d[nb] = DDR_BCM_TCS_CMD(DDR_FLOOR_VOTE, DDR_FLOOR_VOTE);
-        nb++;
-    }
-    if (Sm.Ddr.Sh0Addr) {
-        slp_bcm_a[nb] = Sm.Ddr.Sh0Addr; slp_bcm_d[nb] = DDR_BCM_TCS_UNVOTE;
-        wak_bcm_a[nb] = Sm.Ddr.Sh0Addr; wak_bcm_d[nb] = DDR_BCM_TCS_CMD(DDR_FLOOR_VOTE, DDR_FLOOR_VOTE);
-        nb++;
-    }
-    for (ULONG i = 0; i < 9u && nb < 16u; i++) {
-        if (!Sm.Ddr.BcmAddr[i] || !(Sm.Ddr.BcmOrig[i] & (1u << 29)))
-            continue;
-        slp_bcm_a[nb] = Sm.Ddr.BcmAddr[i]; slp_bcm_d[nb] = DDR_BCM_TCS_UNVOTE;
-        wak_bcm_a[nb] = Sm.Ddr.BcmAddr[i]; wak_bcm_d[nb] = Sm.Ddr.BcmOrig[i] | DDR_BCM_TCS_UNVOTE;
-        nb++;
+    if (target_level == 1u) {
+        if (Sm.Ddr.BcmAddr[4] && (Sm.Ddr.BcmOrig[4] & (1u << 29))) {
+            slp_bcm_a[nb] = Sm.Ddr.BcmAddr[4]; slp_bcm_d[nb] = DDR_BCM_TCS_UNVOTE;
+            wak_bcm_a[nb] = Sm.Ddr.BcmAddr[4]; wak_bcm_d[nb] = Sm.Ddr.BcmOrig[4] | DDR_BCM_TCS_UNVOTE;
+            nb++;
+        }
+    } else {
+        if (target_level >= 3u) {
+            if (Sm.Ddr.Mc0Addr) {
+                slp_bcm_a[nb] = Sm.Ddr.Mc0Addr; slp_bcm_d[nb] = DDR_BCM_TCS_UNVOTE;
+                wak_bcm_a[nb] = Sm.Ddr.Mc0Addr; wak_bcm_d[nb] = DDR_BCM_TCS_CMD(DDR_FLOOR_VOTE, DDR_FLOOR_VOTE);
+                nb++;
+            }
+            if (Sm.Ddr.Sh0Addr) {
+                slp_bcm_a[nb] = Sm.Ddr.Sh0Addr; slp_bcm_d[nb] = DDR_BCM_TCS_UNVOTE;
+                wak_bcm_a[nb] = Sm.Ddr.Sh0Addr; wak_bcm_d[nb] = DDR_BCM_TCS_CMD(DDR_FLOOR_VOTE, DDR_FLOOR_VOTE);
+                nb++;
+            }
+        }
+        for (ULONG i = 0; i < 9u && nb < 16u; i++) {
+            if (!Sm.Ddr.BcmAddr[i] || !(Sm.Ddr.BcmOrig[i] & (1u << 29)))
+                continue;
+            slp_bcm_a[nb] = Sm.Ddr.BcmAddr[i]; slp_bcm_d[nb] = DDR_BCM_TCS_UNVOTE;
+            wak_bcm_a[nb] = Sm.Ddr.BcmAddr[i]; wak_bcm_d[nb] = Sm.Ddr.BcmOrig[i] | DDR_BCM_TCS_UNVOTE;
+            nb++;
+        }
     }
 
     BOOLEAN ok = TRUE;
