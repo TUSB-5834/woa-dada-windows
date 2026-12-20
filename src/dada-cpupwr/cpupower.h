@@ -71,6 +71,8 @@ typedef struct {
     ULONG ArcOrig[5];
     ULONG BcmAddr[9];           /* 0=SH1,1=SN0,2=SN2,3=SN4,4=MM0,5=CN0,6=CN1,7=IP0,8=QUP1 */
     ULONG BcmOrig[9];
+    ULONG Mc4Addr, Sh5Addr;     /* Android sleep-set BCMs: MC4 (0x5005c), SH5 (0x50060) */
+    ULONG VrmAddr[5];           /* 0=clka8, 1=ldof1, 2=ldog3, 3=ldoj1, 4=ldoi3 */
     SM_TCS_PLAN Plan[4];        /* 0=TCS3(SLP0), 1=TCS4(SLP1), 2=TCS5(WAK0), 3=TCS6(WAK1) */
     BOOLEAN SleepBaselineReady;
     ULONG UfsAutoHibern8;

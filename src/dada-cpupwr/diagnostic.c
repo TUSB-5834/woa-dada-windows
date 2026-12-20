@@ -318,7 +318,7 @@ NTSTATUS SmControl(PDEVICE_OBJECT device, PIRP irp) {
             status = STATUS_BUFFER_TOO_SMALL;
         else {
             ULONG req = *(const ULONG *)irp->AssociatedIrp.SystemBuffer;
-            if (req > 5u) {
+            if (req > 7u) {
                 status = STATUS_INVALID_PARAMETER;
             } else {
                 SmDdrSetSleepMode(req);
