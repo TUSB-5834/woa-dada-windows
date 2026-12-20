@@ -538,7 +538,8 @@ typedef struct _WCN_DEVICE {
     BOOLEAN         EnablePcieAspmL1;
     BOOLEAN         EnablePcieL1ss;
     BOOLEAN         EnableMhiLpm;
-    BOOLEAN         EnableMhiM3;
+    ULONG           EnableMhiM3; /* 0=off, 1=M3 only, 2=M3+D3hot */
+    BOOLEAN         InD3Hot;
     ULONG           PciePmCap;
     volatile LONG   PendingLpmReconfig;
     volatile LONG   DisplayOn;

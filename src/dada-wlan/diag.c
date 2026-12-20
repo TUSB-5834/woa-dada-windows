@@ -25,7 +25,7 @@ static VOID DadaWlanReadFactoryMac(WDFDRIVER driver, PWCN_DEVICE d)
     d->EnablePcieAspmL1 = FALSE;
     d->EnablePcieL1ss = FALSE;
     d->EnableMhiLpm = FALSE;
-    d->EnableMhiM3 = FALSE;
+    d->EnableMhiM3 = 0u;
     RtlZeroMemory(d->DadaFactoryMac, sizeof(d->DadaFactoryMac));
     NTSTATUS status = WdfDriverOpenParametersRegistryKey(driver, KEY_READ,
                                                         WDF_NO_OBJECT_ATTRIBUTES, &key);
@@ -39,7 +39,7 @@ static VOID DadaWlanReadFactoryMac(WDFDRIVER driver, PWCN_DEVICE d)
         if (NT_SUCCESS(WdfRegistryQueryULong(key, &mhiLpmValue, &dword)))
             d->EnableMhiLpm = (dword != 0);
         if (NT_SUCCESS(WdfRegistryQueryULong(key, &mhiM3Value, &dword)))
-            d->EnableMhiM3 = (dword != 0);
+            d->EnableMhiM3 = (dword <= 2u) ? dword : 2u;
         status = WdfRegistryQueryValue(key, &value, sizeof(d->DadaFactoryMac),
                                       d->DadaFactoryMac, &bytes, &type);
         WdfRegistryClose(key);
@@ -150,12 +150,13 @@ VOID DadaWlanSnapshot(WDFQUEUE queue, WDFREQUEST request, size_t output, size_t 
         ULONG *flags = NULL;
         NTSTATUS status = WdfRequestRetrieveInputBuffer(request, sizeof(*flags), (PVOID *)&flags, NULL);
         if (NT_SUCCESS(status)) {
-            if (input != sizeof(*flags) || (*flags & ~7u)) {
+            if (input != sizeof(*flags) || (*flags & ~0xFu)) {
                 status = STATUS_INVALID_PARAMETER;
             } else {
                 BOOLEAN want_mhi = ((*flags & 1u) != 0);
                 BOOLEAN want_l1ss = ((*flags & 2u) != 0);
-                BOOLEAN want_m3 = ((*flags & 4u) != 0);
+                ULONG want_m3 = (*flags >> 2) & 3u;
+                if (want_m3 > 2u) want_m3 = 2u;
                 BOOLEAN reconfig = (want_l1ss != d->EnablePcieL1ss);
                 d->EnableMhiLpm = want_mhi;
                 d->EnablePcieL1ss = want_l1ss;

@@ -205,7 +205,10 @@ WcnMhiSuspendToM3 (
         Mhi->InM3 = TRUE;
         Mhi->DeviceState = MHI_STATE_M3;
         Mhi->M3Count++;
-        WcnPcieSetD3Hot (Dev, TRUE);
+        if (Dev->EnableMhiM3 >= 2u) {
+            WcnDbiWrite (Dev, DBI_MSI_INTR0_ENABLE, 0);
+            WcnPcieSetD3Hot (Dev, TRUE);
+        }
     } else {
         /* Rollback to M0 cleanly if firmware declined M3 */
         MhiWriteDoorbellRaw (Dev, Mhi->ChDb + 8 * MHI_DEV_WAKE_DB, 1);
@@ -225,7 +228,11 @@ WcnMhiResumeFromM3 (
     if (!Mhi->InM3) {
         return;
     }
-    WcnPcieSetD3Hot (Dev, FALSE);
+    if (Dev->InD3Hot) {
+        WcnPcieSetD3Hot (Dev, FALSE);
+        WcnDbiWrite (Dev, DBI_MSI_INTR0_STATUS, MAXULONG);
+        WcnDbiWrite (Dev, DBI_MSI_INTR0_ENABLE, MAXULONG);
+    }
     MhiWriteDoorbellRaw (Dev, Mhi->ChDb + 8 * MHI_DEV_WAKE_DB, 1);
     Mhi->WakeAsserted = TRUE;
     ULONG Ctrl = WcnBarRead (Dev, MHI_CTRL);
@@ -246,7 +253,11 @@ WcnMhiResumeFromM3 (
             Mhi->WakeTimeouts++;
             break;
         }
-        WcnSleep (5);
+        if (KeGetCurrentIrql () == PASSIVE_LEVEL) {
+            WcnSleep (5);
+        } else {
+            KeStallExecutionProcessor (1000);
+        }
     }
     Mhi->InM3 = FALSE;
     Mhi->LastActiveMs = WcnNowMs ();

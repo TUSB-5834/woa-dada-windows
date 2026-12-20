@@ -439,8 +439,15 @@ WcnPcieSetD3Hot (
     if (Next != Pmcsr) {
         WcnCfgWrite (Dev, Dev->PciePmCap + 0x04, Next);
         (VOID)WcnCfgRead (Dev, Dev->PciePmCap + 0x04);
+        Dev->InD3Hot = Enable;
         if (!Enable) {
-            WcnSleep (15);
+            if (KeGetCurrentIrql () == PASSIVE_LEVEL) {
+                WcnSleep (15);
+            } else {
+                for (ULONG ms = 0; ms < 15; ms++) {
+                    KeStallExecutionProcessor (1000);
+                }
+            }
         }
     }
 }
