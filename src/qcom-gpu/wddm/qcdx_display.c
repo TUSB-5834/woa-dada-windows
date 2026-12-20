@@ -863,25 +863,25 @@ static BOOLEAN QcdxDsiCtrlSkipWrite(ULONG off) {
             off == 0x1ECu) ? TRUE : FALSE;
 }
 
-/* Exact upstream dsi_7nm_phy_enable writable CMN config offsets (0x0AE95000). */
+/* Exact Xiaomi 15 Android msm_drm.ko dsi_phy_hw_v7_2_enable writable CMN offsets (0x0AE95000). */
 static const ULONG kDsiPhyExactOffs[] = {
     0x010u, 0x018u, 0x020u, 0x02Cu, 0x034u, 0x038u, 0x040u,
     0x0A0u, 0x0A4u, 0x0A8u, 0x0ACu, 0x0B0u,
     0x0B4u, 0x0B8u, 0x0BCu, 0x0C0u, 0x0C4u, 0x0C8u, 0x0CCu,
     0x0D0u, 0x0D4u, 0x0D8u, 0x0DCu, 0x0E0u, 0x0E4u, 0x0E8u,
     0x0ECu, 0x0F0u, 0x0F4u, 0x0F8u, 0x0FCu, 0x100u, 0x104u, 0x108u, 0x10Cu,
-    0x110u, 0x114u,
+    0x110u, 0x114u, 0x1B0u,
 };
 
-/* Exact upstream dsi_pll_7nm_vco_set_rate writable PLL config offsets (0x0AE95500). */
-static const ULONG kDsiPllExactOffs[] = {
-    0x004u, 0x010u, 0x018u, 0x020u, 0x024u, 0x030u, 0x044u,
-    0x068u, 0x078u, 0x090u, 0x094u, 0x0A8u, 0x0B8u, 0x0BCu, 0x0C8u,
-    0x0E0u, 0x0E4u, 0x0E8u, 0x0ECu,
-    0x120u, 0x124u, 0x128u, 0x12Cu, 0x130u, 0x134u, 0x150u,
-    0x158u, 0x160u, 0x168u, 0x170u, 0x178u, 0x190u, 0x194u, 0x19Cu,
-    0x240u, 0x248u, 0x250u, 0x258u, 0x260u,
-};
+/* Skip list inside Xiaomi 15 Android msm_drm.ko dsi_pll_3nm_configure range (0x000..0x260). */
+static BOOLEAN QcdxDsiPll3nmSkipWrite(ULONG off) {
+    return (off == 0x028u ||
+            (off >= 0x0CCu && off <= 0x0D8u) ||
+            (off >= 0x0F0u && off <= 0x0FCu) ||
+            (off >= 0x1B0u && off <= 0x1CCu) ||
+            off == 0x1ECu ||
+            (off >= 0x218u && off <= 0x220u)) ? TRUE : FALSE;
+}
 
 static BOOLEAN QcdxDispWaitBranchOn(PUCHAR base, ULONG offset) {
     for (ULONG i = 0; i < 1000u; i++) {
@@ -1091,11 +1091,17 @@ static VOID QcdxPanelGateMdssLocked(QCDX_ADAPTER *a, ULONG level) {
                 }
             }
             if (canCollapseGdsc) {
-                /* Release REFGEN vote and power down PHY blocks before GDSC collapse (dsi_7nm_phy_disable). */
-                WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x1ACu), 0u);
+                /* Exact Android msm_drm.ko dsi_phy_hw_v7_2_disable sequence before GDSC collapse. */
+                WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x214u), 0u); /* LN0 LPRX_CTRL = 0 */
+                WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x1ACu), 0u); /* DIGTOP_SPARE10 = 0 */
                 KeMemoryBarrier();
-                KeStallExecutionProcessor(50);
-                WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x024u), 0u);
+                KeStallExecutionProcessor(10);
+                ULONG c0 = QcdxReadDispReg(a->PanelDsi0Phy, 0x024u);
+                if (c0 != MAXULONG) {
+                    WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x024u), c0 & ~0x9Fu);
+                }
+                WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x0A0u), 0u); /* CMN_LANE_CTRL0 = 0 */
+                WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x024u), 0u); /* CMN_CTRL_0 = 0 */
                 KeMemoryBarrier();
                 KeStallExecutionProcessor(10);
             }
@@ -1295,24 +1301,33 @@ static VOID QcdxPanelUngateMdssLocked(QCDX_ADAPTER *a) {
                     }
                 }
 
-                /* 5. Enable PLL bias (SYSTEM_MUXES) BEFORE writing exact upstream DSI0_PLL config */
+                /* 5. Enable PLL bias (SYSTEM_MUXES) BEFORE writing full Android 3nm PLL config (0x000..0x260) */
                 WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x528u),
                                      (snap->Pll[0x028u / 4u] != MAXULONG && snap->Pll[0x028u / 4u] != 0u)
                                          ? snap->Pll[0x028u / 4u] : 0xC0u);
                 KeMemoryBarrier();
                 KeStallExecutionProcessor(1);
 
-                for (ULONG i = 0; i < RTL_NUMBER_OF(kDsiPllExactOffs); i++) {
-                    ULONG off = kDsiPllExactOffs[i];
+                for (ULONG off = 0u; off <= 0x260u; off += 4u) {
+                    if (QcdxDsiPll3nmSkipWrite(off)) continue;
                     ULONG val = snap->Pll[off / 4u];
                     if (val != MAXULONG) {
                         WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x500u + off), val);
                     }
                 }
                 KeMemoryBarrier();
-                KeStallExecutionProcessor(1);
 
-                /* 6. Enable PLL core and wait for PLL_LOCK */
+                /* 6. Exact Android msm_drm.ko dsi_pll_3nm_trigger_resets_pre_enable! */
+                WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x128u), 1u);
+                KeMemoryBarrier();
+                WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x128u), 0u);
+                KeMemoryBarrier();
+                WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x028u), 0x80u); /* CMN_CTRL_1 reset pulse */
+                KeMemoryBarrier();
+                WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x028u), 0u);
+                KeMemoryBarrier();
+
+                /* 7. Exact Android msm_drm.ko dsi_pll_3nm_toggle(enable=true) */
                 WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x03Cu), 1u);
                 KeMemoryBarrier();
                 BOOLEAN dsiLocked = FALSE;
@@ -1325,10 +1340,6 @@ static VOID QcdxPanelUngateMdssLocked(QCDX_ADAPTER *a) {
                     KeStallExecutionProcessor(10);
                 }
                 if (dsiLocked) {
-                    WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x128u), 1u);
-                    KeMemoryBarrier();
-                    WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x128u), 0u);
-                    KeMemoryBarrier();
                     WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x030u),
                                          (snap->Phy[0x030u / 4u] != MAXULONG) ? snap->Phy[0x030u / 4u] : 0x04u);
                     ULONG clkCfg1 = (snap->Phy[0x014u / 4u] != MAXULONG) ? snap->Phy[0x014u / 4u] : a->MdssSavedDsiPhyClkCfg1;
