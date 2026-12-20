@@ -976,7 +976,7 @@ static VOID QcdxPanelGateMdssLocked(QCDX_ADAPTER *a, ULONG level) {
                     snap->Pll[i] = QcdxReadDispReg(a->PanelDsi0Phy, 0x500u + i * 4u);
                 }
                 snap->Valid = (snap->Ctrl[0] == 0x20090000u) ? TRUE : FALSE;
-                if (snap->Valid && QcdxDpuSaveSnapshot(a)) {
+                if (snap->Valid && QcdxDpuSaveSnapshot(a) && level >= 5u) {
                     canCollapseGdsc = TRUE;
                 }
             }
