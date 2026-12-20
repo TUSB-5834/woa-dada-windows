@@ -686,7 +686,9 @@ NTSTATUS QcdxDisplayStart(QCDX_ADAPTER *a, PHYSICAL_ADDRESS fallbackFb, ULONG fa
     a->MdssPll0Parked = FALSE;
     a->MdssDsiClkGated = FALSE;
     a->MdssDsiPllParked = FALSE;
+    a->MdssGdscCollapsed = FALSE;
     a->MdssMiscCmdEnabled = FALSE;
+    a->MdssDsiSnap = NULL;
     a->MdssGateCount = 0u;
     a->MdssUngateCount = 0u;
     a->MdssLastGateLevel = 0u;
@@ -845,6 +847,28 @@ static const ULONG kMdssDispCcLeafOffs[] = {
     0x0B4u, /* disp_cc_osc_clk */
 };
 
+typedef struct {
+    BOOLEAN Valid;
+    ULONG Ctrl[0x400u / 4u];  /* DSI0_CTRL 0x0AE94000..0x0AE943FC */
+    ULONG Phy[0x200u / 4u];   /* DSI0_PHY  0x0AE95000..0x0AE951FC */
+    ULONG Lane[5][7];         /* DSI0_LANE 0x0AE95200..0x0AE95418 (5 lanes x 7 regs, stride 0x80) */
+    ULONG Pll[0x400u / 4u];   /* DSI0_PLL  0x0AE95500..0x0AE958FC */
+} QCDX_MDSS_DSI_SNAP;
+
+static BOOLEAN QcdxDsiCtrlSkipWrite(ULONG off) {
+    return (off == 0x000u || off == 0x004u || off == 0x008u ||
+            off == 0x06Cu || off == 0x070u || off == 0x074u || off == 0x078u ||
+            off == 0x08Cu || off == 0x090u || off == 0x110u || off == 0x114u ||
+            off == 0x118u || off == 0x11Cu || off == 0x17Cu || off == 0x1D4u ||
+            off == 0x1ECu) ? TRUE : FALSE;
+}
+
+static BOOLEAN QcdxDsiPhySkipWrite(ULONG off) {
+    return (off < 0x010u || off == 0x014u || off == 0x01Cu || off == 0x024u ||
+            off == 0x030u || off == 0x03Cu || off == 0x128u ||
+            (off >= 0x140u && off <= 0x14Cu) || off == 0x1ACu) ? TRUE : FALSE;
+}
+
 static BOOLEAN QcdxDispWaitBranchOn(PUCHAR base, ULONG offset) {
     for (ULONG i = 0; i < 1000u; i++) {
         ULONG v = QcdxReadDispReg(base, offset);
@@ -904,12 +928,60 @@ static VOID QcdxPanelGateMdssLocked(QCDX_ADAPTER *a, ULONG level) {
     a->MdssPll0Parked = FALSE;
     a->MdssDsiClkGated = FALSE;
     a->MdssDsiPllParked = FALSE;
+    a->MdssGdscCollapsed = FALSE;
     a->MdssSavedMdpCfgRcgr = 0u;
     a->MdssSavedDsiClkCtrl = 0u;
     a->MdssSavedDsiPhyClkCfg1 = 0u;
     a->MdssSavedDsiPhyCtrl3 = 0u;
     a->MdssSavedDsiPllSysMux = 0u;
     a->MdssLastGateLevel = level;
+
+    /*
+     * Level 4: snapshot DSI0_CTRL + DSI0_PHY/LANE/PLL + MDSS_TOP + DPU12 BEFORE
+     * gating any clock so we can safely collapse DISP_CC_MDSS_CORE_GDSCR (0x0AF09000)
+     * and cold-restore the entire display pipeline on wake.
+     */
+    BOOLEAN canCollapseGdsc = FALSE;
+    if (level >= 4u) {
+        if (!a->PanelDsi0) {
+            PHYSICAL_ADDRESS dsiPa;
+            dsiPa.QuadPart = 0x0AE94000ULL;
+            a->PanelDsi0 = MmMapIoSpaceEx(dsiPa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+        }
+        if (!a->PanelDsi0Phy) {
+            PHYSICAL_ADDRESS phyPa;
+            phyPa.QuadPart = 0x0AE95000ULL;
+            a->PanelDsi0Phy = MmMapIoSpaceEx(phyPa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+        }
+        if (a->PanelDsi0 && a->PanelDsi0Phy) {
+            QCDX_MDSS_DSI_SNAP *snap = (QCDX_MDSS_DSI_SNAP *)a->MdssDsiSnap;
+            if (!snap) {
+                snap = (QCDX_MDSS_DSI_SNAP *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*snap), QCDX_TAG);
+                a->MdssDsiSnap = snap;
+            }
+            if (snap) {
+                RtlZeroMemory(snap, sizeof(*snap));
+                for (ULONG i = 0; i < RTL_NUMBER_OF(snap->Ctrl); i++) {
+                    snap->Ctrl[i] = QcdxReadDispReg(a->PanelDsi0, i * 4u);
+                }
+                for (ULONG i = 0; i < RTL_NUMBER_OF(snap->Phy); i++) {
+                    snap->Phy[i] = QcdxReadDispReg(a->PanelDsi0Phy, i * 4u);
+                }
+                for (ULONG ln = 0; ln < 5u; ln++) {
+                    for (ULONG r = 0; r < 7u; r++) {
+                        snap->Lane[ln][r] = QcdxReadDispReg(a->PanelDsi0Phy, 0x200u + ln * 0x80u + r * 4u);
+                    }
+                }
+                for (ULONG i = 0; i < RTL_NUMBER_OF(snap->Pll); i++) {
+                    snap->Pll[i] = QcdxReadDispReg(a->PanelDsi0Phy, 0x500u + i * 4u);
+                }
+                snap->Valid = (snap->Ctrl[0] == 0x20090000u) ? TRUE : FALSE;
+                if (snap->Valid && QcdxDpuSaveSnapshot(a)) {
+                    canCollapseGdsc = TRUE;
+                }
+            }
+        }
+    }
 
     /* Level 2: clear DSI0_CLK_CTRL force-on bits (stop HS clock lane) BEFORE gating DSI clocks. */
     if (level >= 2u) {
@@ -1004,6 +1076,15 @@ static VOID QcdxPanelGateMdssLocked(QCDX_ADAPTER *a, ULONG level) {
                     a->MdssDsiPllParked = TRUE;
                 }
             }
+            if (canCollapseGdsc) {
+                /* Release REFGEN vote and power down PHY blocks before GDSC collapse (dsi_7nm_phy_disable). */
+                WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x1ACu), 0u);
+                KeMemoryBarrier();
+                KeStallExecutionProcessor(50);
+                WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x024u), 0u);
+                KeMemoryBarrier();
+                KeStallExecutionProcessor(10);
+            }
         }
     }
 
@@ -1032,9 +1113,29 @@ static VOID QcdxPanelGateMdssLocked(QCDX_ADAPTER *a, ULONG level) {
         KeMemoryBarrier();
     }
 
+    /* Level 4: collapse DISP_CC_MDSS_CORE_GDSCR (0x0AF09000) after all MDSS clocks are gated. */
+    BOOLEAN gdscOffOk = FALSE;
+    if (canCollapseGdsc && a->PanelClocks) {
+        ULONG gdscr = QcdxReadDispReg(a->PanelClocks, 0x1000u);
+        if (gdscr != MAXULONG) {
+            WRITE_REGISTER_ULONG((PULONG)(a->PanelClocks + 0x1000u), gdscr | 1u); /* SW_COLLAPSE = 1 */
+            KeMemoryBarrier();
+            for (ULONG i = 0; i < 1000u; i++) {
+                ULONG cfg = QcdxReadDispReg(a->PanelClocks, 0x1004u);
+                if (cfg != MAXULONG && !(cfg & (1u << 16))) {
+                    gdscOffOk = TRUE;
+                    break;
+                }
+                KeStallExecutionProcessor(10);
+            }
+            a->MdssGdscCollapsed = TRUE;
+        }
+    }
+
     a->MdssGateCount++;
     QcdxTraceRecord(a, 0xFDu,
                     ((level & 0xFu) << 24) |
+                    (gdscOffOk ? (1u << 23) : 0u) |
                     (a->MdssDsiPllParked ? (1u << 22) : 0u) |
                     (a->MdssDsiClkGated ? (1u << 21) : 0u) |
                     (a->MdssPll0Parked ? (1u << 20) : 0u) |
@@ -1049,6 +1150,24 @@ static VOID QcdxPanelUngateMdssLocked(QCDX_ADAPTER *a) {
     if (!a || InterlockedCompareExchange(&a->MdssClocksGated, 0, 0) == 0) return;
 
     ULONG failMask = 0u;
+    BOOLEAN wasGdscCollapsed = a->MdssGdscCollapsed;
+    if (wasGdscCollapsed && a->PanelClocks) {
+        ULONG gdscr = QcdxReadDispReg(a->PanelClocks, 0x1000u);
+        if (gdscr != MAXULONG) {
+            WRITE_REGISTER_ULONG((PULONG)(a->PanelClocks + 0x1000u), gdscr & ~1u); /* SW_COLLAPSE = 0 */
+            KeMemoryBarrier();
+            BOOLEAN gdscOn = FALSE;
+            for (ULONG i = 0; i < 1000u; i++) {
+                ULONG cfg = QcdxReadDispReg(a->PanelClocks, 0x1004u);
+                if (cfg != MAXULONG && (cfg & (1u << 16))) {
+                    gdscOn = TRUE;
+                    break;
+                }
+                KeStallExecutionProcessor(10);
+            }
+            if (!gdscOn) failMask |= (1u << 23);
+        }
+    }
     if (a->PanelGcc) {
         if (a->MdssGatedGccMask & 1u) {
             ULONG gccAhb = QcdxReadDispReg(a->PanelGcc, 0x4u);
@@ -1109,7 +1228,94 @@ static VOID QcdxPanelUngateMdssLocked(QCDX_ADAPTER *a) {
             a->MdssPll0Parked = FALSE;
         }
 
-        if (a->MdssDsiPllParked && a->PanelDsi0Phy) {
+        if (wasGdscCollapsed && a->PanelDsi0Phy && a->MdssDsiSnap) {
+            const QCDX_MDSS_DSI_SNAP *snap = (const QCDX_MDSS_DSI_SNAP *)a->MdssDsiSnap;
+            if (snap->Valid) {
+                /* 1. Request REFGEN READY (dsi_7nm_phy_enable V7.2 / SM8750 3nm PHY) */
+                WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x1ACu), 1u);
+                KeMemoryBarrier();
+                KeStallExecutionProcessor(500);
+                BOOLEAN refReady = FALSE;
+                for (ULONG i = 0; i < 400u; i++) {
+                    ULONG st = QcdxReadDispReg(a->PanelDsi0Phy, 0x140u);
+                    if (st != MAXULONG && (st & 1u)) {
+                        refReady = TRUE;
+                        break;
+                    }
+                    KeStallExecutionProcessor(5);
+                }
+                if (!refReady) failMask |= (1u << 24);
+
+                /* 2. De-assert DIGTOP & PLL power-down, hold PLL core reset & resync FIFO off */
+                WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x024u), 0x60u);
+                WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x03Cu), 0u);
+                WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x01Cu), 0u);
+                KeMemoryBarrier();
+
+                /* 3. Restore DSI0_PHY CMN configuration registers and power up all lanes */
+                for (ULONG i = 0; i < RTL_NUMBER_OF(snap->Phy); i++) {
+                    ULONG off = i * 4u;
+                    if (QcdxDsiPhySkipWrite(off)) continue;
+                    if (snap->Phy[i] != MAXULONG) {
+                        WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + off), snap->Phy[i]);
+                    }
+                }
+                WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x024u),
+                                     (snap->Phy[0x024u / 4u] != MAXULONG) ? snap->Phy[0x024u / 4u] : 0x7Fu);
+
+                /* 4. Restore DSI0_LANE (5 lanes x 7 regs) */
+                for (ULONG ln = 0; ln < 5u; ln++) {
+                    for (ULONG r = 0; r < 7u; r++) {
+                        if (snap->Lane[ln][r] != MAXULONG) {
+                            WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x200u + ln * 0x80u + r * 4u),
+                                                 snap->Lane[ln][r]);
+                        }
+                    }
+                }
+
+                /* 5. Restore DSI0_PLL registers (skip RO status 0x1A0..0x1FC & SYSTEM_MUXES 0x028) */
+                for (ULONG i = 0; i < RTL_NUMBER_OF(snap->Pll); i++) {
+                    ULONG off = i * 4u;
+                    if (off == 0x028u || (off >= 0x1A0u && off <= 0x1FCu)) continue;
+                    if (snap->Pll[i] != MAXULONG) {
+                        WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x500u + off), snap->Pll[i]);
+                    }
+                }
+                WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x528u),
+                                     (snap->Pll[0x028u / 4u] != MAXULONG && snap->Pll[0x028u / 4u] != 0u)
+                                         ? snap->Pll[0x028u / 4u] : 0xC0u);
+                KeMemoryBarrier();
+                KeStallExecutionProcessor(1);
+
+                /* 6. Enable PLL core and wait for PLL_LOCK */
+                WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x03Cu), 1u);
+                KeMemoryBarrier();
+                BOOLEAN dsiLocked = FALSE;
+                for (ULONG i = 0; i < 500u; i++) {
+                    ULONG st = QcdxReadDispReg(a->PanelDsi0Phy, 0x6B0u);
+                    if (st != MAXULONG && (st & 1u)) {
+                        dsiLocked = TRUE;
+                        break;
+                    }
+                    KeStallExecutionProcessor(10);
+                }
+                if (dsiLocked) {
+                    WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x128u), 1u);
+                    KeMemoryBarrier();
+                    WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x128u), 0u);
+                    KeMemoryBarrier();
+                    WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x030u),
+                                         (snap->Phy[0x030u / 4u] != MAXULONG) ? snap->Phy[0x030u / 4u] : 0x04u);
+                    ULONG clkCfg1 = (snap->Phy[0x014u / 4u] != MAXULONG) ? snap->Phy[0x014u / 4u] : a->MdssSavedDsiPhyClkCfg1;
+                    WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x014u), clkCfg1 | 0x30u);
+                    WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x01Cu), 1u);
+                    KeMemoryBarrier();
+                } else {
+                    failMask |= (1u << 22);
+                }
+            }
+            a->MdssDsiPllParked = FALSE;
+        } else if (a->MdssDsiPllParked && a->PanelDsi0Phy) {
             ULONG ctl0 = QcdxReadDispReg(a->PanelDsi0Phy, 0x024u);
             if (ctl0 != MAXULONG) {
                 WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x024u), ctl0 | 0x20u); /* PLL_SHUTDOWNB = 1 */
@@ -1157,7 +1363,41 @@ static VOID QcdxPanelUngateMdssLocked(QCDX_ADAPTER *a) {
         }
     }
 
-    if (a->MdssDsiClkGated && a->PanelDsi0) {
+    if (wasGdscCollapsed && a->PanelDsi0 && a->MdssDsiSnap) {
+        const QCDX_MDSS_DSI_SNAP *snap = (const QCDX_MDSS_DSI_SNAP *)a->MdssDsiSnap;
+        if (snap->Valid) {
+            /* Enable DSI clocks, pulse SOFT_RESET, restore config regs, then enable DSI_CTRL */
+            WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0 + 0x004u), 0u);
+            ULONG clkCtrl = (snap->Ctrl[0x11Cu / 4u] != MAXULONG) ? snap->Ctrl[0x11Cu / 4u] : a->MdssSavedDsiClkCtrl;
+            WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0 + 0x11Cu), clkCtrl);
+            KeMemoryBarrier();
+            KeStallExecutionProcessor(50);
+            WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0 + 0x118u), 1u);
+            KeMemoryBarrier();
+            KeStallExecutionProcessor(10);
+            WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0 + 0x118u), 0u);
+            KeMemoryBarrier();
+            for (ULONG i = 0; i < RTL_NUMBER_OF(snap->Ctrl); i++) {
+                ULONG off = i * 4u;
+                if (QcdxDsiCtrlSkipWrite(off)) continue;
+                if (snap->Ctrl[i] != MAXULONG) {
+                    WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0 + off), snap->Ctrl[i]);
+                }
+            }
+            if (snap->Ctrl[0x110u / 4u] != MAXULONG) {
+                WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0 + 0x110u), snap->Ctrl[0x110u / 4u] & 0xAAAAAAAAu);
+            }
+            WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0 + 0x11Cu), clkCtrl);
+            KeMemoryBarrier();
+            if (snap->Ctrl[0x004u / 4u] != MAXULONG) {
+                WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0 + 0x004u), snap->Ctrl[0x004u / 4u]);
+            }
+            KeMemoryBarrier();
+        }
+        a->MdssDsiClkGated = FALSE;
+        QcdxDpuRestoreSnapshot(a);
+        a->MdssGdscCollapsed = FALSE;
+    } else if (a->MdssDsiClkGated && a->PanelDsi0) {
         WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0 + 0x11Cu), a->MdssSavedDsiClkCtrl);
         KeMemoryBarrier();
         a->MdssDsiClkGated = FALSE;
@@ -1177,6 +1417,10 @@ static VOID QcdxPanelStop(QCDX_ADAPTER *a) {
     KeWaitForSingleObject(&a->DisplayPowerLock, Executive, KernelMode, FALSE, NULL);
     QcdxPanelUngateMdssLocked(a);
     a->PanelReady = FALSE;
+    if (a->MdssDsiSnap) {
+        ExFreePoolWithTag(a->MdssDsiSnap, QCDX_TAG);
+        a->MdssDsiSnap = NULL;
+    }
     if (a->PanelDsi0Phy) {
         MmUnmapIoSpace(a->PanelDsi0Phy, PAGE_SIZE);
         a->PanelDsi0Phy = NULL;

@@ -582,7 +582,9 @@ struct QCDX_ADAPTER {
     BOOLEAN MdssPll0Parked;
     BOOLEAN MdssDsiClkGated;
     BOOLEAN MdssDsiPllParked;
+    BOOLEAN MdssGdscCollapsed;
     BOOLEAN MdssMiscCmdEnabled;
+    PVOID MdssDsiSnap;
     ULONG MdssGateCount;
     ULONG MdssUngateCount;
     ULONG MdssLastGateLevel;
@@ -992,6 +994,8 @@ VOID QcdxDpuEnableVsync(QCDX_ADAPTER *adapter, BOOLEAN enabled);
 VOID QcdxDpuWork(QCDX_ADAPTER *adapter);
 VOID QcdxDpuPreparePanelOff(QCDX_ADAPTER *adapter);
 VOID QcdxDpuSuspendForClockGate(QCDX_ADAPTER *adapter);
+BOOLEAN QcdxDpuSaveSnapshot(QCDX_ADAPTER *adapter);
+VOID QcdxDpuRestoreSnapshot(QCDX_ADAPTER *adapter);
 VOID QcdxDpuNotifyPanelOn(QCDX_ADAPTER *adapter);
 VOID QcdxDpuSetPhysicalRate(QCDX_ADAPTER *adapter, ULONG hz);
 VOID QcdxDpuApplyColor(QCDX_ADAPTER *adapter, const DADA_COLOR_CONFIG *cfg);

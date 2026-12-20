@@ -239,6 +239,7 @@ typedef struct {
     volatile LONG ColorDirty;
     QCDX_DPU_COLOR *PendingColor;
     QCDX_DPU_COLOR *RetiredColor;
+    PVOID RegSnap;
     BOOLEAN Restored;
     BOOLEAN ActiveIsGop;
     BOOLEAN ActiveIsTiled;
@@ -3712,6 +3713,10 @@ NTSTATUS QcdxDpuStop(QCDX_ADAPTER *a) {
         ExFreePoolWithTag(d->RetiredColor, QCDX_TAG);
         d->RetiredColor = NULL;
     }
+    if (d->RegSnap) {
+        ExFreePoolWithTag(d->RegSnap, QCDX_TAG);
+        d->RegSnap = NULL;
+    }
     if (d->CursorRawBgra) {
         ExFreePoolWithTag(d->CursorRawBgra, QCDX_TAG);
         d->CursorRawBgra = NULL;
@@ -3783,6 +3788,188 @@ VOID QcdxDpuSuspendForClockGate(QCDX_ADAPTER *a) {
     LARGE_INTEGER delay;
     delay.QuadPart = -20000LL;
     KeDelayExecutionThread(KernelMode, FALSE, &delay);
+}
+
+/*
+ * Exact non-hole SM8750 MDSS_TOP + DPU 12.0 register snapshot for MDSS_CORE_GDSC
+ * collapse & cold restore (EnableMdssGating = 4). Every range strictly adheres to
+ * upstream Linux drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_12_0_sm8750.h.
+ */
+typedef struct {
+    ULONG Base;
+    ULONG Count;
+} QCDX_DPU_SNAP_RANGE;
+
+static const ULONG kMdssTopSnapOffs[] = {
+    0x010u, 0x054u, 0x058u, 0x068u, 0x084u, 0x144u, 0x150u, 0x154u
+};
+
+static const QCDX_DPU_SNAP_RANGE kDpuFixedRanges[] = {
+    { 0x00004u, (0x00494u - 0x00004u) / 4u }, /* MDP_TOP (len 0x494, skip RO 0x000) */
+    { 0x15000u, 0x00144u / 4u },              /* CTL_0 (len 0x1000, active regs 0x000..0x140) */
+    { 0x35000u, 0x002C4u / 4u },              /* INTF_1 (len 0x4BC, cmd/TE regs 0x000..0x2C0) */
+    { 0x44000u, 0x00280u / 4u },              /* LM_0 (len 0x400, 11 blend stages 0x000..0x27C) */
+    { 0x45000u, 0x00280u / 4u },              /* LM_1 (len 0x400, 11 blend stages 0x000..0x27C) */
+    { 0x4E000u, 0x0001Cu / 4u },              /* MERGE_3D_0 (len 0x1C) */
+    { 0x690E0u, 0x00020u / 4u },              /* PP_0 dither */
+    { 0x6A0E0u, 0x00020u / 4u },              /* PP_1 dither */
+    { 0x80000u, 0x00008u / 4u },              /* DCE_0 common (len 0x8) */
+    { 0x80100u, 0x0008Cu / 4u },              /* DCE_0 enc0 */
+    { 0x80200u, 0x0008Cu / 4u },              /* DCE_0 enc1 */
+    { 0x80F00u, 0x00010u / 4u },              /* DCE_0 ctl0 */
+    { 0x80F80u, 0x00010u / 4u },              /* DCE_0 ctl1 */
+};
+
+#define QCDX_DPU_SSPP_SNAP_WORDS (0x344u / 4u)
+#define QCDX_DPU_SNAP_MAX_PIPES  10u
+
+typedef struct {
+    BOOLEAN Valid;
+    ULONG MdssTop[RTL_NUMBER_OF(kMdssTopSnapOffs)];
+    ULONG PipeCount;
+    ULONG PipeBases[QCDX_DPU_SNAP_MAX_PIPES];
+    ULONG PipeRegs[QCDX_DPU_SNAP_MAX_PIPES][QCDX_DPU_SSPP_SNAP_WORDS];
+    ULONG FixedCount;
+    ULONG FixedRegs[1400];
+} QCDX_DPU_REG_SNAP;
+
+static BOOLEAN DpuSnapSkipWrite(ULONG addr) {
+    /* MDP_TOP IRQ status/clear registers */
+    if (addr == 0x00014u || addr == 0x00018u || addr == 0x0001Cu ||
+        addr == 0x00020u || addr == 0x00024u || addr == 0x00028u) {
+        return TRUE;
+    }
+    /* CTL_0 write-only flush/start triggers (written explicitly after full restore) */
+    if (addr == 0x15018u || addr == 0x1501Cu ||
+        addr == 0x15110u || addr == 0x15120u || addr == 0x15124u || addr == 0x15128u) {
+        return TRUE;
+    }
+    /* INTF_1 enable/TE-enable (restored last after timing/TE config) */
+    if (addr == 0x35000u || addr == 0x35280u) {
+        return TRUE;
+    }
+    return FALSE;
+}
+
+BOOLEAN QcdxDpuSaveSnapshot(QCDX_ADAPTER *a) {
+    if (!a) return FALSE;
+    QCDX_DPU *d = a->Dpu;
+    if (!d || !d->Enabled || !d->Mdss || !d->Registers) return FALSE;
+
+    QCDX_DPU_REG_SNAP *snap = (QCDX_DPU_REG_SNAP *)d->RegSnap;
+    if (!snap) {
+        snap = (QCDX_DPU_REG_SNAP *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*snap), QCDX_TAG);
+        if (!snap) return FALSE;
+        d->RegSnap = snap;
+    }
+    RtlZeroMemory(snap, sizeof(*snap));
+
+    for (ULONG i = 0; i < RTL_NUMBER_OF(kMdssTopSnapOffs); i++) {
+        snap->MdssTop[i] = READ_REGISTER_ULONG((PULONG)(d->Mdss + kMdssTopSnapOffs[i]));
+    }
+
+    ULONG pipeCount = min(d->PipeCount, QCDX_DPU_SNAP_MAX_PIPES);
+    snap->PipeCount = pipeCount;
+    for (ULONG p = 0; p < pipeCount; p++) {
+        ULONG base = d->Pipes[p].Base;
+        snap->PipeBases[p] = base;
+        for (ULONG w = 0; w < QCDX_DPU_SSPP_SNAP_WORDS; w++) {
+            snap->PipeRegs[p][w] = DpuRead(d, base + w * 4u);
+        }
+    }
+
+    ULONG idx = 0u;
+    for (ULONG r = 0; r < RTL_NUMBER_OF(kDpuFixedRanges); r++) {
+        ULONG base = kDpuFixedRanges[r].Base;
+        ULONG count = kDpuFixedRanges[r].Count;
+        if (idx + count > RTL_NUMBER_OF(snap->FixedRegs)) break;
+        for (ULONG w = 0; w < count; w++) {
+            snap->FixedRegs[idx++] = DpuRead(d, base + w * 4u);
+        }
+    }
+    snap->FixedCount = idx;
+    snap->Valid = TRUE;
+    return TRUE;
+}
+
+VOID QcdxDpuRestoreSnapshot(QCDX_ADAPTER *a) {
+    if (!a) return;
+    QCDX_DPU *d = a->Dpu;
+    if (!d || !d->Enabled || !d->Mdss || !d->Registers) return;
+    QCDX_DPU_REG_SNAP *snap = (QCDX_DPU_REG_SNAP *)d->RegSnap;
+    if (!snap || !snap->Valid) return;
+
+    /* 1. Restore MDSS_TOP (UBWC static/ctrl/prediction + interrupt/clock config) */
+    for (ULONG i = 0; i < RTL_NUMBER_OF(kMdssTopSnapOffs); i++) {
+        if (snap->MdssTop[i] != MAXULONG) {
+            WRITE_REGISTER_ULONG((PULONG)(d->Mdss + kMdssTopSnapOffs[i]), snap->MdssTop[i]);
+        }
+    }
+    KeMemoryBarrier();
+
+    /* 2. Restore fixed DPU blocks (skipping triggers & INTF_1 enable/TE-enable) */
+    ULONG intf0Val = 0u, intfTeEnVal = 0u;
+    BOOLEAN hasIntf0 = FALSE, hasIntfTeEn = FALSE;
+    ULONG idx = 0u;
+    for (ULONG r = 0; r < RTL_NUMBER_OF(kDpuFixedRanges); r++) {
+        ULONG base = kDpuFixedRanges[r].Base;
+        ULONG count = kDpuFixedRanges[r].Count;
+        if (idx + count > snap->FixedCount) break;
+        for (ULONG w = 0; w < count; w++) {
+            ULONG addr = base + w * 4u;
+            ULONG val = snap->FixedRegs[idx++];
+            if (addr == 0x35000u) { intf0Val = val; hasIntf0 = TRUE; continue; }
+            if (addr == 0x35280u) { intfTeEnVal = val; hasIntfTeEn = TRUE; continue; }
+            if (DpuSnapSkipWrite(addr)) continue;
+            if (val != MAXULONG) {
+                DpuWrite(d, addr, val);
+            }
+        }
+    }
+
+    /* 3. Restore active SSPP pipes */
+    for (ULONG p = 0; p < snap->PipeCount && p < QCDX_DPU_SNAP_MAX_PIPES; p++) {
+        ULONG base = snap->PipeBases[p];
+        for (ULONG w = 0; w < QCDX_DPU_SSPP_SNAP_WORDS; w++) {
+            ULONG val = snap->PipeRegs[p][w];
+            if (val != MAXULONG) {
+                DpuWrite(d, base + w * 4u, val);
+            }
+        }
+    }
+    KeMemoryBarrier();
+
+    /* 4. Re-enable INTF_1 TE / timing engine after all sub-blocks are programmed */
+    if (hasIntfTeEn && intfTeEnVal != MAXULONG) {
+        DpuWrite(d, 0x35280u, intfTeEnVal);
+    }
+    if (hasIntf0 && intf0Val != MAXULONG && intf0Val != 0u) {
+        DpuWrite(d, 0x35000u, intf0Val);
+    }
+    KeMemoryBarrier();
+
+    /* 5. Latch double-buffered CTL_0 / INTF_1 / MERGE_3D_0 / DSC_0,1 / LM_0,1 / SSPP state */
+    ULONG intfAct = DpuRead(d, 0x150F4u);
+    ULONG m3dAct  = DpuRead(d, 0x150E4u);
+    ULONG dscAct  = DpuRead(d, 0x150E8u);
+    if (intfAct != MAXULONG && intfAct != 0u) DpuWrite(d, 0x15110u, intfAct);
+    if (m3dAct  != MAXULONG && m3dAct  != 0u) DpuWrite(d, 0x15120u, m3dAct);
+    if (dscAct  != MAXULONG && dscAct  != 0u) DpuWrite(d, 0x15124u, dscAct);
+    ULONG flushMask = (1u << 0) | (1u << 1) | (1u << 6) | (1u << 7) |
+                      (1u << 8) | (1u << 9) | (1u << 17) | (1u << 22) |
+                      (1u << 23) | (1u << 31);
+    for (ULONG i = 0; i < d->CtlCount; i++) {
+        flushMask |= d->Ctls[i].Mask;
+    }
+    DpuWrite(d, 0x15018u, flushMask);
+    KeMemoryBarrier();
+    DpuWrite(d, 0x1501Cu, 1u); /* CTL_START kickoff so command-mode panel latches first frame */
+    KeMemoryBarrier();
+
+    /* If DSPP color pipeline was active, mark dirty so LUT/PCC/GC re-uploads cleanly. */
+    if (d->ColorActive) {
+        InterlockedExchange(&d->ColorDirty, 1);
+    }
 }
 
 VOID QcdxDpuNotifyPanelOn(QCDX_ADAPTER *a) {
