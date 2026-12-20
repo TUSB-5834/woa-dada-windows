@@ -1098,22 +1098,10 @@ static VOID QcdxPanelGateMdssLocked(QCDX_ADAPTER *a, ULONG level) {
         }
     }
 
-    /* Gate GCC_DISP_HF_AXI_CBCR (+0x8) and GCC_DISP_AHB_CBCR (+0x4). */
-    {
-        ULONG axi = QcdxReadDispReg(a->PanelGcc, 0x8u);
-        if (axi != MAXULONG && (axi & 1u)) {
-            a->MdssGatedGccMask |= 2u;
-            WRITE_REGISTER_ULONG((PULONG)(a->PanelGcc + 0x8u), axi & ~1u);
-        }
-        ULONG gccAhb = QcdxReadDispReg(a->PanelGcc, 0x4u);
-        if (gccAhb != MAXULONG && (gccAhb & 1u)) {
-            a->MdssGatedGccMask |= 1u;
-            WRITE_REGISTER_ULONG((PULONG)(a->PanelGcc + 0x4u), gccAhb & ~1u);
-        }
-        KeMemoryBarrier();
-    }
-
-    /* Level 4: collapse DISP_CC_MDSS_CORE_GDSCR (0x0AF09000) after all MDSS clocks are gated. */
+    /*
+     * Level 4: collapse DISP_CC_MDSS_CORE_GDSCR (0x0AF09000) WHILE GCC_DISP_AHB_CBCR
+     * is still ON (GCC_DISP_AHB clocks the DISP_CC register bank itself!).
+     */
     BOOLEAN gdscOffOk = FALSE;
     if (canCollapseGdsc && a->PanelClocks) {
         ULONG gdscr = QcdxReadDispReg(a->PanelClocks, 0x1000u);
@@ -1130,6 +1118,21 @@ static VOID QcdxPanelGateMdssLocked(QCDX_ADAPTER *a, ULONG level) {
             }
             a->MdssGdscCollapsed = TRUE;
         }
+    }
+
+    /* Gate GCC_DISP_HF_AXI_CBCR (+0x8) and GCC_DISP_AHB_CBCR (+0x4) AFTER all DISP_CC accesses. */
+    {
+        ULONG axi = QcdxReadDispReg(a->PanelGcc, 0x8u);
+        if (axi != MAXULONG && (axi & 1u)) {
+            a->MdssGatedGccMask |= 2u;
+            WRITE_REGISTER_ULONG((PULONG)(a->PanelGcc + 0x8u), axi & ~1u);
+        }
+        ULONG gccAhb = QcdxReadDispReg(a->PanelGcc, 0x4u);
+        if (gccAhb != MAXULONG && (gccAhb & 1u)) {
+            a->MdssGatedGccMask |= 1u;
+            WRITE_REGISTER_ULONG((PULONG)(a->PanelGcc + 0x4u), gccAhb & ~1u);
+        }
+        KeMemoryBarrier();
     }
 
     a->MdssGateCount++;
@@ -1151,23 +1154,8 @@ static VOID QcdxPanelUngateMdssLocked(QCDX_ADAPTER *a) {
 
     ULONG failMask = 0u;
     BOOLEAN wasGdscCollapsed = a->MdssGdscCollapsed;
-    if (wasGdscCollapsed && a->PanelClocks) {
-        ULONG gdscr = QcdxReadDispReg(a->PanelClocks, 0x1000u);
-        if (gdscr != MAXULONG) {
-            WRITE_REGISTER_ULONG((PULONG)(a->PanelClocks + 0x1000u), gdscr & ~1u); /* SW_COLLAPSE = 0 */
-            KeMemoryBarrier();
-            BOOLEAN gdscOn = FALSE;
-            for (ULONG i = 0; i < 1000u; i++) {
-                ULONG cfg = QcdxReadDispReg(a->PanelClocks, 0x1004u);
-                if (cfg != MAXULONG && (cfg & (1u << 16))) {
-                    gdscOn = TRUE;
-                    break;
-                }
-                KeStallExecutionProcessor(10);
-            }
-            if (!gdscOn) failMask |= (1u << 23);
-        }
-    }
+
+    /* FIRST: ungate GCC_DISP_AHB_CBCR (+0x4) & GCC_DISP_HF_AXI_CBCR (+0x8) BEFORE touching DISP_CC! */
     if (a->PanelGcc) {
         if (a->MdssGatedGccMask & 1u) {
             ULONG gccAhb = QcdxReadDispReg(a->PanelGcc, 0x4u);
@@ -1184,6 +1172,25 @@ static VOID QcdxPanelUngateMdssLocked(QCDX_ADAPTER *a) {
                 KeMemoryBarrier();
                 if (!QcdxDispWaitBranchOn(a->PanelGcc, 0x8u)) failMask |= 0x20000u;
             }
+        }
+    }
+
+    /* SECOND: uncollapse DISP_CC_MDSS_CORE_GDSCR (0x0AF09000) now that GCC_DISP_AHB is ON. */
+    if (wasGdscCollapsed && a->PanelClocks) {
+        ULONG gdscr = QcdxReadDispReg(a->PanelClocks, 0x1000u);
+        if (gdscr != MAXULONG) {
+            WRITE_REGISTER_ULONG((PULONG)(a->PanelClocks + 0x1000u), gdscr & ~1u); /* SW_COLLAPSE = 0 */
+            KeMemoryBarrier();
+            BOOLEAN gdscOn = FALSE;
+            for (ULONG i = 0; i < 1000u; i++) {
+                ULONG cfg = QcdxReadDispReg(a->PanelClocks, 0x1004u);
+                if (cfg != MAXULONG && (cfg & (1u << 16))) {
+                    gdscOn = TRUE;
+                    break;
+                }
+                KeStallExecutionProcessor(10);
+            }
+            if (!gdscOn) failMask |= (1u << 23);
         }
     }
 

@@ -3816,8 +3816,8 @@ static const QCDX_DPU_SNAP_RANGE kDpuFixedRanges[] = {
     { 0x80000u, 0x00008u / 4u },              /* DCE_0 common (len 0x8) */
     { 0x80100u, 0x0008Cu / 4u },              /* DCE_0 enc0 */
     { 0x80200u, 0x0008Cu / 4u },              /* DCE_0 enc1 */
-    { 0x80F00u, 0x00010u / 4u },              /* DCE_0 ctl0 */
-    { 0x80F80u, 0x00010u / 4u },              /* DCE_0 ctl1 */
+    { 0x80F00u, 0x00024u / 4u },              /* DCE_0 ctl0 (len 0x24) */
+    { 0x80F80u, 0x00024u / 4u },              /* DCE_0 ctl1 (len 0x24) */
 };
 
 #define QCDX_DPU_SSPP_SNAP_WORDS (0x344u / 4u)
