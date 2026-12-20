@@ -3803,10 +3803,14 @@ static const ULONG kMdssTopSnapOffs[] = {
 static const ULONG kDpuExactOffs[] = {
     /* MDP_TOP (proven-safe regs only) */
     0x00004u, 0x00010u, 0x002BCu,
-    /* INTF_1 (0x35000, command-mode + TE + extended DPU12 tearcheck 0x2C0..0x2EC) */
+    /* INTF_1 (0x35000, command-mode + VSYNC/TE 0x200..0x2EC, len 0x4BC) */
     0x35000u, 0x35004u, 0x35008u, 0x3500Cu, 0x35014u, 0x3501Cu, 0x35024u,
     0x3502Cu, 0x35034u, 0x3503Cu, 0x35040u, 0x35044u, 0x35048u, 0x3504Cu,
-    0x35050u, 0x35060u, 0x35064u, 0x35068u, 0x35090u, 0x350A8u, 0x3525Cu,
+    0x35050u, 0x35060u, 0x35064u, 0x35068u, 0x35090u, 0x350A8u,
+    0x35200u, 0x35204u, 0x35208u, 0x3520Cu, 0x35210u, 0x35214u, 0x35218u, 0x3521Cu,
+    0x35220u, 0x35224u, 0x35228u, 0x3522Cu, 0x35230u, 0x35234u, 0x35238u, 0x3523Cu,
+    0x35240u, 0x35244u, 0x35248u, 0x3524Cu, 0x35250u, 0x35254u, 0x35258u, 0x3525Cu,
+    0x35260u, 0x35264u, 0x35268u, 0x3526Cu, 0x35270u, 0x35274u, 0x35278u, 0x3527Cu,
     0x35280u, 0x35284u, 0x35288u, 0x3528Cu, 0x35290u, 0x35294u, 0x35298u,
     0x3529Cu, 0x352A0u, 0x352A4u, 0x352A8u, 0x352ACu, 0x352B0u, 0x352B4u,
     0x352B8u, 0x352BCu, 0x352C0u, 0x352C4u, 0x352C8u, 0x352CCu, 0x352D0u,
@@ -3930,14 +3934,16 @@ VOID QcdxDpuRestoreSnapshot(QCDX_ADAPTER *a) {
         }
     }
 
-    /* 3. Restore exact DPU regs (deferring INTF_1 enable/TE-enable until last) */
-    ULONG intf0Val = 0u, intfTeEnVal = 0u;
-    BOOLEAN hasIntf0 = FALSE, hasIntfTeEn = FALSE;
+    /* 3. Restore exact DPU regs (deferring INTF_1 enable/TE-enable 0x210/0x280/0x284 until last) */
+    ULONG intf0Val = 0u, intfTe210Val = 0u, intfTeEnVal = 0u, intfTe284Val = 0u;
+    BOOLEAN hasIntf0 = FALSE, hasIntfTe210 = FALSE, hasIntfTeEn = FALSE, hasIntfTe284 = FALSE;
     for (ULONG i = 0; i < RTL_NUMBER_OF(kDpuExactOffs); i++) {
         ULONG addr = kDpuExactOffs[i];
         ULONG val = snap->ExactVals[i];
         if (addr == 0x35000u) { intf0Val = val; hasIntf0 = TRUE; continue; }
+        if (addr == 0x35210u) { intfTe210Val = val; hasIntfTe210 = TRUE; continue; }
         if (addr == 0x35280u) { intfTeEnVal = val; hasIntfTeEn = TRUE; continue; }
+        if (addr == 0x35284u) { intfTe284Val = val; hasIntfTe284 = TRUE; continue; }
         if (val != MAXULONG) {
             DpuWrite(d, addr, val);
         }
@@ -3976,8 +3982,10 @@ VOID QcdxDpuRestoreSnapshot(QCDX_ADAPTER *a) {
     }
     KeMemoryBarrier();
 
-    /* 7. Re-enable INTF_1 TE / timing engine */
+    /* 7. Re-enable INTF_1 TE (0x280, 0x284, 0x210 per Android sde_hw_intf_enable_te) & timing engine */
     if (hasIntfTeEn && intfTeEnVal != MAXULONG) DpuWrite(d, 0x35280u, intfTeEnVal);
+    if (hasIntfTe284 && intfTe284Val != MAXULONG) DpuWrite(d, 0x35284u, intfTe284Val);
+    if (hasIntfTe210 && intfTe210Val != MAXULONG) DpuWrite(d, 0x35210u, intfTe210Val);
     if (hasIntf0 && intf0Val != MAXULONG && intf0Val != 0u) DpuWrite(d, 0x35000u, intf0Val);
     KeMemoryBarrier();
 
