@@ -570,13 +570,18 @@ struct QCDX_ADAPTER {
     PUCHAR DispCcPll0;
     PUCHAR DispCcMisc;
     PUCHAR PanelDsi0;
+    PUCHAR PanelDsi0Phy;
     volatile LONG MdssClocksGated;
     ULONG MdssGatedMask;
     ULONG MdssGatedGccMask;
     ULONG MdssSavedMdpCfgRcgr;
     ULONG MdssSavedDsiClkCtrl;
+    ULONG MdssSavedDsiPhyClkCfg1;
+    ULONG MdssSavedDsiPhyCtrl3;
+    ULONG MdssSavedDsiPllSysMux;
     BOOLEAN MdssPll0Parked;
     BOOLEAN MdssDsiClkGated;
+    BOOLEAN MdssDsiPllParked;
     BOOLEAN MdssMiscCmdEnabled;
     ULONG MdssGateCount;
     ULONG MdssUngateCount;

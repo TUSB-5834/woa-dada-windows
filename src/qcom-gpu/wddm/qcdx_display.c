@@ -674,13 +674,18 @@ NTSTATUS QcdxDisplayStart(QCDX_ADAPTER *a, PHYSICAL_ADDRESS fallbackFb, ULONG fa
     a->DispCcPll0 = NULL;
     a->DispCcMisc = NULL;
     a->PanelDsi0 = NULL;
+    a->PanelDsi0Phy = NULL;
     InterlockedExchange(&a->MdssClocksGated, 0);
     a->MdssGatedMask = 0u;
     a->MdssGatedGccMask = 0u;
     a->MdssSavedMdpCfgRcgr = 0u;
     a->MdssSavedDsiClkCtrl = 0u;
+    a->MdssSavedDsiPhyClkCfg1 = 0u;
+    a->MdssSavedDsiPhyCtrl3 = 0u;
+    a->MdssSavedDsiPllSysMux = 0u;
     a->MdssPll0Parked = FALSE;
     a->MdssDsiClkGated = FALSE;
+    a->MdssDsiPllParked = FALSE;
     a->MdssMiscCmdEnabled = FALSE;
     a->MdssGateCount = 0u;
     a->MdssUngateCount = 0u;
@@ -898,8 +903,12 @@ static VOID QcdxPanelGateMdssLocked(QCDX_ADAPTER *a, ULONG level) {
     a->MdssGatedGccMask = 0u;
     a->MdssPll0Parked = FALSE;
     a->MdssDsiClkGated = FALSE;
+    a->MdssDsiPllParked = FALSE;
     a->MdssSavedMdpCfgRcgr = 0u;
     a->MdssSavedDsiClkCtrl = 0u;
+    a->MdssSavedDsiPhyClkCfg1 = 0u;
+    a->MdssSavedDsiPhyCtrl3 = 0u;
+    a->MdssSavedDsiPllSysMux = 0u;
     a->MdssLastGateLevel = level;
 
     /* Level 2: clear DSI0_CLK_CTRL force-on bits (stop HS clock lane) BEFORE gating DSI clocks. */
@@ -966,6 +975,38 @@ static VOID QcdxPanelGateMdssLocked(QCDX_ADAPTER *a, ULONG level) {
         }
     }
 
+    /* Level 3: park 3nm DSI0 PHY PLL (0x0AE95000, upstream dsi_phy_7nm.c) AFTER gating byte/pclk branches. */
+    if (level >= 3u) {
+        if (!a->PanelDsi0Phy) {
+            PHYSICAL_ADDRESS phyPa;
+            phyPa.QuadPart = 0x0AE95000ULL;
+            a->PanelDsi0Phy = MmMapIoSpaceEx(phyPa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+        }
+        if (a->PanelDsi0Phy) {
+            ULONG pllCtrl = QcdxReadDispReg(a->PanelDsi0Phy, 0x03Cu);
+            ULONG pllStat = QcdxReadDispReg(a->PanelDsi0Phy, 0x6B0u);
+            if (pllCtrl != MAXULONG && pllStat != MAXULONG && (pllCtrl & 1u) && (pllStat & 1u)) {
+                ULONG clk1 = QcdxReadDispReg(a->PanelDsi0Phy, 0x014u);
+                ULONG ctl0 = QcdxReadDispReg(a->PanelDsi0Phy, 0x024u);
+                ULONG ctl3 = QcdxReadDispReg(a->PanelDsi0Phy, 0x030u);
+                ULONG smux = QcdxReadDispReg(a->PanelDsi0Phy, 0x528u);
+                if (clk1 != MAXULONG && ctl0 != MAXULONG) {
+                    a->MdssSavedDsiPhyClkCfg1 = clk1;
+                    a->MdssSavedDsiPhyCtrl3 = (ctl3 != MAXULONG) ? ctl3 : 0x04u;
+                    a->MdssSavedDsiPllSysMux = (smux != MAXULONG) ? smux : 0xC0u;
+                    WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x014u), clk1 & ~0x20u); /* CLK_EN = 0 */
+                    WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x03Cu), 0u);           /* PLL_CNTRL = 0 */
+                    WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x01Cu), 0u);           /* RBUF_CTRL = 0 */
+                    WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x528u), 0u);           /* SYSTEM_MUXES = 0 */
+                    WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x024u), ctl0 & ~0x20u);/* PLL_SHUTDOWNB = 0 */
+                    KeMemoryBarrier();
+                    KeStallExecutionProcessor(1);
+                    a->MdssDsiPllParked = TRUE;
+                }
+            }
+        }
+    }
+
     /* Gate disp_cc_mdss_ahb_clk (0xB0) LAST among DISP_CC clocks. */
     {
         ULONG ahb = QcdxReadDispReg(a->PanelClocks, 0xB0u);
@@ -994,6 +1035,7 @@ static VOID QcdxPanelGateMdssLocked(QCDX_ADAPTER *a, ULONG level) {
     a->MdssGateCount++;
     QcdxTraceRecord(a, 0xFDu,
                     ((level & 0xFu) << 24) |
+                    (a->MdssDsiPllParked ? (1u << 22) : 0u) |
                     (a->MdssDsiClkGated ? (1u << 21) : 0u) |
                     (a->MdssPll0Parked ? (1u << 20) : 0u) |
                     ((a->MdssGatedGccMask & 0xFu) << 16) |
@@ -1067,6 +1109,42 @@ static VOID QcdxPanelUngateMdssLocked(QCDX_ADAPTER *a) {
             a->MdssPll0Parked = FALSE;
         }
 
+        if (a->MdssDsiPllParked && a->PanelDsi0Phy) {
+            ULONG ctl0 = QcdxReadDispReg(a->PanelDsi0Phy, 0x024u);
+            if (ctl0 != MAXULONG) {
+                WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x024u), ctl0 | 0x20u); /* PLL_SHUTDOWNB = 1 */
+            }
+            WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x528u),
+                                 a->MdssSavedDsiPllSysMux ? a->MdssSavedDsiPllSysMux : 0xC0u);
+            KeMemoryBarrier();
+            KeStallExecutionProcessor(1);
+            WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x03Cu), 1u); /* PLL_CNTRL = 1 */
+            KeMemoryBarrier();
+            BOOLEAN dsiLocked = FALSE;
+            for (ULONG i = 0; i < 500u; i++) {
+                ULONG st = QcdxReadDispReg(a->PanelDsi0Phy, 0x6B0u);
+                if (st != MAXULONG && (st & 1u)) {
+                    dsiLocked = TRUE;
+                    break;
+                }
+                KeStallExecutionProcessor(10);
+            }
+            if (dsiLocked) {
+                WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x128u), 1u);
+                KeMemoryBarrier();
+                WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x128u), 0u);
+                KeMemoryBarrier();
+                WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x030u),
+                                     a->MdssSavedDsiPhyCtrl3 ? a->MdssSavedDsiPhyCtrl3 : 0x04u);
+                WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x014u), a->MdssSavedDsiPhyClkCfg1 | 0x30u);
+                WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x01Cu), 1u);
+                KeMemoryBarrier();
+            } else {
+                failMask |= (1u << 22);
+            }
+            a->MdssDsiPllParked = FALSE;
+        }
+
         for (ULONG idx = RTL_NUMBER_OF(kMdssDispCcLeafOffs); idx-- > 0u;) {
             if (!(a->MdssGatedMask & (1u << idx))) continue;
             ULONG off = kMdssDispCcLeafOffs[idx];
@@ -1099,6 +1177,10 @@ static VOID QcdxPanelStop(QCDX_ADAPTER *a) {
     KeWaitForSingleObject(&a->DisplayPowerLock, Executive, KernelMode, FALSE, NULL);
     QcdxPanelUngateMdssLocked(a);
     a->PanelReady = FALSE;
+    if (a->PanelDsi0Phy) {
+        MmUnmapIoSpace(a->PanelDsi0Phy, PAGE_SIZE);
+        a->PanelDsi0Phy = NULL;
+    }
     if (a->PanelDsi0) {
         MmUnmapIoSpace(a->PanelDsi0, PAGE_SIZE);
         a->PanelDsi0 = NULL;
