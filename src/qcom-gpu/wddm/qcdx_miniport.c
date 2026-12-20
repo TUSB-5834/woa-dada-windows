@@ -60,7 +60,7 @@ BOOLEAN QcdxReadServiceDwordParam(PCWSTR valueName, PULONG outValue) {
     return ok;
 }
 
-static VOID QcdxWriteServiceDwordParam(PCWSTR valueName, ULONG value) {
+VOID QcdxWriteServiceDwordParam(PCWSTR valueName, ULONG value) {
     if (!QcdxDriverRegPathWide[0] || !valueName || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
     WCHAR paramPath[300];
     if (!NT_SUCCESS(RtlStringCchCopyW(paramPath, RTL_NUMBER_OF(paramPath), QcdxDriverRegPathWide)) ||

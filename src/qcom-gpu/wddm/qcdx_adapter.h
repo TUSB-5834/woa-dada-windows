@@ -930,6 +930,7 @@ NTSTATUS APIENTRY QcdxValidateUpdateAllocationProperty(HANDLE adapter,
 
 /* qcdx_miniport.c */
 BOOLEAN QcdxReadServiceDwordParam(PCWSTR valueName, PULONG outValue);
+VOID QcdxWriteServiceDwordParam(PCWSTR valueName, ULONG value);
 
 /* qcdx_escape.c */
 BOOLEAN QcdxIsEscapeSupported(const QCDX_ADAPTER *adapter, uint32_t escapeCode);

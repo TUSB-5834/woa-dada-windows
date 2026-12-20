@@ -1137,6 +1137,7 @@ static VOID QcdxPanelGateMdssLocked(QCDX_ADAPTER *a, ULONG level) {
                 KeStallExecutionProcessor(10);
             }
             a->MdssGdscCollapsed = TRUE;
+            QcdxWriteServiceDwordParam(L"LastMdssStage", gdscOffOk ? 0x101u : 0x100u);
         }
     }
 
@@ -1212,6 +1213,7 @@ static VOID QcdxPanelUngateMdssLocked(QCDX_ADAPTER *a) {
                 KeStallExecutionProcessor(10);
             }
             if (!gdscOn) failMask |= (1u << 23);
+            QcdxWriteServiceDwordParam(L"LastMdssStage", gdscOn ? 0x201u : 0x200u);
         }
     }
 
@@ -1301,7 +1303,23 @@ static VOID QcdxPanelUngateMdssLocked(QCDX_ADAPTER *a) {
                     }
                 }
 
-                /* 5. Enable PLL bias (SYSTEM_MUXES) BEFORE writing full Android 3nm PLL config (0x000..0x260) */
+                /* 5. Exact Android msm_drm.ko dsi_pll_3nm_configure order:
+                 *    (a) dsi_pll_3nm_trigger_resets_pre_enable FIRST (0x128: 1->0, 0x28: 0x80->0)
+                 *    (b) enable PLL bias (0x24 |= 0x20, 0x528 = 0xC0)
+                 *    (c) write full 3nm PLL config (0x000..0x260) */
+                WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x128u), 1u);
+                KeMemoryBarrier();
+                WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x128u), 0u);
+                KeMemoryBarrier();
+                WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x028u), 0x80u); /* CMN_CTRL_1 reset pulse */
+                KeMemoryBarrier();
+                WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x028u), 0u);
+                KeMemoryBarrier();
+
+                ULONG c0Now = QcdxReadDispReg(a->PanelDsi0Phy, 0x024u);
+                if (c0Now != MAXULONG) {
+                    WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x024u), c0Now | 0x20u);
+                }
                 WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x528u),
                                      (snap->Pll[0x028u / 4u] != MAXULONG && snap->Pll[0x028u / 4u] != 0u)
                                          ? snap->Pll[0x028u / 4u] : 0xC0u);
@@ -1317,17 +1335,7 @@ static VOID QcdxPanelUngateMdssLocked(QCDX_ADAPTER *a) {
                 }
                 KeMemoryBarrier();
 
-                /* 6. Exact Android msm_drm.ko dsi_pll_3nm_trigger_resets_pre_enable! */
-                WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x128u), 1u);
-                KeMemoryBarrier();
-                WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x128u), 0u);
-                KeMemoryBarrier();
-                WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x028u), 0x80u); /* CMN_CTRL_1 reset pulse */
-                KeMemoryBarrier();
-                WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x028u), 0u);
-                KeMemoryBarrier();
-
-                /* 7. Exact Android msm_drm.ko dsi_pll_3nm_toggle(enable=true) */
+                /* 6. Exact Android msm_drm.ko dsi_pll_3nm_toggle(enable=true) */
                 WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0Phy + 0x03Cu), 1u);
                 KeMemoryBarrier();
                 BOOLEAN dsiLocked = FALSE;
@@ -1349,6 +1357,7 @@ static VOID QcdxPanelUngateMdssLocked(QCDX_ADAPTER *a) {
                 } else {
                     failMask |= (1u << 22);
                 }
+                QcdxWriteServiceDwordParam(L"LastMdssStage", dsiLocked ? 0x203u : (refReady ? 0x202u : 0x20Fu));
             }
             a->MdssDsiPllParked = FALSE;
         } else if (a->MdssDsiPllParked && a->PanelDsi0Phy) {
@@ -1429,13 +1438,17 @@ static VOID QcdxPanelUngateMdssLocked(QCDX_ADAPTER *a) {
                 WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0 + 0x004u), snap->Ctrl[0x004u / 4u]);
             }
             KeMemoryBarrier();
+            QcdxWriteServiceDwordParam(L"LastMdssStage", 0x204u);
             QcdxDpuRestoreSnapshot(a);
+            QcdxWriteServiceDwordParam(L"LastMdssStage", 0x205u);
         }
         a->MdssDsiClkGated = FALSE;
         a->MdssGdscCollapsed = FALSE;
+        QcdxWriteServiceDwordParam(L"LastMdssFail", failMask);
     } else if (wasGdscCollapsed) {
         a->MdssDsiClkGated = FALSE;
         a->MdssGdscCollapsed = FALSE;
+        QcdxWriteServiceDwordParam(L"LastMdssFail", failMask);
     } else if (a->MdssDsiClkGated && a->PanelDsi0) {
         WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0 + 0x11Cu), a->MdssSavedDsiClkCtrl);
         KeMemoryBarrier();
