@@ -3803,21 +3803,19 @@ static const ULONG kMdssTopSnapOffs[] = {
 static const ULONG kDpuExactOffs[] = {
     /* MDP_TOP (proven-safe regs only) */
     0x00004u, 0x00010u, 0x002BCu,
-    /* CTL_0 (0x15000) */
-    0x15014u, 0x150E4u, 0x150E8u, 0x150ECu, 0x150F0u,
-    0x150F4u, 0x150F8u, 0x150FCu, 0x1512Cu, 0x15130u,
-    /* INTF_1 (0x35000, command-mode + TE + autorefresh) */
+    /* INTF_1 (0x35000, command-mode + TE + extended DPU12 tearcheck 0x2C0..0x2EC) */
     0x35000u, 0x35004u, 0x35008u, 0x3500Cu, 0x35014u, 0x3501Cu, 0x35024u,
     0x3502Cu, 0x35034u, 0x3503Cu, 0x35040u, 0x35044u, 0x35048u, 0x3504Cu,
     0x35050u, 0x35060u, 0x35064u, 0x35068u, 0x35090u, 0x350A8u, 0x3525Cu,
     0x35280u, 0x35284u, 0x35288u, 0x3528Cu, 0x35290u, 0x35294u, 0x35298u,
     0x3529Cu, 0x352A0u, 0x352A4u, 0x352A8u, 0x352ACu, 0x352B0u, 0x352B4u,
-    0x352B8u, 0x352BCu,
+    0x352B8u, 0x352BCu, 0x352C0u, 0x352C4u, 0x352C8u, 0x352CCu, 0x352D0u,
+    0x352D4u, 0x352D8u, 0x352DCu, 0x352E0u, 0x352E4u, 0x352E8u, 0x352ECu,
     /* MERGE_3D_0 (0x4E000) */
     0x4E000u, 0x4E004u,
-    /* PP_0 / PP_1 dither (0x690E0 / 0x6A0E0) */
-    0x690E0u, 0x690E4u, 0x690E8u, 0x690ECu, 0x690F0u, 0x690F4u, 0x690F8u,
-    0x6A0E0u, 0x6A0E4u, 0x6A0E8u, 0x6A0ECu, 0x6A0F0u, 0x6A0F4u, 0x6A0F8u,
+    /* PP_0 / PP_1 DSC enable (+0xA0) + DSC setup (+0xC8) + dither (+0xE0..+0xF8) */
+    0x690A0u, 0x690C8u, 0x690E0u, 0x690E4u, 0x690E8u, 0x690ECu, 0x690F0u, 0x690F4u, 0x690F8u,
+    0x6A0A0u, 0x6A0C8u, 0x6A0E0u, 0x6A0E4u, 0x6A0E8u, 0x6A0ECu, 0x6A0F0u, 0x6A0F4u, 0x6A0F8u,
     /* DCE_0 common + ctl0/ctl1 (skip RO 0x80000 DSC_HW_VERSION) */
     0x80004u,
     0x80F00u, 0x80F04u, 0x80F08u, 0x80F0Cu,
@@ -3835,10 +3833,12 @@ static const ULONG kDpuSsppExactOffs[] = {
 
 #define QCDX_DPU_SNAP_MAX_PIPES  10u
 #define QCDX_DPU_DSC_ENC_WORDS   (0x8Cu / 4u) /* 0x000..0x088 */
+#define QCDX_DPU_CTL0_WORDS      (0x144u / 4u) /* CTL_0 0x15000..0x15140 (includes LAYER_0/1 + EXT + ACTIVE) */
 
 typedef struct {
     BOOLEAN Valid;
     ULONG MdssTop[RTL_NUMBER_OF(kMdssTopSnapOffs)];
+    ULONG Ctl0[QCDX_DPU_CTL0_WORDS];
     ULONG ExactVals[RTL_NUMBER_OF(kDpuExactOffs)];
     ULONG DscEnc0[QCDX_DPU_DSC_ENC_WORDS];
     ULONG DscEnc1[QCDX_DPU_DSC_ENC_WORDS];
@@ -3864,6 +3864,9 @@ BOOLEAN QcdxDpuSaveSnapshot(QCDX_ADAPTER *a) {
 
     for (ULONG i = 0; i < RTL_NUMBER_OF(kMdssTopSnapOffs); i++) {
         snap->MdssTop[i] = READ_REGISTER_ULONG((PULONG)(d->Mdss + kMdssTopSnapOffs[i]));
+    }
+    for (ULONG w = 0; w < QCDX_DPU_CTL0_WORDS; w++) {
+        snap->Ctl0[w] = DpuRead(d, 0x15000u + w * 4u);
     }
     for (ULONG i = 0; i < RTL_NUMBER_OF(kDpuExactOffs); i++) {
         snap->ExactVals[i] = DpuRead(d, kDpuExactOffs[i]);
@@ -3908,7 +3911,6 @@ VOID QcdxDpuRestoreSnapshot(QCDX_ADAPTER *a) {
     if (!snap || !snap->Valid) return;
 
     /* 1. Restore MDSS_TOP (UBWC static/ctrl/prediction only) */
-    QcdxWriteServiceDwordParam(L"LastMdssStage", 0x301u);
     for (ULONG i = 0; i < RTL_NUMBER_OF(kMdssTopSnapOffs); i++) {
         if (snap->MdssTop[i] != MAXULONG) {
             WRITE_REGISTER_ULONG((PULONG)(d->Mdss + kMdssTopSnapOffs[i]), snap->MdssTop[i]);
@@ -3916,8 +3918,19 @@ VOID QcdxDpuRestoreSnapshot(QCDX_ADAPTER *a) {
     }
     KeMemoryBarrier();
 
-    /* 2. Restore exact DPU regs (deferring INTF_1 enable/TE-enable until last) */
-    QcdxWriteServiceDwordParam(L"LastMdssStage", 0x302u);
+    /* 2. Restore full CTL_0 (0x15000..0x15140: LAYER_0/1, EXT, TOP, ACTIVE; skip triggers/reset) */
+    for (ULONG w = 0; w < QCDX_DPU_CTL0_WORDS; w++) {
+        ULONG off = w * 4u;
+        if (off == 0x018u || off == 0x01Cu || off == 0x020u ||
+            off == 0x110u || off == 0x120u || off == 0x124u || off == 0x128u) {
+            continue;
+        }
+        if (snap->Ctl0[w] != MAXULONG) {
+            DpuWrite(d, 0x15000u + off, snap->Ctl0[w]);
+        }
+    }
+
+    /* 3. Restore exact DPU regs (deferring INTF_1 enable/TE-enable until last) */
     ULONG intf0Val = 0u, intfTeEnVal = 0u;
     BOOLEAN hasIntf0 = FALSE, hasIntfTeEn = FALSE;
     for (ULONG i = 0; i < RTL_NUMBER_OF(kDpuExactOffs); i++) {
@@ -3930,15 +3943,13 @@ VOID QcdxDpuRestoreSnapshot(QCDX_ADAPTER *a) {
         }
     }
 
-    /* 3. Restore DCE_0 enc0 & enc1 */
-    QcdxWriteServiceDwordParam(L"LastMdssStage", 0x303u);
+    /* 4. Restore DCE_0 enc0 & enc1 */
     for (ULONG w = 0; w < QCDX_DPU_DSC_ENC_WORDS; w++) {
         if (snap->DscEnc0[w] != MAXULONG) DpuWrite(d, 0x80100u + w * 4u, snap->DscEnc0[w]);
         if (snap->DscEnc1[w] != MAXULONG) DpuWrite(d, 0x80200u + w * 4u, snap->DscEnc1[w]);
     }
 
-    /* 4. Restore LM_0 & LM_1 */
-    QcdxWriteServiceDwordParam(L"LastMdssStage", 0x304u);
+    /* 5. Restore LM_0 & LM_1 */
     static const ULONG lmBases[2] = { 0x44000u, 0x45000u };
     static const ULONG lmHdrOffs[7] = { 0x00u, 0x04u, 0x08u, 0x10u, 0x14u, 0x1Cu, 0x20u };
     for (ULONG m = 0; m < 2u; m++) {
@@ -3953,8 +3964,7 @@ VOID QcdxDpuRestoreSnapshot(QCDX_ADAPTER *a) {
         }
     }
 
-    /* 5. Restore active SSPP pipes */
-    QcdxWriteServiceDwordParam(L"LastMdssStage", 0x305u);
+    /* 6. Restore active SSPP pipes */
     for (ULONG p = 0; p < snap->PipeCount && p < QCDX_DPU_SNAP_MAX_PIPES; p++) {
         ULONG base = snap->PipeBases[p];
         for (ULONG k = 0; k < RTL_NUMBER_OF(kDpuSsppExactOffs); k++) {
@@ -3966,16 +3976,12 @@ VOID QcdxDpuRestoreSnapshot(QCDX_ADAPTER *a) {
     }
     KeMemoryBarrier();
 
-    /* 6. Re-enable INTF_1 TE / timing engine */
-    QcdxWriteServiceDwordParam(L"LastMdssStage", 0x306u);
+    /* 7. Re-enable INTF_1 TE / timing engine */
     if (hasIntfTeEn && intfTeEnVal != MAXULONG) DpuWrite(d, 0x35280u, intfTeEnVal);
     if (hasIntf0 && intf0Val != MAXULONG && intf0Val != 0u) DpuWrite(d, 0x35000u, intf0Val);
     KeMemoryBarrier();
 
-    /* 7. Arm double-buffered CTL_0 / INTF_1 / MERGE_3D_0 / DSC_0,1 / LM_0,1 / SSPP flush.
-     *    Do NOT fire CTL_START (0x1501C) here: panel is still in 0x10/0x28 sleep until
-     *    DadaPanelPowerEx(TRUE) wakes the panel and QcdxDpuNotifyPanelOn kicks off flips. */
-    QcdxWriteServiceDwordParam(L"LastMdssStage", 0x307u);
+    /* 8. Arm double-buffered CTL_0 / INTF_1 / MERGE_3D_0 / DSC_0,1 / LM_0,1 / SSPP flush. */
     ULONG intfAct = DpuRead(d, 0x150F4u);
     ULONG m3dAct  = DpuRead(d, 0x150E4u);
     ULONG dscAct  = DpuRead(d, 0x150E8u);
@@ -3990,7 +3996,6 @@ VOID QcdxDpuRestoreSnapshot(QCDX_ADAPTER *a) {
     }
     DpuWrite(d, 0x15018u, flushMask);
     KeMemoryBarrier();
-    QcdxWriteServiceDwordParam(L"LastMdssStage", 0x308u);
 
     /* REG_DMA lives inside MDSS_CORE_GDSC: force re-init before next LUT DMA upload. */
     d->RegDmaInited = FALSE;
