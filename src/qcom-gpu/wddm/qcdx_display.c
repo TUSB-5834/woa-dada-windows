@@ -384,13 +384,13 @@ static BOOLEAN QcdxPhysDpProbeAndConnect(QCDX_ADAPTER *a, BOOLEAN indicateHpd) {
     return TRUE;
 }
 
-static VOID QcdxPanelUngateMdssLocked(QCDX_ADAPTER *a);
+static VOID QcdxPanelUngateMdssLocked(QCDX_ADAPTER *a, BOOLEAN deferDpuRestore);
 
 static NTSTATUS QcdxPhysDpEnableStream(QCDX_ADAPTER *a, ULONG w, ULONG h, ULONG hz) {
     if (!a || KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
     if (InterlockedCompareExchange(&a->MdssClocksGated, 0, 0) != 0) {
         KeWaitForSingleObject(&a->DisplayPowerLock, Executive, KernelMode, FALSE, NULL);
-        QcdxPanelUngateMdssLocked(a);
+        QcdxPanelUngateMdssLocked(a, FALSE);
         KeReleaseMutex(&a->DisplayPowerLock, FALSE);
     }
     QCDX_DPU_DP_TIMING t;
@@ -1138,7 +1138,10 @@ static VOID QcdxPanelGateMdssLocked(QCDX_ADAPTER *a, ULONG level) {
                 KeStallExecutionProcessor(10);
             }
             a->MdssGdscCollapsed = TRUE;
-            QcdxWriteServiceDwordParam(L"LastMdssStage", gdscOffOk ? 0x101u : 0x100u);
+            /* Allow GDSC rail/clamp handoff to settle before gating GCC_DISP_AHB/HF_AXI. */
+            LARGE_INTEGER gdscSettle;
+            gdscSettle.QuadPart = -20000LL; /* 2 ms */
+            KeDelayExecutionThread(KernelMode, FALSE, &gdscSettle);
         }
     }
 
@@ -1157,9 +1160,21 @@ static VOID QcdxPanelGateMdssLocked(QCDX_ADAPTER *a, ULONG level) {
         KeMemoryBarrier();
     }
 
+    /* Phase 3B.2 (opt-in via EnableMdssMmcxUnvote): drop mmcx.lvl once MDSS_CORE_GDSC is collapsed. */
+    a->MdssMmcxUnvoted = FALSE;
+    a->MdssSavedMmcxIdx = 0u;
+    if (gdscOffOk && level >= 5u) {
+        ULONG unvoteMmcx = 0u;
+        (VOID)QcdxReadServiceDwordParam(L"EnableMdssMmcxUnvote", &unvoteMmcx);
+        if (unvoteMmcx != 0u && QcdxIrisTryUnvoteMmcxForMdss(a, &a->MdssSavedMmcxIdx)) {
+            a->MdssMmcxUnvoted = TRUE;
+        }
+    }
+
     a->MdssGateCount++;
     QcdxTraceRecord(a, 0xFDu,
                     ((level & 0xFu) << 24) |
+                    (a->MdssMmcxUnvoted ? (1u << 28) : 0u) |
                     (gdscOffOk ? (1u << 23) : 0u) |
                     (a->MdssDsiPllParked ? (1u << 22) : 0u) |
                     (a->MdssDsiClkGated ? (1u << 21) : 0u) |
@@ -1167,15 +1182,22 @@ static VOID QcdxPanelGateMdssLocked(QCDX_ADAPTER *a, ULONG level) {
                     ((a->MdssGatedGccMask & 0xFu) << 16) |
                     (a->MdssGatedMask & 0xFFFFu),
                     a->MdssGateCount,
-                    a->MdssSavedDsiClkCtrl,
+                    a->MdssSavedMmcxIdx,
                     (NTSTATUS)a->MdssSavedMdpCfgRcgr);
 }
 
-static VOID QcdxPanelUngateMdssLocked(QCDX_ADAPTER *a) {
+static VOID QcdxPanelUngateMdssLocked(QCDX_ADAPTER *a, BOOLEAN deferDpuRestore) {
     if (!a || InterlockedCompareExchange(&a->MdssClocksGated, 0, 0) == 0) return;
 
     ULONG failMask = 0u;
     BOOLEAN wasGdscCollapsed = a->MdssGdscCollapsed;
+
+    /* ZERO: restore mmcx.lvl BEFORE uncollapsing MDSS_CORE_GDSC or touching DISP_CC. */
+    if (a->MdssMmcxUnvoted) {
+        QcdxIrisRestoreMmcxForMdss(a, a->MdssSavedMmcxIdx);
+        a->MdssMmcxUnvoted = FALSE;
+        a->MdssSavedMmcxIdx = 0u;
+    }
 
     /* FIRST: ungate GCC_DISP_AHB_CBCR (+0x4) & GCC_DISP_HF_AXI_CBCR (+0x8) BEFORE touching DISP_CC! */
     if (a->PanelGcc) {
@@ -1214,7 +1236,10 @@ static VOID QcdxPanelUngateMdssLocked(QCDX_ADAPTER *a) {
                 KeStallExecutionProcessor(10);
             }
             if (!gdscOn) failMask |= (1u << 23);
-            QcdxWriteServiceDwordParam(L"LastMdssStage", gdscOn ? 0x201u : 0x200u);
+            /* Allow MDSS_CORE_GDSC + DSI PHY power rail to settle before touching DISP_CC/DSI0_PHY. */
+            LARGE_INTEGER gdscUpSettle;
+            gdscUpSettle.QuadPart = -20000LL; /* 2 ms */
+            KeDelayExecutionThread(KernelMode, FALSE, &gdscUpSettle);
         }
     }
 
@@ -1358,7 +1383,10 @@ static VOID QcdxPanelUngateMdssLocked(QCDX_ADAPTER *a) {
                 } else {
                     failMask |= (1u << 22);
                 }
-                QcdxWriteServiceDwordParam(L"LastMdssStage", dsiLocked ? 0x203u : (refReady ? 0x202u : 0x20Fu));
+                /* Allow DSI0_PLL byte/pclk outputs to stabilize before ungating DISP_CC leaf clocks. */
+                LARGE_INTEGER pllSettle;
+                pllSettle.QuadPart = -10000LL; /* 1 ms */
+                KeDelayExecutionThread(KernelMode, FALSE, &pllSettle);
             }
             a->MdssDsiPllParked = FALSE;
         } else if (a->MdssDsiPllParked && a->PanelDsi0Phy) {
@@ -1442,17 +1470,20 @@ static VOID QcdxPanelUngateMdssLocked(QCDX_ADAPTER *a) {
                 WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0 + 0x004u), snap->Ctrl[0x004u / 4u]);
             }
             KeMemoryBarrier();
-            QcdxWriteServiceDwordParam(L"LastMdssStage", 0x204u);
-            QcdxDpuRestoreSnapshot(a);
-            QcdxWriteServiceDwordParam(L"LastMdssStage", 0x205u);
+            {
+                LARGE_INTEGER dsiSettle;
+                dsiSettle.QuadPart = -10000LL; /* 1 ms */
+                KeDelayExecutionThread(KernelMode, FALSE, &dsiSettle);
+            }
+            if (!deferDpuRestore) {
+                QcdxDpuRestoreSnapshot(a);
+            }
         }
         a->MdssDsiClkGated = FALSE;
         a->MdssGdscCollapsed = FALSE;
-        QcdxWriteServiceDwordParam(L"LastMdssFail", failMask);
     } else if (wasGdscCollapsed) {
         a->MdssDsiClkGated = FALSE;
         a->MdssGdscCollapsed = FALSE;
-        QcdxWriteServiceDwordParam(L"LastMdssFail", failMask);
     } else if (a->MdssDsiClkGated && a->PanelDsi0) {
         WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0 + 0x11Cu), a->MdssSavedDsiClkCtrl);
         KeMemoryBarrier();
@@ -1462,7 +1493,9 @@ static VOID QcdxPanelUngateMdssLocked(QCDX_ADAPTER *a) {
     a->MdssGatedMask = 0u;
     a->MdssGatedGccMask = 0u;
     KeMemoryBarrier();
-    InterlockedExchange(&a->MdssClocksGated, 0);
+    if (!deferDpuRestore) {
+        InterlockedExchange(&a->MdssClocksGated, 0);
+    }
     a->MdssUngateCount++;
     QcdxTraceRecord(a, 0xFDu, 0x80000000u | failMask, a->MdssUngateCount, a->MdssLastGateLevel,
                     failMask ? STATUS_IO_TIMEOUT : STATUS_SUCCESS);
@@ -1471,7 +1504,7 @@ static VOID QcdxPanelUngateMdssLocked(QCDX_ADAPTER *a) {
 static VOID QcdxPanelStop(QCDX_ADAPTER *a) {
     if (!a) return;
     KeWaitForSingleObject(&a->DisplayPowerLock, Executive, KernelMode, FALSE, NULL);
-    QcdxPanelUngateMdssLocked(a);
+    QcdxPanelUngateMdssLocked(a, FALSE);
     a->PanelReady = FALSE;
     if (a->MdssDsiSnap) {
         ExFreePoolWithTag(a->MdssDsiSnap, QCDX_TAG);
@@ -1923,7 +1956,7 @@ static VOID QcdxDisplaySyncPanelPowerLocked(QCDX_ADAPTER *a) {
             }
         } else {
             BOOLEAN wasGdsc = a->MdssGdscCollapsed;
-            QcdxPanelUngateMdssLocked(a);
+            QcdxPanelUngateMdssLocked(a, wasGdsc);
             NTSTATUS clkSt = QcdxPanelStartClocksLocked(a);
             NTSTATUS pwrSt = clkSt;
             BOOLEAN wasSleeping = a->PanelSleeping;
@@ -1935,10 +1968,6 @@ static VOID QcdxDisplaySyncPanelPowerLocked(QCDX_ADAPTER *a) {
                     if (pwrSt != STATUS_DEVICE_BUSY && pwrSt != STATUS_IO_TIMEOUT) break;
                     KeDelayExecutionThread(KernelMode, FALSE, &retryDelay);
                 }
-            }
-            if (wasGdsc) {
-                QcdxWriteServiceDwordParam(L"LastMdssStage", 0x401u);
-                QcdxWriteServiceDwordParam(L"LastMdssFail", (ULONG)pwrSt);
             }
             if (NT_SUCCESS(pwrSt)) {
                 a->PanelSleeping = FALSE;
@@ -1953,7 +1982,11 @@ static VOID QcdxDisplaySyncPanelPowerLocked(QCDX_ADAPTER *a) {
                 (VOID)QcdxPanelApplyStateLocked(a, a->Brightness, TRUE, TRUE);
                 ULONG targetHz = DadaRateSupported(a->RefreshRate) ? a->RefreshRate : 120u;
                 (VOID)QcdxPanelApplyRateLocked(a, targetHz, FALSE, FALSE);
-                if (wasGdsc) QcdxWriteServiceDwordParam(L"LastMdssStage", 0x402u);
+                if (wasGdsc) {
+                    QcdxDpuRestoreSnapshot(a);
+                    KeMemoryBarrier();
+                    InterlockedExchange(&a->MdssClocksGated, 0);
+                }
                 a->LastHdrLutActive = FALSE;
                 a->LastHdrLutPeakNits = 0u;
                 a->LastHdrLutColorGen = 0u;
@@ -1980,13 +2013,15 @@ static VOID QcdxDisplaySyncPanelPowerLocked(QCDX_ADAPTER *a) {
                     a->LastHdrLutOsGammaGen = a->OsGamma ? a->OsGamma->Generation : 0u;
                 }
                 InterlockedExchange(&a->PanelSyncPending, 1);
-                if (wasGdsc) QcdxWriteServiceDwordParam(L"LastMdssStage", 0x403u);
+            } else if (wasGdsc) {
+                QcdxDpuRestoreSnapshot(a);
+                KeMemoryBarrier();
+                InterlockedExchange(&a->MdssClocksGated, 0);
             }
             KeMemoryBarrier();
             QcdxDpuNotifyPanelOn(a);
             InterlockedExchange(&a->FlipPending, 1);
             QcdxWakeDisplay(a);
-            if (wasGdsc) QcdxWriteServiceDwordParam(L"LastMdssStage", 0x404u);
         }
     } else {
         a->Visible = wantOn;

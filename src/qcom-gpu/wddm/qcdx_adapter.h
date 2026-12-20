@@ -583,6 +583,8 @@ struct QCDX_ADAPTER {
     BOOLEAN MdssDsiClkGated;
     BOOLEAN MdssDsiPllParked;
     BOOLEAN MdssGdscCollapsed;
+    BOOLEAN MdssMmcxUnvoted;
+    ULONG MdssSavedMmcxIdx;
     BOOLEAN MdssMiscCmdEnabled;
     PVOID MdssDsiSnap;
     ULONG MdssGateCount;
@@ -1090,3 +1092,7 @@ NTSTATUS APIENTRY QcdxUpdateNativeFenceLogs(const DXGKARG_UPDATENATIVEFENCELOGS 
 NTSTATUS QcdxNotifyNativeFenceResidency(QCDX_ADAPTER *adapter,
                                         const DXGK_BUILDPAGINGBUFFER_NOTIFY_FENCE_RESIDENCY *info);
 VOID QcdxNativeFenceDpcNotify(QCDX_ADAPTER *adapter);
+
+/* qcdx_iris_vpu.c: MDSS GDSC <-> mmcx.lvl RPMh rail coordination */
+BOOLEAN QcdxIrisTryUnvoteMmcxForMdss(QCDX_ADAPTER *adapter, PULONG savedIdxOut);
+VOID QcdxIrisRestoreMmcxForMdss(QCDX_ADAPTER *adapter, ULONG savedIdx);

@@ -3070,7 +3070,8 @@ NTSTATUS QcdxDpuSetCursorPosition(QCDX_ADAPTER *a, LONG x, LONG y, BOOLEAN visib
     KeMemoryBarrier();
     InterlockedIncrement64(&d->CursorQueued); /* Even: published */
     InterlockedExchange(&d->Kick, 1);
-    if (d->Timer && d->TxState == 0u) {
+    if (d->Timer && d->TxState == 0u &&
+        InterlockedCompareExchange(&a->MdssClocksGated, 0, 0) == 0) {
         DpuSetTimerExact(d->Timer, -1000LL);
     }
     KeReleaseSpinLock(&a->QueueLock, old);
@@ -3820,11 +3821,11 @@ static const ULONG kDpuExactOffs[] = {
     0x352D4u, 0x352D8u, 0x352DCu, 0x352E0u, 0x352E4u, 0x352E8u, 0x352ECu,
     /* MERGE_3D_0 (0x4E000) */
     0x4E000u, 0x4E004u,
-    /* PP_0 / PP_1 DSC enable (+0xA0) + DSC setup (+0xC8) + dither (+0xE0..+0xF8) */
-    0x690A0u, 0x690C8u, 0x690E0u, 0x690E4u, 0x690E8u, 0x690ECu, 0x690F0u, 0x690F4u, 0x690F8u,
-    0x6A0A0u, 0x6A0C8u, 0x6A0E0u, 0x6A0E4u, 0x6A0E8u, 0x6A0ECu, 0x6A0F0u, 0x6A0F4u, 0x6A0F8u,
-    /* DCE_0 common + ctl0/ctl1 (skip RO 0x80000 DSC_HW_VERSION) */
-    0x80004u,
+    /* PP_0 / PP_1 active width (+0x1C) + DSC enable (+0xA0) + DSC setup (+0xC8) + dither (+0xE0..+0xF8) */
+    0x6901Cu, 0x690A0u, 0x690C8u, 0x690E0u, 0x690E4u, 0x690E8u, 0x690ECu, 0x690F0u, 0x690F4u, 0x690F8u,
+    0x6A01Cu, 0x6A0A0u, 0x6A0C8u, 0x6A0E0u, 0x6A0E4u, 0x6A0E8u, 0x6A0ECu, 0x6A0F0u, 0x6A0F4u, 0x6A0F8u,
+    /* DCE_0 common (0x80000 = DSC_CMN_MAIN_CNF = 0x83: split + multiplex!) + ctl0/ctl1 */
+    0x80000u, 0x80004u,
     0x80F00u, 0x80F04u, 0x80F08u, 0x80F0Cu,
     0x80F80u, 0x80F84u, 0x80F88u, 0x80F8Cu,
 };
@@ -3839,7 +3840,8 @@ static const ULONG kDpuSsppExactOffs[] = {
 };
 
 #define QCDX_DPU_SNAP_MAX_PIPES  10u
-#define QCDX_DPU_DSC_ENC_WORDS   (0x8Cu / 4u) /* 0x000..0x088 */
+#define QCDX_DPU_DSC_ENC_WORDS   (0x9Cu / 4u) /* 0x000..0x098 (incl. RC_MAX_QP_2 & RC_RANGE_BPG_OFFSETS_0..2) */
+#define QCDX_DPU_SPR_WORDS       (0x200u / 4u) /* SPR_0 0x69400..0x695FC, SPR_1 0x6A400..0x6A5FC (sun-sde-common.dtsi) */
 #define QCDX_DPU_CTL0_WORDS      (0x144u / 4u) /* CTL_0 0x15000..0x15140 (includes LAYER_0/1 + EXT + ACTIVE) */
 
 typedef struct {
@@ -3849,6 +3851,8 @@ typedef struct {
     ULONG ExactVals[RTL_NUMBER_OF(kDpuExactOffs)];
     ULONG DscEnc0[QCDX_DPU_DSC_ENC_WORDS];
     ULONG DscEnc1[QCDX_DPU_DSC_ENC_WORDS];
+    ULONG Spr0[QCDX_DPU_SPR_WORDS];
+    ULONG Spr1[QCDX_DPU_SPR_WORDS];
     ULONG LmHdr[2][7];        /* LM_0/1: 0x00, 0x04, 0x08, 0x10, 0x14, 0x1C, 0x20 */
     ULONG LmStages[2][11][3]; /* LM_0/1 stages 0..10: +0x00, +0x04, +0x08 */
     ULONG PipeCount;
@@ -3881,6 +3885,10 @@ BOOLEAN QcdxDpuSaveSnapshot(QCDX_ADAPTER *a) {
     for (ULONG w = 0; w < QCDX_DPU_DSC_ENC_WORDS; w++) {
         snap->DscEnc0[w] = DpuRead(d, 0x80100u + w * 4u);
         snap->DscEnc1[w] = DpuRead(d, 0x80200u + w * 4u);
+    }
+    for (ULONG w = 0; w < QCDX_DPU_SPR_WORDS; w++) {
+        snap->Spr0[w] = DpuRead(d, 0x69400u + w * 4u);
+        snap->Spr1[w] = DpuRead(d, 0x6A400u + w * 4u);
     }
 
     static const ULONG lmBases[2] = { 0x44000u, 0x45000u };
@@ -3917,19 +3925,38 @@ VOID QcdxDpuRestoreSnapshot(QCDX_ADAPTER *a) {
     QCDX_DPU_REG_SNAP *snap = (QCDX_DPU_REG_SNAP *)d->RegSnap;
     if (!snap || !snap->Valid) return;
 
-    /* 1. Restore MDSS_TOP (UBWC static/ctrl/prediction only) */
+    /* 1. Restore MDSS_TOP (UBWC static/ctrl/prediction) & VBIF_RT memtype/ashared BEFORE any DPU fetch */
     for (ULONG i = 0; i < RTL_NUMBER_OF(kMdssTopSnapOffs); i++) {
         if (snap->MdssTop[i] != MAXULONG) {
             WRITE_REGISTER_ULONG((PULONG)(d->Mdss + kMdssTopSnapOffs[i]), snap->MdssTop[i]);
         }
     }
+    if (d->MdssUbwcUpdated) {
+        WRITE_REGISTER_ULONG((PULONG)(d->Mdss + 0x150u), 4u);
+        WRITE_REGISTER_ULONG((PULONG)(d->Mdss + 0x154u), 1u);
+    }
+    {
+        PHYSICAL_ADDRESS vbifPa;
+        vbifPa.QuadPart = 0x0AEB0000ULL;
+        PUCHAR vbif = (PUCHAR)MmMapIoSpaceEx(vbifPa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+        if (vbif) {
+            WRITE_REGISTER_ULONG((PULONG)(vbif + 0x160u), 0x33333333u); /* VBIF_OUT_AXI_AMEMTYPE_CONF0 */
+            WRITE_REGISTER_ULONG((PULONG)(vbif + 0x164u), 0x33333333u); /* VBIF_OUT_AXI_AMEMTYPE_CONF1 */
+            WRITE_REGISTER_ULONG((PULONG)(vbif + 0x170u), 0x00000000u); /* VBIF_OUT_AXI_ASHARED */
+            WRITE_REGISTER_ULONG((PULONG)(vbif + 0x174u), 0x00000000u); /* VBIF_OUT_AXI_AINNER */
+            WRITE_REGISTER_ULONG((PULONG)(vbif + 0x19Cu), 0xFFFFFFFFu); /* VBIF_ERR_CLR */
+            KeMemoryBarrier();
+            MmUnmapIoSpace(vbif, PAGE_SIZE);
+        }
+    }
     KeMemoryBarrier();
 
-    /* 2. Restore full CTL_0 (0x15000..0x15140: LAYER_0/1, EXT, TOP, ACTIVE; skip triggers/reset) */
+    /* 2. Restore full CTL_0 (0x15000..0x15140: LAYER_0/1, EXT, TOP, ACTIVE; skip triggers/reset/flush) */
     for (ULONG w = 0; w < QCDX_DPU_CTL0_WORDS; w++) {
         ULONG off = w * 4u;
-        if (off == 0x018u || off == 0x01Cu || off == 0x020u ||
-            off == 0x110u || off == 0x120u || off == 0x124u || off == 0x128u) {
+        if (off == 0x018u || off == 0x01Cu || off == 0x020u || off == 0x030u ||
+            off == 0x100u || off == 0x104u || off == 0x108u || off == 0x10Cu ||
+            off == 0x110u || off == 0x114u || off == 0x128u) {
             continue;
         }
         if (snap->Ctl0[w] != MAXULONG) {
@@ -3937,9 +3964,9 @@ VOID QcdxDpuRestoreSnapshot(QCDX_ADAPTER *a) {
         }
     }
 
-    /* 3. Restore exact DPU regs (deferring INTF_1 enable/TE-enable 0x210/0x280/0x284 until last) */
-    ULONG intf0Val = 0u, intfTe210Val = 0u, intfTeEnVal = 0u, intfTe284Val = 0u;
-    BOOLEAN hasIntf0 = FALSE, hasIntfTe210 = FALSE, hasIntfTeEn = FALSE, hasIntfTe284 = FALSE;
+    /* 3. Restore exact DPU regs (deferring INTF_1 enable/TE-enable 0x210/0x280/0x284/0x288/0x290 until last) */
+    ULONG intf0Val = 0u, intfTe210Val = 0u, intfTeEnVal = 0u, intfTe284Val = 0u, intfTe288Val = 0u, intfTe290Val = 0u;
+    BOOLEAN hasIntf0 = FALSE, hasIntfTe210 = FALSE, hasIntfTeEn = FALSE, hasIntfTe284 = FALSE, hasIntfTe288 = FALSE, hasIntfTe290 = FALSE;
     for (ULONG i = 0; i < RTL_NUMBER_OF(kDpuExactOffs); i++) {
         ULONG addr = kDpuExactOffs[i];
         ULONG val = snap->ExactVals[i];
@@ -3947,15 +3974,23 @@ VOID QcdxDpuRestoreSnapshot(QCDX_ADAPTER *a) {
         if (addr == 0x35210u) { intfTe210Val = val; hasIntfTe210 = TRUE; continue; }
         if (addr == 0x35280u) { intfTeEnVal = val; hasIntfTeEn = TRUE; continue; }
         if (addr == 0x35284u) { intfTe284Val = val; hasIntfTe284 = TRUE; continue; }
+        if (addr == 0x35288u) { intfTe288Val = val; hasIntfTe288 = TRUE; continue; }
+        if (addr == 0x35290u) { intfTe290Val = val; hasIntfTe290 = TRUE; continue; }
+        if (addr == 0x35298u || addr == 0x352ACu || addr == 0x352B0u) continue;
+        if (addr == 0x352B4u && val != MAXULONG) val &= ~0x80000000u; /* keep autorefresh disabled on wake */
         if (val != MAXULONG) {
             DpuWrite(d, addr, val);
         }
     }
 
-    /* 4. Restore DCE_0 enc0 & enc1 */
+    /* 4. Restore DCE_0 enc0 & enc1 and DSPP_0/1 SPR (Pentile 4:2:2 packing for DSC Native 4:2:2) */
     for (ULONG w = 0; w < QCDX_DPU_DSC_ENC_WORDS; w++) {
         if (snap->DscEnc0[w] != MAXULONG) DpuWrite(d, 0x80100u + w * 4u, snap->DscEnc0[w]);
         if (snap->DscEnc1[w] != MAXULONG) DpuWrite(d, 0x80200u + w * 4u, snap->DscEnc1[w]);
+    }
+    for (ULONG w = 1u; w < QCDX_DPU_SPR_WORDS; w++) {
+        if (snap->Spr0[w] != MAXULONG) DpuWrite(d, 0x69400u + w * 4u, snap->Spr0[w]);
+        if (snap->Spr1[w] != MAXULONG) DpuWrite(d, 0x6A400u + w * 4u, snap->Spr1[w]);
     }
 
     /* 5. Restore LM_0 & LM_1 */
@@ -3973,7 +4008,7 @@ VOID QcdxDpuRestoreSnapshot(QCDX_ADAPTER *a) {
         }
     }
 
-    /* 6. Restore active SSPP pipes */
+    /* 6. Restore active SSPP pipes & clear any latched UBWC error status */
     for (ULONG p = 0; p < snap->PipeCount && p < QCDX_DPU_SNAP_MAX_PIPES; p++) {
         ULONG base = snap->PipeBases[p];
         for (ULONG k = 0; k < RTL_NUMBER_OF(kDpuSsppExactOffs); k++) {
@@ -3982,26 +4017,40 @@ VOID QcdxDpuRestoreSnapshot(QCDX_ADAPTER *a) {
                 DpuWrite(d, base + kDpuSsppExactOffs[k], val);
             }
         }
+        DpuWrite(d, base + 0x138u, 0x80000000u);
     }
     KeMemoryBarrier();
 
-    /* 7. Re-enable INTF_1 TE (0x280, 0x284, 0x210 per Android sde_hw_intf_enable_te) & timing engine */
+    /* 7. Re-enable INTF_1 TE in exact Android sde_hw_intf_setup_te_config + enable_te order */
     if (hasIntfTeEn && intfTeEnVal != MAXULONG) DpuWrite(d, 0x35280u, intfTeEnVal);
+    if (hasIntfTe288 && intfTe288Val != MAXULONG) DpuWrite(d, 0x35288u, intfTe288Val);
+    if (hasIntfTe290 && intfTe290Val != MAXULONG) DpuWrite(d, 0x35290u, intfTe290Val);
     if (hasIntfTe284 && intfTe284Val != MAXULONG) DpuWrite(d, 0x35284u, intfTe284Val);
     if (hasIntfTe210 && intfTe210Val != MAXULONG) DpuWrite(d, 0x35210u, intfTe210Val);
     if (hasIntf0 && intf0Val != MAXULONG && intf0Val != 0u) DpuWrite(d, 0x35000u, intf0Val);
     KeMemoryBarrier();
 
-    /* 8. Arm double-buffered CTL_0 / INTF_1 / MERGE_3D_0 / DSC_0,1 / LM_0,1 / SSPP flush. */
+    /* 8. Arm double-buffered CTL_0 / INTF_1 / PERIPH / MERGE_3D_0 / DSC_0,1 / LM_0,1 / SSPP flush.
+     *    Exact Xiaomi 15 dada-v-oss sde_hw_ctl.c offsets:
+     *      0x100 = CTL_MERGE_3D_FLUSH (bit 23)
+     *      0x104 = CTL_DSC_FLUSH      (bit 22)
+     *      0x110 = CTL_INTF_FLUSH     (bit 31)
+     *      0x128 = CTL_PERIPH_FLUSH   (bit 30) */
     ULONG intfAct = DpuRead(d, 0x150F4u);
     ULONG m3dAct  = DpuRead(d, 0x150E4u);
     ULONG dscAct  = DpuRead(d, 0x150E8u);
-    if (intfAct != MAXULONG && intfAct != 0u) DpuWrite(d, 0x15110u, intfAct);
-    if (m3dAct  != MAXULONG && m3dAct  != 0u) DpuWrite(d, 0x15120u, m3dAct);
-    if (dscAct  != MAXULONG && dscAct  != 0u) DpuWrite(d, 0x15124u, dscAct);
+    if (m3dAct  != MAXULONG && m3dAct  != 0u) DpuWrite(d, 0x15100u, m3dAct);
+    if (dscAct  != MAXULONG && dscAct  != 0u) DpuWrite(d, 0x15104u, dscAct);
+    if (intfAct != MAXULONG && intfAct != 0u) {
+        DpuWrite(d, 0x15110u, intfAct);
+        DpuWrite(d, 0x15128u, intfAct);
+    }
+    /* Flush DSPP_0/1 SPR (sde_hw_ctl.c:221 [SDE_DSPP_SPR] = BIT(8), CTL_FLUSH DSPP_IDX = BIT(29)) */
+    DpuWrite(d, 0x1513Cu, (1u << 8));
+    DpuWrite(d, 0x15140u, (1u << 8));
     ULONG flushMask = (1u << 0) | (1u << 1) | (1u << 6) | (1u << 7) |
                       (1u << 8) | (1u << 9) | (1u << 17) | (1u << 22) |
-                      (1u << 23) | (1u << 31);
+                      (1u << 23) | (1u << 29) | (1u << 30) | (1u << 31);
     for (ULONG i = 0; i < d->CtlCount; i++) {
         flushMask |= d->Ctls[i].Mask;
     }
