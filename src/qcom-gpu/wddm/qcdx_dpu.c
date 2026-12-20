@@ -3992,6 +3992,8 @@ VOID QcdxDpuRestoreSnapshot(QCDX_ADAPTER *a) {
     KeMemoryBarrier();
     QcdxWriteServiceDwordParam(L"LastMdssStage", 0x308u);
 
+    /* REG_DMA lives inside MDSS_CORE_GDSC: force re-init before next LUT DMA upload. */
+    d->RegDmaInited = FALSE;
     if (d->ColorActive) {
         InterlockedExchange(&d->ColorDirty, 1);
     }

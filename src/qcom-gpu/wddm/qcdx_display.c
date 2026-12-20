@@ -1918,6 +1918,7 @@ static VOID QcdxDisplaySyncPanelPowerLocked(QCDX_ADAPTER *a) {
                 }
             }
         } else {
+            BOOLEAN wasGdsc = a->MdssGdscCollapsed;
             QcdxPanelUngateMdssLocked(a);
             NTSTATUS clkSt = QcdxPanelStartClocksLocked(a);
             NTSTATUS pwrSt = clkSt;
@@ -1930,6 +1931,10 @@ static VOID QcdxDisplaySyncPanelPowerLocked(QCDX_ADAPTER *a) {
                     if (pwrSt != STATUS_DEVICE_BUSY && pwrSt != STATUS_IO_TIMEOUT) break;
                     KeDelayExecutionThread(KernelMode, FALSE, &retryDelay);
                 }
+            }
+            if (wasGdsc) {
+                QcdxWriteServiceDwordParam(L"LastMdssStage", 0x401u);
+                QcdxWriteServiceDwordParam(L"LastMdssFail", (ULONG)pwrSt);
             }
             if (NT_SUCCESS(pwrSt)) {
                 a->PanelSleeping = FALSE;
@@ -1944,6 +1949,7 @@ static VOID QcdxDisplaySyncPanelPowerLocked(QCDX_ADAPTER *a) {
                 (VOID)QcdxPanelApplyStateLocked(a, a->Brightness, TRUE, TRUE);
                 ULONG targetHz = DadaRateSupported(a->RefreshRate) ? a->RefreshRate : 120u;
                 (VOID)QcdxPanelApplyRateLocked(a, targetHz, FALSE, FALSE);
+                if (wasGdsc) QcdxWriteServiceDwordParam(L"LastMdssStage", 0x402u);
                 a->LastHdrLutActive = FALSE;
                 a->LastHdrLutPeakNits = 0u;
                 a->LastHdrLutColorGen = 0u;
@@ -1970,11 +1976,13 @@ static VOID QcdxDisplaySyncPanelPowerLocked(QCDX_ADAPTER *a) {
                     a->LastHdrLutOsGammaGen = a->OsGamma ? a->OsGamma->Generation : 0u;
                 }
                 InterlockedExchange(&a->PanelSyncPending, 1);
+                if (wasGdsc) QcdxWriteServiceDwordParam(L"LastMdssStage", 0x403u);
             }
             KeMemoryBarrier();
             QcdxDpuNotifyPanelOn(a);
             InterlockedExchange(&a->FlipPending, 1);
             QcdxWakeDisplay(a);
+            if (wasGdsc) QcdxWriteServiceDwordParam(L"LastMdssStage", 0x404u);
         }
     } else {
         a->Visible = wantOn;
