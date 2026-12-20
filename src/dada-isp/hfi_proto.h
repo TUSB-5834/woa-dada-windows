@@ -13,6 +13,10 @@
 #include <stddef.h>
 
 /* ---- ICP v2.1 Host CSR offsets (relative to 0x0AC06000 / 0x0AC16000) ---- */
+#define ICP_CSR_CORE_CFG              0x000u  /* Power-resume core config (0x10) */
+#define ICP_CSR_STANDBY_CTL           0x004u  /* Power-resume standby/wakeup ctrl (0x200) */
+#define ICP_CSR_CORE_STATUS           0x00Cu  /* Core idle/WFI status (bit 7 = 0x80) */
+#define ICP_CSR_NOC_QOS               0x010u  /* DT qos-val (0x808) */
 #define ICP_CSR_HFI_VERSION           0x024u  /* Firmware writes 0x01000100 */
 #define ICP_CSR_HOST_INIT_REQ         0x028u  /* Host writes 1 after setting shared mem/qtbl */
 #define ICP_CSR_ICP_INIT_RESP         0x02Cu  /* Firmware writes non-zero when HFI ready */
@@ -108,20 +112,37 @@
 #define DADA_HFI_DEBUG_LVL_ALL                0x0000003Fu /* LOW|MED|HIGH|ERR|FATAL|PERF */
 #define DADA_HFI_DEBUG_MODE_QUEUE             0x00000001u
 
-/* Domain 1 (IPE on ICP0) Async Command Opcodes & Config constants */
-#define DADA_HFI_IPE_OPCODE_CONFIG_IO         0x00000001u
-#define DADA_HFI_IPE_OPCODE_FRAME_PROCESS     0x00000002u
-#define DADA_HFI_IPE_OPCODE_ABORT             0x00000003u
-#define DADA_HFI_IPE_OPCODE_DESTROY           0x00000004u
+/* Domain 1 (BPS & IPE on ICP0) Async Command Opcodes (verified against CAMERA_ICP.elf
+ * ProcessAsyncCommand jump table at .rodata 0x005694: 1..4 = BPS, 5..8 = IPE) */
+#define DADA_HFI_BPS_OPCODE_CONFIG_IO         0x00000001u
+#define DADA_HFI_BPS_OPCODE_FRAME_PROCESS     0x00000002u
+#define DADA_HFI_BPS_OPCODE_ABORT             0x00000003u
+#define DADA_HFI_BPS_OPCODE_DESTROY           0x00000004u
+
+#define DADA_HFI_IPE_OPCODE_CONFIG_IO         0x00000005u
+#define DADA_HFI_IPE_OPCODE_FRAME_PROCESS     0x00000006u
+#define DADA_HFI_IPE_OPCODE_ABORT             0x00000007u
+#define DADA_HFI_IPE_OPCODE_DESTROY           0x00000008u
 
 #define DADA_IPE_MAX_IMAGES                   73u
 #define DADA_IPE_MAX_BATCH                    16u
 #define DADA_IPE_MAX_PASSES                   7u
 #define DADA_IPE_SLOUT_MAX_PORTS              43u
 #define DADA_IPE_IMG_IN_FULL                  0u  /* IPE_INPUT_IMAGE_FULL */
+#define DADA_IPE_IMG_IN_DS_4                  1u  /* OUTSIDE_INPUT_DS_4 */
+#define DADA_IPE_IMG_IN_DS_16                 2u  /* OUTSIDE_INPUT_DS_16 */
+#define DADA_IPE_IMG_IN_DS_64                 3u  /* OUTSIDE_INPUT_DS_64 */
+#define DADA_IPE_IMG_IN_REF                   4u  /* OUTSIDE_INPUT_REF */
+#define DADA_IPE_IMG_IN_REF_DS_4              5u  /* OUTSIDE_INPUT_REF_DS_4 */
+#define DADA_IPE_IMG_IN_REF_DS_16             6u  /* OUTSIDE_INPUT_REF_DS_16 */
+#define DADA_IPE_IMG_IN_REF_DS_64             7u  /* OUTSIDE_INPUT_REF_DS_64 */
 #define DADA_IPE_IMG_OUT_DISPLAY              8u  /* IPE_OUTPUT_IMAGE_DISPLAY */
 #define DADA_IPE_IMG_OUT_VIDEO                9u  /* IPE_OUTPUT_IMAGE_VIDEO */
-#define DADA_IPE_IMG_OUT_REF_DS_64            13u /* IPE_OUTPUT_REF_DS_64 (required by SM8750 NPS_ONLY pass) */
+#define DADA_IPE_IMG_OUT_REF                  10u /* IPE_OUTPUT_IMAGE_FULL_REF */
+#define DADA_IPE_IMG_OUT_REF_DS_4             11u /* IPE_OUTPUT_REF_DS_4 */
+#define DADA_IPE_IMG_OUT_REF_DS_16            12u /* IPE_OUTPUT_REF_DS_16 */
+#define DADA_IPE_IMG_OUT_REF_DS_64            13u /* IPE_OUTPUT_REF_DS_64 */
+#define DADA_IPE_IMG_SCRATCH                  16u /* IPE_INPUT_OUTPUT_SCRATCHBUFFER */
 #define DADA_IPE_STRIPE_PORT_MAIN_FETCH       0u  /* IPE_MAIN_FETCH */
 #define DADA_IPE_STRIPE_PORT_DISP_OUT         21u /* IPE_DISP_OUT */
 #define DADA_IPE_STRIPE_PORT_VIDEO_OUT        22u /* IPE_VIDEO_OUT */
@@ -131,7 +152,9 @@
 #define DADA_IPE_OPMODE_NRT                   1u
 #define DADA_IPE_OPMODE_SRT                   2u
 #define DADA_IPE_TOPOLOGY_DEFAULT             0u
-#define DADA_IPE_TOPOLOGY_NPS_ONLY            13u /* CAMERA_ICP.elf 0x4f94 -> 0x52c54 -> single-pass 0x547f4 (no REF_DS_64) */
+#define DADA_IPE_TOPOLOGY_NO_NPS_LTM          3u  /* CAMERA_ICP.elf _IpeTopologyType enum: 3 (NO_NPS_LTM) */
+#define DADA_IPE_TOPOLOGY_NPS_ONLY            5u  /* CAMERA_ICP.elf _IpeTopologyType enum: 5 (MAX=9) */
+#define DADA_IPE_TOPOLOGY_MAX                 9u
 #define DADA_IPE_IQ_SETTINGS_BYTES            0x1BACu
 #define DADA_IPE_ICA_GEO_PARAMS_BYTES         0x0260u
 
@@ -152,6 +175,12 @@
 /* Default SM8750 dada.dtb UBWC static config values for IPE0 (ICP0) and OFE (ICP1) */
 #define DADA_SM8750_UBWC_FETCH_CFG            0x0003F083u
 #define DADA_SM8750_UBWC_WRITE_CFG            0x0001620Fu
+
+/* Titan980 (SM8750) CAMERA_ICP.elf & CAMERA_ICP_1.elf both set chipInfo.addressExtnEnabled (+0x8C) = 1:
+ * Every image/scratch FrameBufferPtr (buf_ptr[]) is encoded as PA >> 8 (256-byte granularity), while
+ * CPU/CDM addresses (strip_lib_out_addr, iq_settings_addr, aux1_addr, cdm_buf_addr) remain unshifted. */
+#define DADA_HFI_ADDR_EXTN_SHIFT              8u
+#define DADA_HFI_ADDR_EXTN_ALIGN              (1u << DADA_HFI_ADDR_EXTN_SHIFT)
 
 /* OFE Image Formats & Ports (verified against CAMERA_ICP_1.b08 .rodata tables 0x4418..0x4570) */
 #define DADA_OFE_MAX_PASSES                   10u
@@ -177,16 +206,78 @@
 #define DADA_OFE_SHMEM_AUX_BYTES              0x10000u
 
 #define DADA_HW_MAX_STRIPE_WIDTH              4096u
+#define DADA_OFE_MAX_STRIPE_WIDTH             448u   /* CAMERA_ICP_1.elf OfeCoreInfo980v1.lineBufferSize (0x1C0) */
+#define DADA_IPE_MIN_STRIPE_WIDTH             30u    /* CAMERA_ICP.elf ipeicaconfigurator.c:687..690 */
+#define DADA_IPE_MAX_STRIPE_WIDTH             336u   /* CAMERA_ICP.elf ipeicaconfigurator.c:693..695 & IpeCoreInfo980v1 (0x150) */
+#define DADA_OFE_SLOUT_HEADER_BYTES           1500u  /* 0x05DC (_OFE_StripingLibOutput) */
 #define DADA_OFE_SLOUT_STRIPE_OFFSET          1500u  /* +0x5DC */
-#define DADA_OFE_SLOUT_STRIPE_STRIDE          244u   /* +0xF4 (CAMERA_ICP_1.b17 0x440142e / 0x440171d) */
-#define DADA_OFE_SLOUT_MAX_STRIPES            16u
+#define DADA_OFE_SLOUT_STRIPE_STRIDE          1752u  /* 0x06D8 (_Ofe_StripingLibOutPerStripe, CAMERA_ICP_1.elf DWARF) */
+#define DADA_OFE_SLOUT_MAX_STRIPES            32u    /* 1500 + 32*1752 = 57,564 B < 64 KiB (covers up to 14,336 px) */
+#define DADA_IPE_SLOUT_MAX_STRIPES            32u    /* covers up to 10,752 px (8K=23 stripes, 50MP=25 stripes) */
+
+#define DADA_OFE_SHMEM_IQ_OFF                 DADA_OFE_SHMEM_AUX_OFF /* 0xA0000: 64 KiB _OfePassIQSettings slot */
+#define DADA_OFE_IQ_SETTINGS_BYTES            0x0290u /* 656 B (_OfePassIQSettings, CAMERA_ICP_1.elf DWARF) */
+/* Host external CDM staging sub-region inside the unused upper slice of the 64 KiB IQ/AUX slot
+ * ([0x0000..0x028F] holds _OfePassIQSettings; [0x1000..0x2000) holds _CDMProgramArray + CDM 1.1 stream). */
+#define DADA_OFE_HOST_CDM_IN_IQ_OFF           0x1000u
+#define DADA_OFE_HOST_CDM_PAYLOAD_OFF         0x0040u /* 64-byte aligned CDM command payload offset */
+#define DADA_OFE_HOST_CDM_TOTAL_BYTES         0x1000u /* 4 KiB host CDM sub-region */
+
+/* Titan CDM 1.1 command IDs (CAMERA_ICP_1.elf DWARF cdmpayload.h CDM_CMD_ID) */
+#define DADA_CDM_CMD_DMI                      1u
+#define DADA_CDM_CMD_REG_CONT                 3u
+#define DADA_CDM_CMD_REG_RANDOM               4u
+#define DADA_CDM_CMD_BUF_INDIRECT             5u
+#define DADA_CDM_CMD_GEN_IRQ                  6u
+#define DADA_CDM_CMD_WAIT_EVENT               7u
+#define DADA_CDM_CMD_CHANGE_BASE              8u
+#define DADA_CDM_CMD_WAIT_COMP_EVENT          12u
+#define DADA_CDM_CMD_CLEAR_COMP_EVENT         13u
+
+/* _OfeProgramType values (CAMERA_ICP_1.elf DWARF ofe_data.h:140 & AddBLs @ 0x0002bd9c) */
+#define DADA_HFI_CDM_PROG_TYPE_CONV21_LUT     0u
+#define DADA_HFI_CDM_PROG_TYPE_GENERIC        24u     /* PROGRAM_TYPE_GENERIC (non-LUT register writes) */
+#define DADA_HFI_CDM_PROG_TYPE_SKIP           255u    /* PROGRAM_TYPE_SKIP */
+
+/* Titan980 OFE MAIN / ANCHOR hardware register bases (CAMERA_ICP_1.elf ClcListOfe, instBaseAddrs_Crc, ofeSwiOffsets) */
+#define DADA_OFE_REG_MAIN_DEMUX_BASE          0x003C60u /* +0x00 cfg, +0x08..+0x0C (2 regs) */
+#define DADA_OFE_REG_MAIN_COLOR_XFORM_BASE    0x004F60u /* +0x00 cfg, +0x08..+0x4C (18 regs) */
+#define DADA_OFE_REG_CRC_VID_FULL_Y_BASE      0x005F60u /* instBaseAddrs_Crc[14] (OFE_CRC_VID_FULL_Y) */
+#define DADA_OFE_REG_CRC_VID_FULL_C_BASE      0x006160u /* instBaseAddrs_Crc[15] (OFE_CRC_VID_FULL_C) */
+#define DADA_OFE_REG_CRC_DISP_FULL_Y_BASE     0x006B60u /* instBaseAddrs_Crc[16] (OFE_CRC_DISP_FULL_Y) */
+#define DADA_OFE_REG_CRC_DISP_FULL_C_BASE     0x006D60u /* instBaseAddrs_Crc[17] (OFE_CRC_DISP_FULL_C) */
+#define DADA_OFE_REG_MAIN_CONV21_BASE         0x009A60u /* +0x00 cfg, +0x08..+0x10 (3 regs) */
+#define DADA_OFE_REG_ANCHOR_WB_GAIN_BASE      0x00D860u /* +0x00 cfg, +0x08..+0x28 (9 regs) */
+#define DADA_OFE_REG_ANCHOR_DEMOSAIC_BASE     0x00DC60u /* +0x00 cfg, +0x08, +0x10..+0x14 */
+
+/* OFE CRCv13 per-instance register offsets (decoded from CrcAddPassParamsV13 @ 0x04400228) */
+#define DADA_OFE_CRC_OFF_MODULE_CFG           0x00u
+#define DADA_OFE_CRC_OFF_CH0_ROUND_CFG        0x10u
+#define DADA_OFE_CRC_OFF_CH0_CLAMP_MIN        0x14u
+#define DADA_OFE_CRC_OFF_CH1_ROUND_CFG        0x18u
+#define DADA_OFE_CRC_OFF_CH1_CLAMP_MIN        0x1Cu
+#define DADA_OFE_CRC_OFF_CH2_ROUND_CFG        0x20u
+#define DADA_OFE_CRC_OFF_CH2_CLAMP_MIN        0x24u
+#define DADA_OFE_CRC_OFF_CH0_CLAMP_MAX        0x28u
+#define DADA_OFE_CRC_OFF_CH1_CLAMP_MAX        0x2Cu
+#define DADA_OFE_CRC_OFF_CH2_CLAMP_MAX        0x30u
+#define DADA_OFE_UNPACK_PLAIN_8               1u
+#define DADA_OFE_UNPACK_PLAIN_16_10           2u
+#define DADA_OFE_UNPACK_TP_10                 11u
+#define DADA_OFE_UNPACK_MIPI_8                12u
+#define DADA_OFE_UNPACK_MIPI_10               13u /* UNPACKER_MODE_MIPI_10 (CAMERA_ICP_1.elf DWARF) */
+#define DADA_OFE_UNPACK_MIPI_12               14u
+#define DADA_OFE_UNPACK_MIPI_14               15u
+#define DADA_OFE_UNPACK_PLAIN_16_16           16u
+#define DADA_OFE_TOP_CFG0_DISP_DS4_R2PD_DIS   (1u << 17)
+#define DADA_OFE_TOP_CFG0_VID_DS4_R2PD_DIS    (1u << 18)
 
 /* IPE0 (ICP0) SHARED_MEM sub-allocations inside 704 KiB [0x140000..0x1F0000) */
 #define DADA_IPE_SHMEM_CONFIG_IO_OFF          0x00000u /* 14,264 B (64 KiB slot) */
 #define DADA_IPE_SHMEM_FRAME_PROC_OFF         0x10000u /* 69,592 B (128 KiB slot) */
-#define DADA_IPE_SHMEM_SLOUT_OFF              0x30000u /* 64 KiB MultiFrame + stripe[0] */
-#define DADA_IPE_SHMEM_SLOUT_BYTES            0x10000u
-#define DADA_IPE_SHMEM_IQ_OFF                 0x40000u /* 7,084 B IpeIQSettings (64 KiB slot) */
+#define DADA_IPE_SHMEM_SLOUT_OFF              0x30000u /* 128 KiB MultiFrame + up to 32 stripes (89,880 B) */
+#define DADA_IPE_SHMEM_SLOUT_BYTES            0x20000u
+#define DADA_IPE_SHMEM_IQ_OFF                 0x50000u /* 7,084 B IpeIQSettings (64 KiB slot -> ends 0x60000 <= 0xB0000) */
 #define DADA_IPE_SHMEM_IQ_BYTES               0x10000u
 #define DADA_ISP_CDM_BUF_BYTES                0x80000u /* Dedicated 512 KiB <4 GiB CDM + HangDump DMA buffer */
 
@@ -370,7 +461,7 @@ typedef struct _DADA_OFE_IMAGE_DESC {
     uint32_t pix_align;                            /* +0x10 (0=LSB,1=MSB) */
     uint32_t yuv422_order;                         /* +0x14 */
     uint32_t byte_swap;                            /* +0x18 */
-    uint32_t reserved_1c[9];                       /* +0x1C..+0x3F (36 B; crop/ubwc/misc) */
+    uint32_t reserved_1c[9];                       /* +0x1C..+0x3F (36 B; [0]=ubwcVersion, [1]=ubwcLossyMode, [2]=ubwcBwLimit) */
     DADA_OFE_BUF_LAYOUT buf_layout[DADA_OFE_MAX_PLANES];      /* +0x40 (24 B: FE0 [0x9e4] & WE [0x1e14] stride!) */
     DADA_OFE_BUF_LAYOUT meta_buf_layout[DADA_OFE_MAX_PLANES]; /* +0x58 (24 B) */
 } DADA_OFE_IMAGE_DESC;
@@ -537,6 +628,31 @@ typedef struct _DADA_HFI_SFR_HDR {
     uint8_t  data[1];
 } DADA_HFI_SFR_HDR;
 
+/* Exact match to CAMERA_ICP_1.elf DWARF: _CdmProgram (fwdefs.h:112, 0x18 B)
+ * and CDM_BASE_LENGHT / _cdm_base_length (cdmpayload.h:197, 0x08 B):
+ *   base             = unshifted 32-bit PA of CDM command buffer
+ *   len_and_reserved = ((payload_bytes - 1u) << 12u) | 0u (verified in cdmtools.c & blpairaccumulator.c) */
+typedef struct _DADA_HFI_CDM_PROGRAM {
+    uint32_t base;                     /* +0x00 */
+    uint32_t len_and_reserved;         /* +0x04: bits [31:12] = LEN (bytes - 1), [11:0] = RESERVED */
+    uint32_t program_type;             /* +0x08: _OfeProgramType (24 = PROGRAM_TYPE_GENERIC) */
+    uint32_t uid;                      /* +0x0C */
+    uint32_t has_single_reg;           /* +0x10 */
+    uint32_t buf_alloc_internally;     /* +0x14: 0 = external host buffer */
+} DADA_HFI_CDM_PROGRAM;
+
+/* Exact match to CAMERA_ICP_1.elf DWARF: _CDMProgramArray (fwdefs.h:133, 0x20 B for 1 program) */
+typedef struct _DADA_HFI_CDM_PROGRAM_ARRAY {
+    uint32_t             allocator;    /* +0x00: 0 = external */
+    uint32_t             num_programs; /* +0x04 */
+    DADA_HFI_CDM_PROGRAM programs[1];  /* +0x08 */
+} DADA_HFI_CDM_PROGRAM_ARRAY;
+
+typedef struct _DADA_CDM_REG_PAIR {
+    uint32_t reg_offset;               /* 24-bit HW register offset (4-byte aligned) */
+    uint32_t value;
+} DADA_CDM_REG_PAIR;
+
 typedef struct _DADA_ICP_ELF32_EHDR {
     uint8_t  ident[16];
     uint16_t type;
@@ -600,9 +716,15 @@ _Static_assert(offsetof(DADA_OFE_FRAME_PROCESS, hdr_34264) == 0x34264u, "FP hdr_
 _Static_assert(offsetof(DADA_OFE_FRAME_PROCESS, request_id) == 0x3426Cu, "FP request_id offset mismatch");
 _Static_assert(offsetof(DADA_OFE_FRAME_PROCESS, frames_in_batch) == 0x3427Cu, "FP frames_in_batch offset mismatch");
 _Static_assert(offsetof(DADA_OFE_FRAME_PROCESS, reconfig_io_flag) == 0x34280u, "FP reconfig_io_flag offset mismatch");
+_Static_assert(offsetof(DADA_OFE_FRAME_PROCESS, aux0_addr) == 0x3E46Cu, "FP cdmProgramAddr offset mismatch");
+_Static_assert(offsetof(DADA_OFE_FRAME_PROCESS, aux0_size) == 0x3E470u, "FP cdmProgramTotalSize offset mismatch");
 _Static_assert(offsetof(DADA_OFE_FRAME_PROCESS, strip_lib_out_addr) == 0x3E47Cu, "FP slout offset mismatch");
 _Static_assert(offsetof(DADA_OFE_FRAME_PROCESS, cdm_buf_addr) == 0x3E494u, "FP cdm_buf_addr offset mismatch");
 _Static_assert(sizeof(DADA_OFE_FRAME_PROCESS) == 0x3E4A8u, "OFE_FRAME_PROCESS size mismatch");
+_Static_assert(sizeof(DADA_HFI_CDM_PROGRAM) == 0x18u, "DADA_HFI_CDM_PROGRAM size mismatch");
+_Static_assert(offsetof(DADA_HFI_CDM_PROGRAM, program_type) == 0x08u, "CDM_PROGRAM program_type offset mismatch");
+_Static_assert(offsetof(DADA_HFI_CDM_PROGRAM_ARRAY, programs) == 0x08u, "CDM_PROGRAM_ARRAY programs offset mismatch");
+_Static_assert(sizeof(DADA_HFI_CDM_PROGRAM_ARRAY) == 0x20u, "DADA_HFI_CDM_PROGRAM_ARRAY size mismatch");
 
 _Static_assert(sizeof(DADA_IPE_CONFIG_IO_DATA) == 0x37ACu, "IPE_CONFIG_IO_DATA size mismatch");
 _Static_assert(offsetof(DADA_IPE_CONFIG_IO_DATA, mux_mode) == 0x2004u, "IPE mux_mode offset mismatch");
@@ -694,6 +816,21 @@ int  DadaHfiBuildOfeConfigIo(DADA_OFE_CONFIG_IO *cfg, uint32_t width, uint32_t h
                              uint32_t out_port, uint32_t out_format, uint64_t user_data);
 int  DadaHfiBuildOfeSlout(uint8_t *slout_va, uint32_t slout_bytes,
                           uint32_t width, uint32_t height, uint32_t out_port, uint32_t skip_flags);
+int  DadaHfiBuildOfeIqSettings(uint8_t *iq_va, uint32_t iq_bytes,
+                               uint32_t in_format, uint32_t out_port, uint32_t out_format);
+int  DadaHfiSetOfeIqSettings(DADA_OFE_FRAME_PROCESS *fp, uint32_t iq_iova, uint32_t iq_bytes);
+uint32_t DadaHfiEncodeCdmBaseLength(uint32_t payload_bytes);
+int  DadaHfiBuildCdmRegRandomProgram(uint8_t *cdm_prog_va, uint32_t cdm_prog_bytes,
+                                     uint32_t cdm_prog_iova, uint32_t program_type,
+                                     const DADA_CDM_REG_PAIR *pairs, uint32_t num_pairs,
+                                     uint32_t *out_array_bytes, uint32_t *out_total_bytes);
+int  DadaHfiBuildOfeHostCdm(uint8_t *cdm_prog_va, uint32_t cdm_prog_bytes,
+                            uint32_t cdm_prog_iova, uint32_t out_port, uint32_t out_format,
+                            uint32_t *out_array_bytes, uint32_t *out_total_bytes);
+int  DadaHfiSetOfeHostCdm(DADA_OFE_FRAME_PROCESS *fp, uint32_t cdm_prog_iova,
+                          uint32_t array_bytes, uint32_t total_bytes);
+int  DadaHfiSetIpeHostCdm(DADA_IPE_FRAME_PROCESS *fp, uint32_t cdm_prog_base_iova,
+                          uint32_t pre_ltm_offset, uint32_t post_ltm_offset);
 int  DadaHfiBuildOfeFrameProcess(DADA_OFE_FRAME_PROCESS *fp, uint32_t request_id,
                                  uint32_t in_port, uint32_t in_iova,
                                  uint32_t out_port, uint32_t out_y_iova, uint32_t out_uv_iova,
@@ -760,7 +897,22 @@ int  DadaHfiBuildIpeFrameProcess(DADA_IPE_FRAME_PROCESS *fp, uint32_t request_id
                                  uint32_t slout_iova, uint32_t iq_iova,
                                  uint32_t cdm_buf_iova, uint32_t cdm_buf_size,
                                  uint64_t user_arg);
+int  DadaHfiSetIpeScratchBuffer(DADA_IPE_FRAME_PROCESS *fp, uint32_t scratch_iova);
 int  DadaHfiSetIpeRefDs64Buffer(DADA_IPE_FRAME_PROCESS *fp, uint32_t ds64_iova);
+int  DadaHfiSetIpeRefBuffers(DADA_IPE_FRAME_PROCESS *fp,
+                             uint32_t ref_y_iova, uint32_t ref_uv_iova,
+                             uint32_t ds4_y_iova, uint32_t ds4_uv_iova,
+                             uint32_t ds16_y_iova, uint32_t ds16_uv_iova,
+                             uint32_t ds64_y_iova, uint32_t ds64_uv_iova);
+int  DadaHfiSetIpeInDsBuffers(DADA_IPE_FRAME_PROCESS *fp,
+                              uint32_t ds4_y_iova, uint32_t ds4_uv_iova,
+                              uint32_t ds16_y_iova, uint32_t ds16_uv_iova,
+                              uint32_t ds64_y_iova, uint32_t ds64_uv_iova);
+int  DadaHfiSetIpeInRefBuffers(DADA_IPE_FRAME_PROCESS *fp,
+                               uint32_t ref_y_iova, uint32_t ref_uv_iova,
+                               uint32_t ds4_y_iova, uint32_t ds4_uv_iova,
+                               uint32_t ds16_y_iova, uint32_t ds16_uv_iova,
+                               uint32_t ds64_y_iova, uint32_t ds64_uv_iova);
 
 /* Portable ELF32/MDT validator for CAMERA_ICP (PAS 0x21) and CAMERA_ICP_1 (PAS 0x32) */
 int DadaIspValidateElfHeader(const uint8_t *mdt, uint32_t mdt_bytes,
@@ -796,3 +948,12 @@ typedef struct _DADA_SENSOR_REG_ENTRY {
 
 _Static_assert(sizeof(DADA_SENSOR_REG_BIN_HDR) == 28u, "DADA_SENSOR_REG_BIN_HDR size mismatch");
 _Static_assert(sizeof(DADA_SENSOR_REG_ENTRY) == 4u, "DADA_SENSOR_REG_ENTRY size mismatch");
+
+/* Additional DADA_ISP_STREAM_FRAME_REPLY.Reserved telemetry bits (bits 6..7) */
+#define DADA_ISP_FRAME_HW_BLOB_FALLBACK   0x00000040u
+#define DADA_ISP_FRAME_HW_AWB_APPLIED     0x00000080u
+
+/* Bounded post-IPE NV12 chroma white-balance pass using Q8 (R,G,B) gains.
+ * Returns 1 if chroma was modified, 0 if neutral/no-op, <0 on invalid arguments. */
+int DadaHfiApplyNv12ChromaAwb(uint8_t *nv12_va, uint32_t width, uint32_t height, uint32_t stride,
+                              uint32_t gain_r_q8, uint32_t gain_g_q8, uint32_t gain_b_q8);

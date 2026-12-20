@@ -554,6 +554,9 @@ const char *DadaSensorGetRegBlobName(uint32_t lens_id, uint32_t width, uint32_t 
 
     switch (lens_id) {
     case DADA_LENS_WIDE:
+        if (width <= 7680u && height <= 4320u && (width > 4096u || height > 4096u)) {
+            return "ovx9100_7680x4320_30fps.bin";
+        }
         if (width > 4096u || height > 4096u) {
             return (fps > 0u && fps <= 15u) ? "ovx9100_8192x6144_12fps.bin" : "ovx9100_8192x6144_30fps.bin";
         }
@@ -578,6 +581,9 @@ const char *DadaSensorGetRegBlobName(uint32_t lens_id, uint32_t width, uint32_t 
         if (width == lens->default_width && height == lens->default_height) {
             return lens->reg_blob_name; /* s5kjn5_tele3x.bin */
         }
+        if (width >= 3840u && height > 0u && height <= 2560u && fps >= 25u && fps < 45u) {
+            return lens->reg_blob_name; /* s5kjn5_tele3x.bin */
+        }
         if (fps == 0u || fps <= 30u) {
             return "s5kjn5_4096x3072_30fps.bin";
         }
@@ -590,10 +596,16 @@ const char *DadaSensorGetRegBlobName(uint32_t lens_id, uint32_t width, uint32_t 
         if (fps >= 45u) {
             return "s5kjn1_3456x2160_60fps.bin";
         }
+        if (width == 3456u && height == 2160u) {
+            return "s5kjn1_3456x2160_30fps.bin";
+        }
+        if (width > 2560u || height > 1920u) {
+            return "s5kjn1_4080x3072_30fps.bin";
+        }
         return lens->reg_blob_name; /* s5kjn1_ultra.bin */
 
     case DADA_LENS_FRONT:
-        if (width > 3264u || height > 2448u) {
+        if (width > 4096u || height > 4096u) {
             return "ov32b40_6528x4896_15fps.bin";
         }
         if (fps >= 45u) {
@@ -728,7 +740,8 @@ int DadaSensorParseRegBlob(const uint8_t *blob, uint32_t blob_bytes,
         out->mode.bayer_order    = hdr.bayer_order;
         out->mode.phy_type       = hdr.phy_type;
         out->mode.lanes          = hdr.lanes;
-        out->mode.val_width      = hdr.val_width;
+        out->mode.val_width      = ((hdr.flags & DADA_DSR2_FLAG_16BIT_VAL) != 0u)
+                                     ? (uint8_t)DADA_REG_VAL_WIDTH_16 : hdr.val_width;
         out->mode.mipi_dt        = hdr.mipi_dt ? hdr.mipi_dt : 0x2Bu;
         out->mode.mipi_vc        = hdr.mipi_vc;
         out->mode.skew_cal_en    = ((hdr.flags & DADA_DSR2_FLAG_SKEW_CAL) != 0u ||
@@ -807,7 +820,8 @@ int DadaSensorGetRegOp(const DADA_PARSED_REG_BLOB *parsed, DADA_REG_SECTION sect
         if (!parsed->raw_blob || off + sizeof(DADA_SENSOR_REG_V2_ENTRY) > parsed->raw_blob_bytes) return -5;
         DADA_SENSOR_REG_V2_ENTRY e;
         SD_MEMCPY(&e, parsed->raw_blob + off, sizeof(e));
-        uint8_t vw = e.val_bytes ? e.val_bytes : parsed->mode.val_width;
+        uint8_t vw = (e.val_bytes != 0u) ? e.val_bytes : parsed->mode.val_width;
+        if (vw != DADA_REG_VAL_WIDTH_8 && vw != DADA_REG_VAL_WIDTH_16) return -6;
         out_op->addr      = e.addr;
         out_op->val       = (vw == DADA_REG_VAL_WIDTH_8) ? (uint16_t)(e.val & 0xFFu) : e.val;
         out_op->val_bytes = vw;
@@ -976,4 +990,60 @@ const DADA_CSIPHY_REG_OP *DadaCsiphyGet2PhRegs(uint32_t *out_count) {
 const DADA_CSIPHY_REG_OP *DadaCsiphyGetResetExit2PhRegs(uint32_t *out_count) {
     if (out_count) *out_count = (uint32_t)(sizeof(gCsiphyResetExit2Ph) / sizeof(gCsiphyResetExit2Ph[0]));
     return gCsiphyResetExit2Ph;
+}
+
+int DadaSensorComputeAeRegValues(uint32_t lens_id, uint32_t exposure_lines, uint32_t gain_q8,
+                                 uint16_t *out_exp_reg, uint16_t *out_exp_val,
+                                 uint16_t *out_gain_reg, uint16_t *out_gain_val,
+                                 uint8_t *out_reg_val_bytes) {
+    const DADA_LENS_DESC *lens = DadaSensorGetLensDesc(lens_id);
+    if (!lens || !out_exp_reg || !out_exp_val || !out_gain_reg || !out_gain_val || !out_reg_val_bytes) {
+        return -1;
+    }
+
+    if (exposure_lines < 1u) exposure_lines = 1u;
+    if (exposure_lines > 0xFFFFu) exposure_lines = 0xFFFFu;
+    if (gain_q8 < 0x100u) gain_q8 = 0x100u; /* min 1.0x */
+
+    if (lens->reg_val_width == DADA_REG_VAL_WIDTH_16) {
+        /* Samsung S5KJN5 (0x0226/0x0206) / S5KJN1 (0x0202/0x0204): CIT (lines), 1x = 32 = gain_q8 >> 3 */
+        const uint16_t exp_reg  = lens->exp_reg  ? lens->exp_reg  : 0x0202u;
+        const uint16_t gain_reg = lens->gain_reg ? lens->gain_reg : 0x0204u;
+        uint32_t sam_gain = gain_q8 >> 3;
+        if (sam_gain < 32u) sam_gain = 32u;
+        if (sam_gain > 0xFFFFu) sam_gain = 0xFFFFu;
+        *out_exp_reg       = exp_reg;
+        *out_exp_val       = (uint16_t)exposure_lines;
+        *out_gain_reg      = gain_reg;
+        *out_gain_val      = (uint16_t)sam_gain;
+        *out_reg_val_bytes = DADA_REG_VAL_WIDTH_16;
+    } else {
+        /* OmniVision OVX9100 (0x0100 = 1x) / OV32B40 (0x0800 = 1x, verified against init & mode7) */
+        const uint16_t exp_base = (lens->exp_reg != 0u && lens->exp_reg != 0x0202u)
+            ? ((lens->exp_reg == 0x3500u) ? 0x3501u : lens->exp_reg)
+            : 0x3501u;
+        const uint16_t gain_base = (lens->gain_reg != 0u && lens->gain_reg != 0x0204u)
+            ? lens->gain_reg
+            : 0x3508u;
+        uint32_t ov_gain;
+        if (lens_id == DADA_LENS_FRONT) {
+            /* OV32B40 0x3508/0x3509 uses 1x = 0x0800 (Q11 = gain_q8 << 3), cap 15.5x (0x7C00) */
+            if (gain_q8 <= 0x0100u) {
+                ov_gain = 0x0800u;
+            } else if (gain_q8 >= 0x0F80u) {
+                ov_gain = 0x7C00u;
+            } else {
+                ov_gain = gain_q8 << 3;
+            }
+        } else {
+            /* OVX9100 0x3508/0x3509 uses 1x = 0x0100 (Q8), cap 31.99x (0x1FFF) */
+            ov_gain = (gain_q8 > 0x1FFFu) ? 0x1FFFu : gain_q8;
+        }
+        *out_exp_reg       = exp_base;
+        *out_exp_val       = (uint16_t)exposure_lines;
+        *out_gain_reg      = gain_base;
+        *out_gain_val      = (uint16_t)ov_gain;
+        *out_reg_val_bytes = DADA_REG_VAL_WIDTH_8;
+    }
+    return 0;
 }

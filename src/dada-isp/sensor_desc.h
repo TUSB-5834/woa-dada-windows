@@ -296,6 +296,12 @@ const DADA_QUP_SE_DESC *DadaSensorGetQupSeDesc(DADA_BUS_TYPE bus_type);
 const char             *DadaSensorGetRegBlobName(uint32_t lens_id, uint32_t width, uint32_t height, uint32_t fps);
 int DadaSensorValidateAllDescs(void);
 
+/* AE register value computation across all 4 sensors (returns 0 on success) */
+int DadaSensorComputeAeRegValues(uint32_t lens_id, uint32_t exposure_lines, uint32_t gain_q8,
+                                 uint16_t *out_exp_reg, uint16_t *out_exp_val,
+                                 uint16_t *out_gain_reg, uint16_t *out_gain_val,
+                                 uint8_t *out_reg_val_bytes);
+
 /* DSRG ('DSRG') and DSR2 ('DSR2') register blob parser & built-in fallback */
 int DadaSensorParseRegBlob(const uint8_t *blob, uint32_t blob_bytes,
                            const DADA_LENS_DESC *lens, DADA_PARSED_REG_BLOB *out);

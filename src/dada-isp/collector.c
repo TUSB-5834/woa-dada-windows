@@ -7,7 +7,10 @@
  *   dada_isp_collector ping [0|1]
  *   dada_isp_collector shutdown [0|1|both]
  *   dada_isp_collector probe-sensor [wide|tele|ultra|front]
- *   dada_isp_collector stream-test [wide|tele|ultra|front] [ofe] [ipe] [isp|hw] [still] [flash] [l8] [ois] [w=N] [h=N] [fps=N] [slots=N] [frames=N]
+ *   dada_isp_collector ofe-frame [wide|tele|ultra|front] [disp] [cfgonly] [dryrun] [pa8] [w=N] [h=N] [timeout=N]
+ *   dada_isp_collector ipe-frame|isp-chain [wide|tele|ultra|front] [video] [cfgonly] [pa8] [opmode=rt] [mux0] [mux=N] [topo=N] [dsfmt=N] [refds[=0|1|0x40|0x70]] [inds[=0|1]] [inref[=0|1]] [w=N] [h=N] [timeout=N]
+ *   dada_isp_collector stream-test [wide|tele|ultra|front] [ofe] [ipe] [isp|hw] [still] [flash] [l8] [ois] [w=N] [h=N] [fps=N] [slots=N] [frames=N] [dump=PATH]
+ *   dada_isp_collector 3a [wide|tele|ultra|front] [set|af] [ae=N] [awb=N] [afmode=N] [exp=N] [gain=N] [rgain=N] [ggain=N] [bgain=N] [dac=N]
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -20,6 +23,7 @@ typedef uint16_t WCHAR;
 #define STD_OUTPUT_HANDLE    ((uint32_t)-11)
 #define GENERIC_READ         0x80000000u
 #define GENERIC_WRITE        0x40000000u
+#define CREATE_ALWAYS        2u
 #define OPEN_EXISTING        3u
 #define FILE_ATTRIBUTE_NORMAL 0x80u
 
@@ -104,13 +108,50 @@ static int WstrContains(const WCHAR *hay, const char *needle) {
     return 0;
 }
 
+static int WstrHasToken(const WCHAR *hay, const char *tok) {
+    for (size_t i = 0; hay[i]; i++) {
+        if (i > 0u && hay[i - 1u] != L' ' && hay[i - 1u] != L'\t') {
+            continue;
+        }
+        size_t j = 0;
+        while (tok[j] && hay[i + j] == (WCHAR)(unsigned char)tok[j]) j++;
+        if (!tok[j]) {
+            WCHAR next = hay[i + j];
+            if (next == 0 || next == L' ' || next == L'\t' || next == L'\r' || next == L'\n') {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 static int ParseU32Param(const WCHAR *hay, const char *key, uint32_t *out) {
     for (size_t i = 0; hay[i]; i++) {
+        if (i > 0u && hay[i - 1u] != L' ' && hay[i - 1u] != L'\t' && hay[i - 1u] != L'-') {
+            continue;
+        }
         size_t j = 0;
         while (key[j] && hay[i + j] == (WCHAR)(unsigned char)key[j]) j++;
         if (!key[j] && hay[i + j] == L'=') {
             uint32_t v = 0;
             const WCHAR *q = hay + i + j + 1;
+            if (*q == L'0' && (q[1] == L'x' || q[1] == L'X')) {
+                q += 2;
+                int digits = 0;
+                while (*q) {
+                    uint32_t d;
+                    if (*q >= L'0' && *q <= L'9') d = (uint32_t)(*q - L'0');
+                    else if (*q >= L'a' && *q <= L'f') d = 10u + (uint32_t)(*q - L'a');
+                    else if (*q >= L'A' && *q <= L'F') d = 10u + (uint32_t)(*q - L'A');
+                    else break;
+                    v = (v << 4) | d;
+                    digits++;
+                    q++;
+                }
+                if (!digits) return 0;
+                *out = v;
+                return 1;
+            }
             if (*q < L'0' || *q > L'9') return 0;
             while (*q >= L'0' && *q <= L'9') {
                 v = v * 10u + (uint32_t)(*q - L'0');
@@ -121,6 +162,93 @@ static int ParseU32Param(const WCHAR *hay, const char *key, uint32_t *out) {
         }
     }
     return 0;
+}
+
+static int FindU32AfterTag(const UCHAR *buf, size_t max_len, const char *tag, uint32_t *out) {
+    if (!buf || !tag || !out) return 0;
+    for (size_t i = 0; i < max_len && buf[i]; i++) {
+        size_t j = 0;
+        while (tag[j] && (i + j) < max_len && buf[i + j] == (UCHAR)tag[j]) j++;
+        if (!tag[j]) {
+            size_t k = i + j;
+            uint32_t v = 0u;
+            int digits = 0;
+            if (k + 1u < max_len && buf[k] == '0' && (buf[k + 1u] == 'x' || buf[k + 1u] == 'X')) {
+                k += 2u;
+                while (k < max_len) {
+                    UCHAR c = buf[k];
+                    uint32_t d;
+                    if (c >= '0' && c <= '9') d = (uint32_t)(c - '0');
+                    else if (c >= 'a' && c <= 'f') d = 10u + (uint32_t)(c - 'a');
+                    else if (c >= 'A' && c <= 'F') d = 10u + (uint32_t)(c - 'A');
+                    else break;
+                    v = (v << 4) | d;
+                    digits++;
+                    k++;
+                }
+            } else {
+                while (k < max_len && buf[k] >= '0' && buf[k] <= '9') {
+                    v = v * 10u + (uint32_t)(buf[k] - '0');
+                    digits++;
+                    k++;
+                }
+            }
+            if (digits > 0) {
+                *out = v;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int ParseWstrParam(const WCHAR *hay, const char *key, WCHAR *out, size_t max_chars) {
+    if (!out || max_chars == 0u) return 0;
+    out[0] = 0;
+    for (size_t i = 0; hay[i]; i++) {
+        if (i > 0u && hay[i - 1u] != L' ' && hay[i - 1u] != L'\t') {
+            continue;
+        }
+        size_t j = 0;
+        while (key[j] && hay[i + j] == (WCHAR)(unsigned char)key[j]) j++;
+        if (!key[j] && hay[i + j] == L'=') {
+            const WCHAR *q = hay + i + j + 1;
+            int quoted = (*q == L'"') ? 1 : 0;
+            if (quoted) q++;
+            size_t k = 0;
+            while (*q && k + 1u < max_chars) {
+                if (quoted) {
+                    if (*q == L'"') break;
+                } else if (*q == L' ' || *q == L'\t' || *q == L'\r' || *q == L'\n') {
+                    break;
+                }
+                out[k++] = *q++;
+            }
+            out[k] = 0;
+            return (k > 0u) ? 1 : 0;
+        }
+    }
+    return 0;
+}
+
+static int WriteBytesToFileW(const WCHAR *path, const uint8_t *buf, uint32_t len) {
+    if (!path || !path[0] || !buf || len == 0u) return 0;
+    HANDLE fh = CreateFileW(path, GENERIC_WRITE, 0u, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (fh == INVALID_HANDLE_VALUE) return 0;
+    uint32_t off = 0u;
+    int ok = 1;
+    while (off < len) {
+        uint32_t chunk = len - off;
+        if (chunk > 0x01000000u) chunk = 0x01000000u;
+        uint32_t wr = 0u;
+        if (!WriteFile(fh, buf + off, chunk, &wr, NULL) || wr == 0u) {
+            ok = 0;
+            break;
+        }
+        off += wr;
+    }
+    CloseHandle(fh);
+    return ok;
 }
 
 static uint32_t ParseLensId(const WCHAR *cmd) {
@@ -137,6 +265,10 @@ static void PutJsonStr(const UCHAR *s, size_t max_len) {
         char c = (char)s[i];
         if (c == '"' || c == '\\') {
             if (gPos + 2u < sizeof(gOut)) { gOut[gPos++] = '\\'; gOut[gPos++] = c; }
+        } else if (c == '\n') {
+            if (gPos + 2u < sizeof(gOut)) { gOut[gPos++] = '\\'; gOut[gPos++] = 'n'; }
+        } else if (c == '\t') {
+            if (gPos + 2u < sizeof(gOut)) { gOut[gPos++] = '\\'; gOut[gPos++] = 't'; }
         } else if ((unsigned char)c >= 0x20u && (unsigned char)c <= 0x7Eu) {
             if (gPos + 1u < sizeof(gOut)) gOut[gPos++] = c;
         }
@@ -380,34 +512,33 @@ void mainCRTStartup(void) {
             sizeof(req), DADA_ISP_ABI_VERSION,
             2560u, 1920u, 0u, 1500u, 1u, 0u
         };
-        if (WstrContains(cmd, " disp")) req.OutPort = 1u;
-        if (WstrContains(cmd, " cfgonly")) req.Flags |= DADA_ISP_OFE_FLAG_CFG_ONLY;
-        if (WstrContains(cmd, " dryrun")) req.Flags |= DADA_ISP_OFE_FLAG_DRYRUN;
-        if (WstrContains(cmd, " pa8")) req.Flags |= DADA_ISP_OFE_FLAG_PA8_CROSS;
-        if (WstrContains(cmd, " nofe")) req.Flags |= 0x10u;
-        if (WstrContains(cmd, " nowe")) req.Flags |= 0x20u;
+        if (WstrHasToken(cmd, "disp")) req.OutPort = 1u;
+        if (WstrHasToken(cmd, "cfgonly")) req.Flags |= DADA_ISP_OFE_FLAG_CFG_ONLY;
+        if (WstrHasToken(cmd, "dryrun")) req.Flags |= DADA_ISP_OFE_FLAG_DRYRUN;
+        if (WstrHasToken(cmd, "pa8")) req.Flags |= DADA_ISP_OFE_FLAG_PA8_CROSS;
+        if (WstrHasToken(cmd, "nofe")) req.Flags |= 0x10u;
+        if (WstrHasToken(cmd, "nowe")) req.Flags |= 0x20u;
         req.Flags |= (ParseLensId(cmd) & 0xFu) << 24;
-        for (const WCHAR *p = cmd; *p; p++) {
-            if (p[0] == L'w' && p[1] == L'=') {
-                ULONG v = 0; const WCHAR *q = p + 2;
-                while (*q >= L'0' && *q <= L'9') { v = v * 10u + (ULONG)(*q - L'0'); q++; }
-                if (v) req.Width = v;
-            } else if (p[0] == L'h' && p[1] == L'=') {
-                ULONG v = 0; const WCHAR *q = p + 2;
-                while (*q >= L'0' && *q <= L'9') { v = v * 10u + (ULONG)(*q - L'0'); q++; }
-                if (v) req.Height = v;
-            } else if (p[0] == L't' && p[1] == L'i' && p[2] == L'm' && p[3] == L'e' && p[4] == L'o' && p[5] == L'u' && p[6] == L't' && p[7] == L'=') {
-                ULONG v = 0; const WCHAR *q = p + 8;
-                while (*q >= L'0' && *q <= L'9') { v = v * 10u + (ULONG)(*q - L'0'); q++; }
-                if (v) req.TimeoutMs = v;
-            }
+        {
+            uint32_t v = 0u;
+            if (ParseU32Param(cmd, "width", &v) && v) req.Width = v;
+            if (ParseU32Param(cmd, "height", &v) && v) req.Height = v;
+            if (ParseU32Param(cmd, "w", &v) && v) req.Width = v;
+            if (ParseU32Param(cmd, "h", &v) && v) req.Height = v;
+            if (ParseU32Param(cmd, "timeout", &v) && v) req.TimeoutMs = v;
         }
         DADA_ISP_OFE_FRAME_REPLY rep = {0};
         if (!DeviceIoControl(h, DADA_ISP_OFE_FRAME_IOCTL, &req, sizeof(req), &rep, sizeof(rep), &ret, NULL)) {
             PutStr("{\"error\":\"ioctl_failed\",\"win32\":"); PutU32(GetLastError()); PutStr("}\n");
             FlushOut(); CloseHandle(h); ExitProcess(2u);
         }
-        PutStr("{\n  \"op\": \"ofe-frame\",\n  \"step\": "); PutU32(rep.Step);
+        uint32_t violation_st = 0u;
+        int has_violation = FindU32AfterTag(rep.DebugLog, sizeof(rep.DebugLog), "violationStatus=", &violation_st);
+        PutStr("{\n  \"op\": \"ofe-frame\",\n  \"width\": "); PutU32(req.Width);
+        PutStr(",\n  \"height\": "); PutU32(req.Height);
+        PutStr(",\n  \"outPort\": "); PutU32(req.OutPort);
+        PutStr(",\n  \"reqFlags\": \""); PutHex(req.Flags, 8);
+        PutStr("\",\n  \"step\": "); PutU32(rep.Step);
         PutStr(",\n  \"ntStatus\": \""); PutHex((uint32_t)rep.NtStatus, 8);
         PutStr("\",\n  \"handle\": \""); PutHex(rep.Handle, 8);
         PutStr("\",\n  \"configErrType\": \""); PutHex(rep.ConfigErrType, 8);
@@ -415,6 +546,9 @@ void mainCRTStartup(void) {
         PutStr("\",\n  \"frameAckType\": \""); PutHex(rep.FrameAckType, 8);
         PutStr("\",\n  \"frameErrType\": \""); PutHex(rep.FrameErrType, 8);
         PutStr("\",\n  \"frameResult\": \""); PutHex(rep.FrameResult, 8);
+        if (has_violation) {
+            PutStr("\",\n  \"violationStatus\": \""); PutHex(violation_st, 8);
+        }
         PutStr("\",\n  \"destroyAckType\": \""); PutHex(rep.DestroyAckType, 8);
         PutStr("\",\n  \"destroyErrType\": \""); PutHex(rep.DestroyErrType, 8);
         PutStr("\",\n  \"rawLoadedOk\": "); PutU32(rep.RawLoadedOk);
@@ -434,44 +568,58 @@ void mainCRTStartup(void) {
             2560u, 1920u, 0u, 3000u,
             is_chain | DADA_ISP_IPE_FLAG_SYNTHETIC, 0u
         };
-        if (WstrContains(cmd, " video")) req.OutPort = 1u;
-        if (WstrContains(cmd, " pa8")) req.Flags |= DADA_ISP_IPE_FLAG_PA8_CROSS;
-        if (WstrContains(cmd, " cfgonly")) req.Flags |= DADA_ISP_IPE_FLAG_CFG_ONLY;
-        if (WstrContains(cmd, " refds")) req.Flags |= 0x0040u;
-        if (WstrContains(cmd, " inds")) req.Flags |= 0x0020u;
-        if (WstrContains(cmd, " inref")) req.Flags |= 0x0010u;
-        if (WstrContains(cmd, " mux0")) req.Flags |= 0x0080u;
+        if (WstrHasToken(cmd, "video")) req.OutPort = 1u;
+        if (WstrHasToken(cmd, "pa8")) req.Flags |= DADA_ISP_IPE_FLAG_PA8_CROSS;
+        if (WstrHasToken(cmd, "cfgonly")) req.Flags |= DADA_ISP_IPE_FLAG_CFG_ONLY;
+        if (WstrContains(cmd, " opmode=rt")) req.Flags |= DADA_ISP_IPE_FLAG_OPMODE_RT;
+        if (WstrHasToken(cmd, "mux0")) req.Flags |= 0x0080u;
         {
-            uint32_t topo = 0u, dsfmt = 0u;
-            if (ParseU32Param(cmd, "topo", &topo)) req.Flags |= (topo & 0xFFu) << 8;
-            if (ParseU32Param(cmd, "dsfmt", &dsfmt)) req.Flags |= (dsfmt & 0x3Fu) << 16;
+            uint32_t v = 0u;
+            if (ParseU32Param(cmd, "refds", &v)) {
+                req.Flags &= ~0x0070u;
+                if (v == 1u) req.Flags |= 0x0040u;
+                else if (v != 0u) req.Flags |= (v & 0x0070u);
+            } else if (WstrHasToken(cmd, "refds")) {
+                req.Flags |= 0x0040u;
+            }
+            if (ParseU32Param(cmd, "inds", &v)) {
+                if (v) req.Flags |= 0x0020u;
+                else req.Flags &= ~0x0020u;
+            } else if (WstrHasToken(cmd, "inds")) {
+                req.Flags |= 0x0020u;
+            }
+            if (ParseU32Param(cmd, "inref", &v)) {
+                if (v) req.Flags |= 0x0010u;
+                else req.Flags &= ~0x0010u;
+            } else if (WstrHasToken(cmd, "inref")) {
+                req.Flags |= 0x0010u;
+            }
+            if (ParseU32Param(cmd, "topo", &v)) {
+                req.Flags = (req.Flags & ~0x0000FF00u) | ((v & 0xFFu) << 8);
+            }
+            if (ParseU32Param(cmd, "dsfmt", &v)) {
+                req.Flags = (req.Flags & ~0x003F0000u) | ((v & 0x3Fu) << 16);
+            }
+            if (ParseU32Param(cmd, "width", &v) && v) req.Width = v;
+            if (ParseU32Param(cmd, "height", &v) && v) req.Height = v;
+            if (ParseU32Param(cmd, "w", &v) && v) req.Width = v;
+            if (ParseU32Param(cmd, "h", &v) && v) req.Height = v;
+            if (ParseU32Param(cmd, "mux", &v)) req.MuxMode = v;
+            if (ParseU32Param(cmd, "timeout", &v) && v) req.TimeoutMs = v;
         }
         req.Flags |= (ParseLensId(cmd) & 0xFu) << 24;
-        for (const WCHAR *p = cmd; *p; p++) {
-            if (p[0] == L'w' && p[1] == L'=') {
-                ULONG v = 0; const WCHAR *q = p + 2;
-                while (*q >= L'0' && *q <= L'9') { v = v * 10u + (ULONG)(*q - L'0'); q++; }
-                if (v) req.Width = v;
-            } else if (p[0] == L'h' && p[1] == L'=') {
-                ULONG v = 0; const WCHAR *q = p + 2;
-                while (*q >= L'0' && *q <= L'9') { v = v * 10u + (ULONG)(*q - L'0'); q++; }
-                if (v) req.Height = v;
-            } else if (p[0] == L'm' && p[1] == L'u' && p[2] == L'x' && p[3] == L'=') {
-                ULONG v = 0; const WCHAR *q = p + 4;
-                while (*q >= L'0' && *q <= L'9') { v = v * 10u + (ULONG)(*q - L'0'); q++; }
-                req.MuxMode = v;
-            } else if (p[0] == L't' && p[1] == L'i' && p[2] == L'm' && p[3] == L'e' && p[4] == L'o' && p[5] == L'u' && p[6] == L't' && p[7] == L'=') {
-                ULONG v = 0; const WCHAR *q = p + 8;
-                while (*q >= L'0' && *q <= L'9') { v = v * 10u + (ULONG)(*q - L'0'); q++; }
-                if (v) req.TimeoutMs = v;
-            }
-        }
         DADA_ISP_IPE_FRAME_REPLY rep = {0};
         if (!DeviceIoControl(h, DADA_ISP_IPE_FRAME_IOCTL, &req, sizeof(req), &rep, sizeof(rep), &ret, NULL)) {
             PutStr("{\"error\":\"ioctl_failed\",\"win32\":"); PutU32(GetLastError()); PutStr("}\n");
             FlushOut(); CloseHandle(h); ExitProcess(2u);
         }
+        uint32_t violation_st = 0u;
+        int has_violation = FindU32AfterTag(rep.DebugLog, sizeof(rep.DebugLog), "violationStatus=", &violation_st);
         PutStr("{\n  \"op\": \""); PutStr(is_chain ? "isp-chain" : "ipe-frame");
+        PutStr("\",\n  \"width\": "); PutU32(req.Width);
+        PutStr(",\n  \"height\": "); PutU32(req.Height);
+        PutStr(",\n  \"outPort\": "); PutU32(req.OutPort);
+        PutStr(",\n  \"reqFlags\": \""); PutHex(req.Flags, 8);
         PutStr("\",\n  \"step\": "); PutU32(rep.Step);
         PutStr(",\n  \"ntStatus\": \""); PutHex((uint32_t)rep.NtStatus, 8);
         PutStr("\",\n  \"ofeHandle\": \""); PutHex(rep.OfeHandle, 8);
@@ -481,6 +629,9 @@ void mainCRTStartup(void) {
         PutStr("\",\n  \"frameAckType\": \""); PutHex(rep.FrameAckType, 8);
         PutStr("\",\n  \"frameErrType\": \""); PutHex(rep.FrameErrType, 8);
         PutStr("\",\n  \"frameResult\": \""); PutHex(rep.FrameResult, 8);
+        if (has_violation) {
+            PutStr("\",\n  \"violationStatus\": \""); PutHex(violation_st, 8);
+        }
         PutStr("\",\n  \"destroyAckType\": \""); PutHex(rep.DestroyAckType, 8);
         PutStr("\",\n  \"destroyErrType\": \""); PutHex(rep.DestroyErrType, 8);
         PutStr("\",\n  \"ofeNonZeroY\": "); PutU32(rep.OfeNonZeroY);
@@ -498,9 +649,22 @@ void mainCRTStartup(void) {
         const uint32_t lens_id = ParseLensId(cmd);
         DADA_ISP_CAPTURE_REQ req = { sizeof(req), DADA_ISP_ABI_VERSION, (lens_id & 0xFu) << 24, 0u, 1200u, 0u };
         if (WstrContains(cmd, " rx")) req.Flags |= 1u;
-        /* Parse optional rate=<dec>, settle=<dec>, dt=<dec>, vc=<dec>, timeout=<dec> */
+        /* Parse optional w=<dec>, h=<dec>, fps=<dec>, rate=<dec>, settle=<dec>, dt=<dec>, vc=<dec>, timeout=<dec> */
+        uint32_t cap_w = 0u, cap_h = 0u, cap_fps = 0u;
         for (const wchar_t *p = cmd; *p; p++) {
-            if (p[0] == L'r' && p[1] == L'a' && p[2] == L't' && p[3] == L'e' && p[4] == L'=') {
+            if (p[0] == L'w' && p[1] == L'=' && (p == cmd || p[-1] == L' ')) {
+                ULONG v = 0; const wchar_t *q = p + 2;
+                while (*q >= L'0' && *q <= L'9') { v = v * 10u + (ULONG)(*q - L'0'); q++; }
+                cap_w = v;
+            } else if (p[0] == L'h' && p[1] == L'=' && (p == cmd || p[-1] == L' ')) {
+                ULONG v = 0; const wchar_t *q = p + 2;
+                while (*q >= L'0' && *q <= L'9') { v = v * 10u + (ULONG)(*q - L'0'); q++; }
+                cap_h = v;
+            } else if (p[0] == L'f' && p[1] == L'p' && p[2] == L's' && p[3] == L'=' && (p == cmd || p[-1] == L' ')) {
+                ULONG v = 0; const wchar_t *q = p + 4;
+                while (*q >= L'0' && *q <= L'9') { v = v * 10u + (ULONG)(*q - L'0'); q++; }
+                cap_fps = v;
+            } else if (p[0] == L'r' && p[1] == L'a' && p[2] == L't' && p[3] == L'e' && p[4] == L'=') {
                 ULONG v = 0; const wchar_t *q = p + 5;
                 while (*q >= L'0' && *q <= L'9') { v = v * 10u + (ULONG)(*q - L'0'); q++; }
                 req.DataRateMbps = v;
@@ -520,6 +684,19 @@ void mainCRTStartup(void) {
                 ULONG v = 0; const wchar_t *q = p + 8;
                 while (*q >= L'0' && *q <= L'9') { v = v * 10u + (ULONG)(*q - L'0'); q++; }
                 req.TimeoutMs = v;
+            }
+        }
+        {
+            uint32_t mode_hint = 0u;
+            if (cap_w == 7680u && cap_h == 4320u) mode_hint = 5u;
+            else if (cap_w > 4096u || cap_h > 4096u) mode_hint = 2u;
+            else if (cap_fps >= 45u) mode_hint = 3u;
+            else if ((cap_w >= 3840u && cap_h >= 2800u)) mode_hint = 1u;
+            else if (cap_w == 4096u && cap_h == 2560u) mode_hint = 4u;
+            else if (cap_w == 3456u && cap_h == 2160u) mode_hint = 6u;
+            else if (cap_w == 3840u && cap_h == 2160u) mode_hint = 7u;
+            if (mode_hint != 0u) {
+                req.Flags = (req.Flags & ~0xF0u) | ((mode_hint & 0xFu) << 4);
             }
         }
         DADA_ISP_CAPTURE_REPLY rep = {0};
@@ -575,31 +752,37 @@ void mainCRTStartup(void) {
     } else if (WstrContains(cmd, "stream-test")) {
         DADA_ISP_STREAM_OPEN_REQ oreq = { sizeof(oreq), DADA_ISP_ABI_VERSION, ParseLensId(cmd), 0u, 0u, 30u, 0u, 3u, 2000u, 0u };
         uint32_t frames = 5u;
-        uint32_t hdr_only = WstrContains(cmd, " hdr") ? 1u : 0u;
-        if (WstrContains(cmd, " raw")) oreq.Flags |= DADA_ISP_STREAM_FLAG_RAW_ONLY;
-        if (WstrContains(cmd, " ofe")) oreq.Flags |= DADA_ISP_STREAM_FLAG_USE_OFE;
-        if (WstrContains(cmd, " ipe")) oreq.Flags |= DADA_ISP_STREAM_FLAG_USE_IPE;
-        if (WstrContains(cmd, " isp") || WstrContains(cmd, " hw")) {
+        uint32_t hdr_only = WstrHasToken(cmd, "hdr") ? 1u : 0u;
+        uint32_t strict_native = (WstrContains(cmd, "strict-native") || WstrContains(cmd, "strict_native")) ? 1u : 0u;
+        if (WstrHasToken(cmd, "raw")) oreq.Flags |= DADA_ISP_STREAM_FLAG_RAW_ONLY;
+        if (WstrHasToken(cmd, "ofe")) oreq.Flags |= DADA_ISP_STREAM_FLAG_USE_OFE;
+        if (WstrHasToken(cmd, "ipe")) oreq.Flags |= DADA_ISP_STREAM_FLAG_USE_IPE;
+        if (WstrHasToken(cmd, "isp") || WstrHasToken(cmd, "hw")) {
             oreq.Flags |= DADA_ISP_STREAM_FLAG_USE_OFE | DADA_ISP_STREAM_FLAG_USE_IPE;
         }
-        if (WstrContains(cmd, " no3a")) oreq.Flags |= DADA_ISP_STREAM_FLAG_DISABLE_3A;
-        if (WstrContains(cmd, " ois")) oreq.Flags |= DADA_ISP_STREAM_FLAG_ENABLE_OIS;
-        if (WstrContains(cmd, " synth")) oreq.Flags |= DADA_ISP_STREAM_FLAG_SYNTHETIC;
-        if (WstrContains(cmd, " still")) oreq.Flags |= DADA_ISP_STREAM_FLAG_STILL;
-        if (WstrContains(cmd, " flash")) oreq.Flags |= DADA_ISP_STREAM_FLAG_FLASH_SYNC;
-        if (WstrContains(cmd, " l8")) oreq.Flags |= DADA_ISP_STREAM_FLAG_GRAY_L8;
+        if (WstrHasToken(cmd, "no3a")) oreq.Flags |= DADA_ISP_STREAM_FLAG_DISABLE_3A;
+        if (WstrHasToken(cmd, "ois")) oreq.Flags |= DADA_ISP_STREAM_FLAG_ENABLE_OIS;
+        if (WstrHasToken(cmd, "synth")) oreq.Flags |= DADA_ISP_STREAM_FLAG_SYNTHETIC;
+        if (WstrHasToken(cmd, "still")) oreq.Flags |= DADA_ISP_STREAM_FLAG_STILL;
+        if (WstrHasToken(cmd, "flash")) oreq.Flags |= DADA_ISP_STREAM_FLAG_FLASH_SYNC;
+        if (WstrHasToken(cmd, "l8")) oreq.Flags |= DADA_ISP_STREAM_FLAG_GRAY_L8;
+        (void)ParseU32Param(cmd, "width", &oreq.Width);
+        (void)ParseU32Param(cmd, "height", &oreq.Height);
         (void)ParseU32Param(cmd, "w", &oreq.Width);
         (void)ParseU32Param(cmd, "h", &oreq.Height);
         (void)ParseU32Param(cmd, "fps", &oreq.Fps);
         (void)ParseU32Param(cmd, "slots", &oreq.SlotCount);
         (void)ParseU32Param(cmd, "timeout", &oreq.TimeoutMs);
         (void)ParseU32Param(cmd, "frames", &frames);
+        WCHAR dump_path[260];
+        int has_dump = ParseWstrParam(cmd, "dump", dump_path, sizeof(dump_path) / sizeof(dump_path[0]));
         DADA_ISP_STREAM_OPEN_REPLY orep = {0};
         if (!DeviceIoControl(h, DADA_ISP_STREAM_OPEN_IOCTL, &oreq, sizeof(oreq), &orep, sizeof(orep), &ret, NULL)) {
             PutStr("{\"error\":\"stream_open_failed\",\"win32\":"); PutU32(GetLastError()); PutStr("}\n");
             FlushOut(); CloseHandle(h); ExitProcess(2u);
         }
-        uint32_t ok_frames = 0u, last_nz = 0u;
+        uint32_t ok_frames = 0u, last_nz = 0u, last_nz_y = 0u, last_nz_uv = 0u;
+        uint32_t last_valid_offset = 0u, last_valid_bytes = 0u, dump_saved_ok = 0u;
         DADA_ISP_STREAM_FRAME_REPLY last_rep = {0};
         uint64_t t0_100ns = ReadInterruptTime100Ns();
         uint64_t t1_100ns = t0_100ns;
@@ -618,18 +801,33 @@ void mainCRTStartup(void) {
                     if (fr->NtStatus == 0) {
                         ok_frames++;
                         if (fr->FrameOffset != 0u && fr->FrameOffset + fr->FrameBytes <= ret) {
-                            uint32_t nz = 0u;
+                            uint32_t nz = 0u, nz_y = 0u, nz_uv = 0u;
                             const uint8_t *pix = fbuf + fr->FrameOffset;
                             uint32_t step = (fr->FrameBytes > 4096u) ? (fr->FrameBytes / 1024u) : 1u;
+                            uint64_t y_bytes64 = (uint64_t)fr->Stride * (uint64_t)fr->Height;
+                            uint32_t y_bytes = ((oreq.Flags & DADA_ISP_STREAM_FLAG_RAW_ONLY) == 0u && y_bytes64 <= fr->FrameBytes)
+                                                   ? (uint32_t)y_bytes64
+                                                   : fr->FrameBytes;
                             for (uint32_t k = 0u; k < fr->FrameBytes; k += step) {
-                                if (pix[k] != 0u) nz++;
+                                if (pix[k] != 0u) {
+                                    nz++;
+                                    if (k < y_bytes) nz_y++;
+                                    else nz_uv++;
+                                }
                             }
                             last_nz = nz;
+                            last_nz_y = nz_y;
+                            last_nz_uv = nz_uv;
+                            last_valid_offset = fr->FrameOffset;
+                            last_valid_bytes = fr->FrameBytes;
                         }
                     }
                 }
             }
             t1_100ns = ReadInterruptTime100Ns();
+        }
+        if (has_dump && fbuf != NULL && last_valid_offset != 0u && last_valid_bytes > 0u) {
+            dump_saved_ok = (uint32_t)WriteBytesToFileW(dump_path, fbuf + last_valid_offset, last_valid_bytes);
         }
         if (fbuf) VirtualFree(fbuf, 0, MEM_RELEASE);
         DADA_ISP_STREAM_CLOSE_REQ creq = { sizeof(creq), DADA_ISP_ABI_VERSION, orep.StreamHandle, 0u };
@@ -642,35 +840,73 @@ void mainCRTStartup(void) {
         uint64_t fps_x100 = (elapsed_100ns > 0ULL && ok_frames > 0u)
                                 ? (((uint64_t)ok_frames * 1000000000ULL) / elapsed_100ns)
                                 : 0ULL;
+        uint32_t ofe_exec    = ((last_rep.Reserved & 0x04u) != 0u) ? 1u : 0u;
+        uint32_t ipe_exec    = ((last_rep.Reserved & 0x08u) != 0u) ? 1u : 0u;
+        uint32_t is_fallback = ((last_rep.Reserved & 0x40u) != 0u) ? 1u : 0u;
+        uint32_t awb_applied = ((last_rep.Reserved & 0x80u) != 0u) ? 1u : 0u;
+        uint32_t hw_exec_cnt = (last_rep.Reserved >> 16) & 0xFFFFu;
+        uint32_t ica_upscaled = (orep.OutputWidth > orep.NativeWidth || orep.OutputHeight > orep.NativeHeight) ? 1u : 0u;
+        uint32_t strict_native_ok = (is_fallback == 0u && ok_frames > 0u && orep.NtStatus == 0 &&
+                                     orep.NativeWidth >= orep.OutputWidth &&
+                                     orep.NativeHeight >= orep.OutputHeight) ? 1u : 0u;
         PutStr("{\n  \"op\": \"stream-test\",\n  \"lensId\": "); PutU32(orep.LensId);
         PutStr(",\n  \"openStatus\": \""); PutHex((uint32_t)orep.NtStatus, 8);
         PutStr("\",\n  \"openStep\": "); PutU32(orep.Step);
         PutStr(",\n  \"handle\": "); PutU32(orep.StreamHandle);
         PutStr(",\n  \"flags\": \""); PutHex(oreq.Flags, 8);
         PutStr("\",\n  \"requestedFps\": "); PutU32(oreq.Fps);
+        PutStr(",\n  \"nativeWidth\": "); PutU32(orep.NativeWidth);
+        PutStr(",\n  \"nativeHeight\": "); PutU32(orep.NativeHeight);
+        PutStr(",\n  \"oisMode\": "); PutU32(orep.OisMode);
+        PutStr(",\n  \"ofeExecuted\": "); PutU32(ofe_exec);
+        PutStr(",\n  \"ipeExecuted\": "); PutU32(ipe_exec);
+        PutStr(",\n  \"hwFramesExecuted\": "); PutU32(hw_exec_cnt);
+        PutStr(",\n  \"isFallback\": "); PutU32(is_fallback);
+        PutStr(",\n  \"icaUpscaled\": "); PutU32(ica_upscaled);
+        PutStr(",\n  \"strictNativePassed\": "); PutU32(strict_native_ok);
+        PutStr(",\n  \"awbApplied\": "); PutU32(awb_applied);
         PutStr(",\n  \"outputWidth\": "); PutU32(orep.OutputWidth);
         PutStr(",\n  \"outputHeight\": "); PutU32(orep.OutputHeight);
+        PutStr(",\n  \"outputStride\": "); PutU32(orep.OutputStride);
         PutStr(",\n  \"outputFrameBytes\": "); PutU32(orep.OutputFrameBytes);
         PutStr(",\n  \"requestedFrames\": "); PutU32(frames);
         PutStr(",\n  \"okFrames\": "); PutU32(ok_frames);
         PutStr(",\n  \"elapsedMs\": "); PutU32(elapsed_ms);
         PutStr(",\n  \"achievedFps\": "); PutFpsX100(fps_x100);
         PutStr(",\n  \"sampleNonZero\": "); PutU32(last_nz);
+        PutStr(",\n  \"sampleNonZeroY\": "); PutU32(last_nz_y);
+        PutStr(",\n  \"sampleNonZeroUV\": "); PutU32(last_nz_uv);
         PutStr(",\n  \"lastFrameStatus\": \""); PutHex((uint32_t)last_rep.NtStatus, 8);
-        PutStr("\",\n  \"sensorPackets\": "); PutU32(last_rep.SensorPackets);
+        PutStr("\",\n  \"lastFrameStep\": "); PutU32(last_rep.Step);
+        PutStr(",\n  \"sensorPackets\": "); PutU32(last_rep.SensorPackets);
         PutStr(",\n  \"pairedMatch\": "); PutU32(last_rep.PairedMatch);
         PutStr(",\n  \"expLines\": "); PutU32(last_rep.ExpLines);
         PutStr(",\n  \"gainQ8\": "); PutU32(last_rep.GainQ8);
+        PutStr(",\n  \"gainRQ8\": "); PutU32(last_rep.GainRQ8);
+        PutStr(",\n  \"gainGQ8\": "); PutU32(last_rep.GainGQ8);
+        PutStr(",\n  \"gainBQ8\": "); PutU32(last_rep.GainBQ8);
         PutStr(",\n  \"vcmDac\": "); PutU32(last_rep.VcmDac);
+        PutStr(",\n  \"afState\": "); PutU32(last_rep.AfState);
         PutStr(",\n  \"meanLumaQ8\": "); PutU32(last_rep.MeanLumaQ8);
         PutStr(",\n  \"sharpness\": "); PutU64(last_rep.Sharpness);
         PutStr(",\n  \"aeConverged\": "); PutU32(last_rep.AeConverged);
         PutStr(",\n  \"awbConverged\": "); PutU32(last_rep.AwbConverged);
         PutStr(",\n  \"afConverged\": "); PutU32(last_rep.AfConverged);
         PutStr(",\n  \"replyReserved\": \""); PutHex(last_rep.Reserved, 8);
+        PutStr("\",\n  \"closeStatus\": \""); PutHex((uint32_t)crep.NtStatus, 8);
         PutStr("\",\n  \"framesDelivered\": "); PutU32(crep.FramesDelivered);
         PutStr(",\n  \"droppedFrames\": "); PutU32(crep.DroppedFrames);
+        if (has_dump) {
+            PutStr(",\n  \"dumpSavedOk\": "); PutU32(dump_saved_ok);
+            PutStr(",\n  \"dumpBytes\": "); PutU32(last_valid_bytes);
+        }
         PutStr("\n}\n");
+        if (strict_native &&
+            (is_fallback != 0u || ok_frames == 0u || orep.NtStatus != 0 ||
+             (oreq.Width != 0u && orep.NativeWidth < oreq.Width) ||
+             (oreq.Height != 0u && orep.NativeHeight < oreq.Height))) {
+            FlushOut(); CloseHandle(h); ExitProcess(3u);
+        }
     } else if (WstrContains(cmd, " vcm")) {
         DADA_ISP_ACTUATOR_REQ req = { sizeof(req), DADA_ISP_ABI_VERSION, ParseLensId(cmd), DADA_ISP_ACTUATOR_OP_VCM_STATUS, 0u, 0u };
         if (WstrContains(cmd, " init")) req.Op = DADA_ISP_ACTUATOR_OP_VCM_INIT;
@@ -720,6 +956,9 @@ void mainCRTStartup(void) {
         PutStr(",\n  \"fallbackActive\": "); PutU32(rep.FallbackActive);
         PutStr(",\n  \"cciVersion\": \""); PutHex(rep.CciVersion, 8);
         PutStr("\",\n  \"cciIrq\": \""); PutHex(rep.CciIrq, 8);
+        PutStr("\",\n  \"failStep\": "); PutU32(rep.Reserved[0]);
+        PutStr(",\n  \"lastRegU8\": \""); PutHex(rep.Reserved[1], 2);
+        PutStr("\",\n  \"obsSumLow8\": \""); PutHex(rep.Reserved[2], 2);
         PutStr("\"\n}\n");
     } else if (WstrContains(cmd, " flash")) {
         DADA_ISP_FLASH_REQ req = { sizeof(req), DADA_ISP_ABI_VERSION, DADA_ISP_FLASH_OP_STATUS, 0u, 0u, 0u };
@@ -748,14 +987,25 @@ void mainCRTStartup(void) {
         PutStr("\n}\n");
     } else if (WstrContains(cmd, " 3a")) {
         DADA_ISP_3A_REQ req = { sizeof(req), DADA_ISP_ABI_VERSION, ParseLensId(cmd), DADA_ISP_3A_OP_GET_STATUS, 1u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
-        if (WstrContains(cmd, " set")) req.Op = DADA_ISP_3A_OP_SET_CTRL;
-        else if (WstrContains(cmd, " af")) req.Op = DADA_ISP_3A_OP_TRIGGER_AF;
+        if (WstrHasToken(cmd, "set")) req.Op = DADA_ISP_3A_OP_SET_CTRL;
+        else if (WstrHasToken(cmd, "af")) req.Op = DADA_ISP_3A_OP_TRIGGER_AF;
         if (ParseU32Param(cmd, "ae", &req.AeMode)) req.Flags |= DADA_ISP_3A_FLAG_SET_AE;
-        if (ParseU32Param(cmd, "awb", &req.AwbMode)) req.Flags |= DADA_ISP_3A_FLAG_SET_AWB;
+        int has_awb_mode = ParseU32Param(cmd, "awb", &req.AwbMode);
+        if (has_awb_mode) req.Flags |= DADA_ISP_3A_FLAG_SET_AWB;
         if (ParseU32Param(cmd, "afmode", &req.AfMode)) req.Flags |= DADA_ISP_3A_FLAG_SET_AF;
         if (ParseU32Param(cmd, "exp", &req.ManualExpLines)) req.Flags |= DADA_ISP_3A_FLAG_SET_AE;
         if (ParseU32Param(cmd, "gain", &req.ManualGainQ8)) req.Flags |= DADA_ISP_3A_FLAG_SET_AE;
+        int has_rgain = ParseU32Param(cmd, "rgain", &req.ManualGainRQ8);
+        int has_ggain = ParseU32Param(cmd, "ggain", &req.ManualGainGQ8);
+        int has_bgain = ParseU32Param(cmd, "bgain", &req.ManualGainBQ8);
+        if (has_rgain || has_ggain || has_bgain) {
+            req.Flags |= DADA_ISP_3A_FLAG_SET_AWB;
+            if (!has_awb_mode) req.AwbMode = 2u; /* DADA_3A_MODE_MANUAL */
+        }
         if (ParseU32Param(cmd, "dac", &req.ManualVcmDac)) req.Flags |= DADA_ISP_3A_FLAG_SET_AF;
+        if (req.Op == DADA_ISP_3A_OP_GET_STATUS && req.Flags != 0u) {
+            req.Op = DADA_ISP_3A_OP_SET_CTRL;
+        }
         DADA_ISP_3A_REPLY rep = {0};
         if (!DeviceIoControl(h, DADA_ISP_3A_CTRL_IOCTL, &req, sizeof(req), &rep, sizeof(rep), &ret, NULL)) {
             PutStr("{\"error\":\"ioctl_failed\",\"win32\":"); PutU32(GetLastError()); PutStr("}\n");
@@ -771,6 +1021,11 @@ void mainCRTStartup(void) {
         PutStr(",\n  \"gainRQ8\": "); PutU32(rep.GainRQ8);
         PutStr(",\n  \"gainGQ8\": "); PutU32(rep.GainGQ8);
         PutStr(",\n  \"gainBQ8\": "); PutU32(rep.GainBQ8);
+        if (has_rgain || has_ggain || has_bgain) {
+            PutStr(",\n  \"manualGainRQ8\": "); PutU32(req.ManualGainRQ8);
+            PutStr(",\n  \"manualGainGQ8\": "); PutU32(req.ManualGainGQ8);
+            PutStr(",\n  \"manualGainBQ8\": "); PutU32(req.ManualGainBQ8);
+        }
         PutStr(",\n  \"vcmDac\": "); PutU32(rep.VcmDac);
         PutStr(",\n  \"afState\": "); PutU32(rep.AfState);
         PutStr(",\n  \"afBestDac\": "); PutU32(rep.AfBestDac);

@@ -69,6 +69,7 @@ typedef uint64_t ULONGLONG;
 #define DADA_ISP_IPE_FLAG_SYNTHETIC   0x00000002u /* Use synthetic pattern if capture_raw10.bin missing */
 #define DADA_ISP_IPE_FLAG_PA8_CROSS   0x00000004u /* Force PA[8] crossing (+0x100 offset) on buffers */
 #define DADA_ISP_IPE_FLAG_CFG_ONLY    0x00000008u /* Stop after IPE0 CONFIG_IO */
+#define DADA_ISP_IPE_FLAG_OPMODE_RT   0x10000000u /* Use IPE RT opMode instead of NRT */
 
 typedef struct _DADA_ISP_CORE_REQ {
     ULONG Size;
@@ -207,7 +208,7 @@ typedef struct _DADA_ISP_HANDLE_REPLY {
 typedef struct _DADA_ISP_CAPTURE_REQ {
     ULONG Size;
     ULONG Abi;
-    ULONG Flags;        /* bit0:rx_only bits[13:8]:dt_override bits[20:16]:vc_override bits[27:24]:lens (0..3) */
+    ULONG Flags;        /* bit0:rx_only bits[7:4]:mode_hint (1=4096x3072,2=max_res,3=60fps,4=4096x2560) bits[13:8]:dt_override bits[20:16]:vc_override bits[27:24]:lens */
     ULONG SettleCount;  /* 0 = use sensor bin / PhyRates default */
     ULONG TimeoutMs;    /* 100..5000 (default 1000) */
     ULONG DataRateMbps; /* 0 = C-PHY default (hdr->data_rate_mbps * 2.28), else explicit Mbps */

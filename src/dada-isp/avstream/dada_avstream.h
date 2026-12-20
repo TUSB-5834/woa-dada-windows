@@ -66,7 +66,7 @@
 
 #define DADA_NV12_SIZE(w, h)    ((ULONG)(((ULONGLONG)(w) * (ULONGLONG)(h) * 3ULL) / 2ULL))
 #define DADA_CAM_MIN_FRAME_BYTES DADA_NV12_SIZE(640u, 480u)
-#define DADA_CAM_MAX_FRAME_BYTES DADA_NV12_SIZE(8192u, 6144u) /* 75,497,472 bytes (50MP NV12) */
+#define DADA_CAM_MAX_FRAME_BYTES DADA_NV12_SIZE(8192u, 6144u) /* 75,497,472 B (50MP NV12); covers 8K (49,766,400 B) */
 
 /* Pool tags */
 #define DADA_TAG_DEV            'vDaD'

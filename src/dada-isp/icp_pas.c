@@ -83,6 +83,7 @@ typedef struct {
     BOOLEAN Booted;
     BOOLEAN RemoteStateSet;
     BOOLEAN SysInitDone;
+    BOOLEAN UbwcCfgDone;
     BOOLEAN HwWedged;
     ULONG   ActiveOfeHandle;
     ULONG   ActiveOfeHandleType;
@@ -120,6 +121,7 @@ typedef struct {
     ULONG VoteCount;
     ISP_REG_SAVE Saves[64];
     ULONG SaveCount;
+    ULONG BcmAfter[4]; /* MM0, MM1, SH1, ACV post-vote RPMh readback */
 } ISP_TOP_POWER;
 
 static ISP_TOP_POWER gTopPower = {0};
@@ -138,12 +140,35 @@ typedef struct {
     ULONG BcmVoteCount;
     ISP_REG_SAVE BusSaves[96];
     ULONG BusSaveCount;
+    ISP_REG_SAVE CrmCfgSaves[4];
+    ULONG CrmCfgSaveCount;
+    ISP_REG_SAVE MnocSaves[8];
+    ULONG MnocSaveCount;
+    ISP_REG_SAVE CamnocSaves[4];
+    ULONG CamnocSaveCount;
     ULONG CrmOriginal;
     ULONG CrmBwStates[2];
     ULONG CrmPerfMask;
-    ULONG CrmPerfOriginal[4];
-    ULONG CrmPerfStates[4][2];
+    ULONG CrmPerfOriginal[5];
+    ULONG CrmPerfStates[5][2];
     NTSTATUS QosStatus;
+    NTSTATUS QosMode1Status;
+    NTSTATUS SfTbuStatus;
+    NTSTATUS OfeTbuStatus;
+    NTSTATUS IpeTbuStatus;
+    NTSTATUS HfTbuStatus;
+    ULONGLONG SfTbuSample[8];
+    ULONGLONG HfTbuSample[8];
+    ULONG SmmuCb0;
+    ULONG SmmuCb1;
+    BOOLEAN SmmuStage1Supported;
+    BOOLEAN SmmuSinkholeActive;
+    PUCHAR SmmuSinkAllocVa;
+    ULONG SmmuSinkAllocBytes;
+    PUCHAR SmmuSinkLoVa;
+    ULONGLONG SmmuSinkLoPa;
+    PUCHAR SmmuSinkHiVa;
+    ULONGLONG SmmuSinkHiPa;
 } ISP_ICP_BUS;
 
 static ISP_ICP_BUS gIcpBus = {0};
@@ -175,6 +200,7 @@ typedef struct _ISP_STREAM_STATE {
     BOOLEAN          Enable3a;
     BOOLEAN          FlashSync;
     BOOLEAN          FlashTriggered;
+    BOOLEAN          IsFallback;
     BOOLEAN          BootedIcp0ByStream;
     BOOLEAN          BootedIcp1ByStream;
     BOOLEAN          BusAcquiredByStream;
@@ -199,6 +225,7 @@ typedef struct _ISP_STREAM_STATE {
     PUCHAR           RefDs64Va;
     ULONGLONG        RefDs64Pa;
     ULONG            RefDs64AllocBytes;
+    ULONG            IpeRefFlags;
     DADA_3A_CONTEXT  Ctx3a;
 } ISP_STREAM_STATE;
 
@@ -551,11 +578,16 @@ static NTSTATUS RpmhVoteRailEx(PUCHAR db, PUCHAR rsc, const CHAR *name, ULONG mv
     return st;
 }
 
-static NTSTATUS RpmhWriteRaw(PUCHAR db, PUCHAR rsc, const CHAR *name, ULONG raw_val) {
+static NTSTATUS RpmhVoteAcvFloor(PUCHAR db, PUCHAR rsc, ULONG min_bits) {
     ULONG addr = 0, aux = 0, len = 0;
-    NTSTATUS st = CmdDbLookup(db, name, &addr, &aux, &len);
+    NTSTATUS st = CmdDbLookup(db, "ACV", &addr, &aux, &len);
     if (!NT_SUCCESS(st)) return st;
-    return RpmhXfer(rsc, addr, &raw_val, 1u, TRUE);
+    ULONG orig = 0u;
+    st = RpmhXfer(rsc, addr, &orig, 1u, FALSE);
+    if (!NT_SUCCESS(st)) return st;
+    ULONG val = 0x60000000u | (orig & 0x0FFFFFFFu) | (min_bits & 0x0FFFFFFFu);
+    if ((orig & 0x20000000u) && (val & 0x0FFFFFFFu) == (orig & 0x0FFFFFFFu)) return STATUS_SUCCESS;
+    return RpmhXfer(rsc, addr, &val, 1u, TRUE);
 }
 
 static VOID RpmhRestoreAll(PUCHAR rsc, ISP_RPMH_VOTE *votes, ULONG count) {
@@ -696,9 +728,8 @@ static NTSTATUS EnableGdsc(ISP_REG_SAVE *saves, ULONG *cnt, ULONG cap, PUCHAR ca
 }
 
 /* Ref-counted SM8750 camera top power/clock domain (RPMh ARC + GCC gates + CAMCC titan_top_gdsc + PLL0 + CCI/ICP) */
-static NTSTATUS RpmhVoteBcm(PUCHAR db, PUCHAR rsc, const CHAR *name, BOOLEAN enable_only,
-                            BOOLEAN restore_on_release,
-                            ISP_RPMH_VOTE *votes, ULONG *vote_cnt, ULONG vote_cap);
+static NTSTATUS RpmhVoteBcmFloor(PUCHAR db, PUCHAR rsc, const CHAR *name,
+                                 ULONG min_x, ULONG min_y);
 
 static NTSTATUS TopPowerAcquireLocked(VOID) {
     if (gTopPower.RefCount > 0u) {
@@ -729,22 +760,44 @@ static NTSTATUS TopPowerAcquireLocked(VOID) {
                             gTopPower.Votes, &gTopPower.VoteCount, RTL_NUMBER_OF(gTopPower.Votes));
     }
 
-    /* Vote MMNOC/GEMNOC/MC_VIRT BCMs + ACV (VALID=1!) BEFORE enabling TITAN_TOP_GDSC */
-    static const struct { const CHAR *name; BOOLEAN en_only; } kTopBcms[] = {
-        { "MM0", FALSE }, { "MM1", FALSE }, { "SH1", TRUE },
-        { "CN0", TRUE  }, { "SH0", FALSE }, { "MC0", FALSE },
+    /* Vote MMNOC/GEMNOC/MC_VIRT/CESTA BCMs (restored from proven m4r14 baseline) + CN1 + ACV (0x6000000F)
+     * BEFORE TITAN_TOP_GDSC. Non-lowering and never restored on release. */
+    static const struct { const CHAR *name; ULONG min_x; ULONG min_y; } kTopBcms[] = {
+        { "MM0", 0x0CF8u, 0x19F1u },
+        { "MM1", 0x0353u, 0x06A6u },
+        { "SH1", 0x01A0u, 0x0682u },
+        { "CN0", 0x0000u, 0x0001u }, /* enable_only */
+        { "SH0", 0x0659u, 0x1967u },
+        { "MC0", 0x0659u, 0x1967u },
     };
     for (ULONG i = 0; i < RTL_NUMBER_OF(kTopBcms) && NT_SUCCESS(st); i++) {
-        st = RpmhVoteBcm(gTopPower.Db, gTopPower.Rsc, kTopBcms[i].name, kTopBcms[i].en_only, FALSE,
-                         gTopPower.Votes, &gTopPower.VoteCount, RTL_NUMBER_OF(gTopPower.Votes));
+        st = RpmhVoteBcmFloor(gTopPower.Db, gTopPower.Rsc, kTopBcms[i].name,
+                              kTopBcms[i].min_x, kTopBcms[i].min_y);
     }
     if (NT_SUCCESS(st)) {
-        st = RpmhWriteRaw(gTopPower.Db, gTopPower.Rsc, "ACV", 0x6000000Bu);
+        st = RpmhVoteAcvFloor(gTopPower.Db, gTopPower.Rsc, 0x0000000Fu);
+        if (NT_SUCCESS(st)) {
+            SleepUs(500u);
+        }
     }
 
     static const ULONG kGccGates[] = {
         0xA0004u, 0x26004u, 0x26034u, 0x26014u, 0x26024u, 0x2600Cu, 0x26010u, 0x26008u,
-        0x7D014u, 0x7D054u
+    };
+    /* Shared HLOS1 SMMU/TCU/QTB GDS + CLK votes (matches e8037c4:838-852):
+     * GDS votes report PWR_ON at bit 31 == 1 (NOT CLK_OFF == 0!), and CLK votes report active at (val >> 28) == 0 or 2.
+     * Kept enabled on release (never saved to gTopPower.Saves) so shared Apps SMMU/TCU/MMNOC QTB rails stay safe. */
+    static const ULONG kVoteGds[4] = {
+        0x7D064u, /* gcc_hlos1_vote_all_smmu_mmu_gds */
+        0x7D068u, /* gcc_hlos1_vote_mmu_tcu_gds */
+        0x7D054u, /* gcc_hlos1_vote_mmnoc_mmu_qtb_sf_gds */
+        0x7D050u, /* gcc_hlos1_vote_mmnoc_mmu_qtb_hf01_gds */
+    };
+    static const ULONG kVoteClk[4] = {
+        0x7D028u, /* gcc_hlos1_vote_all_smmu_mmu_clk */
+        0x7D02Cu, /* gcc_hlos1_vote_mmu_tcu_clk */
+        0x7D014u, /* gcc_hlos1_vote_mmnoc_mmu_qtb_sf_clk */
+        0x7D018u, /* gcc_hlos1_vote_mmnoc_mmu_qtb_hf01_clk */
     };
     if (NT_SUCCESS(st)) {
         PLATFORM_LOCK_GUARD gcc_guard = {0};
@@ -755,6 +808,21 @@ static NTSTATUS TopPowerAcquireLocked(VOID) {
                                   kGccGates[i] == 0x2600Cu || kGccGates[i] == 0x26010u);
                 st = EnableBranch(gTopPower.Saves, &gTopPower.SaveCount, RTL_NUMBER_OF(gTopPower.Saves),
                                   gTopPower.Gcc, kGccGates[i], forced);
+            }
+            if (NT_SUCCESS(st)) {
+                for (ULONG i = 0; i < RTL_NUMBER_OF(kVoteGds); i++) {
+                    Wr32(gTopPower.Gcc, kVoteGds[i], Rd32(gTopPower.Gcc, kVoteGds[i]) | 1u);
+                    (VOID)PollReg(gTopPower.Gcc, kVoteGds[i], 0x80000000u, 0x80000000u, 20000u);
+                }
+                for (ULONG i = 0; i < RTL_NUMBER_OF(kVoteClk); i++) {
+                    Wr32(gTopPower.Gcc, kVoteClk[i], Rd32(gTopPower.Gcc, kVoteClk[i]) | 1u);
+                    const ULONGLONG c_end = KeQueryInterruptTime() + 200000ULL;
+                    for (;;) {
+                        ULONG top = Rd32(gTopPower.Gcc, kVoteClk[i]) >> 28;
+                        if (top == 0u || top == 2u || KeQueryInterruptTime() >= c_end) break;
+                        SleepUs(20u);
+                    }
+                }
             }
             NTSTATUS rel_st = PlatformLockRelease(&gcc_guard);
             if (NT_SUCCESS(st)) st = rel_st;
@@ -843,38 +911,26 @@ static VOID TopPowerReleaseLocked(VOID) {
 }
 
 /* ---- SM8750 Camera Bus (BCM + CAM_CRM + CPAS + CAMNOC AXI + dada-touch SMMU broker) ---- */
-static NTSTATUS RpmhVoteBcm(PUCHAR db, PUCHAR rsc, const CHAR *name, BOOLEAN enable_only,
-                            BOOLEAN restore_on_release,
-                            ISP_RPMH_VOTE *votes, ULONG *vote_cnt, ULONG vote_cap)
+static NTSTATUS RpmhVoteBcmFloor(PUCHAR db, PUCHAR rsc, const CHAR *name,
+                                 ULONG min_x, ULONG min_y)
 {
-    if (restore_on_release && *vote_cnt >= vote_cap) return STATUS_INSUFFICIENT_RESOURCES;
     ULONG addr = 0, aux = 0, len = 0;
     NTSTATUS st = CmdDbLookup(db, name, &addr, &aux, &len);
     if (!NT_SUCCESS(st)) return st;
     if (((addr >> 16) & 7u) != 5u || len < 8u || (aux & 3u)) return STATUS_DEVICE_CONFIGURATION_ERROR;
 
-    ULONG unit = Rd32(db, aux);
-    ULONG width = Rd16(db, aux + 4u);
-    if (!unit || (!width && !enable_only)) return STATUS_DATA_ERROR;
-
     ULONG orig = 0u;
     st = RpmhXfer(rsc, addr, &orig, 1u, FALSE);
     if (!NT_SUCCESS(st)) return st;
 
-    ULONG x = (orig >> 14) & 0x3FFFu;
-    ULONG y = orig & 0x3FFFu;
-    ULONGLONG raw_vote = width ? ((2000000000ULL * width / 32ULL + unit - 1ULL) / unit) : 1ULL;
-    ULONG vote = enable_only ? 1u : (ULONG)(raw_vote > 0x3FFFULL ? 0x3FFFULL : raw_vote);
-    if (!enable_only && (orig & 0x20000000u) && y >= vote) return STATUS_SUCCESS;
-    ULONG new_y = enable_only ? (y | 1u) : ((vote > y) ? vote : y);
-    ULONG val = 0x60000000u | (x << 14) | new_y;
-    if (restore_on_release) {
-        ISP_RPMH_VOTE *v = &votes[*vote_cnt];
-        v->Addr = addr;
-        v->Count = 1u;
-        v->Orig[0] = orig | 0x40000000u;
-        (*vote_cnt)++;
-    }
+    ULONG orig_x = (orig >> 14) & 0x3FFFu;
+    ULONG orig_y = orig & 0x3FFFu;
+    ULONG new_x = (min_x > orig_x) ? min_x : orig_x;
+    ULONG new_y = (min_y > orig_y) ? min_y : orig_y;
+    if ((orig & 0x20000000u) && new_x == orig_x && new_y == orig_y) return STATUS_SUCCESS;
+
+    /* R5 invariant: never restore/disable shared RSC_DRV2 BCM votes on release */
+    ULONG val = 0x60000000u | ((new_x & 0x3FFFu) << 14) | (new_y & 0x3FFFu);
     return RpmhXfer(rsc, addr, &val, 1u, TRUE);
 }
 
@@ -898,9 +954,79 @@ static NTSTATUS CrmTransfer(PUCHAR crm, ULONG off, ULONG val) {
     return st;
 }
 
-/* Standalone \Device\DadaSmmu generic map-streams ABI (0x00222604) */
-#define ISP_SMMU_MAP_STREAMS_IOCTL    0x00222604u
-#define ISP_SMMU_MAX_REQ_STREAMS      4u
+/* Standalone \Device\DadaSmmu generic map-streams (0x00222604), isolated CB (0x00222610),
+ * Stage-1 whitelist (0x00222614), and dual-CB fault query (0x00222618) ABIs */
+#define ISP_SMMU_MAP_STREAMS_IOCTL      0x00222604u
+#define ISP_SMMU_MAP_ISOLATED_IOCTL     0x00222610u
+#define DADA_SMMU_SET_STAGE1_IOCTL      0x00222614u
+#define DADA_SMMU_QUERY_CB_FAULT_IOCTL  0x00222618u
+#define ISP_SMMU_MAX_REQ_STREAMS        4u
+
+#define DADA_SMMU_STAGE1_MAX_RANGES     32u
+#define DADA_SMMU_STAGE1_ATTR_WBWA      0u
+#define DADA_SMMU_STAGE1_ATTR_NC        1u
+#define DADA_SMMU_STAGE1_FLAG_ENABLE       0x00000001u
+#define DADA_SMMU_STAGE1_FLAG_FULL_DDR_2G  0x00000002u
+#define DADA_SMMU_STAGE1_FLAG_SINKHOLE     0x00000004u
+
+static VOID StreamCacheCleanInvalidate(_In_opt_ PVOID va, _In_ ULONG bytes);
+
+typedef struct _ISP_SMMU_STAGE1_RANGE {
+    UINT64 PhysAddr;
+    UINT64 SizeBytes;
+    UINT32 AttrIdx;
+    UINT32 Reserved;
+} ISP_SMMU_STAGE1_RANGE;
+
+typedef struct _ISP_SMMU_STAGE1_REQ {
+    UINT32 Version;
+    UINT32 CbIndex;
+    UINT32 Actlr;
+    UINT32 Flags;
+    UINT32 DefaultAttrIdx;
+    UINT32 RangeCount;
+    ISP_SMMU_STAGE1_RANGE Ranges[DADA_SMMU_STAGE1_MAX_RANGES];
+} ISP_SMMU_STAGE1_REQ;
+
+typedef struct _ISP_SMMU_STAGE1_REPLY {
+    UINT32 Version;
+    UINT32 CbIndex;
+    UINT64 Ttbr0Phys;
+    UINT32 SctlrReadback;
+    UINT32 ActlrReadback;
+    UINT32 TcrReadback;
+    UINT32 Tcr2Readback;
+    UINT32 MappedBlockCount;
+    UINT32 Reserved;
+} ISP_SMMU_STAGE1_REPLY;
+
+typedef struct _ISP_SMMU_CB_FAULT_REQ {
+    UINT32 Version;
+    UINT32 CbIndex;
+    UINT32 Flags;
+    UINT32 Reserved;
+} ISP_SMMU_CB_FAULT_REQ;
+
+typedef struct _ISP_SMMU_CB_FAULT_REPLY {
+    UINT32 Version;
+    UINT32 CbIndex;
+    UINT32 Sctlr;
+    UINT32 Actlr;
+    UINT32 Fsr;
+    UINT32 Fsynr0;
+    UINT64 Far;
+    UINT32 Gfsr;
+    UINT32 Gfsynr0;
+    UINT64 Gfar;
+    UINT32 OverlappingSmrCount;
+    UINT32 Reserved;
+} ISP_SMMU_CB_FAULT_REPLY;
+
+_Static_assert(sizeof(ISP_SMMU_STAGE1_RANGE) == 24u, "ISP_SMMU_STAGE1_RANGE ABI mismatch");
+_Static_assert(sizeof(ISP_SMMU_STAGE1_REQ) == 792u, "ISP_SMMU_STAGE1_REQ ABI mismatch");
+_Static_assert(sizeof(ISP_SMMU_STAGE1_REPLY) == 40u, "ISP_SMMU_STAGE1_REPLY ABI mismatch");
+_Static_assert(sizeof(ISP_SMMU_CB_FAULT_REQ) == 16u, "ISP_SMMU_CB_FAULT_REQ ABI mismatch");
+_Static_assert(sizeof(ISP_SMMU_CB_FAULT_REPLY) == 56u, "ISP_SMMU_CB_FAULT_REPLY ABI mismatch");
 
 typedef struct {
     uint32_t size;
@@ -914,6 +1040,17 @@ typedef struct {
 typedef struct {
     uint32_t size;
     uint32_t version;
+    uint32_t client_tag;
+    uint32_t count;
+    uint32_t ids[ISP_SMMU_MAX_REQ_STREAMS];
+    uint32_t masks[ISP_SMMU_MAX_REQ_STREAMS];
+    uint32_t actlr;
+    uint32_t sctlr;
+} ISP_SMMU_ISOLATED_REQ;
+
+typedef struct {
+    uint32_t size;
+    uint32_t version;
     DSS_SNAPSHOT snapshot;
     uint32_t count;
     uint32_t s2cr;
@@ -921,6 +1058,9 @@ typedef struct {
     uint32_t slots[ISP_SMMU_MAX_REQ_STREAMS];
     uint32_t smrs[ISP_SMMU_MAX_REQ_STREAMS];
 } ISP_SMMU_MAP_REPLY;
+
+_Static_assert(sizeof(ISP_SMMU_ISOLATED_REQ) == 56u, "ISP_SMMU_ISOLATED_REQ ABI mismatch");
+_Static_assert(sizeof(ISP_SMMU_MAP_REPLY) == 188u, "ISP_SMMU_MAP_REPLY ABI mismatch");
 
 static NTSTATUS SendSmmuMapBatch(WDFIOTARGET target, uint32_t tag, uint32_t count,
                                  const uint32_t *ids, const uint32_t *masks) {
@@ -950,6 +1090,133 @@ static NTSTATUS SendSmmuMapBatch(WDFIOTARGET target, uint32_t tag, uint32_t coun
     return st;
 }
 
+static NTSTATUS SendSmmuMapIsolated(WDFIOTARGET target, uint32_t tag, uint32_t count,
+                                    const uint32_t *ids, const uint32_t *masks,
+                                    uint32_t actlr, uint32_t sctlr, uint32_t *out_s2cr) {
+    ISP_SMMU_ISOLATED_REQ req;
+    ISP_SMMU_MAP_REPLY rep;
+    RtlZeroMemory(&req, sizeof(req));
+    RtlZeroMemory(&rep, sizeof(rep));
+    if (out_s2cr) *out_s2cr = MAXULONG;
+    req.size = sizeof(req);
+    req.version = DADA_SMMU_BROKER_VERSION;
+    req.client_tag = tag;
+    req.count = count;
+    for (uint32_t i = 0; i < count && i < ISP_SMMU_MAX_REQ_STREAMS; i++) {
+        req.ids[i] = ids[i];
+        req.masks[i] = masks[i];
+    }
+    req.actlr = actlr;
+    req.sctlr = sctlr;
+    WDF_MEMORY_DESCRIPTOR in_desc, out_desc;
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&in_desc, &req, sizeof(req));
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&out_desc, &rep, sizeof(rep));
+    WDF_REQUEST_SEND_OPTIONS opts;
+    WDF_REQUEST_SEND_OPTIONS_INIT(&opts, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+    WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&opts, WDF_REL_TIMEOUT_IN_MS(1000));
+    NTSTATUS st = WdfIoTargetSendIoctlSynchronously(target, NULL, ISP_SMMU_MAP_ISOLATED_IOCTL,
+                                                    &in_desc, &out_desc, &opts, NULL);
+    if (NT_SUCCESS(st)) {
+        if (out_s2cr) *out_s2cr = rep.s2cr;
+        if (rep.route_reason != DSB_OK) {
+            st = (rep.route_reason == DSB_NO_SLOT) ? STATUS_NOT_FOUND : STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
+    }
+    return st;
+}
+
+static NTSTATUS SendSmmuQueryCbFault(WDFIOTARGET target, ULONG cb_index, BOOLEAN clear_fsr,
+                                     _Out_opt_ ISP_SMMU_CB_FAULT_REPLY *out_rep) {
+    if (out_rep) RtlZeroMemory(out_rep, sizeof(*out_rep));
+    ISP_SMMU_CB_FAULT_REQ req;
+    ISP_SMMU_CB_FAULT_REPLY rep;
+    RtlZeroMemory(&req, sizeof(req));
+    RtlZeroMemory(&rep, sizeof(rep));
+    req.Version = 1u;
+    req.CbIndex = cb_index;
+    req.Flags = clear_fsr ? 1u : 0u;
+
+    WDF_MEMORY_DESCRIPTOR in_desc, out_desc;
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&in_desc, &req, sizeof(req));
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&out_desc, &rep, sizeof(rep));
+    WDF_REQUEST_SEND_OPTIONS opts;
+    WDF_REQUEST_SEND_OPTIONS_INIT(&opts, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+    WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&opts, WDF_REL_TIMEOUT_IN_MS(500));
+    NTSTATUS st = WdfIoTargetSendIoctlSynchronously(target, NULL, DADA_SMMU_QUERY_CB_FAULT_IOCTL,
+                                                    &in_desc, &out_desc, &opts, NULL);
+    if (NT_SUCCESS(st) && out_rep) {
+        *out_rep = rep;
+    }
+    return st;
+}
+
+static NTSTATUS SmmuOpenDadaSmmuTarget(_Out_ WDFIOTARGET *out_target) {
+    *out_target = NULL;
+    if (!gIspDevice) return STATUS_DEVICE_NOT_READY;
+    WDFIOTARGET target = NULL;
+    NTSTATUS st = WdfIoTargetCreate(gIspDevice, WDF_NO_OBJECT_ATTRIBUTES, &target);
+    if (!NT_SUCCESS(st)) return st;
+    DECLARE_CONST_UNICODE_STRING(smmu_name, L"\\Device\\DadaSmmu");
+    WDF_IO_TARGET_OPEN_PARAMS open_params;
+    WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(&open_params, (PUNICODE_STRING)&smmu_name, GENERIC_READ | GENERIC_WRITE);
+    open_params.ShareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE;
+    st = WdfIoTargetOpen(target, &open_params);
+    if (!NT_SUCCESS(st)) {
+        WdfObjectDelete(target);
+        return st;
+    }
+    *out_target = target;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS SmmuQueryDualCbFaults(BOOLEAN clear_fsr,
+                                      _Out_ ISP_SMMU_CB_FAULT_REPLY *out_cb0,
+                                      _Out_ ISP_SMMU_CB_FAULT_REPLY *out_cb1) {
+    RtlZeroMemory(out_cb0, sizeof(*out_cb0));
+    RtlZeroMemory(out_cb1, sizeof(*out_cb1));
+    if (!gIcpBus.SmmuReady) return STATUS_NOT_SUPPORTED;
+    WDFIOTARGET target = NULL;
+    NTSTATUS st = SmmuOpenDadaSmmuTarget(&target);
+    if (!NT_SUCCESS(st)) return st;
+
+    const ULONG cb0 = gIcpBus.SmmuCb0 ? gIcpBus.SmmuCb0 : 63u;
+    const ULONG cb1 = gIcpBus.SmmuCb1 ? gIcpBus.SmmuCb1 : 62u;
+    NTSTATUS st0 = SendSmmuQueryCbFault(target, cb0, clear_fsr, out_cb0);
+    NTSTATUS st1 = SendSmmuQueryCbFault(target, cb1, clear_fsr, out_cb1);
+    WdfIoTargetClose(target);
+    WdfObjectDelete(target);
+    return NT_SUCCESS(st0) ? st1 : st0;
+}
+
+static NTSTATUS SendSmmuSetRoute(WDFIOTARGET target, uint32_t sid, uint32_t s2cr, uint32_t *out_reason) {
+    DADA_SMMU_ROUTE_REQ req;
+    DADA_SMMU_ROUTE_REPLY rep;
+    RtlZeroMemory(&req, sizeof(req));
+    RtlZeroMemory(&rep, sizeof(rep));
+    req.size = sizeof(req);
+    req.version = DADA_SMMU_BROKER_VERSION;
+    req.sid = sid;
+    req.s2cr = s2cr;
+    WDF_MEMORY_DESCRIPTOR in_desc, out_desc;
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&in_desc, &req, sizeof(req));
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&out_desc, &rep, sizeof(rep));
+    WDF_REQUEST_SEND_OPTIONS opts;
+    WDF_REQUEST_SEND_OPTIONS_INIT(&opts, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+    WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&opts, WDF_REL_TIMEOUT_IN_MS(500));
+    NTSTATUS st = WdfIoTargetSendIoctlSynchronously(target, NULL, DADA_SMMU_SET_ROUTE_IOCTL,
+                                                    &in_desc, &out_desc, &opts, NULL);
+    if (out_reason) *out_reason = rep.route_reason;
+    if (NT_SUCCESS(st) && rep.route_reason != DSB_OK) {
+        DbgPrint("dada_isp: DadaSmmuSetRoute sid=0x%04x s2cr=0x%08x failed reason=%u\n",
+                 sid, s2cr, rep.route_reason);
+        st = (rep.route_reason == DSB_NO_SLOT) ? STATUS_NOT_FOUND : STATUS_DEVICE_CONFIGURATION_ERROR;
+    } else if (!NT_SUCCESS(st)) {
+        DbgPrint("dada_isp: DadaSmmuSetRoute sid=0x%04x ioctl=0x%08x reason=%u\n",
+                 sid, (ULONG)st, rep.route_reason);
+    }
+    return st;
+}
+
 static NTSTATUS EnsureSmmuCameraConfigured(VOID) {
     if (gIcpBus.SmmuReady) return STATUS_SUCCESS;
     if (!gIspDevice) return STATUS_DEVICE_NOT_READY;
@@ -966,15 +1233,35 @@ static NTSTATUS EnsureSmmuCameraConfigured(VOID) {
     status = WdfIoTargetOpen(target, &open_params);
     if (NT_SUCCESS(status)) {
         /* dada.dtb /soc/apps-smmu@15000000 qcom,actlr camera/NRT SIDs:
-         * 0x1820 (ICP0), 0x1800/0xC0 (IFE/NRT), 0x1980 (ICP1), 0x1C00 (IFE),
-         * 0x1860 (CDM), 0x18A0 (JPEG), 0x18E0 (OFE/NRT engine). */
+         * Group 0 (ACTLR=0x001): 0x1820 (ICP0), 0x1800/0xC0 (IPE/NRT), 0x1980 (ICP1), 0x1C00 (IFE/TFE)
+         * Group 1 (ACTLR=0x103): 0x1860 (CDM), 0x18A0 (JPEG), 0x18E0 (OFE/NRT engine).
+         * Request dedicated non-stalling isolated CBs (CB63/CB62, SCTLR=0x00000100: M=0, CFCFG=0, CFIE=0,
+         * HUPCF=1, MTCFG=0) so camera DMA never shares Windows's live UFS CB0; fall back cleanly to
+         * SendSmmuMapBatch if an older dada_smmu.sys is installed. */
         static const uint32_t ids0[4]   = { 0x1820u, 0x1800u, 0x1980u, 0x1C00u };
         static const uint32_t masks0[4] = { 0x0000u, 0x00C0u, 0x0000u, 0x0000u };
         static const uint32_t ids1[3]   = { 0x1860u, 0x18A0u, 0x18E0u };
         static const uint32_t masks1[3] = { 0x0000u, 0x0000u, 0x0000u };
-        status = SendSmmuMapBatch(target, 0x304D4143u /* "CAM0" */, 4u, ids0, masks0);
+        uint32_t s2cr0 = MAXULONG, s2cr1 = MAXULONG;
+        status = SendSmmuMapIsolated(target, 0x304D4143u /* "CAM0" */, 4u, ids0, masks0,
+                                     0x00000001u, 0x00000100u, &s2cr0);
         if (NT_SUCCESS(status)) {
-            status = SendSmmuMapBatch(target, 0x314D4143u /* "CAM1" */, 3u, ids1, masks1);
+            status = SendSmmuMapIsolated(target, 0x314D4143u /* "CAM1" */, 3u, ids1, masks1,
+                                         0x00000103u, 0x00000100u, &s2cr1);
+            if (NT_SUCCESS(status)) {
+                gIcpBus.SmmuCb0 = (s2cr0 & 0xFFu) ? (s2cr0 & 0xFFu) : 63u;
+                gIcpBus.SmmuCb1 = (s2cr1 & 0xFFu) ? (s2cr1 & 0xFFu) : 62u;
+                /* Keep CB63/CB62 in M=0 isolated non-stalling bypass (SCTLR=0x00000100) completely off Windows UFS CB0;
+                 * Stage-1 M=1 and sinkhole allocation remain disabled while dual-CB fault query stays active. */
+                gIcpBus.SmmuStage1Supported = FALSE;
+                gIcpBus.SmmuSinkholeActive = FALSE;
+                DbgPrint("dada_isp: DadaSmmu isolated CB (M=0 bypass) g0=0x%08x g1=0x%08x\n", s2cr0, s2cr1);
+            }
+        } else if (status == STATUS_INVALID_DEVICE_REQUEST || status == STATUS_NOT_SUPPORTED) {
+            status = SendSmmuMapBatch(target, 0x304D4143u /* "CAM0" */, 4u, ids0, masks0);
+            if (NT_SUCCESS(status)) {
+                status = SendSmmuMapBatch(target, 0x314D4143u /* "CAM1" */, 3u, ids1, masks1);
+            }
         }
         if (NT_SUCCESS(status)) {
             gIcpBus.SmmuReady = TRUE;
@@ -1000,9 +1287,15 @@ static NTSTATUS EnsureSmmuCameraConfigured(VOID) {
         WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&opts, WDF_REL_TIMEOUT_IN_MS(500));
         status = WdfIoTargetSendIoctlSynchronously(target, NULL, DADA_SMMU_CAMERA_IOCTL, &in_desc, &out_desc, &opts, NULL);
         if (NT_SUCCESS(status) && rep.route_reason == DSB_OK) {
-            gIcpBus.SmmuReady = TRUE;
+            /* Legacy DADA_SMMU_CAMERA_IOCTL covers 6 base SIDs; also route OFE SID 0x18E0 using
+             * the verified emulated-bypass CB (rep.s2cr), never raw S2CR BYPASS (0x00010000). */
+            uint32_t ofe_reason = DSB_OK;
+            status = SendSmmuSetRoute(target, 0x18E0u, rep.s2cr, &ofe_reason);
+            if (NT_SUCCESS(status)) {
+                gIcpBus.SmmuReady = TRUE;
+            }
         } else if (NT_SUCCESS(status)) {
-            status = STATUS_DEVICE_CONFIGURATION_ERROR;
+            status = (rep.route_reason == DSB_NO_SLOT) ? STATUS_NOT_FOUND : STATUS_DEVICE_CONFIGURATION_ERROR;
         }
         WdfIoTargetClose(target);
     }
@@ -1034,9 +1327,104 @@ NTSTATUS DadaIspSmmuMapQup2Gpi(VOID) {
             gQup2SmmuReady = TRUE;
         }
         WdfIoTargetClose(target);
+        WdfObjectDelete(target);
+        return status;
+    }
+
+    /* Fall back to \Device\DadaTouchDiag DADA_SMMU_SET_ROUTE_IOCTL for QUPv3_2 GPI SIDs (existing SMRs only) */
+    DECLARE_CONST_UNICODE_STRING(touch_name, L"\\Device\\DadaTouchDiag");
+    WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME(&open_params, (PUNICODE_STRING)&touch_name, GENERIC_READ | GENERIC_WRITE);
+    open_params.ShareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE;
+    status = WdfIoTargetOpen(target, &open_params);
+    if (NT_SUCCESS(status)) {
+        uint32_t reason_gpi = DSB_OK;
+        uint32_t reason_se  = DSB_OK;
+        status = SendSmmuSetRoute(target, 0x0436u, 0x00010000u, &reason_gpi);
+        if (NT_SUCCESS(status)) {
+            status = SendSmmuSetRoute(target, 0x0423u, 0x00010000u, &reason_se);
+        }
+        if (NT_SUCCESS(status)) {
+            gQup2SmmuReady = TRUE;
+        }
+        WdfIoTargetClose(target);
     }
     WdfObjectDelete(target);
     return status;
+}
+
+static __forceinline ULONGLONG Rd64(PUCHAR base, ULONG off) {
+    return READ_REGISTER_ULONG64((volatile ULONGLONG *)(base + off));
+}
+
+static __forceinline VOID Wr64(PUCHAR base, ULONG off, ULONGLONG val) {
+    WRITE_REGISTER_ULONG64((volatile ULONGLONG *)(base + off), val);
+    KeMemoryBarrier();
+}
+
+static NTSTATUS TbuWait64(PUCHAR base, ULONG off, ULONGLONG mask, ULONGLONG expected) {
+    const ULONGLONG deadline = KeQueryInterruptTime() + 10000ULL; /* 1 ms in 100ns units */
+    for (;;) {
+        if ((Rd64(base, off) & mask) == expected) return STATUS_SUCCESS;
+        if (KeQueryInterruptTime() >= deadline) return STATUS_IO_TIMEOUT;
+        SleepUs(1u);
+    }
+}
+
+static NTSTATUS TbuTranslateAccess(PUCHAR base, ULONG sid, ULONGLONG address, ULONG attributes, ULONGLONG sample[8]) {
+    RtlZeroMemory(sample, 8u * sizeof(*sample));
+    if (!(((sid & ~0x3FFu) == 0x1800u && attributes == 0x408u) || (sid == 0x1C00u && attributes == 0x409u)) ||
+        address == 0ULL || (address & 4095ULL) != 0ULL || address > 0xFFFFF000ULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    sample[0] = Rd64(base, 0x410u);
+    sample[1] = Rd64(base, 0x418u);
+    sample[2] = Rd64(base, 0x450u);
+    sample[3] = Rd64(base, 0x458u);
+    if (((sample[0] | sample[1]) & 1ULL) || Rd64(base, 0x448u) || (sample[2] & 1ULL) ||
+        Rd64(base, 0xC10u) || Rd64(base, 0xC20u)) {
+        return STATUS_DEVICE_BUSY;
+    }
+    ULONGLONG original[3];
+    for (ULONG i = 0u; i < 3u; i++) {
+        original[i] = Rd64(base, 0x430u + i * 8u);
+    }
+    Wr64(base, 0x410u, sample[0] | 1ULL);
+    NTSTATUS status = TbuWait64(base, 0x418u, 1ULL, 1ULL);
+    if (NT_SUCCESS(status)) {
+        Wr64(base, 0x430u, (ULONGLONG)(sid & 0x3FFu));
+        Wr64(base, 0x438u, (ULONGLONG)attributes);
+        Wr64(base, 0x440u, address);
+        Wr64(base, 0x448u, 1ULL);
+        const ULONGLONG deadline = KeQueryInterruptTime() + 10000ULL;
+        status = STATUS_IO_TIMEOUT;
+        for (;;) {
+            sample[4] = Rd64(base, 0x450u);
+            sample[5] = Rd64(base, 0x458u);
+            if (sample[5] & 1ULL) {
+                status = STATUS_DATA_ERROR;
+                break;
+            }
+            if (sample[4] & 1ULL) {
+                status = ((sample[5] >> 12) == address) ? STATUS_SUCCESS : STATUS_DATA_ERROR;
+                break;
+            }
+            if (KeQueryInterruptTime() >= deadline) break;
+            SleepUs(1u);
+        }
+        Wr64(base, 0x448u, 0ULL);
+        sample[6] = Rd64(base, 0x448u);
+        if (sample[6]) {
+            sample[7] = Rd64(base, 0x418u);
+            return STATUS_DEVICE_BUSY;
+        }
+        for (ULONG i = 0u; i < 3u; i++) {
+            Wr64(base, 0x430u + i * 8u, original[i]);
+        }
+    }
+    Wr64(base, 0x410u, sample[0]);
+    NTSTATUS resumed = TbuWait64(base, 0x418u, 1ULL, 0ULL);
+    sample[7] = Rd64(base, 0x418u);
+    return NT_SUCCESS(resumed) ? status : STATUS_DEVICE_BUSY;
 }
 
 static VOID IcpBusReleaseLocked(VOID);
@@ -1052,9 +1440,18 @@ static NTSTATUS IcpBusAcquireLocked(VOID) {
     gIcpBus.TopAcquired = TRUE;
     gIcpBus.BcmVoteCount = 0u;
     gIcpBus.BusSaveCount = 0u;
+    gIcpBus.CrmCfgSaveCount = 0u;
+    gIcpBus.MnocSaveCount = 0u;
+    gIcpBus.CamnocSaveCount = 0u;
     gIcpBus.CrmOwned = FALSE;
     gIcpBus.CpasBusOn = FALSE;
     gIcpBus.CrmPerfMask = 0u;
+    gIcpBus.SfTbuStatus = STATUS_NOT_SUPPORTED;
+    gIcpBus.OfeTbuStatus = STATUS_NOT_SUPPORTED;
+    gIcpBus.IpeTbuStatus = STATUS_NOT_SUPPORTED;
+    gIcpBus.HfTbuStatus = STATUS_NOT_SUPPORTED;
+    RtlZeroMemory(gIcpBus.SfTbuSample, sizeof(gIcpBus.SfTbuSample));
+    RtlZeroMemory(gIcpBus.HfTbuSample, sizeof(gIcpBus.HfTbuSample));
 
     /* 1. Request Apps SMMU camera/ICP identity bypass routes from single owner dada-smmu/dada-touch */
     st = EnsureSmmuCameraConfigured();
@@ -1082,7 +1479,7 @@ static NTSTATUS IcpBusAcquireLocked(VOID) {
     if (hw_cnt != 3u) { st = STATUS_REVISION_MISMATCH; goto fail; }
     for (ULONG i = 0; i < hw_cnt; i++) {
         ULONG off = 0xE4u + i * 0x29Cu;
-        TopSaveWr32(gIcpBus.BusSaves, &gIcpBus.BusSaveCount, RTL_NUMBER_OF(gIcpBus.BusSaves),
+        TopSaveWr32(gIcpBus.CrmCfgSaves, &gIcpBus.CrmCfgSaveCount, RTL_NUMBER_OF(gIcpBus.CrmCfgSaves),
                     crm, off, Rd32(crm, off) | 1u);
     }
     gIcpBus.CrmOriginal   = Rd32(crm, 0x21Cu);
@@ -1095,15 +1492,15 @@ static NTSTATUS IcpBusAcquireLocked(VOID) {
         const ULONG bw[2] = { 0xE0000190u, 0xE0000190u };
         st = CrmWriteStates(crm, 0x21Cu, bw);
     }
-    static const ULONG kPerfDomains[4] = { 0u, 2u, 6u, 7u };
-    for (ULONG i = 0; i < 4u && NT_SUCCESS(st); i++) {
+    static const ULONG kPerfDomains[5] = { 0u, 1u, 2u, 6u, 7u };
+    for (ULONG i = 0; i < RTL_NUMBER_OF(kPerfDomains) && NT_SUCCESS(st); i++) {
         ULONG dom = kPerfDomains[i];
         ULONG off = 0x11Cu + dom * 0x20u;
         gIcpBus.CrmPerfOriginal[i]  = Rd32(crm, off) & 7u;
         gIcpBus.CrmPerfStates[i][0] = Rd32(crm, off + 4u) & 7u;
         gIcpBus.CrmPerfStates[i][1] = Rd32(crm, off + 8u) & 7u;
         gIcpBus.CrmPerfMask |= (1u << i);
-        ULONG perf = gIcpBus.CrmPerfOriginal[i] ? gIcpBus.CrmPerfOriginal[i] : 1u;
+        ULONG perf = (gIcpBus.CrmPerfOriginal[i] >= 1u) ? gIcpBus.CrmPerfOriginal[i] : 1u;
         st = CrmTransfer(crm, off, perf);
         if (NT_SUCCESS(st)) {
             ULONG states[2] = { perf, perf };
@@ -1112,18 +1509,20 @@ static NTSTATUS IcpBusAcquireLocked(VOID) {
     }
     if (!NT_SUCCESS(st)) goto fail;
 
-    /* 5. Enable CAMNOC RT + NRT AXI branches and release CPAS Q-channel */
-    st = EnableBranch(gIcpBus.BusSaves, &gIcpBus.BusSaveCount, RTL_NUMBER_OF(gIcpBus.BusSaves),
+    /* 5. Enable CAMNOC RT + NRT AXI branches (saved separately so BusSaves tears down GDSCs/branches first) and release CPAS Q-channel.
+     *    Force-enable 0x11310 (cam_cc_camnoc_nrt_axi_clk, clears HW_CTL bit 1 and verifies CLK_OFF == 0) so CAMNOC_NRT
+     *    cannot remain clock-gated when IPE0/OFE issue AXI traffic over cam_sf_0. */
+    st = EnableBranch(gIcpBus.CamnocSaves, &gIcpBus.CamnocSaveCount, RTL_NUMBER_OF(gIcpBus.CamnocSaves),
                       gTopPower.Camcc, 0x11300u, FALSE);
     if (NT_SUCCESS(st)) {
-        st = EnableBranch(gIcpBus.BusSaves, &gIcpBus.BusSaveCount, RTL_NUMBER_OF(gIcpBus.BusSaves),
-                          gTopPower.Camcc, 0x11310u, FALSE);
+        st = EnableBranch(gIcpBus.CamnocSaves, &gIcpBus.CamnocSaveCount, RTL_NUMBER_OF(gIcpBus.CamnocSaves),
+                          gTopPower.Camcc, 0x11310u, TRUE);
     }
     if (!NT_SUCCESS(st)) goto fail;
 
     PUCHAR cpas = gIcpBus.Cpas;
-    TopSaveWr32(gIcpBus.BusSaves, &gIcpBus.BusSaveCount, RTL_NUMBER_OF(gIcpBus.BusSaves), cpas, 0xECu, 0u);
-    TopSaveWr32(gIcpBus.BusSaves, &gIcpBus.BusSaveCount, RTL_NUMBER_OF(gIcpBus.BusSaves), cpas, 0xF4u, 0u);
+    Wr32(cpas, 0xECu, 0u);
+    Wr32(cpas, 0xF4u, 0u);
     gIcpBus.CpasBusOn = TRUE;
     (VOID)PollReg(cpas, 0xF0u, 1u, 0u, 20000u);
     (VOID)PollReg(cpas, 0xF8u, 1u, 0u, 20000u);
@@ -1136,7 +1535,7 @@ static NTSTATUS IcpBusAcquireLocked(VOID) {
                 ULONG orig = Rd32(gIcpBus.Mnoc, off);
                 ULONG reqv = CamMnocQosValue(i, orig);
                 if (orig != reqv) {
-                    TopSaveWr32(gIcpBus.BusSaves, &gIcpBus.BusSaveCount, RTL_NUMBER_OF(gIcpBus.BusSaves),
+                    TopSaveWr32(gIcpBus.MnocSaves, &gIcpBus.MnocSaveCount, RTL_NUMBER_OF(gIcpBus.MnocSaves),
                                 gIcpBus.Mnoc, off, reqv);
                 }
             }
@@ -1149,8 +1548,9 @@ static NTSTATUS IcpBusAcquireLocked(VOID) {
     (VOID)PollReg(cpas, 0xF0u, 1u, 1u, 20000u);
     (VOID)PollReg(cpas, 0xF8u, 1u, 1u, 20000u);
 
-    /* 5b. TZ secure QoS init (qcom_scm_camera_update_camnoc_qos(0, 0, 0)) + CAMNOC_NRT NIU setup
-     *     Verified against camera.ko cam_cpastop_poweron / cam_cpas_v980_100_camnoc_specific_nrt */
+    /* 5b. TZ secure QoS static init (qcom_scm_camera_update_camnoc_qos(0, 0, 0)) */
+    gIcpBus.QosStatus = STATUS_UNSUCCESSFUL;
+    gIcpBus.QosMode1Status = STATUS_UNSUCCESSFUL;
     if ((Rd32(cpas, 0xF0u) & 1u) && (Rd32(cpas, 0xF8u) & 1u)) {
         NTSTATUS qos_st = ScmCall(QCOM_SCM_FN_CAM_UPDATE_QOS, 0x83ULL, 0ULL, 0ULL, 0ULL, NULL);
         if (!NT_SUCCESS(qos_st)) {
@@ -1158,32 +1558,13 @@ static NTSTATUS IcpBusAcquireLocked(VOID) {
         }
         gIcpBus.QosStatus = qos_st;
         if (!NT_SUCCESS(qos_st)) {
-            DbgPrint("dada_isp: CAM_UPDATE_QOS failed 0x%08x\n", (ULONG)qos_st);
-        }
-    }
-    {
-        static const struct { ULONG off; ULONG val; } kCamnocNrtNiu[] = {
-            { 0x5638u, 0x00000030u }, { 0x5838u, 0x00000030u },
-            { 0x6038u, 0x00000030u }, { 0x6238u, 0x00000030u },
-            { 0x6438u, 0x00000003u }, { 0x6638u, 0x00000003u },
-            { 0x4A88u, 0x00000002u }, { 0x4AA0u, 0x14141414u },
-            { 0x6838u, 0x00000022u }, { 0x4B08u, 0x00000002u },
-            { 0x4B20u, 0x10101010u }, { 0x4B24u, 0x10101010u },
-            { 0x6A38u, 0x00000003u }, { 0x6C38u, 0x00000003u },
-            { 0x6E38u, 0x00000003u },
-        };
-        PLATFORM_LOCK_GUARD nrt_guard = {0};
-        if (NT_SUCCESS(PlatformLockAcquire(&nrt_guard, FALSE))) {
-            for (ULONG i = 0; i < RTL_NUMBER_OF(kCamnocNrtNiu); i++) {
-                Wr32(gIcpBus.CamnocNrt, kCamnocNrtNiu[i].off, kCamnocNrtNiu[i].val);
-            }
-            (VOID)PlatformLockRelease(&nrt_guard);
+            DbgPrint("dada_isp: pre-GDSC CAM_UPDATE_QOS failed 0x%08x\n", (ULONG)qos_st);
         }
     }
 
-    /* 6. Enable IPE0 (ICP0 engine) & OFE (ICP1 engine) PLL1/PLL2 -> RCGs -> BCR -> GDSCs -> branches
-     *    Pulse CAM_CC_IPE_0_BCR (0x10178) & CAM_CC_OFE_BCR (0x100C4) BEFORE their respective GDSCs &
-     *    branch enables so IPE0/OFE logic & branches reset cleanly and cannot wedge CAMNOC_NRT. */
+    /* 6. Enable IPE0 (ICP0 engine) & OFE (ICP1 engine) PLL1/PLL2 -> RCGs -> GDSCs -> branches -> synchronous BCR.
+     *    GDSCs and branch clocks MUST be active BEFORE pulsing CAM_CC_IPE_0_BCR (0x10178) / CAM_CC_OFE_BCR (0x100C4)
+     *    so synchronous block resets propagate cleanly through IPE0/OFE internal logic & DMI state machines. */
     st = EnablePll(gIcpBus.BusSaves, &gIcpBus.BusSaveCount, RTL_NUMBER_OF(gIcpBus.BusSaves),
                    gTopPower.Camcc, 0x1000u, 0x22u, 0xA2AAu, 0x0400u); /* PLL1: 332.5 MHz out_even */
     if (NT_SUCCESS(st)) {
@@ -1201,26 +1582,20 @@ static NTSTATUS IcpBusAcquireLocked(VOID) {
                        gTopPower.Camcc, 0x1011Cu, 0x100501u, TRUE);
     }
     if (NT_SUCCESS(st)) {
-        ULONG bcr = Rd32(gTopPower.Camcc, 0x10178u);
-        TopSaveWr32(gIcpBus.BusSaves, &gIcpBus.BusSaveCount, RTL_NUMBER_OF(gIcpBus.BusSaves),
-                    gTopPower.Camcc, 0x10178u, bcr | 1u);
-        SleepUs(10u);
-        TopSaveWr32(gIcpBus.BusSaves, &gIcpBus.BusSaveCount, RTL_NUMBER_OF(gIcpBus.BusSaves),
-                    gTopPower.Camcc, 0x10178u, bcr & ~1u);
-        SleepUs(10u);
         st = EnableGdsc(gIcpBus.BusSaves, &gIcpBus.BusSaveCount, RTL_NUMBER_OF(gIcpBus.BusSaves),
                         gTopPower.Camcc, DADA_CAMCC_IPE0_GDSC);
     }
     if (NT_SUCCESS(st)) {
-        ULONG ofe_bcr = Rd32(gTopPower.Camcc, 0x100C4u);
-        TopSaveWr32(gIcpBus.BusSaves, &gIcpBus.BusSaveCount, RTL_NUMBER_OF(gIcpBus.BusSaves),
-                    gTopPower.Camcc, 0x100C4u, ofe_bcr | 1u);
-        SleepUs(10u);
-        TopSaveWr32(gIcpBus.BusSaves, &gIcpBus.BusSaveCount, RTL_NUMBER_OF(gIcpBus.BusSaves),
-                    gTopPower.Camcc, 0x100C4u, ofe_bcr & ~1u);
-        SleepUs(10u);
         st = EnableGdsc(gIcpBus.BusSaves, &gIcpBus.BusSaveCount, RTL_NUMBER_OF(gIcpBus.BusSaves),
                         gTopPower.Camcc, DADA_CAMCC_OFE_GDSC);
+    }
+    if (NT_SUCCESS(st)) {
+        /* Deassert IPE0 (0x040) & OFE (0x100) CPAS power-collapse clamps BEFORE ungating clocks & pulsing BCR
+         * (verified against SM8750 camera.ko cam_ipe_process_cmd & cam_ofe_handle_resume) */
+        TopSaveWr32(gIcpBus.BusSaves, &gIcpBus.BusSaveCount, RTL_NUMBER_OF(gIcpBus.BusSaves),
+                    cpas, 0x040u, 0u);
+        TopSaveWr32(gIcpBus.BusSaves, &gIcpBus.BusSaveCount, RTL_NUMBER_OF(gIcpBus.BusSaves),
+                    cpas, 0x100u, 0u);
     }
     static const ULONG kIpeOfeBranches[] = {
         /* IPE0 (6 branches from qcom,ipe0@ac42000) */
@@ -1252,31 +1627,84 @@ static NTSTATUS IcpBusAcquireLocked(VOID) {
     }
     if (!NT_SUCCESS(st)) goto fail;
 
-    /* Re-apply CAMNOC_NRT NIU registers and retry TZ QoS once IPE0/OFE GDSCs + CAMNOC NRT branches are clocked */
-    if (!NT_SUCCESS(gIcpBus.QosStatus) && (Rd32(cpas, 0xF0u) & 1u) && (Rd32(cpas, 0xF8u) & 1u)) {
+    /* Pulse synchronous IPE0_BCR (0x10178) & OFE_BCR (0x100C4) AFTER GDSCs + branches are active (before ICP0/1 boot) */
+    {
+        ULONG ipe_bcr = Rd32(gTopPower.Camcc, 0x10178u);
+        Wr32(gTopPower.Camcc, 0x10178u, ipe_bcr | 1u);
+        SleepUs(20u);
+        Wr32(gTopPower.Camcc, 0x10178u, ipe_bcr & ~1u);
+        ULONG ofe_bcr = Rd32(gTopPower.Camcc, 0x100C4u);
+        Wr32(gTopPower.Camcc, 0x100C4u, ofe_bcr | 1u);
+        SleepUs(20u);
+        Wr32(gTopPower.Camcc, 0x100C4u, ofe_bcr & ~1u);
+        SleepUs(20u);
+        for (ULONG i = 0; i < RTL_NUMBER_OF(kIpeOfeBranches); i++) {
+            (VOID)PollReg(gTopPower.Camcc, kIpeOfeBranches[i], 0x80000000u, 0u, 10000u);
+        }
+    }
+
+    /* 6b. Run TZ secure CAMNOC QoS update (Mode 0 static + Mode 1 explicit NRT NIU payload) AFTER IPE0/OFE GDSCs,
+     *     branches, and BCR are complete. Avoids direct HLOS writes to TZ XPU-protected 0x0AC62000 QoS registers. */
+    if ((Rd32(cpas, 0xF0u) & 1u) && (Rd32(cpas, 0xF8u) & 1u)) {
         NTSTATUS qos_st = ScmCall(QCOM_SCM_FN_CAM_UPDATE_QOS, 0x83ULL, 0ULL, 0ULL, 0ULL, NULL);
         if (!NT_SUCCESS(qos_st)) {
             qos_st = ScmCall(QCOM_SCM_FN_CAM_UPDATE_QOS, 0x03ULL, 0ULL, 0ULL, 0ULL, NULL);
         }
         gIcpBus.QosStatus = qos_st;
-    }
-    {
-        static const struct { ULONG off; ULONG val; } kCamnocNrtNiuPost[] = {
-            { 0x5638u, 0x00000030u }, { 0x5838u, 0x00000030u },
-            { 0x6038u, 0x00000030u }, { 0x6238u, 0x00000030u },
-            { 0x6438u, 0x00000003u }, { 0x6638u, 0x00000003u },
-            { 0x4A88u, 0x00000002u }, { 0x4AA0u, 0x14141414u },
-            { 0x6838u, 0x00000022u }, { 0x4B08u, 0x00000002u },
-            { 0x4B20u, 0x10101010u }, { 0x4B24u, 0x10101010u },
-            { 0x6A38u, 0x00000003u }, { 0x6C38u, 0x00000003u },
-            { 0x6E38u, 0x00000003u },
+        if (!NT_SUCCESS(qos_st)) {
+            DbgPrint("dada_isp: post-GDSC CAM_UPDATE_QOS(mode=0) failed 0x%08x\n", (ULONG)qos_st);
+        }
+
+        static const ULONG kCamnocNrtNiuPairs[] = {
+            0x5638u, 0x00000030u, 0x5838u, 0x00000030u,
+            0x6038u, 0x00000030u, 0x6238u, 0x00000030u,
+            0x6438u, 0x00000003u, 0x6638u, 0x00000003u,
+            0x4A88u, 0x00000002u, 0x4AA0u, 0x14141414u, 0x4AA4u, 0x14141414u,
+            0x6838u, 0x00000022u, 0x4B08u, 0x00000002u,
+            0x4B20u, 0x10101010u, 0x4B24u, 0x10101010u,
+            0x6A38u, 0x00000003u, 0x6C38u, 0x00000003u,
+            0x6E38u, 0x00000003u,
         };
-        PLATFORM_LOCK_GUARD nrt_post_guard = {0};
-        if (NT_SUCCESS(PlatformLockAcquire(&nrt_post_guard, FALSE))) {
-            for (ULONG i = 0; i < RTL_NUMBER_OF(kCamnocNrtNiuPost); i++) {
-                Wr32(gIcpBus.CamnocNrt, kCamnocNrtNiuPost[i].off, kCamnocNrtNiuPost[i].val);
+        PHYSICAL_ADDRESS qlow = {0}, qhigh = {0}, qbound = {0};
+        qhigh.QuadPart = 0xFFFFFFFFULL;
+        PUCHAR qbuf = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(PAGE_SIZE, qlow, qhigh, qbound, MmNonCached);
+        if (qbuf) {
+            const ULONG qbytes = sizeof(kCamnocNrtNiuPairs);
+            RtlZeroMemory(qbuf, PAGE_SIZE);
+            RtlCopyMemory(qbuf, kCamnocNrtNiuPairs, qbytes);
+            KeMemoryBarrier();
+            const ULONGLONG qpa = (ULONGLONG)MmGetPhysicalAddress(qbuf).QuadPart;
+            if (qpa != 0ULL && qpa + PAGE_SIZE <= 0x100000000ULL) {
+                NTSTATUS q1 = ScmCall(QCOM_SCM_FN_CAM_UPDATE_QOS, 0x83ULL, 1ULL, qpa, (ULONGLONG)qbytes, NULL);
+                gIcpBus.QosMode1Status = q1;
+                if (!NT_SUCCESS(q1)) {
+                    DbgPrint("dada_isp: post-GDSC CAM_UPDATE_QOS(mode=1, nrt) failed 0x%08x\n", (ULONG)q1);
+                }
+
+                /* Probe SF QTB (0x017D1000: 0x1860 CDM, 0x18E0 OFE, 0x1800 IPE) and HF QTB (0x017D2000: 0x1C00 TFE) ATOS */
+                PLATFORM_LOCK_GUARD tbu_guard = {0};
+                if (NT_SUCCESS(PlatformLockAcquire(&tbu_guard, TRUE))) {
+                    PUCHAR sf_tbu = MapMmio(DADA_CAM_SF_TBU_PHYS, DADA_TBU_SIZE, FALSE);
+                    if (sf_tbu) {
+                        ULONGLONG tmp_s[8];
+                        gIcpBus.SfTbuStatus  = TbuTranslateAccess(sf_tbu, 0x1860u, qpa, 0x408u, gIcpBus.SfTbuSample);
+                        gIcpBus.OfeTbuStatus = TbuTranslateAccess(sf_tbu, 0x18E0u, qpa, 0x408u, tmp_s);
+                        gIcpBus.IpeTbuStatus = TbuTranslateAccess(sf_tbu, 0x1800u, qpa, 0x408u, tmp_s);
+                        MmUnmapIoSpace(sf_tbu, DADA_TBU_SIZE);
+                    }
+                    PUCHAR hf_tbu = MapMmio(DADA_CAM_HF_TBU_PHYS, DADA_TBU_SIZE, FALSE);
+                    if (hf_tbu) {
+                        gIcpBus.HfTbuStatus = TbuTranslateAccess(hf_tbu, 0x1C00u, qpa, 0x409u, gIcpBus.HfTbuSample);
+                        MmUnmapIoSpace(hf_tbu, DADA_TBU_SIZE);
+                    }
+                    (VOID)PlatformLockRelease(&tbu_guard);
+                }
+                DbgPrint("dada_isp: TBU ATOS pa=0x%llx sf(1860/18e0/1800)=0x%08x/0x%08x/0x%08x hf=0x%08x\n",
+                         qpa,
+                         (ULONG)gIcpBus.SfTbuStatus, (ULONG)gIcpBus.OfeTbuStatus, (ULONG)gIcpBus.IpeTbuStatus,
+                         (ULONG)gIcpBus.HfTbuStatus);
             }
-            (VOID)PlatformLockRelease(&nrt_post_guard);
+            MmFreeContiguousMemorySpecifyCache(qbuf, PAGE_SIZE, MmNonCached);
         }
     }
 
@@ -1291,11 +1719,17 @@ fail:
 
 static VOID IcpBusReleaseLocked(VOID) {
     if (gIcpBus.RefCount == 0u) return;
-    /* Never gate off CAMCC/GDSCs/CPAS/CAMNOC_NRT while any ICP core is wedged (would deadlock AXI -> SoC WDT reset) */
+    if (gIcpBus.RefCount > 1u) {
+        gIcpBus.RefCount--;
+        return;
+    }
+    /* Never gate off CAMCC/GDSCs/CPAS/CAMNOC_NRT while any ICP core is still wedged (would deadlock AXI -> SoC WDT reset) */
     if (gCores[0].HwWedged || gCores[1].HwWedged) return;
-    gIcpBus.RefCount--;
-    if (gIcpBus.RefCount > 0u) return;
+    gIcpBus.RefCount = 0u;
 
+    /* Gate off kIpeOfeBranches, IPE0/OFE GDSCs, RCGs, and PLLs BEFORE closing CPAS Q-channels / CAMNOC AXI branches */
+    TopRestoreAllRegs(gIcpBus.BusSaves, gIcpBus.BusSaveCount);
+    gIcpBus.BusSaveCount = 0u;
     if (gIcpBus.CpasBusOn && gIcpBus.Cpas) {
         Wr32(gIcpBus.Cpas, 0xECu, 0u);
         Wr32(gIcpBus.Cpas, 0xF4u, 0u);
@@ -1303,9 +1737,25 @@ static VOID IcpBusReleaseLocked(VOID) {
         (VOID)PollReg(gIcpBus.Cpas, 0xF8u, 1u, 0u, 50000u);
         gIcpBus.CpasBusOn = FALSE;
     }
+    /* Restore MNOC QoS under shared platform lock AFTER CPAS Q-channels are closed (mirroring acquire order) */
+    if (gIcpBus.MnocSaveCount > 0u && gIcpBus.Mnoc) {
+        PLATFORM_LOCK_GUARD mnoc_guard = {0};
+        if (NT_SUCCESS(PlatformLockAcquire(&mnoc_guard, FALSE))) {
+            while (gIcpBus.MnocSaveCount > 0u) {
+                gIcpBus.MnocSaveCount--;
+                ISP_REG_SAVE *s = &gIcpBus.MnocSaves[gIcpBus.MnocSaveCount];
+                ULONG cur = Rd32(s->Base, s->Offset);
+                Wr32(s->Base, s->Offset, CamMnocQosRestore(cur, s->Original));
+            }
+            (VOID)PlatformLockRelease(&mnoc_guard);
+        }
+        gIcpBus.MnocSaveCount = 0u;
+    }
+    TopRestoreAllRegs(gIcpBus.CamnocSaves, gIcpBus.CamnocSaveCount);
+    gIcpBus.CamnocSaveCount = 0u;
     if (gIcpBus.CrmOwned && gIcpBus.Crm) {
-        static const ULONG kPerfDomains[4] = { 0u, 2u, 6u, 7u };
-        for (ULONG i = 4u; i > 0u; i--) {
+        static const ULONG kPerfDomains[5] = { 0u, 1u, 2u, 6u, 7u };
+        for (ULONG i = RTL_NUMBER_OF(kPerfDomains); i > 0u; i--) {
             ULONG slot = i - 1u;
             if (!(gIcpBus.CrmPerfMask & (1u << slot))) continue;
             ULONG off = 0x11Cu + kPerfDomains[slot] * 0x20u;
@@ -1318,8 +1768,11 @@ static VOID IcpBusReleaseLocked(VOID) {
         (VOID)CrmTransfer(gIcpBus.Crm, 0x21Cu, (gIcpBus.CrmOriginal & 0x1FFFFFFFu) | 0xE0000000u);
         gIcpBus.CrmOwned = FALSE;
     }
-    TopRestoreAllRegs(gIcpBus.BusSaves, gIcpBus.BusSaveCount);
-    gIcpBus.BusSaveCount = 0u;
+    /* Restore CRM_DRV_CFG ONLY AFTER CrmWriteStates/CrmTransfer complete so CRM DRV remains enabled during teardown */
+    if (gIcpBus.CrmCfgSaveCount > 0u) {
+        TopRestoreAllRegs(gIcpBus.CrmCfgSaves, gIcpBus.CrmCfgSaveCount);
+        gIcpBus.CrmCfgSaveCount = 0u;
+    }
     if (gIcpBus.CamnocNrt) { MmUnmapIoSpace(gIcpBus.CamnocNrt, DADA_CAMNOC_NRT_SIZE); gIcpBus.CamnocNrt = NULL; }
     if (gIcpBus.Mnoc)      { MmUnmapIoSpace(gIcpBus.Mnoc, DADA_MNOC_SIZE); gIcpBus.Mnoc = NULL; }
     if (gIcpBus.Cpas) { MmUnmapIoSpace(gIcpBus.Cpas, DADA_CPAS_SIZE); gIcpBus.Cpas = NULL; }
@@ -1423,6 +1876,7 @@ static VOID FormatSegPath(WCHAR *dst, ULONG cap_chars, const WCHAR *prefix, ULON
 }
 
 static NTSTATUS WriteKernelFile(const WCHAR *nt_path, const UCHAR *buf, ULONG size);
+static VOID PersistNrtDiagTrace(const CHAR *tag, ULONG extra0, ULONG extra1);
 
 static VOID CaptureCoreDebugLog(ISP_CORE_RUNTIME *core) {
     if (!core || !core->SharedVa) return;
@@ -1472,6 +1926,193 @@ static VOID CaptureCoreDebugLog(ISP_CORE_RUNTIME *core) {
     st->SfrMessage[out_pos] = 0u;
 }
 
+static VOID AppendAsciiStr(UCHAR *dst, ULONG cap, ULONG *pos, const CHAR *s) {
+    while (*s && *pos + 1u < cap) {
+        dst[(*pos)++] = (UCHAR)(*s++);
+    }
+    if (*pos < cap) dst[*pos] = 0u;
+}
+
+static VOID AppendHex32(UCHAR *dst, ULONG cap, ULONG *pos, ULONG val) {
+    static const CHAR kHex[] = "0123456789abcdef";
+    for (int shift = 28; shift >= 0 && *pos + 1u < cap; shift -= 4) {
+        dst[(*pos)++] = (UCHAR)kHex[(val >> shift) & 0xFu];
+    }
+    if (*pos < cap) dst[*pos] = 0u;
+}
+
+static VOID AppendHex16(UCHAR *dst, ULONG cap, ULONG *pos, ULONG val) {
+    static const CHAR kHex[] = "0123456789abcdef";
+    for (int shift = 12; shift >= 0 && *pos + 1u < cap; shift -= 4) {
+        dst[(*pos)++] = (UCHAR)kHex[(val >> shift) & 0xFu];
+    }
+    if (*pos < cap) dst[*pos] = 0u;
+}
+
+static VOID AppendHex8(UCHAR *dst, ULONG cap, ULONG *pos, ULONG val) {
+    static const CHAR kHex[] = "0123456789abcdef";
+    for (int shift = 4; shift >= 0 && *pos + 1u < cap; shift -= 4) {
+        dst[(*pos)++] = (UCHAR)kHex[(val >> shift) & 0xFu];
+    }
+    if (*pos < cap) dst[*pos] = 0u;
+}
+
+static VOID AppendHex64(UCHAR *dst, ULONG cap, ULONG *pos, ULONGLONG val) {
+    AppendHex32(dst, cap, pos, (ULONG)(val >> 32));
+    AppendHex32(dst, cap, pos, (ULONG)(val & 0xFFFFFFFFULL));
+}
+
+static VOID AppendDec32(UCHAR *dst, ULONG cap, ULONG *pos, ULONG val) {
+    CHAR tmp[12];
+    ULONG n = 0u;
+    if (val == 0u) {
+        tmp[n++] = '0';
+    } else {
+        while (val > 0u && n < sizeof(tmp)) {
+            tmp[n++] = (CHAR)('0' + (val % 10u));
+            val /= 10u;
+        }
+    }
+    while (n > 0u && *pos + 1u < cap) {
+        dst[(*pos)++] = (UCHAR)tmp[--n];
+    }
+    if (*pos < cap) dst[*pos] = 0u;
+}
+
+static VOID PrependTagBuf(UCHAR dst[512], const UCHAR *tag, ULONG tpos) {
+    UCHAR old[512];
+    RtlCopyMemory(old, dst, sizeof(old));
+    old[sizeof(old) - 1u] = 0u;
+    ULONG out = 0u;
+    for (ULONG i = 0u; i < tpos && out + 1u < 512u; i++) {
+        dst[out++] = tag[i];
+    }
+    for (ULONG i = 0u; old[i] != 0u && out + 1u < 512u; i++) {
+        dst[out++] = old[i];
+    }
+    dst[out] = 0u;
+}
+
+static VOID PrependSentinelTag(UCHAR dst[512], ULONG y_chg, ULONG uv_chg, UCHAR b0, UCHAR b1) {
+    UCHAR tag[96];
+    ULONG tpos = 0u;
+    tag[0] = 0u;
+    AppendAsciiStr(tag, sizeof(tag), &tpos, "SENTINEL[yChg=");
+    AppendHex32(tag, sizeof(tag), &tpos, y_chg);
+    AppendAsciiStr(tag, sizeof(tag), &tpos, ",uvChg=");
+    AppendHex32(tag, sizeof(tag), &tpos, uv_chg);
+    AppendAsciiStr(tag, sizeof(tag), &tpos, ",b0=");
+    AppendHex8(tag, sizeof(tag), &tpos, (ULONG)b0);
+    AppendAsciiStr(tag, sizeof(tag), &tpos, ",b1=");
+    AppendHex8(tag, sizeof(tag), &tpos, (ULONG)b1);
+    AppendAsciiStr(tag, sizeof(tag), &tpos, "] ");
+    PrependTagBuf(dst, tag, tpos);
+}
+
+typedef struct _ISP_CAMNOC_NRT_DIAG {
+    BOOLEAN Valid;
+    ULONG MainCtl;   /* +0x08 */
+    ULONG ErrVld;    /* +0x10 */
+    ULONG ErrLog[6]; /* +0x20..+0x34 */
+} ISP_CAMNOC_NRT_DIAG;
+
+static VOID CamnocNrtClearStaleErrLocked(VOID) {
+    if (!gIcpBus.CamnocNrt || !gIcpBus.Cpas || !gIcpBus.CpasBusOn) return;
+    if (!(Rd32(gIcpBus.Cpas, 0xF8u) & 1u)) return; /* NRT Q-channel must be open */
+    /* Read-only diagnostic check ONLY: 0x0AC62014 (ERR_CLR) is TZ XPU-protected, never write from HLOS. */
+    ULONG vld = Rd32(gIcpBus.CamnocNrt, 0x10u);
+    if (vld & 1u) {
+        DbgPrint("dada_isp: CAMNOC_NRT pre-submit stale err vld=0x%08x e0=0x%08x e1=0x%08x\n",
+                 vld, Rd32(gIcpBus.CamnocNrt, 0x20u), Rd32(gIcpBus.CamnocNrt, 0x24u));
+    }
+}
+
+static VOID CamnocNrtReadDiagLocked(_Out_ ISP_CAMNOC_NRT_DIAG *out) {
+    RtlZeroMemory(out, sizeof(*out));
+    if (!gIcpBus.CamnocNrt || !gIcpBus.Cpas || !gIcpBus.CpasBusOn) return;
+    if (!(Rd32(gIcpBus.Cpas, 0xF8u) & 1u)) return; /* NRT Q-channel must be open */
+    out->MainCtl = Rd32(gIcpBus.CamnocNrt, 0x08u);
+    out->ErrVld  = Rd32(gIcpBus.CamnocNrt, 0x10u);
+    for (ULONG i = 0u; i < 6u; i++) {
+        out->ErrLog[i] = Rd32(gIcpBus.CamnocNrt, 0x20u + i * 4u);
+    }
+    out->Valid = TRUE;
+}
+
+static VOID CamnocNrtClearStaleErr(VOID) {
+    if (gPowerLock != NULL) WdfWaitLockAcquire(gPowerLock, NULL);
+    CamnocNrtClearStaleErrLocked();
+    if (gPowerLock != NULL) WdfWaitLockRelease(gPowerLock);
+}
+
+static VOID CamnocNrtReadDiag(_Out_ ISP_CAMNOC_NRT_DIAG *out) {
+    if (gPowerLock != NULL) WdfWaitLockAcquire(gPowerLock, NULL);
+    CamnocNrtReadDiagLocked(out);
+    if (gPowerLock != NULL) WdfWaitLockRelease(gPowerLock);
+}
+
+static VOID PrependNrtTag(UCHAR dst[512], const ISP_CAMNOC_NRT_DIAG *n) {
+    if (!n || !n->Valid) return;
+    UCHAR tag[160];
+    ULONG tpos = 0u;
+    tag[0] = 0u;
+    AppendAsciiStr(tag, sizeof(tag), &tpos, "NRT[ctl=");
+    AppendHex32(tag, sizeof(tag), &tpos, n->MainCtl);
+    AppendAsciiStr(tag, sizeof(tag), &tpos, ",vld=");
+    AppendHex32(tag, sizeof(tag), &tpos, n->ErrVld);
+    AppendAsciiStr(tag, sizeof(tag), &tpos, ",e0=");
+    AppendHex32(tag, sizeof(tag), &tpos, n->ErrLog[0]);
+    AppendAsciiStr(tag, sizeof(tag), &tpos, ",e1=");
+    AppendHex32(tag, sizeof(tag), &tpos, n->ErrLog[1]);
+    AppendAsciiStr(tag, sizeof(tag), &tpos, ",e2=");
+    AppendHex32(tag, sizeof(tag), &tpos, n->ErrLog[2]);
+    AppendAsciiStr(tag, sizeof(tag), &tpos, ",e3=");
+    AppendHex32(tag, sizeof(tag), &tpos, n->ErrLog[3]);
+    AppendAsciiStr(tag, sizeof(tag), &tpos, ",e4=");
+    AppendHex32(tag, sizeof(tag), &tpos, n->ErrLog[4]);
+    AppendAsciiStr(tag, sizeof(tag), &tpos, ",e5=");
+    AppendHex32(tag, sizeof(tag), &tpos, n->ErrLog[5]);
+    AppendAsciiStr(tag, sizeof(tag), &tpos, "] ");
+    PrependTagBuf(dst, tag, tpos);
+}
+
+static VOID PrependSmmuFaultTag(UCHAR dst[512],
+                                const ISP_SMMU_CB_FAULT_REPLY *f63,
+                                const ISP_SMMU_CB_FAULT_REPLY *f62,
+                                ULONG mapped_blocks) {
+    UCHAR tag[256];
+    ULONG tpos = 0u;
+    tag[0] = 0u;
+    AppendAsciiStr(tag, sizeof(tag), &tpos, "SMMU[cb63:sc=");
+    AppendHex32(tag, sizeof(tag), &tpos, f63->Sctlr);
+    AppendAsciiStr(tag, sizeof(tag), &tpos, ",fsr=");
+    AppendHex32(tag, sizeof(tag), &tpos, f63->Fsr);
+    AppendAsciiStr(tag, sizeof(tag), &tpos, ",far=");
+    AppendHex64(tag, sizeof(tag), &tpos, f63->Far);
+    AppendAsciiStr(tag, sizeof(tag), &tpos, ",syn=");
+    AppendHex32(tag, sizeof(tag), &tpos, f63->Fsynr0);
+    AppendAsciiStr(tag, sizeof(tag), &tpos, " cb62:sc=");
+    AppendHex32(tag, sizeof(tag), &tpos, f62->Sctlr);
+    AppendAsciiStr(tag, sizeof(tag), &tpos, ",fsr=");
+    AppendHex32(tag, sizeof(tag), &tpos, f62->Fsr);
+    AppendAsciiStr(tag, sizeof(tag), &tpos, ",far=");
+    AppendHex64(tag, sizeof(tag), &tpos, f62->Far);
+    AppendAsciiStr(tag, sizeof(tag), &tpos, ",syn=");
+    AppendHex32(tag, sizeof(tag), &tpos, f62->Fsynr0);
+    AppendAsciiStr(tag, sizeof(tag), &tpos, " gf=");
+    AppendHex32(tag, sizeof(tag), &tpos, f63->Gfsr);
+    AppendAsciiStr(tag, sizeof(tag), &tpos, ",gfar=");
+    AppendHex64(tag, sizeof(tag), &tpos, f63->Gfar);
+    AppendAsciiStr(tag, sizeof(tag), &tpos, ",ovl=");
+    AppendDec32(tag, sizeof(tag), &tpos, f63->OverlappingSmrCount);
+    AppendAsciiStr(tag, sizeof(tag), &tpos, ",blk=");
+    AppendDec32(tag, sizeof(tag), &tpos, mapped_blocks);
+    AppendAsciiStr(tag, sizeof(tag), &tpos, "] ");
+    PrependTagBuf(dst, tag, tpos);
+}
+
+static VOID StreamCacheCleanInvalidate(_In_opt_ PVOID va, _In_ ULONG bytes);
+
 /* ---- Snapshot (pure read-only, clock-gated safe) ---- */
 VOID DadaIspFillSnapshot(_Out_ DADA_ISP_SNAPSHOT *out) {
     RtlZeroMemory(out, sizeof(*out));
@@ -1481,35 +2122,100 @@ VOID DadaIspFillSnapshot(_Out_ DADA_ISP_SNAPSHOT *out) {
     /* Never touch CAMCC (0x0ADE0000) unless GCC_CAMERA_AHB_CBCR (0x00126004) CLK_OFF (bit 31) is clear.
      * Reading unclocked CAMCC on SM8750 stalls the AHB/NOC bus and hangs the SoC. */
     BOOLEAN camcc_clocked = FALSE;
+    ULONG qtb_sf_clk = 0u, qtb_sf_gds = 0u, gcc_sf_axi = 0u, qtb_hf_clk = 0u;
     PUCHAR gcc = MapMmio(DADA_GCC_PHYS, DADA_GCC_SIZE, TRUE);
     if (gcc) {
         ULONG gcc_cam_ahb = Rd32(gcc, 0x26004u);
         camcc_clocked = ((gcc_cam_ahb & 0x80000000u) == 0u);
+        gcc_sf_axi = Rd32(gcc, 0x26024u);
+        qtb_sf_clk = Rd32(gcc, 0x7D014u);
+        qtb_hf_clk = Rd32(gcc, 0x7D018u);
+        qtb_sf_gds = Rd32(gcc, 0x7D054u);
         MmUnmapIoSpace(gcc, DADA_GCC_SIZE);
     }
 
+    ULONG nrt_axi = 0u, rt_axi = 0u, pll1_mode = 0u, pll2_mode = 0u;
+    ULONG ipe_nps_cbcr = 0u, ipe_pps_cbcr = 0u, ipe_nrt_cbcr = 0u;
+    ULONG ofe_main_cbcr = 0u, ofe_nrt_cbcr = 0u;
+    ULONG ipe_rcg_cfg = 0u, ofe_rcg_cfg = 0u;
+    ULONG ipe_gdscr = 0u, ofe_gdscr = 0u;
     if (camcc_clocked) {
         PUCHAR camcc = MapMmio(DADA_CAMCC_PHYS, DADA_CAMCC_SIZE, TRUE);
         if (camcc) {
             out->TitanTopGdsc = Rd32(camcc, DADA_CAMCC_TITAN_TOP_GDSC + 4u);
             out->Ipe0Gdsc     = Rd32(camcc, DADA_CAMCC_IPE0_GDSC + 4u);
             out->OfeGdsc      = Rd32(camcc, DADA_CAMCC_OFE_GDSC + 4u);
+            ipe_gdscr         = Rd32(camcc, DADA_CAMCC_IPE0_GDSC);
+            ofe_gdscr         = Rd32(camcc, DADA_CAMCC_OFE_GDSC);
+            rt_axi            = Rd32(camcc, 0x11300u);
+            nrt_axi           = Rd32(camcc, 0x11310u);
+            pll1_mode         = Rd32(camcc, 0x1000u);
+            pll2_mode         = Rd32(camcc, 0x2000u);
+            ipe_rcg_cfg       = Rd32(camcc, 0x10194u);
+            ofe_rcg_cfg       = Rd32(camcc, 0x10120u);
+            ipe_nps_cbcr      = Rd32(camcc, 0x101A8u);
+            ipe_pps_cbcr      = Rd32(camcc, 0x101BCu);
+            ipe_nrt_cbcr      = Rd32(camcc, 0x101B8u);
+            ofe_main_cbcr     = Rd32(camcc, 0x10134u);
+            ofe_nrt_cbcr      = Rd32(camcc, 0x10144u);
             MmUnmapIoSpace(camcc, DADA_CAMCC_SIZE);
         }
     }
 
+    ULONG crm_dom_cfg[8] = {0};
+    ULONG crm_perf_packed = 0u;
+    BOOLEAN have_bus_diag = FALSE;
+    NTSTATUS qos0_st = STATUS_UNSUCCESSFUL, qos1_st = STATUS_UNSUCCESSFUL;
+    NTSTATUS sf_tbu_st = STATUS_NOT_SUPPORTED, ofe_tbu_st = STATUS_NOT_SUPPORTED;
+    NTSTATUS ipe_tbu_st = STATUS_NOT_SUPPORTED, hf_tbu_st = STATUS_NOT_SUPPORTED;
+    ULONGLONG sf_tbu_s[8] = {0}, hf_tbu_s[8] = {0};
+    ULONG bcm_after[4] = {0};
+    ULONG nrt_niu_5638 = 0u, nrt_niu_4a88 = 0u, nrt_niu_6838 = 0u;
+    ULONG mnoc_erl_vld = 0u, mnoc_erl_e0 = 0u, mnoc_erl_e1 = 0u;
+    ULONG ipe_hw_ver = 0u, ipe_dmi_2014 = 0u, ipe_dmi_11254 = 0u;
+    ULONG ofe_hw_ver = 0u, ofe_dmi_0994 = 0u;
+    ULONG sf_qtb_regs[4] = {0};
+    ISP_CAMNOC_NRT_DIAG snap_nrt;
+    RtlZeroMemory(&snap_nrt, sizeof(snap_nrt));
     if (gPowerLock != NULL) WdfWaitLockAcquire(gPowerLock, NULL);
     /* Only read camera core registers when our driver actively holds TopPower & AHB branch clocks */
     if (camcc_clocked && gTopPower.RefCount > 0u && (out->TitanTopGdsc & 0x10000u)) {
+        have_bus_diag = (gIcpBus.RefCount > 0u);
+        qos0_st = gIcpBus.QosStatus;
+        qos1_st = gIcpBus.QosMode1Status;
+        sf_tbu_st = gIcpBus.SfTbuStatus;
+        ofe_tbu_st = gIcpBus.OfeTbuStatus;
+        ipe_tbu_st = gIcpBus.IpeTbuStatus;
+        hf_tbu_st = gIcpBus.HfTbuStatus;
+        RtlCopyMemory(sf_tbu_s, gIcpBus.SfTbuSample, sizeof(sf_tbu_s));
+        RtlCopyMemory(hf_tbu_s, gIcpBus.HfTbuSample, sizeof(hf_tbu_s));
+        for (ULONG i = 0; i < 4u; i++) bcm_after[i] = gTopPower.BcmAfter[i];
+        if (have_bus_diag) {
+            CamnocNrtReadDiagLocked(&snap_nrt);
+            if (gIcpBus.CamnocNrt && gIcpBus.Cpas && gIcpBus.CpasBusOn && (Rd32(gIcpBus.Cpas, 0xF8u) & 1u)) {
+                nrt_niu_5638 = Rd32(gIcpBus.CamnocNrt, 0x5638u);
+                nrt_niu_4a88 = Rd32(gIcpBus.CamnocNrt, 0x4A88u);
+                nrt_niu_6838 = Rd32(gIcpBus.CamnocNrt, 0x6838u);
+            }
+        }
         PUCHAR cpas = MapMmio(DADA_CPAS_PHYS, DADA_CPAS_SIZE, TRUE);
         if (cpas) {
             out->CpasHwVersion   = Rd32(cpas, 0u);
             out->CpasFeatureInfo = Rd32(cpas, 4u);
+            ipe_hw_ver           = Rd32(cpas, 0x3Cu); /* IPE0_PWR_STATUS */
+            ipe_dmi_2014         = Rd32(cpas, 0x40u); /* IPE0_PWR_CTRL */
+            ofe_hw_ver           = Rd32(cpas, 0xFCu); /* OFE_PWR_STATUS */
+            ofe_dmi_0994         = Rd32(cpas, 0x100u); /* OFE_PWR_CTRL */
             MmUnmapIoSpace(cpas, DADA_CPAS_SIZE);
         }
         PUCHAR crm = MapMmio(DADA_CAM_CRM_PHYS, DADA_CAM_CRM_SIZE, TRUE);
         if (crm) {
             out->CrmVersion = Rd32(crm, 0x4D00u);
+            for (ULONG d = 0; d < 8u; d++) {
+                ULONG perf = Rd32(crm, 0x11Cu + d * 0x20u) & 7u;
+                crm_perf_packed |= (perf << ((7u - d) * 4u));
+                crm_dom_cfg[d] = Rd32(crm, 0x2768u + d * 0x210u);
+            }
             MmUnmapIoSpace(crm, DADA_CAM_CRM_SIZE);
         }
         PUCHAR cci0 = MapMmio(DADA_CCI0_PHYS, DADA_CCI0_SIZE, TRUE);
@@ -1524,6 +2230,8 @@ VOID DadaIspFillSnapshot(_Out_ DADA_ISP_SNAPSHOT *out) {
     if (gPowerLock != NULL) WdfWaitLockRelease(gPowerLock);
 
     /* Read-only Apps SMMU audit (never writes 0x15000000, synchronized with shared platform lock) */
+    ULONG smmu_gfsr = 0u, smmu_s2cr_1800 = MAXULONG;
+    ULONG smmu_cb_fsr = 0u, smmu_cb_far = 0u, smmu_cb_fsynr0 = 0u;
     PLATFORM_LOCK_GUARD guard = {0};
     if (NT_SUCCESS(PlatformLockAcquire(&guard, TRUE))) {
         PUCHAR smmu = MapMmio(DADA_APPS_SMMU_PHYS, DADA_APPS_SMMU_SIZE, TRUE);
@@ -1532,12 +2240,48 @@ VOID DadaIspFillSnapshot(_Out_ DADA_ISP_SNAPSHOT *out) {
             out->SmmuId1 = Rd32(smmu, 0x24u);
             ULONG slots = out->SmmuId0 & 0xFFu;
             if (slots > 128u) slots = 128u;
+            ULONG gfsr = Rd32(smmu, 0x48u);
+            ULONG gfsynr0 = Rd32(smmu, 0x50u);
+            ULONG gfsynr1 = Rd32(smmu, 0x54u);
+            smmu_gfsr = gfsr;
+            BOOLEAN has_icp0 = FALSE, has_icp_nrt = FALSE, has_icp1 = FALSE;
+            BOOLEAN has_cdm = FALSE, has_jpeg = FALSE, has_ofe = FALSE;
             for (ULONG i = 0; i < slots; i++) {
                 ULONG smr = Rd32(smmu, 0x800u + i * 4u);
                 if (!(smr & 0x80000000u)) continue;
+                ULONG s2cr = Rd32(smmu, 0xC00u + i * 4u);
+                ULONG s2cr_type = (s2cr >> 16) & 3u; /* 0 = translation (emulated-bypass CB), 1 = bypass, 2 = fault */
+                BOOLEAN s2cr_ok = (s2cr_type == 0u || s2cr_type == 1u);
                 ULONG sid = smr & 0x7FFFu, mask = (smr >> 16) & 0x7FFFu;
-                if (((sid ^ 0x1C00u) & ~mask) == 0u) out->SmmuIfeRouteFound = 1u;
-                if (((sid ^ 0x1820u) & ~mask) == 0u || ((sid ^ 0x1800u) & ~mask) == 0u) out->SmmuIcpRouteFound = 1u;
+                if (((sid ^ 0x1C00u) & ~mask) == 0u && s2cr_ok) out->SmmuIfeRouteFound = 1u;
+                if (((sid ^ 0x1820u) & ~mask) == 0u && s2cr_ok) has_icp0 = TRUE;
+                if (((sid ^ 0x1800u) & ~mask) == 0u && ((sid ^ 0x1840u) & ~mask) == 0u &&
+                    ((sid ^ 0x1880u) & ~mask) == 0u && ((sid ^ 0x18C0u) & ~mask) == 0u && s2cr_ok) {
+                    has_icp_nrt = TRUE;
+                    smmu_s2cr_1800 = s2cr;
+                }
+                if (((sid ^ 0x1980u) & ~mask) == 0u && s2cr_ok) has_icp1 = TRUE;
+                if (((sid ^ 0x1860u) & ~mask) == 0u && s2cr_ok) has_cdm = TRUE;
+                if (((sid ^ 0x18A0u) & ~mask) == 0u && s2cr_ok) has_jpeg = TRUE;
+                if (((sid ^ 0x18E0u) & ~mask) == 0u && s2cr_ok) has_ofe = TRUE;
+            }
+            if (smmu_s2cr_1800 != MAXULONG && (smmu_s2cr_1800 & 0x30000u) == 0u) {
+                ULONG bank = smmu_s2cr_1800 & 0xFFu;
+                ULONG shift = (out->SmmuId1 & 0x80000000u) ? 16u : 12u;
+                ULONG pages = 1u << (((out->SmmuId1 >> 28) & 7u) + 1u);
+                ULONG cb_off = (pages << shift) + (bank << shift);
+                if (bank < 64u && cb_off + 0x6Cu <= DADA_APPS_SMMU_SIZE) {
+                    smmu_cb_fsr = Rd32(smmu, cb_off + 0x58u);
+                    smmu_cb_far = Rd32(smmu, cb_off + 0x60u);
+                    smmu_cb_fsynr0 = Rd32(smmu, cb_off + 0x68u);
+                }
+            }
+            out->SmmuIcpRouteFound = (has_icp0 && has_icp_nrt && has_icp1 && has_cdm && has_ofe) ? 1u : 0u;
+            if (!out->SmmuIcpRouteFound || !has_jpeg || gfsr != 0u) {
+                DbgPrint("dada_isp: smmu audit icp0=%u nrt=%u icp1=%u cdm=%u jpeg=%u ofe=%u ife=%u gfsr=0x%08x syn0=0x%08x syn1=0x%08x\n",
+                         has_icp0 ? 1u : 0u, has_icp_nrt ? 1u : 0u, has_icp1 ? 1u : 0u,
+                         has_cdm ? 1u : 0u, has_jpeg ? 1u : 0u, has_ofe ? 1u : 0u,
+                         out->SmmuIfeRouteFound, gfsr, gfsynr0, gfsynr1);
             }
             MmUnmapIoSpace(smmu, DADA_APPS_SMMU_SIZE);
         }
@@ -1554,6 +2298,91 @@ VOID DadaIspFillSnapshot(_Out_ DADA_ISP_SNAPSHOT *out) {
         out->Core[i].CarveoutSize = gCores[i].CarveoutSize;
         out->Core[i].CarveoutReservedOk = IsCarveoutReserved(gCores[i].CarveoutPhys, gCores[i].CarveoutSize) ? 1u : 0u;
     }
+
+    if (have_bus_diag) {
+        ISP_SMMU_CB_FAULT_REPLY snap_cb63, snap_cb62;
+        RtlZeroMemory(&snap_cb63, sizeof(snap_cb63));
+        RtlZeroMemory(&snap_cb62, sizeof(snap_cb62));
+        const BOOLEAN have_dual_cb = NT_SUCCESS(SmmuQueryDualCbFaults(FALSE, &snap_cb63, &snap_cb62));
+
+        DbgPrint("dada_isp: hw nrtAxi=0x%08x rtAxi=0x%08x pll1=0x%08x pll2=0x%08x ipeRcg=0x%08x ofeRcg=0x%08x ipe=%08x/%08x/%08x ofe=%08x/%08x qtbSf=%08x/%08x sfAxi=%08x hfClk=%08x nrtErr=%08x/%08x/%08x qos=%08x/%08x gfsr=%08x s2cr1800=%08x crm=%04x,%04x,%04x,%04x,%04x,%04x,%04x,%04x\n",
+                 nrt_axi, rt_axi, pll1_mode, pll2_mode, ipe_rcg_cfg, ofe_rcg_cfg,
+                 ipe_nps_cbcr, ipe_pps_cbcr, ipe_nrt_cbcr, ofe_main_cbcr, ofe_nrt_cbcr,
+                 qtb_sf_clk, qtb_sf_gds, gcc_sf_axi, qtb_hf_clk,
+                 snap_nrt.ErrVld, snap_nrt.ErrLog[0], snap_nrt.ErrLog[1],
+                 (ULONG)qos0_st, (ULONG)qos1_st, smmu_gfsr, smmu_s2cr_1800,
+                 crm_dom_cfg[0] & 0xFFFFu, crm_dom_cfg[1] & 0xFFFFu, crm_dom_cfg[2] & 0xFFFFu, crm_dom_cfg[3] & 0xFFFFu,
+                 crm_dom_cfg[4] & 0xFFFFu, crm_dom_cfg[5] & 0xFFFFu, crm_dom_cfg[6] & 0xFFFFu, crm_dom_cfg[7] & 0xFFFFu);
+        DbgPrint("dada_isp: hw2 gdscr=%08x/%08x niu=%08x/%08x/%08x ipe0=%08x/%08x/%08x ofe0=%08x/%08x mnoc=%08x/%08x/%08x sftbu=%08x/%08x/%08x/%08x bcm=%08x/%08x/%08x/%08x\n",
+                 ipe_gdscr, ofe_gdscr, nrt_niu_5638, nrt_niu_4a88, nrt_niu_6838,
+                 ipe_hw_ver, ipe_dmi_2014, ipe_dmi_11254, ofe_hw_ver, ofe_dmi_0994,
+                 mnoc_erl_vld, mnoc_erl_e0, mnoc_erl_e1,
+                 sf_qtb_regs[0], sf_qtb_regs[1], sf_qtb_regs[2], sf_qtb_regs[3],
+                 bcm_after[0], bcm_after[1], bcm_after[2], bcm_after[3]);
+        {
+            UCHAR *msg0 = out->Core[0].SfrMessage;
+            ULONG cap0 = sizeof(out->Core[0].SfrMessage);
+            ULONG pos0 = 0u;
+            while (pos0 + 1u < cap0 && msg0[pos0] != 0u) pos0++;
+            if (pos0 > 260u) pos0 = 260u;
+            AppendAsciiStr(msg0, cap0, &pos0, " | HW2 gd=");   AppendHex32(msg0, cap0, &pos0, ipe_gdscr);
+            AppendAsciiStr(msg0, cap0, &pos0, "/");            AppendHex32(msg0, cap0, &pos0, ofe_gdscr);
+            AppendAsciiStr(msg0, cap0, &pos0, " tbu=");        AppendHex32(msg0, cap0, &pos0, (ULONG)sf_tbu_st);
+            AppendAsciiStr(msg0, cap0, &pos0, "/");            AppendHex32(msg0, cap0, &pos0, (ULONG)ofe_tbu_st);
+            AppendAsciiStr(msg0, cap0, &pos0, "/");            AppendHex32(msg0, cap0, &pos0, (ULONG)ipe_tbu_st);
+            AppendAsciiStr(msg0, cap0, &pos0, "/");            AppendHex32(msg0, cap0, &pos0, (ULONG)hf_tbu_st);
+            AppendAsciiStr(msg0, cap0, &pos0, " s=");          AppendHex32(msg0, cap0, &pos0, (ULONG)sf_tbu_s[4]);
+            AppendAsciiStr(msg0, cap0, &pos0, ",");            AppendHex32(msg0, cap0, &pos0, (ULONG)hf_tbu_s[4]);
+            AppendAsciiStr(msg0, cap0, &pos0, " pc=");         AppendHex32(msg0, cap0, &pos0, ipe_hw_ver);
+            AppendAsciiStr(msg0, cap0, &pos0, "/");            AppendHex32(msg0, cap0, &pos0, ipe_dmi_2014);
+            AppendAsciiStr(msg0, cap0, &pos0, ",");            AppendHex32(msg0, cap0, &pos0, ofe_hw_ver);
+            AppendAsciiStr(msg0, cap0, &pos0, "/");            AppendHex32(msg0, cap0, &pos0, ofe_dmi_0994);
+        }
+        /* Append compact read-only HW clock/PLL/CRM/QoS/CAMNOC_NRT/SMMU telemetry to Core[1].SfrMessage (keeps Core[0] intact for DMI_STATUS check) */
+        UCHAR *msg1 = out->Core[1].SfrMessage;
+        ULONG cap1 = sizeof(out->Core[1].SfrMessage);
+        ULONG pos1 = 0u;
+        while (pos1 + 1u < cap1 && msg1[pos1] != 0u) pos1++;
+        if (pos1 > 40u) pos1 = 40u; /* reserve >=471 chars for full telemetry including sf/hf/nrtErr/dual-CB */
+        AppendAsciiStr(msg1, cap1, &pos1, " | HW nrt=");   AppendHex32(msg1, cap1, &pos1, nrt_axi);
+        AppendAsciiStr(msg1, cap1, &pos1, " p1=");         AppendHex32(msg1, cap1, &pos1, pll1_mode);
+        AppendAsciiStr(msg1, cap1, &pos1, " p2=");         AppendHex32(msg1, cap1, &pos1, pll2_mode);
+        AppendAsciiStr(msg1, cap1, &pos1, " ipe=");        AppendHex32(msg1, cap1, &pos1, ipe_nps_cbcr);
+        AppendAsciiStr(msg1, cap1, &pos1, "/");            AppendHex32(msg1, cap1, &pos1, ipe_pps_cbcr);
+        AppendAsciiStr(msg1, cap1, &pos1, " ofe=");        AppendHex32(msg1, cap1, &pos1, ofe_main_cbcr);
+        AppendAsciiStr(msg1, cap1, &pos1, "/");            AppendHex32(msg1, cap1, &pos1, ofe_nrt_cbcr);
+        AppendAsciiStr(msg1, cap1, &pos1, " qtb=");        AppendHex32(msg1, cap1, &pos1, qtb_sf_clk);
+        AppendAsciiStr(msg1, cap1, &pos1, " gds=");        AppendHex32(msg1, cap1, &pos1, qtb_sf_gds);
+        AppendAsciiStr(msg1, cap1, &pos1, " sf=");         AppendHex32(msg1, cap1, &pos1, gcc_sf_axi);
+        AppendAsciiStr(msg1, cap1, &pos1, " hf=");         AppendHex32(msg1, cap1, &pos1, qtb_hf_clk);
+        AppendAsciiStr(msg1, cap1, &pos1, " nrtErr=");     AppendHex32(msg1, cap1, &pos1, snap_nrt.ErrVld);
+        AppendAsciiStr(msg1, cap1, &pos1, "/");            AppendHex32(msg1, cap1, &pos1, snap_nrt.ErrLog[0]);
+        AppendAsciiStr(msg1, cap1, &pos1, "/");            AppendHex32(msg1, cap1, &pos1, snap_nrt.ErrLog[1]);
+        AppendAsciiStr(msg1, cap1, &pos1, "/");            AppendHex32(msg1, cap1, &pos1, snap_nrt.ErrLog[2]);
+        AppendAsciiStr(msg1, cap1, &pos1, "/");            AppendHex32(msg1, cap1, &pos1, snap_nrt.ErrLog[4]);
+        AppendAsciiStr(msg1, cap1, &pos1, ":");            AppendHex32(msg1, cap1, &pos1, snap_nrt.ErrLog[5]);
+        AppendAsciiStr(msg1, cap1, &pos1, " q=");          AppendHex32(msg1, cap1, &pos1, (ULONG)qos0_st);
+        AppendAsciiStr(msg1, cap1, &pos1, "/");            AppendHex32(msg1, cap1, &pos1, (ULONG)qos1_st);
+        AppendAsciiStr(msg1, cap1, &pos1, " gf=");         AppendHex32(msg1, cap1, &pos1, smmu_gfsr);
+        AppendAsciiStr(msg1, cap1, &pos1, " s2=");         AppendHex32(msg1, cap1, &pos1, smmu_s2cr_1800);
+        AppendAsciiStr(msg1, cap1, &pos1, " fsr=");        AppendHex32(msg1, cap1, &pos1, smmu_cb_fsr);
+        if (smmu_cb_fsr != 0u) {
+            AppendAsciiStr(msg1, cap1, &pos1, " far=");    AppendHex32(msg1, cap1, &pos1, smmu_cb_far);
+            AppendAsciiStr(msg1, cap1, &pos1, " syn=");    AppendHex32(msg1, cap1, &pos1, smmu_cb_fsynr0);
+        }
+        AppendAsciiStr(msg1, cap1, &pos1, " rcg=");        AppendHex16(msg1, cap1, &pos1, ipe_rcg_cfg);
+        AppendAsciiStr(msg1, cap1, &pos1, "/");            AppendHex16(msg1, cap1, &pos1, ofe_rcg_cfg);
+        AppendAsciiStr(msg1, cap1, &pos1, " crmP=");       AppendHex32(msg1, cap1, &pos1, crm_perf_packed);
+        if (have_dual_cb) {
+            AppendAsciiStr(msg1, cap1, &pos1, " cb63=");   AppendHex32(msg1, cap1, &pos1, snap_cb63.Sctlr);
+            AppendAsciiStr(msg1, cap1, &pos1, "/");        AppendHex32(msg1, cap1, &pos1, snap_cb63.Fsr);
+            AppendAsciiStr(msg1, cap1, &pos1, "/");        AppendHex64(msg1, cap1, &pos1, snap_cb63.Far);
+            AppendAsciiStr(msg1, cap1, &pos1, " cb62=");   AppendHex32(msg1, cap1, &pos1, snap_cb62.Sctlr);
+            AppendAsciiStr(msg1, cap1, &pos1, "/");        AppendHex32(msg1, cap1, &pos1, snap_cb62.Fsr);
+            AppendAsciiStr(msg1, cap1, &pos1, "/");        AppendHex64(msg1, cap1, &pos1, snap_cb62.Far);
+            AppendAsciiStr(msg1, cap1, &pos1, " ovl=");    AppendDec32(msg1, cap1, &pos1, snap_cb63.OverlappingSmrCount);
+        }
+    }
 }
 
 /* ---- Single ICP Core PAS Boot + CSR Handshake ---- */
@@ -1568,6 +2397,20 @@ static NTSTATUS BootOneIcpCore(ISP_CORE_RUNTIME *core, BOOLEAN set_remstate) {
     if (core->HwWedged) {
         st->NtStatus = STATUS_DEVICE_HARDWARE_ERROR;
         return st->NtStatus;
+    }
+    if (core->Booted) {
+        /* Cleanly shut down a previously booted core before PAS_INIT_IMAGE to prevent pfaultInfo 0x2100 */
+        if (core->RemoteStateSet) {
+            (VOID)ScmCall(QCOM_SCM_FN_SET_REMOTE_STATE, 2u, 0u, core->PasId, 0, NULL);
+            core->RemoteStateSet = FALSE;
+        }
+        (VOID)ScmCall(QCOM_SCM_FN_PAS_SHUTDOWN, 1u, core->PasId, 0, 0, st);
+        DadaIspIcpBusRelease();
+        core->Booted = FALSE;
+        core->SysInitDone = FALSE;
+        core->UbwcCfgDone = FALSE;
+        core->ActiveOfeHandle = 0u;
+        core->ActiveIpeHandle = 0u;
     }
 
     st->Step = 1u;
@@ -1717,7 +2560,8 @@ static NTSTATUS BootOneIcpCore(ISP_CORE_RUNTIME *core, BOOLEAN set_remstate) {
         }
     }
 
-    /* Step 9: ICP v2.1 CSR handshake (verified against SM8750 cam_icp_v2_dev.c & hfi.c) */
+    /* Step 9: ICP v2.1 power-resume CSRs + ICP1 CAMNOC_NRT addr_trans + HFI handshake
+     * (verified against SM8750 camera.ko __cam_icp_v2_power_resume & cam_cpas_hw_set_addr_trans) */
     st->Step = 9u;
     PUCHAR csr = MapMmio(core->CsrPhys, DADA_ICP0_CSR_SIZE, FALSE);
     if (!csr) {
@@ -1726,6 +2570,9 @@ static NTSTATUS BootOneIcpCore(ISP_CORE_RUNTIME *core, BOOLEAN set_remstate) {
         st->NtStatus = STATUS_INSUFFICIENT_RESOURCES;
         return st->NtStatus;
     }
+    Wr32(csr, ICP_CSR_CORE_CFG, 0x10u);
+    Wr32(csr, ICP_CSR_NOC_QOS, 0x808u);
+    Wr32(csr, ICP_CSR_STANDBY_CTL, 0x200u);
     /* Program full SM8750 HFI CSR set (non-overlapping FWUNCACHED + SHARED + SEC_HEAP + DEVICE) */
     Wr32(csr, ICP_CSR_QTBL_OFFSET,        core->HfiLayout.base_iova + core->HfiLayout.qtbl_offset);
     Wr32(csr, ICP_CSR_SFR_BUF_ADDR,       core->HfiLayout.sfr_iova);
@@ -1790,6 +2637,7 @@ static NTSTATUS BootOneIcpCore(ISP_CORE_RUNTIME *core, BOOLEAN set_remstate) {
         } else {
             core->Booted = TRUE;
             core->SysInitDone = FALSE;
+            core->UbwcCfgDone = FALSE;
             st->Booted = 1u;
         }
         st->Step = 10u;
@@ -1799,6 +2647,7 @@ static NTSTATUS BootOneIcpCore(ISP_CORE_RUNTIME *core, BOOLEAN set_remstate) {
 
     core->Booted = TRUE;
     core->SysInitDone = FALSE;
+    core->UbwcCfgDone = FALSE;
     core->HwWedged = FALSE;
     core->ActiveOfeHandle = 0u;
     core->ActiveIpeHandle = 0u;
@@ -2067,13 +2916,21 @@ static NTSTATUS HfiWaitForPacket(ISP_CORE_RUNTIME *core, PUCHAR csr, ULONG expec
                                  ULONG *out_got, ULONG *out_first_other) {
     const ULONGLONG start_tick = KeQueryInterruptTime();
     const ULONGLONG deadline = start_tick + (ULONGLONG)timeout_ms * 10000ULL;
-    const ULONGLONG fast_spin_until = start_tick + 30000ULL; /* 3 ms stall-poll avoids 15.6 ms timer quantization at 60fps */
+    const BOOLEAN is_frame_wait = (expected_ptype == DADA_HFI_MSG_OFE_ASYNC_CMD_INDIRECT_ACK ||
+                                   expected_ptype == DADA_HFI_MSG_IPEBPS_ASYNC_CMD_INDIRECT_ACK);
+    const ULONGLONG fast_spin_until = start_tick + (is_frame_wait ? 500000ULL : 30000ULL);
     ULONGLONG next_ring = start_tick + 1000000ULL;
     DADA_HFI_Q_HDR *cmd_q = DadaHfiGetQueueHeader(core->SharedVa, DADA_HFI_Q_CMD_INDEX);
+    BOOLEAN logged_nrt_err = FALSE;
     if (out_got) *out_got = 0u;
     if (out_first_other) *out_first_other = 0u;
 
     while (KeQueryInterruptTime() < deadline) {
+        if (!logged_nrt_err && gIcpBus.CamnocNrt &&
+            (Rd32(gIcpBus.CamnocNrt, 0x10u) & 1u)) {
+            logged_nrt_err = TRUE;
+            PersistNrtDiagTrace("HFI_NRT_ERR", expected_ptype, 0u);
+        }
         ULONG ob_irq = Rd32(csr, ICP_CSR_OB_IRQ_STATUS);
         if (ob_irq) {
             Wr32(csr, ICP_CSR_OB_IRQ_CLEAR, ob_irq);
@@ -2134,7 +2991,10 @@ static NTSTATUS EnsureCoreHfiReady(ISP_CORE_RUNTIME *core, PUCHAR csr, ULONG tim
             if (err != 0u) return STATUS_DEVICE_HARDWARE_ERROR;
         }
         core->SysInitDone = TRUE;
+    }
 
+    /* Send SM8750 UBWC_CONFIG_EX even if DadaIspHfiPing already ran SYS_INIT before EnsureCoreHfiReady */
+    if (!core->UbwcCfgDone) {
         DADA_HFI_PKT_SET_UBWC_CFG_EX ubwc_cmd;
         DadaHfiBuildSetUbwcCfgEx(&ubwc_cmd,
                                  0u, 0u,
@@ -2143,6 +3003,7 @@ static NTSTATUS EnsureCoreHfiReady(ISP_CORE_RUNTIME *core, PUCHAR csr, ULONG tim
         if (DadaHfiQueueWrite(core->SharedVa, DADA_HFI_Q_CMD_INDEX, &ubwc_cmd, sizeof(ubwc_cmd)) == 0) {
             Wr32(csr, ICP_CSR_HOST2ICPINT, 1u);
             SleepMs(5u);
+            core->UbwcCfgDone = TRUE;
         }
     }
 
@@ -2159,6 +3020,16 @@ static ULONG OfeOpModeForHandleType(ULONG htype) {
     if (htype == DADA_HFI_OFE_HANDLE_TYPE_RT) return DADA_OFE_OPMODE_RT;
     if (htype == DADA_HFI_OFE_HANDLE_TYPE_SRT) return DADA_OFE_OPMODE_SRT;
     return DADA_OFE_OPMODE_NRT;
+}
+
+/* CAMERAICP_EBADPARM (4) is a pure SW parameter rejection prior to HW/CDM submission;
+ * only real HW/CDM faults (e.g. CAMERAICP_EHWVIOLATION = 11) or non-EBADPARM errors wedge the engine. */
+#define DADA_HFI_ERR_BADPARM          4u
+
+static BOOLEAN HfiFrameErrWedgesHw(ULONG error_type, ULONG frame_result) {
+    if (error_type == 0u && frame_result == 0u) return FALSE;
+    if (error_type == DADA_HFI_ERR_BADPARM) return FALSE;
+    return TRUE;
 }
 
 static BOOLEAN AcquireDiagnosticBusyLock(VOID) {
@@ -2464,11 +3335,18 @@ NTSTATUS DadaIspOfeFrame(_In_ const DADA_ISP_OFE_FRAME_REQ *req, _Out_ DADA_ISP_
     UCHAR msg_buf[256];
     ULONG got = 0u, other = 0u;
     NTSTATUS status = STATUS_SUCCESS;
+    BOOLEAN smmu_flt_valid = FALSE;
+    ISP_SMMU_CB_FAULT_REPLY cb63_flt, cb62_flt;
+    RtlZeroMemory(&cb63_flt, sizeof(cb63_flt));
+    RtlZeroMemory(&cb62_flt, sizeof(cb62_flt));
+    ISP_CAMNOC_NRT_DIAG nrt_diag;
+    RtlZeroMemory(&nrt_diag, sizeof(nrt_diag));
 
-    /* Step 1: Allocate <4 GiB contiguous non-cached DMA buffers for RAW10, NV12, and 512 KiB CDM+HangDump */
+    /* Step 1: Allocate <4 GiB contiguous DMA buffers: MmCached for RAW10/NV12 frames (matching CB0 WB-WA),
+     * MmNonCached for CDM command buffer (matching core->SharedVa & qcom-cam/cdm.c:153). */
     reply->Step = 1u;
-    raw_va = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(raw_alloc, low, high, bound, MmNonCached);
-    nv12_va = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(nv12_alloc, low, high, bound, MmNonCached);
+    raw_va = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(raw_alloc, low, high, bound, MmCached);
+    nv12_va = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(nv12_alloc, low, high, bound, MmCached);
     cdm_va = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(DADA_ISP_CDM_BUF_BYTES, low, high, bound, MmNonCached);
     if (!raw_va || !nv12_va || !cdm_va) {
         status = STATUS_INSUFFICIENT_RESOURCES;
@@ -2495,6 +3373,10 @@ NTSTATUS DadaIspOfeFrame(_In_ const DADA_ISP_OFE_FRAME_REQ *req, _Out_ DADA_ISP_
     RtlZeroMemory(cdm_va, DADA_ISP_CDM_BUF_BYTES);
     UCHAR *raw_data = raw_va + pa8_off;
     UCHAR *nv12_data = nv12_va + pa8_off;
+    /* Fill output NV12 payload with 0xAA sentinel before DMA submit to distinguish "WE wrote 0x00" vs "WE never touched nv12_pa" */
+    RtlFillMemory(nv12_data, nv12_bytes, 0xAAu);
+    ULONG sent_y_chg = 0u, sent_uv_chg = 0u;
+    UCHAR sent_b0 = 0xAAu, sent_b1 = 0xAAu;
 
     PUCHAR file_buf = NULL;
     ULONG file_sz = 0u;
@@ -2503,9 +3385,12 @@ NTSTATUS DadaIspOfeFrame(_In_ const DADA_ISP_OFE_FRAME_REQ *req, _Out_ DADA_ISP_
         RtlCopyMemory(raw_data, file_buf, copy_sz);
         ExFreePool(file_buf);
         reply->RawLoadedOk = 1u;
-    } else if (in_req.Flags & DADA_ISP_OFE_FLAG_SYNTHETIC) {
-        for (ULONG i = 0u; i < raw_bytes; i++) raw_data[i] = (UCHAR)((i & 0x7Fu) | 0x40u);
+    } else {
+        /* Always seed a bright non-zero MIPI RAW10 pattern when capture_raw10.bin is absent/size-mismatched */
+        for (ULONG i = 0u; i < raw_bytes; i++) raw_data[i] = (UCHAR)(0x55u + ((i * 7u) & 0x7Fu));
     }
+    StreamCacheCleanInvalidate(raw_va, raw_alloc);
+    StreamCacheCleanInvalidate(nv12_va, nv12_alloc);
     KeMemoryBarrier();
 
     /* Step 2: Verify SMMU SIDs mapped via \Device\DadaSmmu + HFI_CMD_SYS_INIT + UBWC_CONFIG_EX + DBG_Q */
@@ -2561,6 +3446,7 @@ NTSTATUS DadaIspOfeFrame(_In_ const DADA_ISP_OFE_FRAME_REQ *req, _Out_ DADA_ISP_
 
     /* Step 4: Send OFE_CONFIG_IO (FE0 MIPI_10 -> VIDEO_FULL LINEAR_NV12) */
     reply->Step = 4u;
+    BOOLEAN fack_failed = FALSE;
     UCHAR *shmem_va = core->SharedVa + DADA_HFI_SHARED_MEM_OFFSET;
     const ULONG shmem_iova = core->HfiLayout.shared_mem_iova;
     DADA_OFE_CONFIG_IO *cfg_va = (DADA_OFE_CONFIG_IO *)(shmem_va + DADA_OFE_SHMEM_CONFIG_IO_OFF);
@@ -2607,7 +3493,18 @@ NTSTATUS DadaIspOfeFrame(_In_ const DADA_ISP_OFE_FRAME_REQ *req, _Out_ DADA_ISP_
     reply->Step = 5u;
     UCHAR *slout_va = shmem_va + DADA_OFE_SHMEM_SLOUT_OFF;
     const ULONG slout_iova = shmem_iova + DADA_OFE_SHMEM_SLOUT_OFF;
-    if (DadaHfiBuildOfeSlout(slout_va, DADA_OFE_SHMEM_SLOUT_BYTES, width, height, out_port, in_req.Flags) != 0) {
+    UCHAR *ofe_iq_va = shmem_va + DADA_OFE_SHMEM_IQ_OFF;
+    const ULONG ofe_iq_iova = shmem_iova + DADA_OFE_SHMEM_IQ_OFF;
+    const BOOLEAN use_host_cdm = ((in_req.Flags & 0x00000040u) != 0u);
+    uint32_t cdm_arr_bytes = 0u, cdm_tot_bytes = 0u;
+    if (DadaHfiBuildOfeSlout(slout_va, DADA_OFE_SHMEM_SLOUT_BYTES, width, height, out_port, in_req.Flags) != 0 ||
+        DadaHfiBuildOfeIqSettings(ofe_iq_va, DADA_OFE_SHMEM_AUX_BYTES,
+                                  DADA_OFE_FMT_MIPI_10, out_port, DADA_OFE_FMT_LINEAR_NV12) != 0 ||
+        (use_host_cdm &&
+         DadaHfiBuildOfeHostCdm(ofe_iq_va + DADA_OFE_HOST_CDM_IN_IQ_OFF, DADA_OFE_HOST_CDM_TOTAL_BYTES,
+                                ofe_iq_iova + DADA_OFE_HOST_CDM_IN_IQ_OFF,
+                                out_port, DADA_OFE_FMT_LINEAR_NV12,
+                                &cdm_arr_bytes, &cdm_tot_bytes) != 0)) {
         status = STATUS_INVALID_PARAMETER;
         goto destroy_handle;
     }
@@ -2617,7 +3514,11 @@ NTSTATUS DadaIspOfeFrame(_In_ const DADA_ISP_OFE_FRAME_REQ *req, _Out_ DADA_ISP_
                                     DADA_OFE_IN_PORT_FE0, (ULONG)raw_pa,
                                     out_port, (ULONG)nv12_pa, (ULONG)(nv12_pa + y_bytes),
                                     slout_iova, DADA_OFE_SHMEM_SLOUT_BYTES,
-                                    (ULONG)cdm_pa, DADA_ISP_CDM_BUF_BYTES) != 0) {
+                                    (ULONG)cdm_pa, DADA_ISP_CDM_BUF_BYTES) != 0 ||
+        DadaHfiSetOfeIqSettings(fp_va, ofe_iq_iova, DADA_OFE_IQ_SETTINGS_BYTES) != 0 ||
+        (use_host_cdm &&
+         DadaHfiSetOfeHostCdm(fp_va, ofe_iq_iova + DADA_OFE_HOST_CDM_IN_IQ_OFF,
+                              cdm_arr_bytes, cdm_tot_bytes) != 0)) {
         status = STATUS_INVALID_PARAMETER;
         goto destroy_handle;
     }
@@ -2634,6 +3535,18 @@ NTSTATUS DadaIspOfeFrame(_In_ const DADA_ISP_OFE_FRAME_REQ *req, _Out_ DADA_ISP_
     }
     KeMemoryBarrier();
 
+    /* Abort cleanly before real OFE HW/CDM DMA if SF QTB ATOS preflight failed */
+    if (!(in_req.Flags & DADA_ISP_OFE_FLAG_DRYRUN) &&
+        gIcpBus.SfTbuStatus != STATUS_NOT_SUPPORTED && !NT_SUCCESS(gIcpBus.SfTbuStatus)) {
+        DbgPrint("dada_isp: OFE aborting before DMA: SF QTB ATOS failed 0x%08x\n", (ULONG)gIcpBus.SfTbuStatus);
+        status = STATUS_DEVICE_CONFIGURATION_ERROR;
+        goto destroy_handle;
+    }
+
+    /* Clear stale CAMNOC_NRT error (only writes ERR_CLR if vld & 1) before HOST2ICPINT; ZERO SMMU writes while ICP is live */
+    CamnocNrtClearStaleErr();
+    PersistNrtDiagTrace("OFE_PRE_FP", 0u, 0u);
+
     DADA_HFI_PKT_DEV_ASYNC_INDIRECT fp_cmd;
     DadaHfiBuildDevAsyncIndirect(&fp_cmd, DADA_HFI_CMD_OFE_ASYNC_CMD_INDIRECT,
                                  DADA_HFI_OFE_OPCODE_FRAME_PROCESS, fw_handle,
@@ -2646,6 +3559,7 @@ NTSTATUS DadaIspOfeFrame(_In_ const DADA_ISP_OFE_FRAME_REQ *req, _Out_ DADA_ISP_
     Wr32(csr, ICP_CSR_HOST2ICPINT, 1u);
 
     status = HfiWaitForPacket(core, csr, DADA_HFI_MSG_OFE_ASYNC_CMD_INDIRECT_ACK, timeout_ms, msg_buf, sizeof(msg_buf), &got, &other);
+    PersistNrtDiagTrace("OFE_POST_FP", (ULONG)status, other);
     if (!NT_SUCCESS(status)) {
         reply->FrameAckType = other;
         /* Abort in-flight OFE HW/CDM transaction before PAS_SHUTDOWN so CAMNOC_NRT/OFE_GDSC teardown cannot hang/reset SoC */
@@ -2657,34 +3571,61 @@ NTSTATUS DadaIspOfeFrame(_In_ const DADA_ISP_OFE_FRAME_REQ *req, _Out_ DADA_ISP_
         reply->FrameErrType = fack->error_type;
         if (got >= sizeof(*fack) + 4u) reply->FrameResult = *(const ULONG *)(msg_buf + sizeof(*fack));
         if (fack->error_type != 0u || reply->FrameResult != 0u) {
+            /* Keep HwWedged=FALSE until AFTER OFE_OPCODE_DESTROY runs below so handle/DMA state
+             * is retired cleanly, then mark HwWedged=TRUE on real HW faults (e.g. EHWVIOLATION=11)
+             * so PAS_SHUTDOWN and DMA buffer frees are skipped. Pure SW EBADPARM (4) never touches HW. */
+            fack_failed = HfiFrameErrWedgesHw(fack->error_type, reply->FrameResult);
             status = STATUS_DEVICE_HARDWARE_ERROR;
         }
     } else {
+        core->HwWedged = TRUE;
         status = STATUS_DATA_ERROR;
     }
 
-    /* Step 6: Inspect NV12 output buffer & save CDM BL (SEC_HEAP) + HangDump buffer */
+    /* Step 6: Inspect NV12 output buffer in RAM (file writes happen in cleanup: outside gHfiLocks[1]) */
     reply->Step = 6u;
+    StreamCacheCleanInvalidate(nv12_va, nv12_alloc);
     KeMemoryBarrier();
-    (VOID)WriteKernelFile(L"\\??\\C:\\ProgramData\\Dada\\Isp\\ofe_cdm.bin", cdm_va, DADA_ISP_CDM_BUF_BYTES);
-    (VOID)WriteKernelFile(L"\\??\\C:\\ProgramData\\Dada\\Isp\\ofe_bl.bin", core->SharedVa + DADA_HFI_SEC_HEAP_OFFSET, 0x20000u);
-    ULONG nz_y = 0u, nz_uv = 0u;
-    for (ULONG i = 0u; i + 4u <= y_bytes; i += 4u) {
-        if (*(const ULONG *)(nv12_data + i) != 0u) nz_y += 4u;
-    }
-    for (ULONG i = 0u; i + 4u <= uv_bytes; i += 4u) {
-        if (*(const ULONG *)(nv12_data + y_bytes + i) != 0u) nz_uv += 4u;
-    }
-    reply->NonZeroY = nz_y;
-    reply->NonZeroUV = nz_uv;
-    if (nz_y > 0u || nz_uv > 0u) {
-        if (NT_SUCCESS(WriteKernelFile(L"\\??\\C:\\ProgramData\\Dada\\Isp\\ofe_out_nv12.bin", nv12_data, nv12_bytes))) {
-            reply->Nv12SavedOk = 1u;
+    {
+        ULONG nz_y = 0u, nz_uv = 0u;
+        for (ULONG i = 0u; i < y_bytes; i++) {
+            const UCHAR v = nv12_data[i];
+            if (v != 0xAAu) {
+                sent_y_chg++;
+                if (v != 0x00u) nz_y++;
+            }
         }
+        for (ULONG i = 0u; i < uv_bytes; i++) {
+            const UCHAR v = nv12_data[y_bytes + i];
+            if (v != 0xAAu) {
+                sent_uv_chg++;
+                if (v != 0x00u) nz_uv++;
+            }
+        }
+        sent_b0 = nv12_data[0];
+        sent_b1 = (nv12_bytes > 1u) ? nv12_data[1] : 0u;
+        reply->NonZeroY = nz_y;
+        reply->NonZeroUV = nz_uv;
+        DbgPrint("dada_isp: OFE sentinel nv12_pa=0x%llx yChg=%u/%u uvChg=%u/%u nzY=%u nzUV=%u b0=0x%02x b1=0x%02x\n",
+                 nv12_pa, sent_y_chg, y_bytes, sent_uv_chg, uv_bytes, nz_y, nz_uv, sent_b0, sent_b1);
+    }
+    CamnocNrtReadDiag(&nrt_diag);
+    if (nrt_diag.Valid) {
+        DbgPrint("dada_isp: OFE CAMNOC_NRT ctl=0x%08x vld=0x%08x e0..5=%08x %08x %08x %08x %08x %08x\n",
+                 nrt_diag.MainCtl, nrt_diag.ErrVld,
+                 nrt_diag.ErrLog[0], nrt_diag.ErrLog[1], nrt_diag.ErrLog[2],
+                 nrt_diag.ErrLog[3], nrt_diag.ErrLog[4], nrt_diag.ErrLog[5]);
+    }
+    if (NT_SUCCESS(SmmuQueryDualCbFaults(FALSE, &cb63_flt, &cb62_flt))) {
+        smmu_flt_valid = TRUE;
+        DbgPrint("dada_isp: OFE SMMU cb63(sc=0x%08x,fsr=0x%08x,far=0x%016llx,syn=0x%08x) cb62(sc=0x%08x,fsr=0x%08x,far=0x%016llx,syn=0x%08x) gf=0x%08x gfar=0x%016llx ovl=%u\n",
+                 cb63_flt.Sctlr, cb63_flt.Fsr, cb63_flt.Far, cb63_flt.Fsynr0,
+                 cb62_flt.Sctlr, cb62_flt.Fsr, cb62_flt.Far, cb62_flt.Fsynr0,
+                 cb63_flt.Gfsr, cb63_flt.Gfar, cb63_flt.OverlappingSmrCount);
     }
 
 destroy_handle:
-    if (core->ActiveOfeHandle != 0u) {
+    if (!core->HwWedged && core->ActiveOfeHandle != 0u) {
         DADA_HFI_PKT_DEV_ASYNC_DESTROY dst_cmd;
         DadaHfiBuildDevAsyncDestroy(&dst_cmd, DADA_HFI_CMD_OFE_ASYNC_CMD_DIRECT,
                                     DADA_HFI_OFE_OPCODE_DESTROY, core->ActiveOfeHandle,
@@ -2698,53 +3639,30 @@ destroy_handle:
                 const DADA_HFI_PKT_DEV_ASYNC_ACK_HDR *dack = (const DADA_HFI_PKT_DEV_ASYNC_ACK_HDR *)msg_buf;
                 reply->DestroyAckType = dack->packet_type;
                 reply->DestroyErrType = dack->error_type;
+                if (dack->error_type != 0u) core->HwWedged = TRUE;
             } else {
                 reply->DestroyAckType = dother;
+                core->HwWedged = TRUE;
             }
         }
         core->ActiveOfeHandle = 0u;
+    } else {
+        core->ActiveOfeHandle = 0u;
+    }
+    if (fack_failed) {
+        core->HwWedged = TRUE;
     }
     goto cleanup;
 
 emergency_shutdown:
-    /* Snapshot debug log, SEC_HEAP (ofe_bl.bin) and CDM buffer FIRST before any teardown, and ONLY
-     * gate OFE_GDSC/clocks or call PAS_SHUTDOWN if ABORT quiesced OFE/CDM (otherwise leave powered
-     * so we never wedge CAMNOC_NRT into an immediate SoC watchdog reset). */
+    /* Snapshot debug log, SEC_HEAP (ofe_bl.bin) and CDM buffer FIRST.
+     * NEVER call PAS_SHUTDOWN or DadaIspIcpBusRelease() after timeout/WDT_BITE or in-flight HW/CDM fault;
+     * gating OFE_GDSC/CAMNOC_NRT while AXI/CDM transactions may still be active causes immediate SoC reset. */
     {
-        BOOLEAN abort_quiesced = (reply->FrameAckType == 0xDEAD0010u);
-        if (core->Booted && core->SharedVa && core->ActiveOfeHandle != 0u && reply->FrameAckType != 0xDEAD0010u) {
-            DADA_HFI_PKT_DEV_ASYNC_DESTROY ab_cmd;
-            UCHAR ab_buf[128];
-            ULONG ab_got = 0u, ab_other = 0u;
-            NTSTATUS ab_st = STATUS_IO_TIMEOUT;
-            DadaHfiBuildDevAsyncDestroy(&ab_cmd, DADA_HFI_CMD_OFE_ASYNC_CMD_DIRECT,
-                                        DADA_HFI_OFE_OPCODE_ABORT, core->ActiveOfeHandle,
-                                        0x4441444141425431ULL, 3ULL, 0x41425431ULL);
-            if (DadaHfiQueueWrite(core->SharedVa, DADA_HFI_Q_CMD_INDEX, &ab_cmd, sizeof(ab_cmd)) == 0) {
-                Wr32(csr, ICP_CSR_HOST2ICPINT, 1u);
-                ab_st = HfiWaitForPacket(core, csr, DADA_HFI_MSG_OFE_ASYNC_CMD_ACK, 300u,
-                                         ab_buf, sizeof(ab_buf), &ab_got, &ab_other);
-            }
-            if (NT_SUCCESS(ab_st)) {
-                abort_quiesced = TRUE;
-                DadaHfiBuildDevAsyncDestroy(&ab_cmd, DADA_HFI_CMD_OFE_ASYNC_CMD_DIRECT,
-                                            DADA_HFI_OFE_OPCODE_DESTROY, core->ActiveOfeHandle,
-                                            0x4441444144535434ULL, 3ULL, 0x44535434ULL);
-                if (DadaHfiQueueWrite(core->SharedVa, DADA_HFI_Q_CMD_INDEX, &ab_cmd, sizeof(ab_cmd)) == 0) {
-                    Wr32(csr, ICP_CSR_HOST2ICPINT, 1u);
-                    (VOID)HfiWaitForPacket(core, csr, DADA_HFI_MSG_OFE_ASYNC_CMD_ACK, 300u,
-                                           ab_buf, sizeof(ab_buf), &ab_got, &ab_other);
-                }
-                core->ActiveOfeHandle = 0u;
-            } else {
-                core->HwWedged = TRUE;
-            }
-        } else if (reply->FrameAckType != 0xDEAD0010u) {
-            core->HwWedged = TRUE;
-        }
+        core->HwWedged = TRUE;
         UCHAR *dbg_snap = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, DADA_HFI_DBG_Q_BYTES, 'sDdI');
         ULONG dbg_bytes = 0u;
-        DADA_HFI_Q_HDR *dbg_q = DadaHfiGetQueueHeader(core->SharedVa, DADA_HFI_Q_DBG_INDEX);
+        DADA_HFI_Q_HDR *dbg_q = core->SharedVa ? DadaHfiGetQueueHeader(core->SharedVa, DADA_HFI_Q_DBG_INDEX) : NULL;
         if (dbg_q && dbg_q->qhdr_write_idx > 0u) {
             dbg_bytes = dbg_q->qhdr_write_idx * 4u;
             if (dbg_bytes > DADA_HFI_DBG_Q_BYTES) dbg_bytes = DADA_HFI_DBG_Q_BYTES;
@@ -2757,8 +3675,12 @@ emergency_shutdown:
             WdfWaitLockRelease(gHfiLocks[1]);
             hfi1_locked = FALSE;
         }
-        MmUnmapIoSpace(csr, DADA_ICP0_CSR_SIZE);
-        csr = NULL;
+        if (csr) {
+            MmUnmapIoSpace(csr, DADA_ICP0_CSR_SIZE);
+            csr = NULL;
+        }
+        DbgPrint("dada_isp: OFE emergency_shutdown step=%u st=0x%08x ack=0x%08x dbg=%u (HwWedged=1, bus kept active)\n",
+                 reply->Step, (ULONG)status, reply->FrameAckType, dbg_bytes);
         (VOID)WriteKernelFile(L"\\??\\C:\\ProgramData\\Dada\\Isp\\ofe_cdm.bin", cdm_va, DADA_ISP_CDM_BUF_BYTES);
         if (core->SharedVa) {
             (VOID)WriteKernelFile(L"\\??\\C:\\ProgramData\\Dada\\Isp\\ofe_bl.bin",
@@ -2771,21 +3693,23 @@ emergency_shutdown:
             }
             ExFreePool(dbg_snap);
         }
-        if (core->Booted && abort_quiesced && !core->HwWedged) {
-            if (core->RemoteStateSet) {
-                (VOID)ScmCall(QCOM_SCM_FN_SET_REMOTE_STATE, 2u, 0u, core->PasId, 0, NULL);
-                core->RemoteStateSet = FALSE;
-            }
-            (VOID)ScmCall(QCOM_SCM_FN_PAS_SHUTDOWN, 1u, core->PasId, 0, 0, &core->State);
-            core->Booted = FALSE;
-            core->SysInitDone = FALSE;
-            core->ActiveOfeHandle = 0u;
-            core->State.Booted = 0u;
-            DadaIspIcpBusRelease();
+        if (!nrt_diag.Valid) {
+            CamnocNrtReadDiag(&nrt_diag);
         }
-        if (cdm_va)  MmFreeContiguousMemorySpecifyCache(cdm_va, DADA_ISP_CDM_BUF_BYTES, MmNonCached);
-        if (nv12_va) MmFreeContiguousMemorySpecifyCache(nv12_va, nv12_alloc, MmNonCached);
-        if (raw_va)  MmFreeContiguousMemorySpecifyCache(raw_va, raw_alloc, MmNonCached);
+        if (!smmu_flt_valid && NT_SUCCESS(SmmuQueryDualCbFaults(FALSE, &cb63_flt, &cb62_flt))) {
+            smmu_flt_valid = TRUE;
+        }
+        if (smmu_flt_valid) {
+            PrependSmmuFaultTag(reply->DebugLog, &cb63_flt, &cb62_flt, 0u);
+        }
+        if (nrt_diag.Valid) {
+            PrependNrtTag(reply->DebugLog, &nrt_diag);
+        }
+        if (reply->Step < 5u) {
+            if (cdm_va)  MmFreeContiguousMemorySpecifyCache(cdm_va, DADA_ISP_CDM_BUF_BYTES, MmNonCached);
+            if (nv12_va) { StreamCacheCleanInvalidate(nv12_va, nv12_alloc); MmFreeContiguousMemorySpecifyCache(nv12_va, nv12_alloc, MmCached); }
+            if (raw_va)  { StreamCacheCleanInvalidate(raw_va, raw_alloc); MmFreeContiguousMemorySpecifyCache(raw_va, raw_alloc, MmCached); }
+        }
         reply->NtStatus = status;
         InterlockedExchange(&gIspBusy, 0);
         return status;
@@ -2793,26 +3717,80 @@ emergency_shutdown:
 
 cleanup:
     {
-        DADA_HFI_Q_HDR *dbg_q = DadaHfiGetQueueHeader(core->SharedVa, DADA_HFI_Q_DBG_INDEX);
-        ULONG dbg_bytes = (dbg_q && dbg_q->qhdr_write_idx > 0u) ? (dbg_q->qhdr_write_idx * 4u) : 0u;
-        if (dbg_bytes > DADA_HFI_DBG_Q_BYTES) dbg_bytes = DADA_HFI_DBG_Q_BYTES;
+        UCHAR *dbg_snap = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, DADA_HFI_DBG_Q_BYTES, 'sDdI');
+        UCHAR *bl_snap = (reply->Step >= 5u && core->SharedVa)
+                             ? (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, 0x20000u, 'bDdI')
+                             : NULL;
+        ULONG dbg_bytes = 0u;
+        DADA_HFI_Q_HDR *dbg_q = core->SharedVa ? DadaHfiGetQueueHeader(core->SharedVa, DADA_HFI_Q_DBG_INDEX) : NULL;
+        if (dbg_q && dbg_q->qhdr_write_idx > 0u) {
+            dbg_bytes = dbg_q->qhdr_write_idx * 4u;
+            if (dbg_bytes > DADA_HFI_DBG_Q_BYTES) dbg_bytes = DADA_HFI_DBG_Q_BYTES;
+        }
         reply->DbgBytesTotal = dbg_bytes;
-        if (dbg_bytes > 0u && SaveRawDebugRingToFile(core->SharedVa + DADA_HFI_DBG_RING_OFFSET, dbg_bytes,
-                L"\\??\\C:\\ProgramData\\Dada\\Isp\\ofe_dbg.log", reply->DebugLog)) {
-            reply->LogSavedOk = 1u;
-        } else {
+        if (dbg_snap && dbg_bytes > 0u && core->SharedVa) {
+            RtlCopyMemory(dbg_snap, core->SharedVa + DADA_HFI_DBG_RING_OFFSET, DADA_HFI_DBG_Q_BYTES);
+        } else if (dbg_bytes == 0u) {
             CaptureCoreDebugLog(core);
             RtlCopyMemory(reply->DebugLog, core->State.SfrMessage, sizeof(reply->DebugLog));
         }
+        if (bl_snap && core->SharedVa) {
+            RtlCopyMemory(bl_snap, core->SharedVa + DADA_HFI_SEC_HEAP_OFFSET, 0x20000u);
+        }
+        if (hfi1_locked) {
+            WdfWaitLockRelease(gHfiLocks[1]);
+            hfi1_locked = FALSE;
+        }
+        if (csr) {
+            ULONG ob_irq = Rd32(csr, ICP_CSR_OB_IRQ_STATUS);
+            if (ob_irq) {
+                Wr32(csr, ICP_CSR_OB_IRQ_CLEAR, ob_irq);
+                Wr32(csr, ICP_CSR_OB_IRQ_CMD, ICP_V2_1_IRQ_CLEAR_CMD);
+            }
+            MmUnmapIoSpace(csr, DADA_ICP0_CSR_SIZE);
+            csr = NULL;
+        }
+        if (reply->Step >= 5u && cdm_va) {
+            (VOID)WriteKernelFile(L"\\??\\C:\\ProgramData\\Dada\\Isp\\ofe_cdm.bin", cdm_va, DADA_ISP_CDM_BUF_BYTES);
+        }
+        if (bl_snap) {
+            (VOID)WriteKernelFile(L"\\??\\C:\\ProgramData\\Dada\\Isp\\ofe_bl.bin", bl_snap, 0x20000u);
+            ExFreePool(bl_snap);
+        }
+        if (dbg_snap) {
+            if (dbg_bytes > 0u && SaveRawDebugRingToFile(dbg_snap, dbg_bytes,
+                    L"\\??\\C:\\ProgramData\\Dada\\Isp\\ofe_dbg.log", reply->DebugLog)) {
+                reply->LogSavedOk = 1u;
+            }
+            ExFreePool(dbg_snap);
+        }
+        if (smmu_flt_valid) {
+            PrependSmmuFaultTag(reply->DebugLog, &cb63_flt, &cb62_flt, 0u);
+        }
+        if (nrt_diag.Valid) {
+            PrependNrtTag(reply->DebugLog, &nrt_diag);
+        }
+        if (reply->Step >= 6u) {
+            PrependSentinelTag(reply->DebugLog, sent_y_chg, sent_uv_chg, sent_b0, sent_b1);
+        }
+        if (reply->Step >= 6u && (reply->NonZeroY > 0u || reply->NonZeroUV > 0u)) {
+            if (NT_SUCCESS(WriteKernelFile(L"\\??\\C:\\ProgramData\\Dada\\Isp\\ofe_out_nv12.bin", nv12_data, nv12_bytes))) {
+                reply->Nv12SavedOk = 1u;
+            }
+        }
     }
-    if (hfi1_locked) {
-        WdfWaitLockRelease(gHfiLocks[1]);
-        hfi1_locked = FALSE;
+    /* Never free <4 GiB DMA/CDM/HangDump buffers back to Windows if OFE/CDM hit a HW fault (HwWedged=1)
+     * after Step 5 submission: flipping PTE cacheability or handing pages back while OFE/CAMNOC/ICP1
+     * may still have residual bus/cache state risks delayed DMA-after-free or SoC reset. */
+    if (!(core->HwWedged && reply->Step >= 5u)) {
+        if (reply->Step >= 5u) {
+            KeMemoryBarrier();
+            SleepMs(5u);
+        }
+        if (cdm_va)  MmFreeContiguousMemorySpecifyCache(cdm_va, DADA_ISP_CDM_BUF_BYTES, MmNonCached);
+        if (nv12_va) { StreamCacheCleanInvalidate(nv12_va, nv12_alloc); MmFreeContiguousMemorySpecifyCache(nv12_va, nv12_alloc, MmCached); }
+        if (raw_va)  { StreamCacheCleanInvalidate(raw_va, raw_alloc); MmFreeContiguousMemorySpecifyCache(raw_va, raw_alloc, MmCached); }
     }
-    if (cdm_va)  MmFreeContiguousMemorySpecifyCache(cdm_va, DADA_ISP_CDM_BUF_BYTES, MmNonCached);
-    if (nv12_va) MmFreeContiguousMemorySpecifyCache(nv12_va, nv12_alloc, MmNonCached);
-    if (raw_va)  MmFreeContiguousMemorySpecifyCache(raw_va, raw_alloc, MmNonCached);
-    MmUnmapIoSpace(csr, DADA_ICP0_CSR_SIZE);
     reply->NtStatus = status;
     InterlockedExchange(&gIspBusy, 0);
     return status;
@@ -2867,6 +3845,7 @@ static NTSTATUS RunOfePassOnIcp1(PUCHAR csr1, ULONG timeout_ms, ULONG width, ULO
     }
     if (out_handle) *out_handle = fw_handle;
 
+    BOOLEAN fack_failed1 = FALSE;
     UCHAR *shmem1 = core1->SharedVa + DADA_HFI_SHARED_MEM_OFFSET;
     const ULONG shmem1_iova = core1->HfiLayout.shared_mem_iova;
     DADA_OFE_CONFIG_IO *cfg_va = (DADA_OFE_CONFIG_IO *)(shmem1 + DADA_OFE_SHMEM_CONFIG_IO_OFF);
@@ -2908,7 +3887,11 @@ static NTSTATUS RunOfePassOnIcp1(PUCHAR csr1, ULONG timeout_ms, ULONG width, ULO
     }
 
     UCHAR *slout1 = shmem1 + DADA_OFE_SHMEM_SLOUT_OFF;
-    if (DadaHfiBuildOfeSlout(slout1, DADA_OFE_SHMEM_SLOUT_BYTES, width, height, out_port, 0u) != 0) {
+    UCHAR *ofe_iq1 = shmem1 + DADA_OFE_SHMEM_IQ_OFF;
+    const ULONG ofe_iq1_iova = shmem1_iova + DADA_OFE_SHMEM_IQ_OFF;
+    if (DadaHfiBuildOfeSlout(slout1, DADA_OFE_SHMEM_SLOUT_BYTES, width, height, out_port, 0u) != 0 ||
+        DadaHfiBuildOfeIqSettings(ofe_iq1, DADA_OFE_SHMEM_AUX_BYTES,
+                                  DADA_OFE_FMT_MIPI_10, out_port, DADA_OFE_FMT_LINEAR_NV12) != 0) {
         st = STATUS_INVALID_PARAMETER;
         goto destroy1;
     }
@@ -2917,7 +3900,8 @@ static NTSTATUS RunOfePassOnIcp1(PUCHAR csr1, ULONG timeout_ms, ULONG width, ULO
                                     DADA_OFE_IN_PORT_FE0, (ULONG)raw_pa,
                                     out_port, (ULONG)nv12_pa, (ULONG)(nv12_pa + y_bytes),
                                     shmem1_iova + DADA_OFE_SHMEM_SLOUT_OFF, DADA_OFE_SHMEM_SLOUT_BYTES,
-                                    (ULONG)cdm_pa, DADA_ISP_CDM_BUF_BYTES) != 0) {
+                                    (ULONG)cdm_pa, DADA_ISP_CDM_BUF_BYTES) != 0 ||
+        DadaHfiSetOfeIqSettings(fp1, ofe_iq1_iova, DADA_OFE_IQ_SETTINGS_BYTES) != 0) {
         st = STATUS_INVALID_PARAMETER;
         goto destroy1;
     }
@@ -2942,23 +3926,9 @@ static NTSTATUS RunOfePassOnIcp1(PUCHAR csr1, ULONG timeout_ms, ULONG width, ULO
     Wr32(csr1, ICP_CSR_HOST2ICPINT, 1u);
     st = HfiWaitForPacket(core1, csr1, DADA_HFI_MSG_OFE_ASYNC_CMD_INDIRECT_ACK, timeout_ms, msg_buf, sizeof(msg_buf), &got, &other);
     if (!NT_SUCCESS(st)) {
-        if (st == STATUS_IO_TIMEOUT && core1->ActiveOfeHandle != 0u) {
-            DADA_HFI_PKT_DEV_ASYNC_DESTROY ab_cmd;
-            UCHAR ab_buf[128];
-            ULONG ab_got = 0u, ab_other = 0u;
-            NTSTATUS ab_st = STATUS_IO_TIMEOUT;
-            DadaHfiBuildDevAsyncDestroy(&ab_cmd, DADA_HFI_CMD_OFE_ASYNC_CMD_DIRECT,
-                                        DADA_HFI_OFE_OPCODE_ABORT, core1->ActiveOfeHandle,
-                                        0x4441444143484131ULL, 3ULL, 0x43484131ULL);
-            if (DadaHfiQueueWrite(core1->SharedVa, DADA_HFI_Q_CMD_INDEX, &ab_cmd, sizeof(ab_cmd)) == 0) {
-                Wr32(csr1, ICP_CSR_HOST2ICPINT, 1u);
-                ab_st = HfiWaitForPacket(core1, csr1, DADA_HFI_MSG_OFE_ASYNC_CMD_ACK, 300u,
-                                         ab_buf, sizeof(ab_buf), &ab_got, &ab_other);
-            }
-            if (!NT_SUCCESS(ab_st)) {
-                core1->HwWedged = TRUE;
-                goto unlock1;
-            }
+        if (st == STATUS_IO_TIMEOUT || other == 0xDEAD0010u) {
+            core1->HwWedged = TRUE;
+            goto unlock1;
         }
         goto destroy1;
     }
@@ -2966,8 +3936,12 @@ static NTSTATUS RunOfePassOnIcp1(PUCHAR csr1, ULONG timeout_ms, ULONG width, ULO
         const DADA_HFI_PKT_DEV_ASYNC_ACK_HDR *fack = (const DADA_HFI_PKT_DEV_ASYNC_ACK_HDR *)msg_buf;
         ULONG res = (got >= sizeof(*fack) + 4u) ? *(const ULONG *)(msg_buf + sizeof(*fack)) : 0u;
         if (out_fp_res) *out_fp_res = res;
-        if (fack->error_type != 0u || res != 0u) st = STATUS_DEVICE_HARDWARE_ERROR;
+        if (fack->error_type != 0u || res != 0u) {
+            fack_failed1 = HfiFrameErrWedgesHw(fack->error_type, res);
+            st = STATUS_DEVICE_HARDWARE_ERROR;
+        }
     } else {
+        core1->HwWedged = TRUE;
         st = STATUS_DATA_ERROR;
     }
 
@@ -2979,15 +3953,84 @@ destroy1:
                                     0x4441444144535434ULL, 3ULL, 0x44535434ULL);
         if (DadaHfiQueueWrite(core1->SharedVa, DADA_HFI_Q_CMD_INDEX, &dst_cmd, sizeof(dst_cmd)) == 0) {
             Wr32(csr1, ICP_CSR_HOST2ICPINT, 1u);
-            if (HfiWaitForPacket(core1, csr1, DADA_HFI_MSG_OFE_ASYNC_CMD_ACK, 1000u, msg_buf, sizeof(msg_buf), &got, &other) == STATUS_IO_TIMEOUT) {
+            NTSTATUS dst_st = HfiWaitForPacket(core1, csr1, DADA_HFI_MSG_OFE_ASYNC_CMD_ACK, 1000u, msg_buf, sizeof(msg_buf), &got, &other);
+            if (!NT_SUCCESS(dst_st) || got < sizeof(DADA_HFI_PKT_DEV_ASYNC_ACK_HDR) ||
+                ((const DADA_HFI_PKT_DEV_ASYNC_ACK_HDR *)msg_buf)->error_type != 0u) {
                 core1->HwWedged = TRUE;
             }
         }
         core1->ActiveOfeHandle = 0u;
     }
+    if (fack_failed1) {
+        core1->HwWedged = TRUE;
+    }
 unlock1:
     if (gHfiLocks[1] != NULL) WdfWaitLockRelease(gHfiLocks[1]);
     return st;
+}
+
+#define DADA_STREAM_IPE_REF_FLAGS     0u
+#define DADA_STREAM_IPE_REF_DS_FMT    DADA_OFE_FMT_ARGB_16_16_16_16
+
+static ULONG IpeOutRefMaskForFlags(ULONG ref_flags) {
+    /* Bitmask over {0:OUT_REF(1x), 1:OUT_REF_DS_4, 2:OUT_REF_DS_16, 3:OUT_REF_DS_64} */
+    ULONG mask = 0u;
+    if (ref_flags & 0x0040u) mask |= 0x0Fu;             /* OUT_REF + DS4 + DS16 + DS64 */
+    if (ref_flags & 0x0100u) mask |= 0x03u;             /* OUT_REF + DS4 */
+    if (ref_flags & 0x0200u) mask |= (1u | 2u | 8u);    /* OUT_REF + DS4 + DS64 */
+    return mask;
+}
+
+static ULONG IpeInRefMaskForFlags(ULONG ref_flags) {
+    /* Bitmask over {0:IN_REF(1x), 1:IN_*DS_4, 2:IN_*DS_16, 3:IN_*DS_64} */
+    ULONG mask = 0u;
+    if (ref_flags & 0x0010u) mask |= 0x0Fu;             /* IN_REF + DS4 + DS16 + DS64 */
+    if (ref_flags & 0x0020u) mask |= (2u | 4u | 8u);    /* IN_DS_4 + DS16 + DS64 */
+    if (ref_flags & 0x0100u) mask |= 0x03u;             /* IN_REF + IN_REF_DS_4 */
+    return mask;
+}
+
+static VOID ComputeIpeRefScratchLayout(ULONG width, ULONG height, ULONG ds_fmt, ULONG plane_mask,
+                                       _Out_writes_(8) ULONG *out_offs,
+                                       _Out_ ULONG *out_total_bytes) {
+    /* Non-overlapping 256B-aligned <4 GiB offsets strictly for enabled ref images (plane_mask bits [3:0]) */
+    RtlZeroMemory(out_offs, sizeof(ULONG) * 8u);
+    *out_total_bytes = 0u;
+    if ((plane_mask & 0x0Fu) == 0u) return;
+
+    const ULONG divs[4] = { 1u, 4u, 16u, 64u };
+    const BOOLEAN ds_two_plane = (DadaHfiFormatIsTwoPlane(ds_fmt) != 0);
+    ULONG cur = 0u;
+    for (ULONG k = 0u; k < 4u; k++) {
+        if (!(plane_mask & (1u << k))) continue;
+        ULONG rw = (width / divs[k]) & ~1u;
+        ULONG rh = (height / divs[k]) & ~1u;
+        if (rw < 8u) rw = 8u;
+        if (rh < 8u) rh = 8u;
+        const ULONG fmt = (k == 0u) ? DADA_OFE_FMT_LINEAR_NV12 : ds_fmt;
+        ULONG stride;
+        if (fmt == DADA_OFE_FMT_MIPI_10 || fmt == DADA_OFE_FMT_PD_10 || fmt == DADA_OFE_FMT_LINEAR_TP_10) {
+            stride = ((rw * 5u + 3u) / 4u + 63u) & ~63u;
+        } else if (fmt == DADA_OFE_FMT_LINEAR_P010 || fmt == DADA_OFE_FMT_LINEAR_PLAIN_16) {
+            stride = (rw * 2u + 63u) & ~63u;
+        } else if (fmt == DADA_OFE_FMT_ARGB_16_16_16_16) {
+            stride = (rw * 8u + 63u) & ~63u;
+        } else {
+            stride = (rw + 63u) & ~63u;
+        }
+        const ULONG y_sz = (stride * rh + 0xFFu) & ~0xFFu;
+        const BOOLEAN is_2p = (k == 0u) ? TRUE : ds_two_plane;
+        const ULONG uv_sz = is_2p ? (((stride * (rh / 2u)) + 0xFFu) & ~0xFFu) : 0u;
+        out_offs[k * 2u + 0u] = cur;
+        cur += y_sz;
+        if (is_2p) {
+            out_offs[k * 2u + 1u] = cur;
+            cur += uv_sz;
+        } else {
+            out_offs[k * 2u + 1u] = 0u;
+        }
+    }
+    *out_total_bytes = (cur + 0xFFFu) & ~0xFFFu;
 }
 
 NTSTATUS DadaIspIpeFrame(_In_ const DADA_ISP_IPE_FRAME_REQ *req, _Out_ DADA_ISP_IPE_FRAME_REPLY *reply) {
@@ -3029,7 +4072,7 @@ NTSTATUS DadaIspIpeFrame(_In_ const DADA_ISP_IPE_FRAME_REQ *req, _Out_ DADA_ISP_
     const ULONG timeout_ms = (in_req.TimeoutMs >= 100u && in_req.TimeoutMs <= 10000u) ? in_req.TimeoutMs : 3000u;
     const ULONG width = in_req.Width ? in_req.Width : 2560u;
     const ULONG height = in_req.Height ? in_req.Height : 1920u;
-    const ULONG mux_mode = in_req.MuxMode ? in_req.MuxMode : 1u;
+    const ULONG mux_mode = 0u; /* Titan980 (SM8750) hasIcaMux == 0; mux_mode != 0 executes ill in PassManager_ConfigInput */
     const ULONG out_image_id = (in_req.OutPort == 1u) ? DADA_IPE_IMG_OUT_VIDEO : DADA_IPE_IMG_OUT_DISPLAY;
     const ULONG out_stripe_port = (in_req.OutPort == 1u) ? DADA_IPE_STRIPE_PORT_VIDEO_OUT : DADA_IPE_STRIPE_PORT_DISP_OUT;
     if (width < 64u || height < 64u || width > 8192u || height > 8192u ||
@@ -3059,29 +4102,53 @@ NTSTATUS DadaIspIpeFrame(_In_ const DADA_ISP_IPE_FRAME_REQ *req, _Out_ DADA_ISP_
     const ULONG nv12_alloc = (nv12_bytes + 0x10000u + 0xFFFu) & ~0xFFFu;
     ISP_CORE_RUNTIME *fault_core = core0;
 
+    const ULONG ds_fmt = ((in_req.Flags >> 16) & 0x3Fu) ? ((in_req.Flags >> 16) & 0x3Fu) : DADA_OFE_FMT_ARGB_16_16_16_16;
+    const ULONG req_topo = (in_req.Flags >> 8) & 0xFFu;
+    const ULONG topology_type = (in_req.Flags & 0x0080u) ? DADA_IPE_TOPOLOGY_DEFAULT : req_topo;
+    const ULONG eff_ref_flags = (in_req.Flags & 0x0070u);
+    const ULONG out_ref_mask = IpeOutRefMaskForFlags(eff_ref_flags);
+    const ULONG in_ref_mask = IpeInRefMaskForFlags(eff_ref_flags);
     PUCHAR raw_va = NULL;
     PUCHAR in_nv12_va = NULL;
     PUCHAR out_nv12_va = NULL;
     PUCHAR cdm_va = NULL;
     PUCHAR ds64_va = NULL;
-    const ULONG ds64_alloc = 0x20000u; /* 128 KiB (<4 GiB) for mandatory IPE_OUTPUT_REF_DS_64 (up to 8K ARGB16) */
+    PUCHAR in_ref_va = NULL;
+    ULONG ref_offs[8] = {0};
+    ULONG in_ref_offs[8] = {0};
+    ULONG ds64_alloc = 0u;
+    ULONG in_ref_alloc = 0u;
+    ComputeIpeRefScratchLayout(width, height, ds_fmt, out_ref_mask, ref_offs, &ds64_alloc);
+    ComputeIpeRefScratchLayout(width, height, ds_fmt, in_ref_mask, in_ref_offs, &in_ref_alloc);
     PHYSICAL_ADDRESS low = {0}, high = {0}, bound = {0};
     high.QuadPart = 0xFFFFFFFFULL;
 
     UCHAR msg_buf[256];
     ULONG got = 0u, other = 0u;
     NTSTATUS status = STATUS_SUCCESS;
+    BOOLEAN smmu_flt_valid = FALSE;
+    ISP_SMMU_CB_FAULT_REPLY cb63_flt, cb62_flt;
+    RtlZeroMemory(&cb63_flt, sizeof(cb63_flt));
+    RtlZeroMemory(&cb62_flt, sizeof(cb62_flt));
+    ISP_CAMNOC_NRT_DIAG nrt_diag;
+    RtlZeroMemory(&nrt_diag, sizeof(nrt_diag));
 
-    /* Step 1: Allocate <4 GiB contiguous DMA buffers (256B-aligned unless PA8_CROSS is requested) */
+    /* Step 1: Allocate <4 GiB contiguous DMA buffers: MmCached for frames/ref, MmNonCached for CDM (matches SharedVa & cdm.c) */
     reply->Step = 1u;
-    in_nv12_va = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(nv12_alloc, low, high, bound, MmNonCached);
-    out_nv12_va = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(nv12_alloc, low, high, bound, MmNonCached);
+    in_nv12_va = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(nv12_alloc, low, high, bound, MmCached);
+    out_nv12_va = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(nv12_alloc, low, high, bound, MmCached);
     cdm_va = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(DADA_ISP_CDM_BUF_BYTES, low, high, bound, MmNonCached);
-    ds64_va = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(ds64_alloc, low, high, bound, MmNonCached);
-    if (chain_ofe) {
-        raw_va = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(raw_alloc, low, high, bound, MmNonCached);
+    if (ds64_alloc > 0u) {
+        ds64_va = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(ds64_alloc, low, high, bound, MmCached);
     }
-    if (!in_nv12_va || !out_nv12_va || !cdm_va || !ds64_va || (chain_ofe && !raw_va)) {
+    if (in_ref_alloc > 0u) {
+        in_ref_va = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(in_ref_alloc, low, high, bound, MmCached);
+    }
+    if (chain_ofe) {
+        raw_va = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(raw_alloc, low, high, bound, MmCached);
+    }
+    if (!in_nv12_va || !out_nv12_va || !cdm_va ||
+        (ds64_alloc > 0u && !ds64_va) || (in_ref_alloc > 0u && !in_ref_va) || (chain_ofe && !raw_va)) {
         status = STATUS_INSUFFICIENT_RESOURCES;
         goto cleanup;
     }
@@ -3089,7 +4156,8 @@ NTSTATUS DadaIspIpeFrame(_In_ const DADA_ISP_IPE_FRAME_REQ *req, _Out_ DADA_ISP_
     const ULONGLONG in_pa_base = (ULONGLONG)MmGetPhysicalAddress(in_nv12_va).QuadPart;
     const ULONGLONG out_pa_base = (ULONGLONG)MmGetPhysicalAddress(out_nv12_va).QuadPart;
     const ULONGLONG cdm_pa = (ULONGLONG)MmGetPhysicalAddress(cdm_va).QuadPart;
-    const ULONGLONG ds64_pa = (ULONGLONG)MmGetPhysicalAddress(ds64_va).QuadPart;
+    const ULONGLONG ds64_pa = ds64_va ? (ULONGLONG)MmGetPhysicalAddress(ds64_va).QuadPart : 0ULL;
+    const ULONGLONG in_ref_pa = in_ref_va ? (ULONGLONG)MmGetPhysicalAddress(in_ref_va).QuadPart : 0ULL;
     const ULONGLONG raw_pa_base = chain_ofe ? (ULONGLONG)MmGetPhysicalAddress(raw_va).QuadPart : 0ULL;
     const ULONG pa8_off = (in_req.Flags & DADA_ISP_IPE_FLAG_PA8_CROSS) ? 0x100u : 0u;
     const ULONGLONG in_pa = (in_pa_base + pa8_off);
@@ -3101,11 +4169,12 @@ NTSTATUS DadaIspIpeFrame(_In_ const DADA_ISP_IPE_FRAME_REQ *req, _Out_ DADA_ISP_
     const ULONGLONG raw_pa = raw_pa_base + pa8_off;
     reply->InPhys = in_pa;
     reply->OutPhys = out_pa;
-    if (in_pa_base == 0ULL || out_pa_base == 0ULL || cdm_pa == 0ULL || ds64_pa == 0ULL ||
+    if (in_pa_base == 0ULL || out_pa_base == 0ULL || cdm_pa == 0ULL ||
         in_pa_base + nv12_alloc > 0x100000000ULL ||
         out_pa_base + nv12_alloc > 0x100000000ULL ||
         cdm_pa + DADA_ISP_CDM_BUF_BYTES > 0x100000000ULL ||
-        ds64_pa + ds64_alloc > 0x100000000ULL ||
+        (ds64_va && (ds64_pa == 0ULL || ds64_pa + ds64_alloc > 0x100000000ULL)) ||
+        (in_ref_va && (in_ref_pa == 0ULL || in_ref_pa + in_ref_alloc > 0x100000000ULL)) ||
         (chain_ofe && (raw_pa_base == 0ULL || raw_pa_base + raw_alloc > 0x100000000ULL))) {
         status = STATUS_INSUFFICIENT_RESOURCES;
         goto cleanup;
@@ -3114,9 +4183,14 @@ NTSTATUS DadaIspIpeFrame(_In_ const DADA_ISP_IPE_FRAME_REQ *req, _Out_ DADA_ISP_
     RtlZeroMemory(in_nv12_va, nv12_alloc);
     RtlZeroMemory(out_nv12_va, nv12_alloc);
     RtlZeroMemory(cdm_va, DADA_ISP_CDM_BUF_BYTES);
-    RtlZeroMemory(ds64_va, ds64_alloc);
+    if (ds64_va) RtlZeroMemory(ds64_va, ds64_alloc);
+    if (in_ref_va) RtlZeroMemory(in_ref_va, in_ref_alloc);
     UCHAR *in_data = in_nv12_va + pa8_off;
     UCHAR *out_data = out_nv12_va + pa8_off;
+    /* Fill output NV12 payload with 0xAA sentinel before DMA submit to distinguish "WE wrote 0x00" vs "WE never touched out_pa" */
+    RtlFillMemory(out_data, nv12_bytes, 0xAAu);
+    ULONG sent_y_chg = 0u, sent_uv_chg = 0u;
+    UCHAR sent_b0 = 0xAAu, sent_b1 = 0xAAu;
 
     if (chain_ofe) {
         RtlZeroMemory(raw_va, raw_alloc);
@@ -3127,9 +4201,11 @@ NTSTATUS DadaIspIpeFrame(_In_ const DADA_ISP_IPE_FRAME_REQ *req, _Out_ DADA_ISP_
             ULONG copy_sz = (file_sz < raw_bytes) ? file_sz : raw_bytes;
             RtlCopyMemory(raw_data, file_buf, copy_sz);
             ExFreePool(file_buf);
-        } else if (in_req.Flags & DADA_ISP_IPE_FLAG_SYNTHETIC) {
-            for (ULONG i = 0u; i < raw_bytes; i++) raw_data[i] = (UCHAR)((i & 0x7Fu) | 0x40u);
+        } else {
+            for (ULONG i = 0u; i < raw_bytes; i++) raw_data[i] = (UCHAR)(0x55u + ((i * 7u) & 0x7Fu));
         }
+        StreamCacheCleanInvalidate(raw_va, raw_alloc);
+        StreamCacheCleanInvalidate(in_nv12_va, nv12_alloc);
         KeMemoryBarrier();
 
         /* Step 2: Run OFE on ICP1 (RAW10 -> intermediate NV12 in in_data) */
@@ -3143,7 +4219,7 @@ NTSTATUS DadaIspIpeFrame(_In_ const DADA_ISP_IPE_FRAME_REQ *req, _Out_ DADA_ISP_
             if (status == STATUS_IO_TIMEOUT) goto emergency_shutdown;
             goto cleanup;
         }
-        KeMemoryBarrier();
+        StreamCacheCleanInvalidate(in_nv12_va, nv12_alloc);
         for (ULONG i = 0u; i + 4u <= y_bytes; i += 4u) {
             if (*(const ULONG *)(in_data + i) != 0u) reply->OfeNonZeroY += 4u;
         }
@@ -3159,6 +4235,10 @@ NTSTATUS DadaIspIpeFrame(_In_ const DADA_ISP_IPE_FRAME_REQ *req, _Out_ DADA_ISP_
         for (ULONG i = 0u; i < y_bytes; i++) in_data[i] = (UCHAR)(0x20u + (i & 0x7Fu));
         for (ULONG i = 0u; i < uv_bytes; i++) in_data[y_bytes + i] = 0x80u;
     }
+    StreamCacheCleanInvalidate(in_nv12_va, nv12_alloc);
+    StreamCacheCleanInvalidate(out_nv12_va, nv12_alloc);
+    if (ds64_va) StreamCacheCleanInvalidate(ds64_va, ds64_alloc);
+    if (in_ref_va) StreamCacheCleanInvalidate(in_ref_va, in_ref_alloc);
     KeMemoryBarrier();
 
     /* Step 3: Ensure ICP0 HFI SYS_INIT + UBWC_CONFIG_EX + DBG_Q */
@@ -3177,12 +4257,15 @@ NTSTATUS DadaIspIpeFrame(_In_ const DADA_ISP_IPE_FRAME_REQ *req, _Out_ DADA_ISP_
         goto cleanup;
     }
 
-    /* Step 4: Create IPE_NON_RT handle on ICP0 (Domain 1) */
+    /* Step 4: Create IPE handle on ICP0 (Domain 1: NRT default, or RT when Flags & 0x0008u) */
     reply->Step = 4u;
+    const BOOLEAN use_rt = (in_req.Flags & DADA_ISP_IPE_FLAG_OPMODE_RT) != 0u;
+    const ULONG ipe_handle_type = use_rt ? DADA_HFI_HANDLE_TYPE_RT : DADA_HFI_HANDLE_TYPE_NRT;
+    const ULONG ipe_op_mode = use_rt ? DADA_IPE_OPMODE_RT : DADA_IPE_OPMODE_NRT;
     ULONG ipe_handle = core0->ActiveIpeHandle;
     if (ipe_handle == 0u) {
         DADA_HFI_PKT_CREATE_HANDLE ch_cmd;
-        DadaHfiBuildCreateHandle(&ch_cmd, DADA_HFI_CMD_IPEBPS_CREATE_HANDLE, DADA_HFI_HANDLE_TYPE_NRT,
+        DadaHfiBuildCreateHandle(&ch_cmd, DADA_HFI_CMD_IPEBPS_CREATE_HANDLE, ipe_handle_type,
                                  0x4441444149504531ULL, 1ULL);
         if (DadaHfiQueueWrite(core0->SharedVa, DADA_HFI_Q_CMD_INDEX, &ch_cmd, sizeof(ch_cmd)) != 0) {
             status = STATUS_IO_DEVICE_ERROR;
@@ -3213,6 +4296,7 @@ NTSTATUS DadaIspIpeFrame(_In_ const DADA_ISP_IPE_FRAME_REQ *req, _Out_ DADA_ISP_
 
     /* Step 5: Send IPE_CONFIG_IO */
     reply->Step = 5u;
+    BOOLEAN fack_failed0 = FALSE;
     UCHAR *shmem0 = core0->SharedVa + DADA_HFI_SHARED_MEM_OFFSET;
     const ULONG shmem0_iova = core0->HfiLayout.shared_mem_iova;
     DADA_IPE_CONFIG_IO *cfg0 = (DADA_IPE_CONFIG_IO *)(shmem0 + DADA_IPE_SHMEM_CONFIG_IO_OFF);
@@ -3220,18 +4304,16 @@ NTSTATUS DadaIspIpeFrame(_In_ const DADA_ISP_IPE_FRAME_REQ *req, _Out_ DADA_ISP_
         status = STATUS_INVALID_PARAMETER;
         goto destroy_ipe_handle;
     }
-    if (in_req.Flags & 0x0080u) {
-        cfg0->cmd_data.mux_mode = 0u;
-        cfg0->cmd_data.topology_type = DADA_IPE_TOPOLOGY_DEFAULT;
-    }
-    if ((in_req.Flags >> 8) & 0xFFu) {
-        cfg0->cmd_data.topology_type = (in_req.Flags >> 8) & 0xFFu;
-    }
-    const ULONG ds_fmt = ((in_req.Flags >> 16) & 0x3Fu) ? ((in_req.Flags >> 16) & 0x3Fu) : DADA_OFE_FMT_LINEAR_NV12;
-    if (in_req.Flags & 0x0070u) {
-        if (DadaHfiConfigureIpeRefImages(cfg0, width, height, ds_fmt, in_req.Flags) != 0) {
+    cfg0->cmd_data.mux_mode = 0u;
+    cfg0->cmd_data.topology_type = topology_type;
+    if (eff_ref_flags != 0u) {
+        if (DadaHfiConfigureIpeRefImages(cfg0, width, height, ds_fmt, eff_ref_flags) != 0) {
             status = STATUS_INVALID_PARAMETER;
             goto destroy_ipe_handle;
+        }
+        /* Preserve caller-specified non-default topology if explicitly requested alongside ref flags */
+        if (req_topo != 0u && !(in_req.Flags & 0x0080u)) {
+            cfg0->cmd_data.topology_type = topology_type;
         }
     }
     KeMemoryBarrier();
@@ -3280,6 +4362,7 @@ NTSTATUS DadaIspIpeFrame(_In_ const DADA_ISP_IPE_FRAME_REQ *req, _Out_ DADA_ISP_
     }
 
     DADA_IPE_FRAME_PROCESS *fp0 = (DADA_IPE_FRAME_PROCESS *)(shmem0 + DADA_IPE_SHMEM_FRAME_PROC_OFF);
+    const BOOLEAN ds_2p = (DadaHfiFormatIsTwoPlane(ds_fmt) != 0);
     if (DadaHfiBuildIpeFrameProcess(fp0, 1u,
                                     (ULONG)in_pa, (ULONG)(in_pa + y_bytes),
                                     out_image_id, (ULONG)out_pa, (ULONG)(out_pa + y_bytes),
@@ -3287,13 +4370,48 @@ NTSTATUS DadaIspIpeFrame(_In_ const DADA_ISP_IPE_FRAME_REQ *req, _Out_ DADA_ISP_
                                     shmem0_iova + DADA_IPE_SHMEM_IQ_OFF,
                                     (ULONG)cdm_pa, DADA_ISP_CDM_BUF_BYTES,
                                     0x4950454650303031ULL) != 0 ||
-        (cfg0->cmd_data.images[DADA_IPE_IMG_OUT_REF_DS_64].format != 0u &&
-         DadaHfiSetIpeRefDs64Buffer(fp0, (ULONG)ds64_pa) != 0) ||
+        ((cfg0->cmd_data.images[DADA_IPE_IMG_OUT_REF].format != 0u)
+             ? (ds64_pa == 0ULL ||
+                DadaHfiSetIpeRefBuffers(fp0,
+                                        (ULONG)(ds64_pa + ref_offs[0]), (ULONG)(ds64_pa + ref_offs[1]),
+                                        (ULONG)(ds64_pa + ref_offs[2]), ds_2p ? (ULONG)(ds64_pa + ref_offs[3]) : 0u,
+                                        (cfg0->cmd_data.images[DADA_IPE_IMG_OUT_REF_DS_16].format != 0u) ? (ULONG)(ds64_pa + ref_offs[4]) : (ULONG)(ds64_pa + ref_offs[2]),
+                                        (cfg0->cmd_data.images[DADA_IPE_IMG_OUT_REF_DS_16].format != 0u && ds_2p) ? (ULONG)(ds64_pa + ref_offs[5]) : 0u,
+                                        (cfg0->cmd_data.images[DADA_IPE_IMG_OUT_REF_DS_64].format != 0u) ? (ULONG)(ds64_pa + ref_offs[6]) : (ULONG)(ds64_pa + ref_offs[2]),
+                                        (cfg0->cmd_data.images[DADA_IPE_IMG_OUT_REF_DS_64].format != 0u && ds_2p) ? (ULONG)(ds64_pa + ref_offs[7]) : 0u) != 0)
+             : (cfg0->cmd_data.images[DADA_IPE_IMG_OUT_REF_DS_64].format != 0u &&
+                (ds64_pa == 0ULL || DadaHfiSetIpeRefDs64Buffer(fp0, (ULONG)(ds64_pa + ref_offs[6])) != 0))) ||
+        ((cfg0->cmd_data.images[DADA_IPE_IMG_IN_DS_4].format != 0u) &&
+         (in_ref_pa == 0ULL ||
+          DadaHfiSetIpeInDsBuffers(fp0,
+                                   (ULONG)(in_ref_pa + in_ref_offs[2]), ds_2p ? (ULONG)(in_ref_pa + in_ref_offs[3]) : 0u,
+                                   (ULONG)(in_ref_pa + in_ref_offs[4]), ds_2p ? (ULONG)(in_ref_pa + in_ref_offs[5]) : 0u,
+                                   (ULONG)(in_ref_pa + in_ref_offs[6]), ds_2p ? (ULONG)(in_ref_pa + in_ref_offs[7]) : 0u) != 0)) ||
+        ((cfg0->cmd_data.images[DADA_IPE_IMG_IN_REF].format != 0u) &&
+         (in_ref_pa == 0ULL ||
+          DadaHfiSetIpeInRefBuffers(fp0,
+                                    (ULONG)(in_ref_pa + in_ref_offs[0]), (ULONG)(in_ref_pa + in_ref_offs[1]),
+                                    (ULONG)(in_ref_pa + in_ref_offs[2]), ds_2p ? (ULONG)(in_ref_pa + in_ref_offs[3]) : 0u,
+                                    (cfg0->cmd_data.images[DADA_IPE_IMG_IN_REF_DS_16].format != 0u) ? (ULONG)(in_ref_pa + in_ref_offs[4]) : (ULONG)(in_ref_pa + in_ref_offs[2]),
+                                    (cfg0->cmd_data.images[DADA_IPE_IMG_IN_REF_DS_16].format != 0u && ds_2p) ? (ULONG)(in_ref_pa + in_ref_offs[5]) : 0u,
+                                    (cfg0->cmd_data.images[DADA_IPE_IMG_IN_REF_DS_64].format != 0u) ? (ULONG)(in_ref_pa + in_ref_offs[6]) : (ULONG)(in_ref_pa + in_ref_offs[2]),
+                                    (cfg0->cmd_data.images[DADA_IPE_IMG_IN_REF_DS_64].format != 0u && ds_2p) ? (ULONG)(in_ref_pa + in_ref_offs[7]) : 0u) != 0)) ||
         DadaHfiSetIpeIcaGeo(fp0, width, height, 0u, 0u, width, height, width, height) != 0) {
         status = STATUS_INVALID_PARAMETER;
         goto destroy_ipe_handle;
     }
+    fp0->cmd_data.frame_op_mode = ipe_op_mode;
     KeMemoryBarrier();
+
+    /* Abort cleanly before real IPE HW/CDM DMA if SF QTB ATOS preflight failed */
+    if (gIcpBus.SfTbuStatus != STATUS_NOT_SUPPORTED && !NT_SUCCESS(gIcpBus.SfTbuStatus)) {
+        DbgPrint("dada_isp: IPE aborting before DMA: SF QTB ATOS failed 0x%08x\n", (ULONG)gIcpBus.SfTbuStatus);
+        status = STATUS_DEVICE_CONFIGURATION_ERROR;
+        goto destroy_ipe_handle;
+    }
+
+    /* Clear stale CAMNOC_NRT error (only writes ERR_CLR if vld & 1) before HOST2ICPINT; ZERO SMMU writes while ICP is live */
+    CamnocNrtClearStaleErr();
 
     DADA_HFI_PKT_DEV_ASYNC_INDIRECT fp0_cmd;
     DadaHfiBuildDevAsyncIndirect(&fp0_cmd, DADA_HFI_CMD_IPEBPS_ASYNC_CMD_INDIRECT,
@@ -3306,6 +4424,7 @@ NTSTATUS DadaIspIpeFrame(_In_ const DADA_ISP_IPE_FRAME_REQ *req, _Out_ DADA_ISP_
     }
     Wr32(csr0, ICP_CSR_HOST2ICPINT, 1u);
     status = HfiWaitForPacket(core0, csr0, DADA_HFI_MSG_IPEBPS_ASYNC_CMD_INDIRECT_ACK, timeout_ms, msg_buf, sizeof(msg_buf), &got, &other);
+    PersistNrtDiagTrace("IPE_POST_FP", (ULONG)status, other);
     if (!NT_SUCCESS(status)) {
         reply->FrameAckType = other;
         goto emergency_shutdown;
@@ -3316,30 +4435,53 @@ NTSTATUS DadaIspIpeFrame(_In_ const DADA_ISP_IPE_FRAME_REQ *req, _Out_ DADA_ISP_
         reply->FrameErrType = fack->error_type;
         if (got >= sizeof(*fack) + 4u) reply->FrameResult = *(const ULONG *)(msg_buf + sizeof(*fack));
         if (fack->error_type != 0u || reply->FrameResult != 0u) {
+            fack_failed0 = HfiFrameErrWedgesHw(fack->error_type, reply->FrameResult);
             status = STATUS_DEVICE_HARDWARE_ERROR;
         }
     } else {
+        core0->HwWedged = TRUE;
         status = STATUS_DATA_ERROR;
     }
 
-    /* Step 7: Inspect output NV12 & save IPE CDM / NV12 */
+    /* Step 7: Inspect output NV12 in RAM (file writes happen in cleanup: outside gHfiLocks[0]) */
     reply->Step = 7u;
+    StreamCacheCleanInvalidate(out_nv12_va, nv12_alloc);
     KeMemoryBarrier();
-    (VOID)WriteKernelFile(L"\\??\\C:\\ProgramData\\Dada\\Isp\\ipe_cdm.bin", cdm_va, DADA_ISP_CDM_BUF_BYTES);
-    for (ULONG i = 0u; i + 4u <= y_bytes; i += 4u) {
-        if (*(const ULONG *)(out_data + i) != 0u) reply->NonZeroY += 4u;
-    }
-    for (ULONG i = 0u; i + 4u <= uv_bytes; i += 4u) {
-        if (*(const ULONG *)(out_data + y_bytes + i) != 0u) reply->NonZeroUV += 4u;
-    }
-    if (reply->NonZeroY > 0u || reply->NonZeroUV > 0u) {
-        if (NT_SUCCESS(WriteKernelFile(L"\\??\\C:\\ProgramData\\Dada\\Isp\\ipe_out_nv12.bin", out_data, nv12_bytes))) {
-            reply->Nv12SavedOk = 1u;
+    for (ULONG i = 0u; i < y_bytes; i++) {
+        const UCHAR v = out_data[i];
+        if (v != 0xAAu) {
+            sent_y_chg++;
+            if (v != 0x00u) reply->NonZeroY++;
         }
+    }
+    for (ULONG i = 0u; i < uv_bytes; i++) {
+        const UCHAR v = out_data[y_bytes + i];
+        if (v != 0xAAu) {
+            sent_uv_chg++;
+            if (v != 0x00u) reply->NonZeroUV++;
+        }
+    }
+    sent_b0 = out_data[0];
+    sent_b1 = (nv12_bytes > 1u) ? out_data[1] : 0u;
+    DbgPrint("dada_isp: IPE sentinel out_pa=0x%llx yChg=%u/%u uvChg=%u/%u nzY=%u nzUV=%u b0=0x%02x b1=0x%02x\n",
+             out_pa, sent_y_chg, y_bytes, sent_uv_chg, uv_bytes, reply->NonZeroY, reply->NonZeroUV, sent_b0, sent_b1);
+    CamnocNrtReadDiag(&nrt_diag);
+    if (nrt_diag.Valid) {
+        DbgPrint("dada_isp: IPE CAMNOC_NRT ctl=0x%08x vld=0x%08x e0..5=%08x %08x %08x %08x %08x %08x\n",
+                 nrt_diag.MainCtl, nrt_diag.ErrVld,
+                 nrt_diag.ErrLog[0], nrt_diag.ErrLog[1], nrt_diag.ErrLog[2],
+                 nrt_diag.ErrLog[3], nrt_diag.ErrLog[4], nrt_diag.ErrLog[5]);
+    }
+    if (NT_SUCCESS(SmmuQueryDualCbFaults(FALSE, &cb63_flt, &cb62_flt))) {
+        smmu_flt_valid = TRUE;
+        DbgPrint("dada_isp: IPE SMMU cb63(sc=0x%08x,fsr=0x%08x,far=0x%016llx,syn=0x%08x) cb62(sc=0x%08x,fsr=0x%08x,far=0x%016llx,syn=0x%08x) gf=0x%08x gfar=0x%016llx ovl=%u\n",
+                 cb63_flt.Sctlr, cb63_flt.Fsr, cb63_flt.Far, cb63_flt.Fsynr0,
+                 cb62_flt.Sctlr, cb62_flt.Fsr, cb62_flt.Far, cb62_flt.Fsynr0,
+                 cb63_flt.Gfsr, cb63_flt.Gfar, cb63_flt.OverlappingSmrCount);
     }
 
 destroy_ipe_handle:
-    if (core0->ActiveIpeHandle != 0u) {
+    if (!core0->HwWedged && core0->ActiveIpeHandle != 0u) {
         DADA_HFI_PKT_DEV_ASYNC_DESTROY dst_cmd;
         DadaHfiBuildDevAsyncDestroy(&dst_cmd, DADA_HFI_CMD_IPEBPS_ASYNC_CMD_DIRECT,
                                     DADA_HFI_IPE_OPCODE_DESTROY, core0->ActiveIpeHandle,
@@ -3353,71 +4495,29 @@ destroy_ipe_handle:
                 const DADA_HFI_PKT_DEV_ASYNC_ACK_HDR *dack = (const DADA_HFI_PKT_DEV_ASYNC_ACK_HDR *)msg_buf;
                 reply->DestroyAckType = dack->packet_type;
                 reply->DestroyErrType = dack->error_type;
+                if (dack->error_type != 0u) core0->HwWedged = TRUE;
             } else {
                 reply->DestroyAckType = dother;
+                core0->HwWedged = TRUE;
             }
         }
         core0->ActiveIpeHandle = 0u;
+    } else {
+        core0->ActiveIpeHandle = 0u;
+    }
+    if (fack_failed0) {
+        core0->HwWedged = TRUE;
     }
     goto cleanup;
 
 emergency_shutdown:
     {
-        BOOLEAN abort0_quiesced = (fault_core != core0) || (reply->FrameAckType == 0xDEAD0010u);
-        BOOLEAN abort1_quiesced = (fault_core != core1) || (reply->FrameAckType == 0xDEAD0010u);
-        if (fault_core == core0 && core0->Booted && core0->SharedVa && core0->ActiveIpeHandle != 0u &&
-            reply->FrameAckType != 0xDEAD0010u) {
-            DADA_HFI_PKT_DEV_ASYNC_DESTROY ab_cmd;
-            UCHAR ab_buf[128];
-            ULONG ab_got = 0u, ab_other = 0u;
-            NTSTATUS ab_st = STATUS_IO_TIMEOUT;
-            DadaHfiBuildDevAsyncDestroy(&ab_cmd, DADA_HFI_CMD_IPEBPS_ASYNC_CMD_DIRECT,
-                                        DADA_HFI_IPE_OPCODE_ABORT, core0->ActiveIpeHandle,
-                                        0x4441444149414231ULL, 3ULL, 0x49414231ULL);
-            if (DadaHfiQueueWrite(core0->SharedVa, DADA_HFI_Q_CMD_INDEX, &ab_cmd, sizeof(ab_cmd)) == 0) {
-                Wr32(csr0, ICP_CSR_HOST2ICPINT, 1u);
-                ab_st = HfiWaitForPacket(core0, csr0, DADA_HFI_MSG_IPEBPS_ASYNC_CMD_ACK, 300u,
-                                         ab_buf, sizeof(ab_buf), &ab_got, &ab_other);
-            }
-            if (NT_SUCCESS(ab_st)) {
-                abort0_quiesced = TRUE;
-                core0->ActiveIpeHandle = 0u;
-            } else {
-                core0->HwWedged = TRUE;
-            }
-        } else if (fault_core == core0 && reply->FrameAckType != 0xDEAD0010u) {
+        /* NEVER call PAS_SHUTDOWN or DadaIspIcpBusRelease() after timeout/WDT_BITE or in-flight HW fault;
+         * mark the faulted core wedged, snapshot diagnostics, and leave power/NOC rails intact. */
+        if (fault_core != NULL) {
+            fault_core->HwWedged = TRUE;
+        } else {
             core0->HwWedged = TRUE;
-        }
-        if (fault_core == core1 && core1->Booted && core1->SharedVa && core1->ActiveOfeHandle != 0u &&
-            reply->FrameAckType != 0xDEAD0010u && csr1 != NULL) {
-            DADA_HFI_PKT_DEV_ASYNC_DESTROY ab_cmd;
-            UCHAR ab_buf[128];
-            ULONG ab_got = 0u, ab_other = 0u;
-            NTSTATUS ab_st = STATUS_IO_TIMEOUT;
-            DadaHfiBuildDevAsyncDestroy(&ab_cmd, DADA_HFI_CMD_OFE_ASYNC_CMD_DIRECT,
-                                        DADA_HFI_OFE_OPCODE_ABORT, core1->ActiveOfeHandle,
-                                        0x4441444143484132ULL, 3ULL, 0x43484132ULL);
-            if (DadaHfiQueueWrite(core1->SharedVa, DADA_HFI_Q_CMD_INDEX, &ab_cmd, sizeof(ab_cmd)) == 0) {
-                Wr32(csr1, ICP_CSR_HOST2ICPINT, 1u);
-                ab_st = HfiWaitForPacket(core1, csr1, DADA_HFI_MSG_OFE_ASYNC_CMD_ACK, 300u,
-                                         ab_buf, sizeof(ab_buf), &ab_got, &ab_other);
-            }
-            if (NT_SUCCESS(ab_st)) {
-                abort1_quiesced = TRUE;
-                DadaHfiBuildDevAsyncDestroy(&ab_cmd, DADA_HFI_CMD_OFE_ASYNC_CMD_DIRECT,
-                                            DADA_HFI_OFE_OPCODE_DESTROY, core1->ActiveOfeHandle,
-                                            0x4441444143484432ULL, 3ULL, 0x43484432ULL);
-                if (DadaHfiQueueWrite(core1->SharedVa, DADA_HFI_Q_CMD_INDEX, &ab_cmd, sizeof(ab_cmd)) == 0) {
-                    Wr32(csr1, ICP_CSR_HOST2ICPINT, 1u);
-                    (VOID)HfiWaitForPacket(core1, csr1, DADA_HFI_MSG_OFE_ASYNC_CMD_ACK, 300u,
-                                           ab_buf, sizeof(ab_buf), &ab_got, &ab_other);
-                }
-                core1->ActiveOfeHandle = 0u;
-            } else {
-                core1->HwWedged = TRUE;
-            }
-        } else if (fault_core == core1 && reply->FrameAckType != 0xDEAD0010u) {
-            core1->HwWedged = TRUE;
         }
         UCHAR *dbg_snap = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, DADA_HFI_DBG_Q_BYTES, 'sDdI');
         ULONG dbg_bytes = 0u;
@@ -3442,9 +4542,10 @@ emergency_shutdown:
         } else if (gHfiLocks[fault_idx] != NULL) {
             WdfWaitLockRelease(gHfiLocks[fault_idx]);
         }
-        MmUnmapIoSpace(csr0, DADA_ICP0_CSR_SIZE);
-        csr0 = NULL;
+        if (csr0) { MmUnmapIoSpace(csr0, DADA_ICP0_CSR_SIZE); csr0 = NULL; }
         if (csr1) { MmUnmapIoSpace(csr1, DADA_ICP0_CSR_SIZE); csr1 = NULL; }
+        DbgPrint("dada_isp: IPE emergency_shutdown core=%u step=%u st=0x%08x ack=0x%08x dbg=%u (HwWedged=1, bus kept active)\n",
+                 fault_idx, reply->Step, (ULONG)status, reply->FrameAckType, dbg_bytes);
         (VOID)WriteKernelFile(L"\\??\\C:\\ProgramData\\Dada\\Isp\\ipe_cdm.bin", cdm_va, DADA_ISP_CDM_BUF_BYTES);
         if (fault_core == core1 && core1->SharedVa) {
             (VOID)WriteKernelFile(L"\\??\\C:\\ProgramData\\Dada\\Isp\\ofe_bl.bin",
@@ -3457,28 +4558,26 @@ emergency_shutdown:
             }
             ExFreePool(dbg_snap);
         }
-        for (ULONG c = 0; c < (chain_ofe ? 2u : 1u); c++) {
-            ISP_CORE_RUNTIME *ec = &gCores[c];
-            BOOLEAN quiesced = (c == 0u) ? abort0_quiesced : abort1_quiesced;
-            if (ec->Booted && quiesced && !ec->HwWedged) {
-                if (ec->RemoteStateSet) {
-                    (VOID)ScmCall(QCOM_SCM_FN_SET_REMOTE_STATE, 2u, 0u, ec->PasId, 0, NULL);
-                    ec->RemoteStateSet = FALSE;
-                }
-                (VOID)ScmCall(QCOM_SCM_FN_PAS_SHUTDOWN, 1u, ec->PasId, 0, 0, &ec->State);
-                ec->Booted = FALSE;
-                ec->SysInitDone = FALSE;
-                ec->ActiveOfeHandle = 0u;
-                ec->ActiveIpeHandle = 0u;
-                ec->State.Booted = 0u;
-                DadaIspIcpBusRelease();
-            }
+        if (!nrt_diag.Valid) {
+            CamnocNrtReadDiag(&nrt_diag);
         }
-        if (ds64_va)     MmFreeContiguousMemorySpecifyCache(ds64_va, ds64_alloc, MmNonCached);
-        if (cdm_va)      MmFreeContiguousMemorySpecifyCache(cdm_va, DADA_ISP_CDM_BUF_BYTES, MmNonCached);
-        if (out_nv12_va) MmFreeContiguousMemorySpecifyCache(out_nv12_va, nv12_alloc, MmNonCached);
-        if (in_nv12_va)  MmFreeContiguousMemorySpecifyCache(in_nv12_va, nv12_alloc, MmNonCached);
-        if (raw_va)      MmFreeContiguousMemorySpecifyCache(raw_va, raw_alloc, MmNonCached);
+        if (!smmu_flt_valid && NT_SUCCESS(SmmuQueryDualCbFaults(FALSE, &cb63_flt, &cb62_flt))) {
+            smmu_flt_valid = TRUE;
+        }
+        if (smmu_flt_valid) {
+            PrependSmmuFaultTag(reply->DebugLog, &cb63_flt, &cb62_flt, 0u);
+        }
+        if (nrt_diag.Valid) {
+            PrependNrtTag(reply->DebugLog, &nrt_diag);
+        }
+        if (reply->Step < 6u && !(chain_ofe && reply->Step == 2u)) {
+            if (in_ref_va)   { StreamCacheCleanInvalidate(in_ref_va, in_ref_alloc); MmFreeContiguousMemorySpecifyCache(in_ref_va, in_ref_alloc, MmCached); }
+            if (ds64_va)     { StreamCacheCleanInvalidate(ds64_va, ds64_alloc); MmFreeContiguousMemorySpecifyCache(ds64_va, ds64_alloc, MmCached); }
+            if (cdm_va)      MmFreeContiguousMemorySpecifyCache(cdm_va, DADA_ISP_CDM_BUF_BYTES, MmNonCached);
+            if (out_nv12_va) { StreamCacheCleanInvalidate(out_nv12_va, nv12_alloc); MmFreeContiguousMemorySpecifyCache(out_nv12_va, nv12_alloc, MmCached); }
+            if (in_nv12_va)  { StreamCacheCleanInvalidate(in_nv12_va, nv12_alloc); MmFreeContiguousMemorySpecifyCache(in_nv12_va, nv12_alloc, MmCached); }
+            if (raw_va)      { StreamCacheCleanInvalidate(raw_va, raw_alloc); MmFreeContiguousMemorySpecifyCache(raw_va, raw_alloc, MmCached); }
+        }
         reply->NtStatus = status;
         InterlockedExchange(&gIspBusy, 0);
         return status;
@@ -3488,36 +4587,93 @@ cleanup:
     {
         ISP_CORE_RUNTIME *log_core = (fault_core && fault_core->SharedVa) ? fault_core : core0;
         const ULONG log_idx = (log_core && log_core->CoreIndex <= 1u) ? log_core->CoreIndex : 0u;
+        UCHAR *dbg_snap = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, DADA_HFI_DBG_Q_BYTES, 'sDdI');
+        ULONG dbg_bytes = 0u;
+        BOOLEAN extra_lock = FALSE;
         if (!hfi0_locked && gHfiLocks[log_idx] != NULL) {
             WdfWaitLockAcquire(gHfiLocks[log_idx], NULL);
+            extra_lock = TRUE;
         }
         DADA_HFI_Q_HDR *dbg_q = (log_core && log_core->SharedVa)
                                     ? DadaHfiGetQueueHeader(log_core->SharedVa, DADA_HFI_Q_DBG_INDEX)
                                     : NULL;
-        ULONG dbg_bytes = (dbg_q && dbg_q->qhdr_write_idx > 0u) ? (dbg_q->qhdr_write_idx * 4u) : 0u;
-        if (dbg_bytes > DADA_HFI_DBG_Q_BYTES) dbg_bytes = DADA_HFI_DBG_Q_BYTES;
+        if (dbg_q && dbg_q->qhdr_write_idx > 0u) {
+            dbg_bytes = dbg_q->qhdr_write_idx * 4u;
+            if (dbg_bytes > DADA_HFI_DBG_Q_BYTES) dbg_bytes = DADA_HFI_DBG_Q_BYTES;
+        }
         reply->DbgBytesTotal = dbg_bytes;
-        if (dbg_bytes > 0u && SaveRawDebugRingToFile(log_core->SharedVa + DADA_HFI_DBG_RING_OFFSET, dbg_bytes,
-                L"\\??\\C:\\ProgramData\\Dada\\Isp\\ipe_dbg.log", reply->DebugLog)) {
-            reply->LogSavedOk = 1u;
-        } else if (log_core) {
+        if (dbg_snap && dbg_bytes > 0u && log_core && log_core->SharedVa) {
+            RtlCopyMemory(dbg_snap, log_core->SharedVa + DADA_HFI_DBG_RING_OFFSET, DADA_HFI_DBG_Q_BYTES);
+        } else if (log_core && dbg_bytes == 0u) {
             CaptureCoreDebugLog(log_core);
             RtlCopyMemory(reply->DebugLog, log_core->State.SfrMessage, sizeof(reply->DebugLog));
         }
         if (hfi0_locked) {
             WdfWaitLockRelease(gHfiLocks[0]);
             hfi0_locked = FALSE;
-        } else if (gHfiLocks[log_idx] != NULL) {
+        } else if (extra_lock) {
             WdfWaitLockRelease(gHfiLocks[log_idx]);
         }
+        if (csr1) {
+            ULONG ob_irq = Rd32(csr1, ICP_CSR_OB_IRQ_STATUS);
+            if (ob_irq) {
+                Wr32(csr1, ICP_CSR_OB_IRQ_CLEAR, ob_irq);
+                Wr32(csr1, ICP_CSR_OB_IRQ_CMD, ICP_V2_1_IRQ_CLEAR_CMD);
+            }
+            MmUnmapIoSpace(csr1, DADA_ICP0_CSR_SIZE);
+            csr1 = NULL;
+        }
+        if (csr0) {
+            ULONG ob_irq = Rd32(csr0, ICP_CSR_OB_IRQ_STATUS);
+            if (ob_irq) {
+                Wr32(csr0, ICP_CSR_OB_IRQ_CLEAR, ob_irq);
+                Wr32(csr0, ICP_CSR_OB_IRQ_CMD, ICP_V2_1_IRQ_CLEAR_CMD);
+            }
+            MmUnmapIoSpace(csr0, DADA_ICP0_CSR_SIZE);
+            csr0 = NULL;
+        }
+        if (reply->Step >= 6u && cdm_va) {
+            (VOID)WriteKernelFile(L"\\??\\C:\\ProgramData\\Dada\\Isp\\ipe_cdm.bin", cdm_va, DADA_ISP_CDM_BUF_BYTES);
+        }
+        if (dbg_snap) {
+            if (dbg_bytes > 0u && SaveRawDebugRingToFile(dbg_snap, dbg_bytes,
+                    L"\\??\\C:\\ProgramData\\Dada\\Isp\\ipe_dbg.log", reply->DebugLog)) {
+                reply->LogSavedOk = 1u;
+            }
+            ExFreePool(dbg_snap);
+        }
+        if (smmu_flt_valid) {
+            PrependSmmuFaultTag(reply->DebugLog, &cb63_flt, &cb62_flt, 0u);
+        }
+        if (nrt_diag.Valid) {
+            PrependNrtTag(reply->DebugLog, &nrt_diag);
+        }
+        if (reply->Step >= 7u) {
+            PrependSentinelTag(reply->DebugLog, sent_y_chg, sent_uv_chg, sent_b0, sent_b1);
+        }
+        if (reply->Step >= 7u && (reply->NonZeroY > 0u || reply->NonZeroUV > 0u)) {
+            if (NT_SUCCESS(WriteKernelFile(L"\\??\\C:\\ProgramData\\Dada\\Isp\\ipe_out_nv12.bin", out_data, nv12_bytes))) {
+                reply->Nv12SavedOk = 1u;
+            }
+        }
     }
-    if (ds64_va)     MmFreeContiguousMemorySpecifyCache(ds64_va, ds64_alloc, MmNonCached);
-    if (cdm_va)      MmFreeContiguousMemorySpecifyCache(cdm_va, DADA_ISP_CDM_BUF_BYTES, MmNonCached);
-    if (out_nv12_va) MmFreeContiguousMemorySpecifyCache(out_nv12_va, nv12_alloc, MmNonCached);
-    if (in_nv12_va)  MmFreeContiguousMemorySpecifyCache(in_nv12_va, nv12_alloc, MmNonCached);
-    if (raw_va)      MmFreeContiguousMemorySpecifyCache(raw_va, raw_alloc, MmNonCached);
-    if (csr1) MmUnmapIoSpace(csr1, DADA_ICP0_CSR_SIZE);
-    if (csr0) MmUnmapIoSpace(csr0, DADA_ICP0_CSR_SIZE);
+    {
+        const BOOLEAN hw_fault_dma_exposed =
+            (core0->HwWedged && reply->Step >= 6u) ||
+            (chain_ofe && core1->HwWedged && reply->Step >= 2u);
+        if (!hw_fault_dma_exposed) {
+            if (reply->Step >= 6u || (chain_ofe && reply->Step >= 2u)) {
+                KeMemoryBarrier();
+                SleepMs(5u);
+            }
+            if (in_ref_va)   { StreamCacheCleanInvalidate(in_ref_va, in_ref_alloc); MmFreeContiguousMemorySpecifyCache(in_ref_va, in_ref_alloc, MmCached); }
+            if (ds64_va)     { StreamCacheCleanInvalidate(ds64_va, ds64_alloc); MmFreeContiguousMemorySpecifyCache(ds64_va, ds64_alloc, MmCached); }
+            if (cdm_va)      MmFreeContiguousMemorySpecifyCache(cdm_va, DADA_ISP_CDM_BUF_BYTES, MmNonCached);
+            if (out_nv12_va) { StreamCacheCleanInvalidate(out_nv12_va, nv12_alloc); MmFreeContiguousMemorySpecifyCache(out_nv12_va, nv12_alloc, MmCached); }
+            if (in_nv12_va)  { StreamCacheCleanInvalidate(in_nv12_va, nv12_alloc); MmFreeContiguousMemorySpecifyCache(in_nv12_va, nv12_alloc, MmCached); }
+            if (raw_va)      { StreamCacheCleanInvalidate(raw_va, raw_alloc); MmFreeContiguousMemorySpecifyCache(raw_va, raw_alloc, MmCached); }
+        }
+    }
     reply->NtStatus = status;
     InterlockedExchange(&gIspBusy, 0);
     return status;
@@ -3533,52 +4689,81 @@ static NTSTATUS ShutdownIcpInternal(_In_ ULONG core_mask, _Out_ DADA_ISP_BOOT_RE
         if (core_mask != DADA_ISP_CORE_BOTH && core_mask != i) continue;
         ISP_CORE_RUNTIME *core = &gCores[i];
         if (gHfiLocks[i] != NULL) WdfWaitLockAcquire(gHfiLocks[i], NULL);
-        if (core->Booted && !core->HwWedged) {
-            if (i == 0u && core->ActiveIpeHandle != 0u && core->SharedVa) {
-                PUCHAR csr = MapMmio(core->CsrPhys, DADA_ICP0_CSR_SIZE, FALSE);
-                if (csr) {
-                    DADA_HFI_PKT_DEV_ASYNC_DESTROY dst_cmd;
-                    DadaHfiBuildDevAsyncDestroy(&dst_cmd, DADA_HFI_CMD_IPEBPS_ASYNC_CMD_DIRECT,
-                                                DADA_HFI_IPE_OPCODE_DESTROY, core->ActiveIpeHandle,
-                                                0x4441444149445330ULL, 3ULL, 0x49445330ULL);
-                    if (DadaHfiQueueWrite(core->SharedVa, DADA_HFI_Q_CMD_INDEX, &dst_cmd, sizeof(dst_cmd)) == 0) {
-                        UCHAR tmp[128];
-                        ULONG got = 0u, other = 0u;
-                        Wr32(csr, ICP_CSR_HOST2ICPINT, 1u);
-                        (VOID)HfiWaitForPacket(core, csr, DADA_HFI_MSG_IPEBPS_ASYNC_CMD_ACK, 300u, tmp, sizeof(tmp), &got, &other);
+        if (core->Booted) {
+            if (i == 0u && core->ActiveIpeHandle != 0u) {
+                if (!core->HwWedged && core->SysInitDone && core->SharedVa) {
+                    PUCHAR csr = MapMmio(core->CsrPhys, DADA_ICP0_CSR_SIZE, FALSE);
+                    if (csr) {
+                        DADA_HFI_PKT_DEV_ASYNC_DESTROY dst_cmd;
+                        DadaHfiBuildDevAsyncDestroy(&dst_cmd, DADA_HFI_CMD_IPEBPS_ASYNC_CMD_DIRECT,
+                                                    DADA_HFI_IPE_OPCODE_DESTROY, core->ActiveIpeHandle,
+                                                    0x4441444149445330ULL, 3ULL, 0x49445330ULL);
+                        if (DadaHfiQueueWrite(core->SharedVa, DADA_HFI_Q_CMD_INDEX, &dst_cmd, sizeof(dst_cmd)) == 0) {
+                            UCHAR tmp[128];
+                            ULONG got = 0u, other = 0u;
+                            Wr32(csr, ICP_CSR_HOST2ICPINT, 1u);
+                            NTSTATUS dst_st = HfiWaitForPacket(core, csr, DADA_HFI_MSG_IPEBPS_ASYNC_CMD_ACK, 300u, tmp, sizeof(tmp), &got, &other);
+                            if (dst_st == STATUS_IO_TIMEOUT || other == 0xDEAD0010u) {
+                                core->HwWedged = TRUE;
+                            }
+                        }
+                        MmUnmapIoSpace(csr, DADA_ICP0_CSR_SIZE);
                     }
-                    MmUnmapIoSpace(csr, DADA_ICP0_CSR_SIZE);
                 }
                 core->ActiveIpeHandle = 0u;
-            } else if (i == 1u && core->ActiveOfeHandle != 0u && core->SharedVa) {
-                PUCHAR csr = MapMmio(core->CsrPhys, DADA_ICP0_CSR_SIZE, FALSE);
-                if (csr) {
-                    DADA_HFI_PKT_DEV_ASYNC_DESTROY dst_cmd;
-                    DadaHfiBuildDevAsyncDestroy(&dst_cmd, DADA_HFI_CMD_OFE_ASYNC_CMD_DIRECT,
-                                                DADA_HFI_OFE_OPCODE_DESTROY, core->ActiveOfeHandle,
-                                                0x4441444144535432ULL, 3ULL, 0x44535432ULL);
-                    if (DadaHfiQueueWrite(core->SharedVa, DADA_HFI_Q_CMD_INDEX, &dst_cmd, sizeof(dst_cmd)) == 0) {
-                        UCHAR tmp[128];
-                        ULONG got = 0u, other = 0u;
-                        Wr32(csr, ICP_CSR_HOST2ICPINT, 1u);
-                        (VOID)HfiWaitForPacket(core, csr, DADA_HFI_MSG_OFE_ASYNC_CMD_ACK, 300u, tmp, sizeof(tmp), &got, &other);
+            } else if (i == 1u && core->ActiveOfeHandle != 0u) {
+                if (!core->HwWedged && core->SysInitDone && core->SharedVa) {
+                    PUCHAR csr = MapMmio(core->CsrPhys, DADA_ICP0_CSR_SIZE, FALSE);
+                    if (csr) {
+                        DADA_HFI_PKT_DEV_ASYNC_DESTROY dst_cmd;
+                        DadaHfiBuildDevAsyncDestroy(&dst_cmd, DADA_HFI_CMD_OFE_ASYNC_CMD_DIRECT,
+                                                    DADA_HFI_OFE_OPCODE_DESTROY, core->ActiveOfeHandle,
+                                                    0x4441444144535432ULL, 3ULL, 0x44535432ULL);
+                        if (DadaHfiQueueWrite(core->SharedVa, DADA_HFI_Q_CMD_INDEX, &dst_cmd, sizeof(dst_cmd)) == 0) {
+                            UCHAR tmp[128];
+                            ULONG got = 0u, other = 0u;
+                            Wr32(csr, ICP_CSR_HOST2ICPINT, 1u);
+                            NTSTATUS dst_st = HfiWaitForPacket(core, csr, DADA_HFI_MSG_OFE_ASYNC_CMD_ACK, 300u, tmp, sizeof(tmp), &got, &other);
+                            if (dst_st == STATUS_IO_TIMEOUT || other == 0xDEAD0010u) {
+                                core->HwWedged = TRUE;
+                            }
+                        }
+                        MmUnmapIoSpace(csr, DADA_ICP0_CSR_SIZE);
                     }
-                    MmUnmapIoSpace(csr, DADA_ICP0_CSR_SIZE);
                 }
                 core->ActiveOfeHandle = 0u;
             }
-            if (core->RemoteStateSet) {
-                (VOID)ScmCall(QCOM_SCM_FN_SET_REMOTE_STATE, 2u, 0u, core->PasId, 0, NULL);
+            if (core->HwWedged || gCores[0].HwWedged || gCores[1].HwWedged) {
+                /* NEVER call SET_REMOTE_STATE, PAS_SHUTDOWN, or DadaIspIcpBusRelease() when any core is wedged:
+                 * shared ICP/CAMNOC_NRT AXI transactions could deadlock NOC and trigger SoC WDT reset. */
+                core->Booted = FALSE;
+                core->SysInitDone = FALSE;
+                core->UbwcCfgDone = FALSE;
                 core->RemoteStateSet = FALSE;
+                core->ActiveOfeHandle = 0u;
+                core->ActiveIpeHandle = 0u;
+                core->State.Booted = 0u;
+                if (core->HwWedged && NT_SUCCESS(overall)) overall = STATUS_DEVICE_HARDWARE_ERROR;
+            } else {
+                if (core->RemoteStateSet) {
+                    (VOID)ScmCall(QCOM_SCM_FN_SET_REMOTE_STATE, 2u, 0u, core->PasId, 0, NULL);
+                    core->RemoteStateSet = FALSE;
+                }
+                NTSTATUS st = ScmCall(QCOM_SCM_FN_PAS_SHUTDOWN, 1u, core->PasId, 0, 0, &core->State);
+                if (!NT_SUCCESS(st) && NT_SUCCESS(overall)) overall = st;
+                if (NT_SUCCESS(st)) {
+                    core->Booted = FALSE;
+                    core->SysInitDone = FALSE;
+                    core->UbwcCfgDone = FALSE;
+                    core->HwWedged = FALSE;
+                    core->ActiveOfeHandle = 0u;
+                    core->ActiveIpeHandle = 0u;
+                    core->State.Booted = 0u;
+                    DadaIspIcpBusRelease();
+                } else {
+                    core->HwWedged = TRUE;
+                }
             }
-            NTSTATUS st = ScmCall(QCOM_SCM_FN_PAS_SHUTDOWN, 1u, core->PasId, 0, 0, &core->State);
-            if (!NT_SUCCESS(st) && NT_SUCCESS(overall)) overall = st;
-            core->Booted = FALSE;
-            core->SysInitDone = FALSE;
-            core->ActiveOfeHandle = 0u;
-            core->ActiveIpeHandle = 0u;
-            core->State.Booted = 0u;
-            DadaIspIcpBusRelease();
         }
         if (gHfiLocks[i] != NULL) WdfWaitLockRelease(gHfiLocks[i]);
     }
@@ -3647,6 +4832,50 @@ static NTSTATUS WriteKernelFile(const WCHAR *nt_path, const UCHAR *buf, ULONG si
     return (NT_SUCCESS(st) && iosb.Information == size) ? STATUS_SUCCESS : (NT_SUCCESS(st) ? STATUS_IO_DEVICE_ERROR : st);
 }
 
+static VOID TraceAppendStr(CHAR *buf, ULONG cap, ULONG *pos, const CHAR *s) {
+    if (!s) s = "?";
+    while (*s && (*pos + 1u) < cap) buf[(*pos)++] = *s++;
+}
+
+static VOID TraceAppendHex32(CHAR *buf, ULONG cap, ULONG *pos, ULONG v) {
+    static const CHAR hex[] = "0123456789abcdef";
+    for (int sh = 28; sh >= 0 && (*pos + 1u) < cap; sh -= 4) {
+        buf[(*pos)++] = hex[(v >> sh) & 0xFu];
+    }
+}
+
+static VOID PersistNrtDiagTrace(const CHAR *tag, ULONG extra0, ULONG extra1) {
+    ISP_CAMNOC_NRT_DIAG d;
+    RtlZeroMemory(&d, sizeof(d));
+    CamnocNrtReadDiag(&d);
+    ULONG qtb = 0u, hf = 0u;
+    if (gTopPower.Gcc) {
+        qtb = Rd32(gTopPower.Gcc, 0x7D014u);
+        hf  = Rd32(gTopPower.Gcc, 0x7D018u);
+    }
+    CHAR buf[256];
+    ULONG pos = 0u;
+    const ULONG cap = sizeof(buf);
+    TraceAppendStr(buf, cap, &pos, tag);
+    TraceAppendStr(buf, cap, &pos, " st="); TraceAppendHex32(buf, cap, &pos, extra0);
+    TraceAppendStr(buf, cap, &pos, " x=");  TraceAppendHex32(buf, cap, &pos, extra1);
+    TraceAppendStr(buf, cap, &pos, " nrt="); TraceAppendHex32(buf, cap, &pos, d.Valid ? 1u : 0u);
+    TraceAppendStr(buf, cap, &pos, " err="); TraceAppendHex32(buf, cap, &pos, d.ErrVld);
+    TraceAppendStr(buf, cap, &pos, " e0=");  TraceAppendHex32(buf, cap, &pos, d.ErrLog[0]);
+    TraceAppendStr(buf, cap, &pos, " e1=");  TraceAppendHex32(buf, cap, &pos, d.ErrLog[1]);
+    TraceAppendStr(buf, cap, &pos, " e2=");  TraceAppendHex32(buf, cap, &pos, d.ErrLog[2]);
+    TraceAppendStr(buf, cap, &pos, " e3=");  TraceAppendHex32(buf, cap, &pos, d.ErrLog[3]);
+    TraceAppendStr(buf, cap, &pos, " e4=");  TraceAppendHex32(buf, cap, &pos, d.ErrLog[4]);
+    TraceAppendStr(buf, cap, &pos, " e5=");  TraceAppendHex32(buf, cap, &pos, d.ErrLog[5]);
+    TraceAppendStr(buf, cap, &pos, " qtb="); TraceAppendHex32(buf, cap, &pos, qtb);
+    TraceAppendStr(buf, cap, &pos, " hf=");  TraceAppendHex32(buf, cap, &pos, hf);
+    TraceAppendStr(buf, cap, &pos, "\r\n");
+    if (pos > 0u) {
+        (VOID)WriteKernelFile(L"\\??\\C:\\ProgramData\\Dada\\Isp\\nrt_diag_last.txt",
+                              (const UCHAR *)buf, pos);
+    }
+}
+
 /* ---- Live Multi-Lens RAW10 Capture (delegated to sensor_bus.c) ---- */
 NTSTATUS DadaIspCaptureRaw(_In_ const DADA_ISP_CAPTURE_REQ *req, _Out_ DADA_ISP_CAPTURE_REPLY *reply) {
     const DADA_ISP_CAPTURE_REQ in_req = *req;
@@ -3700,6 +4929,9 @@ static VOID FillActuatorReplyFromOis(DADA_ISP_ACTUATOR_REPLY *reply, ULONG op, c
     reply->FwLoaded = o->FwLoaded;
     reply->FallbackActive = o->FallbackActive;
     reply->SlaveAddress7Bit = o->SlaveAddress7Bit;
+    reply->Reserved[0] = o->Reserved[0];
+    reply->Reserved[1] = o->Reserved[1];
+    reply->Reserved[2] = o->Reserved[2];
     reply->CciVersion = o->CciVersion;
     reply->CciIrq = o->CciIrq;
     reply->ProgBytes = o->ProgBytes;
@@ -4016,8 +5248,12 @@ static NTSTATUS StreamOfeOpenAndConfig(ULONG width, ULONG height, ULONG bayer_or
             st = STATUS_INVALID_PARAMETER;
         } else {
             UCHAR *slout1 = shmem1 + DADA_OFE_SHMEM_SLOUT_OFF;
+            UCHAR *ofe_iq1 = shmem1 + DADA_OFE_SHMEM_IQ_OFF;
             if (DadaHfiBuildOfeSlout(slout1, DADA_OFE_SHMEM_SLOUT_BYTES, width, height,
-                                     DADA_OFE_OUT_PORT_VIDEO_FULL, 0u) != 0) {
+                                     DADA_OFE_OUT_PORT_VIDEO_FULL, 0u) != 0 ||
+                DadaHfiBuildOfeIqSettings(ofe_iq1, DADA_OFE_SHMEM_AUX_BYTES,
+                                          DADA_OFE_FMT_MIPI_10, DADA_OFE_OUT_PORT_VIDEO_FULL,
+                                          DADA_OFE_FMT_LINEAR_NV12) != 0) {
                 st = STATUS_INVALID_PARAMETER;
             } else {
                 KeMemoryBarrier();
@@ -4080,6 +5316,7 @@ static NTSTATUS StreamOfeRunFrame(ULONG frame_idx, ULONG width, ULONG height,
     const ULONG shmem1_iova = core1->HfiLayout.shared_mem_iova;
     const DADA_OFE_CONFIG_IO *cfg1 = (const DADA_OFE_CONFIG_IO *)(shmem1 + DADA_OFE_SHMEM_CONFIG_IO_OFF);
     const UCHAR *slout1 = shmem1 + DADA_OFE_SHMEM_SLOUT_OFF;
+    const ULONG ofe_iq1_iova = shmem1_iova + DADA_OFE_SHMEM_IQ_OFF;
     DADA_OFE_FRAME_PROCESS *fp1 = (DADA_OFE_FRAME_PROCESS *)(shmem1 + DADA_OFE_SHMEM_FRAME_PROC_OFF);
     const ULONG y_bytes = width * height;
     NTSTATUS st = STATUS_SUCCESS;
@@ -4088,7 +5325,8 @@ static NTSTATUS StreamOfeRunFrame(ULONG frame_idx, ULONG width, ULONG height,
                                     DADA_OFE_IN_PORT_FE0, (ULONG)raw_pa,
                                     DADA_OFE_OUT_PORT_VIDEO_FULL, (ULONG)nv12_pa, (ULONG)(nv12_pa + y_bytes),
                                     shmem1_iova + DADA_OFE_SHMEM_SLOUT_OFF, DADA_OFE_SHMEM_SLOUT_BYTES,
-                                    (ULONG)cdm_pa, DADA_ISP_CDM_BUF_BYTES) != 0) {
+                                    (ULONG)cdm_pa, DADA_ISP_CDM_BUF_BYTES) != 0 ||
+        DadaHfiSetOfeIqSettings(fp1, ofe_iq1_iova, DADA_OFE_IQ_SETTINGS_BYTES) != 0) {
         st = STATUS_INVALID_PARAMETER;
     } else {
         fp1->frame_op_mode = OfeOpModeForHandleType(core1->ActiveOfeHandleType);
@@ -4113,24 +5351,17 @@ static NTSTATUS StreamOfeRunFrame(ULONG frame_idx, ULONG width, ULONG height,
                 if (NT_SUCCESS(st)) {
                     const DADA_HFI_PKT_DEV_ASYNC_ACK_HDR *fack = (const DADA_HFI_PKT_DEV_ASYNC_ACK_HDR *)msg_buf;
                     ULONG res = (got >= sizeof(*fack) + 4u) ? *(const ULONG *)(msg_buf + sizeof(*fack)) : 0u;
-                    if (got < sizeof(*fack)) st = STATUS_DATA_ERROR;
-                    else if (fack->error_type != 0u || res != 0u) st = STATUS_DEVICE_HARDWARE_ERROR;
-                } else if (st == STATUS_IO_TIMEOUT && core1->ActiveOfeHandle != 0u) {
-                    DADA_HFI_PKT_DEV_ASYNC_DESTROY ab_cmd;
-                    UCHAR ab_buf[128];
-                    ULONG ab_got = 0u, ab_other = 0u;
-                    NTSTATUS ab_st = STATUS_IO_TIMEOUT;
-                    DadaHfiBuildDevAsyncDestroy(&ab_cmd, DADA_HFI_CMD_OFE_ASYNC_CMD_DIRECT,
-                                                DADA_HFI_OFE_OPCODE_ABORT, core1->ActiveOfeHandle,
-                                                0x5354524142543100ULL | (ULONGLONG)(frame_idx & 0xFFu), 3ULL, 0x53414231ULL);
-                    if (DadaHfiQueueWrite(core1->SharedVa, DADA_HFI_Q_CMD_INDEX, &ab_cmd, sizeof(ab_cmd)) == 0) {
-                        Wr32(csr1, ICP_CSR_HOST2ICPINT, 1u);
-                        ab_st = HfiWaitForPacket(core1, csr1, DADA_HFI_MSG_OFE_ASYNC_CMD_ACK, 300u,
-                                                 ab_buf, sizeof(ab_buf), &ab_got, &ab_other);
-                    }
-                    if (!NT_SUCCESS(ab_st)) {
+                    if (got < sizeof(*fack)) {
                         core1->HwWedged = TRUE;
+                        st = STATUS_DATA_ERROR;
+                    } else if (fack->error_type != 0u || res != 0u) {
+                        if (HfiFrameErrWedgesHw(fack->error_type, res)) {
+                            core1->HwWedged = TRUE;
+                        }
+                        st = STATUS_DEVICE_HARDWARE_ERROR;
                     }
+                } else if (st == STATUS_IO_TIMEOUT || other == 0xDEAD0010u) {
+                    core1->HwWedged = TRUE;
                 }
             }
         }
@@ -4141,6 +5372,7 @@ static NTSTATUS StreamOfeRunFrame(ULONG frame_idx, ULONG width, ULONG height,
 }
 
 static NTSTATUS StreamIpeOpenAndConfig(ULONG in_w, ULONG in_h, ULONG out_w, ULONG out_h,
+                                       ULONG ref_flags,
                                        _In_opt_ const DADA_HFI_IQ_3A_CFG *iq3a, ULONG timeout_ms) {
     ISP_CORE_RUNTIME *core0 = &gCores[0];
     if (core0->HwWedged) return STATUS_DEVICE_HARDWARE_ERROR;
@@ -4183,11 +5415,15 @@ static NTSTATUS StreamIpeOpenAndConfig(ULONG in_w, ULONG in_h, ULONG out_w, ULON
         RtlZeroMemory(iq0, DADA_IPE_SHMEM_IQ_BYTES);
         if (DadaHfiBuildIpeIqSettingsWith3a(iq0, DADA_IPE_SHMEM_IQ_BYTES, in_w, in_h, out_w, out_h, iq3a) != 0 ||
             DadaHfiBuildIpeConfigIoScaled(cfg0, in_w, in_h, out_w, out_h,
-                                          DADA_IPE_IMG_OUT_DISPLAY, 1u, 0x5354524943463031ULL) != 0 ||
+                                          DADA_IPE_IMG_OUT_DISPLAY, 0u, 0x5354524943463031ULL) != 0 ||
+            (ref_flags != 0u &&
+             DadaHfiConfigureIpeRefImages(cfg0, in_w, in_h, DADA_STREAM_IPE_REF_DS_FMT, ref_flags) != 0) ||
             DadaHfiBuildIpeSloutScaled(slout0, DADA_IPE_SHMEM_SLOUT_BYTES, in_w, in_h, out_w, out_h,
                                        DADA_IPE_STRIPE_PORT_DISP_OUT) != 0) {
             st = STATUS_INVALID_PARAMETER;
         } else {
+            cfg0->cmd_data.mux_mode = 0u;
+            cfg0->cmd_data.topology_type = DADA_IPE_TOPOLOGY_DEFAULT;
             KeMemoryBarrier();
             DADA_HFI_PKT_DEV_ASYNC_INDIRECT cfg0_cmd;
             DadaHfiBuildDevAsyncIndirect(&cfg0_cmd, DADA_HFI_CMD_IPEBPS_ASYNC_CMD_INDIRECT,
@@ -4259,6 +5495,13 @@ static NTSTATUS StreamIpeRunFrame(ULONG frame_idx, ULONG in_w, ULONG in_h, ULONG
     uint32_t cx = 0u, cy = 0u, cw = in_w, ch = in_h;
     DadaHfiComputeAspectCrop(in_w, in_h, out_w, out_h, &cx, &cy, &cw, &ch);
 
+    const ULONG stream_ref_mask = IpeOutRefMaskForFlags(gStream.IpeRefFlags) | IpeInRefMaskForFlags(gStream.IpeRefFlags);
+    ULONG stream_ref_offs[8] = {0};
+    ULONG stream_ref_total = 0u;
+    if (stream_ref_mask != 0u) {
+        ComputeIpeRefScratchLayout(in_w, in_h, DADA_STREAM_IPE_REF_DS_FMT, stream_ref_mask,
+                                   stream_ref_offs, &stream_ref_total);
+    }
     if (iq3a != NULL &&
         DadaHfiBuildIpeIqSettingsWith3a(iq0, DADA_IPE_SHMEM_IQ_BYTES, in_w, in_h, out_w, out_h, iq3a) != 0) {
         st = STATUS_INVALID_PARAMETER;
@@ -4269,8 +5512,40 @@ static NTSTATUS StreamIpeRunFrame(ULONG frame_idx, ULONG in_w, ULONG in_h, ULONG
                                     shmem0_iova + DADA_IPE_SHMEM_IQ_OFF,
                                     (ULONG)cdm_pa, DADA_ISP_CDM_BUF_BYTES,
                                     0x5354524946500000ULL | (ULONGLONG)frame_idx) != 0 ||
-        (cfg0->cmd_data.images[DADA_IPE_IMG_OUT_REF_DS_64].format != 0u &&
-         gStream.RefDs64Pa != 0ULL && DadaHfiSetIpeRefDs64Buffer(fp0, (ULONG)gStream.RefDs64Pa) != 0) ||
+        (cfg0->cmd_data.images[DADA_IPE_IMG_OUT_REF].format != 0u &&
+         (gStream.RefDs64Pa == 0ULL || gStream.RefDs64AllocBytes < stream_ref_total ||
+          DadaHfiSetIpeRefBuffers(fp0,
+                                  (ULONG)(gStream.RefDs64Pa + stream_ref_offs[0]),
+                                  (ULONG)(gStream.RefDs64Pa + stream_ref_offs[1]),
+                                  (ULONG)(gStream.RefDs64Pa + stream_ref_offs[2]), 0u,
+                                  (cfg0->cmd_data.images[DADA_IPE_IMG_OUT_REF_DS_16].format != 0u)
+                                      ? (ULONG)(gStream.RefDs64Pa + stream_ref_offs[4])
+                                      : (ULONG)(gStream.RefDs64Pa + stream_ref_offs[2]), 0u,
+                                  (cfg0->cmd_data.images[DADA_IPE_IMG_OUT_REF_DS_64].format != 0u)
+                                      ? (ULONG)(gStream.RefDs64Pa + stream_ref_offs[6])
+                                      : (ULONG)(gStream.RefDs64Pa + stream_ref_offs[2]), 0u) != 0)) ||
+        (cfg0->cmd_data.images[DADA_IPE_IMG_IN_DS_4].format != 0u &&
+         (gStream.RefDs64Pa == 0ULL || gStream.RefDs64AllocBytes < stream_ref_total ||
+          DadaHfiSetIpeInDsBuffers(fp0,
+                                   (ULONG)(gStream.RefDs64Pa + stream_ref_offs[2]), 0u,
+                                   (cfg0->cmd_data.images[DADA_IPE_IMG_IN_DS_16].format != 0u)
+                                       ? (ULONG)(gStream.RefDs64Pa + stream_ref_offs[4])
+                                       : (ULONG)(gStream.RefDs64Pa + stream_ref_offs[2]), 0u,
+                                   (cfg0->cmd_data.images[DADA_IPE_IMG_IN_DS_64].format != 0u)
+                                       ? (ULONG)(gStream.RefDs64Pa + stream_ref_offs[6])
+                                       : (ULONG)(gStream.RefDs64Pa + stream_ref_offs[2]), 0u) != 0)) ||
+        (cfg0->cmd_data.images[DADA_IPE_IMG_IN_REF].format != 0u &&
+         (gStream.RefDs64Pa == 0ULL || gStream.RefDs64AllocBytes < stream_ref_total ||
+          DadaHfiSetIpeInRefBuffers(fp0,
+                                    (ULONG)(gStream.RefDs64Pa + stream_ref_offs[0]),
+                                    (ULONG)(gStream.RefDs64Pa + stream_ref_offs[1]),
+                                    (ULONG)(gStream.RefDs64Pa + stream_ref_offs[2]), 0u,
+                                    (cfg0->cmd_data.images[DADA_IPE_IMG_IN_REF_DS_16].format != 0u)
+                                        ? (ULONG)(gStream.RefDs64Pa + stream_ref_offs[4])
+                                        : (ULONG)(gStream.RefDs64Pa + stream_ref_offs[2]), 0u,
+                                    (cfg0->cmd_data.images[DADA_IPE_IMG_IN_REF_DS_64].format != 0u)
+                                        ? (ULONG)(gStream.RefDs64Pa + stream_ref_offs[6])
+                                        : (ULONG)(gStream.RefDs64Pa + stream_ref_offs[2]), 0u) != 0)) ||
         DadaHfiSetIpeIcaGeo(fp0, in_w, in_h, cx, cy, cw, ch, out_w, out_h) != 0) {
         st = STATUS_INVALID_PARAMETER;
     } else {
@@ -4290,24 +5565,17 @@ static NTSTATUS StreamIpeRunFrame(ULONG frame_idx, ULONG in_w, ULONG in_h, ULONG
             if (NT_SUCCESS(st)) {
                 const DADA_HFI_PKT_DEV_ASYNC_ACK_HDR *fack = (const DADA_HFI_PKT_DEV_ASYNC_ACK_HDR *)msg_buf;
                 ULONG res = (got >= sizeof(*fack) + 4u) ? *(const ULONG *)(msg_buf + sizeof(*fack)) : 0u;
-                if (got < sizeof(*fack)) st = STATUS_DATA_ERROR;
-                else if (fack->error_type != 0u || res != 0u) st = STATUS_DEVICE_HARDWARE_ERROR;
-            } else if (st == STATUS_IO_TIMEOUT && core0->ActiveIpeHandle != 0u) {
-                DADA_HFI_PKT_DEV_ASYNC_DESTROY ab_cmd;
-                UCHAR ab_buf[128];
-                ULONG ab_got = 0u, ab_other = 0u;
-                NTSTATUS ab_st = STATUS_IO_TIMEOUT;
-                DadaHfiBuildDevAsyncDestroy(&ab_cmd, DADA_HFI_CMD_IPEBPS_ASYNC_CMD_DIRECT,
-                                            DADA_HFI_IPE_OPCODE_ABORT, core0->ActiveIpeHandle,
-                                            0x5354524941420000ULL | (ULONGLONG)(frame_idx & 0xFFu), 3ULL, 0x53494131ULL);
-                if (DadaHfiQueueWrite(core0->SharedVa, DADA_HFI_Q_CMD_INDEX, &ab_cmd, sizeof(ab_cmd)) == 0) {
-                    Wr32(csr0, ICP_CSR_HOST2ICPINT, 1u);
-                    ab_st = HfiWaitForPacket(core0, csr0, DADA_HFI_MSG_IPEBPS_ASYNC_CMD_ACK, 300u,
-                                             ab_buf, sizeof(ab_buf), &ab_got, &ab_other);
-                }
-                if (!NT_SUCCESS(ab_st)) {
+                if (got < sizeof(*fack)) {
                     core0->HwWedged = TRUE;
+                    st = STATUS_DATA_ERROR;
+                } else if (fack->error_type != 0u || res != 0u) {
+                    if (HfiFrameErrWedgesHw(fack->error_type, res)) {
+                        core0->HwWedged = TRUE;
+                    }
+                    st = STATUS_DEVICE_HARDWARE_ERROR;
                 }
+            } else if (st == STATUS_IO_TIMEOUT || other == 0xDEAD0010u) {
+                core0->HwWedged = TRUE;
             }
         }
     }
@@ -4329,7 +5597,10 @@ static VOID StreamDestroyIcpHandles(VOID) {
                                         0x5354524453543031ULL, 3ULL, 0x44535430ULL);
             if (DadaHfiQueueWrite(gCores[0].SharedVa, DADA_HFI_Q_CMD_INDEX, &dst_cmd, sizeof(dst_cmd)) == 0) {
                 Wr32(csr0, ICP_CSR_HOST2ICPINT, 1u);
-                (VOID)HfiWaitForPacket(&gCores[0], csr0, DADA_HFI_MSG_IPEBPS_ASYNC_CMD_ACK, 500u, msg_buf, sizeof(msg_buf), &got, &other);
+                NTSTATUS dst_st = HfiWaitForPacket(&gCores[0], csr0, DADA_HFI_MSG_IPEBPS_ASYNC_CMD_ACK, 500u, msg_buf, sizeof(msg_buf), &got, &other);
+                if (dst_st == STATUS_IO_TIMEOUT || other == 0xDEAD0010u) {
+                    gCores[0].HwWedged = TRUE;
+                }
             }
             gCores[0].ActiveIpeHandle = 0u;
             if (gHfiLocks[0] != NULL) WdfWaitLockRelease(gHfiLocks[0]);
@@ -4346,7 +5617,10 @@ static VOID StreamDestroyIcpHandles(VOID) {
                                         0x5354524453543131ULL, 3ULL, 0x44535431ULL);
             if (DadaHfiQueueWrite(gCores[1].SharedVa, DADA_HFI_Q_CMD_INDEX, &dst_cmd, sizeof(dst_cmd)) == 0) {
                 Wr32(csr1, ICP_CSR_HOST2ICPINT, 1u);
-                (VOID)HfiWaitForPacket(&gCores[1], csr1, DADA_HFI_MSG_OFE_ASYNC_CMD_ACK, 500u, msg_buf, sizeof(msg_buf), &got, &other);
+                NTSTATUS dst_st = HfiWaitForPacket(&gCores[1], csr1, DADA_HFI_MSG_OFE_ASYNC_CMD_ACK, 500u, msg_buf, sizeof(msg_buf), &got, &other);
+                if (dst_st == STATUS_IO_TIMEOUT || other == 0xDEAD0010u) {
+                    gCores[1].HwWedged = TRUE;
+                }
             }
             gCores[1].ActiveOfeHandle = 0u;
             if (gHfiLocks[1] != NULL) WdfWaitLockRelease(gHfiLocks[1]);
@@ -4467,6 +5741,108 @@ static ULONG CoreMaskFromFlags(BOOLEAN need0, BOOLEAN need1) {
     return DADA_ISP_CORE_BOTH;
 }
 
+typedef struct _STREAM_DMA_CACHE_SLOT {
+    PUCHAR              Va;
+    ULONGLONG           Pa;
+    ULONG               AllocBytes;
+    MEMORY_CACHING_TYPE Cache;
+} STREAM_DMA_CACHE_SLOT;
+
+#define STREAM_DMA_SLOT_MID_NV12   0u
+#define STREAM_DMA_SLOT_OUT_NV12   1u
+#define STREAM_DMA_SLOT_CDM        2u
+#define STREAM_DMA_SLOT_REF_DS64   3u
+#define STREAM_DMA_SLOT_RAW_SYNTH  4u
+#define STREAM_DMA_SLOT_COUNT      5u
+
+static STREAM_DMA_CACHE_SLOT gStreamDmaCache[STREAM_DMA_SLOT_COUNT] = {0};
+
+static VOID StreamDmaCacheFreeSlot(ULONG idx) {
+    if (idx >= STREAM_DMA_SLOT_COUNT) return;
+    if (gStreamDmaCache[idx].Va != NULL) {
+        if (gStreamDmaCache[idx].Cache == MmCached) {
+            StreamCacheCleanInvalidate(gStreamDmaCache[idx].Va, gStreamDmaCache[idx].AllocBytes);
+        }
+        MmFreeContiguousMemorySpecifyCache(gStreamDmaCache[idx].Va,
+                                            gStreamDmaCache[idx].AllocBytes,
+                                            gStreamDmaCache[idx].Cache);
+        RtlZeroMemory(&gStreamDmaCache[idx], sizeof(gStreamDmaCache[idx]));
+    }
+}
+
+static VOID StreamDmaCacheFreeAll(VOID) {
+    for (ULONG i = 0u; i < STREAM_DMA_SLOT_COUNT; i++) {
+        StreamDmaCacheFreeSlot(i);
+    }
+}
+
+static NTSTATUS StreamDmaCacheAcquire(ULONG idx, ULONG bytes, MEMORY_CACHING_TYPE cache,
+                                      BOOLEAN clean_cache, _Out_ PUCHAR *out_va,
+                                      _Out_ ULONGLONG *out_pa, _Out_ ULONG *out_alloc_bytes) {
+    *out_va = NULL;
+    *out_pa = 0ULL;
+    *out_alloc_bytes = 0u;
+    if (idx >= STREAM_DMA_SLOT_COUNT || bytes == 0u) return STATUS_INVALID_PARAMETER;
+
+    STREAM_DMA_CACHE_SLOT *c = &gStreamDmaCache[idx];
+    if (c->Va != NULL) {
+        if (c->AllocBytes >= bytes && c->Cache == cache) {
+            *out_va = c->Va;
+            *out_pa = c->Pa;
+            *out_alloc_bytes = c->AllocBytes;
+            RtlZeroMemory(c, sizeof(*c));
+            RtlZeroMemory(*out_va, bytes);
+            if (clean_cache && cache == MmCached) {
+                StreamCacheCleanInvalidate(*out_va, bytes);
+            }
+            return STATUS_SUCCESS;
+        }
+        StreamDmaCacheFreeSlot(idx);
+    }
+
+    PHYSICAL_ADDRESS low = {0}, high = {0}, bound = {0};
+    high.QuadPart = 0xFFFFFFFFULL;
+    PUCHAR va = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(bytes, low, high, bound, cache);
+    if (!va) {
+        StreamDmaCacheFreeAll();
+        va = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(bytes, low, high, bound, cache);
+        if (!va) return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    ULONGLONG pa = (ULONGLONG)MmGetPhysicalAddress(va).QuadPart;
+    if (pa == 0ULL || pa + bytes > 0x100000000ULL) {
+        MmFreeContiguousMemorySpecifyCache(va, bytes, cache);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    RtlZeroMemory(va, bytes);
+    if (clean_cache && cache == MmCached) {
+        StreamCacheCleanInvalidate(va, bytes);
+    }
+    *out_va = va;
+    *out_pa = pa;
+    *out_alloc_bytes = bytes;
+    return STATUS_SUCCESS;
+}
+
+static VOID StreamDmaCacheRelease(ULONG idx, _Inout_ PUCHAR *va_io, ULONGLONG pa,
+                                  ULONG alloc_bytes, MEMORY_CACHING_TYPE cache) {
+    if (!va_io || *va_io == NULL) return;
+    PUCHAR va = *va_io;
+    *va_io = NULL;
+    if (idx < STREAM_DMA_SLOT_COUNT && alloc_bytes > 0u &&
+        alloc_bytes <= (32u * 1024u * 1024u) &&
+        gStreamDmaCache[idx].Va == NULL) {
+        gStreamDmaCache[idx].Va = va;
+        gStreamDmaCache[idx].Pa = pa;
+        gStreamDmaCache[idx].AllocBytes = alloc_bytes;
+        gStreamDmaCache[idx].Cache = cache;
+        return;
+    }
+    if (cache == MmCached) {
+        StreamCacheCleanInvalidate(va, alloc_bytes);
+    }
+    MmFreeContiguousMemorySpecifyCache(va, alloc_bytes, cache);
+}
+
 static VOID StreamTeardownHardwareLocked(VOID) {
     if (!gStream.Active) return;
 
@@ -4500,23 +5876,22 @@ static VOID StreamTeardownHardwareLocked(VOID) {
         gStream.BusAcquiredByStream = FALSE;
     }
 
-    if (gStream.RawSynthVa) {
-        MmFreeContiguousMemorySpecifyCache(gStream.RawSynthVa, gStream.RawAllocBytes, MmNonCached);
-    }
-    if (gStream.MidNv12Va) {
-        MmFreeContiguousMemorySpecifyCache(gStream.MidNv12Va, gStream.Nv12AllocBytes, gStream.MidNv12Caching);
-    }
-    if (gStream.OutNv12Va) {
-        const ULONG free_bytes = gStream.OutAllocBytes
-                                     ? gStream.OutAllocBytes
-                                     : (((gStream.Flags & DADA_ISP_STREAM_FLAG_RAW_ONLY) != 0u) ? gStream.RawAllocBytes : gStream.Nv12AllocBytes);
-        MmFreeContiguousMemorySpecifyCache(gStream.OutNv12Va, free_bytes, gStream.OutNv12Caching);
-    }
-    if (gStream.CdmVa) {
-        MmFreeContiguousMemorySpecifyCache(gStream.CdmVa, DADA_ISP_CDM_BUF_BYTES, MmNonCached);
-    }
-    if (gStream.RefDs64Va) {
-        MmFreeContiguousMemorySpecifyCache(gStream.RefDs64Va, gStream.RefDs64AllocBytes, MmNonCached);
+    if (!gCores[0].HwWedged && !gCores[1].HwWedged) {
+        StreamDmaCacheRelease(STREAM_DMA_SLOT_RAW_SYNTH, &gStream.RawSynthVa, gStream.RawSynthPa,
+                              gStream.RawAllocBytes, MmCached);
+        StreamDmaCacheRelease(STREAM_DMA_SLOT_MID_NV12, &gStream.MidNv12Va, gStream.MidNv12Pa,
+                              gStream.Nv12AllocBytes, gStream.MidNv12Caching);
+        {
+            const ULONG free_bytes = gStream.OutAllocBytes
+                                         ? gStream.OutAllocBytes
+                                         : (((gStream.Flags & DADA_ISP_STREAM_FLAG_RAW_ONLY) != 0u) ? gStream.RawAllocBytes : gStream.Nv12AllocBytes);
+            StreamDmaCacheRelease(STREAM_DMA_SLOT_OUT_NV12, &gStream.OutNv12Va, gStream.OutNv12Pa,
+                                  free_bytes, gStream.OutNv12Caching);
+        }
+        StreamDmaCacheRelease(STREAM_DMA_SLOT_CDM, &gStream.CdmVa, gStream.CdmPa,
+                              DADA_ISP_CDM_BUF_BYTES, MmNonCached);
+        StreamDmaCacheRelease(STREAM_DMA_SLOT_REF_DS64, &gStream.RefDs64Va, gStream.RefDs64Pa,
+                              gStream.RefDs64AllocBytes, MmCached);
     }
 
     RtlZeroMemory(&gStream, sizeof(gStream));
@@ -4622,7 +5997,8 @@ NTSTATUS DadaIspStreamOpen(_In_opt_ WDFFILEOBJECT file_obj,
                       : ((in_req.SlotCount >= 1u && in_req.SlotCount <= DADA_SENSOR_RING_MAX_SLOTS)
                              ? in_req.SlotCount : 3u);
     const ULONG timeout_ms = (in_req.TimeoutMs >= 100u && in_req.TimeoutMs <= 10000u)
-                                 ? in_req.TimeoutMs : 2000u;
+                                 ? in_req.TimeoutMs
+                                 : ((still_mode || in_req.Width > 4096u || in_req.Height > 4096u) ? 4000u : 2000u);
 
     gStream.Active = TRUE;
     gStream.Handle = gNextStreamHandle++;
@@ -4639,6 +6015,7 @@ NTSTATUS DadaIspStreamOpen(_In_opt_ WDFFILEOBJECT file_obj,
     gStream.Enable3a = enable_3a;
     gStream.FlashSync = flash_sync;
     gStream.FlashTriggered = FALSE;
+    gStream.IpeRefFlags = DADA_STREAM_IPE_REF_FLAGS;
 
     NTSTATUS status = STATUS_SUCCESS;
     DADA_SENSOR_MODE_INFO mode_info;
@@ -4656,10 +6033,9 @@ NTSTATUS DadaIspStreamOpen(_In_opt_ WDFFILEOBJECT file_obj,
                 if (need_boot0 || need_boot1) {
                     DADA_ISP_BOOT_REPLY boot_rep;
                     status = BootIcpInternal(CoreMaskFromFlags(need_boot0, need_boot1), &boot_rep);
-                    if (NT_SUCCESS(status)) {
-                        if (need_boot0 && gCores[0].Booted) gStream.BootedIcp0ByStream = TRUE;
-                        if (need_boot1 && gCores[1].Booted) gStream.BootedIcp1ByStream = TRUE;
-                    }
+                    /* Track every core that actually booted so partial failure shuts it down cleanly */
+                    if (need_boot0 && gCores[0].Booted) gStream.BootedIcp0ByStream = TRUE;
+                    if (need_boot1 && gCores[1].Booted) gStream.BootedIcp1ByStream = TRUE;
                 }
             }
         }
@@ -4689,6 +6065,9 @@ NTSTATUS DadaIspStreamOpen(_In_opt_ WDFFILEOBJECT file_obj,
     /* Step 2: Start live sensor ring stream & query active mode geometry */
     reply->Step = 2u;
     if (!synthetic) {
+        if (still_mode || in_req.Width > 4096u || in_req.Height > 4096u) {
+            StreamDmaCacheFreeAll();
+        }
         DADA_SENSOR_STREAM_CFG scfg;
         RtlZeroMemory(&scfg, sizeof(scfg));
         scfg.SlotCount = slots;
@@ -4740,12 +6119,15 @@ NTSTATUS DadaIspStreamOpen(_In_opt_ WDFFILEOBJECT file_obj,
 
     const ULONG raw_bytes = (ULONG)raw_bytes64;
     const ULONG out_fbytes = (ULONG)out_fbytes64;
-    const ULONG raw_alloc = (ULONG)((raw_bytes64 + 0xFFFULL) & ~0xFFFULL);
-    const ULONG nv12_alloc = (ULONG)((native_nv12_64 + 0xFFFULL) & ~0xFFFULL);
+    const ULONG raw_alloc = (ULONG)((raw_bytes64 + 0x1000ULL + 0xFFFULL) & ~0xFFFULL);
+    const ULONG nv12_alloc = (ULONG)((native_nv12_64 + 0x1000ULL + 0xFFFULL) & ~0xFFFULL);
 
     if (native_w > 4096u || native_h > 4096u) {
         slots = 1u;
         gStream.ActiveSlotCount = 1u;
+        if (in_req.TimeoutMs == 0u && gStream.TimeoutMs < 4000u) {
+            gStream.TimeoutMs = 4000u;
+        }
     }
 
     gStream.NativeWidth = native_w;
@@ -4757,75 +6139,53 @@ NTSTATUS DadaIspStreamOpen(_In_opt_ WDFFILEOBJECT file_obj,
     gStream.OutputStride = out_stride;
     gStream.OutputFrameBytes = out_fbytes;
     gStream.BayerOrder = mode_info.bayer_order;
+    gStream.IsFallback = (mode_info.is_fallback != 0u) || synthetic ||
+                         (in_req.Width > 4096u && native_w <= 4096u) ||
+                         (in_req.Height > 4096u && native_h <= 4096u);
     gStream.RawAllocBytes = raw_alloc;
     gStream.Nv12AllocBytes = nv12_alloc;
 
-    /* Step 3: Allocate <4 GiB contiguous DMA pool sized from active mode_info */
+    /* Step 3: Allocate <4 GiB contiguous MmCached DMA pool matching SMMU CB0 WB-WA Outer-Shareable (high-water cached across streams) */
     reply->Step = 3u;
-    PHYSICAL_ADDRESS low = {0}, high = {0}, bound = {0};
-    high.QuadPart = 0xFFFFFFFFULL;
     if (!raw_only) {
-        MEMORY_CACHING_TYPE nv12_cache = (use_ofe && use_ipe) ? MmNonCached : MmCached;
+        const MEMORY_CACHING_TYPE nv12_cache = MmCached;
         gStream.MidNv12Caching = nv12_cache;
-        gStream.MidNv12Va = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(nv12_alloc, low, high, bound, nv12_cache);
-        if (!gStream.MidNv12Va) { status = STATUS_INSUFFICIENT_RESOURCES; goto fail; }
-        gStream.MidNv12Pa = (ULONGLONG)MmGetPhysicalAddress(gStream.MidNv12Va).QuadPart;
-        if ((use_ofe || use_ipe) && (gStream.MidNv12Pa == 0ULL || gStream.MidNv12Pa + nv12_alloc > 0x100000000ULL)) {
-            status = STATUS_INSUFFICIENT_RESOURCES;
-            goto fail;
-        }
-        RtlZeroMemory(gStream.MidNv12Va, nv12_alloc);
-        if (nv12_cache == MmCached && (use_ofe || use_ipe)) {
-            StreamCacheCleanInvalidate(gStream.MidNv12Va, nv12_alloc);
-        }
+        status = StreamDmaCacheAcquire(STREAM_DMA_SLOT_MID_NV12, nv12_alloc, nv12_cache,
+                                       (use_ofe || use_ipe) ? TRUE : FALSE,
+                                       &gStream.MidNv12Va, &gStream.MidNv12Pa, &gStream.Nv12AllocBytes);
+        if (!NT_SUCCESS(status)) goto fail;
     }
     if (use_ipe || (synthetic && raw_only)) {
-        const ULONG out_alloc = raw_only ? raw_alloc : (ULONG)((out_nv12_64 + 0xFFFULL) & ~0xFFFULL);
+        const ULONG out_alloc = raw_only ? raw_alloc : (ULONG)((out_nv12_64 + 0x1000ULL + 0xFFFULL) & ~0xFFFULL);
         const MEMORY_CACHING_TYPE out_cache = raw_only ? MmNonCached : MmCached;
-        gStream.OutAllocBytes = out_alloc;
         gStream.OutNv12Caching = out_cache;
-        gStream.OutNv12Va = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(out_alloc, low, high, bound, out_cache);
-        if (!gStream.OutNv12Va) { status = STATUS_INSUFFICIENT_RESOURCES; goto fail; }
-        gStream.OutNv12Pa = (ULONGLONG)MmGetPhysicalAddress(gStream.OutNv12Va).QuadPart;
-        if (gStream.OutNv12Pa == 0ULL || gStream.OutNv12Pa + out_alloc > 0x100000000ULL) {
-            status = STATUS_INSUFFICIENT_RESOURCES;
-            goto fail;
-        }
-        RtlZeroMemory(gStream.OutNv12Va, out_alloc);
-        if (out_cache == MmCached) {
-            StreamCacheCleanInvalidate(gStream.OutNv12Va, out_alloc);
-        }
+        status = StreamDmaCacheAcquire(STREAM_DMA_SLOT_OUT_NV12, out_alloc, out_cache, TRUE,
+                                       &gStream.OutNv12Va, &gStream.OutNv12Pa, &gStream.OutAllocBytes);
+        if (!NT_SUCCESS(status)) goto fail;
     }
     if (use_ofe || use_ipe) {
-        gStream.CdmVa = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(DADA_ISP_CDM_BUF_BYTES, low, high, bound, MmNonCached);
-        if (!gStream.CdmVa) { status = STATUS_INSUFFICIENT_RESOURCES; goto fail; }
-        gStream.CdmPa = (ULONGLONG)MmGetPhysicalAddress(gStream.CdmVa).QuadPart;
-        if (gStream.CdmPa == 0ULL || gStream.CdmPa + DADA_ISP_CDM_BUF_BYTES > 0x100000000ULL) {
-            status = STATUS_INSUFFICIENT_RESOURCES;
-            goto fail;
-        }
-        RtlZeroMemory(gStream.CdmVa, DADA_ISP_CDM_BUF_BYTES);
+        ULONG cdm_alloc = 0u;
+        status = StreamDmaCacheAcquire(STREAM_DMA_SLOT_CDM, DADA_ISP_CDM_BUF_BYTES, MmNonCached, FALSE,
+                                       &gStream.CdmVa, &gStream.CdmPa, &cdm_alloc);
+        if (!NT_SUCCESS(status)) goto fail;
     }
     if (use_ipe) {
-        gStream.RefDs64AllocBytes = 0x20000u; /* 128 KiB (<4 GiB) for mandatory IPE_OUTPUT_REF_DS_64 */
-        gStream.RefDs64Va = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(gStream.RefDs64AllocBytes, low, high, bound, MmNonCached);
-        if (!gStream.RefDs64Va) { status = STATUS_INSUFFICIENT_RESOURCES; goto fail; }
-        gStream.RefDs64Pa = (ULONGLONG)MmGetPhysicalAddress(gStream.RefDs64Va).QuadPart;
-        if (gStream.RefDs64Pa == 0ULL || gStream.RefDs64Pa + gStream.RefDs64AllocBytes > 0x100000000ULL) {
-            status = STATUS_INSUFFICIENT_RESOURCES;
-            goto fail;
+        const ULONG ref_mask = IpeOutRefMaskForFlags(gStream.IpeRefFlags) | IpeInRefMaskForFlags(gStream.IpeRefFlags);
+        if (ref_mask != 0u) {
+            ULONG ref_offs[8] = {0};
+            ULONG ref_needed = 0u;
+            ComputeIpeRefScratchLayout(native_w, native_h, DADA_STREAM_IPE_REF_DS_FMT, ref_mask, ref_offs, &ref_needed);
+            if (ref_needed > 0u) {
+                status = StreamDmaCacheAcquire(STREAM_DMA_SLOT_REF_DS64, ref_needed, MmCached, TRUE,
+                                               &gStream.RefDs64Va, &gStream.RefDs64Pa, &gStream.RefDs64AllocBytes);
+                if (!NT_SUCCESS(status)) goto fail;
+            }
         }
-        RtlZeroMemory(gStream.RefDs64Va, gStream.RefDs64AllocBytes);
     }
     if (synthetic && use_ofe) {
-        gStream.RawSynthVa = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(raw_alloc, low, high, bound, MmNonCached);
-        if (!gStream.RawSynthVa) { status = STATUS_INSUFFICIENT_RESOURCES; goto fail; }
-        gStream.RawSynthPa = (ULONGLONG)MmGetPhysicalAddress(gStream.RawSynthVa).QuadPart;
-        if (gStream.RawSynthPa == 0ULL || gStream.RawSynthPa + raw_alloc > 0x100000000ULL) {
-            status = STATUS_INSUFFICIENT_RESOURCES;
-            goto fail;
-        }
-        RtlZeroMemory(gStream.RawSynthVa, raw_alloc);
+        status = StreamDmaCacheAcquire(STREAM_DMA_SLOT_RAW_SYNTH, raw_alloc, MmCached, TRUE,
+                                       &gStream.RawSynthVa, &gStream.RawSynthPa, &gStream.RawAllocBytes);
+        if (!NT_SUCCESS(status)) goto fail;
     }
 
     /* Step 4: Initialize 3A control context (FPS-aware & AWB closed-loop mode) BEFORE IPE0 IQ setup */
@@ -4835,7 +6195,7 @@ NTSTATUS DadaIspStreamOpen(_In_opt_ WDFFILEOBJECT file_obj,
     if (g3aLock != NULL) WdfWaitLockAcquire(g3aLock, NULL);
     (VOID)Dada3aInit(&gStream.Ctx3a, in_req.LensId, NULL, NULL);
     (VOID)Dada3aConfigureFps(&gStream.Ctx3a, in_req.Fps);
-    (VOID)Dada3aSetClosedLoopAwb(&gStream.Ctx3a, (!use_ofe && !synthetic) ? 1u : 0u);
+    (VOID)Dada3aSetClosedLoopAwb(&gStream.Ctx3a, (!raw_only && !gray_l8 && enable_3a && (use_ipe || !use_ofe)) ? 1u : 0u);
     if (!still_mode) {
         gLast3aLumaQ8[in_req.LensId] = 0u;
         gLast3aSharpness[in_req.LensId] = 0ULL;
@@ -4850,10 +6210,10 @@ NTSTATUS DadaIspStreamOpen(_In_opt_ WDFFILEOBJECT file_obj,
     /* Step 5: Configure OFE/IPE0 from mode_info + initial 3A IQ and initialize VCM/OIS */
     reply->Step = 5u;
     if (use_ofe) {
-        status = StreamOfeOpenAndConfig(native_w, native_h, mode_info.bayer_order, timeout_ms);
+        status = StreamOfeOpenAndConfig(native_w, native_h, mode_info.bayer_order, gStream.TimeoutMs);
     }
     if (NT_SUCCESS(status) && use_ipe) {
-        status = StreamIpeOpenAndConfig(native_w, native_h, out_w, out_h, &init_hfi_iq, timeout_ms);
+        status = StreamIpeOpenAndConfig(native_w, native_h, out_w, out_h, gStream.IpeRefFlags, &init_hfi_iq, gStream.TimeoutMs);
     }
     if (!NT_SUCCESS(status)) {
         if (synthetic) {
@@ -4924,6 +6284,77 @@ fail:
     return status;
 }
 
+static __forceinline LONG ClampU8(LONG v) {
+    if (v < 0) return 0;
+    if (v > 255) return 255;
+    return v;
+}
+
+static BOOLEAN AwbGainsAreNearNeutral(ULONG gain_r_q8, ULONG gain_g_q8, ULONG gain_b_q8) {
+    const LONG dr = (LONG)(gain_r_q8 ? gain_r_q8 : 256u) - 256;
+    const LONG dg = (LONG)(gain_g_q8 ? gain_g_q8 : 256u) - 256;
+    const LONG db = (LONG)(gain_b_q8 ? gain_b_q8 : 256u) - 256;
+    /* Skip full-frame CPU chroma sweep when all channels are within ~2% (+/-5 Q8) of unity */
+    return (dr >= -5 && dr <= 5 && dg >= -5 && dg <= 5 && db >= -5 && db <= 5) ? TRUE : FALSE;
+}
+
+/* Pure-integer, precomputed-matrix NV12 chroma WB pass for 4K60/8K30 throughput (no FP/NEON in kernel mode).
+ * Halves Y-plane memory traffic by sampling only even Y rows and replaces per-pixel YUV->RGB->WB->YUV with
+ * 6 frame-invariant Q16 BT.601 coefficients + smooth highlight roll-off above y_cap. */
+static BOOLEAN FastApplyNv12ChromaAwb(_Inout_updates_bytes_(stride * height + stride * (height / 2u)) PUCHAR nv12_va,
+                                      ULONG width, ULONG height, ULONG stride,
+                                      ULONG gain_r_q8, ULONG gain_g_q8, ULONG gain_b_q8) {
+    if (!nv12_va || width < 2u || height < 2u || stride < width || (width & 1u) != 0u || (height & 1u) != 0u) {
+        return FALSE;
+    }
+    if (AwbGainsAreNearNeutral(gain_r_q8, gain_g_q8, gain_b_q8)) {
+        return FALSE;
+    }
+
+    LONG gr = (LONG)(gain_r_q8 ? gain_r_q8 : 256u);
+    LONG gg = (LONG)(gain_g_q8 ? gain_g_q8 : 256u);
+    LONG gb = (LONG)(gain_b_q8 ? gain_b_q8 : 256u);
+    if (gr < 64) gr = 64; else if (gr > 1024) gr = 1024;
+    if (gg < 64) gg = 64; else if (gg > 1024) gg = 1024;
+    if (gb < 64) gb = 64; else if (gb > 1024) gb = 1024;
+
+    const LONG cu_y = -43 * gr - 85 * gg + 128 * gb;
+    const LONG cu_u = (85 * 88 * gg + 128 * 454 * gb) >> 8;
+    const LONG cu_v = (-43 * 359 * gr + 85 * 183 * gg) >> 8;
+    const LONG cv_y = 128 * gr - 107 * gg - 21 * gb;
+    const LONG cv_u = (107 * 88 * gg - 21 * 454 * gb) >> 8;
+    const LONG cv_v = (128 * 359 * gr + 107 * 183 * gg) >> 8;
+
+    LONG max_g = gr;
+    if (gg > max_g) max_g = gg;
+    if (gb > max_g) max_g = gb;
+    const LONG y_cap = (max_g > 256) ? ((255 * 256) / max_g) : 255;
+    const LONG y_roll_q12 = (y_cap < 255) ? (4096 / (255 - y_cap)) : 0;
+
+    const UCHAR *y_plane = nv12_va;
+    UCHAR *uv_plane = nv12_va + (SIZE_T)stride * (SIZE_T)height;
+    const ULONG uv_h = height >> 1;
+
+    for (ULONG cy = 0u; cy < uv_h; cy++) {
+        const UCHAR *y0 = y_plane + (SIZE_T)(cy * 2u) * (SIZE_T)stride;
+        UCHAR *uv = uv_plane + (SIZE_T)cy * (SIZE_T)stride;
+        for (ULONG x = 0u; x < width; x += 2u) {
+            const LONG yy = (LONG)y0[x];
+            if (yy < 8) {
+                continue;
+            }
+            const LONG ye = (yy > y_cap) ? (((yy * (255 - yy)) * y_roll_q12) >> 12) : yy;
+            const LONG d = (LONG)uv[x] - 128;
+            const LONG e = (LONG)uv[x + 1u] - 128;
+            const LONG u2 = ((cu_y * ye + cu_u * d + cu_v * e + 32768) >> 16) + 128;
+            const LONG v2 = ((cv_y * ye + cv_u * d + cv_v * e + 32768) >> 16) + 128;
+            uv[x]      = (UCHAR)ClampU8(u2);
+            uv[x + 1u] = (UCHAR)ClampU8(v2);
+        }
+    }
+    return TRUE;
+}
+
 NTSTATUS DadaIspStreamFrame(_In_ const DADA_ISP_STREAM_FRAME_REQ *req,
                             _Out_writes_bytes_(out_bytes) PVOID out_buf,
                             _In_ ULONG out_bytes,
@@ -4969,6 +6400,7 @@ NTSTATUS DadaIspStreamFrame(_In_ const DADA_ISP_STREAM_FRAME_REQ *req,
     const BOOLEAN enable_3a = gStream.Enable3a;
     const BOOLEAN flash_sync = gStream.FlashSync;
     const BOOLEAN flash_trigger = (flash_sync && (!gStream.FlashTriggered || (in_req.Flags & DADA_ISP_STREAM_FLAG_FLASH_SYNC) != 0u));
+    const BOOLEAN is_fallback = gStream.IsFallback;
     const ULONG ois_mode = gStream.OisMode;
     DADA_SENSOR_STREAM *sensor_stream = gStream.SensorStream;
     PUCHAR raw_synth_va = gStream.RawSynthVa;
@@ -5035,6 +6467,7 @@ NTSTATUS DadaIspStreamFrame(_In_ const DADA_ISP_STREAM_FRAME_REQ *req,
         raw_src_va = out_nv12_va;
     } else if (use_ofe) {
         GenerateSyntheticPattern(frame_idx, &a3_snap, TRUE, raw_synth_va, native_w, native_h, native_stride);
+        StreamCacheCleanInvalidate(raw_synth_va, gStream.RawAllocBytes);
     } else {
         GenerateSyntheticPattern(frame_idx, &a3_snap, FALSE, mid_nv12_va, native_w, native_h, native_w);
     }
@@ -5047,6 +6480,7 @@ NTSTATUS DadaIspStreamFrame(_In_ const DADA_ISP_STREAM_FRAME_REQ *req,
     ULONG final_stride = native_w;
     BOOLEAN ofe_ran = FALSE;
     BOOLEAN ipe_ran = FALSE;
+    BOOLEAN awb_applied = FALSE;
     if (!raw_only) {
         if (!synthetic && (!use_ofe || !use_ipe)) {
             status = STATUS_INVALID_DEVICE_STATE;
@@ -5054,6 +6488,9 @@ NTSTATUS DadaIspStreamFrame(_In_ const DADA_ISP_STREAM_FRAME_REQ *req,
             goto done;
         }
         if (use_ofe) {
+            if (mid_cache == MmCached) {
+                StreamCacheCleanInvalidate(mid_nv12_va, nv12_alloc);
+            }
             status = StreamOfeRunFrame(frame_idx, native_w, native_h, raw_src_pa, mid_nv12_pa, cdm_pa, timeout_ms);
             if (!NT_SUCCESS(status)) {
                 InterlockedIncrement((volatile LONG *)&gStream.DroppedFrames);
@@ -5065,6 +6502,9 @@ NTSTATUS DadaIspStreamFrame(_In_ const DADA_ISP_STREAM_FRAME_REQ *req,
         }
         final_va = mid_nv12_va;
         if (use_ipe) {
+            if (out_cache == MmCached) {
+                StreamCacheCleanInvalidate(out_nv12_va, out_alloc);
+            }
             status = StreamIpeRunFrame(frame_idx, native_w, native_h, out_w, out_h,
                                        mid_nv12_pa, out_nv12_pa, cdm_pa, &hfi_iq, timeout_ms);
             if (!NT_SUCCESS(status)) {
@@ -5081,6 +6521,12 @@ NTSTATUS DadaIspStreamFrame(_In_ const DADA_ISP_STREAM_FRAME_REQ *req,
             }
         } else if (use_ofe && mid_cache == MmCached) {
             StreamCacheCleanInvalidate(final_va, nv12_alloc);
+        }
+        if (!gray_l8 && enable_3a && (ipe_ran || ofe_ran)) {
+            if (FastApplyNv12ChromaAwb(final_va, final_w, final_h, final_stride,
+                                       hfi_iq.gain_r_q8, hfi_iq.gain_g_q8, hfi_iq.gain_b_q8)) {
+                awb_applied = TRUE;
+            }
         }
         KeMemoryBarrier();
 
@@ -5149,6 +6595,8 @@ NTSTATUS DadaIspStreamFrame(_In_ const DADA_ISP_STREAM_FRAME_REQ *req,
         if (ipe_ran) hw_flags |= DADA_ISP_FRAME_HW_IPE_EXECUTED;
         if (flash_synced) hw_flags |= DADA_ISP_FRAME_HW_FLASH_SYNCED;
         if (ois_mode != 0u) hw_flags |= DADA_ISP_FRAME_HW_OIS_ACTIVE;
+        if (is_fallback) hw_flags |= DADA_ISP_FRAME_HW_BLOB_FALLBACK;
+        if (awb_applied) hw_flags |= DADA_ISP_FRAME_HW_AWB_APPLIED;
         reply->Reserved = hw_flags | ((hw_exec & 0xFFFFu) << 16);
     }
     if (flash_synced) {
@@ -5236,7 +6684,7 @@ VOID DadaIspPowerDown(VOID) {
         (VOID)ShutdownIcpInternal(DADA_ISP_CORE_BOTH, &dummy);
     }
     for (ULONG i = 0; i < 2u; i++) {
-        if (gCores[i].SharedVa) {
+        if (gCores[i].SharedVa && !gCores[i].Booted && !gCores[i].HwWedged) {
             MmFreeContiguousMemorySpecifyCache(gCores[i].SharedVa, DADA_HFI_SHARED_TOTAL_BYTES, MmNonCached);
             gCores[i].SharedVa = NULL;
             gCores[i].SharedPa.QuadPart = 0;
@@ -5246,6 +6694,22 @@ VOID DadaIspPowerDown(VOID) {
 
 VOID DadaIspCleanupAll(VOID) {
     DadaIspPowerDown();
+    if (gStreamLock != NULL) WdfWaitLockAcquire(gStreamLock, NULL);
+    StreamDmaCacheFreeAll();
+    if (gStreamLock != NULL) WdfWaitLockRelease(gStreamLock);
+    if (gIcpBus.SmmuSinkAllocVa != NULL &&
+        !gCores[0].Booted && !gCores[1].Booted &&
+        !gCores[0].HwWedged && !gCores[1].HwWedged) {
+        StreamCacheCleanInvalidate(gIcpBus.SmmuSinkAllocVa, gIcpBus.SmmuSinkAllocBytes);
+        MmFreeContiguousMemorySpecifyCache(gIcpBus.SmmuSinkAllocVa, gIcpBus.SmmuSinkAllocBytes, MmCached);
+        gIcpBus.SmmuSinkAllocVa = NULL;
+        gIcpBus.SmmuSinkAllocBytes = 0u;
+        gIcpBus.SmmuSinkLoVa = NULL;
+        gIcpBus.SmmuSinkLoPa = 0ULL;
+        gIcpBus.SmmuSinkHiVa = NULL;
+        gIcpBus.SmmuSinkHiPa = 0ULL;
+        gIcpBus.SmmuSinkholeActive = FALSE;
+    }
     DadaHwDevicesCleanup();
     DadaSensorBusCleanup();
 }

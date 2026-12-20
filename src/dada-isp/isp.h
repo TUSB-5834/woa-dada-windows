@@ -39,6 +39,9 @@
 #define DADA_TFE0_SIZE                0x00010000u
 #define DADA_MNOC_PHYS                0x01780000ULL
 #define DADA_MNOC_SIZE                0x0005B800u
+#define DADA_CAM_SF_TBU_PHYS          0x017D1000ULL
+#define DADA_CAM_HF_TBU_PHYS          0x017D2000ULL
+#define DADA_TBU_SIZE                 0x00001000u
 #define DADA_CAM_CRM_PHYS             0x0ADCB000ULL
 #define DADA_CAM_CRM_SIZE             0x00005000u
 #define DADA_TLMM_PHYS                0x0F100000ULL

@@ -33,6 +33,7 @@
 
 NTSTATUS DadaIspTopPowerAcquire(VOID);
 VOID     DadaIspTopPowerRelease(VOID);
+BOOLEAN  DadaSensorBusIsLensActive(_In_ ULONG lens_id);
 
 /* ---- CCI register & IRQ definitions (verified against i2c-qcom-cci.c & icp_pas.c) ---- */
 #define CCI_HW_VERSION_OFF            0x0000u
@@ -152,6 +153,20 @@ static WDFWAITLOCK        gBusLocks[2] = { NULL, NULL }; /* 0: CCI0 (Wide), 1: C
 static DADA_VCM_STATUS    gVcmStatus[DADA_LENS_COUNT];
 static DADA_OIS_STATUS    gOisStatus[DADA_LENS_COUNT];
 static DADA_FLASH_RUNTIME gFlash = { 0 };
+static BOOLEAN            gTeleOisStandaloneOwned = FALSE;
+static volatile LONG      gTeleOisPowerCycled = 0;
+
+VOID DadaOisNotifyTelePowerCycle(VOID) {
+    InterlockedExchange(&gTeleOisPowerCycled, 1);
+}
+
+static VOID OisSyncPowerCycleFlagLocked(VOID) {
+    if (InterlockedExchange(&gTeleOisPowerCycled, 0) != 0) {
+        gTeleOisStandaloneOwned = FALSE;
+        gOisStatus[DADA_LENS_TELE3X].FwLoaded = 0u;
+        gOisStatus[DADA_LENS_TELE3X].Mode = DADA_OIS_MODE_OFF;
+    }
+}
 
 /* ---- Low-level MMIO & Wait Helpers ---- */
 static __forceinline ULONG Rd32(PUCHAR base, ULONG off) {
@@ -418,6 +433,118 @@ static NTSTATUS VcmRpmhEnableRail(PUCHAR db, PUCHAR rsc, const CHAR *name, ULONG
     return done ? rel : STATUS_IO_TIMEOUT;
 }
 
+static VOID VcmRpmhDisableRail(PUCHAR db, PUCHAR rsc, const CHAR *name) {
+    if (!db || !rsc || !name) return;
+    ULONG addr = VcmCmdDbLookup(db, name);
+    if (!addr) return;
+
+    ULONG major = (Rd32(rsc, 0u) >> 16) & 0xFFu;
+    ULONG wait_off = (major == 3u) ? 0x20u : 0x10u;
+    ULONG ctrl_off = wait_off + 4u;
+    ULONG state_off = wait_off + 8u;
+    ULONG en_off = wait_off + 12u;
+    ULONG msg_off = (major == 3u) ? 0x34u : 0x30u;
+    ULONG stride = (major == 3u) ? 24u : 20u;
+
+    PLATFORM_LOCK_GUARD guard = {0};
+    if (!NT_SUCCESS(PlatformLockAcquire(&guard, FALSE))) return;
+
+    ULONG slot = MAXULONG;
+    for (ULONG i = 0; i < 3u; i++) {
+        ULONG b = 0x0D00u + i * 0x02A0u;
+        if (!Rd32(rsc, b + ctrl_off) && !Rd32(rsc, b + en_off) && !Rd32(rsc, b + wait_off) &&
+            (Rd32(rsc, b + state_off) & 1u) && !(Rd32(rsc, 0x0D04u) & (1u << i))) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == MAXULONG) {
+        (VOID)PlatformLockRelease(&guard);
+        return;
+    }
+
+    ULONG base = 0x0D00u + slot * 0x02A0u;
+    ULONG saved_irq = Rd32(rsc, 0x0D00u);
+    Wr32(rsc, 0x0D00u, saved_irq & ~(1u << slot));
+
+    const ULONG addrs[3] = { addr + 0u, addr + 8u, addr + 4u };
+    ULONG orig[3] = { 0u, 0u, 0u };
+    for (ULONG i = 0; i < 3u; i++) {
+        ULONG off = base + msg_off + i * stride;
+        Wr32(rsc, off, 0x00000108u); /* READ_ACK */
+        Wr32(rsc, off + 4u, addrs[i]);
+        Wr32(rsc, off + 8u, 0u);
+    }
+    Wr32(rsc, base + wait_off, 0x7u);
+    Wr32(rsc, base + en_off, 0x7u);
+    Wr32(rsc, base + ctrl_off, 0x00010000u);
+    Wr32(rsc, base + ctrl_off, 0x01010000u);
+
+    BOOLEAN rd_done = FALSE;
+    const ULONGLONG rd_deadline = KeQueryInterruptTime() + 1000000ULL;
+    while (KeQueryInterruptTime() < rd_deadline) {
+        rd_done = TRUE;
+        for (ULONG i = 0; i < 3u; i++) {
+            if ((Rd32(rsc, base + msg_off + 12u + i * stride) & 0x00010100u) != 0x00010100u) {
+                rd_done = FALSE;
+                break;
+            }
+        }
+        if (rd_done && Rd32(rsc, base + state_off) != 0u) break;
+        rd_done = FALSE;
+        SleepUs(100u);
+    }
+    if (rd_done) {
+        for (ULONG i = 0; i < 3u; i++) {
+            orig[i] = Rd32(rsc, base + msg_off + 16u + i * stride);
+        }
+    }
+
+    Wr32(rsc, base + ctrl_off, 0x00010000u);
+    Wr32(rsc, base + ctrl_off, 0u);
+    Wr32(rsc, base + en_off, 0u);
+    Wr32(rsc, base + wait_off, 0u);
+    Wr32(rsc, 0x0D08u, 1u << slot);
+    (VOID)PollReg(rsc, 0x0D04u, 1u << slot, 0u, 10000u);
+
+    if (rd_done && (orig[2] & 1u) != 0u) {
+        /* Preserve voltage & mode; clear only enable bit cleanly */
+        const ULONG off_vals[3] = { orig[0], orig[1], 0u };
+        for (ULONG i = 0; i < 3u; i++) {
+            ULONG off = base + msg_off + i * stride;
+            Wr32(rsc, off, 0x00010108u); /* WRITE_ACK */
+            Wr32(rsc, off + 4u, addrs[i]);
+            Wr32(rsc, off + 8u, off_vals[i]);
+        }
+        Wr32(rsc, base + wait_off, 0x7u);
+        Wr32(rsc, base + en_off, 0x7u);
+        Wr32(rsc, base + ctrl_off, 0x00010000u);
+        Wr32(rsc, base + ctrl_off, 0x01010000u);
+
+        const ULONGLONG wr_deadline = KeQueryInterruptTime() + 1000000ULL;
+        while (KeQueryInterruptTime() < wr_deadline) {
+            BOOLEAN wr_done = TRUE;
+            for (ULONG i = 0; i < 3u; i++) {
+                if ((Rd32(rsc, base + msg_off + 12u + i * stride) & 0x00010100u) != 0x00010100u) {
+                    wr_done = FALSE;
+                    break;
+                }
+            }
+            if (wr_done && Rd32(rsc, base + state_off) != 0u) break;
+            SleepUs(100u);
+        }
+        Wr32(rsc, base + ctrl_off, 0x00010000u);
+        Wr32(rsc, base + ctrl_off, 0u);
+        Wr32(rsc, base + en_off, 0u);
+        Wr32(rsc, base + wait_off, 0u);
+        Wr32(rsc, 0x0D08u, 1u << slot);
+        (VOID)PollReg(rsc, 0x0D04u, 1u << slot, 0u, 10000u);
+    }
+
+    Wr32(rsc, 0x0D00u, saved_irq);
+    (VOID)PlatformLockRelease(&guard);
+}
+
 static NTSTATUS VcmEnsureCciReady(ULONG lens_id, ULONG cci_idx, VCM_STANDALONE_POWER *pwr) {
     RtlZeroMemory(pwr, sizeof(*pwr));
 
@@ -567,18 +694,14 @@ static NTSTATUS CciEnsureMasterReady(PUCHAR cci, ULONG master, ULONG *out_ver) {
     ULONG mbase, qbase, qtrig, rd_done, wr_done, err_mask, halt_ack;
     CciGetMasterGeometry(master, &mbase, &qbase, &qtrig, &rd_done, &wr_done, &err_mask, &halt_ack);
 
-    /* Fresh power-up (timing == 0): reset cleanly without HALT_REQ; non-empty FIFO: wait briefly then recover */
+    /* Drain/recover non-empty queue, otherwise re-init master cleanly so TLMM re-mux or prior ops never leave stale FSM state */
     if (Rd32(cci, qbase + 0x04u) != 0u) {
         (VOID)PollReg(cci, qbase + 0x04u, MAXULONG, 0u, 5000u);
         if (Rd32(cci, qbase + 0x04u) != 0u) {
             return CciRecoverMaster(cci, master);
         }
     }
-    if (Rd32(cci, mbase + 0x00u) == 0u) {
-        return CciInitMasterFresh(cci, master);
-    }
-    CciConfigureTiming(cci, mbase);
-    return STATUS_SUCCESS;
+    return CciInitMasterFresh(cci, master);
 }
 
 static NTSTATUS CciWriteReg(PUCHAR cci, ULONG master, UCHAR slave7,
@@ -1015,14 +1138,30 @@ NTSTATUS DadaVcmParkAndStandby(_In_ ULONG lens_id) {
     if (!NT_SUCCESS(lock_st)) return lock_st;
 
     DADA_VCM_STATUS *v = &gVcmStatus[lens_id];
-    if (!IsCciClockReady(cci_idx)) {
-        v->Initialized = 0u;
+    v->LensId = lens_id;
+    v->Model = model;
+    v->Supported = 1u;
+    v->SlaveAddress7Bit = VCM_SLAVE7_ADDR;
+    v->MinDac = 0u;
+    v->MaxDac = max_dac;
+    if (!v->Initialized) {
+        v->NtStatus = STATUS_SUCCESS;
         ReleaseBusLock(cci_idx);
         return STATUS_SUCCESS;
     }
 
+    VCM_STANDALONE_POWER pwr;
+    NTSTATUS pwr_st = VcmEnsureCciReady(lens_id, cci_idx, &pwr);
+    if (!NT_SUCCESS(pwr_st)) {
+        v->Initialized = 0u;
+        v->NtStatus = pwr_st;
+        ReleaseBusLock(cci_idx);
+        return pwr_st;
+    }
+
     PUCHAR cci = MapMmio(cci_pa, DADA_CCI0_SIZE, FALSE);
     if (!cci) {
+        VcmReleaseCciPower(&pwr);
         ReleaseBusLock(cci_idx);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -1041,6 +1180,7 @@ NTSTATUS DadaVcmParkAndStandby(_In_ ULONG lens_id) {
     v->Initialized = 0u;
     v->NtStatus = st;
     MmUnmapIoSpace(cci, DADA_CCI0_SIZE);
+    VcmReleaseCciPower(&pwr);
     ReleaseBusLock(cci_idx);
     return st;
 }
@@ -1052,22 +1192,31 @@ VOID DadaVcmGetStatus(_In_ ULONG lens_id, _Out_ DADA_VCM_STATUS *out_status) {
         out_status->NtStatus = STATUS_INVALID_PARAMETER;
         return;
     }
-    if (lens_id != DADA_LENS_WIDE && lens_id != DADA_LENS_TELE3X) {
+    ULONG model = DADA_VCM_NONE, cci_idx = 0u, master = 0u, max_dac = 0u;
+    ULONGLONG cci_pa = 0ULL;
+    if (!GetVcmGeometry(lens_id, &model, &cci_idx, &cci_pa, &master, &max_dac)) {
         out_status->LensId = lens_id;
         out_status->Model = DADA_VCM_NONE;
         out_status->Supported = 0u;
         out_status->NtStatus = STATUS_NOT_SUPPORTED;
         return;
     }
-    const ULONG bus_idx = (lens_id == DADA_LENS_WIDE) ? 0u : 1u;
-    NTSTATUS lock_st = AcquireBusLock(bus_idx);
+    NTSTATUS lock_st = AcquireBusLock(cci_idx);
     if (!NT_SUCCESS(lock_st)) {
         out_status->LensId = lens_id;
         out_status->NtStatus = lock_st;
         return;
     }
+    if (gVcmStatus[lens_id].Model == DADA_VCM_NONE) {
+        gVcmStatus[lens_id].LensId = lens_id;
+        gVcmStatus[lens_id].Model = model;
+        gVcmStatus[lens_id].Supported = 1u;
+        gVcmStatus[lens_id].SlaveAddress7Bit = VCM_SLAVE7_ADDR;
+        gVcmStatus[lens_id].MinDac = 0u;
+        gVcmStatus[lens_id].MaxDac = max_dac;
+    }
     *out_status = gVcmStatus[lens_id];
-    ReleaseBusLock(bus_idx);
+    ReleaseBusLock(cci_idx);
 }
 
 /* ---- OIS Implementation (Wide AK7323 SSC boundary + Tele 3x BU24619 Apps-direct) ---- */
@@ -1079,24 +1228,27 @@ static VOID OisSetTlmmGpioFunc(PUCHAR tlmm, ULONG gpio, ULONG low10) {
 }
 
 static VOID OisEnsureTelePowerAndClocks(VOID) {
+    /*
+     * Coordinate Tele 3x rails cleanly with sensor_bus.c (S5KJN5):
+     *  - When S5KJN5 is already streaming (DadaIspStreamOpen calls DadaSensorStreamStartMode
+     *    before DadaOisInit), all rails/GPIOs/MCLK3 are already active in stock order; do NOT
+     *    toggle RESET or claim standalone ownership.
+     *  - When invoked standalone (no active Tele sensor stream), follow exact stock s5kjn5_tele3x_i
+     *    power-up order after VcmEnsureCciReady's BOB->VIO->VAF:
+     *      VANA (GPIO 129, 1ms) -> VDIG (ldob11 1000mV, 1ms) -> RESET=1 (GPIO 113, 1ms) -> MCLK3 (8ms)
+     *    and mark gTeleOisStandaloneOwned = TRUE so DadaOisShutdown tears them down cleanly.
+     */
+    const BOOLEAN sensor_active = DadaSensorBusIsLensActive(DADA_LENS_TELE3X);
+
     PUCHAR db     = MapMmio(DADA_CMD_DB_PHYS, DADA_CMD_DB_SIZE, TRUE);
     PUCHAR rsc    = MapMmio(DADA_RSC_DRV2_PHYS, DADA_RSC_DRV2_SIZE, FALSE);
     PUCHAR tlmm   = MapMmio(DADA_TLMM_PHYS, DADA_TLMM_SIZE, FALSE);
     PUCHAR mclkcc = MapMmio(DADA_CAM_MCLKCC_PHYS, DADA_CAM_MCLKCC_SIZE, FALSE);
 
     BOOLEAN brought_up = FALSE;
-    if (db && rsc) {
-        /* dada.dtb qcom,ois3 declares cam_vdig (ldob11 @ 1000mV) in addition to VIO/VAF/BOB2 */
-        BOOLEAN ldob11_changed = FALSE;
-        (VOID)VcmRpmhEnableRail(db, rsc, "ldob11", 1000u, &ldob11_changed);
-        if (ldob11_changed) {
-            SleepUs(1000u);
-            brought_up = TRUE;
-        }
-    }
 
+    /* 1. VANA: GPIO 129 (avdd_gpio) output HIGH BEFORE VDIG (ldob11), matching stock S5KJN5 powerUpSequence */
     if (tlmm) {
-        /* GPIO 129: cam_vana / AVDD regulator enable (output HIGH) */
         ULONG avdd_ctl = Rd32(tlmm, 129u * 0x1000u);
         ULONG avdd_io  = Rd32(tlmm, 129u * 0x1000u + 4u);
         if ((avdd_ctl & 0x3Cu) != 0u || !(avdd_ctl & (1u << 9)) || !(avdd_io & 2u)) {
@@ -1105,28 +1257,38 @@ static VOID OisEnsureTelePowerAndClocks(VOID) {
             SleepUs(1000u);
             brought_up = TRUE;
         }
+    }
 
-        /* GPIO 113: CAM_RESET3 (clean LOW->HIGH pulse when standalone; NEVER pulse low on active sensor) */
+    /* 2. VDIG: ldob11 @ 1000mV (dada.dtb qcom,ois3 cam_vdig) */
+    if (db && rsc) {
+        BOOLEAN ldob11_changed = FALSE;
+        (VOID)VcmRpmhEnableRail(db, rsc, "ldob11", 1000u, &ldob11_changed);
+        if (ldob11_changed) {
+            SleepUs(1000u);
+            brought_up = TRUE;
+        }
+    }
+
+    /* 3. RESET: GPIO 113 output HIGH (1ms) without pulsing LOW when already active */
+    if (tlmm && !sensor_active) {
         ULONG rst_ctl = Rd32(tlmm, 113u * 0x1000u);
         ULONG rst_io  = Rd32(tlmm, 113u * 0x1000u + 4u);
         if ((rst_ctl & 0x3Cu) != 0u || !(rst_ctl & (1u << 9)) || !(rst_io & 2u)) {
             OisSetTlmmGpioFunc(tlmm, 113u, 0x203u);
-            Wr32(tlmm, 113u * 0x1000u + 4u, 0u);
-            SleepUs(1000u);
             Wr32(tlmm, 113u * 0x1000u + 4u, 2u);
             SleepUs(1000u);
             brought_up = TRUE;
         }
+    }
 
-        /* GPIO 92: CAMIF_MCLK3 TLMM mux */
+    /* 4. MCLK3 (19.2 MHz XO) + GPIO 92 TLMM mux (8ms settle) */
+    if (tlmm) {
         if ((Rd32(tlmm, 92u * 0x1000u) & 0x3Cu) != 0x04u) {
             OisSetTlmmGpioFunc(tlmm, 92u, 0x204u);
             brought_up = TRUE;
         }
     }
-
     if (mclkcc) {
-        /* MCLK3 RCG (0x4054) + CBCR (0x406C) at 19.2 MHz XO */
         ULONG cbcr = Rd32(mclkcc, 0x406Cu);
         if ((cbcr & 1u) == 0u || (cbcr & 0x80000000u) != 0u) {
             Wr32(mclkcc, 0x4058u, 1u);
@@ -1140,13 +1302,77 @@ static VOID OisEnsureTelePowerAndClocks(VOID) {
     }
 
     if (brought_up) {
-        SleepUs(10000u);
+        SleepUs(8000u);
+        if (!sensor_active) {
+            gTeleOisStandaloneOwned = TRUE;
+        }
     }
 
     if (mclkcc) MmUnmapIoSpace(mclkcc, DADA_CAM_MCLKCC_SIZE);
     if (tlmm)   MmUnmapIoSpace(tlmm, DADA_TLMM_SIZE);
     if (rsc)    MmUnmapIoSpace(rsc, DADA_RSC_DRV2_SIZE);
     if (db)     MmUnmapIoSpace(db, DADA_CMD_DB_SIZE);
+}
+
+/* Reverse-order stock Tele power-down when OIS brought up standalone rails (no active S5KJN5 stream) */
+static VOID OisReleaseStandaloneTelePowerLocked(VOID) {
+    if (!gTeleOisStandaloneOwned) return;
+    if (DadaSensorBusIsLensActive(DADA_LENS_TELE3X)) {
+        gTeleOisStandaloneOwned = FALSE;
+        return;
+    }
+
+    PUCHAR db     = MapMmio(DADA_CMD_DB_PHYS, DADA_CMD_DB_SIZE, TRUE);
+    PUCHAR rsc    = MapMmio(DADA_RSC_DRV2_PHYS, DADA_RSC_DRV2_SIZE, FALSE);
+    PUCHAR tlmm   = MapMmio(DADA_TLMM_PHYS, DADA_TLMM_SIZE, FALSE);
+    PUCHAR mclkcc = MapMmio(DADA_CAM_MCLKCC_PHYS, DADA_CAM_MCLKCC_SIZE, FALSE);
+
+    /* 1. MCLK3 = 0 (1ms) */
+    if (mclkcc) {
+        ULONG cbcr = Rd32(mclkcc, 0x406Cu);
+        if (cbcr & 1u) {
+            Wr32(mclkcc, 0x406Cu, cbcr & ~1u);
+            (VOID)PollReg(mclkcc, 0x406Cu, 0x80000000u, 0x80000000u, 5000u);
+        }
+    }
+    SleepUs(1000u);
+
+    /* 2. RESET = 0 (GPIO 113, 1ms) */
+    if (tlmm) {
+        OisSetTlmmGpioFunc(tlmm, 113u, 0x201u);
+        Wr32(tlmm, 113u * 0x1000u + 4u, 0u);
+    }
+    SleepUs(1000u);
+
+    /* 3. VDIG = 0 (ldob11, 1ms) */
+    if (db && rsc) {
+        VcmRpmhDisableRail(db, rsc, "ldob11");
+    }
+    SleepUs(1000u);
+
+    /* 4. VANA = 0 (GPIO 129, 1ms) */
+    if (tlmm) {
+        OisSetTlmmGpioFunc(tlmm, 129u, 0x201u);
+        Wr32(tlmm, 129u * 0x1000u + 4u, 0u);
+    }
+    SleepUs(1000u);
+
+    /* 5. VAF = 0 (ldom7) & 6. VIO = 0 (ldob10 only if Wide is inactive) */
+    if (db && rsc) {
+        VcmRpmhDisableRail(db, rsc, "ldom7");
+        if (!DadaSensorBusIsLensActive(DADA_LENS_WIDE)) {
+            VcmRpmhDisableRail(db, rsc, "ldob10");
+            SleepUs(1000u);
+        }
+    }
+
+    if (mclkcc) MmUnmapIoSpace(mclkcc, DADA_CAM_MCLKCC_SIZE);
+    if (tlmm)   MmUnmapIoSpace(tlmm, DADA_TLMM_SIZE);
+    if (rsc)    MmUnmapIoSpace(rsc, DADA_RSC_DRV2_SIZE);
+    if (db)     MmUnmapIoSpace(db, DADA_CMD_DB_SIZE);
+
+    gTeleOisStandaloneOwned = FALSE;
+    gOisStatus[DADA_LENS_TELE3X].FwLoaded = 0u;
 }
 
 static NTSTATUS Bu24619WriteU8(PUCHAR cci, UCHAR slave7, USHORT reg_addr, UCHAR val, ULONG *out_irq) {
@@ -1173,6 +1399,32 @@ static NTSTATUS Bu24619PollU8(PUCHAR cci, UCHAR slave7, USHORT reg_addr, UCHAR e
         if (now >= deadline) {
             DbgPrint("dada_isp: BU24619 poll reg=0x%04x expected=0x%02x got=0x%02x timeout\n",
                      reg_addr, expected, val);
+            return STATUS_IO_TIMEOUT;
+        }
+        if (now < fast_until) {
+            KeStallExecutionProcessor(200u);
+        } else {
+            SleepUs(1000u);
+        }
+    }
+}
+
+static NTSTATUS Bu24619PollDspReady(PUCHAR cci, UCHAR slave7, ULONG timeout_us,
+                                    ULONG *out_irq, UCHAR *out_last) {
+    const ULONGLONG start = KeQueryInterruptTime();
+    const ULONGLONG fast_until = start + 50000ULL;
+    const ULONGLONG deadline = start + (ULONGLONG)timeout_us * 10ULL;
+    for (;;) {
+        UCHAR val = 0u;
+        NTSTATUS st = CciReadReg(cci, CCI_MASTER_0, slave7, BU24619_REG_STATUS, 2u, &val, 1u, out_irq);
+        if (out_last) *out_last = val;
+        if (!NT_SUCCESS(st)) return st;
+        /* BU24619 0x6024: bit 0 = DSP ready, bit 7 = bootrom mode (0x81). Hardware may report
+         * status/mode bits [3:2] alongside bit 0 (e.g. 0x0d) once DSP starts running. */
+        if ((val & 0x81u) == 0x01u) return STATUS_SUCCESS;
+        const ULONGLONG now = KeQueryInterruptTime();
+        if (now >= deadline) {
+            DbgPrint("dada_isp: BU24619 poll DSP ready got=0x%02x timeout\n", val);
             return STATUS_IO_TIMEOUT;
         }
         if (now < fast_until) {
@@ -1319,7 +1571,7 @@ static NTSTATUS Bu24619BootAndInit(PUCHAR cci, UCHAR slave7,
 
     /* Stock OISDriver pre-FW init (+0x8c): wait 0x6024==0x81/0x01, write 0x6017..0x6019, 0xF010=0x00 */
     fail_step = 1u;
-    NTSTATUS st = Bu24619PollBootStatus(cci, slave7, 100000u, out_irq, &last_reg_u8);
+    NTSTATUS st = Bu24619PollBootStatus(cci, slave7, 200000u, out_irq, &last_reg_u8);
     if (NT_SUCCESS(st)) { fail_step = 2u; st = Bu24619WriteU8(cci, slave7, BU24619_REG_BOOT_CFG0, 0x04u, out_irq); SleepUs(100u); }
     if (NT_SUCCESS(st)) { fail_step = 3u; st = Bu24619WriteU8(cci, slave7, BU24619_REG_BOOT_CFG1, 0xAAu, out_irq); SleepUs(100u); }
     if (NT_SUCCESS(st)) { fail_step = 4u; st = Bu24619WriteU8(cci, slave7, BU24619_REG_BOOT_CFG2, 0x2Au, out_irq); SleepUs(100u); }
@@ -1334,39 +1586,39 @@ static NTSTATUS Bu24619BootAndInit(PUCHAR cci, UCHAR slave7,
         const ULONG expected_sum = Bu24619SumBytes(prog, prog_sz) +
                                    Bu24619SumBytes(coeff, coeff_sz) +
                                    Bu24619SumBytes(mem, mem_sz);
-        st = Bu24619PollChecksum(cci, slave7, expected_sum, 20000u, out_irq, &obs_sum);
+        st = Bu24619PollChecksum(cci, slave7, expected_sum, 50000u, out_irq, &obs_sum);
     }
 
     /* Stock OISDriver post-FW DSP boot & init (+0xb4) */
-    if (NT_SUCCESS(st)) { fail_step = 10u; st = Bu24619WriteU8(cci, slave7, BU24619_REG_FW_DSP_START, 0x00u, out_irq); SleepUs(1000u); }
-    if (NT_SUCCESS(st)) { fail_step = 11u; st = Bu24619PollU8(cci, slave7, BU24619_REG_STATUS, 0x01u, 100000u, out_irq, &last_reg_u8); }
+    if (NT_SUCCESS(st)) { fail_step = 10u; st = Bu24619WriteU8(cci, slave7, BU24619_REG_FW_DSP_START, 0x00u, out_irq); SleepUs(2000u); }
+    if (NT_SUCCESS(st)) { fail_step = 11u; st = Bu24619PollDspReady(cci, slave7, 500000u, out_irq, &last_reg_u8); }
     if (NT_SUCCESS(st)) {
         fail_step = 12u;
         UCHAR fw_ver[4] = { 0 };
         st = CciReadReg(cci, CCI_MASTER_0, slave7, BU24619_REG_FW_VERSION, 2u, fw_ver, 4u, out_irq);
     }
-    if (NT_SUCCESS(st)) { fail_step = 13u; st = Bu24619WriteU8(cci, slave7, BU24619_REG_SERVO_CTRL, 0x01u, out_irq); }
-    if (NT_SUCCESS(st)) { fail_step = 14u; st = Bu24619PollU8(cci, slave7, BU24619_REG_SERVO_CTRL, 0x01u, 100000u, out_irq, &last_reg_u8); }
+    /* Note: Do NOT enable SERVO_CTRL (0x6020=0x01) before OIS mode/gyro init (steps 15..37);
+     * steps 38..39 cleanly assert 0x6020=0x01 and poll 0x6024 after gyro setup completes. */
     if (NT_SUCCESS(st)) { fail_step = 15u; st = Bu24619WriteU8(cci, slave7, 0x6176u, 0x01u, out_irq); }
-    if (NT_SUCCESS(st)) { fail_step = 16u; st = Bu24619PollU8(cci, slave7, BU24619_REG_STATUS, 0x01u, 100000u, out_irq, &last_reg_u8); }
+    if (NT_SUCCESS(st)) { fail_step = 16u; st = Bu24619PollDspReady(cci, slave7, 300000u, out_irq, &last_reg_u8); }
     if (NT_SUCCESS(st)) { fail_step = 17u; st = Bu24619WriteU16Be(cci, slave7, 0x6170u, 0x07FFu, out_irq); }
-    if (NT_SUCCESS(st)) { fail_step = 18u; st = Bu24619PollU8(cci, slave7, BU24619_REG_STATUS, 0x01u, 100000u, out_irq, &last_reg_u8); }
+    if (NT_SUCCESS(st)) { fail_step = 18u; st = Bu24619PollDspReady(cci, slave7, 300000u, out_irq, &last_reg_u8); }
     if (NT_SUCCESS(st)) { fail_step = 19u; st = Bu24619WriteU8(cci, slave7, 0x617Du, 0x00u, out_irq); }
-    if (NT_SUCCESS(st)) { fail_step = 20u; st = Bu24619PollU8(cci, slave7, BU24619_REG_STATUS, 0x01u, 100000u, out_irq, &last_reg_u8); }
+    if (NT_SUCCESS(st)) { fail_step = 20u; st = Bu24619PollDspReady(cci, slave7, 300000u, out_irq, &last_reg_u8); }
     if (NT_SUCCESS(st)) { fail_step = 21u; st = Bu24619WriteU8(cci, slave7, BU24619_REG_MODE, 0xEBu, out_irq); }
-    if (NT_SUCCESS(st)) { fail_step = 22u; st = Bu24619PollU8(cci, slave7, BU24619_REG_STATUS, 0x01u, 100000u, out_irq, &last_reg_u8); }
+    if (NT_SUCCESS(st)) { fail_step = 22u; st = Bu24619PollDspReady(cci, slave7, 300000u, out_irq, &last_reg_u8); }
     if (NT_SUCCESS(st)) { fail_step = 23u; st = Bu24619WriteU8(cci, slave7, 0x616Eu, 0x55u, out_irq); }
-    if (NT_SUCCESS(st)) { fail_step = 24u; st = Bu24619PollU8(cci, slave7, BU24619_REG_STATUS, 0x01u, 100000u, out_irq, &last_reg_u8); }
+    if (NT_SUCCESS(st)) { fail_step = 24u; st = Bu24619PollDspReady(cci, slave7, 300000u, out_irq, &last_reg_u8); }
     if (NT_SUCCESS(st)) { fail_step = 25u; st = Bu24619WriteU8(cci, slave7, 0x61F6u, 0x6Fu, out_irq); }
-    if (NT_SUCCESS(st)) { fail_step = 26u; st = Bu24619PollU8(cci, slave7, BU24619_REG_STATUS, 0x01u, 100000u, out_irq, &last_reg_u8); }
+    if (NT_SUCCESS(st)) { fail_step = 26u; st = Bu24619PollDspReady(cci, slave7, 300000u, out_irq, &last_reg_u8); }
     if (NT_SUCCESS(st)) { fail_step = 27u; st = Bu24619WriteU8(cci, slave7, 0x6121u, 0x00u, out_irq); }
-    if (NT_SUCCESS(st)) { fail_step = 28u; st = Bu24619PollU8(cci, slave7, BU24619_REG_STATUS, 0x01u, 100000u, out_irq, &last_reg_u8); }
+    if (NT_SUCCESS(st)) { fail_step = 28u; st = Bu24619PollDspReady(cci, slave7, 300000u, out_irq, &last_reg_u8); }
     if (NT_SUCCESS(st)) { fail_step = 29u; st = Bu24619WriteU8(cci, slave7, 0x60AAu, 0x0Fu, out_irq); }
-    if (NT_SUCCESS(st)) { fail_step = 30u; st = Bu24619PollU8(cci, slave7, BU24619_REG_STATUS, 0x01u, 100000u, out_irq, &last_reg_u8); }
+    if (NT_SUCCESS(st)) { fail_step = 30u; st = Bu24619PollDspReady(cci, slave7, 300000u, out_irq, &last_reg_u8); }
 
     /* Stock OISDriver lsm6dsv gyro interface setup (+0xac) */
     if (NT_SUCCESS(st)) { fail_step = 31u; st = Bu24619WriteU8(cci, slave7, BU24619_REG_GYRO_CTRL, 0x02u, out_irq); }
-    if (NT_SUCCESS(st)) { fail_step = 32u; st = Bu24619PollU8(cci, slave7, BU24619_REG_STATUS, 0x01u, 100000u, out_irq, &last_reg_u8); }
+    if (NT_SUCCESS(st)) { fail_step = 32u; st = Bu24619PollDspReady(cci, slave7, 500000u, out_irq, &last_reg_u8); }
     if (NT_SUCCESS(st)) { fail_step = 33u; st = Bu24619WriteU8(cci, slave7, BU24619_REG_GYRO_REG_ADDR, 0x70u, out_irq); }
     if (NT_SUCCESS(st)) st = Bu24619WriteU8(cci, slave7, BU24619_REG_GYRO_REG_VAL,  0x07u, out_irq);
     if (NT_SUCCESS(st)) st = Bu24619WriteU8(cci, slave7, BU24619_REG_GYRO_REG_ADDR, 0x71u, out_irq);
@@ -1376,11 +1628,13 @@ static NTSTATUS Bu24619BootAndInit(PUCHAR cci, UCHAR slave7,
     if (NT_SUCCESS(st)) st = Bu24619WriteU8(cci, slave7, BU24619_REG_GYRO_REG_ADDR, 0x6Fu, out_irq);
     if (NT_SUCCESS(st)) st = Bu24619WriteU8(cci, slave7, BU24619_REG_GYRO_REG_VAL,  0x00u, out_irq);
     if (NT_SUCCESS(st)) { fail_step = 34u; st = Bu24619WriteU8(cci, slave7, BU24619_REG_GYRO_CTRL, 0x00u, out_irq); }
-    if (NT_SUCCESS(st)) { fail_step = 35u; st = Bu24619PollU8(cci, slave7, BU24619_REG_STATUS, 0x01u, 100000u, out_irq, &last_reg_u8); }
+    if (NT_SUCCESS(st)) { fail_step = 35u; st = Bu24619PollDspReady(cci, slave7, 500000u, out_irq, &last_reg_u8); }
 
-    /* Default to STILL mode (0x6060 = 0x02) */
+    /* Default to STILL mode (0x6060 = 0x02) and ensure servo ON after gyro & mode setup */
     if (NT_SUCCESS(st)) { fail_step = 36u; st = Bu24619WriteU8(cci, slave7, BU24619_REG_SCENE_MODE, 0x02u, out_irq); }
-    if (NT_SUCCESS(st)) { fail_step = 37u; st = Bu24619PollU8(cci, slave7, BU24619_REG_STATUS, 0x01u, 20000u, out_irq, &last_reg_u8); }
+    if (NT_SUCCESS(st)) { fail_step = 37u; st = Bu24619PollDspReady(cci, slave7, 500000u, out_irq, &last_reg_u8); }
+    if (NT_SUCCESS(st)) { fail_step = 38u; st = Bu24619WriteU8(cci, slave7, BU24619_REG_SERVO_CTRL, 0x01u, out_irq); }
+    if (NT_SUCCESS(st)) { fail_step = 39u; st = Bu24619PollDspReady(cci, slave7, 300000u, out_irq, &last_reg_u8); }
 
     if (out_fail_step) *out_fail_step = fail_step;
     if (out_last_u8)   *out_last_u8   = last_reg_u8;
@@ -1437,6 +1691,7 @@ NTSTATUS DadaOisInit(_In_ ULONG lens_id, _In_ BOOLEAN load_fw, _Out_opt_ DADA_OI
         if (mem) ExFreePoolWithTag(mem, 'fIsD');
         return lock_st;
     }
+    OisSyncPowerCycleFlagLocked();
 
     DADA_OIS_STATUS *s = &gOisStatus[lens_id];
     RtlZeroMemory(s, sizeof(*s));
@@ -1484,6 +1739,7 @@ NTSTATUS DadaOisInit(_In_ ULONG lens_id, _In_ BOOLEAN load_fw, _Out_opt_ DADA_OI
     PUCHAR cci = MapMmio(DADA_CCI1_PHYS, DADA_CCI1_SIZE, FALSE);
     if (!cci) {
         VcmReleaseCciPower(&pwr);
+        OisReleaseStandaloneTelePowerLocked();
         s->NtStatus = STATUS_INSUFFICIENT_RESOURCES;
         if (out_status) *out_status = *s;
         ReleaseBusLock(1u);
@@ -1560,6 +1816,9 @@ NTSTATUS DadaOisInit(_In_ ULONG lens_id, _In_ BOOLEAN load_fw, _Out_opt_ DADA_OI
 
     MmUnmapIoSpace(cci, DADA_CCI1_SIZE);
     VcmReleaseCciPower(&pwr);
+    if (!NT_SUCCESS(st)) {
+        OisReleaseStandaloneTelePowerLocked();
+    }
     if (out_status) *out_status = *s;
     ReleaseBusLock(1u);
     ExFreePoolWithTag(prog, 'fIsD');
@@ -1603,6 +1862,7 @@ NTSTATUS DadaOisSetMode(_In_ ULONG lens_id, _In_ ULONG mode, _Out_opt_ DADA_OIS_
 
     NTSTATUS lock_st = AcquireBusLock(1u);
     if (!NT_SUCCESS(lock_st)) return lock_st;
+    OisSyncPowerCycleFlagLocked();
 
     DADA_OIS_STATUS *s = &gOisStatus[lens_id];
     s->LensId = lens_id;
@@ -1631,7 +1891,8 @@ NTSTATUS DadaOisSetMode(_In_ ULONG lens_id, _In_ ULONG mode, _Out_opt_ DADA_OIS_
         return STATUS_INVALID_PARAMETER;
     }
 
-    if (mode == DADA_OIS_MODE_OFF && !IsCciClockReady(1u)) {
+    if (mode == DADA_OIS_MODE_OFF &&
+        (!s->FwLoaded || s->Mode == DADA_OIS_MODE_OFF || s->Mode == DADA_OIS_MODE_FALLBACK_BYPASS || !IsCciClockReady(1u))) {
         s->Mode = DADA_OIS_MODE_OFF;
         s->NtStatus = STATUS_SUCCESS;
         if (out_status) *out_status = *s;
@@ -1698,13 +1959,13 @@ NTSTATUS DadaOisSetMode(_In_ ULONG lens_id, _In_ ULONG mode, _Out_opt_ DADA_OIS_
                 if (ic_status != 0x81u) {
                     fail_step = 1u;
                     st = Bu24619WriteU8(cci, slave7, BU24619_REG_SERVO_CTRL, 0x00u, &s->CciIrq);
-                    if (NT_SUCCESS(st)) { fail_step = 2u; st = Bu24619PollU8(cci, slave7, BU24619_REG_STATUS, 0x01u, 100000u, &s->CciIrq, &last_u8); }
+                    if (NT_SUCCESS(st)) { fail_step = 2u; st = Bu24619PollU8(cci, slave7, BU24619_REG_STATUS, 0x01u, 300000u, &s->CciIrq, &last_u8); }
                 }
             } else if (mode == DADA_OIS_MODE_CENTERING) {
                 /* Stock OISDriver +0x1e8 centering sequence: 0x6020=0x00 (disable gyro servo -> center), poll 0x6024==0x01 */
                 fail_step = 3u;
                 st = Bu24619WriteU8(cci, slave7, BU24619_REG_SERVO_CTRL, 0x00u, &s->CciIrq);
-                if (NT_SUCCESS(st)) { fail_step = 4u; st = Bu24619PollU8(cci, slave7, BU24619_REG_STATUS, 0x01u, 100000u, &s->CciIrq, &last_u8); }
+                if (NT_SUCCESS(st)) { fail_step = 4u; st = Bu24619PollU8(cci, slave7, BU24619_REG_STATUS, 0x01u, 300000u, &s->CciIrq, &last_u8); }
             } else {
                 /* Stock OISDriver +0x0e8/+0x148/+0x190/+0x198: ensure 0x6020==0x01 & 0x617D==0x00, then 0x6060=2/3 */
                 const UCHAR scene = (mode == DADA_OIS_MODE_MOVIE) ? 0x03u : 0x02u;
@@ -1714,12 +1975,12 @@ NTSTATUS DadaOisSetMode(_In_ ULONG lens_id, _In_ ULONG mode, _Out_opt_ DADA_OIS_
                 if (NT_SUCCESS(st) && cur20 != 0x01u) {
                     fail_step = 6u;
                     st = Bu24619WriteU8(cci, slave7, BU24619_REG_SERVO_CTRL, 0x01u, &s->CciIrq);
-                    if (NT_SUCCESS(st)) { fail_step = 7u; st = Bu24619PollU8(cci, slave7, BU24619_REG_SERVO_CTRL, 0x01u, 100000u, &s->CciIrq, &last_u8); }
+                    if (NT_SUCCESS(st)) { fail_step = 7u; st = Bu24619PollU8(cci, slave7, BU24619_REG_SERVO_CTRL, 0x01u, 300000u, &s->CciIrq, &last_u8); }
                     if (NT_SUCCESS(st)) { fail_step = 8u; st = Bu24619WriteU8(cci, slave7, 0x617Du, 0x00u, &s->CciIrq); }
-                    if (NT_SUCCESS(st)) { fail_step = 9u; st = Bu24619PollU8(cci, slave7, BU24619_REG_STATUS, 0x01u, 100000u, &s->CciIrq, &last_u8); }
+                    if (NT_SUCCESS(st)) { fail_step = 9u; st = Bu24619PollU8(cci, slave7, BU24619_REG_STATUS, 0x01u, 300000u, &s->CciIrq, &last_u8); }
                 }
                 if (NT_SUCCESS(st)) { fail_step = 10u; st = Bu24619WriteU8(cci, slave7, BU24619_REG_SCENE_MODE, scene, &s->CciIrq); }
-                if (NT_SUCCESS(st)) { fail_step = 11u; st = Bu24619PollU8(cci, slave7, BU24619_REG_STATUS, 0x01u, 100000u, &s->CciIrq, &last_u8); }
+                if (NT_SUCCESS(st)) { fail_step = 11u; st = Bu24619PollU8(cci, slave7, BU24619_REG_STATUS, 0x01u, 300000u, &s->CciIrq, &last_u8); }
             }
         }
         if (NT_SUCCESS(st)) {
@@ -1760,7 +2021,26 @@ NTSTATUS DadaOisShutdown(_In_ ULONG lens_id) {
     if (lens_id != DADA_LENS_TELE3X) {
         return STATUS_NOT_SUPPORTED;
     }
-    return DadaOisSetMode(lens_id, DADA_OIS_MODE_OFF, NULL);
+    {
+        NTSTATUS lock_st = AcquireBusLock(1u);
+        if (!NT_SUCCESS(lock_st)) return lock_st;
+        OisSyncPowerCycleFlagLocked();
+        DADA_OIS_STATUS *s = &gOisStatus[lens_id];
+        if (!s->FwLoaded || s->Mode == DADA_OIS_MODE_OFF || s->Mode == DADA_OIS_MODE_FALLBACK_BYPASS) {
+            s->Mode = DADA_OIS_MODE_OFF;
+            s->NtStatus = STATUS_SUCCESS;
+            OisReleaseStandaloneTelePowerLocked();
+            ReleaseBusLock(1u);
+            return STATUS_SUCCESS;
+        }
+        ReleaseBusLock(1u);
+    }
+    NTSTATUS off_st = DadaOisSetMode(lens_id, DADA_OIS_MODE_OFF, NULL);
+    if (NT_SUCCESS(AcquireBusLock(1u))) {
+        OisReleaseStandaloneTelePowerLocked();
+        ReleaseBusLock(1u);
+    }
+    return off_st;
 }
 
 VOID DadaOisGetStatus(_In_ ULONG lens_id, _Out_ DADA_OIS_STATUS *out_status) {
@@ -1786,6 +2066,12 @@ VOID DadaOisGetStatus(_In_ ULONG lens_id, _Out_ DADA_OIS_STATUS *out_status) {
     }
     if (lens_id == DADA_LENS_WIDE && gOisStatus[lens_id].Model == DADA_OIS_NONE) {
         PopulateWideSscOisStatus(&gOisStatus[lens_id]);
+    } else if (lens_id == DADA_LENS_TELE3X && gOisStatus[lens_id].Model == DADA_OIS_NONE) {
+        gOisStatus[lens_id].LensId = lens_id;
+        gOisStatus[lens_id].Model = DADA_OIS_BU24619;
+        gOisStatus[lens_id].Supported = 1u;
+        gOisStatus[lens_id].AppsDirect = 1u;
+        gOisStatus[lens_id].SlaveAddress7Bit = BU24619_SLAVE7_ADDR;
     }
     *out_status = gOisStatus[lens_id];
     ReleaseBusLock(bus_idx);
@@ -2202,8 +2488,18 @@ NTSTATUS DadaFlashGetStatus(_Out_ DADA_FLASH_STATUS *out_status) {
         RtlZeroMemory(out_status, sizeof(*out_status));
         return lock_st;
     }
-    const BOOLEAN init_ok = gFlash.Initialized;
-    if (init_ok && gFlash.OwnershipOk) {
+    if (!gFlash.Initialized || !gFlash.OwnershipOk) {
+        ReleaseFlashLock();
+        NTSTATUS init_st = DadaFlashInit(out_status);
+        if (!NT_SUCCESS(init_st)) return init_st;
+        lock_st = AcquireFlashLock();
+        if (!NT_SUCCESS(lock_st)) {
+            RtlZeroMemory(out_status, sizeof(*out_status));
+            return lock_st;
+        }
+    }
+    const BOOLEAN init_ok = gFlash.Initialized && gFlash.OwnershipOk;
+    if (init_ok) {
         FlashRefreshDiagRegsLocked();
     }
     *out_status = gFlash.Status;
@@ -2226,6 +2522,8 @@ NTSTATUS DadaHwDevicesInit(_In_opt_ WDFDEVICE device) {
         ReleaseBusLock(0u);
     }
     if (NT_SUCCESS(AcquireBusLock(1u))) {
+        gTeleOisStandaloneOwned = FALSE;
+        InterlockedExchange(&gTeleOisPowerCycled, 0);
         RtlZeroMemory(&gVcmStatus[DADA_LENS_TELE3X], sizeof(DADA_VCM_STATUS));
         RtlZeroMemory(&gOisStatus[DADA_LENS_TELE3X], sizeof(DADA_OIS_STATUS));
         ReleaseBusLock(1u);
