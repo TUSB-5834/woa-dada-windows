@@ -3972,7 +3972,9 @@ VOID QcdxDpuRestoreSnapshot(QCDX_ADAPTER *a) {
     if (hasIntf0 && intf0Val != MAXULONG && intf0Val != 0u) DpuWrite(d, 0x35000u, intf0Val);
     KeMemoryBarrier();
 
-    /* 7. Latch double-buffered CTL_0 / INTF_1 / MERGE_3D_0 / DSC_0,1 / LM_0,1 / SSPP state */
+    /* 7. Arm double-buffered CTL_0 / INTF_1 / MERGE_3D_0 / DSC_0,1 / LM_0,1 / SSPP flush.
+     *    Do NOT fire CTL_START (0x1501C) here: panel is still in 0x10/0x28 sleep until
+     *    DadaPanelPowerEx(TRUE) wakes the panel and QcdxDpuNotifyPanelOn kicks off flips. */
     QcdxWriteServiceDwordParam(L"LastMdssStage", 0x307u);
     ULONG intfAct = DpuRead(d, 0x150F4u);
     ULONG m3dAct  = DpuRead(d, 0x150E4u);
@@ -3988,8 +3990,7 @@ VOID QcdxDpuRestoreSnapshot(QCDX_ADAPTER *a) {
     }
     DpuWrite(d, 0x15018u, flushMask);
     KeMemoryBarrier();
-    DpuWrite(d, 0x1501Cu, 1u);
-    KeMemoryBarrier();
+    QcdxWriteServiceDwordParam(L"LastMdssStage", 0x308u);
 
     if (d->ColorActive) {
         InterlockedExchange(&d->ColorDirty, 1);
