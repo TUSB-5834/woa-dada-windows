@@ -857,10 +857,11 @@ typedef struct {
 
 static BOOLEAN QcdxDsiCtrlSkipWrite(ULONG off) {
     return (off == 0x000u || off == 0x004u || off == 0x008u ||
+            off == 0x048u || off == 0x04Cu ||
             off == 0x06Cu || off == 0x070u || off == 0x074u || off == 0x078u ||
             off == 0x08Cu || off == 0x090u || off == 0x110u || off == 0x114u ||
-            off == 0x118u || off == 0x11Cu || off == 0x17Cu || off == 0x1D4u ||
-            off == 0x1ECu) ? TRUE : FALSE;
+            off == 0x118u || off == 0x11Cu || off == 0x15Cu || off == 0x17Cu ||
+            off == 0x1D4u || off == 0x1ECu) ? TRUE : FALSE;
 }
 
 /* Exact Xiaomi 15 Android msm_drm.ko dsi_phy_hw_v7_2_enable writable CMN offsets (0x0AE95000). */
@@ -1411,17 +1412,12 @@ static VOID QcdxPanelUngateMdssLocked(QCDX_ADAPTER *a) {
     if (wasGdscCollapsed && gdscOn && a->PanelDsi0 && a->MdssDsiSnap) {
         const QCDX_MDSS_DSI_SNAP *snap = (const QCDX_MDSS_DSI_SNAP *)a->MdssDsiSnap;
         if (snap->Valid && !(failMask & (1u << 22))) {
-            /* Enable DSI clocks, pulse SOFT_RESET, restore non-zero config regs, then enable DSI_CTRL */
+            /* Restore non-zero DSI0_CTRL config regs, then run exact Android dsi_ctrl_hw_cmn_soft_reset */
             WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0 + 0x004u), 0u);
             ULONG clkCtrl = (snap->Ctrl[0x11Cu / 4u] != MAXULONG) ? snap->Ctrl[0x11Cu / 4u] : a->MdssSavedDsiClkCtrl;
-            WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0 + 0x11Cu), clkCtrl);
+            WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0 + 0x11Cu), clkCtrl | 0x00200B3Fu);
             KeMemoryBarrier();
-            KeStallExecutionProcessor(50);
-            WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0 + 0x118u), 1u);
-            KeMemoryBarrier();
-            KeStallExecutionProcessor(10);
-            WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0 + 0x118u), 0u);
-            KeMemoryBarrier();
+            KeStallExecutionProcessor(20);
             for (ULONG i = 0; i < RTL_NUMBER_OF(snap->Ctrl); i++) {
                 ULONG off = i * 4u;
                 if (QcdxDsiCtrlSkipWrite(off)) continue;
@@ -1432,6 +1428,14 @@ static VOID QcdxPanelUngateMdssLocked(QCDX_ADAPTER *a) {
             if (snap->Ctrl[0x110u / 4u] != MAXULONG) {
                 WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0 + 0x110u), snap->Ctrl[0x110u / 4u] & 0xAAAAAAAAu);
             }
+            WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0 + 0x15Cu), 0u); /* TPG_CTRL = 0 */
+            KeMemoryBarrier();
+            /* Exact Android dsi_ctrl_hw_cmn_soft_reset: clocks forced ON (0x200B3F), pulse 0x118 */
+            WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0 + 0x118u), 1u);
+            KeMemoryBarrier();
+            KeStallExecutionProcessor(10);
+            WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0 + 0x118u), 0u);
+            KeMemoryBarrier();
             WRITE_REGISTER_ULONG((PULONG)(a->PanelDsi0 + 0x11Cu), clkCtrl);
             KeMemoryBarrier();
             if (snap->Ctrl[0x004u / 4u] != MAXULONG) {
