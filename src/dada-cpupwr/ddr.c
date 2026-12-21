@@ -425,15 +425,16 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
         static const ULONG kCoreIdx[3]  = {0u, 1u, 5u}; /* SH1, SN0, CN0 */
         static const ULONG kCoreWake[3] = {0x60000001u, 0x60004001u, 0x60000001u};
         static const ULONG kUefiOrder[6] = {4u, 7u, 8u, 3u, 6u, 2u}; /* MM0, IP0, QUP1, SN4, CN1, SN2 */
-        /* Stage 2 ladder (26.12.21.7) -- Modes 1..4 keep SN2 floor; Modes 5..6 interlock with UFS_PHY_GDSC==OFF:
-         *   Mode 1..4: Same as 26.12.21.6 (SN2 floor 0x60000001)
-         *   Mode 5: Mode 4 + SN2 FULL UNVOTE (0x60000000), interlocked with UFS_PHY_GDSC==OFF!
-         *   Mode 6: Mode 5 + clka8 (0x45504) OFF/ON, interlocked with UFS_PHY_GDSC==OFF! */
+        /* Stage 2 diagnostic ladder (26.12.21.8):
+         *   Mode 1..4: Same as 26.12.21.6 (SN2 floor 0x60000001, ARCs enabled)
+         *   Mode 5: ALL 11 BCMs including SN2=0x60000000, NO ARC unvotes (cx/mx/mxc/xo untouched!), UFS_GDSC==OFF interlocked!
+         *           -> Isolates whether SN2=0 itself crashes vs CXSD/AOSD wakeup!
+         *   Mode 6: Mode 4 (SN2 floor 0x60000001 + cx=0,mxc=0,mx=1,xo=0) + clka8 (0x45504) OFF/ON, UFS_GDSC==OFF interlocked! */
         ULONG uefi_n = (target_level == 1u) ? 0u : (target_level == 2u ? 4u : 6u);
-        BOOLEAN sn2_full = (target_level >= 5u);
-        BOOLEAN do_arc   = (target_level >= 1u);
-        BOOLEAN do_mxc   = (target_level >= 1u);
-        BOOLEAN do_xo    = (target_level >= 4u);
+        BOOLEAN sn2_full = (target_level == 5u);
+        BOOLEAN do_arc   = (target_level >= 1u && target_level != 5u);
+        BOOLEAN do_mxc   = (target_level >= 1u && target_level != 5u);
+        BOOLEAN do_xo    = (target_level == 4u || target_level == 6u);
         ULONG mx_sleep   = 1u; /* Android mx.lvl=1 RETENTION always */
 
         ULONG ns0 = 0u, nw1 = 0u, wresp1 = 0u;
