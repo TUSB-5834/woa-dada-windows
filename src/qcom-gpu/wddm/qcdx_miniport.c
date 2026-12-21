@@ -1470,6 +1470,17 @@ static NTSTATUS SetPowerState(PVOID context, ULONG uid, DEVICE_POWER_STATE state
     }
     if (state != PowerDeviceD0) {
         if (a->Thread) StopWorker(a);
+        {
+            ULONG enableSlumber = 0u;
+            (VOID)QcdxReadServiceDwordParam(L"EnableGmuSlumber", &enableSlumber);
+            if (enableSlumber != 0u && a->Hardware.Online) {
+                PLATFORM_LOCK_GUARD gpuBootGuard = {0};
+                (VOID)PlatformGpuMpssBootLockAcquire(&gpuBootGuard);
+                GpuStop(&a->Hardware);
+                PlatformLockRelease(&gpuBootGuard);
+                QcdxTraceRecord(a, 0xFCu, 0x20000001u, 0u, 0u, STATUS_SUCCESS);
+            }
+        }
         return STATUS_SUCCESS;
     }
     NTSTATUS status = STATUS_SUCCESS;
