@@ -155,11 +155,13 @@ static VOID Worker(PVOID context) {
                     }
                 }
             }
-            /* Avoid polling CPUCP mailbox on every idle tick when both domains stay at floor. */
+            /* Avoid polling CPUCP mailbox on every idle tick when both domains stay at floor,
+             * and never poke CPUCP while screen is off at floor (Prime CL5 returns BUSY). */
+            BOOLEAN display_on = (InterlockedCompareExchange(&Sm.DisplayOn, 0, 0) != 0);
             BOOLEAN need_observe = opp_changed ||
                                    Sm.Applied[0] > 0 || Sm.Applied[1] > 0 ||
                                    !Sm.LastObservation ||
-                                   (KeQueryInterruptTime() - Sm.LastObservation) >= 5000000ULL;
+                                   (display_on && (KeQueryInterruptTime() - Sm.LastObservation) >= 5000000ULL);
             if (healthy && need_observe && !NT_SUCCESS(SmObserve())) healthy = FALSE;
             if (!healthy) {
                 /* A failed observer must not leave the last high request in
@@ -167,10 +169,11 @@ static VOID Worker(PVOID context) {
                 SafeLevels();
                 SmObserve();
                 down[0] = down[1] = 0;
-            } else {
-                SmDdrUpdate();
             }
         }
+        /* Always update DDR/RPMh sleep plan regardless of SCMI/CPUCP health:
+         * APPS_RSC is independent of CPUCP, and Prime CL5 must not block TCS 3/5 setup! */
+        SmDdrUpdate();
         InterlockedExchange(&Sm.Fault, SmRecoverySample(&Sm.Recovery, healthy));
         timeout.QuadPart = -(LONGLONG)SmPollInterval100ns();
     }
