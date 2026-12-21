@@ -351,9 +351,9 @@ static VOID DdrInitSleepBaselineLocked(VOID) {
             }
         }
     }
-    /* Android SLEEP TCS 3 PHY LDOs (ldof1, ldog3) — NEVER AMC-read VRM (slv 4)! */
-    static const CHAR *const kVrmNames[2] = {"ldof1", "ldog3"};
-    for (ULONG i = 0; i < 2u; i++) {
+    /* Android SLEEP TCS 3 PHY LDOs + UFS refclk (clka8) -- NEVER AMC-read VRM (slv 4)! */
+    static const CHAR *const kVrmNames[3] = {"ldof1", "ldog3", "clka8"};
+    for (ULONG i = 0; i < 3u; i++) {
         ULONG addr = 0u;
         if (DdrCmdDbFindVrm(Sm.Ddr.CmdDb, kVrmNames[i], &addr))
             Sm.Ddr.VrmAddr[i] = addr;
@@ -425,14 +425,12 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
         static const ULONG kCoreIdx[3]  = {0u, 1u, 5u}; /* SH1, SN0, CN0 */
         static const ULONG kCoreWake[3] = {0x60000001u, 0x60004001u, 0x60000001u};
         static const ULONG kUefiOrder[6] = {4u, 7u, 8u, 3u, 6u, 2u}; /* MM0, IP0, QUP1, SN4, CN1, SN2 */
-        /* Stage 1 bisect ladder (26.12.21.6) -- Core-5 BCMs alone PASSED 708 entries, All-11 with SN2-unvote CRASHED:
-         *   Mode 1: Core 5 BCMs ONLY + cx=0, mxc=0, mx=1 RETENTION (NO UEFI BCMs, NO xo=0)
-         *   Mode 2: Core 5 + 4 safe UEFI BCMs (MM0/IP0/QUP1/SN4) + cx=0, mxc=0, mx=1 (NO CN1/SN2, NO xo=0)
-         *   Mode 3: Mode 2 + CN1 (UNVOTE) + SN2 (FLOOR 0x60000001) + cx=0, mxc=0, mx=1 (NO xo=0)
-         *   Mode 4: Mode 3 + xo=0 (full CXSD + DDR + AOSD attempt with SN2 safe at floor)
-         *   Mode 5: Same as Mode 4 (legacy alias) */
+        /* Stage 2 ladder (26.12.21.7) -- Modes 1..4 keep SN2 floor; Modes 5..6 interlock with UFS_PHY_GDSC==OFF:
+         *   Mode 1..4: Same as 26.12.21.6 (SN2 floor 0x60000001)
+         *   Mode 5: Mode 4 + SN2 FULL UNVOTE (0x60000000), interlocked with UFS_PHY_GDSC==OFF!
+         *   Mode 6: Mode 5 + clka8 (0x45504) OFF/ON, interlocked with UFS_PHY_GDSC==OFF! */
         ULONG uefi_n = (target_level == 1u) ? 0u : (target_level == 2u ? 4u : 6u);
-        BOOLEAN sn2_full = FALSE; /* NEVER full-unvote SN2 (Aggre1 NoC / UFS+PCIe) */
+        BOOLEAN sn2_full = (target_level >= 5u);
         BOOLEAN do_arc   = (target_level >= 1u);
         BOOLEAN do_mxc   = (target_level >= 1u);
         BOOLEAN do_xo    = (target_level >= 4u);
@@ -472,20 +470,12 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
         Sm.Ddr.Plan[0].Count = ns0;
         Sm.Ddr.Plan[0].RespMask = 0u;
 
-        /* TCS 4 (SLEEP1): [Mode 6: ldof1/ldog3 LPM+OFF (exact Android SLEEP TCS 3)] then cx/mxc/mx/xo -> 0/1 (LAST!). */
+        /* TCS 4 (SLEEP1): [Mode 6: clka8 enable=0] then cx/mxc/mx/xo -> 0/1 (LAST!). */
         ULONG ns1 = 0u;
-        if (target_level >= 6u) {
-            /* ldof1 (idx 0), ldog3 (idx 1): mode=4 (LPM), enable=0 (exact Android SLEEP TCS 3) */
-            for (ULONG i = 0u; i < 2u; i++) {
-                if (Sm.Ddr.VrmAddr[i] && ns1 + 2u <= 12u) {
-                    Sm.Ddr.Plan[1].Addr[ns1] = Sm.Ddr.VrmAddr[i] + 0x8u;
-                    Sm.Ddr.Plan[1].Data[ns1] = 4u;
-                    ns1++;
-                    Sm.Ddr.Plan[1].Addr[ns1] = Sm.Ddr.VrmAddr[i] + 0x4u;
-                    Sm.Ddr.Plan[1].Data[ns1] = 0u;
-                    ns1++;
-                }
-            }
+        if (target_level >= 6u && Sm.Ddr.VrmAddr[2]) {
+            Sm.Ddr.Plan[1].Addr[ns1] = Sm.Ddr.VrmAddr[2] + 0x4u;
+            Sm.Ddr.Plan[1].Data[ns1] = 0u;
+            ns1++;
         }
         if (do_arc && Sm.Ddr.ArcAddr[1] && Sm.Ddr.ArcOrig[1] > 0u) {
             Sm.Ddr.Plan[1].Addr[ns1] = Sm.Ddr.ArcAddr[1];
@@ -536,19 +526,11 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
             wresp0 |= (1u << nw0);
             nw0++;
         }
-        if (target_level >= 6u) {
-            for (ULONG i = 0u; i < 2u; i++) {
-                if (Sm.Ddr.VrmAddr[i] && nw0 + 2u <= 16u) {
-                    Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.VrmAddr[i] + 0x8u;
-                    Sm.Ddr.Plan[2].Data[nw0] = 7u;
-                    wresp0 |= (1u << nw0);
-                    nw0++;
-                    Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.VrmAddr[i] + 0x4u;
-                    Sm.Ddr.Plan[2].Data[nw0] = 1u;
-                    wresp0 |= (1u << nw0);
-                    nw0++;
-                }
-            }
+        if (target_level >= 6u && Sm.Ddr.VrmAddr[2]) {
+            Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.VrmAddr[2] + 0x4u;
+            Sm.Ddr.Plan[2].Data[nw0] = 1u;
+            wresp0 |= (1u << nw0);
+            nw0++;
         }
         Sm.Ddr.Plan[2].Count = nw0;
         Sm.Ddr.Plan[2].RespMask = wresp0;
@@ -618,6 +600,13 @@ BOOLEAN SmDdrPrepareAppsPcAtomic(VOID) {
     if ((gen & 1L) != 0)
         goto done; /* Worker() is updating Plan[] right now */
     __dmb(_ARM64_BARRIER_ISH);
+
+    /* Hardware safety interlock for Mode 5/6 (SN2 full unvote / clka8 OFF):
+     * NEVER enter apps-pc with SN2=0 or clka8=0 while UFS_PHY_GDSC PWR_ON (bit 31) is still 1! */
+    if (Sm.Ddr.SleepPlanMode >= 5u && Sm.Ddr.UfsGdsc) {
+        if ((READ_REGISTER_ULONG((PULONG)(Sm.Ddr.UfsGdsc + 0x004u)) & 0x80000000u) != 0u)
+            goto done;
+    }
 
     if ((ULONG)gen == Sm.Ddr.SleepFlushedGen) {
         allow = TRUE; /* Fast path: hardware TCS 3..6 already matches current plan */
@@ -777,6 +766,8 @@ static VOID DdrEnsureMapped(VOID) {
     }
     pa.QuadPart = DDR_RPMH_STATS_PHYS;
     Sm.Ddr.RpmhStats = (PUCHAR)MmMapIoSpaceEx(pa, DDR_RPMH_STATS_SIZE, PAGE_READONLY | PAGE_NOCACHE);
+    pa.QuadPart = 0x00177000ULL;
+    Sm.Ddr.UfsGdsc = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READONLY | PAGE_NOCACHE);
     if (!Sm.Ddr.CmdDb || !Sm.Ddr.Rsc) {
         Sm.Ddr.LastStatus = STATUS_INSUFFICIENT_RESOURCES;
         return;
@@ -1008,6 +999,10 @@ VOID SmDdrUpdate(VOID) {
 }
 
 VOID SmDdrClose(VOID) {
+    if (Sm.Ddr.UfsGdsc) {
+        MmUnmapIoSpace(Sm.Ddr.UfsGdsc, PAGE_SIZE);
+        Sm.Ddr.UfsGdsc = NULL;
+    }
     if (Sm.Ddr.RpmhStats) {
         MmUnmapIoSpace(Sm.Ddr.RpmhStats, DDR_RPMH_STATS_SIZE);
         Sm.Ddr.RpmhStats = NULL;

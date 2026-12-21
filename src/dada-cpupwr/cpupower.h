@@ -77,6 +77,7 @@ typedef struct {
     BOOLEAN SleepBaselineReady;
     ULONG UfsAutoHibern8;
     ULONG UfsAhitApplied;
+    PUCHAR UfsGdsc;             /* 0x00177000 (1 page RO) for UFS_PHY_GDSC PWR_ON interlock */
 } SM_DDR;
 typedef struct {
     PUCHAR Mailbox, Doorbell;
