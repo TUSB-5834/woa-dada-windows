@@ -139,6 +139,9 @@ static __forceinline LONG SmPsciSleepChecked(ULONG cpu, ULONG state, UCHAR kind)
         ULONGLONG dt = after - now;
         ULONGLONG isr = _ReadStatusReg(ARM64_SYSREG(3, 0, 12, 1, 0)); /* ISR_EL1 */
         if (dt < 288ULL && isr == 0ULL) {
+            InterlockedExchange(&Sm.LastBounceState, (LONG)state);
+            InterlockedExchange(&Sm.LastBounceDt, (LONG)dt);
+            InterlockedExchange(&Sm.LastBounceCpu, (LONG)cpu);
             LONG streak = InterlockedIncrement(&Sm.PsciBounceStreak[cpu]);
             InterlockedIncrement(&Sm.PsciBounceCount[cpu]);
             if (streak >= 4) {

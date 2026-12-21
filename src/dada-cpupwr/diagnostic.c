@@ -306,9 +306,9 @@ NTSTATUS SmControl(PDEVICE_OBJECT device, PIRP irp) {
             out[9] = (ULONG)InterlockedCompareExchange(&Sm.AppsPcRejects, 0, 0);
             out[10] = (ULONG)InterlockedCompareExchange(&Sm.AppsPcLastErr, 0, 0);
             out[11] = Sm.PlatformIdleMode;
-            out[12] = (ULONG)InterlockedCompareExchange(&Sm.AllCoresIdleMask, 0, 0);
-            out[13] = (ULONG)InterlockedCompareExchange(&Sm.PlatformIdlePreExec, 0, 0);
-            out[14] = (ULONG)InterlockedCompareExchange(&Sm.PlatformIdleComplete, 0, 0);
+            out[12] = (ULONG)InterlockedCompareExchange(&Sm.LastBounceState, 0, 0);
+            out[13] = (ULONG)InterlockedCompareExchange(&Sm.LastBounceDt, 0, 0);
+            out[14] = (ULONG)InterlockedCompareExchange(&Sm.LastBounceCpu, 0, 0);
             out[15] = (ULONG)InterlockedCompareExchange(&Sm.ResidencyQueries, 0, 0);
             bytes = 16u * sizeof(ULONG);
             status = STATUS_SUCCESS;

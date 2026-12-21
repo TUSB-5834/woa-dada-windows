@@ -241,6 +241,10 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path) {
     Sm.PsciVersion = (ULONG)SmPsci(SM_PSCI_VERSION, 0u);
     Sm.PsciSuspendFeatures = SmPsci(SM_PSCI_FEATURES, SM_CPU_SUSPEND);
     Sm.PsciSetModeFeatures = SmPsci(SM_PSCI_FEATURES, SM_PSCI_SET_SUSPEND_MODE);
+    if (Sm.PsciSetModeFeatures >= 0 && (Sm.PsciSuspendFeatures & 1)) {
+        LONG osi_rc = SmPsci(SM_PSCI_SET_SUSPEND_MODE, 1u);
+        InterlockedExchange(&Sm.ClusterIdleLastErr, osi_rc);
+    }
     if (SmReadUlongParam(L"EnableRetention", 1) != 0)
         Sm.Retention = Sm.PsciSuspendFeatures >= 0 ? 1 : 0;
     else
