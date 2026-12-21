@@ -624,10 +624,11 @@ BOOLEAN SmDdrPrepareAppsPcAtomic(VOID) {
             goto done;
     }
 
-    /* Upstream rpmh-rsc.c tcs_invalidate(): ONLY write CMD_ENABLE = 0 (never Control/Wait). */
+    /* Upstream rpmh-rsc.c tcs_invalidate(): clear CMD_ENABLE and CMD_WAIT_FOR_CMPL. */
     for (ULONG k = 0; k < 4u; k++) {
         ULONG b = DDR_RSC_TCS_OFF + (DDR_SLEEP_TCS0 + k) * DDR_RSC_TCS_STRIDE;
-        if (!DdrRscWriteSync(rsc, b + layout->Enable, 0u)) {
+        if (!DdrRscWriteSync(rsc, b + layout->Enable, 0u) ||
+            !DdrRscWriteSync(rsc, b + layout->Wait, 0u)) {
             Sm.Ddr.SleepFails++;
             goto done;
         }
@@ -669,7 +670,8 @@ BOOLEAN SmDdrPrepareAppsPcAtomic(VOID) {
             mask |= (1u << i);
         }
         __dsb(_ARM64_BARRIER_SY);
-        ok = DdrRscWriteSync(rsc, b + layout->Enable, mask);
+        ok = DdrRscWriteSync(rsc, b + layout->Wait, p->RespMask) &&
+             DdrRscWriteSync(rsc, b + layout->Enable, mask);
         if (ok)
             mask_armed |= (1u << k);
     }
