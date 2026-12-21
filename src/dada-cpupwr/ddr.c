@@ -477,17 +477,12 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
         Sm.Ddr.Plan[0].Count = ns0;
         Sm.Ddr.Plan[0].RespMask = 0u;
 
-        /* TCS 4 (SLEEP1): [Mode 6+: clka8=0] [Mode 7: ldof1/ldog3/ldoj1/ldoi3 LPM+OFF] then cx/mxc/mx/xo -> 0 (LAST!) */
+        /* TCS 4 (SLEEP1): [Mode 7: ldof1/ldog3 LPM+OFF (exact Android SLEEP TCS 3)] then cx/mxc/mx/xo -> 0 (LAST!).
+         * NEVER put UFS-owned clka8/ldoj1/ldoi3 in SLEEP TCS without ufs_qcom_dev_ref_clk_ctrl(false). */
         ULONG ns1 = 0u;
-        if (target_level >= 6u && Sm.Ddr.VrmAddr[0]) {
-            /* clka8 (UFS 38.4 MHz PMIC XO refclk buffer): enable=0 */
-            Sm.Ddr.Plan[1].Addr[ns1] = Sm.Ddr.VrmAddr[0] + 0x4u;
-            Sm.Ddr.Plan[1].Data[ns1] = 0u;
-            ns1++;
-        }
         if (target_level >= 7u) {
-            /* ldof1, ldog3, ldoj1, ldoi3: mode=4 (LPM), enable=0 (exact Android sleep sequence) */
-            for (ULONG i = 1u; i < 5u; i++) {
+            /* ldof1 (idx 1), ldog3 (idx 2): mode=4 (LPM), enable=0 (exact Android SLEEP TCS 3) */
+            for (ULONG i = 1u; i <= 2u; i++) {
                 if (Sm.Ddr.VrmAddr[i] && ns1 + 2u <= 12u) {
                     Sm.Ddr.Plan[1].Addr[ns1] = Sm.Ddr.VrmAddr[i] + 0x8u;
                     Sm.Ddr.Plan[1].Data[ns1] = 4u;
@@ -547,14 +542,8 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
             wresp0 |= (1u << nw0);
             nw0++;
         }
-        if (target_level >= 6u && Sm.Ddr.VrmAddr[0]) {
-            Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.VrmAddr[0] + 0x4u;
-            Sm.Ddr.Plan[2].Data[nw0] = 1u;
-            wresp0 |= (1u << nw0);
-            nw0++;
-        }
         if (target_level >= 7u) {
-            for (ULONG i = 1u; i < 5u; i++) {
+            for (ULONG i = 1u; i <= 2u; i++) {
                 if (Sm.Ddr.VrmAddr[i] && nw0 + 2u <= 16u) {
                     Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.VrmAddr[i] + 0x8u;
                     Sm.Ddr.Plan[2].Data[nw0] = 7u;
@@ -663,10 +652,11 @@ BOOLEAN SmDdrPrepareAppsPcAtomic(VOID) {
             goto done;
     }
 
-    /* Upstream rpmh-rsc.c tcs_invalidate(): ONLY write CMD_ENABLE = 0 (never Control/Wait). */
+    /* Upstream rpmh-rsc.c tcs_invalidate(): clear CMD_ENABLE and CMD_WAIT_FOR_CMPL. */
     for (ULONG k = 0; k < 4u; k++) {
         ULONG b = DDR_RSC_TCS_OFF + (DDR_SLEEP_TCS0 + k) * DDR_RSC_TCS_STRIDE;
-        if (!DdrRscWriteSync(rsc, b + layout->Enable, 0u)) {
+        if (!DdrRscWriteSync(rsc, b + layout->Enable, 0u) ||
+            !DdrRscWriteSync(rsc, b + layout->Wait, 0u)) {
             Sm.Ddr.SleepFails++;
             goto done;
         }
@@ -708,7 +698,8 @@ BOOLEAN SmDdrPrepareAppsPcAtomic(VOID) {
             mask |= (1u << i);
         }
         __dsb(_ARM64_BARRIER_SY);
-        ok = DdrRscWriteSync(rsc, b + layout->Enable, mask);
+        ok = DdrRscWriteSync(rsc, b + layout->Wait, p->RespMask) &&
+             DdrRscWriteSync(rsc, b + layout->Enable, mask);
         if (ok)
             mask_armed |= (1u << k);
     }
