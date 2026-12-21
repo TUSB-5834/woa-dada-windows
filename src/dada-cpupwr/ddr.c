@@ -422,58 +422,103 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
          *   Mode 3: + MM0, IP0, QUP1, SN4 (UNVOTE)                      [PROVEN SAFE]
          *   Mode 4: Mode 3 + CN1 (UNVOTE) + SN2 (FLOOR 0x60000001)
          *   Mode 5: Mode 3 + CN1 (FLOOR 0x60000001) + SN2 (FLOOR 0x60000001) */
-        static const ULONG kCoreIdx[3]  = {0u, 1u, 5u}; /* SH1, SN0, CN0 */
-        static const ULONG kCoreWake[3] = {0x60000001u, 0x60004001u, 0x60000001u};
-        static const ULONG kUefiOrder[6] = {4u, 7u, 8u, 3u, 6u, 2u}; /* MM0, IP0, QUP1, SN4, CN1, SN2 */
-        /* Stage 2 diagnostic ladder (26.12.21.8):
-         *   Mode 1..4: Same as 26.12.21.6 (SN2 floor 0x60000001, ARCs enabled)
-         *   Mode 5: ALL 11 BCMs including SN2=0x60000000, NO ARC unvotes (cx/mx/mxc/xo untouched!), UFS_GDSC==OFF interlocked!
-         *           -> Isolates whether SN2=0 itself crashes vs CXSD/AOSD wakeup!
-         *   Mode 6: Mode 4 (SN2 floor 0x60000001 + cx=0,mxc=0,mx=1,xo=0) + clka8 (0x45504) OFF/ON, UFS_GDSC==OFF interlocked! */
-        ULONG uefi_n = (target_level == 1u) ? 0u : (target_level == 2u ? 4u : 6u);
+        /* Stage 2 fix (26.12.21.9) -- ACV release fixed to 0x40000000 (VALID=0!) + exact Android VCD commit grouping:
+         *   VCD 0: MC0 (commit=1)
+         *   VCD 1: SH0 (commit=0), SH1 (commit=1)
+         *   VCD 3: SN2 (commit=0), SN4 (commit=0), SN0 (commit=1)
+         *   VCD 4: MM0 (commit=1)
+         *   VCD 5: CN1 (commit=0), CN0 (commit=1)
+         *   VCD 7: IP0 (commit=1)
+         *   VCD 8: QUP1 (commit=1)
+         *   VCD 13: ACV (commit=1)
+         *   Mode 1..4: SN2 floor (0x20000001, commit=0), ARCs enabled, ACV=0x40000000
+         *   Mode 5: SN2=0x0 (commit=0, valid=0) + all BCMs + cx=0,mxc=0,mx=1,xo=0 + clka8=0 (UFS_GDSC==OFF interlocked)
+         *   Mode 6: Mode 4 (SN2 floor 0x20000001) + clka8=0 (UFS_GDSC==OFF interlocked) */
+        BOOLEAN do_uefi  = (target_level >= 2u);
+        BOOLEAN do_cn1   = (target_level >= 3u);
         BOOLEAN sn2_full = (target_level == 5u);
-        BOOLEAN do_arc   = (target_level >= 1u && target_level != 5u);
-        BOOLEAN do_mxc   = (target_level >= 1u && target_level != 5u);
-        BOOLEAN do_xo    = (target_level == 4u || target_level == 6u);
+        BOOLEAN do_arc   = (target_level >= 1u);
+        BOOLEAN do_mxc   = (target_level >= 1u);
+        BOOLEAN do_xo    = (target_level >= 4u);
+        BOOLEAN do_clka8 = (target_level >= 5u);
         ULONG mx_sleep   = 1u; /* Android mx.lvl=1 RETENTION always */
 
         ULONG ns0 = 0u, nw1 = 0u, wresp1 = 0u;
-        /* TCS 3 (SLEEP0): Core 5 BCMs + selected UEFI BCMs */
+        /* TCS 3 (SLEEP0): exact Android VCD commit grouping */
+        /* VCD 0: MC0 (commit=1, valid=0) */
         if (Sm.Ddr.Mc0Addr) {
             Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.Mc0Addr;
             Sm.Ddr.Plan[0].Data[ns0] = DDR_BCM_TCS_UNVOTE;
             ns0++;
         }
+        /* VCD 1: SH0 (commit=0, valid=0), SH1 (commit=1, valid=0) */
         if (Sm.Ddr.Sh0Addr) {
             Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.Sh0Addr;
-            Sm.Ddr.Plan[0].Data[ns0] = 0u; /* commit=0 (exact Android SH0!) */
+            Sm.Ddr.Plan[0].Data[ns0] = 0u;
             ns0++;
         }
-        for (ULONG i = 0; i < 3u; i++) {
-            ULONG idx = kCoreIdx[i];
-            if (Sm.Ddr.BcmAddr[idx]) {
-                Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.BcmAddr[idx];
-                Sm.Ddr.Plan[0].Data[ns0] = DDR_BCM_TCS_UNVOTE;
-                ns0++;
-            }
+        if (Sm.Ddr.BcmAddr[0]) { /* SH1 */
+            Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.BcmAddr[0];
+            Sm.Ddr.Plan[0].Data[ns0] = DDR_BCM_TCS_UNVOTE;
+            ns0++;
         }
-        for (ULONG i = 0; i < uefi_n; i++) {
-            ULONG idx = kUefiOrder[i];
-            if (Sm.Ddr.BcmAddr[idx] && (Sm.Ddr.BcmOrig[idx] & (1u << 29))) {
-                ULONG slp_val = DDR_BCM_TCS_UNVOTE;
-                if (idx == 2u && !sn2_full)
-                    slp_val = 0x60000001u;
-                Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.BcmAddr[idx];
-                Sm.Ddr.Plan[0].Data[ns0] = slp_val;
-                ns0++;
-            }
+        /* VCD 3: SN2 (commit=0), SN4 (commit=0), SN0 (commit=1) */
+        if (do_cn1 && Sm.Ddr.BcmAddr[2] && (Sm.Ddr.BcmOrig[2] & (1u << 29))) { /* SN2 */
+            Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.BcmAddr[2];
+            Sm.Ddr.Plan[0].Data[ns0] = sn2_full ? 0u : 0x20000001u;
+            ns0++;
+        }
+        if (do_uefi && Sm.Ddr.BcmAddr[3] && (Sm.Ddr.BcmOrig[3] & (1u << 29))) { /* SN4 */
+            Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.BcmAddr[3];
+            Sm.Ddr.Plan[0].Data[ns0] = 0u;
+            ns0++;
+        }
+        if (Sm.Ddr.BcmAddr[1]) { /* SN0 */
+            Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.BcmAddr[1];
+            Sm.Ddr.Plan[0].Data[ns0] = DDR_BCM_TCS_UNVOTE;
+            ns0++;
+        }
+        /* VCD 4: MM0 (commit=1) */
+        if (do_uefi && Sm.Ddr.BcmAddr[4] && (Sm.Ddr.BcmOrig[4] & (1u << 29))) {
+            Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.BcmAddr[4];
+            Sm.Ddr.Plan[0].Data[ns0] = DDR_BCM_TCS_UNVOTE;
+            ns0++;
+        }
+        /* VCD 5: CN1 (commit=0), CN0 (commit=1) */
+        if (do_cn1 && Sm.Ddr.BcmAddr[6] && (Sm.Ddr.BcmOrig[6] & (1u << 29))) { /* CN1 */
+            Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.BcmAddr[6];
+            Sm.Ddr.Plan[0].Data[ns0] = 0u;
+            ns0++;
+        }
+        if (Sm.Ddr.BcmAddr[5]) { /* CN0 */
+            Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.BcmAddr[5];
+            Sm.Ddr.Plan[0].Data[ns0] = DDR_BCM_TCS_UNVOTE;
+            ns0++;
+        }
+        /* VCD 7: IP0 (commit=1) */
+        if (do_uefi && Sm.Ddr.BcmAddr[7] && (Sm.Ddr.BcmOrig[7] & (1u << 29))) {
+            Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.BcmAddr[7];
+            Sm.Ddr.Plan[0].Data[ns0] = DDR_BCM_TCS_UNVOTE;
+            ns0++;
+        }
+        /* VCD 8: QUP1 (commit=1) */
+        if (do_uefi && Sm.Ddr.BcmAddr[8] && (Sm.Ddr.BcmOrig[8] & (1u << 29))) {
+            Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.BcmAddr[8];
+            Sm.Ddr.Plan[0].Data[ns0] = DDR_BCM_TCS_UNVOTE;
+            ns0++;
+        }
+        /* VCD 13: ACV (commit=1, valid=0 -- ensures ACV is NEVER left asserted during apps-pc!) */
+        if (Sm.Ddr.AcvAddr && ns0 < 16u) {
+            Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.AcvAddr;
+            Sm.Ddr.Plan[0].Data[ns0] = DDR_BCM_TCS_UNVOTE;
+            ns0++;
         }
         Sm.Ddr.Plan[0].Count = ns0;
         Sm.Ddr.Plan[0].RespMask = 0u;
 
-        /* TCS 4 (SLEEP1): [Mode 6: clka8 enable=0] then cx/mxc/mx/xo -> 0/1 (LAST!). */
+        /* TCS 4 (SLEEP1): [Mode 5/6: clka8 enable=0] then cx/mxc/mx/xo -> 0/1 (LAST!). */
         ULONG ns1 = 0u;
-        if (target_level >= 6u && Sm.Ddr.VrmAddr[2]) {
+        if (do_clka8 && Sm.Ddr.VrmAddr[2]) {
             Sm.Ddr.Plan[1].Addr[ns1] = Sm.Ddr.VrmAddr[2] + 0x4u;
             Sm.Ddr.Plan[1].Data[ns1] = 0u;
             ns1++;
@@ -527,7 +572,7 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
             wresp0 |= (1u << nw0);
             nw0++;
         }
-        if (target_level >= 6u && Sm.Ddr.VrmAddr[2]) {
+        if (do_clka8 && Sm.Ddr.VrmAddr[2]) {
             Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.VrmAddr[2] + 0x4u;
             Sm.Ddr.Plan[2].Data[nw0] = 1u;
             wresp0 |= (1u << nw0);
@@ -536,7 +581,7 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
         Sm.Ddr.Plan[2].Count = nw0;
         Sm.Ddr.Plan[2].RespMask = wresp0;
 
-        /* TCS 6 (WAKE1): Core 5 BCMs + selected UEFI BCMs restore */
+        /* TCS 6 (WAKE1): exact Android VCD commit grouping restore */
         if (Sm.Ddr.Mc0Addr) {
             Sm.Ddr.Plan[3].Addr[nw1] = Sm.Ddr.Mc0Addr;
             Sm.Ddr.Plan[3].Data[nw1] = DDR_BCM_TCS_CMD(DDR_FLOOR_VOTE, DDR_FLOOR_VOTE);
@@ -545,26 +590,59 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
         }
         if (Sm.Ddr.Sh0Addr) {
             Sm.Ddr.Plan[3].Addr[nw1] = Sm.Ddr.Sh0Addr;
-            Sm.Ddr.Plan[3].Data[nw1] = DDR_BCM_TCS_CMD(DDR_FLOOR_VOTE, DDR_FLOOR_VOTE) & ~DDR_BCM_TCS_UNVOTE; /* commit=0, NOACK */
+            Sm.Ddr.Plan[3].Data[nw1] = DDR_BCM_TCS_CMD(DDR_FLOOR_VOTE, DDR_FLOOR_VOTE) & ~DDR_BCM_TCS_UNVOTE;
             nw1++;
         }
-        for (ULONG i = 0; i < 3u; i++) {
-            ULONG idx = kCoreIdx[i];
-            if (Sm.Ddr.BcmAddr[idx]) {
-                Sm.Ddr.Plan[3].Addr[nw1] = Sm.Ddr.BcmAddr[idx];
-                Sm.Ddr.Plan[3].Data[nw1] = kCoreWake[i];
-                wresp1 |= (1u << nw1);
-                nw1++;
-            }
+        if (Sm.Ddr.BcmAddr[0]) { /* SH1 (VCD 1 commit=1) */
+            Sm.Ddr.Plan[3].Addr[nw1] = Sm.Ddr.BcmAddr[0];
+            Sm.Ddr.Plan[3].Data[nw1] = 0x60000001u;
+            wresp1 |= (1u << nw1);
+            nw1++;
         }
-        for (ULONG i = 0; i < uefi_n; i++) {
-            ULONG idx = kUefiOrder[i];
-            if (Sm.Ddr.BcmAddr[idx] && (Sm.Ddr.BcmOrig[idx] & (1u << 29))) {
-                Sm.Ddr.Plan[3].Addr[nw1] = Sm.Ddr.BcmAddr[idx];
-                Sm.Ddr.Plan[3].Data[nw1] = Sm.Ddr.BcmOrig[idx] | DDR_BCM_TCS_UNVOTE;
-                wresp1 |= (1u << nw1);
-                nw1++;
-            }
+        if (do_cn1 && Sm.Ddr.BcmAddr[2] && (Sm.Ddr.BcmOrig[2] & (1u << 29))) { /* SN2 (VCD 3 commit=0) */
+            Sm.Ddr.Plan[3].Addr[nw1] = Sm.Ddr.BcmAddr[2];
+            Sm.Ddr.Plan[3].Data[nw1] = Sm.Ddr.BcmOrig[2] & ~DDR_BCM_TCS_UNVOTE;
+            nw1++;
+        }
+        if (do_uefi && Sm.Ddr.BcmAddr[3] && (Sm.Ddr.BcmOrig[3] & (1u << 29))) { /* SN4 (VCD 3 commit=0) */
+            Sm.Ddr.Plan[3].Addr[nw1] = Sm.Ddr.BcmAddr[3];
+            Sm.Ddr.Plan[3].Data[nw1] = Sm.Ddr.BcmOrig[3] & ~DDR_BCM_TCS_UNVOTE;
+            nw1++;
+        }
+        if (Sm.Ddr.BcmAddr[1]) { /* SN0 (VCD 3 commit=1) */
+            Sm.Ddr.Plan[3].Addr[nw1] = Sm.Ddr.BcmAddr[1];
+            Sm.Ddr.Plan[3].Data[nw1] = 0x60004001u;
+            wresp1 |= (1u << nw1);
+            nw1++;
+        }
+        if (do_uefi && Sm.Ddr.BcmAddr[4] && (Sm.Ddr.BcmOrig[4] & (1u << 29))) { /* MM0 (VCD 4 commit=1) */
+            Sm.Ddr.Plan[3].Addr[nw1] = Sm.Ddr.BcmAddr[4];
+            Sm.Ddr.Plan[3].Data[nw1] = Sm.Ddr.BcmOrig[4] | DDR_BCM_TCS_UNVOTE;
+            wresp1 |= (1u << nw1);
+            nw1++;
+        }
+        if (do_cn1 && Sm.Ddr.BcmAddr[6] && (Sm.Ddr.BcmOrig[6] & (1u << 29))) { /* CN1 (VCD 5 commit=0) */
+            Sm.Ddr.Plan[3].Addr[nw1] = Sm.Ddr.BcmAddr[6];
+            Sm.Ddr.Plan[3].Data[nw1] = Sm.Ddr.BcmOrig[6] & ~DDR_BCM_TCS_UNVOTE;
+            nw1++;
+        }
+        if (Sm.Ddr.BcmAddr[5]) { /* CN0 (VCD 5 commit=1) */
+            Sm.Ddr.Plan[3].Addr[nw1] = Sm.Ddr.BcmAddr[5];
+            Sm.Ddr.Plan[3].Data[nw1] = 0x60000001u;
+            wresp1 |= (1u << nw1);
+            nw1++;
+        }
+        if (do_uefi && Sm.Ddr.BcmAddr[7] && (Sm.Ddr.BcmOrig[7] & (1u << 29))) { /* IP0 (VCD 7 commit=1) */
+            Sm.Ddr.Plan[3].Addr[nw1] = Sm.Ddr.BcmAddr[7];
+            Sm.Ddr.Plan[3].Data[nw1] = Sm.Ddr.BcmOrig[7] | DDR_BCM_TCS_UNVOTE;
+            wresp1 |= (1u << nw1);
+            nw1++;
+        }
+        if (do_uefi && Sm.Ddr.BcmAddr[8] && (Sm.Ddr.BcmOrig[8] & (1u << 29))) { /* QUP1 (VCD 8 commit=1) */
+            Sm.Ddr.Plan[3].Addr[nw1] = Sm.Ddr.BcmAddr[8];
+            Sm.Ddr.Plan[3].Data[nw1] = Sm.Ddr.BcmOrig[8] | DDR_BCM_TCS_UNVOTE;
+            wresp1 |= (1u << nw1);
+            nw1++;
         }
         Sm.Ddr.Plan[3].Count = nw1;
         Sm.Ddr.Plan[3].RespMask = wresp1;
@@ -968,8 +1046,10 @@ VOID SmDdrUpdate(VOID) {
             Sm.Ddr.AcvVote = 1u;
         }
     } else if (NT_SUCCESS(st) && want_acv_release) {
+        /* MUST use DDR_BCM_TCS_UNVOTE (0x40000000: commit=1, valid=0)!
+         * Previously DDR_BCM_TCS_CMD(0,0) = 0x60000000 had valid=1, which kept ACV asserted and blocked ddr/cxsd/aosd! */
         if (NT_SUCCESS(DdrRpmhWriteSingleLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, Sm.Ddr.AcvAddr,
-                                                DDR_BCM_TCS_CMD(0u, 0u)))) {
+                                                DDR_BCM_TCS_UNVOTE))) {
             Sm.Ddr.AcvVote = 0u;
         }
     }
