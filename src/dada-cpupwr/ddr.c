@@ -422,151 +422,126 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
          *   Mode 3: + MM0, IP0, QUP1, SN4 (UNVOTE)                      [PROVEN SAFE]
          *   Mode 4: Mode 3 + CN1 (UNVOTE) + SN2 (FLOOR 0x60000001)
          *   Mode 5: Mode 3 + CN1 (FLOOR 0x60000001) + SN2 (FLOOR 0x60000001) */
-        /* Stage 2 fix (26.12.21.9) -- ACV release fixed to 0x40000000 (VALID=0!) + exact Android VCD commit grouping:
-         *   VCD 0: MC0 (commit=1)
-         *   VCD 1: SH0 (commit=0), SH1 (commit=1)
-         *   VCD 3: SN2 (commit=0), SN4 (commit=0), SN0 (commit=1)
-         *   VCD 4: MM0 (commit=1)
-         *   VCD 5: CN1 (commit=0), CN0 (commit=1)
-         *   VCD 7: IP0 (commit=1)
-         *   VCD 8: QUP1 (commit=1)
-         *   VCD 13: ACV (commit=1)
-         *   Mode 1..4: SN2 floor (0x20000001, commit=0), ARCs enabled, ACV=0x40000000
-         *   Mode 5: SN2=0x0 (commit=0, valid=0) + all BCMs + cx=0,mxc=0,mx=1,xo=0 + clka8=0 (UFS_GDSC==OFF interlocked)
-         *   Mode 6: Mode 4 (SN2 floor 0x20000001) + clka8=0 (UFS_GDSC==OFF interlocked) */
-        BOOLEAN do_uefi  = (target_level >= 2u);
-        BOOLEAN do_cn1   = (target_level >= 3u);
-        BOOLEAN sn2_full = (target_level == 5u);
-        BOOLEAN do_arc   = (target_level >= 1u);
-        BOOLEAN do_mxc   = (target_level >= 1u);
-        BOOLEAN do_xo    = (target_level >= 4u);
-        BOOLEAN do_clka8 = (target_level >= 5u);
+        /* Stage 2 Android-exact single-TCS layout (26.12.21.10):
+         *   Android ONLY uses TCS 3 (SLEEP0, 16 slots) and TCS 5 (WAKE0, 16 slots) -- TCS 4 & TCS 6 are EMPTY!
+         *   Mode 1: All 10 BCMs + ACV + cx=0, mxc=0, mx=1 (14 cmds in TCS 3, 13 cmds in TCS 5)
+         *   Mode 2: Mode 1 + xo=0 (15 cmds in TCS 3, 14 cmds in TCS 5)
+         *   Mode 3: Mode 2 + clka8=0 (16 cmds in TCS 3, 15 cmds in TCS 5, UFS_GDSC==OFF interlocked!)
+         *   Note: SN2 is NEVER placed in SLEEP TCS 3 (matches Android; managed in Active set if needed). */
+        BOOLEAN do_xo    = (target_level >= 2u);
+        BOOLEAN do_clka8 = (target_level >= 3u);
         ULONG mx_sleep   = 1u; /* Android mx.lvl=1 RETENTION always */
 
-        ULONG ns0 = 0u, nw1 = 0u, wresp1 = 0u;
-        /* TCS 3 (SLEEP0): exact Android VCD commit grouping */
-        /* VCD 0: MC0 (commit=1, valid=0) */
-        if (Sm.Ddr.Mc0Addr) {
+        ULONG ns0 = 0u, nw0 = 0u, wresp0 = 0u;
+
+        /* === TCS 3 (SLEEP0): ALL BCMs (exact Android VCD grouping) + ACV + clka8 + ARCs (<= 16 cmds!) === */
+        if (Sm.Ddr.Mc0Addr) { /* VCD 0 */
             Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.Mc0Addr;
             Sm.Ddr.Plan[0].Data[ns0] = DDR_BCM_TCS_UNVOTE;
             ns0++;
         }
-        /* VCD 1: SH0 (commit=0, valid=0), SH1 (commit=1, valid=0) */
-        if (Sm.Ddr.Sh0Addr) {
+        if (Sm.Ddr.Sh0Addr) { /* VCD 1 commit=0 */
             Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.Sh0Addr;
             Sm.Ddr.Plan[0].Data[ns0] = 0u;
             ns0++;
         }
-        if (Sm.Ddr.BcmAddr[0]) { /* SH1 */
+        if (Sm.Ddr.BcmAddr[0]) { /* SH1 VCD 1 commit=1 */
             Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.BcmAddr[0];
             Sm.Ddr.Plan[0].Data[ns0] = DDR_BCM_TCS_UNVOTE;
             ns0++;
         }
-        /* VCD 3: SN2 (commit=0), SN4 (commit=0), SN0 (commit=1) */
-        if (do_cn1 && Sm.Ddr.BcmAddr[2] && (Sm.Ddr.BcmOrig[2] & (1u << 29))) { /* SN2 */
-            Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.BcmAddr[2];
-            Sm.Ddr.Plan[0].Data[ns0] = sn2_full ? 0u : 0x20000001u;
-            ns0++;
-        }
-        if (do_uefi && Sm.Ddr.BcmAddr[3] && (Sm.Ddr.BcmOrig[3] & (1u << 29))) { /* SN4 */
+        if (Sm.Ddr.BcmAddr[3] && (Sm.Ddr.BcmOrig[3] & (1u << 29))) { /* SN4 VCD 3 commit=0 */
             Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.BcmAddr[3];
             Sm.Ddr.Plan[0].Data[ns0] = 0u;
             ns0++;
         }
-        if (Sm.Ddr.BcmAddr[1]) { /* SN0 */
+        if (Sm.Ddr.BcmAddr[1]) { /* SN0 VCD 3 commit=1 */
             Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.BcmAddr[1];
             Sm.Ddr.Plan[0].Data[ns0] = DDR_BCM_TCS_UNVOTE;
             ns0++;
         }
-        /* VCD 4: MM0 (commit=1) */
-        if (do_uefi && Sm.Ddr.BcmAddr[4] && (Sm.Ddr.BcmOrig[4] & (1u << 29))) {
+        if (Sm.Ddr.BcmAddr[4] && (Sm.Ddr.BcmOrig[4] & (1u << 29))) { /* MM0 VCD 4 */
             Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.BcmAddr[4];
             Sm.Ddr.Plan[0].Data[ns0] = DDR_BCM_TCS_UNVOTE;
             ns0++;
         }
-        /* VCD 5: CN1 (commit=0), CN0 (commit=1) */
-        if (do_cn1 && Sm.Ddr.BcmAddr[6] && (Sm.Ddr.BcmOrig[6] & (1u << 29))) { /* CN1 */
+        if (Sm.Ddr.BcmAddr[6] && (Sm.Ddr.BcmOrig[6] & (1u << 29))) { /* CN1 VCD 5 commit=0 */
             Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.BcmAddr[6];
             Sm.Ddr.Plan[0].Data[ns0] = 0u;
             ns0++;
         }
-        if (Sm.Ddr.BcmAddr[5]) { /* CN0 */
+        if (Sm.Ddr.BcmAddr[5]) { /* CN0 VCD 5 commit=1 */
             Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.BcmAddr[5];
             Sm.Ddr.Plan[0].Data[ns0] = DDR_BCM_TCS_UNVOTE;
             ns0++;
         }
-        /* VCD 7: IP0 (commit=1) */
-        if (do_uefi && Sm.Ddr.BcmAddr[7] && (Sm.Ddr.BcmOrig[7] & (1u << 29))) {
+        if (Sm.Ddr.BcmAddr[7] && (Sm.Ddr.BcmOrig[7] & (1u << 29))) { /* IP0 VCD 7 */
             Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.BcmAddr[7];
             Sm.Ddr.Plan[0].Data[ns0] = DDR_BCM_TCS_UNVOTE;
             ns0++;
         }
-        /* VCD 8: QUP1 (commit=1) */
-        if (do_uefi && Sm.Ddr.BcmAddr[8] && (Sm.Ddr.BcmOrig[8] & (1u << 29))) {
+        if (Sm.Ddr.BcmAddr[8] && (Sm.Ddr.BcmOrig[8] & (1u << 29))) { /* QUP1 VCD 8 */
             Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.BcmAddr[8];
             Sm.Ddr.Plan[0].Data[ns0] = DDR_BCM_TCS_UNVOTE;
             ns0++;
         }
-        /* VCD 13: ACV (commit=1, valid=0 -- ensures ACV is NEVER left asserted during apps-pc!) */
-        if (Sm.Ddr.AcvAddr && ns0 < 16u) {
+        if (Sm.Ddr.AcvAddr && ns0 < 16u) { /* ACV VCD 13 */
             Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.AcvAddr;
             Sm.Ddr.Plan[0].Data[ns0] = DDR_BCM_TCS_UNVOTE;
+            ns0++;
+        }
+        if (do_clka8 && Sm.Ddr.VrmAddr[2] && ns0 < 16u) { /* clka8 OFF */
+            Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.VrmAddr[2] + 0x4u;
+            Sm.Ddr.Plan[0].Data[ns0] = 0u;
+            ns0++;
+        }
+        if (Sm.Ddr.ArcAddr[1] && Sm.Ddr.ArcOrig[1] > 0u && ns0 < 16u) { /* cx=0 */
+            Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.ArcAddr[1];
+            Sm.Ddr.Plan[0].Data[ns0] = 0u;
+            ns0++;
+        }
+        if (Sm.Ddr.ArcAddr[3] && Sm.Ddr.ArcOrig[3] > 0u && ns0 < 16u) { /* mxc=0 */
+            Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.ArcAddr[3];
+            Sm.Ddr.Plan[0].Data[ns0] = 0u;
+            ns0++;
+        }
+        if (Sm.Ddr.ArcAddr[2] && Sm.Ddr.ArcOrig[2] > 0u && ns0 < 16u) { /* mx=1 RETENTION */
+            Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.ArcAddr[2];
+            Sm.Ddr.Plan[0].Data[ns0] = mx_sleep;
+            ns0++;
+        }
+        if (do_xo && Sm.Ddr.ArcAddr[0] && Sm.Ddr.ArcOrig[0] > 0u && ns0 < 16u) { /* xo=0 */
+            Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.ArcAddr[0];
+            Sm.Ddr.Plan[0].Data[ns0] = 0u;
             ns0++;
         }
         Sm.Ddr.Plan[0].Count = ns0;
         Sm.Ddr.Plan[0].RespMask = 0u;
 
-        /* TCS 4 (SLEEP1): [Mode 5/6: clka8 enable=0] then cx/mxc/mx/xo -> 0/1 (LAST!). */
-        ULONG ns1 = 0u;
-        if (do_clka8 && Sm.Ddr.VrmAddr[2]) {
-            Sm.Ddr.Plan[1].Addr[ns1] = Sm.Ddr.VrmAddr[2] + 0x4u;
-            Sm.Ddr.Plan[1].Data[ns1] = 0u;
-            ns1++;
-        }
-        if (do_arc && Sm.Ddr.ArcAddr[1] && Sm.Ddr.ArcOrig[1] > 0u) {
-            Sm.Ddr.Plan[1].Addr[ns1] = Sm.Ddr.ArcAddr[1];
-            Sm.Ddr.Plan[1].Data[ns1] = 0u;
-            ns1++;
-        }
-        if (do_arc && do_mxc && Sm.Ddr.ArcAddr[3] && Sm.Ddr.ArcOrig[3] > 0u) {
-            Sm.Ddr.Plan[1].Addr[ns1] = Sm.Ddr.ArcAddr[3];
-            Sm.Ddr.Plan[1].Data[ns1] = 0u;
-            ns1++;
-        }
-        if (do_arc && Sm.Ddr.ArcAddr[2] && Sm.Ddr.ArcOrig[2] > 0u) {
-            Sm.Ddr.Plan[1].Addr[ns1] = Sm.Ddr.ArcAddr[2];
-            Sm.Ddr.Plan[1].Data[ns1] = mx_sleep;
-            ns1++;
-        }
-        if (do_arc && do_xo && Sm.Ddr.ArcAddr[0] && Sm.Ddr.ArcOrig[0] > 0u) {
-            Sm.Ddr.Plan[1].Addr[ns1] = Sm.Ddr.ArcAddr[0];
-            Sm.Ddr.Plan[1].Data[ns1] = 0u;
-            ns1++;
-        }
-        Sm.Ddr.Plan[1].Count = ns1;
+        /* TCS 4 (SLEEP1): EMPTY (matches Android!) */
+        Sm.Ddr.Plan[1].Count = 0u;
         Sm.Ddr.Plan[1].RespMask = 0u;
 
-        /* TCS 5 (WAKE0): xo -> orig, mx -> orig, mxc -> orig, cx -> orig (FIRST, ACK!) */
-        ULONG nw0 = 0u, wresp0 = 0u;
-        if (do_arc && do_xo && Sm.Ddr.ArcAddr[0] && Sm.Ddr.ArcOrig[0] > 0u) {
+        /* === TCS 5 (WAKE0): ARCs + clka8 FIRST, then BCMs restore (ALL in TCS 5, <= 15 cmds!) === */
+        if (do_xo && Sm.Ddr.ArcAddr[0] && Sm.Ddr.ArcOrig[0] > 0u) {
             Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.ArcAddr[0];
             Sm.Ddr.Plan[2].Data[nw0] = Sm.Ddr.ArcOrig[0];
             wresp0 |= (1u << nw0);
             nw0++;
         }
-        if (do_arc && Sm.Ddr.ArcAddr[2] && Sm.Ddr.ArcOrig[2] > 0u) {
+        if (Sm.Ddr.ArcAddr[2] && Sm.Ddr.ArcOrig[2] > 0u) {
             Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.ArcAddr[2];
             Sm.Ddr.Plan[2].Data[nw0] = Sm.Ddr.ArcOrig[2];
             wresp0 |= (1u << nw0);
             nw0++;
         }
-        if (do_arc && do_mxc && Sm.Ddr.ArcAddr[3] && Sm.Ddr.ArcOrig[3] > 0u) {
+        if (Sm.Ddr.ArcAddr[3] && Sm.Ddr.ArcOrig[3] > 0u) {
             Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.ArcAddr[3];
             Sm.Ddr.Plan[2].Data[nw0] = Sm.Ddr.ArcOrig[3];
             wresp0 |= (1u << nw0);
             nw0++;
         }
-        if (do_arc && Sm.Ddr.ArcAddr[1] && Sm.Ddr.ArcOrig[1] > 0u) {
+        if (Sm.Ddr.ArcAddr[1] && Sm.Ddr.ArcOrig[1] > 0u) {
             Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.ArcAddr[1];
             Sm.Ddr.Plan[2].Data[nw0] = Sm.Ddr.ArcOrig[1];
             wresp0 |= (1u << nw0);
@@ -578,74 +553,69 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
             wresp0 |= (1u << nw0);
             nw0++;
         }
+        if (Sm.Ddr.Mc0Addr) {
+            Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.Mc0Addr;
+            Sm.Ddr.Plan[2].Data[nw0] = DDR_BCM_TCS_CMD(DDR_FLOOR_VOTE, DDR_FLOOR_VOTE);
+            wresp0 |= (1u << nw0);
+            nw0++;
+        }
+        if (Sm.Ddr.Sh0Addr) {
+            Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.Sh0Addr;
+            Sm.Ddr.Plan[2].Data[nw0] = DDR_BCM_TCS_CMD(DDR_FLOOR_VOTE, DDR_FLOOR_VOTE) & ~DDR_BCM_TCS_UNVOTE;
+            nw0++;
+        }
+        if (Sm.Ddr.BcmAddr[0]) { /* SH1 */
+            Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.BcmAddr[0];
+            Sm.Ddr.Plan[2].Data[nw0] = 0x60000001u;
+            wresp0 |= (1u << nw0);
+            nw0++;
+        }
+        if (Sm.Ddr.BcmAddr[3] && (Sm.Ddr.BcmOrig[3] & (1u << 29))) { /* SN4 commit=0 */
+            Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.BcmAddr[3];
+            Sm.Ddr.Plan[2].Data[nw0] = Sm.Ddr.BcmOrig[3] & ~DDR_BCM_TCS_UNVOTE;
+            nw0++;
+        }
+        if (Sm.Ddr.BcmAddr[1]) { /* SN0 commit=1 */
+            Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.BcmAddr[1];
+            Sm.Ddr.Plan[2].Data[nw0] = 0x60004001u;
+            wresp0 |= (1u << nw0);
+            nw0++;
+        }
+        if (Sm.Ddr.BcmAddr[4] && (Sm.Ddr.BcmOrig[4] & (1u << 29))) { /* MM0 */
+            Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.BcmAddr[4];
+            Sm.Ddr.Plan[2].Data[nw0] = Sm.Ddr.BcmOrig[4] | DDR_BCM_TCS_UNVOTE;
+            wresp0 |= (1u << nw0);
+            nw0++;
+        }
+        if (Sm.Ddr.BcmAddr[6] && (Sm.Ddr.BcmOrig[6] & (1u << 29))) { /* CN1 commit=0 */
+            Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.BcmAddr[6];
+            Sm.Ddr.Plan[2].Data[nw0] = Sm.Ddr.BcmOrig[6] & ~DDR_BCM_TCS_UNVOTE;
+            nw0++;
+        }
+        if (Sm.Ddr.BcmAddr[5]) { /* CN0 commit=1 */
+            Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.BcmAddr[5];
+            Sm.Ddr.Plan[2].Data[nw0] = 0x60000001u;
+            wresp0 |= (1u << nw0);
+            nw0++;
+        }
+        if (Sm.Ddr.BcmAddr[7] && (Sm.Ddr.BcmOrig[7] & (1u << 29))) { /* IP0 */
+            Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.BcmAddr[7];
+            Sm.Ddr.Plan[2].Data[nw0] = Sm.Ddr.BcmOrig[7] | DDR_BCM_TCS_UNVOTE;
+            wresp0 |= (1u << nw0);
+            nw0++;
+        }
+        if (Sm.Ddr.BcmAddr[8] && (Sm.Ddr.BcmOrig[8] & (1u << 29))) { /* QUP1 */
+            Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.BcmAddr[8];
+            Sm.Ddr.Plan[2].Data[nw0] = Sm.Ddr.BcmOrig[8] | DDR_BCM_TCS_UNVOTE;
+            wresp0 |= (1u << nw0);
+            nw0++;
+        }
         Sm.Ddr.Plan[2].Count = nw0;
         Sm.Ddr.Plan[2].RespMask = wresp0;
 
-        /* TCS 6 (WAKE1): exact Android VCD commit grouping restore */
-        if (Sm.Ddr.Mc0Addr) {
-            Sm.Ddr.Plan[3].Addr[nw1] = Sm.Ddr.Mc0Addr;
-            Sm.Ddr.Plan[3].Data[nw1] = DDR_BCM_TCS_CMD(DDR_FLOOR_VOTE, DDR_FLOOR_VOTE);
-            wresp1 |= (1u << nw1);
-            nw1++;
-        }
-        if (Sm.Ddr.Sh0Addr) {
-            Sm.Ddr.Plan[3].Addr[nw1] = Sm.Ddr.Sh0Addr;
-            Sm.Ddr.Plan[3].Data[nw1] = DDR_BCM_TCS_CMD(DDR_FLOOR_VOTE, DDR_FLOOR_VOTE) & ~DDR_BCM_TCS_UNVOTE;
-            nw1++;
-        }
-        if (Sm.Ddr.BcmAddr[0]) { /* SH1 (VCD 1 commit=1) */
-            Sm.Ddr.Plan[3].Addr[nw1] = Sm.Ddr.BcmAddr[0];
-            Sm.Ddr.Plan[3].Data[nw1] = 0x60000001u;
-            wresp1 |= (1u << nw1);
-            nw1++;
-        }
-        if (do_cn1 && Sm.Ddr.BcmAddr[2] && (Sm.Ddr.BcmOrig[2] & (1u << 29))) { /* SN2 (VCD 3 commit=0) */
-            Sm.Ddr.Plan[3].Addr[nw1] = Sm.Ddr.BcmAddr[2];
-            Sm.Ddr.Plan[3].Data[nw1] = Sm.Ddr.BcmOrig[2] & ~DDR_BCM_TCS_UNVOTE;
-            nw1++;
-        }
-        if (do_uefi && Sm.Ddr.BcmAddr[3] && (Sm.Ddr.BcmOrig[3] & (1u << 29))) { /* SN4 (VCD 3 commit=0) */
-            Sm.Ddr.Plan[3].Addr[nw1] = Sm.Ddr.BcmAddr[3];
-            Sm.Ddr.Plan[3].Data[nw1] = Sm.Ddr.BcmOrig[3] & ~DDR_BCM_TCS_UNVOTE;
-            nw1++;
-        }
-        if (Sm.Ddr.BcmAddr[1]) { /* SN0 (VCD 3 commit=1) */
-            Sm.Ddr.Plan[3].Addr[nw1] = Sm.Ddr.BcmAddr[1];
-            Sm.Ddr.Plan[3].Data[nw1] = 0x60004001u;
-            wresp1 |= (1u << nw1);
-            nw1++;
-        }
-        if (do_uefi && Sm.Ddr.BcmAddr[4] && (Sm.Ddr.BcmOrig[4] & (1u << 29))) { /* MM0 (VCD 4 commit=1) */
-            Sm.Ddr.Plan[3].Addr[nw1] = Sm.Ddr.BcmAddr[4];
-            Sm.Ddr.Plan[3].Data[nw1] = Sm.Ddr.BcmOrig[4] | DDR_BCM_TCS_UNVOTE;
-            wresp1 |= (1u << nw1);
-            nw1++;
-        }
-        if (do_cn1 && Sm.Ddr.BcmAddr[6] && (Sm.Ddr.BcmOrig[6] & (1u << 29))) { /* CN1 (VCD 5 commit=0) */
-            Sm.Ddr.Plan[3].Addr[nw1] = Sm.Ddr.BcmAddr[6];
-            Sm.Ddr.Plan[3].Data[nw1] = Sm.Ddr.BcmOrig[6] & ~DDR_BCM_TCS_UNVOTE;
-            nw1++;
-        }
-        if (Sm.Ddr.BcmAddr[5]) { /* CN0 (VCD 5 commit=1) */
-            Sm.Ddr.Plan[3].Addr[nw1] = Sm.Ddr.BcmAddr[5];
-            Sm.Ddr.Plan[3].Data[nw1] = 0x60000001u;
-            wresp1 |= (1u << nw1);
-            nw1++;
-        }
-        if (do_uefi && Sm.Ddr.BcmAddr[7] && (Sm.Ddr.BcmOrig[7] & (1u << 29))) { /* IP0 (VCD 7 commit=1) */
-            Sm.Ddr.Plan[3].Addr[nw1] = Sm.Ddr.BcmAddr[7];
-            Sm.Ddr.Plan[3].Data[nw1] = Sm.Ddr.BcmOrig[7] | DDR_BCM_TCS_UNVOTE;
-            wresp1 |= (1u << nw1);
-            nw1++;
-        }
-        if (do_uefi && Sm.Ddr.BcmAddr[8] && (Sm.Ddr.BcmOrig[8] & (1u << 29))) { /* QUP1 (VCD 8 commit=1) */
-            Sm.Ddr.Plan[3].Addr[nw1] = Sm.Ddr.BcmAddr[8];
-            Sm.Ddr.Plan[3].Data[nw1] = Sm.Ddr.BcmOrig[8] | DDR_BCM_TCS_UNVOTE;
-            wresp1 |= (1u << nw1);
-            nw1++;
-        }
-        Sm.Ddr.Plan[3].Count = nw1;
-        Sm.Ddr.Plan[3].RespMask = wresp1;
+        /* TCS 6 (WAKE1): EMPTY (matches Android!) */
+        Sm.Ddr.Plan[3].Count = 0u;
+        Sm.Ddr.Plan[3].RespMask = 0u;
     }
 
     Sm.Ddr.SleepPlanMode = target_level;
@@ -680,9 +650,9 @@ BOOLEAN SmDdrPrepareAppsPcAtomic(VOID) {
         goto done; /* Worker() is updating Plan[] right now */
     __dmb(_ARM64_BARRIER_ISH);
 
-    /* Hardware safety interlock for Mode 5/6 (SN2 full unvote / clka8 OFF):
-     * NEVER enter apps-pc with SN2=0 or clka8=0 while UFS_PHY_GDSC PWR_ON (bit 31) is still 1! */
-    if (Sm.Ddr.SleepPlanMode >= 5u && Sm.Ddr.UfsGdsc) {
+    /* Hardware safety interlock for Mode >= 3 (clka8 OFF):
+     * NEVER enter apps-pc with clka8=0 while UFS_PHY_GDSC PWR_ON (bit 31) is still 1! */
+    if (Sm.Ddr.SleepPlanMode >= 3u && Sm.Ddr.UfsGdsc) {
         if ((READ_REGISTER_ULONG((PULONG)(Sm.Ddr.UfsGdsc + 0x004u)) & 0x80000000u) != 0u)
             goto done;
     }
