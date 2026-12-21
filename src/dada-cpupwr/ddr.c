@@ -422,15 +422,19 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
          *   Mode 3: + MM0, IP0, QUP1, SN4 (UNVOTE)                      [PROVEN SAFE]
          *   Mode 4: Mode 3 + CN1 (UNVOTE) + SN2 (FLOOR 0x60000001)
          *   Mode 5: Mode 3 + CN1 (FLOOR 0x60000001) + SN2 (FLOOR 0x60000001) */
-        /* Stage 2 Android-exact single-TCS layout (26.12.21.10):
-         *   Android ONLY uses TCS 3 (SLEEP0, 16 slots) and TCS 5 (WAKE0, 16 slots) -- TCS 4 & TCS 6 are EMPTY!
-         *   Mode 1: All 10 BCMs + ACV + cx=0, mxc=0, mx=1 (14 cmds in TCS 3, 13 cmds in TCS 5)
-         *   Mode 2: Mode 1 + xo=0 (15 cmds in TCS 3, 14 cmds in TCS 5)
-         *   Mode 3: Mode 2 + clka8=0 (16 cmds in TCS 3, 15 cmds in TCS 5, UFS_GDSC==OFF interlocked!)
-         *   Note: SN2 is NEVER placed in SLEEP TCS 3 (matches Android; managed in Active set if needed). */
-        BOOLEAN do_xo    = (target_level >= 2u);
-        BOOLEAN do_clka8 = (target_level >= 3u);
+        /* Stage 2 Android-exact single-TCS layout (26.12.21.13) with RSC_DRV_CMD_WAIT_FOR_CMPL:
+         *   Mode 1: All 10 BCMs + ACV (DDR ONLY, no ARC cx/mxc/mx/xo collapse)
+         *   Mode 2: Mode 1 + cx=1, mxc=1, mx=1 (ARC retention only, no full CXSD)
+         *   Mode 3: Mode 1 + cx=0, mxc=0, mx=1 (full CXSD + DDR, no xo=0)
+         *   Mode 4: Mode 3 + xo=0 (full AOSD + CXSD + DDR, no clka8=0)
+         *   Mode 5: Mode 4 + clka8=0 (full AOSD + UFS refclk OFF, UFS_GDSC==OFF interlocked!)
+         *   Note: SN2 is NEVER placed in SLEEP TCS 3 (managed in Active set by dada_ufspwr). */
+        BOOLEAN do_arc   = (target_level >= 2u);
+        ULONG cx_sleep   = (target_level >= 3u) ? 0u : 1u;
+        ULONG mxc_sleep  = (target_level >= 3u) ? 0u : 1u;
         ULONG mx_sleep   = 1u; /* Android mx.lvl=1 RETENTION always */
+        BOOLEAN do_xo    = (target_level >= 4u);
+        BOOLEAN do_clka8 = (target_level >= 5u);
 
         ULONG ns0 = 0u, nw0 = 0u, wresp0 = 0u;
 
@@ -495,17 +499,17 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
             Sm.Ddr.Plan[0].Data[ns0] = 0u;
             ns0++;
         }
-        if (Sm.Ddr.ArcAddr[1] && Sm.Ddr.ArcOrig[1] > 0u && ns0 < 16u) { /* cx=0 */
+        if (do_arc && Sm.Ddr.ArcAddr[1] && Sm.Ddr.ArcOrig[1] > 0u && ns0 < 16u) { /* cx */
             Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.ArcAddr[1];
-            Sm.Ddr.Plan[0].Data[ns0] = 0u;
+            Sm.Ddr.Plan[0].Data[ns0] = cx_sleep;
             ns0++;
         }
-        if (Sm.Ddr.ArcAddr[3] && Sm.Ddr.ArcOrig[3] > 0u && ns0 < 16u) { /* mxc=0 */
+        if (do_arc && Sm.Ddr.ArcAddr[3] && Sm.Ddr.ArcOrig[3] > 0u && ns0 < 16u) { /* mxc */
             Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.ArcAddr[3];
-            Sm.Ddr.Plan[0].Data[ns0] = 0u;
+            Sm.Ddr.Plan[0].Data[ns0] = mxc_sleep;
             ns0++;
         }
-        if (Sm.Ddr.ArcAddr[2] && Sm.Ddr.ArcOrig[2] > 0u && ns0 < 16u) { /* mx=1 RETENTION */
+        if (do_arc && Sm.Ddr.ArcAddr[2] && Sm.Ddr.ArcOrig[2] > 0u && ns0 < 16u) { /* mx=1 RETENTION */
             Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.ArcAddr[2];
             Sm.Ddr.Plan[0].Data[ns0] = mx_sleep;
             ns0++;
@@ -529,19 +533,19 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
             wresp0 |= (1u << nw0);
             nw0++;
         }
-        if (Sm.Ddr.ArcAddr[2] && Sm.Ddr.ArcOrig[2] > 0u) {
+        if (do_arc && Sm.Ddr.ArcAddr[2] && Sm.Ddr.ArcOrig[2] > 0u) {
             Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.ArcAddr[2];
             Sm.Ddr.Plan[2].Data[nw0] = Sm.Ddr.ArcOrig[2];
             wresp0 |= (1u << nw0);
             nw0++;
         }
-        if (Sm.Ddr.ArcAddr[3] && Sm.Ddr.ArcOrig[3] > 0u) {
+        if (do_arc && Sm.Ddr.ArcAddr[3] && Sm.Ddr.ArcOrig[3] > 0u) {
             Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.ArcAddr[3];
             Sm.Ddr.Plan[2].Data[nw0] = Sm.Ddr.ArcOrig[3];
             wresp0 |= (1u << nw0);
             nw0++;
         }
-        if (Sm.Ddr.ArcAddr[1] && Sm.Ddr.ArcOrig[1] > 0u) {
+        if (do_arc && Sm.Ddr.ArcAddr[1] && Sm.Ddr.ArcOrig[1] > 0u) {
             Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.ArcAddr[1];
             Sm.Ddr.Plan[2].Data[nw0] = Sm.Ddr.ArcOrig[1];
             wresp0 |= (1u << nw0);
@@ -650,9 +654,9 @@ BOOLEAN SmDdrPrepareAppsPcAtomic(VOID) {
         goto done; /* Worker() is updating Plan[] right now */
     __dmb(_ARM64_BARRIER_ISH);
 
-    /* Hardware safety interlock for Mode >= 3 (clka8 OFF):
+    /* Hardware safety interlock for Mode >= 5 (clka8 OFF):
      * NEVER enter apps-pc with clka8=0 while UFS_PHY_GDSC PWR_ON (bit 31) is still 1! */
-    if (Sm.Ddr.SleepPlanMode >= 3u && Sm.Ddr.UfsGdsc) {
+    if (Sm.Ddr.SleepPlanMode >= 5u && Sm.Ddr.UfsGdsc) {
         if ((READ_REGISTER_ULONG((PULONG)(Sm.Ddr.UfsGdsc + 0x004u)) & 0x80000000u) != 0u)
             goto done;
     }
@@ -670,10 +674,11 @@ BOOLEAN SmDdrPrepareAppsPcAtomic(VOID) {
             goto done;
     }
 
-    /* Upstream rpmh-rsc.c tcs_invalidate(): ONLY write CMD_ENABLE = 0 (never Control/Wait). */
+    /* Upstream rpmh-rsc.c rpmh_rsc_invalidate(): clear BOTH CMD_ENABLE and CMD_WAIT_FOR_CMPL! */
     for (ULONG k = 0; k < 4u; k++) {
         ULONG b = DDR_RSC_TCS_OFF + (DDR_SLEEP_TCS0 + k) * DDR_RSC_TCS_STRIDE;
-        if (!DdrRscWriteSync(rsc, b + layout->Enable, 0u)) {
+        if (!DdrRscWriteSync(rsc, b + layout->Enable, 0u) ||
+            !DdrRscWriteSync(rsc, b + layout->Wait, 0u)) {
             Sm.Ddr.SleepFails++;
             goto done;
         }
@@ -692,7 +697,9 @@ BOOLEAN SmDdrPrepareAppsPcAtomic(VOID) {
         goto done;
     }
 
-    /* Upstream rpmh-rsc.c __tcs_buffer_write(): ONLY MsgId, Addr, Data, Enable (never Control/Wait). */
+    /* Upstream rpmh-rsc.c __tcs_buffer_write(): write MsgId, Addr, Data, WAIT_FOR_CMPL, then Enable!
+     * CRITICAL: WAKE TCS MUST set RSC_DRV_CMD_WAIT_FOR_CMPL = p->RespMask so hardware waits for
+     * xo/mx/mxc/cx rails and MC0/SH1/SN0 BCMs to complete in sequence before waking APPS! */
     BOOLEAN ok = TRUE;
     ULONG mask_armed = 0u;
     for (ULONG k = 0; k < 4u && ok; k++) {
@@ -715,7 +722,8 @@ BOOLEAN SmDdrPrepareAppsPcAtomic(VOID) {
             mask |= (1u << i);
         }
         __dsb(_ARM64_BARRIER_SY);
-        ok = DdrRscWriteSync(rsc, b + layout->Enable, mask);
+        ok = DdrRscWriteSync(rsc, b + layout->Wait, p->RespMask) &&
+             DdrRscWriteSync(rsc, b + layout->Enable, mask);
         if (ok)
             mask_armed |= (1u << k);
     }
