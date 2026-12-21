@@ -425,8 +425,12 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
         static const ULONG kCoreIdx[3]  = {0u, 1u, 5u}; /* SH1, SN0, CN0 */
         static const ULONG kCoreWake[3] = {0x60000001u, 0x60004001u, 0x60000001u};
         static const ULONG kUefiOrder[6] = {4u, 7u, 8u, 3u, 6u, 2u}; /* MM0, IP0, QUP1, SN4, CN1, SN2 */
-        static const ULONG kUefiCount[6] = {0u, 1u, 3u, 4u, 6u, 6u};
-        ULONG uefi_n = (target_level <= 5u) ? kUefiCount[target_level] : 6u;
+        ULONG uefi_n = 6u; /* All 6 UEFI BCMs in Mode 1..6 */
+        BOOLEAN sn2_full = (target_level != 4u); /* Only Mode 4 keeps SN2 at floor */
+        BOOLEAN do_arc   = (target_level >= 2u); /* Mode 1 = BCM-only (DDR test), Mode 2+ = ARC */
+        BOOLEAN do_mxc   = (target_level == 2u || target_level == 3u || target_level >= 5u);
+        BOOLEAN do_xo    = (target_level >= 3u); /* Mode 2 = CXSD without XO=0, Mode 3+ = XO=0 */
+        ULONG mx_sleep   = (target_level == 4u) ? 0u : 1u; /* Android mx.lvl=1 RETENTION */
 
         ULONG ns0 = 0u, nw1 = 0u, wresp1 = 0u;
         /* TCS 3 (SLEEP0): Core 5 BCMs + selected UEFI BCMs */
@@ -452,7 +456,7 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
             ULONG idx = kUefiOrder[i];
             if (Sm.Ddr.BcmAddr[idx] && (Sm.Ddr.BcmOrig[idx] & (1u << 29))) {
                 ULONG slp_val = DDR_BCM_TCS_UNVOTE;
-                if (idx == 2u && target_level < 5u) /* SN2: floor in Mode 4, full UNVOTE in Mode 5+ (with UFS Auto-Hibern8) */
+                if (idx == 2u && !sn2_full)
                     slp_val = 0x60000001u;
                 Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.BcmAddr[idx];
                 Sm.Ddr.Plan[0].Data[ns0] = slp_val;
@@ -477,24 +481,22 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
                 }
             }
         }
-        if (Sm.Ddr.ArcAddr[1] && Sm.Ddr.ArcOrig[1] > 0u) {
+        if (do_arc && Sm.Ddr.ArcAddr[1] && Sm.Ddr.ArcOrig[1] > 0u) {
             Sm.Ddr.Plan[1].Addr[ns1] = Sm.Ddr.ArcAddr[1];
             Sm.Ddr.Plan[1].Data[ns1] = 0u;
             ns1++;
         }
-        if (target_level >= 5u && Sm.Ddr.ArcAddr[3] && Sm.Ddr.ArcOrig[3] > 0u) {
+        if (do_arc && do_mxc && Sm.Ddr.ArcAddr[3] && Sm.Ddr.ArcOrig[3] > 0u) {
             Sm.Ddr.Plan[1].Addr[ns1] = Sm.Ddr.ArcAddr[3];
             Sm.Ddr.Plan[1].Data[ns1] = 0u;
             ns1++;
         }
-        if (Sm.Ddr.ArcAddr[2] && Sm.Ddr.ArcOrig[2] > 0u) {
+        if (do_arc && Sm.Ddr.ArcAddr[2] && Sm.Ddr.ArcOrig[2] > 0u) {
             Sm.Ddr.Plan[1].Addr[ns1] = Sm.Ddr.ArcAddr[2];
-            /* Android NEVER votes mx.lvl=0 (full power-off loses SRAM retention when CXSD/DDR enters);
-             * Android votes mx.lvl=1 (0x10 RETENTION) in Mode 5+ so CXSD + AOSD + DDR wake cleanly. */
-            Sm.Ddr.Plan[1].Data[ns1] = (target_level >= 5u) ? 1u : 0u;
+            Sm.Ddr.Plan[1].Data[ns1] = mx_sleep;
             ns1++;
         }
-        if (Sm.Ddr.ArcAddr[0] && Sm.Ddr.ArcOrig[0] > 0u) {
+        if (do_arc && do_xo && Sm.Ddr.ArcAddr[0] && Sm.Ddr.ArcOrig[0] > 0u) {
             Sm.Ddr.Plan[1].Addr[ns1] = Sm.Ddr.ArcAddr[0];
             Sm.Ddr.Plan[1].Data[ns1] = 0u;
             ns1++;
@@ -502,27 +504,27 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
         Sm.Ddr.Plan[1].Count = ns1;
         Sm.Ddr.Plan[1].RespMask = 0u;
 
-        /* TCS 5 (WAKE0): xo -> orig, mx -> orig, [mxc -> orig in Mode 5+], cx -> orig (FIRST, ACK!), then VRM restore */
+        /* TCS 5 (WAKE0): xo -> orig, mx -> orig, mxc -> orig, cx -> orig (FIRST, ACK!) */
         ULONG nw0 = 0u, wresp0 = 0u;
-        if (Sm.Ddr.ArcAddr[0] && Sm.Ddr.ArcOrig[0] > 0u) {
+        if (do_arc && do_xo && Sm.Ddr.ArcAddr[0] && Sm.Ddr.ArcOrig[0] > 0u) {
             Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.ArcAddr[0];
             Sm.Ddr.Plan[2].Data[nw0] = Sm.Ddr.ArcOrig[0];
             wresp0 |= (1u << nw0);
             nw0++;
         }
-        if (Sm.Ddr.ArcAddr[2] && Sm.Ddr.ArcOrig[2] > 0u) {
+        if (do_arc && Sm.Ddr.ArcAddr[2] && Sm.Ddr.ArcOrig[2] > 0u) {
             Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.ArcAddr[2];
             Sm.Ddr.Plan[2].Data[nw0] = Sm.Ddr.ArcOrig[2];
             wresp0 |= (1u << nw0);
             nw0++;
         }
-        if (target_level >= 5u && Sm.Ddr.ArcAddr[3] && Sm.Ddr.ArcOrig[3] > 0u) {
+        if (do_arc && do_mxc && Sm.Ddr.ArcAddr[3] && Sm.Ddr.ArcOrig[3] > 0u) {
             Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.ArcAddr[3];
             Sm.Ddr.Plan[2].Data[nw0] = Sm.Ddr.ArcOrig[3];
             wresp0 |= (1u << nw0);
             nw0++;
         }
-        if (Sm.Ddr.ArcAddr[1] && Sm.Ddr.ArcOrig[1] > 0u) {
+        if (do_arc && Sm.Ddr.ArcAddr[1] && Sm.Ddr.ArcOrig[1] > 0u) {
             Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.ArcAddr[1];
             Sm.Ddr.Plan[2].Data[nw0] = Sm.Ddr.ArcOrig[1];
             wresp0 |= (1u << nw0);
