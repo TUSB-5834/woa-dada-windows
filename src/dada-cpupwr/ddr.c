@@ -351,11 +351,9 @@ static VOID DdrInitSleepBaselineLocked(VOID) {
             }
         }
     }
-    /* Android sleep-set BCMs (MC4, SH5) and VRM clock/PHY LDOs (NEVER AMC-read VRM!). */
-    (VOID)DdrCmdDbFindBcm(Sm.Ddr.CmdDb, "MC4", &Sm.Ddr.Mc4Addr, NULL, NULL);
-    (VOID)DdrCmdDbFindBcm(Sm.Ddr.CmdDb, "SH5", &Sm.Ddr.Sh5Addr, NULL, NULL);
-    static const CHAR *const kVrmNames[5] = {"clka8", "ldof1", "ldog3", "ldoj1", "ldoi3"};
-    for (ULONG i = 0; i < 5u; i++) {
+    /* Android SLEEP TCS 3 PHY LDOs (ldof1, ldog3) — NEVER AMC-read VRM (slv 4)! */
+    static const CHAR *const kVrmNames[2] = {"ldof1", "ldog3"};
+    for (ULONG i = 0; i < 2u; i++) {
         ULONG addr = 0u;
         if (DdrCmdDbFindVrm(Sm.Ddr.CmdDb, kVrmNames[i], &addr))
             Sm.Ddr.VrmAddr[i] = addr;
@@ -461,28 +459,14 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
                 ns0++;
             }
         }
-        /* Mode 6+: Android sleep-set MC4 (0x5005c) + SH5 (0x50060) -> 0x60000000 */
-        if (target_level >= 6u) {
-            if (Sm.Ddr.Mc4Addr && ns0 < 16u) {
-                Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.Mc4Addr;
-                Sm.Ddr.Plan[0].Data[ns0] = 0x60000000u;
-                ns0++;
-            }
-            if (Sm.Ddr.Sh5Addr && ns0 < 16u) {
-                Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.Sh5Addr;
-                Sm.Ddr.Plan[0].Data[ns0] = 0x60000000u;
-                ns0++;
-            }
-        }
         Sm.Ddr.Plan[0].Count = ns0;
         Sm.Ddr.Plan[0].RespMask = 0u;
 
-        /* TCS 4 (SLEEP1): [Mode 7: ldof1/ldog3 LPM+OFF (exact Android SLEEP TCS 3)] then cx/mxc/mx/xo -> 0 (LAST!).
-         * NEVER put UFS-owned clka8/ldoj1/ldoi3 in SLEEP TCS without ufs_qcom_dev_ref_clk_ctrl(false). */
+        /* TCS 4 (SLEEP1): [Mode 6: ldof1/ldog3 LPM+OFF (exact Android SLEEP TCS 3)] then cx/mxc/mx/xo -> 0/1 (LAST!). */
         ULONG ns1 = 0u;
-        if (target_level >= 7u) {
-            /* ldof1 (idx 1), ldog3 (idx 2): mode=4 (LPM), enable=0 (exact Android SLEEP TCS 3) */
-            for (ULONG i = 1u; i <= 2u; i++) {
+        if (target_level >= 6u) {
+            /* ldof1 (idx 0), ldog3 (idx 1): mode=4 (LPM), enable=0 (exact Android SLEEP TCS 3) */
+            for (ULONG i = 0u; i < 2u; i++) {
                 if (Sm.Ddr.VrmAddr[i] && ns1 + 2u <= 12u) {
                     Sm.Ddr.Plan[1].Addr[ns1] = Sm.Ddr.VrmAddr[i] + 0x8u;
                     Sm.Ddr.Plan[1].Data[ns1] = 4u;
@@ -544,8 +528,8 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
             wresp0 |= (1u << nw0);
             nw0++;
         }
-        if (target_level >= 7u) {
-            for (ULONG i = 1u; i <= 2u; i++) {
+        if (target_level >= 6u) {
+            for (ULONG i = 0u; i < 2u; i++) {
                 if (Sm.Ddr.VrmAddr[i] && nw0 + 2u <= 16u) {
                     Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.VrmAddr[i] + 0x8u;
                     Sm.Ddr.Plan[2].Data[nw0] = 7u;
@@ -588,18 +572,6 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
                 Sm.Ddr.Plan[3].Addr[nw1] = Sm.Ddr.BcmAddr[idx];
                 Sm.Ddr.Plan[3].Data[nw1] = Sm.Ddr.BcmOrig[idx] | DDR_BCM_TCS_UNVOTE;
                 wresp1 |= (1u << nw1);
-                nw1++;
-            }
-        }
-        if (target_level >= 6u) {
-            if (Sm.Ddr.Mc4Addr && nw1 < 16u) {
-                Sm.Ddr.Plan[3].Addr[nw1] = Sm.Ddr.Mc4Addr;
-                Sm.Ddr.Plan[3].Data[nw1] = 0x60000001u;
-                nw1++;
-            }
-            if (Sm.Ddr.Sh5Addr && nw1 < 16u) {
-                Sm.Ddr.Plan[3].Addr[nw1] = Sm.Ddr.Sh5Addr;
-                Sm.Ddr.Plan[3].Data[nw1] = 0x60000001u;
                 nw1++;
             }
         }
@@ -852,7 +824,7 @@ VOID SmDdrInitialize(VOID) {
     InterlockedExchange(&Sm.Ddr.Mode, (LONG)mode);
     Sm.Ddr.AcvRelease = SmReadUlongParam(L"EnableIdleAcvRelease", 1u) ? 1u : 0u;
     ULONG smode = SmReadUlongParam(L"EnableRpmhSleep", 0u);
-    if (smode > 7u)
+    if (smode > 6u)
         smode = 0u;
     InterlockedExchange(&Sm.Ddr.SleepMode, (LONG)smode);
     Sm.Ddr.UfsAutoHibern8 = SmReadUlongParam(L"EnableUfsAutoHibern8", 1u) ? 1u : 0u;
@@ -875,7 +847,7 @@ VOID SmDdrSetMode(ULONG mode) {
 }
 
 VOID SmDdrSetSleepMode(ULONG mode) {
-    if (mode > 7u)
+    if (mode > 6u)
         mode = 0u;
     InterlockedExchange(&Sm.Ddr.SleepMode, (LONG)mode);
     InterlockedExchange(&Sm.Ddr.ForceRefresh, 1);
