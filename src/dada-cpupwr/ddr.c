@@ -425,16 +425,16 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
         static const ULONG kCoreIdx[3]  = {0u, 1u, 5u}; /* SH1, SN0, CN0 */
         static const ULONG kCoreWake[3] = {0x60000001u, 0x60004001u, 0x60000001u};
         static const ULONG kUefiOrder[6] = {4u, 7u, 8u, 3u, 6u, 2u}; /* MM0, IP0, QUP1, SN4, CN1, SN2 */
-        /* Surgical bisect ladder for GMU Slumber + APPS RSC coexistence:
-         *   Mode 1: Core 5 BCMs ONLY (MC0/SH0/SH1/SN0/CN0), no UEFI BCMs, no ARCs
-         *   Mode 2: All 11 BCMs (Core 5 + MM0/IP0/QUP1/SN4/CN1/SN2), no ARCs
-         *   Mode 3: Mode 2 + cx=0, mxc=0, mx=1 RETENTION (NO xo=0 -> CXSD + DDR)
-         *   Mode 4: Mode 3 + xo=0 (full CXSD + DDR + AOSD)
+        /* Stage 1 bisect ladder (26.12.21.6) -- Core-5 BCMs alone PASSED 708 entries, All-11 with SN2-unvote CRASHED:
+         *   Mode 1: Core 5 BCMs ONLY + cx=0, mxc=0, mx=1 RETENTION (NO UEFI BCMs, NO xo=0)
+         *   Mode 2: Core 5 + 4 safe UEFI BCMs (MM0/IP0/QUP1/SN4) + cx=0, mxc=0, mx=1 (NO CN1/SN2, NO xo=0)
+         *   Mode 3: Mode 2 + CN1 (UNVOTE) + SN2 (FLOOR 0x60000001) + cx=0, mxc=0, mx=1 (NO xo=0)
+         *   Mode 4: Mode 3 + xo=0 (full CXSD + DDR + AOSD attempt with SN2 safe at floor)
          *   Mode 5: Same as Mode 4 (legacy alias) */
-        ULONG uefi_n = (target_level >= 2u) ? 6u : 0u;
-        BOOLEAN sn2_full = TRUE;
-        BOOLEAN do_arc   = (target_level >= 3u);
-        BOOLEAN do_mxc   = (target_level >= 3u);
+        ULONG uefi_n = (target_level == 1u) ? 0u : (target_level == 2u ? 4u : 6u);
+        BOOLEAN sn2_full = FALSE; /* NEVER full-unvote SN2 (Aggre1 NoC / UFS+PCIe) */
+        BOOLEAN do_arc   = (target_level >= 1u);
+        BOOLEAN do_mxc   = (target_level >= 1u);
         BOOLEAN do_xo    = (target_level >= 4u);
         ULONG mx_sleep   = 1u; /* Android mx.lvl=1 RETENTION always */
 
