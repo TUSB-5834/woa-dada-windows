@@ -422,13 +422,15 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
          *   Mode 3: + MM0, IP0, QUP1, SN4 (UNVOTE)                      [PROVEN SAFE]
          *   Mode 4: Mode 3 + CN1 (UNVOTE) + SN2 (FLOOR 0x60000001)
          *   Mode 5: Mode 3 + CN1 (FLOOR 0x60000001) + SN2 (FLOOR 0x60000001) */
-        /* Stage 2 minimal-to-full bisect ladder (26.12.21.14):
-         *   Mode 1: Canary ONLY (IP0 + QUP1) -- proves TCS 3/5 + CTL_TCS hardware mechanism!
-         *   Mode 2: Mode 1 + DDR (MC0 + SH0 + SH1 + ACV) -- tests DDR self-refresh!
+        /* Stage 2 Android-exact ladder WITHOUT SN4 (26.12.21.15):
+         *   Live Android ipc_logging proved SN4 (0x50020, pcie_mem_noc) is NEVER in TCS 3/5
+         *   and stays voted (0x600105e5) while aosd/cxsd/ddr all increment with Wi-Fi ON!
+         *   Mode 1: Canary ONLY (IP0 + QUP1)
+         *   Mode 2: Mode 1 + DDR (MC0 + SH0 + SH1 + ACV)
          *   Mode 3: Mode 2 + MM0 + CN1 + CN0
-         *   Mode 4: Mode 3 + SN4 + SN0 (full 10 BCMs + ACV)
-         *   Mode 5: Mode 4 + cx=0, mxc=0, mx=1 (full CXSD)
-         *   Mode 6: Mode 5 + xo=0 (full AOSD) */
+         *   Mode 4: Mode 3 + SN0 ONLY (NO SN4!) -- full Android BCM set + ACV -> DDR!
+         *   Mode 5: Mode 4 + cx=0, mxc=0, mx=1 -> CXSD!
+         *   Mode 6: Mode 5 + xo=0 -> AOSD! */
         BOOLEAN do_ddr  = (target_level >= 2u);
         BOOLEAN do_cn   = (target_level >= 3u);
         BOOLEAN do_sn   = (target_level >= 4u);
@@ -454,12 +456,7 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
             Sm.Ddr.Plan[0].Data[ns0] = DDR_BCM_TCS_UNVOTE;
             ns0++;
         }
-        if (do_sn && Sm.Ddr.BcmAddr[3] && (Sm.Ddr.BcmOrig[3] & (1u << 29))) { /* SN4 VCD 3 commit=0 */
-            Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.BcmAddr[3];
-            Sm.Ddr.Plan[0].Data[ns0] = 0u;
-            ns0++;
-        }
-        if (do_sn && Sm.Ddr.BcmAddr[1]) { /* SN0 VCD 3 commit=1 */
+        if (do_sn && Sm.Ddr.BcmAddr[1]) { /* SN0 VCD 3 commit=1 (NEVER touch SN4!) */
             Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.BcmAddr[1];
             Sm.Ddr.Plan[0].Data[ns0] = DDR_BCM_TCS_UNVOTE;
             ns0++;
@@ -563,12 +560,7 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
             wresp0 |= (1u << nw0);
             nw0++;
         }
-        if (do_sn && Sm.Ddr.BcmAddr[3] && (Sm.Ddr.BcmOrig[3] & (1u << 29))) { /* SN4 commit=0 */
-            Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.BcmAddr[3];
-            Sm.Ddr.Plan[2].Data[nw0] = Sm.Ddr.BcmOrig[3] & ~DDR_BCM_TCS_UNVOTE;
-            nw0++;
-        }
-        if (do_sn && Sm.Ddr.BcmAddr[1]) { /* SN0 commit=1 */
+        if (do_sn && Sm.Ddr.BcmAddr[1]) { /* SN0 commit=1 (NEVER touch SN4!) */
             Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.BcmAddr[1];
             Sm.Ddr.Plan[2].Data[nw0] = 0x60004001u;
             wresp0 |= (1u << nw0);
