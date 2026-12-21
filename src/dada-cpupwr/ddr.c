@@ -490,8 +490,8 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
         if (Sm.Ddr.ArcAddr[2] && Sm.Ddr.ArcOrig[2] > 0u) {
             Sm.Ddr.Plan[1].Addr[ns1] = Sm.Ddr.ArcAddr[2];
             /* Android NEVER votes mx.lvl=0 (full power-off loses SRAM retention when CXSD/DDR enters);
-             * Android votes mx.lvl=1 (0x10 RETENTION) in Mode 6+. */
-            Sm.Ddr.Plan[1].Data[ns1] = (target_level >= 6u) ? 1u : 0u;
+             * Android votes mx.lvl=1 (0x10 RETENTION) in Mode 5+ so CXSD + AOSD + DDR wake cleanly. */
+            Sm.Ddr.Plan[1].Data[ns1] = (target_level >= 5u) ? 1u : 0u;
             ns1++;
         }
         if (Sm.Ddr.ArcAddr[0] && Sm.Ddr.ArcOrig[0] > 0u) {
