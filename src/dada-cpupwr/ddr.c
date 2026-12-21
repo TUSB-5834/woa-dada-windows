@@ -505,7 +505,9 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
         }
         if (Sm.Ddr.ArcAddr[2] && Sm.Ddr.ArcOrig[2] > 0u) {
             Sm.Ddr.Plan[1].Addr[ns1] = Sm.Ddr.ArcAddr[2];
-            Sm.Ddr.Plan[1].Data[ns1] = 0u;
+            /* Android NEVER votes mx.lvl=0 (full power-off loses SRAM retention when CXSD/DDR enters);
+             * Android votes mx.lvl=1 (0x10 RETENTION) in Mode 6+. */
+            Sm.Ddr.Plan[1].Data[ns1] = (target_level >= 6u) ? 1u : 0u;
             ns1++;
         }
         if (Sm.Ddr.ArcAddr[0] && Sm.Ddr.ArcOrig[0] > 0u) {
@@ -593,13 +595,11 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
             if (Sm.Ddr.Mc4Addr && nw1 < 16u) {
                 Sm.Ddr.Plan[3].Addr[nw1] = Sm.Ddr.Mc4Addr;
                 Sm.Ddr.Plan[3].Data[nw1] = 0x60000001u;
-                wresp1 |= (1u << nw1);
                 nw1++;
             }
             if (Sm.Ddr.Sh5Addr && nw1 < 16u) {
                 Sm.Ddr.Plan[3].Addr[nw1] = Sm.Ddr.Sh5Addr;
                 Sm.Ddr.Plan[3].Data[nw1] = 0x60000001u;
-                wresp1 |= (1u << nw1);
                 nw1++;
             }
         }
@@ -652,11 +652,10 @@ BOOLEAN SmDdrPrepareAppsPcAtomic(VOID) {
             goto done;
     }
 
-    /* Upstream rpmh-rsc.c tcs_invalidate(): clear CMD_ENABLE and CMD_WAIT_FOR_CMPL. */
+    /* Upstream rpmh-rsc.c tcs_invalidate(): ONLY write CMD_ENABLE = 0 (never Control/Wait). */
     for (ULONG k = 0; k < 4u; k++) {
         ULONG b = DDR_RSC_TCS_OFF + (DDR_SLEEP_TCS0 + k) * DDR_RSC_TCS_STRIDE;
-        if (!DdrRscWriteSync(rsc, b + layout->Enable, 0u) ||
-            !DdrRscWriteSync(rsc, b + layout->Wait, 0u)) {
+        if (!DdrRscWriteSync(rsc, b + layout->Enable, 0u)) {
             Sm.Ddr.SleepFails++;
             goto done;
         }
@@ -698,8 +697,7 @@ BOOLEAN SmDdrPrepareAppsPcAtomic(VOID) {
             mask |= (1u << i);
         }
         __dsb(_ARM64_BARRIER_SY);
-        ok = DdrRscWriteSync(rsc, b + layout->Wait, p->RespMask) &&
-             DdrRscWriteSync(rsc, b + layout->Enable, mask);
+        ok = DdrRscWriteSync(rsc, b + layout->Enable, mask);
         if (ok)
             mask_armed |= (1u << k);
     }
