@@ -425,12 +425,18 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
         static const ULONG kCoreIdx[3]  = {0u, 1u, 5u}; /* SH1, SN0, CN0 */
         static const ULONG kCoreWake[3] = {0x60000001u, 0x60004001u, 0x60000001u};
         static const ULONG kUefiOrder[6] = {4u, 7u, 8u, 3u, 6u, 2u}; /* MM0, IP0, QUP1, SN4, CN1, SN2 */
-        ULONG uefi_n = 6u; /* All 6 UEFI BCMs in Mode 1..6 */
-        BOOLEAN sn2_full = (target_level != 4u); /* Only Mode 4 keeps SN2 at floor */
-        BOOLEAN do_arc   = (target_level >= 2u); /* Mode 1 = BCM-only (DDR test), Mode 2+ = ARC */
-        BOOLEAN do_mxc   = (target_level == 2u || target_level == 3u || target_level >= 5u);
-        BOOLEAN do_xo    = (target_level >= 3u); /* Mode 2 = CXSD without XO=0, Mode 3+ = XO=0 */
-        ULONG mx_sleep   = (target_level == 4u) ? 0u : 1u; /* Android mx.lvl=1 RETENTION */
+        /* Surgical bisect ladder for GMU Slumber + APPS RSC coexistence:
+         *   Mode 1: Core 5 BCMs ONLY (MC0/SH0/SH1/SN0/CN0), no UEFI BCMs, no ARCs
+         *   Mode 2: All 11 BCMs (Core 5 + MM0/IP0/QUP1/SN4/CN1/SN2), no ARCs
+         *   Mode 3: Mode 2 + cx=0, mxc=0, mx=1 RETENTION (NO xo=0 -> CXSD + DDR)
+         *   Mode 4: Mode 3 + xo=0 (full CXSD + DDR + AOSD)
+         *   Mode 5: Same as Mode 4 (legacy alias) */
+        ULONG uefi_n = (target_level >= 2u) ? 6u : 0u;
+        BOOLEAN sn2_full = TRUE;
+        BOOLEAN do_arc   = (target_level >= 3u);
+        BOOLEAN do_mxc   = (target_level >= 3u);
+        BOOLEAN do_xo    = (target_level >= 4u);
+        ULONG mx_sleep   = 1u; /* Android mx.lvl=1 RETENTION always */
 
         ULONG ns0 = 0u, nw1 = 0u, wresp1 = 0u;
         /* TCS 3 (SLEEP0): Core 5 BCMs + selected UEFI BCMs */
@@ -626,11 +632,10 @@ BOOLEAN SmDdrPrepareAppsPcAtomic(VOID) {
             goto done;
     }
 
-    /* Upstream rpmh-rsc.c tcs_invalidate(): clear CMD_ENABLE and CMD_WAIT_FOR_CMPL. */
+    /* Upstream rpmh-rsc.c tcs_invalidate(): ONLY write CMD_ENABLE = 0 (never Control/Wait). */
     for (ULONG k = 0; k < 4u; k++) {
         ULONG b = DDR_RSC_TCS_OFF + (DDR_SLEEP_TCS0 + k) * DDR_RSC_TCS_STRIDE;
-        if (!DdrRscWriteSync(rsc, b + layout->Enable, 0u) ||
-            !DdrRscWriteSync(rsc, b + layout->Wait, 0u)) {
+        if (!DdrRscWriteSync(rsc, b + layout->Enable, 0u)) {
             Sm.Ddr.SleepFails++;
             goto done;
         }
@@ -672,8 +677,7 @@ BOOLEAN SmDdrPrepareAppsPcAtomic(VOID) {
             mask |= (1u << i);
         }
         __dsb(_ARM64_BARRIER_SY);
-        ok = DdrRscWriteSync(rsc, b + layout->Wait, p->RespMask) &&
-             DdrRscWriteSync(rsc, b + layout->Enable, mask);
+        ok = DdrRscWriteSync(rsc, b + layout->Enable, mask);
         if (ok)
             mask_armed |= (1u << k);
     }
