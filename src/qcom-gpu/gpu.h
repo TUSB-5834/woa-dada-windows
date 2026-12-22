@@ -143,6 +143,7 @@ typedef struct {
     ULONG           SmoothUtilPct;      /* EWMA smoothed GPU utilization (0..100%) */
     ULONG           CpuAssistBand;      /* Current CPU-assist cooling band (0 = no cap) */
     ULONGLONG       CpuAssistLast;      /* Timestamp (100ns) of last CPU-assist step */
+    volatile LONG   StandbyBwZero;      /* 1 = GMU DDR/CNOC BW voted to level 0 (UNVOTE) during display-off */
 #endif
 } GPU;
 VOID GpuInitialize(GPU *gpu,GPU_SYNCHRONIZE synchronize,PVOID host);
@@ -222,6 +223,9 @@ NTSTATUS GpuWaitActiveTransition(GPU *gpu);
 NTSTATUS GpuIfpcSetActive(GPU *gpu,BOOLEAN active);
 #endif
 NTSTATUS GpuSetFrequency(GPU *gpu,ULONG index);
+#ifdef QCDX_KM_8750
+NTSTATUS GpuSetStandbyBw(GPU *gpu,BOOLEAN standby);
+#endif
 VOID GpuGovern(GPU *gpu);
 LONG GpuTemperature(GPU *gpu);
 #ifdef QCDX_KM_8750

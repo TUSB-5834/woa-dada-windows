@@ -1171,9 +1171,14 @@ static VOID QcdxPanelGateMdssLocked(QCDX_ADAPTER *a, ULONG level) {
         }
     }
 
+    /* Phase 3B.3: drop GPU GMU DDR/CNOC bandwidth vote (bw=0 UNVOTE on GPU DRV 9)
+     * so GPU does not hold DDR_AUX=1 during display-off standby. */
+    (VOID)GpuSetStandbyBw(&a->Hardware, TRUE);
+
     a->MdssGateCount++;
     QcdxTraceRecord(a, 0xFDu,
                     ((level & 0xFu) << 24) |
+                    (InterlockedCompareExchange(&a->Hardware.StandbyBwZero, 0, 0) ? (1u << 29) : 0u) |
                     (a->MdssMmcxUnvoted ? (1u << 28) : 0u) |
                     (gdscOffOk ? (1u << 23) : 0u) |
                     (a->MdssDsiPllParked ? (1u << 22) : 0u) |
@@ -1191,6 +1196,11 @@ static VOID QcdxPanelUngateMdssLocked(QCDX_ADAPTER *a, BOOLEAN deferDpuRestore) 
 
     ULONG failMask = 0u;
     BOOLEAN wasGdscCollapsed = a->MdssGdscCollapsed;
+
+    /* Restore GPU GMU DDR/CNOC bandwidth vote before ungating MDSS/resuming presents. */
+    if (InterlockedCompareExchange(&a->Hardware.StandbyBwZero, 0, 0) != 0) {
+        (VOID)GpuSetStandbyBw(&a->Hardware, FALSE);
+    }
 
     /* ZERO: restore mmcx.lvl BEFORE uncollapsing MDSS_CORE_GDSC or touching DISP_CC. */
     if (a->MdssMmcxUnvoted) {

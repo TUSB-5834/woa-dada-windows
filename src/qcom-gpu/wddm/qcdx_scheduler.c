@@ -1193,6 +1193,9 @@ VOID QcdxWorker(PVOID context) {
                 }
                 if (NT_SUCCESS(issued)) {
                     failStage = 3u;
+                    if (InterlockedCompareExchange(&a->Hardware.StandbyBwZero, 0, 0) != 0) {
+                        (VOID)GpuSetStandbyBw(&a->Hardware, FALSE);
+                    }
                     KIRQL old;
                     KeAcquireSpinLock(&a->QueueLock, &old);
                     issued = IssueHardwareJob(a, job);

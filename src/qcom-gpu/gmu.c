@@ -121,7 +121,7 @@ static NTSTATUS Bandwidth(GPU *g,PULONG bw) {
             ULONG bandwidth=g->PerfCount?g->PerfBw[j]:2136718;
             if(i==2) {
                 ULONG acvVote=bandwidth>=10687500u?4u:0u;
-                bw[32+j*8+i]=commit|0x20000000|acvVote;
+                bw[32+j*8+i]=acvVote?(commit|0x20000000u|acvVote):commit;
             } else {
                 ULONGLONG peak=(ULONGLONG)bandwidth*widths[i]*1000/((i?4:16)*units[i]);
                 ULONG vote=(ULONG)min(max(peak,1),0x3FFF);
@@ -286,7 +286,12 @@ NTSTATUS GpuSetFrequency(GPU *g,ULONG index) {
     if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !index || index>=g->PerfCount)return STATUS_INVALID_PARAMETER;
     ULONG message[]={0,1,index,index};NTSTATUS status=Send(g,30,message,4);
 
-    if(NT_SUCCESS(status)){g->PerfIndex=index;}
+    if(NT_SUCCESS(status)){
+        g->PerfIndex=index;
+#ifdef QCDX_KM_8750
+        InterlockedExchange(&g->StandbyBwZero,0);
+#endif
+    }
     return status;
 }
 LONG GpuTemperature(GPU *g) {
@@ -405,7 +410,13 @@ static VOID GovernLocked(GPU *g) {
         GpuResponsiveDemand(g->PerfKhz,g->PerfIndex,utilization,maximum,slow,hold);
     target=GpuDelayDown(target,g->PerfIndex,utilization,maximum,&g->DownSamples);
 #endif
+#ifdef QCDX_KM_8750
+    BOOLEAN wasStandbyBw=(InterlockedCompareExchange(&g->StandbyBwZero,0,0)!=0);
+    if(wasStandbyBw && !pending && !active)return;
+    if(target!=g->PerfIndex || wasStandbyBw) {
+#else
     if(target!=g->PerfIndex) {
+#endif
         ULONG previous=g->PerfIndex;
         NTSTATUS status=GpuSetFrequency(g,target);
         if(!NT_SUCCESS(status))g->Fault=(ULONG)status;
@@ -582,6 +593,49 @@ NTSTATUS GpuIfpcSetActive(GPU *g,BOOLEAN active) {
             if(NT_SUCCESS(status)) {
                 g->IfpcBootOobHeld=1u;
                 g->IfpcActive=0u;
+            }
+        }
+    }
+    KeReleaseMutex(&g->PowerLock,FALSE);
+    return status;
+}
+NTSTATUS GpuSetStandbyBw(GPU *g,BOOLEAN standby) {
+    if(!g || KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
+    KeWaitForSingleObject(&g->PowerLock,Executive,KernelMode,FALSE,NULL);
+    NTSTATUS status=STATUS_SUCCESS;
+    if(g->Online && g->Powered && g->Stage>=5 && !g->Fault) {
+        if(standby) {
+            if(InterlockedCompareExchange(&g->StandbyBwZero,0,0)==0) {
+                BOOLEAN idle=FALSE;
+                for(ULONG wait=0;wait<10u;wait++) {
+                    KIRQL old;
+                    KeAcquireSpinLock(&g->RingLock,&old);
+                    ULONGLONG completed=g->Memory.Cpu?*(volatile ULONGLONG *)g->Memory.Cpu:0ULL;
+                    idle=(g->Submitted<=completed);
+                    KeReleaseSpinLock(&g->RingLock,old);
+                    if(idle)break;
+                    LARGE_INTEGER dt;dt.QuadPart=-20000LL;
+                    KeDelayExecutionThread(KernelMode,FALSE,&dt);
+                }
+                if(idle) {
+                    /* Drop GMU DDR/CNOC vote to level 0 (SH0/MC0/ACV/CN0 = 0x40000000 UNVOTE)
+                     * while display is gated off so GPU DRV 9 releases DDR_AUX for ddr/cxsd/aosd! */
+                    ULONG msg[]={0u,1u,1u,0u};
+                    status=Send(g,30,msg,4);
+                    if(NT_SUCCESS(status)) {
+                        g->PerfIndex=1u;
+                        InterlockedExchange(&g->StandbyBwZero,1);
+                    }
+                } else {
+                    status=STATUS_DEVICE_BUSY;
+                }
+            }
+        } else {
+            if(InterlockedCompareExchange(&g->StandbyBwZero,0,0)!=0) {
+                ULONG idx=(g->PerfIndex>=1u && g->PerfIndex<g->PerfCount)?g->PerfIndex:1u;
+                ULONG msg[]={0u,1u,idx,idx};
+                status=Send(g,30,msg,4);
+                InterlockedExchange(&g->StandbyBwZero,0);
             }
         }
     }
