@@ -576,7 +576,7 @@ BOOLEAN SmProcessorNotification(PEPHANDLE handle, ULONG notification, PVOID data
                 }
             }
             if (!slept_ss3) {
-                if (state->ProcessorState == 2u &&
+                if ((state->ProcessorState == 2u || is_plat) &&
                     ((InterlockedCompareExchange(&Sm.ClusterIdleMask, 0, 0) & (1L << domain)) != 0)) {
                     /* QTEE on SM8750 operates in PSCI OSI mode: earlier cores in a cluster enter C4
                      * (0x00000004) and ONLY the last core completing the cluster mask requests CL5

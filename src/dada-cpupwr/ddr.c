@@ -424,24 +424,24 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
          *   Mode 3: + MM0, IP0, QUP1, SN4 (UNVOTE)                      [PROVEN SAFE]
          *   Mode 4: Mode 3 + CN1 (UNVOTE) + SN2 (FLOOR 0x60000001)
          *   Mode 5: Mode 3 + CN1 (FLOOR 0x60000001) + SN2 (FLOOR 0x60000001) */
-        /* Stage 5b full 14-BCM (adding SN4=0x40000000 commit=1!) + CXSD + AOSD (26.12.22.4):
-         *   26.12.22.3 Mode 6 (without DadaUsbOff) proved ADSP stays 100% ALIVE (SLEEPING)
-         *   and APSS-PC sleeps 44.6s (3.0s/sleep), yet CXPC still reported HLOS=1 & DDR_AUX=1!
-         *   DadaRscAudit proved SN4 (0x50020 = 0x20200080, qns_pcie_mem_noc) is the ONLY remaining
-         *   non-zero BCM in APPS_RSC DRV2 not unvoted in TCS 3!
-         *   Mode 1..4: unchanged proven-safe ladder (mx=1, mxc=1, cx=1, cx=0)
-         *   Mode 5: ALL 14 BCMs (incl. SN2=0 + SN0=0x40000000 + SN4=0x40000000 commit=1!)
-         *           + MC4/SH5, NO cx/mxc/mx/xo (all fit in TCS 3/5) -> direct DDR test!
-         *   Mode 6: Mode 5 + cx=0, mxc=1, mx=1, xo=0 (TCS 3+4 SLEEP, TCS 5+6 WAKE) -> DDR+CXSD+AOSD! */
+        /* Stage 6 (26.12.22.6): fix MC4 (0x5005c) & SH5 (0x50060) sleep unvote from 0x60000000 (valid=1!)
+         * to DDR_BCM_TCS_UNVOTE (0x40000000: commit=1, valid=0, exact bcm-voter.c:142-143) and bisect
+         * ALL 14 BCMs (incl. SN4) + ARC rails cleanly in one build:
+         *   Mode 1: ALL 14 BCMs (incl. SN2/SN0/SN4) + ACV + MC4/SH5=0x40000000 (NO cx/mxc/mx/xo) -> DDR!
+         *   Mode 2: Mode 1 + mx=1, mxc=1
+         *   Mode 3: Mode 2 + cx=1 (RETENTION)
+         *   Mode 4: Mode 2 + cx=0 (OFF -> CXSD, NO xo)
+         *   Mode 5: Mode 1 + xo=0 (NO cx/mx/mxc -> isolates xo=0)
+         *   Mode 6: Mode 4 + xo=0 (FULL DDR + CXSD + AOSD!) */
         BOOLEAN do_ddr   = TRUE;
         BOOLEAN do_cn    = TRUE;
-        BOOLEAN do_sn    = (target_level >= 5u);
-        BOOLEAN do_mc4   = (target_level >= 5u);
-        BOOLEAN do_mx    = (target_level <= 4u) ? (target_level >= 1u) : (target_level >= 6u);
-        BOOLEAN do_mxc   = (target_level <= 4u) ? (target_level >= 2u) : (target_level >= 6u);
-        BOOLEAN do_cx    = (target_level <= 4u) ? (target_level >= 3u) : (target_level >= 6u);
+        BOOLEAN do_sn    = TRUE;
+        BOOLEAN do_mc4   = TRUE;
+        BOOLEAN do_mx    = (target_level >= 2u && target_level != 5u);
+        BOOLEAN do_mxc   = (target_level >= 2u && target_level != 5u);
+        BOOLEAN do_cx    = (target_level == 3u || target_level == 4u || target_level == 6u);
         ULONG cx_sleep   = (target_level == 3u) ? 1u : 0u; /* Mode 3: cx=1 RET, Mode 4/6: cx=0 OFF */
-        BOOLEAN do_xo    = (target_level >= 6u);
+        BOOLEAN do_xo    = (target_level >= 5u);
         ULONG mx_sleep   = 1u; /* Android mx.lvl=1 RETENTION always */
         ULONG mxc_sleep  = 1u; /* mxc.lvl=1 RETENTION (NOT 0 OFF!) */
 
@@ -508,14 +508,14 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
             Sm.Ddr.Plan[0].Data[ns0] = DDR_BCM_TCS_UNVOTE;
             ns0++;
         }
-        if (do_mc4 && Sm.Ddr.Mc4Addr && ns0 < 16u) { /* MC4 sleep-set 0x60000000 */
+        if (do_mc4 && Sm.Ddr.Mc4Addr && ns0 < 16u) { /* MC4 sleep-set UNVOTE (valid=0, commit=1) */
             Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.Mc4Addr;
-            Sm.Ddr.Plan[0].Data[ns0] = 0x60000000u;
+            Sm.Ddr.Plan[0].Data[ns0] = DDR_BCM_TCS_UNVOTE;
             ns0++;
         }
-        if (do_mc4 && Sm.Ddr.Sh5Addr && ns0 < 16u) { /* SH5 sleep-set 0x60000000 */
+        if (do_mc4 && Sm.Ddr.Sh5Addr && ns0 < 16u) { /* SH5 sleep-set UNVOTE (valid=0, commit=1) */
             Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.Sh5Addr;
-            Sm.Ddr.Plan[0].Data[ns0] = 0x60000000u;
+            Sm.Ddr.Plan[0].Data[ns0] = DDR_BCM_TCS_UNVOTE;
             ns0++;
         }
         if (do_cx && Sm.Ddr.ArcAddr[1] && Sm.Ddr.ArcOrig[1] > 0u) { /* cx=1 RET or 0 OFF */
@@ -719,8 +719,8 @@ BOOLEAN SmDdrPrepareAppsPcAtomic(VOID) {
         goto done; /* Worker() is updating Plan[] right now */
     __dmb(_ARM64_BARRIER_ISH);
 
-    /* Gate Mode 5/6 (which unvote SN2+SN0) strictly on UFS_PHY_GDSC == OFF (UFS Mode 2)! */
-    if (Sm.Ddr.SleepPlanMode >= 5u && Sm.Ddr.UfsGdsc) {
+    /* Gate all modes >= 1 (which unvote SN2+SN0+SN4) strictly on UFS_PHY_GDSC == OFF (UFS Mode 2)! */
+    if (Sm.Ddr.SleepPlanMode >= 1u && Sm.Ddr.UfsGdsc) {
         if ((READ_REGISTER_ULONG((PULONG)(Sm.Ddr.UfsGdsc + 0x004u)) & 0x80000000u) != 0u)
             goto done;
     }
