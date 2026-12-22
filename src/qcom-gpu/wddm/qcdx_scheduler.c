@@ -994,8 +994,11 @@ static PLARGE_INTEGER WorkerTimeout(QCDX_ADAPTER *a, PLARGE_INTEGER timeout) {
     ULONGLONG wait100ns = 0;
     if (preemptActive) wait100ns = 5000ULL; /* 500 us tight watchdog for in-flight hardware preemption */
     else if (pending) wait100ns = 100000ULL; /* 10 ms fallback poll */
-    if (!a->Stopping && !a->Failed && a->Hardware.Online && a->Hardware.PerfIndex > 1u) {
-        if (!wait100ns || 200000ULL < wait100ns) wait100ns = 200000ULL; /* 20 ms DCVS step-down poll */
+    if (!a->Stopping && !a->Failed && a->Hardware.Online &&
+        (a->Hardware.PerfIndex > 1u ||
+         (InterlockedCompareExchange(&a->Hardware.DisplayGated, 0, 0) != 0 &&
+          InterlockedCompareExchange(&a->Hardware.StandbyBwZero, 0, 0) == 0))) {
+        if (!wait100ns || 200000ULL < wait100ns) wait100ns = 200000ULL; /* 20 ms DCVS / standby-bw step-down poll */
     }
     if (!wait100ns) return NULL;
     timeout->QuadPart = -(LONGLONG)wait100ns;

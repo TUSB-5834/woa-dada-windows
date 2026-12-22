@@ -144,6 +144,7 @@ typedef struct {
     ULONG           CpuAssistBand;      /* Current CPU-assist cooling band (0 = no cap) */
     ULONGLONG       CpuAssistLast;      /* Timestamp (100ns) of last CPU-assist step */
     volatile LONG   StandbyBwZero;      /* 1 = GMU DDR/CNOC BW voted to level 0 (UNVOTE) during display-off */
+    volatile LONG   DisplayGated;       /* 1 = display/MDSS is gated off (screen off standby) */
 #endif
 } GPU;
 VOID GpuInitialize(GPU *gpu,GPU_SYNCHRONIZE synchronize,PVOID host);

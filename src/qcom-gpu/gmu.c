@@ -343,7 +343,11 @@ static VOID GovernLocked(GPU *g) {
     if(g->MaxKhz)while(maximum>1 && g->PerfKhz[maximum]>g->MaxKhz)maximum--;
     KIRQL old;KeAcquireSpinLock(&g->RingLock,&old);
     ULONGLONG completed=g->Memory.Cpu?*(volatile ULONGLONG *)g->Memory.Cpu:0;
+#ifdef QCDX_KM_8750
+    BOOLEAN pending=!GpuAllRingsIdle(g);
+#else
     BOOLEAN pending=g->Submitted>completed;
+#endif
     ULONGLONG lastSubmit=g->LastSubmitTime;
     KeReleaseSpinLock(&g->RingLock,old);
     if(!pending)g->PendingSince=0;
@@ -411,7 +415,19 @@ static VOID GovernLocked(GPU *g) {
     target=GpuDelayDown(target,g->PerfIndex,utilization,maximum,&g->DownSamples);
 #endif
 #ifdef QCDX_KM_8750
+    BOOLEAN displayGated=(InterlockedCompareExchange(&g->DisplayGated,0,0)!=0);
     BOOLEAN wasStandbyBw=(InterlockedCompareExchange(&g->StandbyBwZero,0,0)!=0);
+    if(displayGated && !pending) {
+        if(wasStandbyBw)return;
+        if(!active) {
+            ULONG msg[]={0u,1u,1u,0u};
+            if(NT_SUCCESS(Send(g,30,msg,4))) {
+                g->PerfIndex=1u;
+                InterlockedExchange(&g->StandbyBwZero,1);
+            }
+            return;
+        }
+    }
     if(wasStandbyBw && !pending && !active)return;
     if(target!=g->PerfIndex || wasStandbyBw) {
 #else
@@ -610,8 +626,7 @@ NTSTATUS GpuSetStandbyBw(GPU *g,BOOLEAN standby) {
                 for(ULONG wait=0;wait<10u;wait++) {
                     KIRQL old;
                     KeAcquireSpinLock(&g->RingLock,&old);
-                    ULONGLONG completed=g->Memory.Cpu?*(volatile ULONGLONG *)g->Memory.Cpu:0ULL;
-                    idle=(g->Submitted<=completed);
+                    idle=GpuAllRingsIdle(g);
                     KeReleaseSpinLock(&g->RingLock,old);
                     if(idle)break;
                     LARGE_INTEGER dt;dt.QuadPart=-20000LL;
