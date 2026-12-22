@@ -889,6 +889,8 @@ static VOID DdrEnsureMapped(VOID) {
     Sm.Ddr.RpmhStats = (PUCHAR)MmMapIoSpaceEx(pa, DDR_RPMH_STATS_SIZE, PAGE_READONLY | PAGE_NOCACHE);
     pa.QuadPart = 0x00177000ULL;
     Sm.Ddr.UfsGdsc = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READONLY | PAGE_NOCACHE);
+    pa.QuadPart = 0x16080000ULL;
+    Sm.Gicr = (PUCHAR)MmMapIoSpaceEx(pa, 0x200000u, PAGE_READWRITE | PAGE_NOCACHE);
     if (!Sm.Ddr.CmdDb || !Sm.Ddr.Rsc) {
         Sm.Ddr.LastStatus = STATUS_INSUFFICIENT_RESOURCES;
         return;
@@ -1122,6 +1124,10 @@ VOID SmDdrUpdate(VOID) {
 }
 
 VOID SmDdrClose(VOID) {
+    if (Sm.Gicr) {
+        MmUnmapIoSpace(Sm.Gicr, 0x200000u);
+        Sm.Gicr = NULL;
+    }
     if (Sm.Ddr.UfsGdsc) {
         MmUnmapIoSpace(Sm.Ddr.UfsGdsc, PAGE_SIZE);
         Sm.Ddr.UfsGdsc = NULL;

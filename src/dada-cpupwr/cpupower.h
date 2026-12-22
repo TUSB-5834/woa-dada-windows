@@ -102,6 +102,8 @@ typedef struct {
     volatile ULONGLONG CoreWakeupCycles[8];
     volatile LONG PlatformIdleTests, PlatformIdlePreExec, PlatformIdleComplete, ResidencyQueries;
     volatile LONG AppsPcAttempts, AppsPcEntries, AppsPcDenied, AppsPcRejects, AppsPcLastErr;
+    PUCHAR Gicr;
+    volatile LONG GicrWakeFixes;
     volatile LONG64 PlatformIdleResidency100ns, PlatformIdleTransitions;
     ULONGLONG SystemLatency;
     ULONG PsciVersion;

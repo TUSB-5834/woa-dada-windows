@@ -350,7 +350,12 @@ NTSTATUS SmControl(PDEVICE_OBJECT device, PIRP irp) {
             out[13] = Sm.Ddr.PdcPin1Cfg;
             out[14] = Sm.Ddr.PdcPin1Armed;
             out[15] = Sm.Ddr.Rsc ? ((READ_REGISTER_ULONG((PULONG)(Sm.Ddr.Rsc + 0x0Cu)) >> 27) & 31u) : 0u; /* ncpt */
-            bytes = 16u * sizeof(ULONG);
+            if (stack->Parameters.DeviceIoControl.OutputBufferLength >= 17u * sizeof(ULONG)) {
+                out[16] = (ULONG)InterlockedCompareExchange(&Sm.GicrWakeFixes, 0, 0);
+                bytes = 17u * sizeof(ULONG);
+            } else {
+                bytes = 16u * sizeof(ULONG);
+            }
             status = STATUS_SUCCESS;
         }
     }

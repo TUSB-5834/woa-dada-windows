@@ -125,15 +125,34 @@ static __forceinline BOOLEAN SmCoreInBounceCooldown(ULONG cpu, ULONGLONG now) {
  * re-probing every 500 ms so C4/CL5/SS3 resumes as soon as firmware allows it.
  * kind: 0 = C4, 1 = CL5, 2 = SS3 (apps-pc).
  * Returns: 0 = hardware sleep, 1 = bounced/cooldown WFI sleep, <0 = PSCI err. */
+static __forceinline VOID SmClearGicrWaker(ULONG cpu) {
+    PUCHAR gicr = Sm.Gicr;
+    if (!gicr || cpu >= 8u)
+        return;
+    volatile ULONG *wkr = (volatile ULONG *)(gicr + (SIZE_T)cpu * 0x40000u + 0x14u);
+    ULONG w = READ_REGISTER_ULONG(wkr);
+    if ((w & 2u) != 0u) {
+        WRITE_REGISTER_ULONG(wkr, w & ~2u);
+        __dsb(_ARM64_BARRIER_SY);
+        for (ULONG k = 0; k < 4000u; k++) {
+            if ((READ_REGISTER_ULONG(wkr) & 4u) == 0u)
+                break;
+        }
+        InterlockedIncrement(&Sm.GicrWakeFixes);
+    }
+}
+
 static __forceinline LONG SmPsciSleepChecked(ULONG cpu, ULONG state, UCHAR kind) {
     ULONGLONG now = _ReadStatusReg(ARM64_SYSREG(3, 3, 14, 0, 2)); /* CNTVCT_EL0 @ 19.2 MHz */
     if (SmCoreInBounceCooldown(cpu, now)) {
+        SmClearGicrWaker(cpu);
         InterlockedIncrement(&Sm.PsciBounceSkipped[cpu]);
         __dsb(_ARM64_BARRIER_SY);
         __wfi();
         return 1;
     }
     LONG rc = SmPsci(SM_CPU_SUSPEND, state);
+    SmClearGicrWaker(cpu);
     if (rc == 0) {
         ULONGLONG after = _ReadStatusReg(ARM64_SYSREG(3, 3, 14, 0, 2));
         ULONGLONG dt = after - now;
@@ -517,6 +536,7 @@ BOOLEAN SmProcessorNotification(PEPHANDLE handle, ULONG notification, PVOID data
         ULONGLONG plat_t0 = is_plat ? _ReadStatusReg(ARM64_SYSREG(3, 3, 14, 0, 2)) : 0ULL;
         __dsb(_ARM64_BARRIER_SY);
         if (!state->ProcessorState || !InterlockedCompareExchange(&Sm.Retention, 0, 0)) {
+            SmClearGicrWaker(core->Number);
             __wfi();
         } else {
             ULONGLONG next_wake = MAXULONGLONG;
