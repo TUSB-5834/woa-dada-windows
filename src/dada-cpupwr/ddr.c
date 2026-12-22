@@ -351,6 +351,8 @@ static VOID DdrInitSleepBaselineLocked(VOID) {
             }
         }
     }
+    (VOID)DdrCmdDbFindBcm(Sm.Ddr.CmdDb, "MC4", &Sm.Ddr.Mc4Addr, NULL, NULL);
+    (VOID)DdrCmdDbFindBcm(Sm.Ddr.CmdDb, "SH5", &Sm.Ddr.Sh5Addr, NULL, NULL);
     /* Android SLEEP TCS 3 PHY LDOs + UFS refclk (clka8) -- NEVER AMC-read VRM (slv 4)! */
     static const CHAR *const kVrmNames[3] = {"ldof1", "ldog3", "clka8"};
     for (ULONG i = 0; i < 3u; i++) {
@@ -422,21 +424,22 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
          *   Mode 3: + MM0, IP0, QUP1, SN4 (UNVOTE)                      [PROVEN SAFE]
          *   Mode 4: Mode 3 + CN1 (UNVOTE) + SN2 (FLOOR 0x60000001)
          *   Mode 5: Mode 3 + CN1 (FLOOR 0x60000001) + SN2 (FLOOR 0x60000001) */
-        /* Stage 2 Android-exact ladder WITHOUT SN4 (26.12.21.15):
-         *   Live Android ipc_logging proved SN4 (0x50020, pcie_mem_noc) is NEVER in TCS 3/5
-         *   and stays voted (0x600105e5) while aosd/cxsd/ddr all increment with Wi-Fi ON!
+        /* Stage 3 ladder WITHOUT SN0/SN4 (26.12.21.16):
+         *   Bisect proved Mode 3 (MC0/SH0/SH1/ACV/MM0/CN1/CN0/IP0/QUP1) wakes 100% cleanly
+         *   with ADSP alive (apss=480), while SN0 (VCD 3) hung/crashed ADSP.
          *   Mode 1: Canary ONLY (IP0 + QUP1)
          *   Mode 2: Mode 1 + DDR (MC0 + SH0 + SH1 + ACV)
-         *   Mode 3: Mode 2 + MM0 + CN1 + CN0
-         *   Mode 4: Mode 3 + SN0 ONLY (NO SN4!) -- full Android BCM set + ACV -> DDR!
-         *   Mode 5: Mode 4 + cx=0, mxc=0, mx=1 -> CXSD!
-         *   Mode 6: Mode 5 + xo=0 -> AOSD! */
-        BOOLEAN do_ddr  = (target_level >= 2u);
-        BOOLEAN do_cn   = (target_level >= 3u);
-        BOOLEAN do_sn   = (target_level >= 4u);
-        BOOLEAN do_cxsd = (target_level >= 5u);
-        BOOLEAN do_xo   = (target_level >= 6u);
-        ULONG mx_sleep  = 1u; /* Android mx.lvl=1 RETENTION always */
+         *   Mode 3: Mode 2 + MM0 + CN1 + CN0                     [PROVEN SAFE + ADSP ALIVE]
+         *   Mode 4: Mode 3 + cx=0, mxc=0, mx=1 (NO SN0!)         -> CXSD!
+         *   Mode 5: Mode 4 + xo=0 (NO SN0!)                      -> AOSD!
+         *   Mode 6: Mode 5 + MC4=0x60000000, SH5=0x60000000      -> Android sleep-set DDR! */
+        BOOLEAN do_ddr   = (target_level >= 2u);
+        BOOLEAN do_cn    = (target_level >= 3u);
+        BOOLEAN do_sn    = FALSE;
+        BOOLEAN do_cxsd  = (target_level >= 4u);
+        BOOLEAN do_xo    = (target_level >= 5u);
+        BOOLEAN do_mc4   = (target_level >= 6u);
+        ULONG mx_sleep   = 1u; /* Android mx.lvl=1 RETENTION always */
 
         ULONG ns0 = 0u, nw0 = 0u, wresp0 = 0u;
 
@@ -489,6 +492,16 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
         if (do_ddr && Sm.Ddr.AcvAddr && ns0 < 16u) { /* ACV VCD 13 */
             Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.AcvAddr;
             Sm.Ddr.Plan[0].Data[ns0] = DDR_BCM_TCS_UNVOTE;
+            ns0++;
+        }
+        if (do_mc4 && Sm.Ddr.Mc4Addr && ns0 < 16u) { /* MC4 sleep-set 0x60000000 */
+            Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.Mc4Addr;
+            Sm.Ddr.Plan[0].Data[ns0] = 0x60000000u;
+            ns0++;
+        }
+        if (do_mc4 && Sm.Ddr.Sh5Addr && ns0 < 16u) { /* SH5 sleep-set 0x60000000 */
+            Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.Sh5Addr;
+            Sm.Ddr.Plan[0].Data[ns0] = 0x60000000u;
             ns0++;
         }
         if (do_cxsd && Sm.Ddr.ArcAddr[1] && Sm.Ddr.ArcOrig[1] > 0u && ns0 < 16u) { /* cx=0 */
@@ -593,6 +606,16 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
             Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.BcmAddr[8];
             Sm.Ddr.Plan[2].Data[nw0] = Sm.Ddr.BcmOrig[8] | DDR_BCM_TCS_UNVOTE;
             wresp0 |= (1u << nw0);
+            nw0++;
+        }
+        if (do_mc4 && Sm.Ddr.Mc4Addr && nw0 < 16u) { /* MC4 wake 0x60000001 */
+            Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.Mc4Addr;
+            Sm.Ddr.Plan[2].Data[nw0] = 0x60000001u;
+            nw0++;
+        }
+        if (do_mc4 && Sm.Ddr.Sh5Addr && nw0 < 16u) { /* SH5 wake 0x60000001 */
+            Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.Sh5Addr;
+            Sm.Ddr.Plan[2].Data[nw0] = 0x60000001u;
             nw0++;
         }
         Sm.Ddr.Plan[2].Count = nw0;
