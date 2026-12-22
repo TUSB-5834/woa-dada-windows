@@ -16,6 +16,9 @@ WcnBarRead (
     _In_ ULONG Offset
     )
 {
+    if (InterlockedCompareExchange (&Dev->CestaInDrv, 0, 0) != 0) {
+        WcnPcieCestaSetDrv (Dev, FALSE);
+    }
     return READ_REGISTER_ULONG ((volatile ULONG *)(Dev->Bar + Offset));
 }
 
@@ -26,6 +29,9 @@ WcnBarWrite (
     _In_ ULONG Value
     )
 {
+    if (InterlockedCompareExchange (&Dev->CestaInDrv, 0, 0) != 0) {
+        WcnPcieCestaSetDrv (Dev, FALSE);
+    }
     WRITE_REGISTER_ULONG ((volatile ULONG *)(Dev->Bar + Offset), Value);
 }
 
@@ -35,6 +41,9 @@ WcnCfgRead (
     _In_ ULONG Offset
     )
 {
+    if (InterlockedCompareExchange (&Dev->CestaInDrv, 0, 0) != 0) {
+        WcnPcieCestaSetDrv (Dev, FALSE);
+    }
     return READ_REGISTER_ULONG ((volatile ULONG *)(Dev->Config + Offset));
 }
 
@@ -45,6 +54,9 @@ WcnCfgWrite (
     _In_ ULONG Value
     )
 {
+    if (InterlockedCompareExchange (&Dev->CestaInDrv, 0, 0) != 0) {
+        WcnPcieCestaSetDrv (Dev, FALSE);
+    }
     WRITE_REGISTER_ULONG ((volatile ULONG *)(Dev->Config + Offset), Value);
 }
 
@@ -867,3 +879,332 @@ NTSTATUS WcnSmmuSetup(PWCN_DEVICE Dev)
     WdfObjectDelete(target); return status;
 }
 #endif
+
+/* =========================================================================
+ * Xiaomi 15 (SM8750 / sun / dada) PCI0 CESTA autonomous L1.2 power control.
+ * Exact sequences and CRM v2 offsets from live dada DT + pci-msm.c + crm-v2.c
+ * + pcie-pdc.c + sun.c.
+ * ========================================================================= */
+#define CESTA_CRM_BASE_PHYS     0x01D01000ULL
+#define CESTA_CRM_CRMC_PAGE     0x01D03000ULL /* CRMC starts at +0x800 */
+#define CESTA_PCIE_SM_PHYS      0x01D07000ULL
+#define CESTA_PCIE_PDC_PHYS     0x0B360000ULL
+#define CESTA_APPS_RSC_PHYS     0x16520000ULL
+
+#define CESTA_PARF_L1SUB_TIMER  0x0180u
+#define CESTA_PARF_L1SUB_RESET  0x80000000u
+#define CESTA_PARF_CFG          0x2C48u
+#define CESTA_PARF_CLKREQ_SEL   (1u << 0)
+#define CESTA_PARF_TO_EXT_EN    (1u << 3)
+#define CESTA_PARF_LEGACY_TO    (1u << 31)
+
+#define CESTA_SM_BRANCH_OFF     0x1000u
+#define CESTA_SM_PWR_CTRL_OFF   0x1040u
+#define CESTA_SM_PWR_MASK_OFF   0x1048u
+#define CESTA_SM_START_OFF      0x1090u
+
+#define CESTA_CRM_PERF_ST0      0x0000u
+#define CESTA_CRM_BW_PT_ST0     0x00B0u
+#define CESTA_CRM_CHN_STRIDE    0x0014u
+#define CESTA_CRM_RES_STRIDE    0x002Cu
+#define CESTA_CRM_CHN_BUSY      0x0370u
+#define CESTA_CRM_CHN_UPDATE    0x0374u
+#define CESTA_CRMC_CURR_PERF    0x0824u /* +0x800 + 0x24 */
+
+#define CESTA_PDC_IRQ_SEL_0     0x4800u
+#define CESTA_PDC_IRQ_CFG_10    (0x0110u + 10u * 4u)
+#define CESTA_PDC_FALLING_EN    (0x2u | (1u << 3))
+
+#define CESTA_SN4_ADDR          0x00050020u
+#define CESTA_BCM_UNVOTE        0x40000000u
+#define CESTA_BCM_SN4_ACTIVE    0x60200080u
+#define CESTA_BW_PT_ZERO        0x60000000u
+#define CESTA_PERF_L1SS         1u
+#define CESTA_PERF_GEN3         4u
+
+static const ULONG kCestaSmSeq[13] = {
+    0x1C018081u, 0x70074002u, 0x50028000u, 0x28007003u,
+    0x80804002u, 0x70021C01u, 0x18001802u, 0x70005000u,
+    0x10004000u, 0x80814002u, 0x18001C01u, 0x1C018080u,
+    0x00000100u
+};
+static const ULONG kCestaBranchSeq[7] = {
+    0x00000004u, 0x0000001Cu, 0x00000024u, 0x0000002Cu,
+    0x00000000u, 0x00000000u, 0x00000000u
+};
+/* sun.c pcie_crm_hw_0 nodes: 0=MC0, 1=SH0, 2=SH1(mask=1), 3=SN4, 4=IP0, 5=ACV */
+static const ULONG kCestaBwPtActive[6] = {
+    0x60200080u, 0x60200080u, 0x60000001u, 0x60200080u, 0x60000000u, 0x60000000u
+};
+
+static __inline ULONG CestaRd (PUCHAR Base, ULONG Off) {
+    return READ_REGISTER_ULONG ((volatile ULONG *)(Base + Off));
+}
+static __inline VOID CestaWr (PUCHAR Base, ULONG Off, ULONG Val) {
+    WRITE_REGISTER_ULONG ((volatile ULONG *)(Base + Off), Val);
+}
+
+static BOOLEAN
+CestaSwitchHwDrv0Locked (
+    _In_ PWCN_DEVICE Dev,
+    _In_ ULONG PerfSt0,
+    _In_ ULONG PerfSt1,
+    _In_ BOOLEAN BwSt0Active,
+    _In_ BOOLEAN WaitCurrActive
+    )
+{
+    PUCHAR Crm = Dev->CestaCrmBase;
+    ULONG Upd = CestaRd (Crm, CESTA_CRM_CHN_UPDATE);
+    ULONG Ch = (Upd & 1u) ? 1u : 0u;
+    ULONG Bit = 1u << Ch;
+
+    CestaWr (Crm, CESTA_CRM_PERF_ST0 + 0u + Ch * CESTA_CRM_CHN_STRIDE, PerfSt0 & 7u);
+    CestaWr (Crm, CESTA_CRM_PERF_ST0 + 4u + Ch * CESTA_CRM_CHN_STRIDE, PerfSt1 & 7u);
+    for (ULONG n = 0; n < 6u; n++) {
+        ULONG st0 = BwSt0Active ? kCestaBwPtActive[n] : CESTA_BW_PT_ZERO;
+        ULONG st1 = kCestaBwPtActive[n];
+        CestaWr (Crm, CESTA_CRM_BW_PT_ST0 + 0u + Ch * CESTA_CRM_CHN_STRIDE + n * CESTA_CRM_RES_STRIDE, st0);
+        CestaWr (Crm, CESTA_CRM_BW_PT_ST0 + 4u + Ch * CESTA_CRM_CHN_STRIDE + n * CESTA_CRM_RES_STRIDE, st1);
+    }
+    KeMemoryBarrier ();
+    CestaWr (Crm, CESTA_CRM_CHN_UPDATE, Bit);
+    KeMemoryBarrier ();
+
+    BOOLEAN Switched = FALSE;
+    for (ULONG i = 0; i < 200u; i++) {
+        if ((CestaRd (Crm, CESTA_CRM_CHN_BUSY) & Bit) == Bit) {
+            Switched = TRUE;
+            break;
+        }
+        KeStallExecutionProcessor (50);
+    }
+    if (Switched && WaitCurrActive && Dev->CestaCrmCPage) {
+        for (ULONG i = 0; i < 400u; i++) {
+            if ((CestaRd (Dev->CestaCrmCPage, CESTA_CRMC_CURR_PERF) & 7u) >= 2u) {
+                break;
+            }
+            KeStallExecutionProcessor (25);
+        }
+    }
+    return Switched;
+}
+
+static BOOLEAN
+CestaAppsRscWriteBcm (
+    _In_ ULONG Addr,
+    _In_ ULONG Val
+    )
+{
+    if (KeGetCurrentIrql () != PASSIVE_LEVEL) {
+        return FALSE;
+    }
+    UNICODE_STRING EvName;
+    RtlInitUnicodeString (&EvName, L"\\Device\\AnyLaySys.AppsRsc.Drv2.Serialization.v1");
+    KeEnterCriticalRegion ();
+    HANDLE hEv = NULL;
+    PKEVENT Ev = IoCreateSynchronizationEvent (&EvName, &hEv);
+    if (!Ev) {
+        KeLeaveCriticalRegion ();
+        return FALSE;
+    }
+    LARGE_INTEGER To;
+    To.QuadPart = -500000LL; /* 50 ms */
+    if (KeWaitForSingleObject (Ev, Executive, KernelMode, FALSE, &To) != STATUS_SUCCESS) {
+        ZwClose (hEv);
+        KeLeaveCriticalRegion ();
+        return FALSE;
+    }
+
+    BOOLEAN Ok = FALSE;
+    PHYSICAL_ADDRESS Pa;
+    Pa.QuadPart = CESTA_APPS_RSC_PHYS;
+    PUCHAR Rsc = (PUCHAR)MmMapIoSpaceEx (Pa, 0x3000, PAGE_READWRITE | PAGE_NOCACHE);
+    if (Rsc) {
+        ULONG Slot = MAXULONG, Base = 0;
+        for (ULONG t = 0; t < 3u; t++) {
+            ULONG b = 0x0D00u + t * 0x2A0u;
+            if (!CestaRd (Rsc, b + 0x24u) && !CestaRd (Rsc, b + 0x2Cu) &&
+                !CestaRd (Rsc, b + 0x20u) && !(CestaRd (Rsc, 0x0D04u) & (1u << t))) {
+                Slot = t;
+                Base = b;
+                break;
+            }
+        }
+        if (Slot != MAXULONG) {
+            ULONG Irq = CestaRd (Rsc, 0x0D00u);
+            ULONG Bit = 1u << Slot;
+            CestaWr (Rsc, 0x0D00u, Irq & ~Bit);
+            CestaWr (Rsc, Base + 0x34u, 0x10108u);
+            CestaWr (Rsc, Base + 0x38u, Addr);
+            CestaWr (Rsc, Base + 0x3Cu, Val);
+            CestaWr (Rsc, Base + 0x20u, 1u);
+            CestaWr (Rsc, Base + 0x2Cu, 1u);
+            CestaWr (Rsc, Base + 0x24u, (1u << 16));
+            CestaWr (Rsc, Base + 0x24u, (1u << 16) | (1u << 24));
+            for (ULONG i = 0; i < 1000u; i++) {
+                if ((CestaRd (Rsc, Base + 0x40u) & 0x10100u) == 0x10100u) {
+                    Ok = TRUE;
+                    break;
+                }
+                KeStallExecutionProcessor (10);
+            }
+            CestaWr (Rsc, Base + 0x24u, (1u << 16));
+            CestaWr (Rsc, Base + 0x24u, 0u);
+            CestaWr (Rsc, Base + 0x2Cu, 0u);
+            CestaWr (Rsc, Base + 0x20u, 0u);
+            CestaWr (Rsc, 0x0D08u, Bit);
+            CestaWr (Rsc, 0x0D00u, Irq);
+        }
+        MmUnmapIoSpace (Rsc, 0x3000);
+    }
+
+    KeSetEvent (Ev, IO_NO_INCREMENT, FALSE);
+    ZwClose (hEv);
+    KeLeaveCriticalRegion ();
+    return Ok;
+}
+
+VOID
+WcnPcieCestaEnsureInit (
+    _In_ PWCN_DEVICE Dev
+    )
+{
+    if (!Dev || !Dev->EnablePcieCesta || Dev->CestaReady || !Dev->Parf ||
+        !Dev->PcieAspmRestored || !Dev->PcieL1ssRestored || KeGetCurrentIrql () != PASSIVE_LEVEL) {
+        return;
+    }
+
+    PHYSICAL_ADDRESS Pa;
+    if (!Dev->CestaCrmBase) {
+        Pa.QuadPart = CESTA_CRM_BASE_PHYS;
+        Dev->CestaCrmBase = (PUCHAR)MmMapIoSpaceEx (Pa, 0x2000, PAGE_READWRITE | PAGE_NOCACHE);
+    }
+    if (!Dev->CestaCrmCPage) {
+        Pa.QuadPart = CESTA_CRM_CRMC_PAGE;
+        Dev->CestaCrmCPage = (PUCHAR)MmMapIoSpaceEx (Pa, 0x1000, PAGE_READONLY | PAGE_NOCACHE);
+    }
+    if (!Dev->CestaSm) {
+        Pa.QuadPart = CESTA_PCIE_SM_PHYS;
+        Dev->CestaSm = (PUCHAR)MmMapIoSpaceEx (Pa, 0x2000, PAGE_READWRITE | PAGE_NOCACHE);
+    }
+    if (!Dev->CestaPdc) {
+        Pa.QuadPart = CESTA_PCIE_PDC_PHYS;
+        Dev->CestaPdc = (PUCHAR)MmMapIoSpaceEx (Pa, 0x5000, PAGE_READWRITE | PAGE_NOCACHE);
+    }
+    if (!Dev->CestaCrmBase || !Dev->CestaCrmCPage || !Dev->CestaSm || !Dev->CestaPdc) {
+        return;
+    }
+
+    /* 1. Load PCIE_SM 13+7 instruction sequence and start sequencer */
+    CestaWr (Dev->CestaSm, CESTA_SM_PWR_CTRL_OFF, 0u);
+    CestaWr (Dev->CestaSm, CESTA_SM_PWR_MASK_OFF, 0u);
+    for (ULONG i = 0; i < 13u; i++) {
+        CestaWr (Dev->CestaSm, i * 4u, kCestaSmSeq[i]);
+    }
+    for (ULONG i = 0; i < 7u; i++) {
+        CestaWr (Dev->CestaSm, CESTA_SM_BRANCH_OFF + i * 4u, kCestaBranchSeq[i]);
+    }
+    KeMemoryBarrier ();
+    CestaWr (Dev->CestaSm, CESTA_SM_START_OFF, CestaRd (Dev->CestaSm, CESTA_SM_START_OFF) | 1u);
+    KeMemoryBarrier ();
+
+    /* 2. Switch PCIE_CRM HW_DRV0 into D0_STATE (ST0=4, ST1=4, BW_PT=ACTIVE) and verify CURR >= 2 */
+    KIRQL OldIrql;
+    KeAcquireSpinLock (&Dev->CestaLock, &OldIrql);
+    BOOLEAN Ok = CestaSwitchHwDrv0Locked (Dev, CESTA_PERF_GEN3, CESTA_PERF_GEN3, TRUE, TRUE);
+    ULONG Cur = CestaRd (Dev->CestaCrmCPage, CESTA_CRMC_CURR_PERF) & 7u;
+    KeReleaseSpinLock (&Dev->CestaLock, OldIrql);
+    if (!Ok || Cur < 2u) {
+        return;
+    }
+
+    /* 3. Arm PCIE_PDC (GPIO 103 CLKREQ# falling edge) and PARF CESTA + 5 ms L1SS timer */
+    CestaWr (Dev->CestaPdc, CESTA_PDC_IRQ_SEL_0, 64u);
+    CestaWr (Dev->CestaPdc, CESTA_PDC_IRQ_CFG_10, CESTA_PDC_FALLING_EN);
+    KeMemoryBarrier ();
+
+    ULONG Pcfg = CestaRd (Dev->Parf, CESTA_PARF_CFG);
+    Pcfg &= ~CESTA_PARF_LEGACY_TO;
+    CestaWr (Dev->Parf, CESTA_PARF_CFG, Pcfg | CESTA_PARF_CLKREQ_SEL | CESTA_PARF_TO_EXT_EN);
+    CestaWr (Dev->Parf, CESTA_PARF_L1SUB_TIMER, CESTA_PARF_L1SUB_RESET);
+    KeMemoryBarrier ();
+    CestaWr (Dev->Parf, CESTA_PARF_L1SUB_TIMER, CESTA_PARF_L1SUB_RESET | (5000u * 20u));
+    KeMemoryBarrier ();
+
+    /* 4. Drop HLOS static SN4 vote (PCI0 CESTA now owns SN4 + MC0 + SH0 + SH1!) */
+    (VOID)CestaAppsRscWriteBcm (CESTA_SN4_ADDR, CESTA_BCM_UNVOTE);
+
+    Dev->CestaReady = TRUE;
+}
+
+VOID
+WcnPcieCestaSetDrv (
+    _In_ PWCN_DEVICE Dev,
+    _In_ BOOLEAN EnterDrv
+    )
+{
+    if (!Dev || !Dev->CestaReady || !Dev->CestaCrmBase) {
+        return;
+    }
+    if (EnterDrv) {
+        if (!Dev->EnablePcieCesta) {
+            return;
+        }
+        if (Dev->EnablePcieCesta == 1u && InterlockedCompareExchange (&Dev->DisplayOn, 0, 0) != 0) {
+            return;
+        }
+        if (InterlockedCompareExchange (&Dev->CestaInDrv, 0, 0) != 0) {
+            return;
+        }
+    } else {
+        if (InterlockedCompareExchange (&Dev->CestaInDrv, 0, 0) == 0) {
+            return;
+        }
+    }
+
+    KIRQL OldIrql;
+    KeAcquireSpinLock (&Dev->CestaLock, &OldIrql);
+    if (EnterDrv) {
+        if (InterlockedCompareExchange (&Dev->CestaInDrv, 0, 0) == 0) {
+            if (CestaSwitchHwDrv0Locked (Dev, CESTA_PERF_L1SS, CESTA_PERF_GEN3, FALSE, FALSE)) {
+                InterlockedExchange (&Dev->CestaInDrv, 1);
+                Dev->CestaDrvEntries++;
+            }
+        }
+    } else {
+        if (InterlockedCompareExchange (&Dev->CestaInDrv, 0, 0) != 0) {
+            (VOID)CestaSwitchHwDrv0Locked (Dev, CESTA_PERF_GEN3, CESTA_PERF_GEN3, TRUE, TRUE);
+            InterlockedExchange (&Dev->CestaInDrv, 0);
+            Dev->CestaDrvExits++;
+        }
+    }
+    KeReleaseSpinLock (&Dev->CestaLock, OldIrql);
+}
+
+VOID
+WcnPcieCestaCleanup (
+    _In_ PWCN_DEVICE Dev
+    )
+{
+    if (!Dev) {
+        return;
+    }
+    if (Dev->CestaReady) {
+        WcnPcieCestaSetDrv (Dev, FALSE);
+        (VOID)CestaAppsRscWriteBcm (CESTA_SN4_ADDR, CESTA_BCM_SN4_ACTIVE);
+        if (Dev->Parf) {
+            CestaWr (Dev->Parf, CESTA_PARF_L1SUB_TIMER, 0u);
+            ULONG Pcfg = CestaRd (Dev->Parf, CESTA_PARF_CFG);
+            CestaWr (Dev->Parf, CESTA_PARF_CFG, (Pcfg & ~(CESTA_PARF_CLKREQ_SEL | CESTA_PARF_TO_EXT_EN)) | CESTA_PARF_LEGACY_TO);
+        }
+        if (Dev->CestaPdc) {
+            CestaWr (Dev->CestaPdc, CESTA_PDC_IRQ_CFG_10, 0x2u);
+            CestaWr (Dev->CestaPdc, CESTA_PDC_IRQ_SEL_0, 0u);
+        }
+        Dev->CestaReady = FALSE;
+    }
+    if (Dev->CestaPdc) { MmUnmapIoSpace (Dev->CestaPdc, 0x5000); Dev->CestaPdc = NULL; }
+    if (Dev->CestaSm) { MmUnmapIoSpace (Dev->CestaSm, 0x2000); Dev->CestaSm = NULL; }
+    if (Dev->CestaCrmCPage) { MmUnmapIoSpace (Dev->CestaCrmCPage, 0x1000); Dev->CestaCrmCPage = NULL; }
+    if (Dev->CestaCrmBase) { MmUnmapIoSpace (Dev->CestaCrmBase, 0x2000); Dev->CestaCrmBase = NULL; }
+}

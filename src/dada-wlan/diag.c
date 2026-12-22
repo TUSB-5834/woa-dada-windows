@@ -18,6 +18,7 @@ static VOID DadaWlanReadFactoryMac(WDFDRIVER driver, PWCN_DEVICE d)
     DECLARE_CONST_UNICODE_STRING(l1ssValue, L"EnablePcieL1ss");
     DECLARE_CONST_UNICODE_STRING(mhiLpmValue, L"EnableMhiLpm");
     DECLARE_CONST_UNICODE_STRING(mhiM3Value, L"EnableMhiM3");
+    DECLARE_CONST_UNICODE_STRING(cestaValue, L"EnablePcieCesta");
     WDFKEY key;
     ULONG bytes = 0, type = 0, dword = 0;
     d->DadaFactoryMacValid = FALSE;
@@ -26,6 +27,7 @@ static VOID DadaWlanReadFactoryMac(WDFDRIVER driver, PWCN_DEVICE d)
     d->EnablePcieL1ss = FALSE;
     d->EnableMhiLpm = FALSE;
     d->EnableMhiM3 = 0u;
+    d->EnablePcieCesta = 0u;
     RtlZeroMemory(d->DadaFactoryMac, sizeof(d->DadaFactoryMac));
     NTSTATUS status = WdfDriverOpenParametersRegistryKey(driver, KEY_READ,
                                                         WDF_NO_OBJECT_ATTRIBUTES, &key);
@@ -40,6 +42,8 @@ static VOID DadaWlanReadFactoryMac(WDFDRIVER driver, PWCN_DEVICE d)
             d->EnableMhiLpm = (dword != 0);
         if (NT_SUCCESS(WdfRegistryQueryULong(key, &mhiM3Value, &dword)))
             d->EnableMhiM3 = (dword <= 2u) ? dword : 2u;
+        if (NT_SUCCESS(WdfRegistryQueryULong(key, &cestaValue, &dword)))
+            d->EnablePcieCesta = (dword <= 2u) ? dword : 2u;
         status = WdfRegistryQueryValue(key, &value, sizeof(d->DadaFactoryMac),
                                       d->DadaFactoryMac, &bytes, &type);
         WdfRegistryClose(key);
@@ -150,17 +154,20 @@ VOID DadaWlanSnapshot(WDFQUEUE queue, WDFREQUEST request, size_t output, size_t 
         ULONG *flags = NULL;
         NTSTATUS status = WdfRequestRetrieveInputBuffer(request, sizeof(*flags), (PVOID *)&flags, NULL);
         if (NT_SUCCESS(status)) {
-            if (input != sizeof(*flags) || (*flags & ~0xFu)) {
+            if (input != sizeof(*flags) || (*flags & ~0x3Fu)) {
                 status = STATUS_INVALID_PARAMETER;
             } else {
                 BOOLEAN want_mhi = ((*flags & 1u) != 0);
                 BOOLEAN want_l1ss = ((*flags & 2u) != 0);
                 ULONG want_m3 = (*flags >> 2) & 3u;
+                ULONG want_cesta = (*flags >> 4) & 3u;
                 if (want_m3 > 2u) want_m3 = 2u;
+                if (want_cesta > 2u) want_cesta = 2u;
                 BOOLEAN reconfig = (want_l1ss != d->EnablePcieL1ss);
                 d->EnableMhiLpm = want_mhi;
                 d->EnablePcieL1ss = want_l1ss;
                 d->EnableMhiM3 = want_m3;
+                d->EnablePcieCesta = want_cesta;
                 if (reconfig)
                     InterlockedExchange(&d->PendingLpmReconfig, 1);
                 KeSetEvent(&d->WorkEvent, IO_NO_INCREMENT, FALSE);

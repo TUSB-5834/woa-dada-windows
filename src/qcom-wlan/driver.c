@@ -249,6 +249,12 @@ WcnThread (
         if (Dev->Ce.WmiReady && InterlockedExchange (&Dev->PendingLpmReconfig, 0) != 0) {
             WcnPcieAspmReconfigure (Dev);
         }
+        if (Dev->Ce.WmiReady && Dev->EnablePcieCesta && !Dev->CestaReady) {
+            WcnPcieCestaEnsureInit (Dev);
+        }
+        if (!Dev->EnablePcieCesta && InterlockedCompareExchange (&Dev->CestaInDrv, 0, 0) != 0) {
+            WcnPcieCestaSetDrv (Dev, FALSE);
+        }
         WcnWait (Dev, (Dev->Mhi.InM3 || (Dev->Mhi.DeviceState == MHI_STATE_M2 && !Dev->Mhi.WakeAsserted)) ? 2000 : 100);
         if (Dev->Stop) {
             break;
@@ -285,6 +291,7 @@ WcnEvtIsr (
 
 #ifdef DADA_WLAN
     if (!InterlockedCompareExchange(&Dev->DadaMsiActive, 0, 0) || !Dev->Dbi) return FALSE;
+    if (Dev->CestaCrmCPage && ((READ_REGISTER_ULONG((volatile ULONG *)(Dev->CestaCrmCPage + 0x824u)) & 7u) < 2u)) return FALSE;
 #endif
     Pending = WcnDbiRead (Dev, DBI_MSI_INTR0_STATUS);
     if (Pending == 0 || Pending == MAXULONG) {
@@ -401,6 +408,7 @@ WcnEvtReleaseHardware (
 
     WcnStage7Cleanup (Dev);
     WcnDpCleanup (Dev);
+    WcnPcieCestaCleanup (Dev);
 #ifdef DADA_WLAN
     DadaWlanUnmap(Dev);
 #endif
@@ -594,6 +602,7 @@ WcnEvtDeviceAdd (
     if (!NT_SUCCESS(Status)) return Status;
 #endif
     KeInitializeSpinLock (&Dev->WindowLock);
+    KeInitializeSpinLock (&Dev->CestaLock);
     KeInitializeEvent (&Dev->WorkEvent, SynchronizationEvent, FALSE);
     Status = WcnStage8Create (Dev);
 #ifdef DADA_WLAN

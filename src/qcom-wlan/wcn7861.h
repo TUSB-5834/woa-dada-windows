@@ -539,6 +539,16 @@ typedef struct _WCN_DEVICE {
     BOOLEAN         EnablePcieL1ss;
     BOOLEAN         EnableMhiLpm;
     ULONG           EnableMhiM3; /* 0=off, 1=M3 only, 2=M3+D3hot */
+    ULONG           EnablePcieCesta; /* 0=off, 1=DRV_STATE on M2 when DisplayOn==0, 2=DRV_STATE on M2 always */
+    BOOLEAN         CestaReady;
+    volatile LONG   CestaInDrv;
+    KSPIN_LOCK      CestaLock;
+    PUCHAR          CestaCrmBase;   /* 0x01D01000, size 0x2000 */
+    PUCHAR          CestaCrmCPage;  /* 0x01D03000, size 0x1000 (CRMC at +0x800) */
+    PUCHAR          CestaSm;        /* 0x01D07000, size 0x2000 */
+    PUCHAR          CestaPdc;       /* 0x0B360000, size 0x5000 */
+    ULONG           CestaDrvEntries;
+    ULONG           CestaDrvExits;
     BOOLEAN         InD3Hot;
     ULONG           PciePmCap;
     volatile LONG   PendingLpmReconfig;
@@ -668,6 +678,9 @@ ULONG WcnDbiRead (_In_ PWCN_DEVICE Dev, _In_ ULONG Offset);
 VOID WcnDbiWrite (_In_ PWCN_DEVICE Dev, _In_ ULONG Offset, _In_ ULONG Value);
 NTSTATUS WcnPcieSetup (_In_ PWCN_DEVICE Dev);
 NTSTATUS WcnPcieConfigSid (_In_ PWCN_DEVICE Dev);
+VOID WcnPcieCestaEnsureInit (_In_ PWCN_DEVICE Dev);
+VOID WcnPcieCestaSetDrv (_In_ PWCN_DEVICE Dev, _In_ BOOLEAN EnterDrv);
+VOID WcnPcieCestaCleanup (_In_ PWCN_DEVICE Dev);
 #ifdef DADA_WLAN
 NTSTATUS WcnSmmuSetup (PWCN_DEVICE Dev);
 VOID DadaWlanStage(PWCN_DEVICE Dev, ULONG Stage, NTSTATUS Status);

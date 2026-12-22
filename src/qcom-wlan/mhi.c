@@ -271,6 +271,10 @@ WcnMhiEnsureAwake (
     PWCN_MHI Mhi = &Dev->Mhi;
     LONGLONG Start;
 
+    if (InterlockedCompareExchange (&Dev->CestaInDrv, 0, 0) != 0) {
+        WcnPcieCestaSetDrv (Dev, FALSE);
+    }
+
     if (Mhi->InM3) {
         WcnMhiResumeFromM3 (Dev);
         return;
@@ -359,6 +363,11 @@ WcnMhiLpmTick (
                 return;
             }
         }
+    }
+    if (Mhi->DeviceState == MHI_STATE_M2 && !Mhi->WakeAsserted &&
+        Dev->EnablePcieCesta && Dev->CestaReady &&
+        InterlockedCompareExchange (&Dev->CestaInDrv, 0, 0) == 0) {
+        WcnPcieCestaSetDrv (Dev, TRUE);
     }
     LONGLONG IdleDelayMs = DispOn ? 1500LL : 150LL;
     if (Mhi->DeviceState == MHI_STATE_M0 && Mhi->WakeAsserted &&
@@ -906,6 +915,9 @@ MhiProcessControlEvents (
         switch (Type) {
         case MHI_PKT_STATE_CHANGE:
             if (Code == MHI_STATE_M0) {
+                if (InterlockedCompareExchange (&Dev->CestaInDrv, 0, 0) != 0) {
+                    WcnPcieCestaSetDrv (Dev, FALSE);
+                }
                 BOOLEAN WasSleep = (Mhi->DeviceState == MHI_STATE_M1 || Mhi->DeviceState == MHI_STATE_M2);
                 Mhi->DeviceState = MHI_STATE_M0;
                 if (WasSleep) {
@@ -932,6 +944,9 @@ MhiProcessControlEvents (
                     MhiSetState (Dev, MHI_STATE_M2);
                     Mhi->DeviceState = MHI_STATE_M2;
                     Mhi->M2Count++;
+                    if (Dev->EnablePcieCesta && Dev->CestaReady) {
+                        WcnPcieCestaSetDrv (Dev, TRUE);
+                    }
                     break;
                 }
                 if (!Mhi->WakeAsserted) {
