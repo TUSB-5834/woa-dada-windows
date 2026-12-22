@@ -424,24 +424,22 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
          *   Mode 3: + MM0, IP0, QUP1, SN4 (UNVOTE)                      [PROVEN SAFE]
          *   Mode 4: Mode 3 + CN1 (UNVOTE) + SN2 (FLOOR 0x60000001)
          *   Mode 5: Mode 3 + CN1 (FLOOR 0x60000001) + SN2 (FLOOR 0x60000001) */
-        /* Stage 6 (26.12.22.6): fix MC4 (0x5005c) & SH5 (0x50060) sleep unvote from 0x60000000 (valid=1!)
-         * to DDR_BCM_TCS_UNVOTE (0x40000000: commit=1, valid=0, exact bcm-voter.c:142-143) and bisect
-         * ALL 14 BCMs (incl. SN4) + ARC rails cleanly in one build:
-         *   Mode 1: ALL 14 BCMs (incl. SN2/SN0/SN4) + ACV + MC4/SH5=0x40000000 (NO cx/mxc/mx/xo) -> DDR!
-         *   Mode 2: Mode 1 + mx=1, mxc=1
-         *   Mode 3: Mode 2 + cx=1 (RETENTION)
-         *   Mode 4: Mode 2 + cx=0 (OFF -> CXSD, NO xo)
-         *   Mode 5: Mode 1 + xo=0 (NO cx/mx/mxc -> isolates xo=0)
-         *   Mode 6: Mode 4 + xo=0 (FULL DDR + CXSD + AOSD!) */
+        /* Stage 7 (26.12.22.7): decouple SN4 from Mode 1/2 so fixed MC4/SH5 (0x40000000) can be
+         * tested with Wi-Fi connected in MHI M2 + L1SS (where hardware apss > 0 is proven!):
+         *   Mode 1: ALL 13 BCMs (NO SN4) + ACV + MC4/SH5=0x40000000 (NO cx/mxc/mx/xo) -> pure DDR test!
+         *   Mode 2: Mode 1 + mx=1, mxc=1, cx=0, xo=0 (NO SN4) -> DDR + CXPC check with Wi-Fi live!
+         *   Mode 3: Mode 1 + SN4=0x40000000 (for PCI0 CESTA)
+         *   Mode 4: Mode 2 + SN4=0x40000000 (FULL DDR + CXSD + AOSD with PCI0 CESTA!) */
         BOOLEAN do_ddr   = TRUE;
         BOOLEAN do_cn    = TRUE;
         BOOLEAN do_sn    = TRUE;
+        BOOLEAN do_sn4   = (target_level >= 3u);
         BOOLEAN do_mc4   = TRUE;
-        BOOLEAN do_mx    = (target_level >= 2u && target_level != 5u);
-        BOOLEAN do_mxc   = (target_level >= 2u && target_level != 5u);
-        BOOLEAN do_cx    = (target_level == 3u || target_level == 4u || target_level == 6u);
-        ULONG cx_sleep   = (target_level == 3u) ? 1u : 0u; /* Mode 3: cx=1 RET, Mode 4/6: cx=0 OFF */
-        BOOLEAN do_xo    = (target_level >= 5u);
+        BOOLEAN do_mx    = (target_level == 2u || target_level >= 4u);
+        BOOLEAN do_mxc   = (target_level == 2u || target_level >= 4u);
+        BOOLEAN do_cx    = (target_level == 2u || target_level >= 4u);
+        ULONG cx_sleep   = 0u; /* cx=0 OFF */
+        BOOLEAN do_xo    = (target_level == 2u || target_level >= 4u);
         ULONG mx_sleep   = 1u; /* Android mx.lvl=1 RETENTION always */
         ULONG mxc_sleep  = 1u; /* mxc.lvl=1 RETENTION (NOT 0 OFF!) */
 
@@ -473,7 +471,7 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
             Sm.Ddr.Plan[0].Data[ns0] = DDR_BCM_TCS_UNVOTE;
             ns0++;
         }
-        if (do_sn && Sm.Ddr.BcmAddr[3] && (Sm.Ddr.BcmOrig[3] & (1u << 29))) { /* SN4 (0x50020) own VCD commit=1! */
+        if (do_sn4 && Sm.Ddr.BcmAddr[3] && (Sm.Ddr.BcmOrig[3] & (1u << 29))) { /* SN4 (0x50020) own VCD commit=1! */
             Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.BcmAddr[3];
             Sm.Ddr.Plan[0].Data[ns0] = DDR_BCM_TCS_UNVOTE;
             ns0++;
@@ -622,7 +620,7 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
             wresp0 |= (1u << nw0);
             nw0++;
         }
-        if (do_sn && Sm.Ddr.BcmAddr[3] && (Sm.Ddr.BcmOrig[3] & (1u << 29))) { /* SN4 commit=1: restore EXACT BcmOrig (0x60200080!) */
+        if (do_sn4 && Sm.Ddr.BcmAddr[3] && (Sm.Ddr.BcmOrig[3] & (1u << 29))) { /* SN4 commit=1: restore EXACT BcmOrig (0x60200080!) */
             Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.BcmAddr[3];
             Sm.Ddr.Plan[2].Data[nw0] = Sm.Ddr.BcmOrig[3] | DDR_BCM_TCS_UNVOTE;
             wresp0 |= (1u << nw0);
