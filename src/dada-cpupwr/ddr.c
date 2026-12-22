@@ -424,22 +424,27 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
          *   Mode 3: + MM0, IP0, QUP1, SN4 (UNVOTE)                      [PROVEN SAFE]
          *   Mode 4: Mode 3 + CN1 (UNVOTE) + SN2 (FLOOR 0x60000001)
          *   Mode 5: Mode 3 + CN1 (FLOOR 0x60000001) + SN2 (FLOOR 0x60000001) */
-        /* Stage 3 ladder WITHOUT SN0/SN4 (26.12.21.16):
-         *   Bisect proved Mode 3 (MC0/SH0/SH1/ACV/MM0/CN1/CN0/IP0/QUP1) wakes 100% cleanly
-         *   with ADSP alive (apss=480), while SN0 (VCD 3) hung/crashed ADSP.
-         *   Mode 1: Canary ONLY (IP0 + QUP1)
-         *   Mode 2: Mode 1 + DDR (MC0 + SH0 + SH1 + ACV)
-         *   Mode 3: Mode 2 + MM0 + CN1 + CN0                     [PROVEN SAFE + ADSP ALIVE]
-         *   Mode 4: Mode 3 + cx=0, mxc=0, mx=1 (NO SN0!)         -> CXSD!
-         *   Mode 5: Mode 4 + xo=0 (NO SN0!)                      -> AOSD!
-         *   Mode 6: Mode 5 + MC4=0x60000000, SH5=0x60000000      -> Android sleep-set DDR! */
-        BOOLEAN do_ddr   = (target_level >= 2u);
-        BOOLEAN do_cn    = (target_level >= 3u);
+        /* Stage 4 ARC retention bisect WITHOUT SN0/SN4 (26.12.22.2):
+         *   Mode 4 in 26.12.22.1 set mxc.lvl=0 (OFF!) and hung on first sleep/wake.
+         *   Like mx.lvl, mxc.lvl index 1 = 0x0010 (RETENTION); index 0 = OFF!
+         *   All modes include the proven-safe 9-BCM + ACV base (Mode 3 in 26.12.22.1):
+         *   Mode 1: 9-BCM + ACV + mx.lvl=1 (RET)
+         *   Mode 2: Mode 1 + mxc.lvl=1 (RET, NOT 0!)
+         *   Mode 3: Mode 2 + cx.lvl=1 (RET)
+         *   Mode 4: Mode 2 + cx.lvl=0 (OFF -> CXSD with mx=1, mxc=1!)
+         *   Mode 5: Mode 4 + xo.lvl=0 (OFF -> AOSD!)
+         *   Mode 6: Mode 5 + MC4=0x60000000, SH5=0x60000000 (Android sleep-set DDR!) */
+        BOOLEAN do_ddr   = TRUE;
+        BOOLEAN do_cn    = TRUE;
         BOOLEAN do_sn    = FALSE;
-        BOOLEAN do_cxsd  = (target_level >= 4u);
+        BOOLEAN do_mx    = (target_level >= 1u);
+        BOOLEAN do_mxc   = (target_level >= 2u);
+        BOOLEAN do_cx    = (target_level >= 3u);
+        ULONG cx_sleep   = (target_level >= 4u) ? 0u : 1u; /* Mode 3: cx=1 RET, Mode 4+: cx=0 OFF */
         BOOLEAN do_xo    = (target_level >= 5u);
         BOOLEAN do_mc4   = (target_level >= 6u);
         ULONG mx_sleep   = 1u; /* Android mx.lvl=1 RETENTION always */
+        ULONG mxc_sleep  = 1u; /* mxc.lvl=1 RETENTION (NOT 0 OFF!) */
 
         ULONG ns0 = 0u, nw0 = 0u, wresp0 = 0u;
 
@@ -504,17 +509,17 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
             Sm.Ddr.Plan[0].Data[ns0] = 0x60000000u;
             ns0++;
         }
-        if (do_cxsd && Sm.Ddr.ArcAddr[1] && Sm.Ddr.ArcOrig[1] > 0u && ns0 < 16u) { /* cx=0 */
+        if (do_cx && Sm.Ddr.ArcAddr[1] && Sm.Ddr.ArcOrig[1] > 0u && ns0 < 16u) { /* cx=1 RET or 0 OFF */
             Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.ArcAddr[1];
-            Sm.Ddr.Plan[0].Data[ns0] = 0u;
+            Sm.Ddr.Plan[0].Data[ns0] = cx_sleep;
             ns0++;
         }
-        if (do_cxsd && Sm.Ddr.ArcAddr[3] && Sm.Ddr.ArcOrig[3] > 0u && ns0 < 16u) { /* mxc=0 */
+        if (do_mxc && Sm.Ddr.ArcAddr[3] && Sm.Ddr.ArcOrig[3] > 0u && ns0 < 16u) { /* mxc=1 RETENTION */
             Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.ArcAddr[3];
-            Sm.Ddr.Plan[0].Data[ns0] = 0u;
+            Sm.Ddr.Plan[0].Data[ns0] = mxc_sleep;
             ns0++;
         }
-        if (do_cxsd && Sm.Ddr.ArcAddr[2] && Sm.Ddr.ArcOrig[2] > 0u && ns0 < 16u) { /* mx=1 RETENTION */
+        if (do_mx && Sm.Ddr.ArcAddr[2] && Sm.Ddr.ArcOrig[2] > 0u && ns0 < 16u) { /* mx=1 RETENTION */
             Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.ArcAddr[2];
             Sm.Ddr.Plan[0].Data[ns0] = mx_sleep;
             ns0++;
@@ -538,19 +543,19 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
             wresp0 |= (1u << nw0);
             nw0++;
         }
-        if (do_cxsd && Sm.Ddr.ArcAddr[2] && Sm.Ddr.ArcOrig[2] > 0u) {
+        if (do_mx && Sm.Ddr.ArcAddr[2] && Sm.Ddr.ArcOrig[2] > 0u) {
             Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.ArcAddr[2];
             Sm.Ddr.Plan[2].Data[nw0] = Sm.Ddr.ArcOrig[2];
             wresp0 |= (1u << nw0);
             nw0++;
         }
-        if (do_cxsd && Sm.Ddr.ArcAddr[3] && Sm.Ddr.ArcOrig[3] > 0u) {
+        if (do_mxc && Sm.Ddr.ArcAddr[3] && Sm.Ddr.ArcOrig[3] > 0u) {
             Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.ArcAddr[3];
             Sm.Ddr.Plan[2].Data[nw0] = Sm.Ddr.ArcOrig[3];
             wresp0 |= (1u << nw0);
             nw0++;
         }
-        if (do_cxsd && Sm.Ddr.ArcAddr[1] && Sm.Ddr.ArcOrig[1] > 0u) {
+        if (do_cx && Sm.Ddr.ArcAddr[1] && Sm.Ddr.ArcOrig[1] > 0u) {
             Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.ArcAddr[1];
             Sm.Ddr.Plan[2].Data[nw0] = Sm.Ddr.ArcOrig[1];
             wresp0 |= (1u << nw0);
