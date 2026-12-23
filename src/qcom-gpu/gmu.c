@@ -102,7 +102,44 @@ static NTSTATUS Send(GPU *g,ULONG id,PULONG data,ULONG words) {
 }
 static NTSTATUS Bandwidth(GPU *g,PULONG bw) {
     ULONG addr=0,aux=0,n=0;NTSTATUS status;
-    RtlZeroMemory(bw,160*sizeof(ULONG));bw[1]=g->PerfCount?g->PerfCount:2;bw[2]=1;bw[3]=3;bw[4]=1;
+    RtlZeroMemory(bw,160*sizeof(ULONG));
+#ifdef QCDX_KM_8750
+    /*
+     * gen80000_gmu.bin (0x9722/0x94da) hard-clamps HFI_H2F_MSG_GX_BW_PERF_VOTE (id=30)
+     * bw_index to min_bw = 1, so sending bw_index = 0 gets silently overridden back to
+     * bw_table[1]. Deduplicate unique OPP bandwidths starting at bw_index = 2 and place
+     * 0x40000000 (UNVOTE) at BOTH bw_index = 0 (GMU sleep/slumber) and bw_index = 1
+     * (display-off standby via HFI msg 30 with bw = 1).
+     */
+    ULONG uniqueBw[16];
+    ULONG bwCount=2u;
+    uniqueBw[0]=0u;
+    uniqueBw[1]=0u;
+    RtlZeroMemory(g->PerfBwIndex,sizeof(g->PerfBwIndex));
+    if(g->PerfCount>1u) {
+        for(ULONG p=1u;p<g->PerfCount;p++) {
+            ULONG b=g->PerfBw[p]?g->PerfBw[p]:2136718u;
+            ULONG idx=0u;
+            for(ULONG k=2u;k<bwCount;k++) {
+                if(uniqueBw[k]==b){idx=k;break;}
+            }
+            if(!idx) {
+                if(bwCount<16u){idx=bwCount++;uniqueBw[idx]=b;}
+                else idx=bwCount-1u;
+            }
+            g->PerfBwIndex[p]=idx;
+        }
+    } else {
+        uniqueBw[2]=2136718u;
+        bwCount=3u;
+        g->PerfBwIndex[1]=2u;
+    }
+    g->BwCount=bwCount;
+    bw[1]=bwCount;
+#else
+    bw[1]=g->PerfCount?g->PerfCount:2;
+#endif
+    bw[2]=1;bw[3]=3;bw[4]=1;
     status=GpuDb(g,"CN0",&addr,&aux,&n);
     if(!NT_SUCCESS(status))return status;
     bw[6]=addr;bw[12]=0x40000000;bw[18]=0x60000001;
@@ -117,8 +154,14 @@ static NTSTATUS Bandwidth(GPU *g,PULONG bw) {
     for(ULONG i=0;i<3;i++) {
         ULONG commit=i==2 || vcd[i]!=vcd[i+1]?0x40000000:0;
         bw[32+i]=commit;if(commit)bw[5]|=1u<<i;
+#ifdef QCDX_KM_8750
+        bw[32+8+i]=commit; /* bw_index = 1: UNVOTE (0x40000000) for display-off standby */
+        for(ULONG j=2;j<bw[1];j++) {
+            ULONG bandwidth=uniqueBw[j];
+#else
         for(ULONG j=1;j<bw[1];j++) {
             ULONG bandwidth=g->PerfCount?g->PerfBw[j]:2136718;
+#endif
             if(i==2) {
                 ULONG acvVote=bandwidth>=10687500u?4u:0u;
                 bw[32+j*8+i]=acvVote?(commit|0x20000000u|acvVote):commit;
@@ -284,7 +327,13 @@ NTSTATUS GpuGmuNotifyGpuStart(GPU *g) {
 #endif
 NTSTATUS GpuSetFrequency(GPU *g,ULONG index) {
     if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !index || index>=g->PerfCount)return STATUS_INVALID_PARAMETER;
-    ULONG message[]={0,1,index,index};NTSTATUS status=Send(g,30,message,4);
+#ifdef QCDX_KM_8750
+    ULONG bwIdx=(g->PerfBwIndex[index]>=2u && g->PerfBwIndex[index]<g->BwCount)?g->PerfBwIndex[index]:2u;
+    ULONG message[]={0,1,index,bwIdx};
+#else
+    ULONG message[]={0,1,index,index};
+#endif
+    NTSTATUS status=Send(g,30,message,4);
 
     if(NT_SUCCESS(status)){
         g->PerfIndex=index;
@@ -420,7 +469,8 @@ static VOID GovernLocked(GPU *g) {
     if(displayGated && !pending) {
         if(wasStandbyBw)return;
         if(!active) {
-            ULONG msg[]={0u,1u,1u,0u};
+            /* bw_index = 1 maps to 0x40000000 UNVOTE and satisfies GMU min_bw = 1 clamp. */
+            ULONG msg[]={0u,1u,1u,1u};
             if(NT_SUCCESS(Send(g,30,msg,4))) {
                 g->PerfIndex=1u;
                 InterlockedExchange(&g->StandbyBwZero,1);
@@ -633,9 +683,10 @@ NTSTATUS GpuSetStandbyBw(GPU *g,BOOLEAN standby) {
                     KeDelayExecutionThread(KernelMode,FALSE,&dt);
                 }
                 if(idle) {
-                    /* Drop GMU DDR/CNOC vote to level 0 (SH0/MC0/ACV/CN0 = 0x40000000 UNVOTE)
-                     * while display is gated off so GPU DRV 9 releases DDR_AUX for ddr/cxsd/aosd! */
-                    ULONG msg[]={0u,1u,1u,0u};
+                    /* Drop GMU DDR/CNOC vote to bw_index = 1 (0x40000000 UNVOTE for SH0/MC0/ACV;
+                     * bw_index = 1 satisfies GMU's hardcoded min_bw = 1 clamp at 0x9722) so GPU
+                     * DRV 9 releases MC0/DDR_AUX completely for ddr/cxsd/aosd standby! */
+                    ULONG msg[]={0u,1u,1u,1u};
                     status=Send(g,30,msg,4);
                     if(NT_SUCCESS(status)) {
                         g->PerfIndex=1u;
@@ -648,7 +699,8 @@ NTSTATUS GpuSetStandbyBw(GPU *g,BOOLEAN standby) {
         } else {
             if(InterlockedCompareExchange(&g->StandbyBwZero,0,0)!=0) {
                 ULONG idx=(g->PerfIndex>=1u && g->PerfIndex<g->PerfCount)?g->PerfIndex:1u;
-                ULONG msg[]={0u,1u,idx,idx};
+                ULONG bwIdx=(g->PerfBwIndex[idx]>=2u && g->PerfBwIndex[idx]<g->BwCount)?g->PerfBwIndex[idx]:2u;
+                ULONG msg[]={0u,1u,idx,bwIdx};
                 status=Send(g,30,msg,4);
                 InterlockedExchange(&g->StandbyBwZero,0);
             }

@@ -143,8 +143,10 @@ typedef struct {
     ULONG           SmoothUtilPct;      /* EWMA smoothed GPU utilization (0..100%) */
     ULONG           CpuAssistBand;      /* Current CPU-assist cooling band (0 = no cap) */
     ULONGLONG       CpuAssistLast;      /* Timestamp (100ns) of last CPU-assist step */
-    volatile LONG   StandbyBwZero;      /* 1 = GMU DDR/CNOC BW voted to level 0 (UNVOTE) during display-off */
+    volatile LONG   StandbyBwZero;      /* 1 = GMU DDR/CNOC BW voted to UNVOTE (bw_index=1) during display-off */
     volatile LONG   DisplayGated;       /* 1 = display/MDSS is gated off (screen off standby) */
+    ULONG           PerfBwIndex[GPU_PERF_LEVELS]; /* Deduplicated GMU bw_table index (2..BwCount-1) per OPP */
+    ULONG           BwCount;            /* Total GMU bw_table entries (0=sleep UNVOTE, 1=standby UNVOTE, 2..=OPP) */
 #endif
 } GPU;
 VOID GpuInitialize(GPU *gpu,GPU_SYNCHRONIZE synchronize,PVOID host);
