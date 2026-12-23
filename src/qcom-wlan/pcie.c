@@ -66,6 +66,10 @@ WcnDbiRead (
     _In_ ULONG Offset
     )
 {
+    if (KeGetCurrentIrql () <= DISPATCH_LEVEL &&
+        InterlockedCompareExchange (&Dev->CestaInDrv, 0, 0) != 0) {
+        WcnPcieCestaSetDrv (Dev, FALSE);
+    }
     return READ_REGISTER_ULONG ((volatile ULONG *)(Dev->Dbi + Offset));
 }
 
@@ -76,6 +80,10 @@ WcnDbiWrite (
     _In_ ULONG Value
     )
 {
+    if (KeGetCurrentIrql () <= DISPATCH_LEVEL &&
+        InterlockedCompareExchange (&Dev->CestaInDrv, 0, 0) != 0) {
+        WcnPcieCestaSetDrv (Dev, FALSE);
+    }
     WRITE_REGISTER_ULONG ((volatile ULONG *)(Dev->Dbi + Offset), Value);
 }
 
@@ -920,7 +928,12 @@ NTSTATUS WcnSmmuSetup(PWCN_DEVICE Dev)
 #define CESTA_BCM_SN4_ACTIVE    0x60200080u
 #define CESTA_BW_PT_ZERO        0x60000000u
 #define CESTA_PERF_L1SS         1u
+#define CESTA_PERF_GEN1         2u
 #define CESTA_PERF_GEN3         4u
+#define CESTA_SW1_BASE          0x13B0u
+#define CESTA_SW1_BW_PT         0x0060u
+#define CESTA_SW1_IRQ_CLR       0x0174u
+#define CESTA_SW1_PT_TRIG       0x0270u
 
 static const ULONG kCestaSmSeq[13] = {
     0x1C018081u, 0x70074002u, 0x50028000u, 0x28007003u,
@@ -1095,43 +1108,56 @@ WcnPcieCestaEnsureInit (
         return;
     }
 
-    /* 1. Load PCIE_SM 13+7 instruction sequence and start sequencer */
-    CestaWr (Dev->CestaSm, CESTA_SM_PWR_CTRL_OFF, 0u);
-    CestaWr (Dev->CestaSm, CESTA_SM_PWR_MASK_OFF, 0u);
-    for (ULONG i = 0; i < 13u; i++) {
-        CestaWr (Dev->CestaSm, i * 4u, kCestaSmSeq[i]);
-    }
-    for (ULONG i = 0; i < 7u; i++) {
-        CestaWr (Dev->CestaSm, CESTA_SM_BRANCH_OFF + i * 4u, kCestaBranchSeq[i]);
+    /* 0. Clear any stale SW_DRV1 (0x01D023B0) BW_PT votes (0xA0000001) so CRMB_PT
+     *    can drop cleanly to 0x60000000 in L1.2 (idempotent if UEFI already cleared it). */
+    for (ULONG n = 0; n < 16u; n++) {
+        ULONG off = CESTA_SW1_BASE + CESTA_SW1_BW_PT + n * 0x10u;
+        CestaWr (Dev->CestaCrmBase, off + 0u, CESTA_BW_PT_ZERO);
+        CestaWr (Dev->CestaCrmBase, off + 4u, CESTA_BW_PT_ZERO);
+        CestaWr (Dev->CestaCrmBase, off + 8u, CESTA_BW_PT_ZERO);
     }
     KeMemoryBarrier ();
-    CestaWr (Dev->CestaSm, CESTA_SM_START_OFF, CestaRd (Dev->CestaSm, CESTA_SM_START_OFF) | 1u);
-    KeMemoryBarrier ();
+    CestaWr (Dev->CestaCrmBase, CESTA_SW1_BASE + CESTA_SW1_PT_TRIG, 1u);
+    KeStallExecutionProcessor (5);
+    CestaWr (Dev->CestaCrmBase, CESTA_SW1_BASE + CESTA_SW1_PT_TRIG, 0u);
+    KeStallExecutionProcessor (200);
+    CestaWr (Dev->CestaCrmBase, CESTA_SW1_BASE + CESTA_SW1_IRQ_CLR, 1u);
 
-    /* 2. Switch PCIE_CRM HW_DRV0 into D0_STATE (ST0=4, ST1=4, BW_PT=ACTIVE) and verify CURR >= 2 */
+    /* 1. Ensure PCIE_SM 13+7 sequence is loaded and started (skip reload if UEFI already started it) */
+    if ((CestaRd (Dev->CestaSm, CESTA_SM_START_OFF) & 1u) == 0u) {
+        CestaWr (Dev->CestaSm, CESTA_SM_PWR_CTRL_OFF, 0u);
+        CestaWr (Dev->CestaSm, CESTA_SM_PWR_MASK_OFF, 0u);
+        for (ULONG i = 0; i < 13u; i++) {
+            CestaWr (Dev->CestaSm, i * 4u, kCestaSmSeq[i]);
+        }
+        for (ULONG i = 0; i < 7u; i++) {
+            CestaWr (Dev->CestaSm, CESTA_SM_BRANCH_OFF + i * 4u, kCestaBranchSeq[i]);
+        }
+        KeMemoryBarrier ();
+        CestaWr (Dev->CestaSm, CESTA_SM_START_OFF, CestaRd (Dev->CestaSm, CESTA_SM_START_OFF) | 1u);
+        KeMemoryBarrier ();
+    }
+
+    /* 2. Switch PCIE_CRM HW_DRV0 into D0_STATE (Gen1 ST0=2, ST1=2, BW_PT=ACTIVE) and verify CURR >= 2 */
     KIRQL OldIrql;
     KeAcquireSpinLock (&Dev->CestaLock, &OldIrql);
-    BOOLEAN Ok = CestaSwitchHwDrv0Locked (Dev, CESTA_PERF_GEN3, CESTA_PERF_GEN3, TRUE, TRUE);
+    BOOLEAN Ok = CestaSwitchHwDrv0Locked (Dev, CESTA_PERF_GEN1, CESTA_PERF_GEN1, TRUE, TRUE);
     ULONG Cur = CestaRd (Dev->CestaCrmCPage, CESTA_CRMC_CURR_PERF) & 7u;
     KeReleaseSpinLock (&Dev->CestaLock, OldIrql);
     if (!Ok || Cur < 2u) {
         return;
     }
 
-    /* 3. Arm PCIE_PDC (GPIO 103 CLKREQ# falling edge) and PARF CESTA + 5 ms L1SS timer */
-    CestaWr (Dev->CestaPdc, CESTA_PDC_IRQ_SEL_0, 64u);
-    CestaWr (Dev->CestaPdc, CESTA_PDC_IRQ_CFG_10, CESTA_PDC_FALLING_EN);
-    KeMemoryBarrier ();
-
+    /* 3. Match Android msm_pcie_parf_cesta_config(): route CLKREQ/TO to CESTA,
+     *    but KEEP PARF_L1SUB_TIMER = 0 and PCIE_PDC disabled while in D0_STATE!
+     *    (They are armed ONLY inside WcnPcieCestaSetDrv(TRUE) and disarmed on FALSE.) */
+    CestaWr (Dev->Parf, CESTA_PARF_L1SUB_TIMER, 0u);
     ULONG Pcfg = CestaRd (Dev->Parf, CESTA_PARF_CFG);
     Pcfg &= ~CESTA_PARF_LEGACY_TO;
     CestaWr (Dev->Parf, CESTA_PARF_CFG, Pcfg | CESTA_PARF_CLKREQ_SEL | CESTA_PARF_TO_EXT_EN);
-    CestaWr (Dev->Parf, CESTA_PARF_L1SUB_TIMER, CESTA_PARF_L1SUB_RESET);
-    KeMemoryBarrier ();
-    CestaWr (Dev->Parf, CESTA_PARF_L1SUB_TIMER, CESTA_PARF_L1SUB_RESET | (5000u * 20u));
     KeMemoryBarrier ();
 
-    /* 4. Drop HLOS static SN4 vote (PCI0 CESTA now owns SN4 + MC0 + SH0 + SH1!) */
+    /* 4. Drop HLOS static SN4 vote if UEFI hadn't already omitted it */
     (VOID)CestaAppsRscWriteBcm (CESTA_SN4_ADDR, CESTA_BCM_UNVOTE);
 
     Dev->CestaReady = TRUE;
@@ -1166,14 +1192,44 @@ WcnPcieCestaSetDrv (
     KeAcquireSpinLock (&Dev->CestaLock, &OldIrql);
     if (EnterDrv) {
         if (InterlockedCompareExchange (&Dev->CestaInDrv, 0, 0) == 0) {
-            if (CestaSwitchHwDrv0Locked (Dev, CESTA_PERF_L1SS, CESTA_PERF_GEN3, FALSE, FALSE)) {
+            /* Match Android msm_pcie_cesta_enable_drv(): arm L1SS timeout + PCIE_PDC
+             * FIRST, then switch HW_DRV0 into DRV_STATE (ST0=L1SS/BW=0, ST1=Gen1/BW=ACTIVE). */
+            if (Dev->Parf) {
+                CestaWr (Dev->Parf, CESTA_PARF_L1SUB_TIMER, CESTA_PARF_L1SUB_RESET);
+                KeMemoryBarrier ();
+                CestaWr (Dev->Parf, CESTA_PARF_L1SUB_TIMER, CESTA_PARF_L1SUB_RESET | (5000u * 20u));
+            }
+            if (Dev->CestaPdc) {
+                CestaWr (Dev->CestaPdc, CESTA_PDC_IRQ_SEL_0, 64u);
+                CestaWr (Dev->CestaPdc, CESTA_PDC_IRQ_CFG_10, CESTA_PDC_FALLING_EN);
+            }
+            KeMemoryBarrier ();
+            if (CestaSwitchHwDrv0Locked (Dev, CESTA_PERF_L1SS, CESTA_PERF_GEN1, FALSE, FALSE)) {
                 InterlockedExchange (&Dev->CestaInDrv, 1);
                 Dev->CestaDrvEntries++;
+            } else {
+                if (Dev->Parf) {
+                    CestaWr (Dev->Parf, CESTA_PARF_L1SUB_TIMER, 0u);
+                }
+                if (Dev->CestaPdc) {
+                    CestaWr (Dev->CestaPdc, CESTA_PDC_IRQ_CFG_10, 0x2u);
+                    CestaWr (Dev->CestaPdc, CESTA_PDC_IRQ_SEL_0, 0u);
+                }
             }
         }
     } else {
         if (InterlockedCompareExchange (&Dev->CestaInDrv, 0, 0) != 0) {
-            (VOID)CestaSwitchHwDrv0Locked (Dev, CESTA_PERF_GEN3, CESTA_PERF_GEN3, TRUE, TRUE);
+            /* Match Android msm_pcie_cesta_disable_drv(): switch back to D0_STATE
+             * (ST0=Gen1, ST1=Gen1, BW=ACTIVE) & wait CURR >= 2 FIRST, then disarm L1SS timer + PDC! */
+            (VOID)CestaSwitchHwDrv0Locked (Dev, CESTA_PERF_GEN1, CESTA_PERF_GEN1, TRUE, TRUE);
+            if (Dev->Parf) {
+                CestaWr (Dev->Parf, CESTA_PARF_L1SUB_TIMER, 0u);
+            }
+            if (Dev->CestaPdc) {
+                CestaWr (Dev->CestaPdc, CESTA_PDC_IRQ_CFG_10, 0x2u);
+                CestaWr (Dev->CestaPdc, CESTA_PDC_IRQ_SEL_0, 0u);
+            }
+            KeMemoryBarrier ();
             InterlockedExchange (&Dev->CestaInDrv, 0);
             Dev->CestaDrvExits++;
         }

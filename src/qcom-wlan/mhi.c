@@ -942,6 +942,7 @@ MhiProcessControlEvents (
                 Count = 0;
                 if (Mhi->LpmActive && !Mhi->WakeAsserted && MhiCanSleep (Dev)) {
                     MhiSetState (Dev, MHI_STATE_M2);
+                    (VOID)WcnBarRead (Dev, MHI_CTRL); /* flush posted M2 write before DRV_STATE */
                     Mhi->DeviceState = MHI_STATE_M2;
                     Mhi->M2Count++;
                     if (Dev->EnablePcieCesta && Dev->CestaReady) {
