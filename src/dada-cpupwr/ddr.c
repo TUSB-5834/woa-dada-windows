@@ -424,31 +424,28 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
          *   Mode 3: + MM0, IP0, QUP1, SN4 (UNVOTE)                      [PROVEN SAFE]
          *   Mode 4: Mode 3 + CN1 (UNVOTE) + SN2 (FLOOR 0x60000001)
          *   Mode 5: Mode 3 + CN1 (FLOOR 0x60000001) + SN2 (FLOOR 0x60000001) */
-        /* Stage 13 (26.12.23.6): surgical bisect of Mode 2 (SN0=0 PASS!) -> Mode 3 (ALL 11 FAIL!)
-         *   - Eliminate unlocked dada_ufspwr Mode 3 race: keep UFS in Mode 2 and put SN2=0 in TCS 3
-         *     with floor SN2=0x20004001 (NOT 0x213C44F0 turbo!) + SN0=0x60004001 in TCS 5!
-         *   - Fix CN0 wake to exact Stock Android 0x60000001 (X=0, Y=1, enable_mask=0x1).
-         *   Mode 1: SN2+SN0 + MM0+IP0+QUP1 (NO DDR, NO CN0, NO MC4/SH5)
-         *   Mode 2: SN2+SN0 + CN1+CN0 (NO DDR, NO MM0/IP0/QUP1, NO MC4/SH5)
-         *   Mode 3: SN2+SN0 + MC0+SH0+SH1 (PURE DDR+LLCC+SNOC, NO CN0/MM0/IP0/QUP1/MC4/SH5!)
-         *   Mode 4: Mode 3 + CN1+CN0 (EXACT Stock Android 5-keepalive BCMs, NO MC4/SH5!)
-         *   Mode 5: Mode 4 + MM0+IP0+QUP1 (ALL 11 BCMs, NO MC4/SH5 -> tests if MC4/SH5 crashed!)
-         *   Mode 6: Mode 5 + MC4/SH5 + cx=0, mmcx=0, mxc=1, mx=1, xo=0 -> FULL ddr+cxsd+aosd! */
-        BOOLEAN do_ddr    = (target_level >= 3u);
+        /* Stage 14 (26.12.23.7): post-IPA-fix ladder from proven Mode 5 (apss=9, 7.5s, Wi-Fi ON!)
+         *   Mode 1: PROVEN ALL 11 BCMs (NO MC4/SH5, NO ARCs) -> safe baseline for AOP snapshot!
+         *   Mode 2: Mode 1 + MC4/SH5 (0x60000000 -> 0x60000001) ONLY (NO ARCs) -> ddr > 0!
+         *   Mode 3: Mode 2 + mmcx=0, mxc=1, mx=1 (NO cx=0, NO xo=0)
+         *   Mode 4: Mode 3 + cx=0 (NO xo=0) -> ddr > 0 + cxsd > 0!
+         *   Mode 5: Mode 4 + xo=0 -> FULL ddr > 0 + cxsd > 0 + aosd > 0!
+         *   Mode 6: Mode 1 (NO MC4/SH5) + mmcx=0, mxc=1, mx=1, cx=0 (fallback if MC4/SH5 fails!) */
+        BOOLEAN do_ddr    = TRUE;
         BOOLEAN do_acv    = FALSE; /* SmDdrUpdate already unvotes ACV=0x40000000 in Active Set! */
         BOOLEAN do_sn     = TRUE;
         BOOLEAN do_sn2    = TRUE;  /* Always unvote SN2=0 in TCS 3 & restore floor 0x20004001 in TCS 5! */
         BOOLEAN sn0_floor = FALSE;
-        BOOLEAN do_cn     = (target_level == 2u || target_level >= 4u);
-        BOOLEAN do_mm     = (target_level == 1u || target_level >= 5u);
+        BOOLEAN do_cn     = TRUE;
+        BOOLEAN do_mm     = TRUE;
         BOOLEAN do_sn4    = FALSE; /* PCI0 CESTA owns SN4 on r66+ */
-        BOOLEAN do_mc4    = (target_level >= 6u);
-        BOOLEAN do_mx     = (target_level >= 6u);
-        BOOLEAN do_mxc    = (target_level >= 6u);
-        BOOLEAN do_cx     = (target_level >= 6u);
-        BOOLEAN do_mmcx   = (target_level >= 6u);
+        BOOLEAN do_mc4    = (target_level >= 2u && target_level <= 5u);
+        BOOLEAN do_mx     = (target_level >= 3u);
+        BOOLEAN do_mxc    = (target_level >= 3u);
+        BOOLEAN do_mmcx   = (target_level >= 3u);
+        BOOLEAN do_cx     = (target_level >= 4u);
         ULONG cx_sleep    = 0u; /* cx=0 OFF */
-        BOOLEAN do_xo     = (target_level >= 6u);
+        BOOLEAN do_xo     = (target_level == 5u);
         ULONG mx_sleep    = 1u; /* Android mx.lvl=1 RETENTION always */
         ULONG mxc_sleep   = 1u; /* mxc.lvl=1 RETENTION (NOT 0 OFF!) */
 
