@@ -424,30 +424,32 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
          *   Mode 3: + MM0, IP0, QUP1, SN4 (UNVOTE)                      [PROVEN SAFE]
          *   Mode 4: Mode 3 + CN1 (UNVOTE) + SN2 (FLOOR 0x60000001)
          *   Mode 5: Mode 3 + CN1 (FLOOR 0x60000001) + SN2 (FLOOR 0x60000001) */
-        /* Stage 10 (26.12.23.3): isolate VCD 3 (SN2+SN0) collapse WITHOUT DDR vs WITH DDR + exact
-         * Stock Android ftrace TCS 3/5 (MC4/SH5 = 0x60000000 -> 0x60000001 ack,wait=0; NO ACV in TCS
-         * because SmDdrUpdate already unvotes ACV=0x40000000 in Active Set when DisplayOn==0):
-         *   Mode 1: PURE VCD 3 ONLY (SN2 + SN0; MC0/SH0/SH1/ACV STAY ON!) -> isolates VCD 3 vs DDR!
-         *   Mode 2: DDR (MC0+SH0+SH1) + SN2+SN0 + exact Android MC4/SH5 (NO ACV in TCS)
-         *   Mode 3: Mode 2 + CN1+CN0 (EXACT Stock Android 4-VCD TCS 3/5 + MC4/SH5!)
-         *   Mode 4: Mode 3 + MM0+IP0+QUP1 (ALL 11 BCMs + MC4/SH5, NO ARCs -> FULL DDR!)
-         *   Mode 5: Mode 4 + cx=0, mmcx=0, mxc=1, mx=1 (NO xo=0 -> DDR + CXSD!)
+        /* Stage 11 (26.12.23.4):
+         *   Mode 1: ALL 9 non-VCD3 BCMs (MC0, SH0+SH1, MM0, CN1+CN0, IP0, QUP1) + MC4/SH5 +
+         *           SN2=0x0 + SN0=0x60004001 (VCD 3 floor=1, NOT OFF!) -> 100% safe check if ddr > 0!
+         *   Mode 2: Mode 1 + cx=0, mmcx=0, mxc=1, mx=1 (VCD 3 floor=1) -> safe CXSD check!
+         *   Mode 3: EXACT Stock Android SN0-only (TCS 3: SN0=0x40000000, TCS 5: SN0=0x60004001;
+         *           NO SN2=0x213C44F0 in TCS -- pair with dada_ufspwr Mode 3 Active-set SN2=0!)
+         *   Mode 4: ALL non-VCD3 BCMs + MC4/SH5 + exact Android SN0 (0x40000000 -> 0x60004001) -> DDR!
+         *   Mode 5: Mode 4 + cx=0, mmcx=0, mxc=1, mx=1 -> DDR + CXSD!
          *   Mode 6: Mode 5 + xo=0 -> FULL DDR + CXSD + AOSD! */
-        BOOLEAN do_ddr   = (target_level >= 2u);
-        BOOLEAN do_acv   = FALSE; /* SmDdrUpdate already unvotes ACV=0x40000000 in Active Set! */
-        BOOLEAN do_sn    = TRUE;                       /* SN2 + SN0 (VCD 3) */
-        BOOLEAN do_cn    = (target_level >= 3u);       /* CN1 + CN0 (VCD 5) */
-        BOOLEAN do_mm    = (target_level >= 4u);       /* MM0 + IP0 + QUP1 (VCD 4/7/8) */
-        BOOLEAN do_sn4   = FALSE; /* PCI0 CESTA owns SN4 on r66+ */
-        BOOLEAN do_mc4   = (target_level >= 2u);       /* exact Android ftrace MC4/SH5 */
-        BOOLEAN do_mx    = (target_level >= 5u);
-        BOOLEAN do_mxc   = (target_level >= 5u);
-        BOOLEAN do_cx    = (target_level >= 5u);
-        BOOLEAN do_mmcx  = (target_level >= 5u);
-        ULONG cx_sleep   = 0u; /* cx=0 OFF */
-        BOOLEAN do_xo    = (target_level >= 6u);
-        ULONG mx_sleep   = 1u; /* Android mx.lvl=1 RETENTION always */
-        ULONG mxc_sleep  = 1u; /* mxc.lvl=1 RETENTION (NOT 0 OFF!) */
+        BOOLEAN do_ddr    = (target_level != 3u);
+        BOOLEAN do_acv    = FALSE; /* SmDdrUpdate already unvotes ACV=0x40000000 in Active Set! */
+        BOOLEAN do_sn     = TRUE;
+        BOOLEAN do_sn2    = (target_level <= 2u); /* Modes 3..6 leave SN2 to Active-set (dada_ufspwr Mode 3)! */
+        BOOLEAN sn0_floor = (target_level <= 2u); /* Modes 1..2 keep SN0 at floor 0x60004001 in sleep! */
+        BOOLEAN do_cn     = (target_level != 3u);
+        BOOLEAN do_mm     = (target_level != 3u);
+        BOOLEAN do_sn4    = FALSE; /* PCI0 CESTA owns SN4 on r66+ */
+        BOOLEAN do_mc4    = (target_level != 3u);
+        BOOLEAN do_mx     = (target_level == 2u || target_level >= 5u);
+        BOOLEAN do_mxc    = (target_level == 2u || target_level >= 5u);
+        BOOLEAN do_cx     = (target_level == 2u || target_level >= 5u);
+        BOOLEAN do_mmcx   = (target_level == 2u || target_level >= 5u);
+        ULONG cx_sleep    = 0u; /* cx=0 OFF */
+        BOOLEAN do_xo     = (target_level >= 6u);
+        ULONG mx_sleep    = 1u; /* Android mx.lvl=1 RETENTION always */
+        ULONG mxc_sleep   = 1u; /* mxc.lvl=1 RETENTION (NOT 0 OFF!) */
 
         ULONG ns0 = 0u, ns1 = 0u, nw0 = 0u, nw1 = 0u;
         ULONG wresp0 = 0u, wwait0 = 0u, wresp1 = 0u, wwait1 = 0u;
@@ -468,14 +470,14 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
             Sm.Ddr.Plan[0].Data[ns0] = DDR_BCM_TCS_UNVOTE;
             ns0++;
         }
-        if (do_sn && Sm.Ddr.BcmAddr[2] && (Sm.Ddr.BcmOrig[2] & (1u << 29))) { /* SN2 VCD 3 commit=0 (UFS GDSC OFF!) */
+        if (do_sn && do_sn2 && Sm.Ddr.BcmAddr[2] && (Sm.Ddr.BcmOrig[2] & (1u << 29))) { /* SN2 VCD 3 commit=0 (UFS GDSC OFF!) */
             Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.BcmAddr[2];
             Sm.Ddr.Plan[0].Data[ns0] = 0u;
             ns0++;
         }
-        if (do_sn && Sm.Ddr.BcmAddr[1]) { /* SN0 VCD 3 commit=1 */
+        if (do_sn && Sm.Ddr.BcmAddr[1]) { /* SN0 VCD 3 commit=1: floor 0x60004001 or UNVOTE 0x40000000 */
             Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.BcmAddr[1];
-            Sm.Ddr.Plan[0].Data[ns0] = DDR_BCM_TCS_UNVOTE;
+            Sm.Ddr.Plan[0].Data[ns0] = sn0_floor ? 0x60004001u : DDR_BCM_TCS_UNVOTE;
             ns0++;
         }
         if (do_sn4 && Sm.Ddr.BcmAddr[3] && (Sm.Ddr.BcmOrig[3] & (1u << 29))) { /* SN4 (0x50020) own VCD commit=1! */
@@ -642,14 +644,16 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
             wwait0 |= (1u << nw0);
             nw0++;
         }
-        if (do_sn && Sm.Ddr.BcmAddr[2] && (Sm.Ddr.BcmOrig[2] & (1u << 29))) { /* SN2 commit=0 */
+        if (do_sn && do_sn2 && Sm.Ddr.BcmAddr[2] && (Sm.Ddr.BcmOrig[2] & (1u << 29))) { /* SN2 commit=0 */
             Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.BcmAddr[2];
             Sm.Ddr.Plan[2].Data[nw0] = Sm.Ddr.BcmOrig[2] & ~DDR_BCM_TCS_UNVOTE;
             nw0++;
         }
-        if (do_sn && Sm.Ddr.BcmAddr[1]) { /* SN0 commit=1: restore EXACT BcmOrig (0x60200080!) */
+        if (do_sn && Sm.Ddr.BcmAddr[1]) { /* SN0 commit=1: exact Stock Android 0x60004001 when !do_sn2 */
             Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.BcmAddr[1];
-            Sm.Ddr.Plan[2].Data[nw0] = (Sm.Ddr.BcmOrig[1] & (1u << 29)) ? (Sm.Ddr.BcmOrig[1] | DDR_BCM_TCS_UNVOTE) : 0x60200080u;
+            Sm.Ddr.Plan[2].Data[nw0] = do_sn2 ?
+                ((Sm.Ddr.BcmOrig[1] & (1u << 29)) ? (Sm.Ddr.BcmOrig[1] | DDR_BCM_TCS_UNVOTE) : 0x60200080u) :
+                0x60004001u;
             wresp0 |= (1u << nw0);
             wwait0 |= (1u << nw0);
             nw0++;
