@@ -31,6 +31,7 @@ NTSYSAPI NTSTATUS NTAPI ZwQuerySystemInformation(ULONG information, PVOID buffer
 typedef struct {
     ULONG Count;
     ULONG RespMask; /* bit i = 1 -> CMD_MSGID_RESP_REQ (0x10108), 0 -> NOACK (0x10008) */
+    ULONG WaitMask; /* bit i = 1 -> CMD_WAIT_FOR_CMPL (complete=1), 0 -> complete=0 */
     ULONG Addr[16];
     ULONG Data[16];
 } SM_TCS_PLAN;
