@@ -424,29 +424,31 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
          *   Mode 3: + MM0, IP0, QUP1, SN4 (UNVOTE)                      [PROVEN SAFE]
          *   Mode 4: Mode 3 + CN1 (UNVOTE) + SN2 (FLOOR 0x60000001)
          *   Mode 5: Mode 3 + CN1 (FLOOR 0x60000001) + SN2 (FLOOR 0x60000001) */
-        /* Stage 12 (26.12.23.5): atomic QUP1/QUP2 (0x52008/0x52010) clock gate across SS3!
-         *   Mode 1: ALL 9 non-VCD3 BCMs + MC4/SH5 + SN2=0 + SN0=0x60004001 + atomic QUP1/QUP2 gate!
-         *           (100% safe test verifying atomic QUP1/QUP2 gate/restore across SS3 works cleanly)
-         *   Mode 2: atomic QUP1/QUP2 gate + PURE Stock Android SN0 (0x40000000 -> 0x60004001) w/ UFS Mode 3!
-         *           (tests if gating QUP1/QUP2 fixes VCD 3 == 0 watchdog reset!)
-         *   Mode 3: atomic QUP1/QUP2 gate + ALL non-VCD3 BCMs + MC4/SH5 + SN0=0x40000000 -> DDR > 0!
-         *   Mode 4: Mode 3 + cx=0, mmcx=0, mxc=1, mx=1 -> DDR > 0 + CXSD > 0!
-         *   Mode 5: Mode 4 + xo=0 -> FULL DDR + CXSD + AOSD! */
-        BOOLEAN do_ddr    = (target_level != 2u);
+        /* Stage 13 (26.12.23.6): surgical bisect of Mode 2 (SN0=0 PASS!) -> Mode 3 (ALL 11 FAIL!)
+         *   - Eliminate unlocked dada_ufspwr Mode 3 race: keep UFS in Mode 2 and put SN2=0 in TCS 3
+         *     with floor SN2=0x20004001 (NOT 0x213C44F0 turbo!) + SN0=0x60004001 in TCS 5!
+         *   - Fix CN0 wake to exact Stock Android 0x60000001 (X=0, Y=1, enable_mask=0x1).
+         *   Mode 1: SN2+SN0 + MM0+IP0+QUP1 (NO DDR, NO CN0, NO MC4/SH5)
+         *   Mode 2: SN2+SN0 + CN1+CN0 (NO DDR, NO MM0/IP0/QUP1, NO MC4/SH5)
+         *   Mode 3: SN2+SN0 + MC0+SH0+SH1 (PURE DDR+LLCC+SNOC, NO CN0/MM0/IP0/QUP1/MC4/SH5!)
+         *   Mode 4: Mode 3 + CN1+CN0 (EXACT Stock Android 5-keepalive BCMs, NO MC4/SH5!)
+         *   Mode 5: Mode 4 + MM0+IP0+QUP1 (ALL 11 BCMs, NO MC4/SH5 -> tests if MC4/SH5 crashed!)
+         *   Mode 6: Mode 5 + MC4/SH5 + cx=0, mmcx=0, mxc=1, mx=1, xo=0 -> FULL ddr+cxsd+aosd! */
+        BOOLEAN do_ddr    = (target_level >= 3u);
         BOOLEAN do_acv    = FALSE; /* SmDdrUpdate already unvotes ACV=0x40000000 in Active Set! */
         BOOLEAN do_sn     = TRUE;
-        BOOLEAN do_sn2    = (target_level == 1u); /* Modes 2..5 leave SN2 to Active-set (dada_ufspwr Mode 3)! */
-        BOOLEAN sn0_floor = (target_level == 1u); /* Mode 1 keeps SN0=0x60004001 to verify QUP gate safely! */
-        BOOLEAN do_cn     = (target_level != 2u);
-        BOOLEAN do_mm     = (target_level != 2u);
+        BOOLEAN do_sn2    = TRUE;  /* Always unvote SN2=0 in TCS 3 & restore floor 0x20004001 in TCS 5! */
+        BOOLEAN sn0_floor = FALSE;
+        BOOLEAN do_cn     = (target_level == 2u || target_level >= 4u);
+        BOOLEAN do_mm     = (target_level == 1u || target_level >= 5u);
         BOOLEAN do_sn4    = FALSE; /* PCI0 CESTA owns SN4 on r66+ */
-        BOOLEAN do_mc4    = (target_level != 2u);
-        BOOLEAN do_mx     = (target_level >= 4u);
-        BOOLEAN do_mxc    = (target_level >= 4u);
-        BOOLEAN do_cx     = (target_level >= 4u);
-        BOOLEAN do_mmcx   = (target_level >= 4u);
+        BOOLEAN do_mc4    = (target_level >= 6u);
+        BOOLEAN do_mx     = (target_level >= 6u);
+        BOOLEAN do_mxc    = (target_level >= 6u);
+        BOOLEAN do_cx     = (target_level >= 6u);
+        BOOLEAN do_mmcx   = (target_level >= 6u);
         ULONG cx_sleep    = 0u; /* cx=0 OFF */
-        BOOLEAN do_xo     = (target_level >= 5u);
+        BOOLEAN do_xo     = (target_level >= 6u);
         ULONG mx_sleep    = 1u; /* Android mx.lvl=1 RETENTION always */
         ULONG mxc_sleep   = 1u; /* mxc.lvl=1 RETENTION (NOT 0 OFF!) */
 
@@ -643,16 +645,14 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
             wwait0 |= (1u << nw0);
             nw0++;
         }
-        if (do_sn && do_sn2 && Sm.Ddr.BcmAddr[2] && (Sm.Ddr.BcmOrig[2] & (1u << 29))) { /* SN2 commit=0 */
+        if (do_sn && do_sn2 && Sm.Ddr.BcmAddr[2] && (Sm.Ddr.BcmOrig[2] & (1u << 29))) { /* SN2 commit=0: floor 0x20004001 (NOT turbo!) */
             Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.BcmAddr[2];
-            Sm.Ddr.Plan[2].Data[nw0] = Sm.Ddr.BcmOrig[2] & ~DDR_BCM_TCS_UNVOTE;
+            Sm.Ddr.Plan[2].Data[nw0] = 0x20004001u;
             nw0++;
         }
-        if (do_sn && Sm.Ddr.BcmAddr[1]) { /* SN0 commit=1: exact Stock Android 0x60004001 when !do_sn2 */
+        if (do_sn && Sm.Ddr.BcmAddr[1]) { /* SN0 commit=1: exact Stock Android 0x60004001 */
             Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.BcmAddr[1];
-            Sm.Ddr.Plan[2].Data[nw0] = do_sn2 ?
-                ((Sm.Ddr.BcmOrig[1] & (1u << 29)) ? (Sm.Ddr.BcmOrig[1] | DDR_BCM_TCS_UNVOTE) : 0x60200080u) :
-                0x60004001u;
+            Sm.Ddr.Plan[2].Data[nw0] = 0x60004001u;
             wresp0 |= (1u << nw0);
             wwait0 |= (1u << nw0);
             nw0++;
@@ -676,9 +676,9 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
             Sm.Ddr.Plan[2].Data[nw0] = Sm.Ddr.BcmOrig[6] & ~DDR_BCM_TCS_UNVOTE;
             nw0++;
         }
-        if (do_cn && Sm.Ddr.BcmAddr[5]) { /* CN0 commit=1 */
+        if (do_cn && Sm.Ddr.BcmAddr[5]) { /* CN0 commit=1: exact Stock Android 0x60000001 (enable_mask=0x1) */
             Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.BcmAddr[5];
-            Sm.Ddr.Plan[2].Data[nw0] = (Sm.Ddr.BcmOrig[5] & (1u << 29)) ? (Sm.Ddr.BcmOrig[5] | DDR_BCM_TCS_UNVOTE) : 0x60004001u;
+            Sm.Ddr.Plan[2].Data[nw0] = 0x60000001u;
             wresp0 |= (1u << nw0);
             wwait0 |= (1u << nw0);
             nw0++;
