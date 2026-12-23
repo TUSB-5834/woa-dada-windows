@@ -1,5 +1,6 @@
 #include "qcdx_adapter.h"
 #include "qcdx_iris_vpu.h"
+#include "../../platform/lock.h"
 
 static BOOLEAN IsHardwareJob(const QCDX_DMA *dma) {
     return dma->Operation == QcdxDmaVirtualIbs;
@@ -974,6 +975,74 @@ VOID QcdxWaitGpuIdleForUnmap(QCDX_ADAPTER *a) {
     /* DestroyProcess calls GpuRestoreDefaultRoot explicitly; do not force a TTBR0 thrash on live unmaps. */
 }
 
+static NTSTATUS QcdxEnsureGmuAwake(QCDX_ADAPTER *a) {
+    if (!a) return STATUS_INVALID_PARAMETER;
+    if (InterlockedCompareExchange(&a->GmuSlumbered, 0, 0) == 0) {
+        return a->Hardware.Online ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY;
+    }
+    PLATFORM_LOCK_GUARD gpuBootGuard = {0};
+    (VOID)PlatformGpuMpssBootLockAcquire(&gpuBootGuard);
+    NTSTATUS status = STATUS_UNSUCCESSFUL;
+    for (ULONG attempt = 0; attempt < 3u; attempt++) {
+        status = GpuStart(&a->Hardware);
+        if (NT_SUCCESS(status) ||
+            (status != STATUS_INSUFFICIENT_RESOURCES && status != STATUS_IO_TIMEOUT)) {
+            break;
+        }
+        LARGE_INTEGER delay;
+        delay.QuadPart = -500000LL; /* 50 ms */
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    }
+    if (NT_SUCCESS(status)) status = GpuMap(&a->Hardware, 0, &a->Memory.Segment, QCDX_SEGMENT_ADDRESS);
+    if (NT_SUCCESS(status)) status = GpuMap(&a->Hardware, 0, &a->Memory.Commands, QCDX_COMMAND_ADDRESS);
+    PlatformLockRelease(&gpuBootGuard);
+    if (NT_SUCCESS(status)) {
+        InterlockedIncrement(&a->KernelMapGen);
+        InterlockedExchange(&a->PendingTlbFlush, 1);
+        InterlockedExchange(&a->GmuSlumbered, 0);
+    }
+    QcdxTraceRecord(a, 0xFCu, 0x20000002u, (ULONG)a->Hardware.Online, 0u, status);
+    return status;
+}
+
+static VOID QcdxTryEnterGmuSlumber(QCDX_ADAPTER *a) {
+    if (!a || a->Stopping || a->Failed || !a->Hardware.Online) return;
+    if (InterlockedCompareExchange(&a->Hardware.DisplayGated, 0, 0) == 0) return;
+    if (InterlockedCompareExchange(&a->GmuSlumbered, 0, 0) != 0) return;
+
+    ULONG enableSlumber = 0u;
+    (VOID)QcdxReadServiceDwordParam(L"EnableGmuSlumber", &enableSlumber);
+    if (enableSlumber < 2u) return;
+
+    ULONGLONG now = KeQueryInterruptTime();
+    if (a->DisplayGatedSince && now >= a->DisplayGatedSince && (now - a->DisplayGatedSince) < 10000000ULL) return;
+    if (a->Hardware.LastSubmitTime && now >= a->Hardware.LastSubmitTime && (now - a->Hardware.LastSubmitTime) < 10000000ULL) return;
+
+    BOOLEAN canSlumber = FALSE;
+    KIRQL old;
+    KeAcquireSpinLock(&a->QueueLock, &old);
+    if (!a->Stopping && !a->Failed &&
+        InterlockedCompareExchange(&a->Hardware.DisplayGated, 0, 0) != 0 &&
+        IsListEmpty(&a->Pending) && IsListEmpty(&a->Inflight) &&
+        !AnyRingIrqPending(a)) {
+        KIRQL rOld;
+        KeAcquireSpinLock(&a->Hardware.RingLock, &rOld);
+        canSlumber = GpuAllRingsIdle(&a->Hardware);
+        KeReleaseSpinLock(&a->Hardware.RingLock, rOld);
+        if (canSlumber) {
+            InterlockedExchange(&a->GmuSlumbered, 1);
+        }
+    }
+    KeReleaseSpinLock(&a->QueueLock, old);
+    if (!canSlumber) return;
+
+    PLATFORM_LOCK_GUARD gpuBootGuard = {0};
+    (VOID)PlatformGpuMpssBootLockAcquire(&gpuBootGuard);
+    GpuStop(&a->Hardware);
+    PlatformLockRelease(&gpuBootGuard);
+    QcdxTraceRecord(a, 0xFCu, 0x20000003u, 0u, 0u, STATUS_SUCCESS);
+}
+
 static PLARGE_INTEGER WorkerTimeout(QCDX_ADAPTER *a, PLARGE_INTEGER timeout) {
     BOOLEAN pending = FALSE;
     BOOLEAN preemptActive = FALSE;
@@ -997,8 +1066,9 @@ static PLARGE_INTEGER WorkerTimeout(QCDX_ADAPTER *a, PLARGE_INTEGER timeout) {
     if (!a->Stopping && !a->Failed && a->Hardware.Online &&
         (a->Hardware.PerfIndex > 1u ||
          (InterlockedCompareExchange(&a->Hardware.DisplayGated, 0, 0) != 0 &&
-          InterlockedCompareExchange(&a->Hardware.StandbyBwZero, 0, 0) == 0))) {
-        if (!wait100ns || 200000ULL < wait100ns) wait100ns = 200000ULL; /* 20 ms DCVS / standby-bw step-down poll */
+          (InterlockedCompareExchange(&a->Hardware.StandbyBwZero, 0, 0) == 0 ||
+           InterlockedCompareExchange(&a->GmuSlumbered, 0, 0) == 0)))) {
+        if (!wait100ns || 200000ULL < wait100ns) wait100ns = 200000ULL; /* 20 ms DCVS / standby-bw / slumber poll */
     }
     if (!wait100ns) return NULL;
     timeout->QuadPart = -(LONGLONG)wait100ns;
@@ -1099,6 +1169,15 @@ VOID QcdxWorker(PVOID context) {
             SignalDxgk(a);
         }
 
+        if (!a->Failed && !a->Stopping &&
+            InterlockedCompareExchange(&a->GmuSlumbered, 0, 0) != 0 &&
+            InterlockedCompareExchange(&a->Hardware.DisplayGated, 0, 0) == 0) {
+            NTSTATUS wakeSt = QcdxEnsureGmuAwake(a);
+            if (!NT_SUCCESS(wakeSt)) {
+                InterlockedExchange(&a->Failed, wakeSt);
+            }
+        }
+
         if (a->Hardware.Online && !a->Failed && !a->Stopping) {
             ULONGLONG now = KeQueryInterruptTime();
             if (!a->LastThermalCfgPoll || now - a->LastThermalCfgPoll >= 20000000ULL) {
@@ -1171,10 +1250,11 @@ VOID QcdxWorker(PVOID context) {
             if (job->Dma.Operation == QcdxDmaVirtualIbs) {
                 ULONG failStage = 1u;
                 QCDX_PROCESS *proc = job->Dma.Context ? job->Dma.Context->AddressSpace : NULL;
+                NTSTATUS issued = QcdxEnsureGmuAwake(a);
                 LONG curMapGen = InterlockedCompareExchange(&a->KernelMapGen, 0, 0);
-                NTSTATUS issued = STATUS_SUCCESS;
-                if (!proc || !curMapGen || proc->KernelMappedRoot != job->Dma.RootPhysical ||
-                    InterlockedCompareExchange(&proc->KernelMappedGen, 0, 0) != curMapGen) {
+                if (NT_SUCCESS(issued) &&
+                    (!proc || !curMapGen || proc->KernelMappedRoot != job->Dma.RootPhysical ||
+                     InterlockedCompareExchange(&proc->KernelMappedGen, 0, 0) != curMapGen)) {
                     issued = QcdxCopyKernelMappings(a, job->Dma.RootPhysical);
                     if (NT_SUCCESS(issued) && proc) {
                         proc->KernelMappedRoot = job->Dma.RootPhysical;
@@ -1317,6 +1397,7 @@ VOID QcdxWorker(PVOID context) {
             InterlockedExchange(&a->WorkerBusy, 0);
             KeReleaseSpinLock(&a->QueueLock, qOld);
         }
+        QcdxTryEnterGmuSlumber(a);
     }
     if (preemptTimer) {
         ExDeleteTimer(preemptTimer, TRUE, FALSE, NULL);
@@ -1891,6 +1972,8 @@ NTSTATUS APIENTRY QcdxSubmitCommandVirtual(HANDLE adapter, const DXGKARG_SUBMITC
         !InterlockedCompareExchange(&a->Stopping, 0, 0) &&
         !InterlockedCompareExchange(&a->Failed, 0, 0) &&
         !InterlockedCompareExchange(&a->PreemptPending, 0, 0) &&
+        !InterlockedCompareExchange(&a->GmuSlumbered, 0, 0) &&
+        !InterlockedCompareExchange(&a->Hardware.DisplayGated, 0, 0) &&
         !dma.FlushTlb && InterlockedCompareExchange(&a->PendingTlbFlush, 0, 0) == 0) {
         QCDX_PROCESS *proc = c->AddressSpace;
         LONG curMapGen = InterlockedCompareExchange(&a->KernelMapGen, 0, 0);
@@ -2339,6 +2422,8 @@ NTSTATUS APIENTRY QcdxSubmitCommandToHwQueue(HANDLE adapter, const DXGKARG_SUBMI
         !InterlockedCompareExchange(&a->Stopping, 0, 0) &&
         !InterlockedCompareExchange(&a->Failed, 0, 0) &&
         !InterlockedCompareExchange(&a->PreemptPending, 0, 0) &&
+        !InterlockedCompareExchange(&a->GmuSlumbered, 0, 0) &&
+        !InterlockedCompareExchange(&a->Hardware.DisplayGated, 0, 0) &&
         !dma.FlushTlb && InterlockedCompareExchange(&a->PendingTlbFlush, 0, 0) == 0) {
         QCDX_PROCESS *proc = c->AddressSpace;
         LONG curMapGen = InterlockedCompareExchange(&a->KernelMapGen, 0, 0);

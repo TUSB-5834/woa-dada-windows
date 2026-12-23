@@ -1488,7 +1488,10 @@ static NTSTATUS SetPowerState(PVOID context, ULONG uid, DEVICE_POWER_STATE state
         QcdxRecordResetDiag(a, 4u, 0u);
         ULONG aborted[QCDX_MAX_NODES] = {0};
         status = ResetToFence(a, aborted, FALSE);
-        if (NT_SUCCESS(status)) status = StartWorker(a);
+        if (NT_SUCCESS(status)) {
+            InterlockedExchange(&a->GmuSlumbered, 0);
+            status = StartWorker(a);
+        }
     }
     if (NT_SUCCESS(status) && a && a->DisplayActive) {
         (VOID)QcdxDisplaySetPower(a, uid, TRUE);
@@ -2104,6 +2107,16 @@ static VOID APIENTRY SetRootPageTable(HANDLE adapter, const DXGKARG_SETROOTPAGET
     QCDX_PROCESS *process = c->AddressSpace;
     KeWaitForSingleObject(&process->Lock, Executive, KernelMode, FALSE, NULL);
     ULONGLONG oldRoot = process->Root;
+    if (InterlockedCompareExchange(&a->GmuSlumbered, 0, 0) != 0) {
+        /* GPU is in display-off GMU Slumber (kernel PT freed by GpuStop); defer
+         * QcdxCopyKernelMappings until QcdxWorker resumes GMU on first submit. */
+        InterlockedExchange(&process->KernelMappedGen, 0);
+        InterlockedExchange64((volatile LONG64 *)&process->Root, (LONG64)physical);
+        KeReleaseMutex(&process->Lock, FALSE);
+        QcdxTraceRecord(a, QCT_TRACE_SET_ROOT_PT, (uint32_t)physical, (uint32_t)(physical >> 32),
+                        c->Node | 0x40000000u, STATUS_SUCCESS);
+        return;
+    }
     status = QcdxCopyKernelMappings(a, physical);
     if (NT_SUCCESS(status)) {
         LONG curGen = InterlockedCompareExchange(&a->KernelMapGen, 0, 0);

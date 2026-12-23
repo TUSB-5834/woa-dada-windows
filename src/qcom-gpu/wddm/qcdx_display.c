@@ -1171,15 +1171,15 @@ static VOID QcdxPanelGateMdssLocked(QCDX_ADAPTER *a, ULONG level) {
         }
     }
 
-    /* Phase 3B.3: drop GPU GMU DDR/CNOC bandwidth vote (bw=0 UNVOTE on GPU DRV 9)
-     * so GPU does not hold DDR_AUX=1 during display-off standby. Mark DisplayGated
-     * BEFORE dropping BW so GovernLocked never undoes StandbyBwZero during the 250ms
-     * post-submit window and automatically re-applies bw=0 after any late DWM frame. */
+    /* Phase 3B.3: drop GPU GMU DDR/CNOC bandwidth vote (bw=1 UNVOTE on GPU DRV 9)
+     * and record DisplayGatedSince so QcdxWorker can enter true GMU Slumber (GpuStop,
+     * halting GMU Cortex-M3 out of DDR) when EnableGmuSlumber >= 2. */
+    a->DisplayGatedSince = KeQueryInterruptTime();
     InterlockedExchange(&a->Hardware.DisplayGated, 1);
-    (VOID)GpuSetStandbyBw(&a->Hardware, TRUE);
-    if (InterlockedCompareExchange(&a->Hardware.StandbyBwZero, 0, 0) == 0) {
-        KeSetEvent(&a->Wake, IO_NO_INCREMENT, FALSE);
+    if (InterlockedCompareExchange(&a->GmuSlumbered, 0, 0) == 0) {
+        (VOID)GpuSetStandbyBw(&a->Hardware, TRUE);
     }
+    KeSetEvent(&a->Wake, IO_NO_INCREMENT, FALSE);
 
     a->MdssGateCount++;
     QcdxTraceRecord(a, 0xFDu,
@@ -1203,9 +1203,11 @@ static VOID QcdxPanelUngateMdssLocked(QCDX_ADAPTER *a, BOOLEAN deferDpuRestore) 
     ULONG failMask = 0u;
     BOOLEAN wasGdscCollapsed = a->MdssGdscCollapsed;
 
-    /* Clear DisplayGated and restore GPU GMU DDR/CNOC bandwidth vote before ungating MDSS. */
+    /* Clear DisplayGated and wake QcdxWorker (from GMU Slumber if slumbered) or restore standby BW. */
     InterlockedExchange(&a->Hardware.DisplayGated, 0);
-    if (InterlockedCompareExchange(&a->Hardware.StandbyBwZero, 0, 0) != 0) {
+    if (InterlockedCompareExchange(&a->GmuSlumbered, 0, 0) != 0) {
+        KeSetEvent(&a->Wake, IO_NO_INCREMENT, FALSE);
+    } else if (InterlockedCompareExchange(&a->Hardware.StandbyBwZero, 0, 0) != 0) {
         (VOID)GpuSetStandbyBw(&a->Hardware, FALSE);
     }
 
