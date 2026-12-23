@@ -79,6 +79,12 @@ typedef struct {
     ULONG UfsAutoHibern8;
     ULONG UfsAhitApplied;
     PUCHAR UfsGdsc;             /* 0x00177000 (1 page RO) for UFS_PHY_GDSC PWR_ON interlock */
+    PUCHAR Gcc52;               /* 0x00152000 (1 page RW) for atomic QUP1/QUP2 SS3 clock gate */
+    PUCHAR GccQup;              /* 0x00123000 (1 page RO) for QUP1/QUP2 M_AHB CLK_OFF poll */
+    volatile LONG QupGateLock;
+    volatile LONG QupGated;
+    ULONG SavedGcc52008;
+    ULONG SavedGcc52010;
 } SM_DDR;
 typedef struct {
     PUCHAR Mailbox, Doorbell;
@@ -158,6 +164,7 @@ VOID SmDdrClose(VOID);
 VOID SmDdrSetMode(ULONG mode);
 VOID SmDdrSetSleepMode(ULONG mode);
 BOOLEAN SmDdrPrepareAppsPcAtomic(VOID);
+VOID SmDdrRestoreQupAtomic(VOID);
 NTSTATUS SmObserve(VOID);
 VOID SmRecordError(ULONG command, ULONG domain, ULONG index, NTSTATUS result, LONG firmware);
 ULONG SmReadRuntimeMode(PUNICODE_STRING);

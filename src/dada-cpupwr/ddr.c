@@ -424,30 +424,29 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
          *   Mode 3: + MM0, IP0, QUP1, SN4 (UNVOTE)                      [PROVEN SAFE]
          *   Mode 4: Mode 3 + CN1 (UNVOTE) + SN2 (FLOOR 0x60000001)
          *   Mode 5: Mode 3 + CN1 (FLOOR 0x60000001) + SN2 (FLOOR 0x60000001) */
-        /* Stage 11 (26.12.23.4):
-         *   Mode 1: ALL 9 non-VCD3 BCMs (MC0, SH0+SH1, MM0, CN1+CN0, IP0, QUP1) + MC4/SH5 +
-         *           SN2=0x0 + SN0=0x60004001 (VCD 3 floor=1, NOT OFF!) -> 100% safe check if ddr > 0!
-         *   Mode 2: Mode 1 + cx=0, mmcx=0, mxc=1, mx=1 (VCD 3 floor=1) -> safe CXSD check!
-         *   Mode 3: EXACT Stock Android SN0-only (TCS 3: SN0=0x40000000, TCS 5: SN0=0x60004001;
-         *           NO SN2=0x213C44F0 in TCS -- pair with dada_ufspwr Mode 3 Active-set SN2=0!)
-         *   Mode 4: ALL non-VCD3 BCMs + MC4/SH5 + exact Android SN0 (0x40000000 -> 0x60004001) -> DDR!
-         *   Mode 5: Mode 4 + cx=0, mmcx=0, mxc=1, mx=1 -> DDR + CXSD!
-         *   Mode 6: Mode 5 + xo=0 -> FULL DDR + CXSD + AOSD! */
-        BOOLEAN do_ddr    = (target_level != 3u);
+        /* Stage 12 (26.12.23.5): atomic QUP1/QUP2 (0x52008/0x52010) clock gate across SS3!
+         *   Mode 1: ALL 9 non-VCD3 BCMs + MC4/SH5 + SN2=0 + SN0=0x60004001 + atomic QUP1/QUP2 gate!
+         *           (100% safe test verifying atomic QUP1/QUP2 gate/restore across SS3 works cleanly)
+         *   Mode 2: atomic QUP1/QUP2 gate + PURE Stock Android SN0 (0x40000000 -> 0x60004001) w/ UFS Mode 3!
+         *           (tests if gating QUP1/QUP2 fixes VCD 3 == 0 watchdog reset!)
+         *   Mode 3: atomic QUP1/QUP2 gate + ALL non-VCD3 BCMs + MC4/SH5 + SN0=0x40000000 -> DDR > 0!
+         *   Mode 4: Mode 3 + cx=0, mmcx=0, mxc=1, mx=1 -> DDR > 0 + CXSD > 0!
+         *   Mode 5: Mode 4 + xo=0 -> FULL DDR + CXSD + AOSD! */
+        BOOLEAN do_ddr    = (target_level != 2u);
         BOOLEAN do_acv    = FALSE; /* SmDdrUpdate already unvotes ACV=0x40000000 in Active Set! */
         BOOLEAN do_sn     = TRUE;
-        BOOLEAN do_sn2    = (target_level <= 2u); /* Modes 3..6 leave SN2 to Active-set (dada_ufspwr Mode 3)! */
-        BOOLEAN sn0_floor = (target_level <= 2u); /* Modes 1..2 keep SN0 at floor 0x60004001 in sleep! */
-        BOOLEAN do_cn     = (target_level != 3u);
-        BOOLEAN do_mm     = (target_level != 3u);
+        BOOLEAN do_sn2    = (target_level == 1u); /* Modes 2..5 leave SN2 to Active-set (dada_ufspwr Mode 3)! */
+        BOOLEAN sn0_floor = (target_level == 1u); /* Mode 1 keeps SN0=0x60004001 to verify QUP gate safely! */
+        BOOLEAN do_cn     = (target_level != 2u);
+        BOOLEAN do_mm     = (target_level != 2u);
         BOOLEAN do_sn4    = FALSE; /* PCI0 CESTA owns SN4 on r66+ */
-        BOOLEAN do_mc4    = (target_level != 3u);
-        BOOLEAN do_mx     = (target_level == 2u || target_level >= 5u);
-        BOOLEAN do_mxc    = (target_level == 2u || target_level >= 5u);
-        BOOLEAN do_cx     = (target_level == 2u || target_level >= 5u);
-        BOOLEAN do_mmcx   = (target_level == 2u || target_level >= 5u);
+        BOOLEAN do_mc4    = (target_level != 2u);
+        BOOLEAN do_mx     = (target_level >= 4u);
+        BOOLEAN do_mxc    = (target_level >= 4u);
+        BOOLEAN do_cx     = (target_level >= 4u);
+        BOOLEAN do_mmcx   = (target_level >= 4u);
         ULONG cx_sleep    = 0u; /* cx=0 OFF */
-        BOOLEAN do_xo     = (target_level >= 6u);
+        BOOLEAN do_xo     = (target_level >= 5u);
         ULONG mx_sleep    = 1u; /* Android mx.lvl=1 RETENTION always */
         ULONG mxc_sleep   = 1u; /* mxc.lvl=1 RETENTION (NOT 0 OFF!) */
 
@@ -898,9 +897,65 @@ done:
         DdrWr32(rsc, DDR_RSC_CTL_TCS_DATA_LO, lo);
         DdrWr32(rsc, DDR_RSC_CTL_TCS_DATA_HI, hi);
         __dsb(_ARM64_BARRIER_SY);
+
+        /* Atomically gate QUP1/QUP2 HLOS vote bits (0x52008 / 0x52010) while all 8 CPUs are in SS3!
+         * Preserves PCIe0 bits (0..6), unknown bits (9, 30), and pcie_rscc ALWAYS_ON bits (0x52010 20..23). */
+        if (Sm.Ddr.Gcc52) {
+            while (InterlockedCompareExchange(&Sm.Ddr.QupGateLock, 1, 0) != 0)
+                KeStallExecutionProcessor(1);
+            if (InterlockedCompareExchange(&Sm.AllCoresIdleMask, 0, 0) == 0xFFL &&
+                InterlockedCompareExchange(&Sm.Ddr.QupGated, 0, 0) == 0) {
+                ULONG v8 = DdrRd32(Sm.Ddr.Gcc52, 0x08u);
+                ULONG v10 = DdrRd32(Sm.Ddr.Gcc52, 0x10u);
+                Sm.Ddr.SavedGcc52008 = v8;
+                Sm.Ddr.SavedGcc52010 = v10;
+                DdrWr32(Sm.Ddr.Gcc52, 0x08u, v8 & ~0x1FFCFD80u);
+                DdrWr32(Sm.Ddr.Gcc52, 0x10u, v10 & ~0x2003FFFFu);
+                __dsb(_ARM64_BARRIER_SY);
+                if (Sm.Ddr.GccQup) {
+                    for (ULONG i = 0; i < 50u; i++) {
+                        if ((DdrRd32(Sm.Ddr.GccQup, 0x140u) & 0x80000000u) != 0u &&
+                            (DdrRd32(Sm.Ddr.GccQup, 0x298u) & 0x80000000u) != 0u)
+                            break;
+                        KeStallExecutionProcessor(1);
+                    }
+                }
+                InterlockedExchange(&Sm.Ddr.QupGated, 1);
+            }
+            InterlockedExchange(&Sm.Ddr.QupGateLock, 0);
+        }
     }
     InterlockedExchange(&Sm.Ddr.RscBusy, 0);
     return allow;
+}
+
+VOID SmDdrRestoreQupAtomic(VOID) {
+    if (InterlockedCompareExchange(&Sm.Ddr.QupGated, 0, 0) == 0)
+        return;
+    if (!Sm.Ddr.Gcc52)
+        return;
+    while (InterlockedCompareExchange(&Sm.Ddr.QupGateLock, 1, 0) != 0)
+        KeStallExecutionProcessor(1);
+    if (InterlockedCompareExchange(&Sm.Ddr.QupGated, 0, 0) != 0) {
+        ULONG v8 = Sm.Ddr.SavedGcc52008;
+        ULONG v10 = Sm.Ddr.SavedGcc52010;
+        DdrWr32(Sm.Ddr.Gcc52, 0x08u, v8);
+        DdrWr32(Sm.Ddr.Gcc52, 0x10u, v10);
+        __dsb(_ARM64_BARRIER_SY);
+        if (Sm.Ddr.GccQup) {
+            BOOLEAN wait1 = ((v8 & (1u << 20)) != 0u);
+            BOOLEAN wait2 = ((v10 & (1u << 2)) != 0u);
+            for (ULONG i = 0; i < 200u; i++) {
+                BOOLEAN ok1 = !wait1 || ((DdrRd32(Sm.Ddr.GccQup, 0x140u) & 0x80000000u) == 0u);
+                BOOLEAN ok2 = !wait2 || ((DdrRd32(Sm.Ddr.GccQup, 0x298u) & 0x80000000u) == 0u);
+                if (ok1 && ok2)
+                    break;
+                KeStallExecutionProcessor(1);
+            }
+        }
+        InterlockedExchange(&Sm.Ddr.QupGated, 0);
+    }
+    InterlockedExchange(&Sm.Ddr.QupGateLock, 0);
 }
 
 static ULONG DdrComputeVote(ULONG peak_kbps, ULONG buswidth, ULONG width, ULONG unit) {
@@ -959,6 +1014,10 @@ static VOID DdrEnsureMapped(VOID) {
     Sm.Ddr.RpmhStats = (PUCHAR)MmMapIoSpaceEx(pa, DDR_RPMH_STATS_SIZE, PAGE_READONLY | PAGE_NOCACHE);
     pa.QuadPart = 0x00177000ULL;
     Sm.Ddr.UfsGdsc = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READONLY | PAGE_NOCACHE);
+    pa.QuadPart = 0x00152000ULL;
+    Sm.Ddr.Gcc52 = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+    pa.QuadPart = 0x00123000ULL;
+    Sm.Ddr.GccQup = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READONLY | PAGE_NOCACHE);
     pa.QuadPart = 0x16080000ULL;
     Sm.Gicr = (PUCHAR)MmMapIoSpaceEx(pa, 0x200000u, PAGE_READWRITE | PAGE_NOCACHE);
     if (!Sm.Ddr.CmdDb || !Sm.Ddr.Rsc) {
@@ -1197,6 +1256,14 @@ VOID SmDdrClose(VOID) {
     if (Sm.Gicr) {
         MmUnmapIoSpace(Sm.Gicr, 0x200000u);
         Sm.Gicr = NULL;
+    }
+    if (Sm.Ddr.GccQup) {
+        MmUnmapIoSpace(Sm.Ddr.GccQup, PAGE_SIZE);
+        Sm.Ddr.GccQup = NULL;
+    }
+    if (Sm.Ddr.Gcc52) {
+        MmUnmapIoSpace(Sm.Ddr.Gcc52, PAGE_SIZE);
+        Sm.Ddr.Gcc52 = NULL;
     }
     if (Sm.Ddr.UfsGdsc) {
         MmUnmapIoSpace(Sm.Ddr.UfsGdsc, PAGE_SIZE);
