@@ -424,13 +424,11 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
          *   Mode 3: + MM0, IP0, QUP1, SN4 (UNVOTE)                      [PROVEN SAFE]
          *   Mode 4: Mode 3 + CN1 (UNVOTE) + SN2 (FLOOR 0x60000001)
          *   Mode 5: Mode 3 + CN1 (FLOOR 0x60000001) + SN2 (FLOOR 0x60000001) */
-        /* Stage 14 (26.12.23.7): post-IPA-fix ladder from proven Mode 5 (apss=9, 7.5s, Wi-Fi ON!)
-         *   Mode 1: PROVEN ALL 11 BCMs (NO MC4/SH5, NO ARCs) -> safe baseline for AOP snapshot!
-         *   Mode 2: Mode 1 + MC4/SH5 (0x60000000 -> 0x60000001) ONLY (NO ARCs) -> ddr > 0!
-         *   Mode 3: Mode 2 + mmcx=0, mxc=1, mx=1 (NO cx=0, NO xo=0)
-         *   Mode 4: Mode 3 + cx=0 (NO xo=0) -> ddr > 0 + cxsd > 0!
-         *   Mode 5: Mode 4 + xo=0 -> FULL ddr > 0 + cxsd > 0 + aosd > 0!
-         *   Mode 6: Mode 1 (NO MC4/SH5) + mmcx=0, mxc=1, mx=1, cx=0 (fallback if MC4/SH5 fails!) */
+        /* Stage 15 (26.12.23.8): remove QupGate 50us TOCTOU multicore race & drop unused MC4/SH5!
+         *   Mode 1: ALL 11 BCMs (NO MC4/SH5, NO ARCs) -> clean race-free VCD3==0 + AOP snapshot!
+         *   Mode 2: Mode 1 + mmcx=0, mxc=1, mx=1 (NO cx=0, NO xo=0)
+         *   Mode 3: Mode 2 + cx=0 (NO xo=0) -> ddr > 0 + cxsd > 0!
+         *   Mode 4: Mode 3 + xo=0 -> FULL ddr > 0 + cxsd > 0 + aosd > 0! */
         BOOLEAN do_ddr    = TRUE;
         BOOLEAN do_acv    = FALSE; /* SmDdrUpdate already unvotes ACV=0x40000000 in Active Set! */
         BOOLEAN do_sn     = TRUE;
@@ -439,13 +437,13 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
         BOOLEAN do_cn     = TRUE;
         BOOLEAN do_mm     = TRUE;
         BOOLEAN do_sn4    = FALSE; /* PCI0 CESTA owns SN4 on r66+ */
-        BOOLEAN do_mc4    = (target_level >= 2u && target_level <= 5u);
-        BOOLEAN do_mx     = (target_level >= 3u);
-        BOOLEAN do_mxc    = (target_level >= 3u);
-        BOOLEAN do_mmcx   = (target_level >= 3u);
-        BOOLEAN do_cx     = (target_level >= 4u);
+        BOOLEAN do_mc4    = FALSE; /* cmd-db verified MC4=0, SH5=0 at boot; adding to TCS 3/5 hung */
+        BOOLEAN do_mx     = (target_level >= 2u);
+        BOOLEAN do_mxc    = (target_level >= 2u);
+        BOOLEAN do_mmcx   = (target_level >= 2u);
+        BOOLEAN do_cx     = (target_level >= 3u);
         ULONG cx_sleep    = 0u; /* cx=0 OFF */
-        BOOLEAN do_xo     = (target_level == 5u);
+        BOOLEAN do_xo     = (target_level >= 4u);
         ULONG mx_sleep    = 1u; /* Android mx.lvl=1 RETENTION always */
         ULONG mxc_sleep   = 1u; /* mxc.lvl=1 RETENTION (NOT 0 OFF!) */
 
@@ -894,65 +892,14 @@ done:
         DdrWr32(rsc, DDR_RSC_CTL_TCS_DATA_LO, lo);
         DdrWr32(rsc, DDR_RSC_CTL_TCS_DATA_HI, hi);
         __dsb(_ARM64_BARRIER_SY);
-
-        /* Atomically gate QUP1/QUP2 HLOS vote bits (0x52008 / 0x52010) while all 8 CPUs are in SS3!
-         * Preserves PCIe0 bits (0..6), unknown bits (9, 30), and pcie_rscc ALWAYS_ON bits (0x52010 20..23). */
-        if (Sm.Ddr.Gcc52) {
-            while (InterlockedCompareExchange(&Sm.Ddr.QupGateLock, 1, 0) != 0)
-                KeStallExecutionProcessor(1);
-            if (InterlockedCompareExchange(&Sm.AllCoresIdleMask, 0, 0) == 0xFFL &&
-                InterlockedCompareExchange(&Sm.Ddr.QupGated, 0, 0) == 0) {
-                ULONG v8 = DdrRd32(Sm.Ddr.Gcc52, 0x08u);
-                ULONG v10 = DdrRd32(Sm.Ddr.Gcc52, 0x10u);
-                Sm.Ddr.SavedGcc52008 = v8;
-                Sm.Ddr.SavedGcc52010 = v10;
-                DdrWr32(Sm.Ddr.Gcc52, 0x08u, v8 & ~0x1FFCFD80u);
-                DdrWr32(Sm.Ddr.Gcc52, 0x10u, v10 & ~0x2003FFFFu);
-                __dsb(_ARM64_BARRIER_SY);
-                if (Sm.Ddr.GccQup) {
-                    for (ULONG i = 0; i < 50u; i++) {
-                        if ((DdrRd32(Sm.Ddr.GccQup, 0x140u) & 0x80000000u) != 0u &&
-                            (DdrRd32(Sm.Ddr.GccQup, 0x298u) & 0x80000000u) != 0u)
-                            break;
-                        KeStallExecutionProcessor(1);
-                    }
-                }
-                InterlockedExchange(&Sm.Ddr.QupGated, 1);
-            }
-            InterlockedExchange(&Sm.Ddr.QupGateLock, 0);
-        }
     }
     InterlockedExchange(&Sm.Ddr.RscBusy, 0);
     return allow;
 }
 
 VOID SmDdrRestoreQupAtomic(VOID) {
-    if (InterlockedCompareExchange(&Sm.Ddr.QupGated, 0, 0) == 0)
-        return;
-    if (!Sm.Ddr.Gcc52)
-        return;
-    while (InterlockedCompareExchange(&Sm.Ddr.QupGateLock, 1, 0) != 0)
-        KeStallExecutionProcessor(1);
-    if (InterlockedCompareExchange(&Sm.Ddr.QupGated, 0, 0) != 0) {
-        ULONG v8 = Sm.Ddr.SavedGcc52008;
-        ULONG v10 = Sm.Ddr.SavedGcc52010;
-        DdrWr32(Sm.Ddr.Gcc52, 0x08u, v8);
-        DdrWr32(Sm.Ddr.Gcc52, 0x10u, v10);
-        __dsb(_ARM64_BARRIER_SY);
-        if (Sm.Ddr.GccQup) {
-            BOOLEAN wait1 = ((v8 & (1u << 20)) != 0u);
-            BOOLEAN wait2 = ((v10 & (1u << 2)) != 0u);
-            for (ULONG i = 0; i < 200u; i++) {
-                BOOLEAN ok1 = !wait1 || ((DdrRd32(Sm.Ddr.GccQup, 0x140u) & 0x80000000u) == 0u);
-                BOOLEAN ok2 = !wait2 || ((DdrRd32(Sm.Ddr.GccQup, 0x298u) & 0x80000000u) == 0u);
-                if (ok1 && ok2)
-                    break;
-                KeStallExecutionProcessor(1);
-            }
-        }
-        InterlockedExchange(&Sm.Ddr.QupGated, 0);
-    }
-    InterlockedExchange(&Sm.Ddr.QupGateLock, 0);
+    /* Removed: QUP1/2 AHB clocks are already HW_CTL=1 and gating 0x52008/0x52010
+     * across SS3 had a 50 us TOCTOU race with waking cores skipping restore. */
 }
 
 static ULONG DdrComputeVote(ULONG peak_kbps, ULONG buswidth, ULONG width, ULONG unit) {

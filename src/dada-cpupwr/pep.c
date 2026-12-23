@@ -564,7 +564,6 @@ BOOLEAN SmProcessorNotification(PEPHANDLE handle, ULONG notification, PVOID data
                 if (SmDdrPrepareAppsPcAtomic()) {
                     InterlockedIncrement(&Sm.AppsPcAttempts);
                     LONG rc = SmPsciSleepChecked(core->Number, SM_PSCI_SS3_STATE, 2u);
-                    SmDdrRestoreQupAtomic();
                     if (rc >= 0) {
                         slept_ss3 = TRUE;
                     } else if (rc == -3) {
@@ -619,7 +618,6 @@ BOOLEAN SmProcessorNotification(PEPHANDLE handle, ULONG notification, PVOID data
                 }
             }
             InterlockedAnd(&Sm.AllCoresIdleMask, ~all_bit);
-            SmDdrRestoreQupAtomic();
             Sm.CoreWakeupCycles[core->Number] = MAXULONGLONG;
         }
         if (is_plat) {
