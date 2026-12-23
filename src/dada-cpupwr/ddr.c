@@ -424,25 +424,26 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
          *   Mode 3: + MM0, IP0, QUP1, SN4 (UNVOTE)                      [PROVEN SAFE]
          *   Mode 4: Mode 3 + CN1 (UNVOTE) + SN2 (FLOOR 0x60000001)
          *   Mode 5: Mode 3 + CN1 (FLOOR 0x60000001) + SN2 (FLOOR 0x60000001) */
-        /* Stage 9 (26.12.23.2): binary-search the 7 NoC BCMs added by 26.12.23.1 Mode 2
-         * (Mode 1 passed 47/47 sleeps cleanly; Mode 2 crashed on r66 + PCI0=0!) + exact
-         * Stock Android ftrace MC4/SH5 (0x60000000 sleep -> 0x60000001 ack,wait=0 wake):
-         *   Mode 1: Base (MC0, SH0+SH1, ACV) + MM0 + IP0 + QUP1 (VCD 4/7/8 only)
-         *   Mode 2: Base + CN1 + CN0 (VCD 5 only)
-         *   Mode 3: Base + SN2 + SN0 (VCD 3 only)
-         *   Mode 4: Base + SN2 + SN0 + CN1 + CN0 (ALL 4 Stock Android keepalive VCDs, no MM0/IP0/QUP1)
-         *   Mode 5: ALL 11 BCMs + exact Android MC4/SH5 (0x60000000 -> 0x60000001 ack,wait=0)
-         *   Mode 6: Mode 5 + cx=0, mmcx=0, mxc=1, mx=1, xo=0 -> FULL ddr + cxsd + aosd! */
-        BOOLEAN do_ddr   = TRUE;
-        BOOLEAN do_mm    = (target_level == 1u || target_level >= 5u); /* MM0 + IP0 + QUP1 */
-        BOOLEAN do_cn    = (target_level == 2u || target_level >= 4u); /* CN1 + CN0 */
-        BOOLEAN do_sn    = (target_level >= 3u);                       /* SN2 + SN0 */
+        /* Stage 10 (26.12.23.3): isolate VCD 3 (SN2+SN0) collapse WITHOUT DDR vs WITH DDR + exact
+         * Stock Android ftrace TCS 3/5 (MC4/SH5 = 0x60000000 -> 0x60000001 ack,wait=0; NO ACV in TCS
+         * because SmDdrUpdate already unvotes ACV=0x40000000 in Active Set when DisplayOn==0):
+         *   Mode 1: PURE VCD 3 ONLY (SN2 + SN0; MC0/SH0/SH1/ACV STAY ON!) -> isolates VCD 3 vs DDR!
+         *   Mode 2: DDR (MC0+SH0+SH1) + SN2+SN0 + exact Android MC4/SH5 (NO ACV in TCS)
+         *   Mode 3: Mode 2 + CN1+CN0 (EXACT Stock Android 4-VCD TCS 3/5 + MC4/SH5!)
+         *   Mode 4: Mode 3 + MM0+IP0+QUP1 (ALL 11 BCMs + MC4/SH5, NO ARCs -> FULL DDR!)
+         *   Mode 5: Mode 4 + cx=0, mmcx=0, mxc=1, mx=1 (NO xo=0 -> DDR + CXSD!)
+         *   Mode 6: Mode 5 + xo=0 -> FULL DDR + CXSD + AOSD! */
+        BOOLEAN do_ddr   = (target_level >= 2u);
+        BOOLEAN do_acv   = FALSE; /* SmDdrUpdate already unvotes ACV=0x40000000 in Active Set! */
+        BOOLEAN do_sn    = TRUE;                       /* SN2 + SN0 (VCD 3) */
+        BOOLEAN do_cn    = (target_level >= 3u);       /* CN1 + CN0 (VCD 5) */
+        BOOLEAN do_mm    = (target_level >= 4u);       /* MM0 + IP0 + QUP1 (VCD 4/7/8) */
         BOOLEAN do_sn4   = FALSE; /* PCI0 CESTA owns SN4 on r66+ */
-        BOOLEAN do_mc4   = (target_level >= 5u); /* exact Android ftrace MC4/SH5 */
-        BOOLEAN do_mx    = (target_level >= 6u);
-        BOOLEAN do_mxc   = (target_level >= 6u);
-        BOOLEAN do_cx    = (target_level >= 6u);
-        BOOLEAN do_mmcx  = (target_level >= 6u);
+        BOOLEAN do_mc4   = (target_level >= 2u);       /* exact Android ftrace MC4/SH5 */
+        BOOLEAN do_mx    = (target_level >= 5u);
+        BOOLEAN do_mxc   = (target_level >= 5u);
+        BOOLEAN do_cx    = (target_level >= 5u);
+        BOOLEAN do_mmcx  = (target_level >= 5u);
         ULONG cx_sleep   = 0u; /* cx=0 OFF */
         BOOLEAN do_xo    = (target_level >= 6u);
         ULONG mx_sleep   = 1u; /* Android mx.lvl=1 RETENTION always */
@@ -507,7 +508,7 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
             Sm.Ddr.Plan[0].Data[ns0] = DDR_BCM_TCS_UNVOTE;
             ns0++;
         }
-        if (do_ddr && Sm.Ddr.AcvAddr && ns0 < 16u) { /* ACV VCD 13 */
+        if (do_acv && Sm.Ddr.AcvAddr && ns0 < 16u) { /* ACV VCD 13 */
             Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.AcvAddr;
             Sm.Ddr.Plan[0].Data[ns0] = DDR_BCM_TCS_UNVOTE;
             ns0++;
@@ -701,7 +702,7 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
                 nw1++;
             }
         }
-        if (do_ddr && Sm.Ddr.AcvAddr) { /* ACV wake restore (WAIT!) */
+        if (do_acv && Sm.Ddr.AcvAddr) { /* ACV wake restore (WAIT!) */
             if (nw0 < 16u && nw1 == 0u) {
                 Sm.Ddr.Plan[2].Addr[nw0] = Sm.Ddr.AcvAddr;
                 Sm.Ddr.Plan[2].Data[nw0] = 0x60000001u;
