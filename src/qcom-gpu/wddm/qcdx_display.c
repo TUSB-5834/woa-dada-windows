@@ -1174,6 +1174,11 @@ static VOID QcdxPanelGateMdssLocked(QCDX_ADAPTER *a, ULONG level) {
     /* Phase 3B.3: drop GPU GMU DDR/CNOC bandwidth vote (bw=1 UNVOTE on GPU DRV 9)
      * and record DisplayGatedSince so QcdxWorker can enter true GMU Slumber (GpuStop,
      * halting GMU Cortex-M3 out of DDR) when EnableGmuSlumber >= 2. */
+    {
+        ULONG enableSlumber = 0u;
+        (VOID)QcdxReadServiceDwordParam(L"EnableGmuSlumber", &enableSlumber);
+        a->CachedEnableGmuSlumber = enableSlumber;
+    }
     a->DisplayGatedSince = KeQueryInterruptTime();
     InterlockedExchange(&a->Hardware.DisplayGated, 1);
     if (InterlockedCompareExchange(&a->GmuSlumbered, 0, 0) == 0) {

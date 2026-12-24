@@ -130,10 +130,16 @@ static NTSTATUS QcdxHandleMiniportEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size,
                         (a->EnableGpuLlccPte ? 0x10u : 0u) |
                         (a->EnableContig64kPte ? 0x20u : 0u);
         t->llccHwInfo = (uint32_t)a->Hardware.LlccHwInfo;
+        BOOLEAN gmuAwake = (a->Hardware.Online &&
+                            InterlockedCompareExchange(&a->GmuSlumbered, 0, 0) == 0);
         t->clxStatus = (uint32_t)a->Hardware.ClxStatus |
                        (a->Hardware.IfpcArmed ? 0x08u : 0u) |
                        (a->Hardware.IfpcActive ? 0x10u : 0u) |
-                       (GpuGxIsOn(&a->Hardware) ? 0x20u : 0u);
+                       ((gmuAwake && GpuGxIsOn(&a->Hardware)) ? 0x20u : 0u) |
+                       (InterlockedCompareExchange(&a->GmuSlumbered, 0, 0) ? 0x40u : 0u) |
+                       (InterlockedCompareExchange(&a->Hardware.StandbyBwZero, 0, 0) ? 0x80u : 0u) |
+                       (((uint32_t)a->GmuSlumberEnters & 0xFFu) << 8) |
+                       (((uint32_t)a->GmuSlumberExits & 0xFFu) << 16);
         t->perfIndex = (uint32_t)a->Hardware.PerfIndex;
         t->perfCount = (uint32_t)a->Hardware.PerfCount;
         hdr->status = 0u;

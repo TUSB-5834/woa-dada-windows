@@ -590,7 +590,10 @@ struct QCDX_ADAPTER {
     ULONG MdssGateCount;
     ULONG MdssUngateCount;
     ULONG MdssLastGateLevel;
+    ULONG CachedEnableGmuSlumber;
     volatile LONG GmuSlumbered;
+    volatile LONG GmuSlumberEnters;
+    volatile LONG GmuSlumberExits;
     ULONGLONG DisplayGatedSince;
     KMUTEX DisplayPowerLock;
     volatile LONG FlipPending;

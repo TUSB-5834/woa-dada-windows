@@ -1000,6 +1000,7 @@ static NTSTATUS QcdxEnsureGmuAwake(QCDX_ADAPTER *a) {
         InterlockedIncrement(&a->KernelMapGen);
         InterlockedExchange(&a->PendingTlbFlush, 1);
         InterlockedExchange(&a->GmuSlumbered, 0);
+        InterlockedIncrement(&a->GmuSlumberExits);
     }
     QcdxTraceRecord(a, 0xFCu, 0x20000002u, (ULONG)a->Hardware.Online, 0u, status);
     return status;
@@ -1010,9 +1011,7 @@ static VOID QcdxTryEnterGmuSlumber(QCDX_ADAPTER *a) {
     if (InterlockedCompareExchange(&a->Hardware.DisplayGated, 0, 0) == 0) return;
     if (InterlockedCompareExchange(&a->GmuSlumbered, 0, 0) != 0) return;
 
-    ULONG enableSlumber = 0u;
-    (VOID)QcdxReadServiceDwordParam(L"EnableGmuSlumber", &enableSlumber);
-    if (enableSlumber < 2u) return;
+    if (a->CachedEnableGmuSlumber < 2u) return;
 
     ULONGLONG now = KeQueryInterruptTime();
     if (a->DisplayGatedSince && now >= a->DisplayGatedSince && (now - a->DisplayGatedSince) < 10000000ULL) return;
@@ -1040,7 +1039,8 @@ static VOID QcdxTryEnterGmuSlumber(QCDX_ADAPTER *a) {
     (VOID)PlatformGpuMpssBootLockAcquire(&gpuBootGuard);
     GpuStop(&a->Hardware);
     PlatformLockRelease(&gpuBootGuard);
-    QcdxTraceRecord(a, 0xFCu, 0x20000003u, 0u, 0u, STATUS_SUCCESS);
+    InterlockedIncrement(&a->GmuSlumberEnters);
+    QcdxTraceRecord(a, 0xFCu, 0x20000003u, (ULONG)a->GmuSlumberEnters, 0u, STATUS_SUCCESS);
 }
 
 static PLARGE_INTEGER WorkerTimeout(QCDX_ADAPTER *a, PLARGE_INTEGER timeout) {
@@ -1067,7 +1067,8 @@ static PLARGE_INTEGER WorkerTimeout(QCDX_ADAPTER *a, PLARGE_INTEGER timeout) {
         (a->Hardware.PerfIndex > 1u ||
          (InterlockedCompareExchange(&a->Hardware.DisplayGated, 0, 0) != 0 &&
           (InterlockedCompareExchange(&a->Hardware.StandbyBwZero, 0, 0) == 0 ||
-           InterlockedCompareExchange(&a->GmuSlumbered, 0, 0) == 0)))) {
+           (a->CachedEnableGmuSlumber >= 2u &&
+            InterlockedCompareExchange(&a->GmuSlumbered, 0, 0) == 0))))) {
         if (!wait100ns || 200000ULL < wait100ns) wait100ns = 200000ULL; /* 20 ms DCVS / standby-bw / slumber poll */
     }
     if (!wait100ns) return NULL;
