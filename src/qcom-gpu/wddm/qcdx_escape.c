@@ -1,6 +1,7 @@
 #include "qcdx_adapter.h"
 #include "qcdx_iris_vpu.h"
 #include "../regs.h"
+#include "../../platform/lock.h"
 
 BOOLEAN QcdxIsEscapeSupported(const QCDX_ADAPTER *a, uint32_t escapeCode) {
     switch (escapeCode) {
@@ -284,6 +285,66 @@ static NTSTATUS QcdxHandleMiniportEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size,
         qct_escape_dada_vdisp_ctl_t *ctl = (qct_escape_dada_vdisp_ctl_t *)buf;
         NTSTATUS vst = QcdxDisplayHandleVirtCtlEscape(a, ctl);
         hdr->status = NT_SUCCESS(vst) ? 0u : 1u;
+        return STATUS_SUCCESS;
+    }
+
+    case 0x0000DD99u: {
+        /* Diagnostic desktop GMU Slumber (GpuStop -> optional hold -> GpuStart) round-trip test.
+         * Payload after qct_escape_header_t: uint32_t w[16]
+         *   in:  w[0] = op (1 = GpuStop->GpuStart, 2 = GpuStop + hold w[1] ms + GpuStart)
+         *        w[1] = holdMs (capped at 5000 ms)
+         *   out: w[2] = stopStage, w[3] = cxGdscAfterStop, w[4] = startStatus,
+         *        w[5] = startStage, w[6] = gpuFault, w[7] = onlineAfter,
+         *        w[8] = nrRingsAfter, w[9] = mapStatus, w[10] = elapsedUs */
+        if (size < sizeof(qct_escape_header_t) + 64u) return STATUS_SUCCESS;
+        uint32_t *w = (uint32_t *)((uint8_t *)buf + sizeof(qct_escape_header_t));
+        uint32_t op = w[0];
+        uint32_t holdMs = (op == 2u) ? (w[1] > 5000u ? 5000u : w[1]) : 0u;
+        if (op != 1u && op != 2u) {
+            hdr->status = 1u;
+            return STATUS_SUCCESS;
+        }
+        ULONGLONG t0 = KeQueryInterruptTime();
+        InterlockedExchange(&a->Hardware.DisplayGated, 1);
+        InterlockedExchange(&a->GmuSlumbered, 1);
+        QcdxWaitGpuIdleForUnmap(a);
+        /* Wait briefly for QcdxWorker to become idle */
+        for (ULONG wt = 0u; wt < 50u && InterlockedCompareExchange(&a->WorkerBusy, 0, 0) != 0; wt++) {
+            LARGE_INTEGER d; d.QuadPart = -10000LL;
+            KeDelayExecutionThread(KernelMode, FALSE, &d);
+        }
+        PLATFORM_LOCK_GUARD gpuBootGuard = {0};
+        (VOID)PlatformGpuMpssBootLockAcquire(&gpuBootGuard);
+        GpuStop(&a->Hardware);
+        w[2] = (uint32_t)a->Hardware.Stage;
+        w[3] = (a->Hardware.Gcc && (READ_REGISTER_ULONG((PULONG)(a->Hardware.Gcc + 0x71010u)) & 1u) && a->Hardware.Registers)
+               ? (uint32_t)READ_REGISTER_ULONG((PULONG)(a->Hardware.Registers + 0x99094u))
+               : 0xDEAD0001u;
+        if (holdMs > 0u) {
+            LARGE_INTEGER hd; hd.QuadPart = -10000LL * (LONGLONG)holdMs;
+            KeDelayExecutionThread(KernelMode, FALSE, &hd);
+        }
+        NTSTATUS st = GpuStart(&a->Hardware);
+        w[4] = (uint32_t)st;
+        w[5] = (uint32_t)a->Hardware.Stage;
+        w[6] = (uint32_t)a->Hardware.Fault;
+        w[7] = (uint32_t)a->Hardware.Online;
+        w[8] = (uint32_t)a->Hardware.NrRings;
+        NTSTATUS mapSt = st;
+        if (NT_SUCCESS(mapSt)) mapSt = GpuMap(&a->Hardware, 0, &a->Memory.Segment, QCDX_SEGMENT_ADDRESS);
+        if (NT_SUCCESS(mapSt)) mapSt = GpuMap(&a->Hardware, 0, &a->Memory.Commands, QCDX_COMMAND_ADDRESS);
+        w[9] = (uint32_t)mapSt;
+        PlatformLockRelease(&gpuBootGuard);
+        if (NT_SUCCESS(mapSt)) {
+            InterlockedIncrement(&a->KernelMapGen);
+            InterlockedExchange(&a->PendingTlbFlush, 1);
+            InterlockedExchange(&a->GmuSlumbered, 0);
+        }
+        InterlockedExchange(&a->Hardware.DisplayGated, 0);
+        KeSetEvent(&a->Wake, IO_NO_INCREMENT, FALSE);
+        ULONGLONG t1 = KeQueryInterruptTime();
+        w[10] = (uint32_t)((t1 >= t0) ? ((t1 - t0) / 10ULL) : 0ULL);
+        hdr->status = NT_SUCCESS(mapSt) ? 0u : 1u;
         return STATUS_SUCCESS;
     }
 
