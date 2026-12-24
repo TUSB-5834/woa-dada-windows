@@ -1018,8 +1018,8 @@ static VOID QcdxTryEnterGmuSlumber(QCDX_ADAPTER *a) {
     if (a->CachedEnableGmuSlumber < 2u) return;
 
     ULONGLONG now = KeQueryInterruptTime();
-    if (a->DisplayGatedSince && now >= a->DisplayGatedSince && (now - a->DisplayGatedSince) < 10000000ULL) return;
-    if (a->Hardware.LastSubmitTime && now >= a->Hardware.LastSubmitTime && (now - a->Hardware.LastSubmitTime) < 10000000ULL) return;
+    if (a->DisplayGatedSince && now >= a->DisplayGatedSince && (now - a->DisplayGatedSince) < 20000000ULL) return;
+    if (a->Hardware.LastSubmitTime && now >= a->Hardware.LastSubmitTime && (now - a->Hardware.LastSubmitTime) < 20000000ULL) return;
 
     BOOLEAN canSlumber = FALSE;
     KIRQL old;
@@ -1067,6 +1067,12 @@ static PLARGE_INTEGER WorkerTimeout(QCDX_ADAPTER *a, PLARGE_INTEGER timeout) {
     ULONGLONG wait100ns = 0;
     if (preemptActive) wait100ns = 5000ULL; /* 500 us tight watchdog for in-flight hardware preemption */
     else if (pending) wait100ns = 100000ULL; /* 10 ms fallback poll */
+    if (!a->Stopping && !a->Failed &&
+        InterlockedCompareExchange(&a->GmuSlumbered, 0, 0) != 0 &&
+        InterlockedCompareExchange(&a->Hardware.DisplayGated, 0, 0) == 0) {
+        timeout->QuadPart = 0LL;
+        return timeout;
+    }
     if (!a->Stopping && !a->Failed && a->Hardware.Online &&
         (a->Hardware.PerfIndex > 1u ||
          (InterlockedCompareExchange(&a->Hardware.DisplayGated, 0, 0) != 0 &&

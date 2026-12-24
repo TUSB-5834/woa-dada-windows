@@ -1397,8 +1397,13 @@ VOID QcdxIrisRestoreMmcxForMdss(QCDX_ADAPTER *a, ULONG savedIdx) {
             ULONG cur = 0u;
             NTSTATUS rdSt = IrisRpmhXfer1(rsc, addr, &cur, FALSE);
             if (!NT_SUCCESS(rdSt) || cur < savedIdx) {
-                ULONG target = savedIdx;
-                (VOID)IrisRpmhXfer1(rsc, addr, &target, TRUE);
+                for (ULONG attempt = 0u; attempt < 5u; attempt++) {
+                    ULONG target = savedIdx;
+                    NTSTATUS wrSt = IrisRpmhXfer1(rsc, addr, &target, TRUE);
+                    if (NT_SUCCESS(wrSt)) break;
+                    LARGE_INTEGER dt; dt.QuadPart = -20000LL; /* 2 ms retry on AppsRsc busy */
+                    KeDelayExecutionThread(KernelMode, FALSE, &dt);
+                }
                 KeStallExecutionProcessor(500);
             }
         }

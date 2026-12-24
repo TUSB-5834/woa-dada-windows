@@ -1208,15 +1208,10 @@ static VOID QcdxPanelUngateMdssLocked(QCDX_ADAPTER *a, BOOLEAN deferDpuRestore) 
     ULONG failMask = 0u;
     BOOLEAN wasGdscCollapsed = a->MdssGdscCollapsed;
 
-    /* Clear DisplayGated and wake QcdxWorker (from GMU Slumber if slumbered) or restore standby BW. */
-    InterlockedExchange(&a->Hardware.DisplayGated, 0);
-    if (InterlockedCompareExchange(&a->GmuSlumbered, 0, 0) != 0) {
-        KeSetEvent(&a->Wake, IO_NO_INCREMENT, FALSE);
-    } else if (InterlockedCompareExchange(&a->Hardware.StandbyBwZero, 0, 0) != 0) {
-        (VOID)GpuSetStandbyBw(&a->Hardware, FALSE);
-    }
-
-    /* ZERO: restore mmcx.lvl BEFORE uncollapsing MDSS_CORE_GDSC or touching DISP_CC. */
+    /* ZERO: restore mmcx.lvl BEFORE uncollapsing MDSS_CORE_GDSC or touching DISP_CC.
+     * IMPORTANT: Do NOT wake QcdxWorker (GpuStart) until AFTER mmcx.lvl, MDSS_CORE_GDSC,
+     * DSI_PLL, panel power, and DPU snapshot are completely restored, so prio-15 QcdxWorker
+     * never preempts display ungate or contends with mmcx.lvl on AppsRsc! */
     if (a->MdssMmcxUnvoted) {
         QcdxIrisRestoreMmcxForMdss(a, a->MdssSavedMmcxIdx);
         a->MdssMmcxUnvoted = FALSE;
@@ -1529,6 +1524,7 @@ static VOID QcdxPanelStop(QCDX_ADAPTER *a) {
     if (!a) return;
     KeWaitForSingleObject(&a->DisplayPowerLock, Executive, KernelMode, FALSE, NULL);
     QcdxPanelUngateMdssLocked(a, FALSE);
+    InterlockedExchange(&a->Hardware.DisplayGated, 0);
     a->PanelReady = FALSE;
     if (a->MdssDsiSnap) {
         ExFreePoolWithTag(a->MdssDsiSnap, QCDX_TAG);
@@ -2046,6 +2042,14 @@ static VOID QcdxDisplaySyncPanelPowerLocked(QCDX_ADAPTER *a) {
             QcdxDpuNotifyPanelOn(a);
             InterlockedExchange(&a->FlipPending, 1);
             QcdxWakeDisplay(a);
+            /* Now that mmcx.lvl, MDSS_CORE_GDSC, DSI, DPU, and panel are 100% restored,
+             * clear DisplayGated and wake QcdxWorker (from GMU Slumber if slumbered). */
+            InterlockedExchange(&a->Hardware.DisplayGated, 0);
+            if (InterlockedCompareExchange(&a->GmuSlumbered, 0, 0) != 0) {
+                KeSetEvent(&a->Wake, IO_NO_INCREMENT, FALSE);
+            } else if (InterlockedCompareExchange(&a->Hardware.StandbyBwZero, 0, 0) != 0) {
+                (VOID)GpuSetStandbyBw(&a->Hardware, FALSE);
+            }
         }
     } else {
         a->Visible = wantOn;
