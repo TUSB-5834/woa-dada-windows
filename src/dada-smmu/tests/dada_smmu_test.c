@@ -150,13 +150,15 @@ int main(void) {
     /* Idempotent second call performs 0 hardware writes. */
     assert(DadaSmmuMapStreams(&rep, 3u, future_ids, future_masks, NULL, read_reg, write_reg, sizeof(memory), &w) == DSB_OK && w == 0u);
 
-    /* 3. Reserved UFS (0x60) & Touch (0xB6/0xA3) SIDs must ALWAYS be rejected. */
+    /* 3. Reserved UFS (0x60), Touch (0xB6/0xA3), & Display (0x800) SIDs must ALWAYS be rejected. */
     reset_smmu(16u);
     const uint32_t bad_ufs[1] = { 0x0060u }, zero_m[1] = { 0u };
     const uint32_t bad_touch[1] = { 0x00B6u }, bad_mask[1] = { 0x00FFu };
+    const uint32_t bad_disp_bypass[1] = { 0x0800u };
     assert(DadaSmmuMapStreams(&rep, 1u, bad_ufs, zero_m, NULL, read_reg, write_reg, sizeof(memory), &w) == DSB_CONFLICT && writes == 0u);
     assert(DadaSmmuMapStreams(&rep, 1u, bad_touch, zero_m, NULL, read_reg, write_reg, sizeof(memory), &w) == DSB_CONFLICT && writes == 0u);
     assert(DadaSmmuMapStreams(&rep, 1u, bad_ufs, bad_mask, NULL, read_reg, write_reg, sizeof(memory), &w) == DSB_CONFLICT && writes == 0u);
+    assert(DadaSmmuMapStreams(&rep, 1u, bad_disp_bypass, zero_m, NULL, read_reg, write_reg, sizeof(memory), &w) == DSB_CONFLICT && writes == 0u);
 
     /* 4. Internal overlap within one request is rejected before touching MMIO. */
     const uint32_t dup_ids[2] = { 0x0400u, 0x0401u };

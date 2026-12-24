@@ -16,13 +16,41 @@
 
 #include "../abi.h"
 #include "../hfi_proto.h"
-
-#ifdef DADA_ISP_TEST_EXTENDED
-/* Include aaa_ctrl.h BEFORE sensor_desc.h to prove include-order independence */
+#include "../titan980.h"
+/* Include aaa_ctrl.h BEFORE sensor_desc.h to verify include-order independence in Base & Extended builds */
 #include "../aaa_ctrl.h"
 #include "../sensor_desc.h"
+
+#ifdef DADA_ISP_TEST_EXTENDED
 #include "../actuator_ois_flash.h"
 #endif
+
+static int is_known_dsr2_blob(const char *name) {
+    static const char *const k_blobs[17] = {
+        "ovx9100_mode24.bin",
+        "ovx9100_4096x2304_30fps.bin",
+        "ovx9100_4096x2304_60fps.bin",
+        "ovx9100_4096x2560_60fps.bin",
+        "ovx9100_8192x6144_30fps.bin",
+        "ovx9100_8192x6144_12fps.bin",
+        "s5kjn5_tele3x.bin",
+        "s5kjn5_4096x3072_30fps.bin",
+        "s5kjn5_4096x2560_60fps.bin",
+        "s5kjn5_8192x6144_15fps.bin",
+        "s5kjn1_ultra.bin",
+        "s5kjn1_3456x2160_60fps.bin",
+        "s5kjn1_8160x6144_10fps.bin",
+        "ov32b40_front.bin",
+        "ov32b40_3264x1836_60fps.bin",
+        "ov32b40_6528x4896_15fps.bin",
+        "ov32b40_1632x1224_10fps.bin",
+    };
+    if (!name) return 0;
+    for (size_t i = 0; i < sizeof(k_blobs) / sizeof(k_blobs[0]); i++) {
+        if (strcmp(name, k_blobs[i]) == 0) return 1;
+    }
+    return 0;
+}
 
 static void test_abi_layouts(void) {
     assert(sizeof(DADA_HFI_QTBL_HDR) == 0x18u);
@@ -295,6 +323,21 @@ static void test_cci_encoder(void) {
 }
 
 static void test_ofe_async_and_config_io(void) {
+    /* Recorded 2560x1920 timeout wrote two Y rows and one UV row of stripe 0. */
+    const uint8_t partial[] = {0,0,0xAA,0xAA, 0xAA,0xAA,0xAA,0xAA, 0,3,0xAA,0xAA};
+    DADA_PLANE_STATS stats = DadaHfiPlaneStats(partial, sizeof(partial), 4u);
+    assert(stats.changed == 4u && stats.nonzero == 1u && stats.rows == 2u);
+    assert(DadaHfiPlaneStats(partial, sizeof(partial), 0u).rows == 0u);
+    assert(DadaHfiPlaneStats(partial, sizeof(partial)-1u, 4u).rows == 0u);
+    assert(DadaHfiPlaneStats(NULL, sizeof(partial), 4u).rows == 0u);
+    assert(!DadaHfiNv12Ready(0x0402000eu, 9u, 0xa0007u, 896u, 448u));
+    assert(!DadaHfiNv12Ready(0x0402000eu, 0u, 0xa0007u, 896u, 448u));
+    assert(!DadaHfiNv12Ready(0x0402000eu, 9u, 0u, 896u, 448u));
+    assert(!DadaHfiNv12Ready(0x0402000eu, 0u, 0u, 896u, 0u));
+    assert(!DadaHfiNv12Ready(0u, 0u, 0u, 896u, 448u));
+    assert(DadaHfiNv12Ready(0x0402000eu, 0u, 0u, 4915200u, 2457600u));
+    assert(DadaHfiNv12Ready(0x0102000eu, 0u, 0u, 4915200u, 2457600u));
+
     DADA_HFI_PKT_DEV_ASYNC_INDIRECT ind = {0};
     DadaHfiBuildDevAsyncIndirect(&ind, DADA_HFI_CMD_OFE_ASYNC_CMD_INDIRECT,
                                  DADA_HFI_OFE_OPCODE_CONFIG_IO, 0x10000001u, 0x90140000u,
@@ -499,9 +542,11 @@ static void test_m1_ubwc_slout_and_ipe(void) {
         assert(hcd_en == 0u && hcd_step == 0x00200000u && hcd_in == 224u);
         assert(vm_vy == 0x00200000u && vm_dy == 0x00200000u);
         assert(hm_vy == 0x00200000u && hm_vc == 0x00200000u && hm_dy == 0x00200000u && hm_dc == 0x00200000u);
-        assert(hm_vc_en == 0u && hm_dc_en == 0u && hm_vc_ir == 3u);
-        assert(strcmp(DadaSensorGetRegBlobName(DADA_LENS_WIDE, 7680u, 4320u, 30u),
-                      "ovx9100_7680x4320_30fps.bin") == 0);
+        assert(hm_vc_en == 1u && hm_dc_en == 0u && hm_vc_ir == 3u);
+        assert(strcmp(DadaSensorGetRegBlobName(DADA_LENS_WIDE, 8192u, 6144u, 30u),
+                      "ovx9100_8192x6144_30fps.bin") == 0);
+        assert(strcmp(DadaSensorGetRegBlobName(DADA_LENS_WIDE, 4096u, 2304u, 30u),
+                      "ovx9100_4096x2304_30fps.bin") == 0);
     }
     free(ofe_slout);
 
@@ -525,6 +570,23 @@ static void test_m1_ubwc_slout_and_ipe(void) {
                (DADA_OFE_TOP_CFG0_DISP_DS4_R2PD_DIS | DADA_OFE_TOP_CFG0_VID_DS4_R2PD_DIS));
         assert(demux == 0u && demosaic == 1u && xform == 0u && conv21 == 1u);
         assert(vid_y_max == 255u && vid_c_max == 255u && disp_y_max == 255u && disp_c_max == 255u);
+
+        /* Diagnostic module toggles only clear their own enable bit. */
+        DadaHfiApplyOfeIqDiag(ofe_iq, 0u);
+        memcpy(&demosaic, ofe_iq + 0x0DCu, 4u);
+        memcpy(&conv21, ofe_iq + 0x074u, 4u);
+        assert(demosaic == 1u && conv21 == 1u);
+        DadaHfiApplyOfeIqDiag(ofe_iq, DADA_ISP_OFE_FLAG_DIAG_NO_DEMOSAIC);
+        memcpy(&demosaic, ofe_iq + 0x0DCu, 4u);
+        memcpy(&conv21, ofe_iq + 0x074u, 4u);
+        assert(demosaic == 0u && conv21 == 1u);
+        assert(DadaHfiBuildOfeIqSettings(ofe_iq, sizeof(ofe_iq), DADA_OFE_FMT_MIPI_10,
+                                         DADA_OFE_OUT_PORT_VIDEO_FULL, DADA_OFE_FMT_LINEAR_NV12) == 0);
+        DadaHfiApplyOfeIqDiag(ofe_iq, DADA_ISP_OFE_FLAG_DIAG_NO_CONV21);
+        memcpy(&demosaic, ofe_iq + 0x0DCu, 4u);
+        memcpy(&conv21, ofe_iq + 0x074u, 4u);
+        assert(demosaic == 1u && conv21 == 0u);
+        DadaHfiApplyOfeIqDiag(NULL, DADA_ISP_OFE_FLAG_DIAG_NO_DEMOSAIC);
     }
     {
         DADA_IPE_CONFIG_IO *rcfg = (DADA_IPE_CONFIG_IO *)malloc(sizeof(*rcfg));
@@ -789,6 +851,26 @@ static void test_m2_m3_m4_abi(void) {
     assert((0x000000F0u & (0x00000001u | 0x00003F00u | 0x001F0000u | 0x0F000000u)) == 0u);
     assert(sizeof(DADA_ISP_STREAM_FRAME_REPLY) >= 120u);
     assert((DADA_ISP_STREAM_FLAG_USE_OFE | DADA_ISP_STREAM_FLAG_USE_IPE) == 0x00000022u);
+
+    /* Consolidated DADA_ISP_FRAME_HW_* telemetry flags in abi.h */
+    static const uint32_t k_hw_flags[] = {
+        DADA_ISP_FRAME_HW_USE_OFE,
+        DADA_ISP_FRAME_HW_USE_IPE,
+        DADA_ISP_FRAME_HW_OFE_EXECUTED,
+        DADA_ISP_FRAME_HW_IPE_EXECUTED,
+        DADA_ISP_FRAME_HW_FLASH_SYNCED,
+        DADA_ISP_FRAME_HW_OIS_ACTIVE,
+        DADA_ISP_FRAME_HW_BLOB_FALLBACK,
+        DADA_ISP_FRAME_HW_AWB_APPLIED,
+    };
+    uint32_t hw_union = 0u;
+    for (size_t i = 0; i < sizeof(k_hw_flags) / sizeof(k_hw_flags[0]); i++) {
+        assert(k_hw_flags[i] == (1u << i));
+        assert((hw_union & k_hw_flags[i]) == 0u);
+        hw_union |= k_hw_flags[i];
+    }
+    assert(hw_union == 0xFFu);
+    assert(DADA_ISP_FRAME_HW_COUNT_SHIFT == 16u);
     assert(offsetof(DADA_ISP_STREAM_OPEN_REPLY, NativeWidth) == 32u);
     assert(offsetof(DADA_ISP_STREAM_OPEN_REPLY, NativeHeight) == 36u);
     assert(offsetof(DADA_ISP_STREAM_OPEN_REPLY, OutputWidth) == 40u);
@@ -1033,9 +1115,9 @@ static void test_extended_sensor_desc(void) {
             { DADA_LENS_TELE3X, 4096u, 2560u, 60u, "s5kjn5_4096x2560_60fps.bin" },
             { DADA_LENS_TELE3X, 8192u, 6144u, 15u, "s5kjn5_8192x6144_15fps.bin" },
             { DADA_LENS_ULTRA,  2560u, 1920u, 30u, "s5kjn1_ultra.bin" },
-            { DADA_LENS_ULTRA,  4080u, 3072u, 30u, "s5kjn1_4080x3072_30fps.bin" },
-            { DADA_LENS_ULTRA,  3840u, 2160u, 30u, "s5kjn1_4080x3072_30fps.bin" },
-            { DADA_LENS_ULTRA,  3456u, 2160u, 30u, "s5kjn1_3456x2160_30fps.bin" },
+            { DADA_LENS_ULTRA,  4080u, 3072u, 30u, "s5kjn1_ultra.bin" },
+            { DADA_LENS_ULTRA,  3840u, 2160u, 30u, "s5kjn1_ultra.bin" },
+            { DADA_LENS_ULTRA,  3456u, 2160u, 30u, "s5kjn1_3456x2160_60fps.bin" },
             { DADA_LENS_ULTRA,  3456u, 2160u, 60u, "s5kjn1_3456x2160_60fps.bin" },
             { DADA_LENS_ULTRA,  3840u, 2160u, 60u, "s5kjn1_3456x2160_60fps.bin" },
             { DADA_LENS_ULTRA,  8160u, 6144u, 10u, "s5kjn1_8160x6144_10fps.bin" },
@@ -1291,6 +1373,32 @@ static void test_extended_m3_m4_isp_striping(void) {
     assert(DadaHfiValidateOfeFrame(cfg, slout, DADA_OFE_SHMEM_SLOUT_BYTES, fp,
                                    DADA_OFE_IN_PORT_FE0, DADA_OFE_OUT_PORT_VIDEO_FULL, 1u) == 0);
 
+    /* At 2560 the alternate layout must cover ten complete 256px stripes. */
+    assert(DadaHfiBuildOfeSlout(slout, DADA_OFE_SHMEM_SLOUT_BYTES, 2560u, 1920u,
+                                DADA_OFE_OUT_PORT_VIDEO_FULL, DADA_ISP_OFE_FLAG_STRIPE256) == 0);
+    uint16_t narrow_count = 0;
+    memcpy(&narrow_count, slout + 1460u, sizeof(narrow_count));
+    assert(narrow_count == 10u);
+    for (uint32_t k = 0; k < narrow_count; k++) {
+        uint32_t coord[2];
+        const uint32_t base = DADA_OFE_SLOUT_STRIPE_OFFSET + k * DADA_OFE_SLOUT_STRIPE_STRIDE;
+        memcpy(coord, slout + base + 4u, sizeof(coord));
+        assert(coord[0] == k * 256u && coord[1] == k * 256u + 255u);
+        assert(memcmp(coord, slout + base + 0x2cu, sizeof(coord)) == 0);
+    }
+    assert(DadaHfiValidateOfeFrame(cfg, slout, DADA_OFE_SHMEM_SLOUT_BYTES, fp,
+                                   DADA_OFE_IN_PORT_FE0, DADA_OFE_OUT_PORT_VIDEO_FULL, 1u) == 0);
+    assert(DadaHfiBuildOfeSlout(slout, DADA_OFE_SHMEM_SLOUT_BYTES, 2560u, 1920u,
+                                DADA_OFE_OUT_PORT_VIDEO_FULL, 0u) == 0);
+    /* Run 19 OfeDryrun repro: skipping the sole pass must fail locally. */
+    uint32_t *invalid_fields[] = { &fp->passes[0].skip_pass, &fp->num_passes,
+                                   &cfg->num_passes, &fp->frames_in_batch };
+    for (size_t i = 0; i < sizeof(invalid_fields) / sizeof(invalid_fields[0]); ++i) {
+        ++*invalid_fields[i];
+        assert(DadaHfiValidateOfeFrame(cfg, slout, DADA_OFE_SHMEM_SLOUT_BYTES, fp,
+                                      DADA_OFE_IN_PORT_FE0, DADA_OFE_OUT_PORT_VIDEO_FULL, 1u) == -7);
+        --*invalid_fields[i];
+    }
     /* Reject zero IOVA, accidentally unshifted <4 GiB PA (top byte != 0), and unaligned CDM addr */
     fp->passes[0].in_bufs[0][DADA_OFE_IN_PORT_FE0].buf_ptr[0] = 0u;
     assert(DadaHfiValidateOfeFrame(cfg, slout, DADA_OFE_SHMEM_SLOUT_BYTES, fp,
@@ -1619,9 +1727,9 @@ static void test_extended_m5_m6_3a_iq_and_l8(void) {
 }
 
 static void test_extended_m2_milestone(void) {
-    /* 1. OVX9100 8K@30fps vs 50MP@12/30fps blob routing */
-    assert(strcmp(DadaSensorGetRegBlobName(DADA_LENS_WIDE, 7680u, 4320u, 30u), "ovx9100_7680x4320_30fps.bin") == 0);
-    assert(strcmp(DadaSensorGetRegBlobName(DADA_LENS_WIDE, 7680u, 4320u, 0u),  "ovx9100_7680x4320_30fps.bin") == 0);
+    /* 1. OVX9100 50MP@12/30fps & 8K@30fps fallback-free blob routing */
+    assert(strcmp(DadaSensorGetRegBlobName(DADA_LENS_WIDE, 7680u, 4320u, 30u), "ovx9100_8192x6144_30fps.bin") == 0);
+    assert(strcmp(DadaSensorGetRegBlobName(DADA_LENS_WIDE, 7680u, 4320u, 0u),  "ovx9100_8192x6144_30fps.bin") == 0);
     assert(strcmp(DadaSensorGetRegBlobName(DADA_LENS_WIDE, 8192u, 6144u, 30u), "ovx9100_8192x6144_30fps.bin") == 0);
     assert(strcmp(DadaSensorGetRegBlobName(DADA_LENS_WIDE, 8192u, 6144u, 12u), "ovx9100_8192x6144_12fps.bin") == 0);
     assert(strcmp(DadaSensorGetRegBlobName(DADA_LENS_WIDE, 8192u, 4608u, 30u), "ovx9100_8192x6144_30fps.bin") == 0);
@@ -1637,9 +1745,9 @@ static void test_extended_m2_milestone(void) {
 
     /* 2b. S5KJN1 (Ultra) DSR2 blob routing (4080x3072@30, 3840x2160@30, 3456x2160@30/60, 8160x6144@10) */
     assert(strcmp(DadaSensorGetRegBlobName(DADA_LENS_ULTRA, 2560u, 1920u, 30u), "s5kjn1_ultra.bin") == 0);
-    assert(strcmp(DadaSensorGetRegBlobName(DADA_LENS_ULTRA, 4080u, 3072u, 30u), "s5kjn1_4080x3072_30fps.bin") == 0);
-    assert(strcmp(DadaSensorGetRegBlobName(DADA_LENS_ULTRA, 3840u, 2160u, 30u), "s5kjn1_4080x3072_30fps.bin") == 0);
-    assert(strcmp(DadaSensorGetRegBlobName(DADA_LENS_ULTRA, 3456u, 2160u, 30u), "s5kjn1_3456x2160_30fps.bin") == 0);
+    assert(strcmp(DadaSensorGetRegBlobName(DADA_LENS_ULTRA, 4080u, 3072u, 30u), "s5kjn1_ultra.bin") == 0);
+    assert(strcmp(DadaSensorGetRegBlobName(DADA_LENS_ULTRA, 3840u, 2160u, 30u), "s5kjn1_ultra.bin") == 0);
+    assert(strcmp(DadaSensorGetRegBlobName(DADA_LENS_ULTRA, 3456u, 2160u, 30u), "s5kjn1_3456x2160_60fps.bin") == 0);
     assert(strcmp(DadaSensorGetRegBlobName(DADA_LENS_ULTRA, 3456u, 2160u, 60u), "s5kjn1_3456x2160_60fps.bin") == 0);
     assert(strcmp(DadaSensorGetRegBlobName(DADA_LENS_ULTRA, 3840u, 2160u, 60u), "s5kjn1_3456x2160_60fps.bin") == 0);
     assert(strcmp(DadaSensorGetRegBlobName(DADA_LENS_ULTRA, 8160u, 6144u, 10u), "s5kjn1_8160x6144_10fps.bin") == 0);
@@ -1886,6 +1994,71 @@ static void test_m1a_dwarf_ipe_and_ofe(void) {
                                     DADA_HFI_IPE_OPCODE_DESTROY, 0x20000001u, 7ULL, 8ULL, 9ULL);
         assert(ipe_cfg.opcode == 5u && ipe_fp.opcode == 6u && ipe_ab.opcode == 7u && ipe_ds.opcode == 8u);
         assert(DADA_HFI_BPS_OPCODE_CONFIG_IO == 1u && DADA_HFI_BPS_OPCODE_DESTROY == 4u);
+
+        /* SM8750 camera.ko cam_icp_mgr_device_resume: IPE_BPS_PC uses bit 16 (0x10000) for IPE0,
+         * never bit 0 (BPS, numBps==0 on SM8750 -> Exception 29); OFE_PC uses bit 0 (0x1). */
+        DADA_HFI_PKT_SET_DEBUG_CFG pc_ipe = {0}, pc_ofe = {0};
+        DadaHfiBuildSetCorePc(&pc_ipe, DADA_HFI_PROP_SYS_IPE_BPS_PC, 0u, 0x00010000u);
+        DadaHfiBuildSetCorePc(&pc_ofe, DADA_HFI_PROP_SYS_OFE_PC, 0u, 0x00000001u);
+        assert(pc_ipe.size == 24u && pc_ipe.packet_type == DADA_HFI_CMD_SYS_SET_PROPERTY &&
+               pc_ipe.num_prop == 1u && pc_ipe.prop_id == DADA_HFI_PROP_SYS_IPE_BPS_PC &&
+               pc_ipe.debug_lvl == 0u && pc_ipe.debug_mode == 0x00010000u);
+        assert(pc_ofe.size == 24u && pc_ofe.packet_type == DADA_HFI_CMD_SYS_SET_PROPERTY &&
+               pc_ofe.num_prop == 1u && pc_ofe.prop_id == DADA_HFI_PROP_SYS_OFE_PC &&
+               pc_ofe.debug_lvl == 0u && pc_ofe.debug_mode == 0x00000001u);
+
+        /* SM8750 HFI_PROPERTY_SYSTEM_MEM_REGIONS (prop_id 0x0E): real HW PAs (never 0x8010xxxx Gunyah XPU) */
+        DADA_HFI_PKT_SET_MEM_REGIONS mem_pkt = {0};
+        DadaHfiBuildSetMemRegions(&mem_pkt);
+        assert(mem_pkt.size == 100u && mem_pkt.packet_type == DADA_HFI_CMD_SYS_SET_PROPERTY &&
+               mem_pkt.num_prop == 1u && mem_pkt.prop_id == DADA_HFI_PROP_SYS_MEM_REGIONS &&
+               mem_pkt.num_valid_regions == 4u);
+        assert(mem_pkt.regions[0].id == 1u && mem_pkt.regions[0].v_addr_lo == 0x01F4A000u && mem_pkt.regions[0].size == 0x1000u);
+        assert(mem_pkt.regions[1].id == 2u && mem_pkt.regions[1].v_addr_lo == 0x01F4B000u && mem_pkt.regions[1].size == 0x1000u);
+        assert(mem_pkt.regions[2].id == 3u && mem_pkt.regions[2].v_addr_lo == 0x0C220000u && mem_pkt.regions[2].size == 0x1000u);
+        assert(mem_pkt.regions[3].id == 4u && mem_pkt.regions[3].v_addr_lo == 0x26C00000u && mem_pkt.regions[3].size == 0x200000u);
+
+        /* Run 19: no region may alias gunyah_hyp_region@80000000..0x82600000 or global_sync_region@82600000,
+         * and ID 0 (IPCLITE_SHARED_MEM) must never be sent (Windows has no ipclite / IPCC owner). */
+        for (uint32_t r = 0u; r < mem_pkt.num_valid_regions; r++) {
+            const uint64_t lo = mem_pkt.regions[r].v_addr_lo | ((uint64_t)mem_pkt.regions[r].v_addr_hi << 32);
+            const uint64_t hi = lo + mem_pkt.regions[r].size;
+            assert(mem_pkt.regions[r].id != 0u);
+            assert(hi <= 0x80000000ULL || lo >= 0x82700000ULL);
+        }
+
+        /* Run 19: SET_PROPERTY FIFO barrier ping (client_data tag + core index, echoed in PING_ACK) */
+        DADA_HFI_PKT_SYS_PING bar0 = {0}, bar1 = {0};
+        DadaHfiBuildSysPing(&bar0, DADA_HFI_PROP_BARRIER_TAG | 0u);
+        DadaHfiBuildSysPing(&bar1, DADA_HFI_PROP_BARRIER_TAG | 1u);
+        assert(bar0.packet_type == DADA_HFI_CMD_SYS_PING && bar0.size == sizeof(bar0) && (bar0.size & 3u) == 0u);
+        assert(bar0.client_data != bar1.client_data && (bar1.client_data & 0xFFu) == 1u);
+        assert((DADA_HFI_PROP_BARRIER_TAG & 0xFFu) == 0u);
+
+        /* Run 19: the full property batch + barrier must fit in an empty CMD queue in one go */
+        {
+            uint8_t *shm = (uint8_t *)aligned_alloc(4096u, DADA_HFI_SHARED_TOTAL_BYTES);
+            assert(shm);
+            assert(DadaHfiInitSharedRegion(shm, DADA_HFI_SHARED_TOTAL_BYTES, 0xA0000000u, NULL) == 0);
+            DADA_HFI_PKT_SET_DEBUG_CFG dbgp = {0};
+            DADA_HFI_PKT_SET_UBWC_CFG_EX ub = {0};
+            DadaHfiBuildSetDebugCfg(&dbgp, DADA_HFI_DEBUG_LVL_ALL, DADA_HFI_DEBUG_MODE_QUEUE);
+            DadaHfiBuildSetUbwcCfgEx(&ub, 0u, 0u, 1u, 2u, 3u, 4u);
+            assert(DadaHfiQueueWrite(shm, DADA_HFI_Q_CMD_INDEX, &dbgp, sizeof(dbgp)) == 0);
+            assert(DadaHfiQueueWrite(shm, DADA_HFI_Q_CMD_INDEX, &mem_pkt, sizeof(mem_pkt)) == 0);
+            assert(DadaHfiQueueWrite(shm, DADA_HFI_Q_CMD_INDEX, &pc_ipe, sizeof(pc_ipe)) == 0);
+            assert(DadaHfiQueueWrite(shm, DADA_HFI_Q_CMD_INDEX, &ub, sizeof(ub)) == 0);
+            assert(DadaHfiQueueWrite(shm, DADA_HFI_Q_CMD_INDEX, &bar0, sizeof(bar0)) == 0);
+            /* Barrier must be the last packet: read back in FIFO order */
+            uint8_t rb[256];
+            uint32_t got = 0u, last_type = 0u, n = 0u;
+            while (DadaHfiQueueRead(shm, DADA_HFI_Q_CMD_INDEX, rb, sizeof(rb), &got) == 0) {
+                last_type = *(const uint32_t *)(rb + 4u);
+                n++;
+            }
+            assert(n == 5u && last_type == DADA_HFI_CMD_SYS_PING);
+            free(shm);
+        }
     }
 
     /* 2. _ImageInfo.ubwcVersion at +0x1C (reserved_1c[0]) & ubwcBwLimit (+0x24 = reserved_1c[2]) == 0 */
@@ -1914,6 +2087,7 @@ static void test_m1a_dwarf_ipe_and_ofe(void) {
                                            DADA_OFE_OUT_PORT_VIDEO_FULL, 0x81000000u, 0x81500000u,
                                            0x901A0000u, DADA_OFE_SHMEM_SLOUT_BYTES,
                                            0x90200000u, DADA_ISP_CDM_BUF_BYTES) == 0);
+        assert(fp->max_num_cores == 0u); /* domainId = 0 (non-secure) */
         assert(DadaHfiValidateOfeFrame(cfg, slout, DADA_OFE_SHMEM_SLOUT_BYTES, fp,
                                        DADA_OFE_IN_PORT_FE0, DADA_OFE_OUT_PORT_VIDEO_FULL, 1u) == 0);
         /* Corrupting reserved_1c[0] or reserved_1c[2] must be caught by validator */
@@ -2124,7 +2298,12 @@ static void test_m1a_dwarf_ipe_and_ofe(void) {
                     memcpy(&hm_in,  sl + base + 0x1B4u + 0x0F4u + 0x0Au, 2u);
                     memcpy(&hm_out, sl + base + 0x1B4u + 0x0F4u + 0x0Cu, 2u);
                     assert(ws <= DADA_OFE_MAX_STRIPE_WIDTH && (ws & 1u) == 0u);
-                    assert(hc_en == 0u && hm_in == ws / 2u && hm_out == ws / 2u);
+                    assert(hc_en == !is_disp && hm_in == ws / 2u && hm_out == ws / 2u);
+                    uint16_t disp_en = 0u;
+                    uint32_t active_phase = 0u;
+                    memcpy(&disp_en, sl + base + 0x1B4u + 0x134u + 8u, 2u);
+                    memcpy(&active_phase, sl + base + 0x1B4u + (is_disp ? 0x134u : 0x0F4u) + 4u, 4u);
+                    assert(disp_en == is_disp && active_phase == 0x00200000u);
                     next_x += ws;
                 }
                 assert(next_x == w);
@@ -2167,7 +2346,8 @@ static void test_host_cdm_program(void) {
                                        DADA_OFE_IN_PORT_FE0, DADA_OFE_FMT_MIPI_10, 0u,
                                        DADA_OFE_OUT_PORT_VIDEO_FULL, k_fmts[k].out_fmt, 0x77ULL) == 0);
         assert(DadaHfiBuildOfeSlout(slout, DADA_OFE_SHMEM_SLOUT_BYTES, 320u, 240u,
-                                    DADA_OFE_OUT_PORT_VIDEO_FULL, 0u) == 0);
+                                    DADA_OFE_OUT_PORT_VIDEO_FULL, DADA_ISP_OFE_FLAG_SYNTHETIC |
+                                    DADA_ISP_OFE_FLAG_HOST_CDM) == 0);
         assert(DadaHfiBuildOfeIqSettings(aux, DADA_OFE_SHMEM_AUX_BYTES,
                                          DADA_OFE_FMT_MIPI_10, DADA_OFE_OUT_PORT_VIDEO_FULL,
                                          k_fmts[k].out_fmt) == 0);
@@ -2295,10 +2475,155 @@ static void test_host_cdm_program(void) {
     free(aux);
 }
 
+static void test_dsr2_blob_manifest_coverage(void) {
+    /* Verify every standard mode across all 4 lenses maps strictly to the 17-blob DSR2 set */
+    static const struct {
+        uint32_t lens;
+        uint32_t w;
+        uint32_t h;
+        uint32_t fps;
+        const char *prefix;
+    } k_standard_modes[] = {
+        /* 0: Wide (OVX9100) */
+        { DADA_LENS_WIDE,   0u,    0u,    0u,  "ovx9100_" },
+        { DADA_LENS_WIDE,   2560u, 1920u, 30u, "ovx9100_" },
+        { DADA_LENS_WIDE,   3840u, 2160u, 30u, "ovx9100_" },
+        { DADA_LENS_WIDE,   4096u, 2304u, 30u, "ovx9100_" },
+        { DADA_LENS_WIDE,   3840u, 2160u, 60u, "ovx9100_" },
+        { DADA_LENS_WIDE,   4096u, 2304u, 60u, "ovx9100_" },
+        { DADA_LENS_WIDE,   4096u, 2560u, 60u, "ovx9100_" },
+        { DADA_LENS_WIDE,   7680u, 4320u, 30u, "ovx9100_" },
+        { DADA_LENS_WIDE,   8192u, 6144u, 30u, "ovx9100_" },
+        { DADA_LENS_WIDE,   8192u, 6144u, 12u, "ovx9100_" },
+        /* 1: Tele 3x (S5KJN5) */
+        { DADA_LENS_TELE3X, 0u,    0u,    0u,  "s5kjn5_" },
+        { DADA_LENS_TELE3X, 2048u, 1536u, 30u, "s5kjn5_" },
+        { DADA_LENS_TELE3X, 3840u, 2160u, 30u, "s5kjn5_" },
+        { DADA_LENS_TELE3X, 3840u, 2160u, 60u, "s5kjn5_" },
+        { DADA_LENS_TELE3X, 4096u, 2560u, 60u, "s5kjn5_" },
+        { DADA_LENS_TELE3X, 4096u, 3072u, 30u, "s5kjn5_" },
+        { DADA_LENS_TELE3X, 8192u, 6144u, 15u, "s5kjn5_" },
+        /* 2: Ultra (S5KJN1) */
+        { DADA_LENS_ULTRA,  0u,    0u,    0u,  "s5kjn1_" },
+        { DADA_LENS_ULTRA,  2048u, 1536u, 30u, "s5kjn1_" },
+        { DADA_LENS_ULTRA,  2560u, 1920u, 30u, "s5kjn1_" },
+        { DADA_LENS_ULTRA,  4080u, 3072u, 30u, "s5kjn1_" },
+        { DADA_LENS_ULTRA,  3840u, 2160u, 30u, "s5kjn1_" },
+        { DADA_LENS_ULTRA,  3456u, 2160u, 30u, "s5kjn1_" },
+        { DADA_LENS_ULTRA,  3456u, 2160u, 60u, "s5kjn1_" },
+        { DADA_LENS_ULTRA,  3840u, 2160u, 60u, "s5kjn1_" },
+        { DADA_LENS_ULTRA,  8160u, 6144u, 10u, "s5kjn1_" },
+        /* 3: Front (OV32B40) */
+        { DADA_LENS_FRONT,  0u,    0u,    0u,  "ov32b40_" },
+        { DADA_LENS_FRONT,  1632u, 1224u, 30u, "ov32b40_" },
+        { DADA_LENS_FRONT,  1632u, 1224u, 10u, "ov32b40_" },
+        { DADA_LENS_FRONT,  3264u, 2448u, 30u, "ov32b40_" },
+        { DADA_LENS_FRONT,  3840u, 2160u, 30u, "ov32b40_" },
+        { DADA_LENS_FRONT,  3264u, 1836u, 60u, "ov32b40_" },
+        { DADA_LENS_FRONT,  3840u, 2160u, 60u, "ov32b40_" },
+        { DADA_LENS_FRONT,  6528u, 4896u, 15u, "ov32b40_" },
+    };
+    for (size_t i = 0; i < sizeof(k_standard_modes) / sizeof(k_standard_modes[0]); i++) {
+        const char *got = DadaSensorGetRegBlobName(k_standard_modes[i].lens, k_standard_modes[i].w,
+                                                  k_standard_modes[i].h, k_standard_modes[i].fps);
+        if (!got || !is_known_dsr2_blob(got) ||
+            strncmp(got, k_standard_modes[i].prefix, strlen(k_standard_modes[i].prefix)) != 0) {
+            fprintf(stderr, "FAIL: non-existent or mismatched DSR2 blob for lens=%u %ux%u@%u -> %s\n",
+                    k_standard_modes[i].lens, k_standard_modes[i].w, k_standard_modes[i].h,
+                    k_standard_modes[i].fps, got ? got : "(null)");
+            assert(0);
+        }
+    }
+}
+
+static void test_aaa_ctrl_fps_caps_regression(void) {
+    /* 1. All 4 lenses: fps=55..60 must never exceed fps=60 ceiling, and fps=61..120 must be monotonically non-increasing */
+    for (uint32_t lens = 0u; lens < DADA_LENS_COUNT; lens++) {
+        DADA_3A_LENS_CAPS caps60 = {0};
+        assert(Dada3aGetLensCapsForFps(lens, 60u, &caps60) == 0);
+        assert(caps60.exp_lines_min <= caps60.exp_lines_max);
+        assert(caps60.exp_lines_max <= 1048576u);
+
+        for (uint32_t fps = 55u; fps <= 60u; fps++) {
+            DADA_3A_LENS_CAPS caps = {0};
+            assert(Dada3aGetLensCapsForFps(lens, fps, &caps) == 0);
+            assert(caps.exp_lines_min <= caps.exp_lines_max);
+            assert(caps.exp_lines_max <= caps60.exp_lines_max);
+        }
+
+        uint32_t prev_max = caps60.exp_lines_max;
+        for (uint32_t fps = 61u; fps <= 120u; fps++) {
+            DADA_3A_LENS_CAPS caps = {0};
+            assert(Dada3aGetLensCapsForFps(lens, fps, &caps) == 0);
+            assert(caps.exp_lines_min <= caps.exp_lines_max);
+            assert(caps.exp_lines_max <= caps60.exp_lines_max);
+            assert(caps.exp_lines_max <= prev_max);
+            prev_max = caps.exp_lines_max;
+        }
+    }
+
+    /* 2. Custom opt_caps with exp_lines_min > 65535u: preserve exp_lines_min <= exp_lines_max across Dada3aConfigureFps */
+    DADA_3A_LENS_CAPS opt_caps = {0};
+    assert(Dada3aGetDefaultLensCaps(DADA_LENS_WIDE, &opt_caps) == 0);
+    opt_caps.exp_lines_min = 100000u;
+    opt_caps.exp_lines_max = 200000u;
+    opt_caps.exp_lines_default = 150000u;
+
+    DADA_3A_CONTEXT ctx = {0};
+    assert(Dada3aInit(&ctx, DADA_LENS_WIDE, &opt_caps, NULL) == 0);
+    assert(ctx.caps.exp_lines_min >= 100000u && ctx.caps.exp_lines_min <= ctx.caps.exp_lines_max);
+    assert(ctx.caps.exp_lines_max <= 1048576u);
+
+    static const uint32_t k_fps_list[] = { 15u, 30u, 55u, 60u, 120u };
+    for (size_t i = 0; i < sizeof(k_fps_list) / sizeof(k_fps_list[0]); i++) {
+        assert(Dada3aConfigureFps(&ctx, k_fps_list[i]) == 0);
+        assert(ctx.caps.exp_lines_min >= 100000u);
+        assert(ctx.caps.exp_lines_max <= 1048576u);
+        assert(ctx.caps.exp_lines_min <= ctx.caps.exp_lines_max);
+        assert(ctx.caps.exp_lines_default >= ctx.caps.exp_lines_min);
+        assert(ctx.caps.exp_lines_default <= ctx.caps.exp_lines_max);
+        assert(ctx.out.exp_lines >= ctx.caps.exp_lines_min);
+        assert(ctx.out.exp_lines <= ctx.caps.exp_lines_max);
+    }
+}
+
+static void test_titan980_bus(void) {
+    assert(DadaIcpDmaFits(0xA0000000ULL, 0x40000000ULL));
+    assert(DadaIcpDmaFits(0xDFE00000ULL, DADA_HFI_SHARED_TOTAL_BYTES));
+    assert(!DadaIcpDmaFits(0xDFE00001ULL, DADA_HFI_SHARED_TOTAL_BYTES));
+    assert(!DadaIcpDmaFits(0x9FFFFFFFULL, 1));
+    assert(!DadaIcpDmaFits(0xE0000000ULL, 1));
+    assert(!DadaIcpDmaFits(0xF2000000ULL, DADA_ISP_CDM_BUF_BYTES));
+    assert(!DadaIcpDmaFits(0xA0000000ULL, 0));
+    assert(!DadaIcpDmaFits(UINT64_MAX, 2));
+    assert(!DadaIcpDmaFits(0xA0000000ULL, UINT64_MAX));
+
+    uint32_t perf_mask = 0;
+    for (size_t i = 0; i < sizeof(kPerfDomains)/sizeof(kPerfDomains[0]); ++i) {
+        uint32_t d = kPerfDomains[i];
+        assert(d < DADA_CESTA_BW_DOMAIN && !(perf_mask & (1u << d)));
+        perf_mask |= 1u << d;
+        assert(DADA_CESTA_VCD_STATUS(d) < 0x5000u);
+    }
+    assert(perf_mask == 0xC7u && DADA_CESTA_VCD_STATUS(8) == 0x36ECu);
+    assert(sizeof(kIcp1AddrTrans)/sizeof(kIcp1AddrTrans[0]) == 8);
+    assert(kIcp1AddrTrans[0].Offset == 0x5508 && kIcp1AddrTrans[0].Value == 1);
+    for (size_t i = 1; i < 8; ++i)
+        assert(kIcp1AddrTrans[i].Offset == 0x5510u + 8u * i);
+    assert(sizeof(kNrtQosReference)/sizeof(kNrtQosReference[0]) == 15);
+    for (size_t i = 0; i < 15; ++i) {
+        uint32_t off = kNrtQosReference[i].Offset;
+        assert((off & 3u) == 0 && off < 0x9200u);
+        for (size_t j = 0; j < i; ++j) assert(kNrtQosReference[j].Offset != off);
+        for (size_t j = 0; j < 8; ++j) assert(kIcp1AddrTrans[j].Offset != off);
+    }
+}
+
 int main(int argc, char **argv) {
     const char *icp0_mdt = (argc > 1) ? argv[1] : NULL;
     const char *icp1_mdt = (argc > 2) ? argv[2] : NULL;
 
+    test_titan980_bus();
     test_abi_layouts();
     test_hfi_region_and_rings();
     test_elf_validator(icp0_mdt, icp1_mdt);
@@ -2308,6 +2633,8 @@ int main(int argc, char **argv) {
     test_m1a_dwarf_ipe_and_ofe();
     test_host_cdm_program();
     test_m2_m3_m4_abi();
+    test_dsr2_blob_manifest_coverage();
+    test_aaa_ctrl_fps_caps_regression();
 #ifdef DADA_ISP_TEST_EXTENDED
     test_extended_sensor_desc();
     test_extended_aaa_ctrl();

@@ -34,6 +34,8 @@ typedef struct _DADA_SENSOR_FRAME_INFO {
     ULONG     Packets;
     ULONG     MeasuredSize;
     ULONG     PairedMatch;
+    ULONG     Rdi0EvenSectors;
+    ULONG     Rdi1OddSectors;
     ULONGLONG SofTimestamp;
     ULONGLONG EofTimestamp;
 } DADA_SENSOR_FRAME_INFO;

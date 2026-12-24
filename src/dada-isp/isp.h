@@ -68,14 +68,6 @@
 #define DADA_CAMCC_IPE0_GDSC          0x1017Cu
 #define DADA_CAMCC_OFE_GDSC           0x100C8u
 
-/* DADA_ISP_STREAM_FRAME_REPLY.Reserved HW ISP execution telemetry flags */
-#define DADA_ISP_FRAME_HW_USE_OFE         0x00000001u
-#define DADA_ISP_FRAME_HW_USE_IPE         0x00000002u
-#define DADA_ISP_FRAME_HW_OFE_EXECUTED    0x00000004u
-#define DADA_ISP_FRAME_HW_IPE_EXECUTED    0x00000008u
-#define DADA_ISP_FRAME_HW_FLASH_SYNCED    0x00000010u
-#define DADA_ISP_FRAME_HW_OIS_ACTIVE      0x00000020u
-
 /* Ref-counted shared SM8750 top power & ICP/CAMNOC bus ownership (synchronized with sensor_bus) */
 NTSTATUS DadaIspTopPowerAcquire(VOID);
 VOID     DadaIspTopPowerRelease(VOID);

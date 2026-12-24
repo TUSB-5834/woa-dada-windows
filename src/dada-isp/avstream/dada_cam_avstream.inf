@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=Camera
 ClassGuid={CA3E7AB9-B4C3-4AE6-8251-579EF933890F}
 Provider=%ProviderString%
-DriverVer=12/16/2026,26.12.16.13
+DriverVer=12/22/2026,26.12.22.19
 CatalogFile=dada_cam_avstream.cat
 PnpLockdown=1
 
@@ -28,19 +28,19 @@ Needs=KS.Registration,KSCAPTUR.Registration.NT
 CopyFiles=DriverCopy
 
 [DadaCamAvstream.NT.Interfaces]
-; Wide (OVX9100, Back panel, 90 deg)
+; Wide (OVX9100, Back panel, Rotation=0 / FSSensorOrientation=0 / AcpiPldRotation0; upright landscape readout, physical sensor mount 90 deg)
 AddInterface=%KSCATEGORY_CAPTURE%,%RefWide%,InterfaceWide
 AddInterface=%KSCATEGORY_VIDEO%,%RefWide%,InterfaceWide
 AddInterface=%KSCATEGORY_VIDEO_CAMERA%,%RefWide%,InterfaceWide
-; Tele 3x (S5KJN5, Back panel, 90 deg)
+; Tele 3x (S5KJN5, Back panel, Rotation=0 / FSSensorOrientation=0 / AcpiPldRotation0; upright landscape readout, physical sensor mount 90 deg)
 AddInterface=%KSCATEGORY_CAPTURE%,%RefTele3x%,InterfaceTele3x
 AddInterface=%KSCATEGORY_VIDEO%,%RefTele3x%,InterfaceTele3x
 AddInterface=%KSCATEGORY_VIDEO_CAMERA%,%RefTele3x%,InterfaceTele3x
-; Ultrawide (S5KJN1, Back panel, 90 deg)
+; Ultrawide (S5KJN1, Back panel, Rotation=0 / FSSensorOrientation=0 / AcpiPldRotation0; upright landscape readout, physical sensor mount 90 deg)
 AddInterface=%KSCATEGORY_CAPTURE%,%RefUltra%,InterfaceUltra
 AddInterface=%KSCATEGORY_VIDEO%,%RefUltra%,InterfaceUltra
 AddInterface=%KSCATEGORY_VIDEO_CAMERA%,%RefUltra%,InterfaceUltra
-; Front (OV32B40, Front panel, 270 deg)
+; Front (OV32B40, Front panel, Rotation=0 / FSSensorOrientation=0 / AcpiPldRotation0; upright landscape readout, physical sensor mount 270 deg)
 AddInterface=%KSCATEGORY_CAPTURE%,%RefFront%,InterfaceFront
 AddInterface=%KSCATEGORY_VIDEO%,%RefFront%,InterfaceFront
 AddInterface=%KSCATEGORY_VIDEO_CAMERA%,%RefFront%,InterfaceFront

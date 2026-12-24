@@ -108,6 +108,9 @@ static uint32_t ComputeMaxExpLinesForFps(uint32_t lens_id, uint32_t fps) {
         return (uint32_t)scaled;
     }
     if (eff_fps >= 55u) {
+        if (eff_fps <= 60u) {
+            return cap_60;
+        }
         uint64_t scaled = ((uint64_t)cap_60 * 60ULL) / (uint64_t)eff_fps;
         if (scaled < 4ULL) scaled = 4ULL;
         return (uint32_t)scaled;
@@ -131,7 +134,7 @@ int Dada3aGetLensCapsForFps(uint32_t lens_id, uint32_t fps, DADA_3A_LENS_CAPS *o
     if (rc != 0) return rc;
 
     const uint32_t max_lines = ComputeMaxExpLinesForFps(lens_id, fps);
-    out_caps->exp_lines_max = ClampU32(max_lines, out_caps->exp_lines_min, 65535u);
+    out_caps->exp_lines_max = ClampU32(max_lines, out_caps->exp_lines_min, 1048576u);
     out_caps->exp_lines_default = ClampU32(out_caps->exp_lines_default,
                                            out_caps->exp_lines_min, out_caps->exp_lines_max);
     return 0;
@@ -368,7 +371,7 @@ int Dada3aConfigureFps(DADA_3A_CONTEXT *ctx, uint32_t fps) {
     const uint32_t max_lines = ComputeMaxExpLinesForFps(ctx->lens_id, eff_fps);
 
     ctx->fps = eff_fps;
-    ctx->caps.exp_lines_max = ClampU32(max_lines, ctx->caps.exp_lines_min, 65535u);
+    ctx->caps.exp_lines_max = ClampU32(max_lines, ctx->caps.exp_lines_min, 1048576u);
     ctx->caps.exp_lines_default = ClampU32(ctx->caps.exp_lines_default,
                                            ctx->caps.exp_lines_min, ctx->caps.exp_lines_max);
     ctx->manual.manual_exp_lines = ClampU32(ctx->manual.manual_exp_lines,

@@ -23,14 +23,6 @@
 #define DADA_CAM_PIN_STILL      1u
 #define DADA_CAM_PIN_COUNT      2u
 
-/* Forward-compatible stream flag guard until abi.h M0 update lands */
-#ifndef DADA_ISP_STREAM_FLAG_STILL
-#define DADA_ISP_STREAM_FLAG_STILL 0x00000040u
-#endif
-#ifndef DADA_ISP_STREAM_FLAG_GRAY_L8
-#define DADA_ISP_STREAM_FLAG_GRAY_L8 0x00000100u
-#endif
-
 /* Unique filter ReferenceGuids matching dada_cam_avstream.inf */
 /* Wide:   {8A4F1C01-7D2B-4E9A-B101-444144414301} */
 #define STATIC_DADA_CAM_REF_WIDE \
@@ -98,7 +90,6 @@ typedef struct _DADA_CAM_LENS_META {
     BOOLEAN     IsFront;
     BOOLEAN     HasAf;
     BOOLEAN     HasFlash;
-    ULONG       RotationDeg;
     ULONG       VcmMaxDac;
     ULONG       VcmDefaultDac;
 } DADA_CAM_LENS_META;

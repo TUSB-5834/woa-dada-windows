@@ -1927,9 +1927,9 @@ NTSTATUS DadaOisSetMode(_In_ ULONG lens_id, _In_ ULONG mode, _Out_opt_ DADA_OIS_
         st = CciReadReg(cci, CCI_MASTER_0, slave7, BU24619_REG_STATUS, 2u, &ic_status, 1u, &s->CciIrq);
         if (NT_SUCCESS(st)) {
             last_u8 = ic_status;
-            if (ic_status != 0x01u && ic_status != 0x81u) {
+            if ((ic_status & 0x81u) != 0x01u && ic_status != 0x81u) {
                 /* Transient busy state: allow active DSP op to complete */
-                (VOID)Bu24619PollU8(cci, slave7, BU24619_REG_STATUS, 0x01u, 50000u, &s->CciIrq, &ic_status);
+                (VOID)Bu24619PollDspReady(cci, slave7, 50000u, &s->CciIrq, &ic_status);
                 last_u8 = ic_status;
             }
             if (ic_status == 0x81u && mode != DADA_OIS_MODE_OFF) {
@@ -1959,13 +1959,13 @@ NTSTATUS DadaOisSetMode(_In_ ULONG lens_id, _In_ ULONG mode, _Out_opt_ DADA_OIS_
                 if (ic_status != 0x81u) {
                     fail_step = 1u;
                     st = Bu24619WriteU8(cci, slave7, BU24619_REG_SERVO_CTRL, 0x00u, &s->CciIrq);
-                    if (NT_SUCCESS(st)) { fail_step = 2u; st = Bu24619PollU8(cci, slave7, BU24619_REG_STATUS, 0x01u, 300000u, &s->CciIrq, &last_u8); }
+                    if (NT_SUCCESS(st)) { fail_step = 2u; st = Bu24619PollDspReady(cci, slave7, 300000u, &s->CciIrq, &last_u8); }
                 }
             } else if (mode == DADA_OIS_MODE_CENTERING) {
-                /* Stock OISDriver +0x1e8 centering sequence: 0x6020=0x00 (disable gyro servo -> center), poll 0x6024==0x01 */
+                /* Stock OISDriver +0x1e8 centering sequence: 0x6020=0x00 (disable gyro servo -> center), poll 0x6024 bit0=1 */
                 fail_step = 3u;
                 st = Bu24619WriteU8(cci, slave7, BU24619_REG_SERVO_CTRL, 0x00u, &s->CciIrq);
-                if (NT_SUCCESS(st)) { fail_step = 4u; st = Bu24619PollU8(cci, slave7, BU24619_REG_STATUS, 0x01u, 300000u, &s->CciIrq, &last_u8); }
+                if (NT_SUCCESS(st)) { fail_step = 4u; st = Bu24619PollDspReady(cci, slave7, 300000u, &s->CciIrq, &last_u8); }
             } else {
                 /* Stock OISDriver +0x0e8/+0x148/+0x190/+0x198: ensure 0x6020==0x01 & 0x617D==0x00, then 0x6060=2/3 */
                 const UCHAR scene = (mode == DADA_OIS_MODE_MOVIE) ? 0x03u : 0x02u;
@@ -1977,10 +1977,10 @@ NTSTATUS DadaOisSetMode(_In_ ULONG lens_id, _In_ ULONG mode, _Out_opt_ DADA_OIS_
                     st = Bu24619WriteU8(cci, slave7, BU24619_REG_SERVO_CTRL, 0x01u, &s->CciIrq);
                     if (NT_SUCCESS(st)) { fail_step = 7u; st = Bu24619PollU8(cci, slave7, BU24619_REG_SERVO_CTRL, 0x01u, 300000u, &s->CciIrq, &last_u8); }
                     if (NT_SUCCESS(st)) { fail_step = 8u; st = Bu24619WriteU8(cci, slave7, 0x617Du, 0x00u, &s->CciIrq); }
-                    if (NT_SUCCESS(st)) { fail_step = 9u; st = Bu24619PollU8(cci, slave7, BU24619_REG_STATUS, 0x01u, 300000u, &s->CciIrq, &last_u8); }
+                    if (NT_SUCCESS(st)) { fail_step = 9u; st = Bu24619PollDspReady(cci, slave7, 300000u, &s->CciIrq, &last_u8); }
                 }
                 if (NT_SUCCESS(st)) { fail_step = 10u; st = Bu24619WriteU8(cci, slave7, BU24619_REG_SCENE_MODE, scene, &s->CciIrq); }
-                if (NT_SUCCESS(st)) { fail_step = 11u; st = Bu24619PollU8(cci, slave7, BU24619_REG_STATUS, 0x01u, 300000u, &s->CciIrq, &last_u8); }
+                if (NT_SUCCESS(st)) { fail_step = 11u; st = Bu24619PollDspReady(cci, slave7, 300000u, &s->CciIrq, &last_u8); }
             }
         }
         if (NT_SUCCESS(st)) {

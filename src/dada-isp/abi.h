@@ -62,8 +62,22 @@ typedef uint64_t ULONGLONG;
 
 #define DADA_ISP_OFE_FLAG_SYNTHETIC   0x00000001u
 #define DADA_ISP_OFE_FLAG_CFG_ONLY    0x00000002u
-#define DADA_ISP_OFE_FLAG_DRYRUN      0x00000004u
+#define DADA_ISP_OFE_FLAG_DRYRUN      0x00000004u /* Run 20: host validation only, no FRAME_PROCESS */
 #define DADA_ISP_OFE_FLAG_PA8_CROSS   0x00000008u
+
+/* Diagnostic-only bisect switches for DADA_ISP_OFE_FRAME_REQ.Flags (collector CLI).
+ * Not part of the stable contract: never set these on a production path. */
+#define DADA_ISP_OFE_FLAG_DIAG_NOFE         0x00000010u /* skip FE slout coordinates */
+#define DADA_ISP_OFE_FLAG_DIAG_NOWE         0x00000020u /* skip WE slout coordinates */
+#define DADA_ISP_OFE_FLAG_HOST_CDM          0x00000040u /* program host CDM instead of firmware CDM */
+#define DADA_ISP_OFE_FLAG_DIAG_NONCACHED    0x00000100u /* allocate frame buffers MmNonCached */
+#define DADA_ISP_OFE_FLAG_DIAG_RAWPA        0x00000200u /* feed unshifted 32-bit PA in buf_ptr[] */
+#define DADA_ISP_OFE_FLAG_STRIPE256         0x00000800u /* 256px OFE stripes for diagnosis */
+#define DADA_ISP_OFE_FLAG_DIAG_NOIQ         0x00000400u /* do not attach IQ settings */
+#define DADA_ISP_OFE_FLAG_DIAG_NO_DEMOSAIC  0x00001000u /* force ANCHOR demosaic MODULE_CFG.EN=0 */
+#define DADA_ISP_OFE_FLAG_DIAG_NO_CONV21    0x00002000u /* force MAIN conv21 MODULE_CFG.EN=0 */
+#define DADA_ISP_OFE_FLAG_DIAG_SKIP_VALIDATE \
+    (DADA_ISP_OFE_FLAG_DIAG_NOFE | DADA_ISP_OFE_FLAG_DIAG_NOWE | DADA_ISP_OFE_FLAG_DIAG_RAWPA)
 
 #define DADA_ISP_IPE_FLAG_CHAIN_OFE   0x00000001u /* Run OFE (ICP1) RAW10->NV12 first, then feed NV12 into IPE0 (ICP0) */
 #define DADA_ISP_IPE_FLAG_SYNTHETIC   0x00000002u /* Use synthetic pattern if capture_raw10.bin missing */
@@ -499,7 +513,7 @@ typedef struct _DADA_ISP_STREAM_FRAME_REQ {
     ULONG Abi;
     ULONG StreamHandle;
     ULONG TimeoutMs; /* 0 = use open default */
-    ULONG Flags;     /* bit0 = header_only (skip pixel copy even if buffer larger) */
+    ULONG Flags;     /* bit0 = header_only; 0x80 (FLASH_SYNC stream only) = force a new strobe */
     ULONG Reserved;
 } DADA_ISP_STREAM_FRAME_REQ;
 
@@ -535,6 +549,18 @@ typedef struct _DADA_ISP_STREAM_FRAME_REPLY {
     ULONGLONG Sharpness;
     ULONGLONG TimestampUs;
 } DADA_ISP_STREAM_FRAME_REPLY;
+
+/* DADA_ISP_STREAM_FRAME_REPLY.Reserved HW ISP execution telemetry flags [7:0]
+ * and HwFramesExecuted counter shift [31:16] */
+#define DADA_ISP_FRAME_HW_USE_OFE         0x00000001u
+#define DADA_ISP_FRAME_HW_USE_IPE         0x00000002u
+#define DADA_ISP_FRAME_HW_OFE_EXECUTED    0x00000004u
+#define DADA_ISP_FRAME_HW_IPE_EXECUTED    0x00000008u
+#define DADA_ISP_FRAME_HW_FLASH_SYNCED    0x00000010u
+#define DADA_ISP_FRAME_HW_OIS_ACTIVE      0x00000020u
+#define DADA_ISP_FRAME_HW_BLOB_FALLBACK   0x00000040u
+#define DADA_ISP_FRAME_HW_AWB_APPLIED     0x00000080u
+#define DADA_ISP_FRAME_HW_COUNT_SHIFT     16u
 
 typedef struct _DADA_ISP_STREAM_CLOSE_REQ {
     ULONG Size;

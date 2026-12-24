@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "hfi_proto.h"
+#include "abi.h"
 
 #ifdef _KERNEL_MODE
 #include <ntddk.h>
@@ -206,6 +207,18 @@ void DadaHfiBuildSetDebugCfg(DADA_HFI_PKT_SET_DEBUG_CFG *pkt, uint32_t debug_lvl
     pkt->debug_mode = debug_mode;
 }
 
+void DadaHfiBuildSetCorePc(DADA_HFI_PKT_SET_DEBUG_CFG *pkt, uint32_t prop_id,
+                           uint32_t pc_enable, uint32_t core_info) {
+    /* Verified against SM8750 camera.ko cam_icp_mgr_device_resume (0x12d1f8..0x12d244):
+     * 24-byte HFI_CMD_SYS_SET_PROPERTY { size=24, type=0x10003, num_prop=1, prop_id, pc_enable, core_info }. */
+    pkt->size = (uint32_t)sizeof(*pkt);
+    pkt->packet_type = DADA_HFI_CMD_SYS_SET_PROPERTY;
+    pkt->num_prop = 1u;
+    pkt->prop_id = prop_id;
+    pkt->debug_lvl = pc_enable;
+    pkt->debug_mode = core_info;
+}
+
 void DadaHfiBuildSetUbwcCfgEx(DADA_HFI_PKT_SET_UBWC_CFG_EX *pkt,
                               uint32_t bps_fetch, uint32_t bps_write,
                               uint32_t ipe_fetch, uint32_t ipe_write,
@@ -220,6 +233,43 @@ void DadaHfiBuildSetUbwcCfgEx(DADA_HFI_PKT_SET_UBWC_CFG_EX *pkt,
     pkt->ipe_write_cfg = ipe_write;
     pkt->ofe_fetch_cfg = ofe_fetch;
     pkt->ofe_write_cfg = ofe_write;
+}
+
+void DadaHfiBuildSetMemRegions(DADA_HFI_PKT_SET_MEM_REGIONS *pkt) {
+    /* Verified against SM8750 DT /soc/qcom,cam_smmu/msm_cam_smmu_icp/iova-mem-map/iova-mem-device-region
+     * and camera.ko cam_icp_mgr_send_memory_region_info (0x131134).
+     * Under Windows 1:1 SMMU bypass (CB0), default firmware IOVA 0x80100000..0x80303000 aliases
+     * XPU-protected gunyah_hyp_region@80000000; pass real SM8750 hardware physical addresses instead. */
+    HFI_MEMSET(pkt, 0, sizeof(*pkt));
+    pkt->size = (uint32_t)sizeof(*pkt);
+    pkt->packet_type = DADA_HFI_CMD_SYS_SET_PROPERTY;
+    pkt->num_prop = 1u;
+    pkt->prop_id = DADA_HFI_PROP_SYS_MEM_REGIONS;
+    pkt->num_valid_regions = 4u;
+
+    pkt->regions[0].id        = DADA_HFI_MEM_REGION_ID_SYNX_HWMUTEX;
+    pkt->regions[0].type      = DADA_HFI_MEM_REGION_TYPE_DEVICE;
+    pkt->regions[0].v_addr_lo = 0x01F4A000u;
+    pkt->regions[0].v_addr_hi = 0u;
+    pkt->regions[0].size      = 0x00001000u;
+
+    pkt->regions[1].id        = DADA_HFI_MEM_REGION_ID_ATOMIC_HWMUTEX;
+    pkt->regions[1].type      = DADA_HFI_MEM_REGION_TYPE_DEVICE;
+    pkt->regions[1].v_addr_lo = 0x01F4B000u;
+    pkt->regions[1].v_addr_hi = 0u;
+    pkt->regions[1].size      = 0x00001000u;
+
+    pkt->regions[2].id        = DADA_HFI_MEM_REGION_ID_GLOBAL_COUNTER;
+    pkt->regions[2].type      = DADA_HFI_MEM_REGION_TYPE_DEVICE;
+    pkt->regions[2].v_addr_lo = 0x0C220000u;
+    pkt->regions[2].v_addr_hi = 0u;
+    pkt->regions[2].size      = 0x00001000u;
+
+    pkt->regions[3].id        = DADA_HFI_MEM_REGION_ID_LLCC_REGISTER;
+    pkt->regions[3].type      = DADA_HFI_MEM_REGION_TYPE_DEVICE;
+    pkt->regions[3].v_addr_lo = 0x26C00000u;
+    pkt->regions[3].v_addr_hi = 0u;
+    pkt->regions[3].size      = 0x00200000u;
 }
 
 void DadaHfiBuildCreateHandle(DADA_HFI_PKT_CREATE_HANDLE *pkt, uint32_t packet_type,
@@ -512,8 +562,10 @@ int DadaHfiBuildOfeSlout(uint8_t *slout_va, uint32_t slout_bytes,
     /* Titan980 (SM8750) OFE hardware line buffer width is 448 pixels (CAMERA_ICP_1.elf
      * OfeCoreInfo980v1.lineBufferSize = 0x1C0). Exceeding 448 px per stripe immediately
      * overflows MAIN line buffers and triggers MAIN violationStatus = 0x2c on line 0. */
-    const uint32_t num_stripes = (width > DADA_OFE_MAX_STRIPE_WIDTH)
-                                     ? ((width + DADA_OFE_MAX_STRIPE_WIDTH - 1u) / DADA_OFE_MAX_STRIPE_WIDTH)
+    const uint32_t stripe_limit = (skip_flags & DADA_ISP_OFE_FLAG_STRIPE256)
+                                      ? 256u : DADA_OFE_MAX_STRIPE_WIDTH;
+    const uint32_t num_stripes = (width > stripe_limit)
+                                     ? ((width + stripe_limit - 1u) / stripe_limit)
                                      : 1u;
     if (num_stripes == 0u || num_stripes > DADA_OFE_SLOUT_MAX_STRIPES) return -4;
     if (DADA_OFE_SLOUT_STRIPE_OFFSET + num_stripes * DADA_OFE_SLOUT_STRIPE_STRIDE > slout_bytes) return -5;
@@ -534,10 +586,9 @@ int DadaHfiBuildOfeSlout(uint8_t *slout_va, uint32_t slout_bytes,
      *     +0x1B4..+0x35B : hScalar (0x1A8 B)
      *     +0x35C..+0x48F : hRange (0x134 B)
      *     +0x490/+0x494  : leftStripe / rightStripe */
-    if (!(skip_flags & 0x40u)) {
-        SloutWriteI16(slout_va, 0x000u, (int16_t)DADA_OFE_SLOUT_HEADER_BYTES);
-        SloutWriteU32(slout_va, 0x004u, 0u); /* OFE_FULL passID */
-    }
+    /* HOST_CDM changes the auxiliary program only. All passes need a striping header. */
+    SloutWriteI16(slout_va, 0x000u, (int16_t)DADA_OFE_SLOUT_HEADER_BYTES);
+    SloutWriteU32(slout_va, 0x004u, 0u); /* OFE_FULL passID */
     SloutWriteU32(slout_va, 0x008u, 0u);
     SloutWriteU32(slout_va, 0x00Cu, height - 1u);
     const uint16_t disp_active = (out_port == DADA_OFE_OUT_PORT_DISPLAY_FULL) ? 1u : 0u;
@@ -576,9 +627,9 @@ int DadaHfiBuildOfeSlout(uint8_t *slout_va, uint32_t slout_bytes,
             /* Prefer 64px interior boundaries (80 B MIPI_10 = 16-byte bus aligned) within <= 448 px */
             const uint32_t avg = (rem_w + rem_stripes - 1u) / rem_stripes;
             w_s = (avg + 63u) & ~63u;
-            if (w_s > DADA_OFE_MAX_STRIPE_WIDTH) w_s = DADA_OFE_MAX_STRIPE_WIDTH;
-            const uint32_t min_for_this = (rem_w > (rem_stripes - 1u) * DADA_OFE_MAX_STRIPE_WIDTH)
-                                              ? (rem_w - (rem_stripes - 1u) * DADA_OFE_MAX_STRIPE_WIDTH)
+            if (w_s > stripe_limit) w_s = stripe_limit;
+            const uint32_t min_for_this = (rem_w > (rem_stripes - 1u) * stripe_limit)
+                                              ? (rem_w - (rem_stripes - 1u) * stripe_limit)
                                               : 16u;
             const uint32_t max_for_this = (rem_w > (rem_stripes - 1u) * 16u)
                                               ? (rem_w - (rem_stripes - 1u) * 16u)
@@ -595,11 +646,11 @@ int DadaHfiBuildOfeSlout(uint8_t *slout_va, uint32_t slout_bytes,
         const uint32_t base = DADA_OFE_SLOUT_STRIPE_OFFSET + s * DADA_OFE_SLOUT_STRIPE_STRIDE;
 
         SloutWriteI16(slout_va, base + 0x000u, (int16_t)DADA_OFE_SLOUT_STRIPE_STRIDE);
-        if (!(skip_flags & 0x10u)) {
+        if (!(skip_flags & DADA_ISP_OFE_FLAG_DIAG_NOFE)) {
             SloutWriteU32(slout_va, base + 0x004u, x_start);
             SloutWriteU32(slout_va, base + 0x008u, x_end);
         }
-        if (!(skip_flags & 0x20u)) {
+        if (!(skip_flags & DADA_ISP_OFE_FLAG_DIAG_NOWE)) {
             if (disp_active) {
                 SloutWriteU32(slout_va, base + 0x034u, x_start);
                 SloutWriteU32(slout_va, base + 0x038u, x_end);
@@ -609,8 +660,14 @@ int DadaHfiBuildOfeSlout(uint8_t *slout_va, uint32_t slout_bytes,
             }
         }
         OfeFillCropBlock(slout_va + base + 0x054u, w_s, w_s / 2u);
-        /* Conv21 already decimated horizontally 2:1 (4:4:4 -> 4:2:2); keep horizontal MNDS passthrough (en = 0) */
+        /* Conv21 halves horizontal chroma. Keep Q21 unity on that axis.
+         * Run 21 had V phase 0x400000 but stripe MODULE_CFG 0 on video C.
+         * Enable the active stripe instance for the vertical 2:1 operation. */
         OfeFillScalarBlock(slout_va + base + 0x1B4u, w_s, w_s / 2u, w_s / 2u, 0u, 0u);
+        if (out_port == DADA_OFE_OUT_PORT_VIDEO_FULL || disp_active) {
+            const uint32_t chroma = disp_active ? 0x134u : 0x0F4u;
+            SloutWriteU16(slout_va, base + 0x1B4u + chroma + 0x08u, 1u);
+        }
         OfeFillRangeBlock(slout_va + base + 0x35Cu, x_start, x_end, x_start / 2u, ((x_start + w_s) / 2u) - 1u);
         SloutWriteI32(slout_va, base + 0x490u, (s == 0u) ? 1 : 0);
         SloutWriteI32(slout_va, base + 0x494u, (s + 1u == num_stripes) ? 1 : 0);
@@ -674,6 +731,16 @@ int DadaHfiBuildOfeIqSettings(uint8_t *iq_va, uint32_t iq_bytes,
         SloutWriteU32(iq_va, rc_off + 0x0Cu, clamp_max); /* chromaClampParameters.clampMax */
     }
     return 0;
+}
+
+void DadaHfiApplyOfeIqDiag(uint8_t *iq_va, uint32_t flags) {
+    if (!iq_va) return;
+    if (flags & DADA_ISP_OFE_FLAG_DIAG_NO_DEMOSAIC) {
+        SloutWriteU32(iq_va, 0x0DCu, 0u); /* OFE_OFE_0_ANCHOR_CLC_DEMOSAIC_MODULE_CFG.EN */
+    }
+    if (flags & DADA_ISP_OFE_FLAG_DIAG_NO_CONV21) {
+        SloutWriteU32(iq_va, 0x074u, 0u); /* OFE_OFE_0_MAIN_PP_CLC_CONV21_MODULE_CFG.EN */
+    }
 }
 
 int DadaHfiSetOfeIqSettings(DADA_OFE_FRAME_PROCESS *fp, uint32_t iq_iova, uint32_t iq_bytes) {
@@ -855,7 +922,7 @@ int DadaHfiBuildOfeFrameProcess(DADA_OFE_FRAME_PROCESS *fp, uint32_t request_id,
     fp->passes[0].out_bufs[0][out_port].buf_ptr[1] = HfiEncodeFrameBufPtr(out_uv_iova);
     fp->passes[0].skip_pass = 0u; /* 0 = run pass, 1 = skip pass */
 
-    fp->max_num_cores = 1u; /* domainId */
+    fp->max_num_cores = 0u; /* domainId = 0 (non-secure; matches SM8750 DT domain-id & IPE0) */
     fp->request_id = request_id;
     fp->frame_op_mode = DADA_OFE_OPMODE_NRT;
     fp->frames_in_batch = 1u;
@@ -896,7 +963,9 @@ int DadaHfiValidateOfeFrame(const DADA_OFE_CONFIG_IO *cfg,
     if (out_d->reserved_1c[0] != (uint32_t)(DadaHfiFormatIsUbwc(out_d->format) ? 4u : 0u) ||
         out_d->reserved_1c[2] != 0u) return -6;
 
-    if (fp->num_passes == 0u || fp->num_passes > DADA_OFE_MAX_PASSES || fp->frames_in_batch == 0u) return -7;
+    /* This builder populates and validates exactly one pass and one batch slot. */
+    if (cfg->num_passes != 1u || fp->num_passes != 1u || fp->frames_in_batch != 1u ||
+        fp->passes[0].skip_pass != 0u) return -7;
     if (fp->strip_lib_out_addr == 0u || fp->strip_lib_out_size < DADA_OFE_SHMEM_SLOUT_BYTES) return -8;
     if (fp->cdm_buf_addr == 0u || fp->cdm_buf_size < 0x10000u) return -9;
     if (fp->aux0_addr != 0u) {

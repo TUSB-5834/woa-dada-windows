@@ -554,9 +554,6 @@ const char *DadaSensorGetRegBlobName(uint32_t lens_id, uint32_t width, uint32_t 
 
     switch (lens_id) {
     case DADA_LENS_WIDE:
-        if (width <= 7680u && height <= 4320u && (width > 4096u || height > 4096u)) {
-            return "ovx9100_7680x4320_30fps.bin";
-        }
         if (width > 4096u || height > 4096u) {
             return (fps > 0u && fps <= 15u) ? "ovx9100_8192x6144_12fps.bin" : "ovx9100_8192x6144_30fps.bin";
         }
@@ -593,16 +590,10 @@ const char *DadaSensorGetRegBlobName(uint32_t lens_id, uint32_t width, uint32_t 
         if (width > 4096u || height > 4096u) {
             return "s5kjn1_8160x6144_10fps.bin";
         }
-        if (fps >= 45u) {
+        if (fps >= 45u || (width == 3456u && height == 2160u)) {
             return "s5kjn1_3456x2160_60fps.bin";
         }
-        if (width == 3456u && height == 2160u) {
-            return "s5kjn1_3456x2160_30fps.bin";
-        }
-        if (width > 2560u || height > 1920u) {
-            return "s5kjn1_4080x3072_30fps.bin";
-        }
-        return lens->reg_blob_name; /* s5kjn1_ultra.bin */
+        return lens->reg_blob_name; /* s5kjn1_ultra.bin (4080x3072@30.01fps) */
 
     case DADA_LENS_FRONT:
         if (width > 4096u || height > 4096u) {

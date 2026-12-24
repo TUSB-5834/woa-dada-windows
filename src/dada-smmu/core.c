@@ -17,7 +17,8 @@ int DadaSmmuMapStreams(
     uint32_t aperture_bytes,
     uint32_t *writes_performed_out
 ) {
-    static const uint32_t reserved_sids[3] = { 0x0060u, 0x00B6u, 0x00A3u }; /* UFS, Touch GPI, Touch QUP */
+    /* Reserved SIDs: UFS (0x60), Touch GPI (0xB6), Touch QUP (0xA3), Display MDP (0x800). */
+    static const uint32_t reserved_sids[4] = { 0x0060u, 0x00B6u, 0x00A3u, 0x0800u };
     uint32_t clean_ids[DADA_SMMU_MAX_REQ_STREAMS] = { 0 };
     uint32_t clean_masks[DADA_SMMU_MAX_REQ_STREAMS] = { 0 };
     uint32_t wanted[DADA_SMMU_MAX_REQ_STREAMS] = { 0 };
@@ -55,8 +56,8 @@ int DadaSmmuMapStreams(
         clean_ids[k] = ids[k] & ~masks[k];
         wanted[k] = 0x80000000u | (clean_masks[k] << 16) | clean_ids[k];
 
-        /* Never allow clients to alias UFS or Touch reserved SIDs. */
-        for (uint32_t r = 0u; r < 3u; r++) {
+        /* Never allow clients to alias UFS, Touch, or Display reserved SIDs. */
+        for (uint32_t r = 0u; r < 4u; r++) {
             if (StreamsOverlap(clean_ids[k], clean_masks[k], reserved_sids[r], 0u)) {
                 return (int)(reply->route_reason = DSB_CONFLICT);
             }

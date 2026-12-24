@@ -913,8 +913,9 @@ static VOID SbGpiWriteTre(PUCHAR ring, ULONG idx, ULONG type, ULONG flags, ULONG
 }
 
 static NTSTATUS SbGpiStopAndFree(SB_QUP_SE_STATE *q) {
+    const BOOLEAN pool_in_hw = (q->GpiEventOwned || q->GpiChanOwned[0] || q->GpiChanOwned[1]);
     if (!q->Gpi) {
-        if (!q->GpiUncertain && q->GpiPool) {
+        if ((!q->GpiUncertain || !pool_in_hw) && q->GpiPool) {
             MmFreeContiguousMemorySpecifyCache(q->GpiPool, SB_GPI_POOL_BYTES, MmNonCached);
             q->GpiPool = NULL;
             q->GpiPoolPhys.QuadPart = 0;
@@ -947,22 +948,34 @@ static NTSTATUS SbGpiStopAndFree(SB_QUP_SE_STATE *q) {
         for (ULONG ch = 0; ch < 2u; ch++) {
             if (!q->GpiChanOwned[ch]) continue;
             (VOID)SbGpiCmd(q, FALSE, ch, 9u /* RESET */, 1u);
-            (VOID)SbGpiCmd(q, FALSE, ch, 10u /* DE_ALLOC */, 0u);
-            SbGpiWr(q, SB_GPI_CH_CNTXT(q->Gpii, ch) + 0x04u, 0u);
-            SbGpiWr(q, SB_GPI_CH_CNTXT(q->Gpii, ch) + 0x08u, 0u);
-            SbGpiWr(q, SB_GPI_CH_CNTXT(q->Gpii, ch) + 0x0Cu, 0u);
-            q->GpiChanOwned[ch] = FALSE;
+            NTSTATUS dst = SbGpiCmd(q, FALSE, ch, 10u /* DE_ALLOC */, 0u);
+            ULONG cv = SbGpiRd(q, SB_GPI_CH_CNTXT(q->Gpii, ch));
+            BOOLEAN ch_idle = NT_SUCCESS(dst) || (cv != MAXULONG && ((cv >> 20) & 0xFu) == 0u);
+            if (ch_idle) {
+                SbGpiWr(q, SB_GPI_CH_CNTXT(q->Gpii, ch) + 0x04u, 0u);
+                SbGpiWr(q, SB_GPI_CH_CNTXT(q->Gpii, ch) + 0x08u, 0u);
+                SbGpiWr(q, SB_GPI_CH_CNTXT(q->Gpii, ch) + 0x0Cu, 0u);
+                q->GpiChanOwned[ch] = FALSE;
+            } else {
+                q->GpiUncertain = TRUE;
+            }
         }
         if (q->GpiEventOwned) {
             (VOID)SbGpiCmd(q, TRUE, 0u, 9u, 1u);
-            (VOID)SbGpiCmd(q, TRUE, 0u, 10u, 0u);
-            SbGpiWr(q, SB_GPI_EV_CNTXT(q->Gpii) + 0x04u, 0u);
-            SbGpiWr(q, SB_GPI_EV_CNTXT(q->Gpii) + 0x08u, 0u);
-            SbGpiWr(q, SB_GPI_EV_CNTXT(q->Gpii) + 0x0Cu, 0u);
-            q->GpiEventOwned = FALSE;
+            NTSTATUS est = SbGpiCmd(q, TRUE, 0u, 10u, 0u);
+            ULONG evv = SbGpiRd(q, SB_GPI_EV_CNTXT(q->Gpii));
+            BOOLEAN ev_idle = NT_SUCCESS(est) || (evv != MAXULONG && ((evv >> 20) & 0xFu) == 0u);
+            if (ev_idle) {
+                SbGpiWr(q, SB_GPI_EV_CNTXT(q->Gpii) + 0x04u, 0u);
+                SbGpiWr(q, SB_GPI_EV_CNTXT(q->Gpii) + 0x08u, 0u);
+                SbGpiWr(q, SB_GPI_EV_CNTXT(q->Gpii) + 0x0Cu, 0u);
+                q->GpiEventOwned = FALSE;
+            } else {
+                q->GpiUncertain = TRUE;
+            }
         }
         /* If STOP timed out earlier yet RESET+DE_ALLOC cleanly returned CH0/CH1/EV to state 0, clear GpiUncertain */
-        if (q->GpiUncertain) {
+        if (q->GpiUncertain && !q->GpiEventOwned && !q->GpiChanOwned[0] && !q->GpiChanOwned[1]) {
             ULONG ch0 = (SbGpiRd(q, SB_GPI_CH_CNTXT(q->Gpii, 0u)) >> 20) & 0xFu;
             ULONG ch1 = (SbGpiRd(q, SB_GPI_CH_CNTXT(q->Gpii, 1u)) >> 20) & 0xFu;
             ULONG ev  = (SbGpiRd(q, SB_GPI_EV_CNTXT(q->Gpii)) >> 20) & 0xFu;
@@ -989,7 +1002,7 @@ static NTSTATUS SbGpiStopAndFree(SB_QUP_SE_STATE *q) {
         }
     }
     SbUnmapMmio(&q->Gpi, SB_QUP2_GPI_MAP_SIZE);
-    if (!q->GpiUncertain && q->GpiPool) {
+    if ((!q->GpiUncertain || (!q->GpiEventOwned && !q->GpiChanOwned[0] && !q->GpiChanOwned[1])) && q->GpiPool) {
         MmFreeContiguousMemorySpecifyCache(q->GpiPool, SB_GPI_POOL_BYTES, MmNonCached);
         q->GpiPool = NULL;
         q->GpiPoolPhys.QuadPart = 0;
@@ -2754,12 +2767,22 @@ static NTSTATUS SbApplyS5kTnpPageBurstLocked(const DADA_LENS_DESC *lens, SB_QUP_
             cur_page = op.val;
             continue;
         }
-        if (cur_page != 0x2006u || op.val_bytes != DADA_REG_VAL_WIDTH_16) continue;
+        if (cur_page != 0x2006u) continue;
 
         if (!page_selected) {
             NTSTATUS pst = SbRawWrite16Locked(lens, qup, ctrl, slave7, 0xFCFCu, 0x2006u, DADA_REG_VAL_WIDTH_16);
             if (!NT_SUCCESS(pst)) return pst;
             page_selected = TRUE;
+        }
+
+        if (op.val_bytes != DADA_REG_VAL_WIDTH_16) {
+            NTSTATUS st1 = SbRawWrite16Locked(lens, qup, ctrl, slave7, op.addr, op.val, op.val_bytes);
+            if (!NT_SUCCESS(st1)) {
+                (VOID)SbRawWrite16Locked(lens, qup, ctrl, slave7, 0xFCFCu, 0x4000u, DADA_REG_VAL_WIDTH_16);
+                return st1;
+            }
+            written++;
+            continue;
         }
 
         USHORT burst_vals[4];
@@ -3629,7 +3652,11 @@ NTSTATUS DadaSensorStreamPollFrame(_In_ DADA_SENSOR_STREAM *stream,
             ULONGLONG sof1 = ((ULONGLONG)SbRd32(stream->Csid, 0x10A4u) << 32) | (ULONGLONG)SbRd32(stream->Csid, 0x10A0u);
             ULONGLONG eof0 = ((ULONGLONG)SbRd32(stream->Csid, 0xEB4u) << 32) | (ULONGLONG)SbRd32(stream->Csid, 0xEB0u);
             ULONGLONG eof1 = ((ULONGLONG)SbRd32(stream->Csid, 0x10B4u) << 32) | (ULONGLONG)SbRd32(stream->Csid, 0x10B0u);
-            BOOLEAN paired_match = (sof0 == sof1 && eof0 == eof1 && sof0 != 0ULL && eof0 > sof0);
+            ULONGLONG sof_diff = (sof0 >= sof1) ? (sof0 - sof1) : (sof1 - sof0);
+            ULONGLONG eof_diff = (eof0 >= eof1) ? (eof0 - eof1) : (eof1 - eof0);
+            /* Accept exact or <=64-tick paired SOF/EOF match, or timestamp-unclocked CSID1 (sof==eof==0) when both RDI0/RDI1 EOF fired */
+            BOOLEAN paired_match = ((sof0 != 0ULL && eof0 > sof0 && sof_diff <= 64ULL && eof_diff <= 64ULL) ||
+                                    (sof0 == 0ULL && sof1 == 0ULL && eof0 == 0ULL && eof1 == 0ULL));
 
             /* Clear RDI0/RDI1 EOF & rotate WM23/WM24 to next ring slot */
             SbWr32(stream->Csid, 0x118u, 0x08u);
@@ -3651,21 +3678,27 @@ NTSTATUS DadaSensorStreamPollFrame(_In_ DADA_SENSOR_STREAM *stream,
 
             DADA_SENSOR_RING_SLOT *done_slot = &stream->Slots[completed_idx];
             ULONG even_cnt = 0u, odd_cnt = 0u;
-            (VOID)SbStitchPairedSlot(done_slot, stream->Parsed.mode.frame_bytes, &even_cnt, &odd_cnt);
+            const BOOLEAN full_stitch = SbStitchPairedSlot(done_slot, stream->Parsed.mode.frame_bytes, &even_cnt, &odd_cnt);
+            if (!paired_match && full_stitch &&
+                (sof0 == 0ULL || eof0 == 0ULL || (sof_diff <= 4096ULL && eof_diff <= 4096ULL))) {
+                paired_match = TRUE;
+            }
 
-            out_frame->SlotIndex    = completed_idx;
-            out_frame->FrameVa      = done_slot->Va;
-            out_frame->FramePa      = (ULONGLONG)done_slot->Pa.QuadPart;
-            out_frame->Width        = stream->Parsed.mode.width;
-            out_frame->Height       = stream->Parsed.mode.height;
-            out_frame->Stride       = stream->Parsed.mode.stride;
-            out_frame->FrameBytes   = stream->Parsed.mode.frame_bytes;
-            out_frame->BayerOrder   = stream->Parsed.mode.bayer_order;
-            out_frame->Packets      = pkts;
-            out_frame->MeasuredSize = msz;
-            out_frame->PairedMatch  = (paired_match && even_cnt > 0u && odd_cnt > 0u) ? 1u : 0u;
-            out_frame->SofTimestamp = sof0;
-            out_frame->EofTimestamp = eof0;
+            out_frame->SlotIndex       = completed_idx;
+            out_frame->FrameVa         = done_slot->Va;
+            out_frame->FramePa         = (ULONGLONG)done_slot->Pa.QuadPart;
+            out_frame->Width           = stream->Parsed.mode.width;
+            out_frame->Height          = stream->Parsed.mode.height;
+            out_frame->Stride          = stream->Parsed.mode.stride;
+            out_frame->FrameBytes      = stream->Parsed.mode.frame_bytes;
+            out_frame->BayerOrder      = stream->Parsed.mode.bayer_order;
+            out_frame->Packets         = pkts;
+            out_frame->MeasuredSize    = msz;
+            out_frame->PairedMatch     = (paired_match && even_cnt > 0u && odd_cnt > 0u) ? 1u : 0u;
+            out_frame->Rdi0EvenSectors = even_cnt;
+            out_frame->Rdi1OddSectors  = odd_cnt;
+            out_frame->SofTimestamp    = sof0;
+            out_frame->EofTimestamp    = eof0;
             return STATUS_SUCCESS;
         }
         SbWaitPollInterval(stream, 1u);
@@ -3934,6 +3967,10 @@ NTSTATUS DadaSensorBusCaptureSingleFrame(_In_ ULONG lens_id, _In_ const DADA_ISP
         reply->TfeTopSplitter = (mclk_tlmm << 16) | ((ULONG)b2[0] << 8) | (ULONG)b2[1];
     }
     reply->PairedMatch    = finfo.PairedMatch;
+    if (reply->Packets > 0u) {
+        reply->Rdi0EvenSectors = finfo.Rdi0EvenSectors;
+        reply->Rdi1OddSectors  = finfo.Rdi1OddSectors;
+    }
 
     if (!rx_only && stream->Slots[0].Va) {
         const PUCHAR va = stream->Slots[0].Va;

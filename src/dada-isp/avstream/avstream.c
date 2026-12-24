@@ -3,10 +3,10 @@
  * Windows 11 ARM64 AVStream camera minidriver for Xiaomi 15 (dada, SM8750-AB).
  *
  * Exposes 4 distinct KS filter factories on ROOT\DADACAM_AVSTREAM:
- *   0. DadaCamWide   (OVX9100, Back panel,  90 deg)
- *   1. DadaCamTele3x (S5KJN5,  Back panel,  90 deg)
- *   2. DadaCamUltra  (S5KJN1,  Back panel,  90 deg)
- *   3. DadaCamFront  (OV32B40, Front panel, 270 deg)
+ *   0. DadaCamWide   (OVX9100, Back panel,  Rotation=0 / FSSensorOrientation=0 / AcpiPldRotation0; physical sensor mount 90 deg)
+ *   1. DadaCamTele3x (S5KJN5,  Back panel,  Rotation=0 / FSSensorOrientation=0 / AcpiPldRotation0; physical sensor mount 90 deg)
+ *   2. DadaCamUltra  (S5KJN1,  Back panel,  Rotation=0 / FSSensorOrientation=0 / AcpiPldRotation0; physical sensor mount 90 deg)
+ *   3. DadaCamFront  (OV32B40, Front panel, Rotation=0 / FSSensorOrientation=0 / AcpiPldRotation0; physical sensor mount 270 deg)
  *
  * Streams NV12 up to 4K@60fps and 50MP/32MP still via \Device\DadaIsp (0x96C..0x96E)
  * and maps CameraControl / VideoProcAmp / VideoControl / ExtendedCameraControl to 0x96A / 0x96B / 0x96F.
@@ -37,6 +37,12 @@ static const GUID DadaCategories[]  = {
     DADA_GUID_INIT(STATIC_KSCATEGORY_CAPTURE),
     DADA_GUID_INIT(STATIC_KSCATEGORY_VIDEO),
     DADA_GUID_INIT(STATIC_KSCATEGORY_VIDEO_CAMERA),
+};
+static const GUID DadaCategoriesDiag[] = {
+    DADA_GUID_INIT(STATIC_KSCATEGORY_CAPTURE),
+    DADA_GUID_INIT(STATIC_KSCATEGORY_VIDEO),
+    DADA_GUID_INIT(STATIC_KSCATEGORY_VIDEO_CAMERA),
+    DADA_GUID_INIT(STATIC_KSCATEGORY_SENSOR_CAMERA),
 };
 
 static const GUID DadaCamRefWide    = DADA_GUID_INIT(STATIC_DADA_CAM_REF_WIDE);
@@ -70,28 +76,28 @@ static const DADA_CAM_LENS_META gLensMeta[DADA_CAM_LENS_COUNT] = {
         &DadaCamRefWide,
         L"8A4F1C01-7D2B-4E9A-B101-444144414301",
         L"Xiaomi 15 Wide Camera (OVX9100)",
-        FALSE, TRUE, TRUE, 90u, 4095u, 512u
+        FALSE, TRUE, TRUE, 4095u, 512u
     },
     {
         DADA_CAM_LENS_TELE3X,
         &DadaCamRefTele3x,
         L"8A4F1C02-7D2B-4E9A-B101-444144414302",
         L"Xiaomi 15 Tele 3x Camera (S5KJN5)",
-        FALSE, TRUE, TRUE, 90u, 1023u, 256u
+        FALSE, TRUE, TRUE, 1023u, 256u
     },
     {
         DADA_CAM_LENS_ULTRA,
         &DadaCamRefUltra,
         L"8A4F1C03-7D2B-4E9A-B101-444144414303",
         L"Xiaomi 15 Ultrawide Camera (S5KJN1)",
-        FALSE, FALSE, TRUE, 90u, 0u, 0u
+        FALSE, FALSE, TRUE, 0u, 0u
     },
     {
         DADA_CAM_LENS_FRONT,
         &DadaCamRefFront,
         L"8A4F1C04-7D2B-4E9A-B101-444144414304",
         L"Xiaomi 15 Front Camera (OV32B40)",
-        TRUE, FALSE, FALSE, 270u, 0u, 0u
+        TRUE, FALSE, FALSE, 0u, 0u
     },
 };
 
@@ -201,12 +207,12 @@ static NTSTATUS BackendIoctlSync(_In_ HANDLE handle,
 static VOID ClosePinStream(_Inout_ DADA_AVSTREAM_PIN *pin_ctx, _In_ BOOLEAN permanent_stop);
 static VOID ForceFlashOff(_Inout_ DADA_AVSTREAM_DEVICE *dev);
 
-static VOID CloseAllDevicePinStreams(_Inout_ DADA_AVSTREAM_DEVICE *dev) {
+static VOID CloseAllDevicePinStreams(_Inout_ DADA_AVSTREAM_DEVICE *dev, _In_ BOOLEAN permanent_stop) {
     if (!dev) return;
     KeWaitForSingleObject(&dev->PinListMutex, Executive, KernelMode, FALSE, NULL);
     for (PLIST_ENTRY cur = dev->ActivePins.Flink; cur != &dev->ActivePins; cur = cur->Flink) {
         DADA_AVSTREAM_PIN *pin_ctx = CONTAINING_RECORD(cur, DADA_AVSTREAM_PIN, ListEntry);
-        ClosePinStream(pin_ctx, TRUE);
+        ClosePinStream(pin_ctx, permanent_stop);
     }
     KeReleaseMutex(&dev->PinListMutex, FALSE);
 }
@@ -221,7 +227,7 @@ static NTSTATUS BackendTargetChangeNotify(_In_ PVOID NotificationStructure, _In_
         if (IsEqualGUID(&hdr->Event, &DadaTargetQueryRemove)) {
             ForceFlashOff(dev);
         }
-        CloseAllDevicePinStreams(dev);
+        CloseAllDevicePinStreams(dev, TRUE);
 
         HANDLE h = NULL;
         KeWaitForSingleObject(&dev->CtrlMutex, Executive, KernelMode, FALSE, NULL);
@@ -861,6 +867,52 @@ static NTSTATUS PropVideoControlSet(_In_ PIRP irp, _In_ PKSPROPERTY req, _In_ PV
 
 /* ---- ExtendedCameraControl (KSPROPERTYSETID_ExtendedCameraControl) ---- */
 
+typedef struct _DADA_EXT_VIDEOPROC {
+    KSCAMERA_EXTENDEDPROP_HEADER          Header;
+    KSCAMERA_EXTENDEDPROP_VIDEOPROCSETTING Setting;
+} DADA_EXT_VIDEOPROC;
+
+/* Diagnostic front sensor only. Use the WDK FACEAUTH_MODE payload even
+ * though the setting is carried in Flags. Preserve the caller's scope. */
+static NTSTATUS FaceAuthProperty(DADA_AVSTREAM_FILTER *flt, PIRP irp, PVOID data,
+                                 ULONG length, BOOLEAN set) {
+    if (!flt->DevCtx || !flt->DevCtx->DiagnosticSensorCameraEnabled ||
+        flt->LensId != DADA_CAM_LENS_FRONT)
+        return STATUS_NOT_SUPPORTED;
+    const ULONG need = sizeof(DADA_EXT_VIDEOPROC);
+    if (!data || length < need) {
+        if (set) return STATUS_BUFFER_TOO_SMALL;
+        irp->IoStatus.Information = need;
+        return STATUS_BUFFER_OVERFLOW;
+    }
+    PKSCAMERA_EXTENDEDPROP_HEADER hdr = (PKSCAMERA_EXTENDEDPROP_HEADER)data;
+    const ULONG pin = hdr->PinId;
+    if (pin != 0u && pin != KSCAMERA_EXTENDEDPROP_FILTERSCOPE) {
+        hdr->Result = (ULONG)STATUS_INVALID_PARAMETER;
+        return STATUS_INVALID_PARAMETER;
+    }
+    const ULONGLONG disabled = KSCAMERA_EXTENDEDPROP_FACEAUTH_MODE_DISABLED;
+    const ULONGLONG background = KSCAMERA_EXTENDEDPROP_FACEAUTH_MODE_BACKGROUND_SUBTRACTION;
+    if (set) {
+        if (hdr->Version != 1u || hdr->Size != need ||
+            (hdr->Flags != disabled && hdr->Flags != background)) {
+            hdr->Result = (ULONG)STATUS_INVALID_PARAMETER;
+            return STATUS_INVALID_PARAMETER;
+        }
+        flt->FaceAuthMode = hdr->Flags;
+    } else {
+        RtlZeroMemory(data, need);
+        hdr->Version = 1u;
+        hdr->PinId = pin;
+        hdr->Size = need;
+        hdr->Capability = disabled | background;
+        hdr->Flags = flt->FaceAuthMode ? flt->FaceAuthMode : disabled;
+        irp->IoStatus.Information = need;
+    }
+    hdr->Result = 0u;
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS PropExtSupport(_In_ PIRP irp, _In_ PKSPROPERTY req, _In_ PVOID data) {
     UNREFERENCED_PARAMETER(data);
     if (req->Id == KSPROPERTY_CAMERACONTROL_EXTENDED_FACEAUTH_MODE) {
@@ -886,11 +938,8 @@ static NTSTATUS PropExtGet(_In_ PIRP irp, _In_ PKSPROPERTY req, _In_ PVOID data)
     const DADA_CAM_LENS_META *meta = GetLensMeta(flt->LensId);
     PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(irp);
     ULONG out_len = sp->Parameters.DeviceIoControl.OutputBufferLength;
-
-    typedef struct _DADA_EXT_VIDEOPROC {
-        KSCAMERA_EXTENDEDPROP_HEADER          Header;
-        KSCAMERA_EXTENDEDPROP_VIDEOPROCSETTING Setting;
-    } DADA_EXT_VIDEOPROC;
+    if (req->Id == KSPROPERTY_CAMERACONTROL_EXTENDED_FACEAUTH_MODE)
+        return FaceAuthProperty(flt, irp, data, out_len, FALSE);
 
     typedef struct _DADA_EXT_VALUE {
         KSCAMERA_EXTENDEDPROP_HEADER Header;
@@ -1101,29 +1150,6 @@ static NTSTATUS PropExtGet(_In_ PIRP irp, _In_ PKSPROPERTY req, _In_ PVOID data)
         return STATUS_SUCCESS;
     }
 
-    case KSPROPERTY_CAMERACONTROL_EXTENDED_FACEAUTH_MODE: {
-        if (!flt->DevCtx || !flt->DevCtx->DiagnosticSensorCameraEnabled ||
-            flt->LensId != DADA_CAM_LENS_FRONT) {
-            return STATUS_NOT_SUPPORTED;
-        }
-        ULONG need = sizeof(KSCAMERA_EXTENDEDPROP_HEADER);
-        if (out_len < need || !data) {
-            irp->IoStatus.Information = need;
-            return STATUS_BUFFER_OVERFLOW;
-        }
-        PKSCAMERA_EXTENDEDPROP_HEADER hdr = (PKSCAMERA_EXTENDEDPROP_HEADER)data;
-        RtlZeroMemory(hdr, sizeof(*hdr));
-        hdr->Version = 1u;
-        hdr->PinId = KSCAMERA_EXTENDEDPROP_FILTERSCOPE;
-        hdr->Size = need;
-        hdr->Result = 0u;
-        hdr->Capability = KSCAMERA_EXTENDEDPROP_FACEAUTH_MODE_DISABLED |
-                          KSCAMERA_EXTENDEDPROP_FACEAUTH_MODE_BACKGROUND_SUBTRACTION;
-        hdr->Flags = flt->FaceAuthMode ? flt->FaceAuthMode : KSCAMERA_EXTENDEDPROP_FACEAUTH_MODE_DISABLED;
-        irp->IoStatus.Information = need;
-        return STATUS_SUCCESS;
-    }
-
     default:
         return STATUS_NOT_SUPPORTED;
     }
@@ -1136,6 +1162,8 @@ static NTSTATUS PropExtSet(_In_ PIRP irp, _In_ PKSPROPERTY req, _In_ PVOID data)
     const DADA_CAM_LENS_META *meta = GetLensMeta(flt->LensId);
     PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(irp);
     ULONG out_len = sp->Parameters.DeviceIoControl.OutputBufferLength;
+    if (req->Id == KSPROPERTY_CAMERACONTROL_EXTENDED_FACEAUTH_MODE)
+        return FaceAuthProperty(flt, irp, data, out_len, TRUE);
     if (out_len < sizeof(KSCAMERA_EXTENDEDPROP_HEADER)) return STATUS_BUFFER_TOO_SMALL;
 
     PKSCAMERA_EXTENDEDPROP_HEADER hdr = (PKSCAMERA_EXTENDEDPROP_HEADER)data;
@@ -1259,24 +1287,6 @@ static NTSTATUS PropExtSet(_In_ PIRP irp, _In_ PKSPROPERTY req, _In_ PVOID data)
         }
         flt->PhotoModeFlags = KSCAMERA_EXTENDEDPROP_PHOTOMODE_NORMAL;
         flt->PhotoHistoryFrames = 0u;
-        hdr->Result = 0u;
-        return STATUS_SUCCESS;
-    }
-
-    case KSPROPERTY_CAMERACONTROL_EXTENDED_FACEAUTH_MODE: {
-        if (!flt->DevCtx || !flt->DevCtx->DiagnosticSensorCameraEnabled ||
-            flt->LensId != DADA_CAM_LENS_FRONT) {
-            return STATUS_NOT_SUPPORTED;
-        }
-        const ULONGLONG allowed = KSCAMERA_EXTENDEDPROP_FACEAUTH_MODE_DISABLED |
-                                  KSCAMERA_EXTENDEDPROP_FACEAUTH_MODE_BACKGROUND_SUBTRACTION;
-        if (hdr->Flags == 0ULL || (hdr->Flags & ~allowed) != 0ULL ||
-            ((hdr->Flags & KSCAMERA_EXTENDEDPROP_FACEAUTH_MODE_DISABLED) &&
-             hdr->Flags != KSCAMERA_EXTENDEDPROP_FACEAUTH_MODE_DISABLED)) {
-            hdr->Result = (ULONG)STATUS_INVALID_PARAMETER;
-            return STATUS_INVALID_PARAMETER;
-        }
-        flt->FaceAuthMode = hdr->Flags;
         hdr->Result = 0u;
         return STATUS_SUCCESS;
     }
@@ -1425,7 +1435,7 @@ DEFINE_KSPROPERTY_TABLE(ExtendedCameraItemsDiag) {
                      PropExtGet, sizeof(KSCAMERA_EXTENDEDPROP_HEADER),
                      NULL, PropExtSupport),
     DADA_KSPROP_ITEM(KSPROPERTY_CAMERACONTROL_EXTENDED_FACEAUTH_MODE,
-                     PropExtGet, sizeof(KSCAMERA_EXTENDEDPROP_HEADER),
+                     PropExtGet, sizeof(DADA_EXT_VIDEOPROC),
                      PropExtSet, PropExtSupport),
 };
 
@@ -3018,6 +3028,8 @@ static VOID StampCategoryInterfaces(_In_ PKSDEVICE device, _In_ const GUID *cate
             pld.Panel = meta->IsFront ? AcpiPldPanelFront : AcpiPldPanelBack;
             pld.VerticalPosition = AcpiPldVPosCenter;
             pld.HorizontalPosition = AcpiPldHPosCenter;
+            /* Keep AcpiPldRotation0 matching Rotation=0 / FSSensorOrientation=0 in dada_cam_avstream.inf
+             * for upright landscape readout (physical sensor mount is 90 deg Back / 270 deg Front). */
             pld.Rotation = AcpiPldRotation0;
 
             (VOID)IoSetDeviceInterfacePropertyData(&link_us,
@@ -3072,7 +3084,7 @@ static BOOLEAN ReadRegistryDwordEqualsOne(_In_ HANDLE key_handle, _In_ PCWSTR va
     return (val == 1u) ? TRUE : FALSE;
 }
 
-static BOOLEAN ReadDiagnosticSensorCameraOptIn(_In_ PKSDEVICE device) {
+static BOOLEAN ReadDiagnosticSensorCameraOptIn(VOID) {
     static const WCHAR kSvcParams[] =
         L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\dada_cam_avstream\\Parameters";
     static const WCHAR kValName[] = L"EnableDiagnosticSensorCamera";
@@ -3086,21 +3098,10 @@ static BOOLEAN ReadDiagnosticSensorCameraOptIn(_In_ PKSDEVICE device) {
     if (NT_SUCCESS(ZwOpenKey(&key, KEY_READ, &oa))) {
         BOOLEAN enabled = ReadRegistryDwordEqualsOne(key, kValName);
         ZwClose(key);
-        if (enabled) return TRUE;
+        return enabled;
     }
-
-    if (device && device->PhysicalDeviceObject) {
-        HANDLE dev_key = NULL;
-        if (NT_SUCCESS(IoOpenDeviceRegistryKey(device->PhysicalDeviceObject,
-                                               PLUGPLAY_REGKEY_DEVICE,
-                                               KEY_READ,
-                                               &dev_key))) {
-            BOOLEAN enabled = ReadRegistryDwordEqualsOne(dev_key, kValName);
-            ZwClose(dev_key);
-            if (enabled) return TRUE;
-        }
-    }
-
+    /* The INF and diagnostic tool both use Services/.../Parameters.
+     * A stale device instance value must never override a service opt-out. */
     return FALSE;
 }
 
@@ -3137,11 +3138,20 @@ static VOID SyncDiagnosticSensorCameraInterface(_In_ PKSDEVICE device, _Inout_ D
             HANDLE iface_key = NULL;
             if (NT_SUCCESS(IoOpenDeviceInterfaceRegistryKey(&dev->SensorCamSymLink, KEY_WRITE, &iface_key))) {
                 const DADA_CAM_LENS_META *front_meta = GetLensMeta(DADA_CAM_LENS_FRONT);
+                static const UCHAR kFrontPld[20] = {
+                    0x82u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+                    0x61u, 0x01u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+                    0x00u, 0x00u, 0x00u, 0x00u
+                };
+                UNICODE_STRING pld_us;
+                RtlInitUnicodeString(&pld_us, L"PhysicalDeviceLocation");
                 WriteInterfaceRegString(iface_key, L"CLSID", L"{17CCA71B-ECD7-11D0-B908-00A0C9223196}");
                 WriteInterfaceRegString(iface_key, L"FriendlyName", front_meta->FriendlyName);
                 WriteInterfaceRegString(iface_key, L"Panel", L"Front");
                 WriteInterfaceRegDword(iface_key, L"Rotation", 0u);
                 WriteInterfaceRegDword(iface_key, L"FSSensorOrientation", 0u);
+                WriteInterfaceRegDword(iface_key, L"SensorCameraMode", 1u);
+                (VOID)ZwSetValueKey(iface_key, &pld_us, 0, REG_BINARY, (PVOID)kFrontPld, sizeof(kFrontPld));
                 ZwClose(iface_key);
             }
         }
@@ -3186,7 +3196,7 @@ static NTSTATUS DeviceAdd(_In_ PKSDEVICE device) {
     KeInitializeMutex(&dev->StreamTransitionMutex, 0);
     KeInitializeMutex(&dev->PinListMutex, 0);
     KeInitializeMutex(&dev->CtrlMutex, 0);
-    dev->DiagnosticSensorCameraEnabled = ReadDiagnosticSensorCameraOptIn(device);
+    dev->DiagnosticSensorCameraEnabled = ReadDiagnosticSensorCameraOptIn();
 
     NTSTATUS status = KsAddItemToObjectBag(device->Bag, dev, NULL);
     if (!NT_SUCCESS(status)) {
@@ -3220,6 +3230,27 @@ static NTSTATUS DeviceStart(_In_ PKSDEVICE device,
     UNREFERENCED_PARAMETER(raw);
     DADA_AVSTREAM_DEVICE *dev = (DADA_AVSTREAM_DEVICE *)device->Context;
     if (dev) {
+        const BOOLEAN want_diag = ReadDiagnosticSensorCameraOptIn();
+        if (want_diag != dev->DiagnosticSensorCameraEnabled || dev->FrontFilterFactory == NULL) {
+            if (dev->FrontFilterFactory != NULL) {
+                (VOID)KsFilterFactorySetDeviceClassesState(dev->FrontFilterFactory, FALSE);
+                (VOID)KsDeleteFilterFactory(dev->FrontFilterFactory);
+                dev->FrontFilterFactory = NULL;
+            }
+            dev->DiagnosticSensorCameraEnabled = want_diag;
+            const KSFILTER_DESCRIPTOR *front_desc = want_diag ? &FilterFrontDiag : &FilterFront;
+            NTSTATUS f_st = KsCreateFilterFactory(device->FunctionalDeviceObject,
+                                                  front_desc,
+                                                  NULL,
+                                                  NULL,
+                                                  0,
+                                                  NULL,
+                                                  NULL,
+                                                  &dev->FrontFilterFactory);
+            if (!NT_SUCCESS(f_st)) {
+                return f_st;
+            }
+        }
         InterlockedExchange(&dev->Online, 1);
         if (dev->FrontFilterFactory != NULL) {
             (VOID)KsFilterFactorySetDeviceClassesState(dev->FrontFilterFactory, TRUE);
@@ -3252,7 +3283,7 @@ static VOID DeviceTeardown(_In_ PKSDEVICE device) {
         RtlFreeUnicodeString(&dev->SensorCamSymLink);
         RtlZeroMemory(&dev->SensorCamSymLink, sizeof(dev->SensorCamSymLink));
     }
-    CloseAllDevicePinStreams(dev);
+    CloseAllDevicePinStreams(dev, TRUE);
     if (InterlockedExchange(&dev->HighResTimerRefs, 0) > 0) {
         (VOID)ExSetTimerResolution(0u, FALSE);
     }
@@ -3278,7 +3309,7 @@ static VOID DeviceSetPower(_In_ PKSDEVICE device,
         InterlockedExchange(&dev->Online, 1);
     } else {
         InterlockedExchange(&dev->Online, 0);
-        CloseAllDevicePinStreams(dev);
+        CloseAllDevicePinStreams(dev, FALSE);
         ForceFlashOff(dev);
     }
 }
@@ -3432,7 +3463,7 @@ static const KSFILTER_DISPATCH FilterDispatch = {
     NULL,
 };
 
-#define DEFINE_DADA_CAMERA_FILTER_EX(var_name, auto_table, ref_guid, pins) \
+#define DEFINE_DADA_CAMERA_FILTER_EX(var_name, auto_table, ref_guid, pins, cats) \
     static const KSFILTER_DESCRIPTOR var_name = { \
         &FilterDispatch, \
         &(auto_table), \
@@ -3442,8 +3473,8 @@ static const KSFILTER_DISPATCH FilterDispatch = {
         RTL_NUMBER_OF(pins), \
         sizeof((pins)[0]), \
         (pins), \
-        RTL_NUMBER_OF(DadaCategories), \
-        DadaCategories, \
+        RTL_NUMBER_OF(cats), \
+        (cats), \
         0, \
         sizeof(KSNODE_DESCRIPTOR), \
         NULL, \
@@ -3452,11 +3483,11 @@ static const KSFILTER_DISPATCH FilterDispatch = {
         NULL, \
     }
 
-DEFINE_DADA_CAMERA_FILTER_EX(FilterWide,      FilterAutomationTable,     DadaCamRefWide,   CameraPinsWide);
-DEFINE_DADA_CAMERA_FILTER_EX(FilterTele3x,    FilterAutomationTable,     DadaCamRefTele3x, CameraPinsTele3x);
-DEFINE_DADA_CAMERA_FILTER_EX(FilterUltra,     FilterAutomationTable,     DadaCamRefUltra,  CameraPinsUltra);
-DEFINE_DADA_CAMERA_FILTER_EX(FilterFront,     FilterAutomationTable,     DadaCamRefFront,  CameraPinsFront);
-DEFINE_DADA_CAMERA_FILTER_EX(FilterFrontDiag, FilterAutomationTableDiag, DadaCamRefFront,  CameraPinsFrontDiag);
+DEFINE_DADA_CAMERA_FILTER_EX(FilterWide,      FilterAutomationTable,     DadaCamRefWide,   CameraPinsWide,      DadaCategories);
+DEFINE_DADA_CAMERA_FILTER_EX(FilterTele3x,    FilterAutomationTable,     DadaCamRefTele3x, CameraPinsTele3x,    DadaCategories);
+DEFINE_DADA_CAMERA_FILTER_EX(FilterUltra,     FilterAutomationTable,     DadaCamRefUltra,  CameraPinsUltra,     DadaCategories);
+DEFINE_DADA_CAMERA_FILTER_EX(FilterFront,     FilterAutomationTable,     DadaCamRefFront,  CameraPinsFront,     DadaCategories);
+DEFINE_DADA_CAMERA_FILTER_EX(FilterFrontDiag, FilterAutomationTableDiag, DadaCamRefFront,  CameraPinsFrontDiag, DadaCategoriesDiag);
 
 /* Front filter factory is created dynamically in DeviceAdd based on EnableDiagnosticSensorCamera (default OFF) */
 static const KSFILTER_DESCRIPTOR *const CameraFilters[] = {

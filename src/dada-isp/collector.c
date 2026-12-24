@@ -7,7 +7,7 @@
  *   dada_isp_collector ping [0|1]
  *   dada_isp_collector shutdown [0|1|both]
  *   dada_isp_collector probe-sensor [wide|tele|ultra|front]
- *   dada_isp_collector ofe-frame [wide|tele|ultra|front] [disp] [cfgonly] [dryrun] [pa8] [w=N] [h=N] [timeout=N]
+ *   dada_isp_collector ofe-frame [wide|tele|ultra|front] [disp] [cfgonly] [dryrun] [stripe256] [nodemosaic] [noconv21] [noiq] [hostcdm] [pa8] [w=N] [h=N] [timeout=N]
  *   dada_isp_collector ipe-frame|isp-chain [wide|tele|ultra|front] [video] [cfgonly] [pa8] [opmode=rt] [mux0] [mux=N] [topo=N] [dsfmt=N] [refds[=0|1|0x40|0x70]] [inds[=0|1]] [inref[=0|1]] [w=N] [h=N] [timeout=N]
  *   dada_isp_collector stream-test [wide|tele|ultra|front] [ofe] [ipe] [isp|hw] [still] [flash] [l8] [ois] [w=N] [h=N] [fps=N] [slots=N] [frames=N] [dump=PATH]
  *   dada_isp_collector 3a [wide|tele|ultra|front] [set|af] [ae=N] [awb=N] [afmode=N] [exp=N] [gain=N] [rgain=N] [ggain=N] [bgain=N] [dac=N]
@@ -15,6 +15,10 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "abi.h"
+#include "hfi_proto.h"
+#include "../dada-smmu/abi.h"
+
+#define DADA_SMMU_DOS_NAME_WIN32 L"\\\\.\\DadaSmmu"
 
 typedef void *HANDLE;
 typedef int BOOL;
@@ -510,14 +514,24 @@ void mainCRTStartup(void) {
     } else if (WstrContains(cmd, "ofe-frame")) {
         DADA_ISP_OFE_FRAME_REQ req = {
             sizeof(req), DADA_ISP_ABI_VERSION,
-            2560u, 1920u, 0u, 1500u, 1u, 0u
+            2560u, 1920u, 0u, 1500u, 0u, 0u
         };
         if (WstrHasToken(cmd, "disp")) req.OutPort = 1u;
         if (WstrHasToken(cmd, "cfgonly")) req.Flags |= DADA_ISP_OFE_FLAG_CFG_ONLY;
-        if (WstrHasToken(cmd, "dryrun")) req.Flags |= DADA_ISP_OFE_FLAG_DRYRUN;
+        /* CFG_ONLY also stops older drivers before any frame is enqueued. */
+        if (WstrHasToken(cmd, "dryrun")) req.Flags |= DADA_ISP_OFE_FLAG_CFG_ONLY | DADA_ISP_OFE_FLAG_DRYRUN;
+        /* Preserve existing preflight flags on non-submitting commands only. */
+        if (req.Flags & DADA_ISP_OFE_FLAG_CFG_ONLY) req.Flags |= DADA_ISP_OFE_FLAG_SYNTHETIC;
         if (WstrHasToken(cmd, "pa8")) req.Flags |= DADA_ISP_OFE_FLAG_PA8_CROSS;
-        if (WstrHasToken(cmd, "nofe")) req.Flags |= 0x10u;
-        if (WstrHasToken(cmd, "nowe")) req.Flags |= 0x20u;
+        if (WstrHasToken(cmd, "stripe256")) req.Flags |= DADA_ISP_OFE_FLAG_STRIPE256;
+        if (WstrHasToken(cmd, "nofe")) req.Flags |= DADA_ISP_OFE_FLAG_DIAG_NOFE;
+        if (WstrHasToken(cmd, "nowe")) req.Flags |= DADA_ISP_OFE_FLAG_DIAG_NOWE;
+        if (WstrHasToken(cmd, "noncached")) req.Flags |= DADA_ISP_OFE_FLAG_DIAG_NONCACHED;
+        if (WstrHasToken(cmd, "rawpa")) req.Flags |= DADA_ISP_OFE_FLAG_DIAG_RAWPA;
+        if (WstrHasToken(cmd, "noiq")) req.Flags |= DADA_ISP_OFE_FLAG_DIAG_NOIQ;
+        if (WstrHasToken(cmd, "hostcdm")) req.Flags |= DADA_ISP_OFE_FLAG_HOST_CDM;
+        if (WstrHasToken(cmd, "nodemosaic")) req.Flags |= DADA_ISP_OFE_FLAG_DIAG_NO_DEMOSAIC;
+        if (WstrHasToken(cmd, "noconv21")) req.Flags |= DADA_ISP_OFE_FLAG_DIAG_NO_CONV21;
         req.Flags |= (ParseLensId(cmd) & 0xFu) << 24;
         {
             uint32_t v = 0u;
@@ -551,7 +565,10 @@ void mainCRTStartup(void) {
         }
         PutStr("\",\n  \"destroyAckType\": \""); PutHex(rep.DestroyAckType, 8);
         PutStr("\",\n  \"destroyErrType\": \""); PutHex(rep.DestroyErrType, 8);
-        PutStr("\",\n  \"rawLoadedOk\": "); PutU32(rep.RawLoadedOk);
+        PutStr("\",\n  \"hostValidated\": ");
+        PutU32((req.Flags & DADA_ISP_OFE_FLAG_DRYRUN) && rep.Step == 5u && rep.NtStatus == 0 &&
+               rep.FrameAckType == 0u && rep.DestroyAckType == DADA_HFI_MSG_OFE_ASYNC_CMD_ACK && !rep.DestroyErrType);
+        PutStr(",\n  \"rawLoadedOk\": "); PutU32(rep.RawLoadedOk);
         PutStr(",\n  \"nonZeroY\": "); PutU32(rep.NonZeroY);
         PutStr(",\n  \"nonZeroUV\": "); PutU32(rep.NonZeroUV);
         PutStr(",\n  \"nv12SavedOk\": "); PutU32(rep.Nv12SavedOk);
@@ -566,7 +583,7 @@ void mainCRTStartup(void) {
         DADA_ISP_IPE_FRAME_REQ req = {
             sizeof(req), DADA_ISP_ABI_VERSION,
             2560u, 1920u, 0u, 3000u,
-            is_chain | DADA_ISP_IPE_FLAG_SYNTHETIC, 0u
+            is_chain ? is_chain : DADA_ISP_IPE_FLAG_SYNTHETIC, 0u
         };
         if (WstrHasToken(cmd, "video")) req.OutPort = 1u;
         if (WstrHasToken(cmd, "pa8")) req.Flags |= DADA_ISP_IPE_FLAG_PA8_CROSS;
@@ -840,11 +857,13 @@ void mainCRTStartup(void) {
         uint64_t fps_x100 = (elapsed_100ns > 0ULL && ok_frames > 0u)
                                 ? (((uint64_t)ok_frames * 1000000000ULL) / elapsed_100ns)
                                 : 0ULL;
-        uint32_t ofe_exec    = ((last_rep.Reserved & 0x04u) != 0u) ? 1u : 0u;
-        uint32_t ipe_exec    = ((last_rep.Reserved & 0x08u) != 0u) ? 1u : 0u;
-        uint32_t is_fallback = ((last_rep.Reserved & 0x40u) != 0u) ? 1u : 0u;
-        uint32_t awb_applied = ((last_rep.Reserved & 0x80u) != 0u) ? 1u : 0u;
-        uint32_t hw_exec_cnt = (last_rep.Reserved >> 16) & 0xFFFFu;
+        uint32_t ofe_exec     = ((last_rep.Reserved & DADA_ISP_FRAME_HW_OFE_EXECUTED) != 0u) ? 1u : 0u;
+        uint32_t ipe_exec     = ((last_rep.Reserved & DADA_ISP_FRAME_HW_IPE_EXECUTED) != 0u) ? 1u : 0u;
+        uint32_t flash_synced = ((last_rep.Reserved & DADA_ISP_FRAME_HW_FLASH_SYNCED) != 0u) ? 1u : 0u;
+        uint32_t ois_active   = ((last_rep.Reserved & DADA_ISP_FRAME_HW_OIS_ACTIVE) != 0u) ? 1u : 0u;
+        uint32_t is_fallback  = ((last_rep.Reserved & DADA_ISP_FRAME_HW_BLOB_FALLBACK) != 0u) ? 1u : 0u;
+        uint32_t awb_applied  = ((last_rep.Reserved & DADA_ISP_FRAME_HW_AWB_APPLIED) != 0u) ? 1u : 0u;
+        uint32_t hw_exec_cnt  = (last_rep.Reserved >> DADA_ISP_FRAME_HW_COUNT_SHIFT) & 0xFFFFu;
         uint32_t ica_upscaled = (orep.OutputWidth > orep.NativeWidth || orep.OutputHeight > orep.NativeHeight) ? 1u : 0u;
         uint32_t strict_native_ok = (is_fallback == 0u && ok_frames > 0u && orep.NtStatus == 0 &&
                                      orep.NativeWidth >= orep.OutputWidth &&
@@ -860,6 +879,8 @@ void mainCRTStartup(void) {
         PutStr(",\n  \"oisMode\": "); PutU32(orep.OisMode);
         PutStr(",\n  \"ofeExecuted\": "); PutU32(ofe_exec);
         PutStr(",\n  \"ipeExecuted\": "); PutU32(ipe_exec);
+        PutStr(",\n  \"flashSynced\": "); PutU32(flash_synced);
+        PutStr(",\n  \"oisActive\": "); PutU32(ois_active);
         PutStr(",\n  \"hwFramesExecuted\": "); PutU32(hw_exec_cnt);
         PutStr(",\n  \"isFallback\": "); PutU32(is_fallback);
         PutStr(",\n  \"icaUpscaled\": "); PutU32(ica_upscaled);
@@ -1042,6 +1063,17 @@ void mainCRTStartup(void) {
             PutStr("{\"error\":\"ioctl_failed\",\"win32\":"); PutU32(GetLastError()); PutStr("}\n");
             FlushOut(); CloseHandle(h); ExitProcess(2u);
         }
+        DADA_SMMU_SNAPSHOT ssnap = {0};
+        uint32_t smmu_ok = 0u;
+        HANDLE sh = CreateFileW(DADA_SMMU_DOS_NAME_WIN32, GENERIC_READ, 3u, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (sh != INVALID_HANDLE_VALUE) {
+            uint32_t sret = 0u;
+            if (DeviceIoControl(sh, DADA_SMMU_SNAPSHOT_IOCTL, NULL, 0, &ssnap, sizeof(ssnap), &sret, NULL) &&
+                sret >= sizeof(ssnap)) {
+                smmu_ok = 1u;
+            }
+            CloseHandle(sh);
+        }
         PutStr("{\n  \"op\": \"snapshot\",\n");
         PutStr("  \"titanTopGdsc\": \""); PutHex(snap.TitanTopGdsc, 8); PutStr("\",\n");
         PutStr("  \"ipe0Gdsc\": \""); PutHex(snap.Ipe0Gdsc, 8); PutStr("\",\n");
@@ -1052,8 +1084,54 @@ void mainCRTStartup(void) {
         PutStr("  \"tfe0Version\": \""); PutHex(snap.Tfe0Version, 8); PutStr("\",\n");
         PutStr("  \"cci0Version\": \""); PutHex(snap.Cci0Version, 8); PutStr("\",\n");
         PutStr("  \"smmuId0\": \""); PutHex(snap.SmmuId0, 8); PutStr("\",\n");
+        PutStr("  \"smmuId1\": \""); PutHex(snap.SmmuId1, 8); PutStr("\",\n");
         PutStr("  \"smmuIcpRouteFound\": "); PutU32(snap.SmmuIcpRouteFound); PutStr(",\n");
         PutStr("  \"smmuIfeRouteFound\": "); PutU32(snap.SmmuIfeRouteFound); PutStr(",\n");
+        PutStr("  \"dadaSmmu\": {\n");
+        PutStr("    \"available\": "); PutU32(smmu_ok); PutStr(",\n");
+        PutStr("    \"ready\": "); PutU32(smmu_ok ? ssnap.ready : 0u); PutStr(",\n");
+        PutStr("    \"hardwareStatus\": \""); PutHex(smmu_ok ? (uint32_t)ssnap.hardware_status : 0u, 8); PutStr("\",\n");
+        PutStr("    \"lastError\": \""); PutHex(smmu_ok ? (uint32_t)ssnap.last_error : 0u, 8); PutStr("\",\n");
+        PutStr("    \"totalRequests\": "); PutU32(smmu_ok ? ssnap.total_requests : 0u); PutStr(",\n");
+        PutStr("    \"totalWrites\": "); PutU32(smmu_ok ? ssnap.total_writes : 0u); PutStr(",\n");
+        PutStr("    \"errorCount\": "); PutU32(smmu_ok ? ssnap.error_count : 0u); PutStr(",\n");
+        PutStr("    \"activeClients\": "); PutU32(smmu_ok ? ssnap.active_clients : 0u); PutStr(",\n");
+        PutStr("    \"freeSlots\": "); PutU32(smmu_ok ? ssnap.smmu.free_slots : 0u); PutStr(",\n");
+        PutStr("    \"ufsDmaPath\": "); PutU32(smmu_ok ? ssnap.smmu.stream[0].dma_path : 0u); PutStr(",\n");
+        PutStr("    \"clients\": [");
+        if (smmu_ok) {
+            uint32_t cnt = ssnap.active_clients;
+            if (cnt > DADA_SMMU_MAX_AUDIT_CLIENTS) cnt = DADA_SMMU_MAX_AUDIT_CLIENTS;
+            for (uint32_t ci = 0; ci < cnt; ci++) {
+                const DADA_SMMU_AUDIT_ENTRY *ce = &ssnap.clients[ci];
+                UCHAR tag_ascii[5];
+                for (uint32_t b = 0; b < 4u; b++) {
+                    UCHAR ch = (UCHAR)((ce->client_tag >> (b * 8u)) & 0xFFu);
+                    tag_ascii[b] = (ch >= 0x20u && ch <= 0x7Eu) ? ch : '.';
+                }
+                tag_ascii[4] = 0;
+                uint32_t scnt = ce->count;
+                if (scnt > DADA_SMMU_MAX_REQ_STREAMS) scnt = DADA_SMMU_MAX_REQ_STREAMS;
+                PutStr(ci == 0 ? "\n" : ",\n");
+                PutStr("      {\"tag\": \""); PutJsonStr(tag_ascii, 4);
+                PutStr("\", \"tagHex\": \""); PutHex(ce->client_tag, 8);
+                PutStr("\", \"count\": "); PutU32(scnt);
+                PutStr(", \"hits\": "); PutU32(ce->hits);
+                PutStr(", \"slots\": [");
+                for (uint32_t si = 0; si < scnt; si++) {
+                    if (si > 0) PutStr(", ");
+                    PutU32(ce->slots[si]);
+                }
+                PutStr("], \"smrs\": [");
+                for (uint32_t si = 0; si < scnt; si++) {
+                    if (si > 0) PutStr(", ");
+                    PutStr("\""); PutHex(ce->smrs[si], 8); PutStr("\"");
+                }
+                PutStr("]}");
+            }
+            if (cnt > 0u) PutStr("\n    ");
+        }
+        PutStr("]\n  },\n");
         PutStr("  \"cores\": {\n");
         EmitCoreJson("icp0", &snap.Core[0], 1);
         EmitCoreJson("icp1", &snap.Core[1], 0);

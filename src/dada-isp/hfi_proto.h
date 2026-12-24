@@ -108,7 +108,18 @@
 /* System Property IDs & Debug Levels (verified against SM8750 hfi_sys_defs.h & CAMERA_ICP*.elf) */
 #define DADA_HFI_PROP_SYS_DEBUG_CFG           0x00000001u
 #define DADA_HFI_PROP_SYS_UBWC_CONFIG         0x00000002u
+#define DADA_HFI_PROP_SYS_IPE_BPS_PC          0x00000005u
 #define DADA_HFI_PROP_SYS_UBWC_CONFIG_EX      0x00000009u
+#define DADA_HFI_PROP_SYS_OFE_PC              0x0000000Cu
+#define DADA_HFI_PROP_SYS_MEM_REGIONS         0x0000000Eu /* HFI_PROPERTY_SYSTEM_MEM_REGIONS */
+/* Run 19: SYS_PING client_data tag used as a FIFO barrier after the SET_PROPERTY batch
+ * ("DADAPRO" in the upper 7 bytes, core index in the low byte). */
+#define DADA_HFI_PROP_BARRIER_TAG             0x4441444150524F00ULL
+#define DADA_HFI_MEM_REGION_ID_SYNX_HWMUTEX   1u
+#define DADA_HFI_MEM_REGION_ID_ATOMIC_HWMUTEX 2u
+#define DADA_HFI_MEM_REGION_ID_GLOBAL_COUNTER 3u
+#define DADA_HFI_MEM_REGION_ID_LLCC_REGISTER  4u
+#define DADA_HFI_MEM_REGION_TYPE_DEVICE       2u
 #define DADA_HFI_DEBUG_LVL_ALL                0x0000003Fu /* LOW|MED|HIGH|ERR|FATAL|PERF */
 #define DADA_HFI_DEBUG_MODE_QUEUE             0x00000001u
 
@@ -396,6 +407,29 @@ typedef struct _DADA_HFI_PKT_SET_UBWC_CFG_EX {
     uint32_t ofe_write_cfg;
 } DADA_HFI_PKT_SET_UBWC_CFG_EX;
 
+/* Verified against SM8750 camera.ko cam_icp_mgr_send_memory_region_info (0x131134) &
+ * CAMERA_ICP_1.elf DWARF FwMemRegion (<0x17c50>, 20 B each) + HFI_PROPERTY_CONFIG_MEM_REGIONS (<0x6448f>):
+ * 16 B HFI header + 4 B num_valid_regions + 4 * 20 B regions = 100 B (0x64). */
+typedef struct _DADA_HFI_FW_MEM_REGION {
+    uint32_t id;
+    uint32_t type;
+    uint32_t v_addr_lo;
+    uint32_t v_addr_hi;
+    uint32_t size;
+} DADA_HFI_FW_MEM_REGION;
+
+typedef struct _DADA_HFI_PKT_SET_MEM_REGIONS {
+    uint32_t size;
+    uint32_t packet_type;
+    uint32_t num_prop;
+    uint32_t prop_id;
+    uint32_t num_valid_regions;
+    DADA_HFI_FW_MEM_REGION regions[4];
+} DADA_HFI_PKT_SET_MEM_REGIONS;
+
+_Static_assert(sizeof(DADA_HFI_FW_MEM_REGION) == 20u, "DADA_HFI_FW_MEM_REGION size mismatch");
+_Static_assert(sizeof(DADA_HFI_PKT_SET_MEM_REGIONS) == 100u, "DADA_HFI_PKT_SET_MEM_REGIONS size mismatch");
+
 typedef struct _DADA_HFI_PKT_CREATE_HANDLE {
     uint32_t size;
     uint32_t packet_type;
@@ -500,7 +534,7 @@ typedef struct _DADA_OFE_FRAME_PROCESS {
     uint32_t num_passes;                              /* +0x00000 (checked at b08 0x2a612, 0x2a770 & b17 0x44004f8) */
     DADA_OFE_PASS_DATA passes[DADA_OFE_MAX_PASSES];   /* +0x00004 .. +0x34263 (10 * 0x5370 = 0x34260 B) */
     uint32_t hdr_34264;                               /* +0x34264 (targetCompletionTimeInNs) */
-    uint32_t max_num_cores;                           /* +0x34268 (domainId = 1) */
+    uint32_t max_num_cores;                           /* +0x34268 (domainId = 0, non-secure) */
     uint32_t request_id;                              /* +0x3426C */
     uint32_t hdr_34270;                               /* +0x34270 (timestamp lo) */
     uint32_t hdr_34274;                               /* +0x34274 (timestamp hi) */
@@ -799,10 +833,13 @@ void DadaHfiBuildSysInit(DADA_HFI_PKT_SYS_INIT *pkt);
 void DadaHfiBuildSysPing(DADA_HFI_PKT_SYS_PING *pkt, uint64_t client_data);
 void DadaHfiBuildSysReset(DADA_HFI_PKT_SYS_RESET *pkt, uint64_t client_data);
 void DadaHfiBuildSetDebugCfg(DADA_HFI_PKT_SET_DEBUG_CFG *pkt, uint32_t debug_lvl, uint32_t debug_mode);
+void DadaHfiBuildSetCorePc(DADA_HFI_PKT_SET_DEBUG_CFG *pkt, uint32_t prop_id,
+                           uint32_t pc_enable, uint32_t core_info);
 void DadaHfiBuildSetUbwcCfgEx(DADA_HFI_PKT_SET_UBWC_CFG_EX *pkt,
                               uint32_t bps_fetch, uint32_t bps_write,
                               uint32_t ipe_fetch, uint32_t ipe_write,
                               uint32_t ofe_fetch, uint32_t ofe_write);
+void DadaHfiBuildSetMemRegions(DADA_HFI_PKT_SET_MEM_REGIONS *pkt);
 void DadaHfiBuildCreateHandle(DADA_HFI_PKT_CREATE_HANDLE *pkt, uint32_t packet_type,
                               uint32_t handle_type, uint64_t user_arg1, uint64_t user_arg2);
 void DadaHfiBuildDevAsyncIndirect(DADA_HFI_PKT_DEV_ASYNC_INDIRECT *pkt, uint32_t packet_type,
@@ -818,7 +855,39 @@ int  DadaHfiBuildOfeSlout(uint8_t *slout_va, uint32_t slout_bytes,
                           uint32_t width, uint32_t height, uint32_t out_port, uint32_t skip_flags);
 int  DadaHfiBuildOfeIqSettings(uint8_t *iq_va, uint32_t iq_bytes,
                                uint32_t in_format, uint32_t out_port, uint32_t out_format);
+/* Diagnostic-only: clear selected module enables in an already built OFE IQ block. */
+void DadaHfiApplyOfeIqDiag(uint8_t *iq_va, uint32_t flags);
 int  DadaHfiSetOfeIqSettings(DADA_OFE_FRAME_PROCESS *fp, uint32_t iq_iova, uint32_t iq_bytes);
+/* The timeout case can modify both planes. Never publish it as a completed frame.
+ * A valid black frame can contain a completely zero luma plane. */
+/* Diagnostic counts only. A byte equal to the sentinel cannot prove an absent write. */
+typedef struct {
+    uint32_t changed, nonzero, rows;
+} DADA_PLANE_STATS;
+
+static inline DADA_PLANE_STATS DadaHfiPlaneStats(const uint8_t *data, uint32_t bytes, uint32_t stride) {
+    DADA_PLANE_STATS stats = {0u, 0u, 0u};
+    if (!data || !stride || bytes % stride) return stats;
+    for (uint32_t row = 0u; row < bytes; row += stride) {
+        const uint32_t before = stats.changed;
+        for (uint32_t x = 0u; x < stride; ++x) {
+            const uint8_t value = data[row + x];
+            if (value == 0xAAu) continue;
+            ++stats.changed;
+            if (value) ++stats.nonzero;
+        }
+        if (stats.changed != before) ++stats.rows;
+    }
+    return stats;
+}
+
+static inline int DadaHfiNv12Ready(uint32_t ack, uint32_t err, uint32_t result,
+                                  uint32_t changed_y, uint32_t changed_uv) {
+    return (ack == DADA_HFI_MSG_OFE_ASYNC_CMD_INDIRECT_ACK ||
+            ack == DADA_HFI_MSG_IPEBPS_ASYNC_CMD_INDIRECT_ACK) &&
+           !err && !result && changed_y && changed_uv;
+}
+
 uint32_t DadaHfiEncodeCdmBaseLength(uint32_t payload_bytes);
 int  DadaHfiBuildCdmRegRandomProgram(uint8_t *cdm_prog_va, uint32_t cdm_prog_bytes,
                                      uint32_t cdm_prog_iova, uint32_t program_type,
@@ -948,10 +1017,6 @@ typedef struct _DADA_SENSOR_REG_ENTRY {
 
 _Static_assert(sizeof(DADA_SENSOR_REG_BIN_HDR) == 28u, "DADA_SENSOR_REG_BIN_HDR size mismatch");
 _Static_assert(sizeof(DADA_SENSOR_REG_ENTRY) == 4u, "DADA_SENSOR_REG_ENTRY size mismatch");
-
-/* Additional DADA_ISP_STREAM_FRAME_REPLY.Reserved telemetry bits (bits 6..7) */
-#define DADA_ISP_FRAME_HW_BLOB_FALLBACK   0x00000040u
-#define DADA_ISP_FRAME_HW_AWB_APPLIED     0x00000080u
 
 /* Bounded post-IPE NV12 chroma white-balance pass using Q8 (R,G,B) gains.
  * Returns 1 if chroma was modified, 0 if neutral/no-op, <0 on invalid arguments. */
