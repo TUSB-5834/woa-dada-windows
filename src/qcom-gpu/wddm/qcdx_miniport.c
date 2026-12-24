@@ -1424,6 +1424,9 @@ static NTSTATUS ResetToFence(QCDX_ADAPTER *a, ULONG aborted[QCDX_MAX_NODES], BOO
         }
         if (NT_SUCCESS(status)) status = GpuMap(&a->Hardware, 0, &a->Memory.Segment, QCDX_SEGMENT_ADDRESS);
         if (NT_SUCCESS(status)) status = GpuMap(&a->Hardware, 0, &a->Memory.Commands, QCDX_COMMAND_ADDRESS);
+        if (NT_SUCCESS(status)) {
+            InterlockedIncrement(&a->KernelMapGen);
+        }
         PlatformLockRelease(&gpuBootGuard);
     }
 
@@ -1474,22 +1477,26 @@ static NTSTATUS SetPowerState(PVOID context, ULONG uid, DEVICE_POWER_STATE state
             ULONG enableSlumber = 0u;
             (VOID)QcdxReadServiceDwordParam(L"EnableGmuSlumber", &enableSlumber);
             if (enableSlumber != 0u && a->Hardware.Online) {
+                InterlockedExchange(&a->GmuSlumbered, 1);
                 PLATFORM_LOCK_GUARD gpuBootGuard = {0};
                 (VOID)PlatformGpuMpssBootLockAcquire(&gpuBootGuard);
                 GpuStop(&a->Hardware);
                 PlatformLockRelease(&gpuBootGuard);
-                QcdxTraceRecord(a, 0xFCu, 0x20000001u, 0u, 0u, STATUS_SUCCESS);
+                InterlockedIncrement(&a->GmuSlumberEnters);
+                QcdxTraceRecord(a, 0xFCu, 0x20000001u, (ULONG)a->GmuSlumberEnters, 0u, STATUS_SUCCESS);
             }
         }
         return STATUS_SUCCESS;
     }
     NTSTATUS status = STATUS_SUCCESS;
     if (!a->Thread) {
+        BOOLEAN wasSlumbered = (InterlockedCompareExchange(&a->GmuSlumbered, 0, 0) != 0);
         QcdxRecordResetDiag(a, 4u, 0u);
         ULONG aborted[QCDX_MAX_NODES] = {0};
         status = ResetToFence(a, aborted, FALSE);
         if (NT_SUCCESS(status)) {
             InterlockedExchange(&a->GmuSlumbered, 0);
+            if (wasSlumbered) InterlockedIncrement(&a->GmuSlumberExits);
             status = StartWorker(a);
         }
     }
@@ -1538,6 +1545,7 @@ static VOID ResetDevice(PVOID context) {
 }
 
 static VOID UnloadDriver(VOID) {
+    GpuFirmwareFreeCache();
     QcdxUnregisterWow64RegRedirect();
     DadaRenderCloseTrace();
 }

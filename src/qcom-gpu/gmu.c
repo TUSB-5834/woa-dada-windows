@@ -9,7 +9,49 @@ typedef struct { ULONG Version,Size,Offset,Stride,Count,Active; HFI_QUEUE Queue[
 #if defined(DADA_RENDER_ONLY) || defined(DADA_UNIFIED_GPU) || defined(QCDX_KM_8750)
 PDRIVER_OBJECT DadaGpuDriverObject;
 #endif
+typedef struct {
+    WCHAR Name[64];
+    PUCHAR Data;
+    ULONG Size;
+} GPU_FW_CACHE_ENTRY;
+static GPU_FW_CACHE_ENTRY g_GpuFwCache[4];
+static volatile LONG g_GpuFwCacheLock;
+
+VOID GpuFirmwareFreeCache(VOID) {
+    while (InterlockedCompareExchange(&g_GpuFwCacheLock, 1, 0) != 0) {}
+    for (ULONG i = 0; i < RTL_NUMBER_OF(g_GpuFwCache); i++) {
+        if (g_GpuFwCache[i].Data) {
+            ExFreePoolWithTag(g_GpuFwCache[i].Data, GPU_TAG);
+            g_GpuFwCache[i].Data = NULL;
+            g_GpuFwCache[i].Size = 0;
+            g_GpuFwCache[i].Name[0] = L'\0';
+        }
+    }
+    InterlockedExchange(&g_GpuFwCacheLock, 0);
+}
+
 NTSTATUS GpuFirmware(PCWSTR name,PUCHAR *data,PULONG size) {
+    if (!name || !data || !size) return STATUS_INVALID_PARAMETER;
+    /* Fast path: serve from NonPagedPool RAM cache so GpuStart() on standby wake
+     * NEVER calls ZwCreateFile/NTFS/UFS while storage or Power Manager is resuming. */
+    while (InterlockedCompareExchange(&g_GpuFwCacheLock, 1, 0) != 0) {}
+    for (ULONG i = 0; i < RTL_NUMBER_OF(g_GpuFwCache); i++) {
+        if (g_GpuFwCache[i].Data && _wcsicmp(g_GpuFwCache[i].Name, name) == 0) {
+            ULONG cachedSize = g_GpuFwCache[i].Size;
+            PUCHAR copy = ExAllocatePool2(POOL_FLAG_NON_PAGED, cachedSize, GPU_TAG);
+            if (copy) {
+                RtlCopyMemory(copy, g_GpuFwCache[i].Data, cachedSize);
+                *data = copy;
+                *size = cachedSize;
+                InterlockedExchange(&g_GpuFwCacheLock, 0);
+                return STATUS_SUCCESS;
+            }
+            InterlockedExchange(&g_GpuFwCacheLock, 0);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
+    InterlockedExchange(&g_GpuFwCacheLock, 0);
+
     UNICODE_STRING path;RtlInitUnicodeString(&path,name);
     HANDLE directory = NULL;
 #if defined(DADA_RENDER_ONLY) || defined(DADA_UNIFIED_GPU) || defined(QCDX_KM_8750)
@@ -33,7 +75,35 @@ NTSTATUS GpuFirmware(PCWSTR name,PUCHAR *data,PULONG size) {
             if(!NT_SUCCESS(status)){ExFreePoolWithTag(*data,GPU_TAG);*data=NULL;}
         }
     }
-    ZwClose(file);return status;
+    ZwClose(file);
+    if (NT_SUCCESS(status) && *data && *size) {
+        PUCHAR cached = ExAllocatePool2(POOL_FLAG_NON_PAGED, *size, GPU_TAG);
+        if (cached) {
+            RtlCopyMemory(cached, *data, *size);
+            while (InterlockedCompareExchange(&g_GpuFwCacheLock, 1, 0) != 0) {}
+            BOOLEAN stored = FALSE;
+            for (ULONG i = 0; i < RTL_NUMBER_OF(g_GpuFwCache); i++) {
+                if (g_GpuFwCache[i].Data && _wcsicmp(g_GpuFwCache[i].Name, name) == 0) {
+                    stored = TRUE;
+                    break;
+                }
+                if (!g_GpuFwCache[i].Data) {
+                    SIZE_T nlen = wcslen(name);
+                    if (nlen < RTL_NUMBER_OF(g_GpuFwCache[i].Name)) {
+                        RtlCopyMemory(g_GpuFwCache[i].Name, name, (nlen + 1) * sizeof(WCHAR));
+                        g_GpuFwCache[i].Data = cached;
+                        g_GpuFwCache[i].Size = *size;
+                        stored = TRUE;
+                        cached = NULL;
+                    }
+                    break;
+                }
+            }
+            InterlockedExchange(&g_GpuFwCacheLock, 0);
+            if (cached) ExFreePoolWithTag(cached, GPU_TAG);
+        }
+    }
+    return status;
 }
 static NTSTATUS Allocate(GPU *g,GPU_BO *bo,ULONG vm,ULONG size,ULONGLONG address) {
     NTSTATUS status=GpuAllocate(bo,size);
@@ -105,22 +175,21 @@ static NTSTATUS Bandwidth(GPU *g,PULONG bw) {
     RtlZeroMemory(bw,160*sizeof(ULONG));
 #ifdef QCDX_KM_8750
     /*
-     * gen80000_gmu.bin (0x9722/0x94da) hard-clamps HFI_H2F_MSG_GX_BW_PERF_VOTE (id=30)
-     * bw_index to min_bw = 1, so sending bw_index = 0 gets silently overridden back to
-     * bw_table[1]. Deduplicate unique OPP bandwidths starting at bw_index = 2 and place
-     * 0x40000000 (UNVOTE) at BOTH bw_index = 0 (GMU sleep/slumber) and bw_index = 1
-     * (display-off standby via HFI msg 30 with bw = 1).
+     * Keep bw_index = 0 as UNVOTE (0x40000000) EXCLUSIVELY for true GMU Slumber
+     * (HFI_H2F_MSG_PREPARE_SLUMBER id=33 right before GMU_CM3_SYSRESET=1).
+     * NEVER place UNVOTE at bw_index = 1 while GMU Cortex-M3 is running out of DDR
+     * (g->Cache / g->Hfi live in LPDDR5X; dropping GPU DRV 9 DDR vote while GMU is
+     * awake causes an instant bus hang when APSS Mode 1 collapses LPDDR5X!).
      */
     ULONG uniqueBw[16];
-    ULONG bwCount=2u;
+    ULONG bwCount=1u;
     uniqueBw[0]=0u;
-    uniqueBw[1]=0u;
     RtlZeroMemory(g->PerfBwIndex,sizeof(g->PerfBwIndex));
     if(g->PerfCount>1u) {
         for(ULONG p=1u;p<g->PerfCount;p++) {
             ULONG b=g->PerfBw[p]?g->PerfBw[p]:2136718u;
             ULONG idx=0u;
-            for(ULONG k=2u;k<bwCount;k++) {
+            for(ULONG k=1u;k<bwCount;k++) {
                 if(uniqueBw[k]==b){idx=k;break;}
             }
             if(!idx) {
@@ -130,9 +199,9 @@ static NTSTATUS Bandwidth(GPU *g,PULONG bw) {
             g->PerfBwIndex[p]=idx;
         }
     } else {
-        uniqueBw[2]=2136718u;
-        bwCount=3u;
-        g->PerfBwIndex[1]=2u;
+        uniqueBw[1]=2136718u;
+        bwCount=2u;
+        g->PerfBwIndex[1]=1u;
     }
     g->BwCount=bwCount;
     bw[1]=bwCount;
@@ -155,8 +224,7 @@ static NTSTATUS Bandwidth(GPU *g,PULONG bw) {
         ULONG commit=i==2 || vcd[i]!=vcd[i+1]?0x40000000:0;
         bw[32+i]=commit;if(commit)bw[5]|=1u<<i;
 #ifdef QCDX_KM_8750
-        bw[32+8+i]=commit; /* bw_index = 1: UNVOTE (0x40000000) for display-off standby */
-        for(ULONG j=2;j<bw[1];j++) {
+        for(ULONG j=1;j<bw[1];j++) {
             ULONG bandwidth=uniqueBw[j];
 #else
         for(ULONG j=1;j<bw[1];j++) {
@@ -328,7 +396,7 @@ NTSTATUS GpuGmuNotifyGpuStart(GPU *g) {
 NTSTATUS GpuSetFrequency(GPU *g,ULONG index) {
     if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !index || index>=g->PerfCount)return STATUS_INVALID_PARAMETER;
 #ifdef QCDX_KM_8750
-    ULONG bwIdx=(g->PerfBwIndex[index]>=2u && g->PerfBwIndex[index]<g->BwCount)?g->PerfBwIndex[index]:2u;
+    ULONG bwIdx=(g->PerfBwIndex[index]>=1u && g->PerfBwIndex[index]<g->BwCount)?g->PerfBwIndex[index]:1u;
     ULONG message[]={0,1,index,bwIdx};
 #else
     ULONG message[]={0,1,index,index};
@@ -699,7 +767,7 @@ NTSTATUS GpuSetStandbyBw(GPU *g,BOOLEAN standby) {
         } else {
             if(InterlockedCompareExchange(&g->StandbyBwZero,0,0)!=0) {
                 ULONG idx=(g->PerfIndex>=1u && g->PerfIndex<g->PerfCount)?g->PerfIndex:1u;
-                ULONG bwIdx=(g->PerfBwIndex[idx]>=2u && g->PerfBwIndex[idx]<g->BwCount)?g->PerfBwIndex[idx]:2u;
+                ULONG bwIdx=(g->PerfBwIndex[idx]>=1u && g->PerfBwIndex[idx]<g->BwCount)?g->PerfBwIndex[idx]:1u;
                 ULONG msg[]={0u,1u,idx,bwIdx};
                 status=Send(g,30,msg,4);
                 InterlockedExchange(&g->StandbyBwZero,0);

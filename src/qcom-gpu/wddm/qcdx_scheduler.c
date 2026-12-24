@@ -928,6 +928,10 @@ static NTSTATUS ExecuteCpuJob(QCDX_ADAPTER *a, QCDX_DMA *dma) {
         return QcdxExecuteChunkedTransfer(a, dma);
     }
     if (dma->Operation == QcdxDmaFlushTlb) {
+        if (InterlockedCompareExchange(&a->GmuSlumbered, 0, 0) != 0 || !a->Hardware.Online) {
+            InterlockedExchange(&a->PendingTlbFlush, 1);
+            return STATUS_SUCCESS;
+        }
         return GpuFlushMappings(&a->Hardware, 0);
     }
     if (dma->Operation == QcdxDmaVideoSubmit) {

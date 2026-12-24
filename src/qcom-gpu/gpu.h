@@ -180,6 +180,7 @@ extern PDRIVER_OBJECT DadaGpuDriverObject;
 #define GPU_FIRMWARE_PATH(leaf) L"\\SystemRoot\\System32\\drivers\\qcom-gpu\\" leaf
 #endif
 NTSTATUS GpuFirmware(PCWSTR name,PUCHAR *data,PULONG size);
+VOID GpuFirmwareFreeCache(VOID);
 NTSTATUS GpuStart(GPU *gpu);
 VOID GpuStop(GPU *gpu);
 NTSTATUS GpuSubmit(GPU *gpu,GPU_BO *bo,ULONG offset,ULONG words);
