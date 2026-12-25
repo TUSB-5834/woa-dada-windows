@@ -897,6 +897,7 @@ NTSTATUS WcnSmmuSetup(PWCN_DEVICE Dev)
 #define CESTA_CRM_CRMC_PAGE     0x01D03000ULL /* CRMC starts at +0x800 */
 #define CESTA_PCIE_SM_PHYS      0x01D07000ULL
 #define CESTA_PCIE_PDC_PHYS     0x0B360000ULL
+#define CESTA_TLMM_103_PHYS     0x0F167000ULL
 #define CESTA_APPS_RSC_PHYS     0x16520000ULL
 
 #define CESTA_PARF_L1SUB_TIMER  0x0180u
@@ -946,8 +947,13 @@ static const ULONG kCestaBranchSeq[7] = {
     0x00000000u, 0x00000000u, 0x00000000u
 };
 /* sun.c pcie_crm_hw_0 nodes: 0=MC0, 1=SH0, 2=SH1(mask=1), 3=SN4, 4=IP0, 5=ACV */
+/* Exact Stock Android pcie_crm_hw_drv_0 BW_PT votes (MC0, SH0, SH1, SN4, IP0, ACV):
+ * IP0 MUST be 0x00000000 (no BIT29), ACV=0x60000000, active floor=0x60004001/0x60000001. */
 static const ULONG kCestaBwPtActive[6] = {
-    0x60200080u, 0x60200080u, 0x60000001u, 0x60200080u, 0x60000000u, 0x60000000u
+    0x60004001u, 0x60004001u, 0x60000001u, 0x60004001u, 0x00000000u, 0x60000000u
+};
+static const ULONG kCestaBwPtSleep[6] = {
+    0x60000000u, 0x60000000u, 0x60000000u, 0x60000000u, 0x00000000u, 0x60000000u
 };
 
 static __inline ULONG CestaRd (PUCHAR Base, ULONG Off) {
@@ -974,7 +980,7 @@ CestaSwitchHwDrv0Locked (
     CestaWr (Crm, CESTA_CRM_PERF_ST0 + 0u + Ch * CESTA_CRM_CHN_STRIDE, PerfSt0 & 7u);
     CestaWr (Crm, CESTA_CRM_PERF_ST0 + 4u + Ch * CESTA_CRM_CHN_STRIDE, PerfSt1 & 7u);
     for (ULONG n = 0; n < 6u; n++) {
-        ULONG st0 = BwSt0Active ? kCestaBwPtActive[n] : CESTA_BW_PT_ZERO;
+        ULONG st0 = BwSt0Active ? kCestaBwPtActive[n] : kCestaBwPtSleep[n];
         ULONG st1 = kCestaBwPtActive[n];
         CestaWr (Crm, CESTA_CRM_BW_PT_ST0 + 0u + Ch * CESTA_CRM_CHN_STRIDE + n * CESTA_CRM_RES_STRIDE, st0);
         CestaWr (Crm, CESTA_CRM_BW_PT_ST0 + 4u + Ch * CESTA_CRM_CHN_STRIDE + n * CESTA_CRM_RES_STRIDE, st1);
@@ -1104,6 +1110,10 @@ WcnPcieCestaEnsureInit (
         Pa.QuadPart = CESTA_PCIE_PDC_PHYS;
         Dev->CestaPdc = (PUCHAR)MmMapIoSpaceEx (Pa, 0x5000, PAGE_READWRITE | PAGE_NOCACHE);
     }
+    if (!Dev->CestaTlmm) {
+        Pa.QuadPart = CESTA_TLMM_103_PHYS;
+        Dev->CestaTlmm = (PUCHAR)MmMapIoSpaceEx (Pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+    }
     if (!Dev->CestaCrmBase || !Dev->CestaCrmCPage || !Dev->CestaSm || !Dev->CestaPdc) {
         return;
     }
@@ -1192,24 +1202,34 @@ WcnPcieCestaSetDrv (
     KeAcquireSpinLock (&Dev->CestaLock, &OldIrql);
     if (EnterDrv) {
         if (InterlockedCompareExchange (&Dev->CestaInDrv, 0, 0) == 0) {
-            /* Match Android msm_pcie_cesta_enable_drv(): arm L1SS timeout + PCIE_PDC
-             * FIRST, then switch HW_DRV0 into DRV_STATE (ST0=L1SS/BW=0, ST1=Gen1/BW=ACTIVE). */
+            /* Match Stock Android msm_pcie_cesta_enable_drv() + 2-step CRM switch:
+             * 1. Arm L1SS timeout + TLMM GPIO 103 wake BIT(7) + PCIE_PDC (64, 0xA).
+             * 2. Step 1 switch: PERF_OL ST0=1 (L1SS), ST1=Gen1, BW_PT ST0=ACTIVE, ST1=ACTIVE.
+             * 3. Step 2 switch: PERF_OL ST0=1 (L1SS), ST1=Gen1, BW_PT ST0=ZERO,   ST1=ACTIVE. */
             if (Dev->Parf) {
                 CestaWr (Dev->Parf, CESTA_PARF_L1SUB_TIMER, CESTA_PARF_L1SUB_RESET);
                 KeMemoryBarrier ();
                 CestaWr (Dev->Parf, CESTA_PARF_L1SUB_TIMER, CESTA_PARF_L1SUB_RESET | (5000u * 20u));
+            }
+            if (Dev->CestaTlmm) {
+                CestaWr (Dev->CestaTlmm, 0x08u, CestaRd (Dev->CestaTlmm, 0x08u) | (1u << 7));
             }
             if (Dev->CestaPdc) {
                 CestaWr (Dev->CestaPdc, CESTA_PDC_IRQ_SEL_0, 64u);
                 CestaWr (Dev->CestaPdc, CESTA_PDC_IRQ_CFG_10, CESTA_PDC_FALLING_EN);
             }
             KeMemoryBarrier ();
-            if (CestaSwitchHwDrv0Locked (Dev, CESTA_PERF_L1SS, CESTA_PERF_GEN1, FALSE, FALSE)) {
+            if (CestaSwitchHwDrv0Locked (Dev, CESTA_PERF_L1SS, CESTA_PERF_GEN1, TRUE, FALSE) &&
+                CestaSwitchHwDrv0Locked (Dev, CESTA_PERF_L1SS, CESTA_PERF_GEN1, FALSE, FALSE)) {
                 InterlockedExchange (&Dev->CestaInDrv, 1);
                 Dev->CestaDrvEntries++;
             } else {
+                (VOID)CestaSwitchHwDrv0Locked (Dev, CESTA_PERF_GEN1, CESTA_PERF_GEN1, TRUE, TRUE);
                 if (Dev->Parf) {
                     CestaWr (Dev->Parf, CESTA_PARF_L1SUB_TIMER, 0u);
+                }
+                if (Dev->CestaTlmm) {
+                    CestaWr (Dev->CestaTlmm, 0x08u, CestaRd (Dev->CestaTlmm, 0x08u) & ~(1u << 7));
                 }
                 if (Dev->CestaPdc) {
                     CestaWr (Dev->CestaPdc, CESTA_PDC_IRQ_CFG_10, 0x2u);
@@ -1219,11 +1239,17 @@ WcnPcieCestaSetDrv (
         }
     } else {
         if (InterlockedCompareExchange (&Dev->CestaInDrv, 0, 0) != 0) {
-            /* Match Android msm_pcie_cesta_disable_drv(): switch back to D0_STATE
-             * (ST0=Gen1, ST1=Gen1, BW=ACTIVE) & wait CURR >= 2 FIRST, then disarm L1SS timer + PDC! */
+            /* Match Stock Android reverse 2-step wake:
+             * 1. Step 1 switch: BW_PT ST0=ACTIVE (PERF_OL ST0 stays 1).
+             * 2. Step 2 switch: PERF_OL ST0=Gen1 (wait CURR >= 2).
+             * 3. Disarm L1SS timer + PCIE_PDC + TLMM GPIO 103 wake BIT(7). */
+            (VOID)CestaSwitchHwDrv0Locked (Dev, CESTA_PERF_L1SS, CESTA_PERF_GEN1, TRUE, FALSE);
             (VOID)CestaSwitchHwDrv0Locked (Dev, CESTA_PERF_GEN1, CESTA_PERF_GEN1, TRUE, TRUE);
             if (Dev->Parf) {
                 CestaWr (Dev->Parf, CESTA_PARF_L1SUB_TIMER, 0u);
+            }
+            if (Dev->CestaTlmm) {
+                CestaWr (Dev->CestaTlmm, 0x08u, CestaRd (Dev->CestaTlmm, 0x08u) & ~(1u << 7));
             }
             if (Dev->CestaPdc) {
                 CestaWr (Dev->CestaPdc, CESTA_PDC_IRQ_CFG_10, 0x2u);
@@ -1259,6 +1285,7 @@ WcnPcieCestaCleanup (
         }
         Dev->CestaReady = FALSE;
     }
+    if (Dev->CestaTlmm) { MmUnmapIoSpace (Dev->CestaTlmm, PAGE_SIZE); Dev->CestaTlmm = NULL; }
     if (Dev->CestaPdc) { MmUnmapIoSpace (Dev->CestaPdc, 0x5000); Dev->CestaPdc = NULL; }
     if (Dev->CestaSm) { MmUnmapIoSpace (Dev->CestaSm, 0x2000); Dev->CestaSm = NULL; }
     if (Dev->CestaCrmCPage) { MmUnmapIoSpace (Dev->CestaCrmCPage, 0x1000); Dev->CestaCrmCPage = NULL; }

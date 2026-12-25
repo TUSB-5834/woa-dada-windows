@@ -751,9 +751,18 @@ BOOLEAN SmDdrPrepareAppsPcAtomic(VOID) {
         goto done; /* Worker() is updating Plan[] right now */
     __dmb(_ARM64_BARRIER_ISH);
 
-    /* Gate all modes >= 1 (which unvote SN2+SN0+SN4) strictly on UFS_PHY_GDSC == OFF (UFS Mode 2)! */
+    /* Gate all modes >= 1 (which unvote SN2+SN0) strictly on UFS_PHY_GDSC == OFF (UFS Mode 2)! */
     if (Sm.Ddr.SleepPlanMode >= 1u && Sm.Ddr.UfsGdsc) {
         if ((READ_REGISTER_ULONG((PULONG)(Sm.Ddr.UfsGdsc + 0x004u)) & 0x80000000u) != 0u)
+            goto done;
+    }
+
+    /* Gate modes that drop VCD 3 == 0 (SN4=0 + SN0=0: Modes 3..7, 12..14) strictly on
+     * PCIE_0_GDSC (0x0016B004) == OFF (guarantees CESTA PERF_OL=1 L1SS + all 11 PCIe0 GCC clocks OFF)! */
+    if ((Sm.Ddr.SleepPlanMode >= 3u && Sm.Ddr.SleepPlanMode <= 7u) ||
+        Sm.Ddr.SleepPlanMode >= 12u) {
+        if (!Sm.Ddr.Pcie0Gdsc ||
+            (READ_REGISTER_ULONG((PULONG)(Sm.Ddr.Pcie0Gdsc + 0x004u)) & 0x80000000u) != 0u)
             goto done;
     }
 
@@ -926,6 +935,8 @@ static VOID DdrEnsureMapped(VOID) {
     Sm.Ddr.RpmhStats = (PUCHAR)MmMapIoSpaceEx(pa, DDR_RPMH_STATS_SIZE, PAGE_READONLY | PAGE_NOCACHE);
     pa.QuadPart = 0x00177000ULL;
     Sm.Ddr.UfsGdsc = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READONLY | PAGE_NOCACHE);
+    pa.QuadPart = 0x0016B000ULL;
+    Sm.Ddr.Pcie0Gdsc = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READONLY | PAGE_NOCACHE);
     pa.QuadPart = 0x00152000ULL;
     Sm.Ddr.Gcc52 = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
     pa.QuadPart = 0x00123000ULL;
@@ -1176,6 +1187,10 @@ VOID SmDdrClose(VOID) {
     if (Sm.Ddr.Gcc52) {
         MmUnmapIoSpace(Sm.Ddr.Gcc52, PAGE_SIZE);
         Sm.Ddr.Gcc52 = NULL;
+    }
+    if (Sm.Ddr.Pcie0Gdsc) {
+        MmUnmapIoSpace(Sm.Ddr.Pcie0Gdsc, PAGE_SIZE);
+        Sm.Ddr.Pcie0Gdsc = NULL;
     }
     if (Sm.Ddr.UfsGdsc) {
         MmUnmapIoSpace(Sm.Ddr.UfsGdsc, PAGE_SIZE);

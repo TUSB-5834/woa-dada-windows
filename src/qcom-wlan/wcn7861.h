@@ -547,6 +547,7 @@ typedef struct _WCN_DEVICE {
     PUCHAR          CestaCrmCPage;  /* 0x01D03000, size 0x1000 (CRMC at +0x800) */
     PUCHAR          CestaSm;        /* 0x01D07000, size 0x2000 */
     PUCHAR          CestaPdc;       /* 0x0B360000, size 0x5000 */
+    PUCHAR          CestaTlmm;      /* 0x0F167000, size 0x1000 (TLMM GPIO 103 CLKREQ#) */
     ULONG           CestaDrvEntries;
     ULONG           CestaDrvExits;
     BOOLEAN         InD3Hot;
