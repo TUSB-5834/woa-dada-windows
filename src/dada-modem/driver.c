@@ -335,6 +335,21 @@ static VOID ModemIoControl(WDFQUEUE queue, WDFREQUEST request, size_t out_len, s
         }
         break;
     }
+    case DADA_MODEM_QTEE_DISPATCH_CBO_IOCTL: {
+        DADA_MODEM_QTEE_CBO_REQ *in_buf = NULL;
+        DADA_MODEM_QTEE_CBO_REP *out_buf = NULL;
+        status = WdfRequestRetrieveInputBuffer(request, sizeof(*in_buf), (PVOID *)&in_buf, NULL);
+        if (NT_SUCCESS(status)) {
+            DADA_MODEM_QTEE_CBO_REQ req_copy = *in_buf;
+            status = WdfRequestRetrieveOutputBuffer(request, sizeof(*out_buf), (PVOID *)&out_buf, NULL);
+            if (NT_SUCCESS(status)) {
+                (VOID)DadaQteeDispatchExternalCbo(&req_copy, out_buf);
+                info = sizeof(*out_buf);
+                status = STATUS_SUCCESS;
+            }
+        }
+        break;
+    }
     default:
         status = STATUS_INVALID_DEVICE_REQUEST;
         break;

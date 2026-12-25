@@ -25,9 +25,11 @@ typedef struct {
     dm_u32 SlotRpmb;
     dm_u32 SlotFs;
     dm_u32 SlotGpfs;
+    dm_u32 SlotTime;
     dm_u32 RegRpmbRes;
     dm_u32 RegFsRes;
     dm_u32 RegGpfsRes;
+    dm_u32 RegTimeRes;
 
     DADA_RPMB_INFO RpmbInfo;
     DADA_RPMB_STATS RpmbStats;

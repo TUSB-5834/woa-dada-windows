@@ -145,6 +145,7 @@ NTSTATUS DadaQteeCbWait(ULONG timeout_ms, DADA_MODEM_QTEE_CB_EVENT *ev_out);
 NTSTATUS DadaQteeCbReply(const DADA_MODEM_QTEE_CB_REPLY *rep);
 NTSTATUS DadaQteeShmRead(ULONG slot, ULONG offset, UCHAR *dst, ULONG len);
 NTSTATUS DadaQteeShmWrite(ULONG slot, ULONG offset, const UCHAR *src, ULONG len);
+NTSTATUS DadaQteeDispatchExternalCbo(const DADA_MODEM_QTEE_CBO_REQ *req, DADA_MODEM_QTEE_CBO_REP *rep);
 VOID DadaQteeCleanup(VOID);
 
 /* Phase 3: SM8750 IPA v5.5 + GSI v5.5 data plane (lazy-started via IOCTL) */

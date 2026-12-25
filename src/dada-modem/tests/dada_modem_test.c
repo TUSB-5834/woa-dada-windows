@@ -655,7 +655,7 @@ static void test_qtee_proto(void) {
 
     /* 2. RPMB dispatcher: INIT v2, READ (allowed), READ carrying AUTH_WRITE (rejected), WRITE cmd (rejected) */
     static dm_u8 shm[DADA_QTEE_SHM_SIZE_RPMB];
-    DADA_RPMB_INFO rinfo = { 32768u, 32u, DADA_RPMB_DEV_TYPE_UFS };
+    DADA_RPMB_INFO rinfo = { 32768u, 32u, DADA_RPMB_DEV_TYPE_UFS, 0u };
     DADA_RPMB_STATS rstats;
     memset(&rstats, 0, sizeof(rstats));
 

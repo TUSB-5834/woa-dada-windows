@@ -15,10 +15,12 @@ extern "C" {
 #define DADA_QTEE_UID_MODEM_124         124u
 
 #define DADA_QTEE_LISTENER_FS           0x000Au   /* 10 */
+#define DADA_QTEE_LISTENER_TIME         0x000Bu   /* 11 */
 #define DADA_QTEE_LISTENER_RPMB         0x2000u   /* 8192 */
 #define DADA_QTEE_LISTENER_GPFS         0x7000u   /* 28672 */
 
 #define DADA_QTEE_SHM_SIZE_FS           20480u    /* >= 20040, page-aligned (5 pages) */
+#define DADA_QTEE_SHM_SIZE_TIME         20480u    /* page-aligned (5 pages) */
 #define DADA_QTEE_SHM_SIZE_RPMB         20480u    /* >= 20040, page-aligned (5 pages) */
 #define DADA_QTEE_SHM_SIZE_GPFS         516096u   /* 504 * 1024, page-aligned */
 
@@ -40,20 +42,23 @@ typedef struct {
     dm_u32 NumSectors;     /* Total RPMB size in 512-byte sectors */
     dm_u32 RelWrCount;     /* Max frames per single RPMB transfer */
     dm_u32 DevType;        /* DADA_RPMB_DEV_TYPE_UFS (9) */
+    dm_u32 AllowAuthWrite; /* 0 = strict read-only; 1 = permit TZ-signed 0x0003 AUTH_WRITE (NEVER 0x0001) */
 } DADA_RPMB_INFO;
 
 typedef struct {
     dm_u32 InitCalls;
     dm_u32 ReadCalls;
     dm_u32 ReadFrames;
+    dm_u32 WriteCalls;
+    dm_u32 WriteFrames;
     dm_u32 RejectedWrites;
     dm_u32 Errors;
 } DADA_RPMB_STATS;
 
 /*
- * Platform callback to execute a SINGLE read-only RPMB transaction:
- * sends 1 x 512B request frame (`req_frame512`) and reads `resp_frames` x 512B
- * into `resp_buf`. Returns 0 on success, non-zero on error.
+ * Platform callback to execute a SINGLE RPMB transaction:
+ * sends `req_frames` x 512B request frames (`req_frames_buf`) and reads
+ * `resp_frames` x 512B into `resp_buf`. Returns 0 on success, non-zero on error.
  */
 typedef int (*DADA_RPMB_IO_FN)(
     void *ctx,
@@ -61,7 +66,23 @@ typedef int (*DADA_RPMB_IO_FN)(
     dm_u8 *resp_buf,
     dm_u32 resp_frames);
 
+typedef int (*DADA_RPMB_WRITE_IO_FN)(
+    void *ctx,
+    const dm_u8 *req_frames_buf,
+    dm_u32 req_frames,
+    dm_u8 *resp_frame512);
+
 int DadaRpmbFrameIsReadOnly(const dm_u8 *frame512);
+int DadaRpmbFrameIsAuthWrite(const dm_u8 *frame512);
+
+int DadaRpmbDispatchEx(
+    dm_u8 *buf,
+    dm_u32 buf_len,
+    const DADA_RPMB_INFO *info,
+    DADA_RPMB_IO_FN io_fn,
+    DADA_RPMB_WRITE_IO_FN write_io_fn,
+    void *io_ctx,
+    DADA_RPMB_STATS *stats);
 
 int DadaRpmbDispatch(
     dm_u8 *buf,
