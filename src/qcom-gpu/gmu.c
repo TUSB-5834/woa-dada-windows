@@ -317,7 +317,12 @@ static NTSTATUS Configure(GPU *g) {
     ULONG bw[160];status=Bandwidth(g,bw);if(!NT_SUCCESS(status))return status;
     status=Send(g,3,bw,RTL_NUMBER_OF(bw));if(!NT_SUCCESS(status))return status;
     if(acd[2]) {
-        status=AcdPower();if(!NT_SUCCESS(status))return status;
+        static volatile LONG sAcdQmpDone=0;
+        if(InterlockedCompareExchange(&sAcdQmpDone,0,0)==0) {
+            status=AcdPower();
+            if(!NT_SUCCESS(status))return status;
+            InterlockedExchange(&sAcdQmpDone,1);
+        }
         ULONG feature[]={0,12,1,0};status=Send(g,11,feature,RTL_NUMBER_OF(feature));if(!NT_SUCCESS(status))return status;
         status=Send(g,7,acd,RTL_NUMBER_OF(acd));if(!NT_SUCCESS(status))return status;
 #ifdef QCDX_KM_8750
