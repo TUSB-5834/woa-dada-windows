@@ -182,12 +182,15 @@ static int mbim_qmi_transact_to(DADA_MBIM_BRIDGE *b, dm_u32 svc, dm_u16 msg_id,
                                  node, port, req_qmi, req_len);
     if (!qlen) return 0;
 
+    EnterCriticalSection(&b->QmiOpLock);
     HANDLE h = (b->ModemTxDev != INVALID_HANDLE_VALUE) ? b->ModemTxDev : b->ModemDev;
     DWORD tx_ret = 0;
     if (!DeviceIoControl(h, DADA_MODEM_QRTR_TX_IOCTL, qrtr, qlen, NULL, 0, &tx_ret, NULL)) {
+        LeaveCriticalSection(&b->QmiOpLock);
         return 0;
     }
 
+    int ok = 0;
     DWORD deadline = GetTickCount() + timeout_ms;
     while (WaitForSingleObject(b->StopEvent, 0) != WAIT_OBJECT_0) {
         DADA_MBIM_QRTR_SLOT item;
@@ -207,7 +210,8 @@ static int mbim_qmi_transact_to(DADA_MBIM_BRIDGE *b, dm_u32 svc, dm_u16 msg_id,
                 dm_u32 n = item.Len <= resp_cap ? item.Len : resp_cap;
                 memcpy(resp_out, item.Data, n);
                 if (resp_len_out) *resp_len_out = n;
-                return 1;
+                ok = 1;
+                break;
             }
             continue;
         }
@@ -218,7 +222,8 @@ static int mbim_qmi_transact_to(DADA_MBIM_BRIDGE *b, dm_u32 svc, dm_u16 msg_id,
         if (rem > 100u) rem = 100u;
         WaitForSingleObject(b->QrtrRxEvent, rem);
     }
-    return 0;
+    LeaveCriticalSection(&b->QmiOpLock);
+    return ok;
 }
 
 static int mbim_qmi_transact(DADA_MBIM_BRIDGE *b, dm_u32 svc, dm_u16 msg_id,
@@ -317,15 +322,20 @@ static void append_sms_inbox_file(const DADA_SMS_DECODED *dec, dm_u32 msg_idx, d
 }
 
 static int wwan_send_mbim(DADA_MBIM_BRIDGE *b, const dm_u8 *data, dm_u32 len) {
-    if (b->WwanDev == INVALID_HANDLE_VALUE || !data || len == 0u || len > DADA_WWAN_MBIM_MAX_FRAG) return 0;
-    static DADA_WWAN_MBIM_MSG msg;
-    msg.Length = len;
-    msg.Flags = 0u;
-    memcpy(msg.Data, data, len);
-    DWORD ret = 0;
-    return DeviceIoControl(b->WwanDev, DADA_WWAN_MBIM_TX_IOCTL,
-                           &msg, (DWORD)(offsetof(DADA_WWAN_MBIM_MSG, Data) + len),
-                           NULL, 0, &ret, NULL) ? 1 : 0;
+    if (!b || !data || len == 0u || len > DADA_WWAN_MBIM_MAX_FRAG) return 0;
+    EnterCriticalSection(&b->WwanTxLock);
+    int ok = 0;
+    if (b->WwanDev != INVALID_HANDLE_VALUE) {
+        b->WwanTxBuf.Length = len;
+        b->WwanTxBuf.Flags = 0u;
+        memcpy(b->WwanTxBuf.Data, data, len);
+        DWORD ret = 0;
+        ok = DeviceIoControl(b->WwanDev, DADA_WWAN_MBIM_TX_IOCTL,
+                             &b->WwanTxBuf, (DWORD)(offsetof(DADA_WWAN_MBIM_MSG, Data) + len),
+                             NULL, 0, &ret, NULL) ? 1 : 0;
+    }
+    LeaveCriticalSection(&b->WwanTxLock);
+    return ok;
 }
 
 /* ==================== QMI Cold-Boot Auto-Provision & State Refresh ==================== */
@@ -992,7 +1002,7 @@ static void ensure_wms_initialized(DADA_MBIM_BRIDGE *b) {
     LeaveCriticalSection(&b->WmsOpLock);
 
     /* Push SMS_CONFIG ready indication to WwanSvc so netsh/IMbnSms sees SmsStorageInitialized */
-    static dm_u8 cfg_ind[256];
+    dm_u8 cfg_ind[256];
     dm_u32 ilen = DadaMbimBuildIndSmsConfig(&b->State, cfg_ind, sizeof(cfg_ind));
     if (ilen) wwan_send_mbim(b, cfg_ind, ilen);
 
@@ -1022,7 +1032,7 @@ static void refresh_wms_smsc_if_empty(DADA_MBIM_BRIDGE *b) {
     }
     LeaveCriticalSection(&b->WmsOpLock);
     if (updated) {
-        static dm_u8 cfg_ind[256];
+        dm_u8 cfg_ind[256];
         dm_u32 ilen = DadaMbimBuildIndSmsConfig(&b->State, cfg_ind, sizeof(cfg_ind));
         if (ilen) wwan_send_mbim(b, cfg_ind, ilen);
         MBLOG lb = { { 0 }, 0 };
@@ -1415,15 +1425,19 @@ static int mbim_op_switch_slot(void *ctx, dm_u32 slot_index, DADA_MBIM_STATE *st
     DADA_MBIM_BRIDGE *b = (DADA_MBIM_BRIDGE *)ctx;
     dm_u8 req[64], resp[256];
     dm_u32 rlen = 0;
+    EnterCriticalSection(&b->QmiOpLock);
     dm_u16 txn = ++b->NextQmiTxn;
     dm_u32 n = DadaUimBuildSwitchSlot(req, sizeof(req), txn, 1u /* logical slot 1 */, slot_index + 1u);
     int ok = mbim_qmi_transact(b, DADA_QMI_SVC_UIM, DADA_UIM_SWITCH_SLOT, req, n, txn, resp, sizeof(resp), &rlen);
+    LeaveCriticalSection(&b->QmiOpLock);
     if (ok) {
+        EnterCriticalSection(&b->StateLock);
         st->ActiveSlot = slot_index;
         st->SimIccId[0] = '\0';
         st->SubscriberId[0] = '\0';
         b->SimProvisioned = 0;
         b->SimFirstSeenTick = 0u;
+        LeaveCriticalSection(&b->StateLock);
     }
     MBLOG lb = { { 0 }, 0 };
     ml_str(&lb, "MBIM_SWITCH_SLOT slot="); ml_u32(&lb, slot_index);
@@ -1779,8 +1793,7 @@ static void maybe_refresh_wwansvc_after_fallback(DADA_MBIM_BRIDGE *b) {
     if (DeviceIoControl(b->WwanDev, DADA_WWAN_GET_STATS_IOCTL, NULL, 0, &ws, sizeof(ws), &ret, NULL) &&
         ws.MbimFallback > 0u) {
         b->WwanRefreshed = 1;
-        HANDLE th = CreateThread(NULL, 0, wwansvc_refresh_thread, b, 0, NULL);
-        if (th) CloseHandle(th);
+        b->WwanRefreshThread = CreateThread(NULL, 0, wwansvc_refresh_thread, b, 0, NULL);
     }
 }
 
@@ -1928,11 +1941,16 @@ static DWORD WINAPI mbim_thread_fn(LPVOID param) {
     }
 
     if (b->WwanDev != INVALID_HANDLE_VALUE) {
-        DADA_WWAN_MBIM_ATTACH_REQ det = { 0u, 0u };
-        DWORD dret = 0;
-        DeviceIoControl(b->WwanDev, DADA_WWAN_MBIM_ATTACH_IOCTL, &det, sizeof(det), NULL, 0, &dret, NULL);
-        CloseHandle(b->WwanDev);
+        EnterCriticalSection(&b->WwanTxLock);
+        HANDLE wdev = b->WwanDev;
         b->WwanDev = INVALID_HANDLE_VALUE;
+        if (wdev != INVALID_HANDLE_VALUE) {
+            DADA_WWAN_MBIM_ATTACH_REQ det = { 0u, 0u };
+            DWORD dret = 0;
+            DeviceIoControl(wdev, DADA_WWAN_MBIM_ATTACH_IOCTL, &det, sizeof(det), NULL, 0, &dret, NULL);
+            CloseHandle(wdev);
+        }
+        LeaveCriticalSection(&b->WwanTxLock);
     }
     if (b->OwnsModemTxDev && b->ModemTxDev != INVALID_HANDLE_VALUE) {
         CloseHandle(b->ModemTxDev);
@@ -1962,6 +1980,8 @@ int DadaMbimBridgeStart(DADA_MBIM_BRIDGE *b, HANDLE modem_dev, HANDLE stop_event
     mb_strcpy(b->AudioRoute, sizeof(b->AudioRoute), "earpiece");
     DadaMbimStateInit(&b->State);
     InitializeCriticalSection(&b->QrtrLock);
+    InitializeCriticalSection(&b->QmiOpLock);
+    InitializeCriticalSection(&b->WwanTxLock);
     b->QrtrRxEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
     InitializeCriticalSection(&b->WmsLock);
     InitializeCriticalSection(&b->WmsOpLock);
@@ -1980,15 +2000,21 @@ int DadaMbimBridgeStart(DADA_MBIM_BRIDGE *b, HANDLE modem_dev, HANDLE stop_event
 void DadaMbimBridgeStop(DADA_MBIM_BRIDGE *b) {
     if (!b || !b->Started) return;
     b->Started = 0;
+    if (b->StopEvent) SetEvent(b->StopEvent);
     DadaPhoneIpcStop(&b->PhoneIpc);
     DadaVoiceAudioStop(&b->VoiceAudio);
     if (b->QrtrRxEvent) SetEvent(b->QrtrRxEvent);
     if (b->WmsRxEvent) SetEvent(b->WmsRxEvent);
     if (b->VoiceRxEvent) SetEvent(b->VoiceRxEvent);
     if (b->Thread) {
-        WaitForSingleObject(b->Thread, 2500u);
+        WaitForSingleObject(b->Thread, INFINITE);
         CloseHandle(b->Thread);
         b->Thread = NULL;
+    }
+    if (b->WwanRefreshThread) {
+        WaitForSingleObject(b->WwanRefreshThread, INFINITE);
+        CloseHandle(b->WwanRefreshThread);
+        b->WwanRefreshThread = NULL;
     }
     if (b->QrtrRxEvent) {
         CloseHandle(b->QrtrRxEvent);
@@ -2003,6 +2029,8 @@ void DadaMbimBridgeStop(DADA_MBIM_BRIDGE *b) {
         b->VoiceRxEvent = NULL;
     }
     DeleteCriticalSection(&b->QrtrLock);
+    DeleteCriticalSection(&b->QmiOpLock);
+    DeleteCriticalSection(&b->WwanTxLock);
     DeleteCriticalSection(&b->WmsLock);
     DeleteCriticalSection(&b->WmsOpLock);
     DeleteCriticalSection(&b->VoiceLock);

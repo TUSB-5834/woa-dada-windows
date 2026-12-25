@@ -38,7 +38,9 @@ typedef struct {
     PULONG AddressBits;
     ULONG AddressHint;
     EX_RUNDOWN_REF ClockAccess;
+    EX_RUNDOWN_REF AdapterAccess;
     BOOLEAN ClockStopped;
+    BOOLEAN AdapterActive;
     BOOLEAN DeviceDeleted;
     KEVENT GovernorStop;
     HANDLE GovernorThread;
@@ -101,8 +103,30 @@ NTSTATUS A830SharedCreate(A830_ALLOCATION *allocation) {
         if(!NT_SUCCESS(status)){if(!A830ScanoutFree(Bridge.Adapter,&allocation->Buffer))GpuFree(&allocation->Buffer);goto done;}
         InsertTailList(&Bridge.Shared,&allocation->Entry);
         allocation->References=1;
+        allocation->AuthorizedPids[0]=PsGetCurrentProcessId();
+        allocation->AuthorizedCount=1;
     }
 done:KeReleaseMutex(&Bridge.Lock,FALSE);return status;
+}
+static BOOLEAN SharedIsAuthorizedLocked(const A830_ALLOCATION *allocation,HANDLE pid) {
+    ULONG count=allocation->AuthorizedCount;
+    if(count>RTL_NUMBER_OF(allocation->AuthorizedPids))count=RTL_NUMBER_OF(allocation->AuthorizedPids);
+    for(ULONG i=0;i<count;i++)if(allocation->AuthorizedPids[i]==pid)return TRUE;
+    return FALSE;
+}
+VOID A830SharedAuthorize(A830_ALLOCATION *allocation,HANDLE pid) {
+    if(!allocation || !pid)return;
+    KeWaitForSingleObject(&Bridge.Lock,Executive,KernelMode,FALSE,NULL);
+    if(allocation->References && !allocation->ReleasePending && !SharedIsAuthorizedLocked(allocation,pid)) {
+        ULONG cap=RTL_NUMBER_OF(allocation->AuthorizedPids);
+        if(allocation->AuthorizedCount<cap) {
+            allocation->AuthorizedPids[allocation->AuthorizedCount++]=pid;
+        } else {
+            RtlMoveMemory(&allocation->AuthorizedPids[1],&allocation->AuthorizedPids[2],(cap-2)*sizeof(HANDLE));
+            allocation->AuthorizedPids[cap-1]=pid;
+        }
+    }
+    KeReleaseMutex(&Bridge.Lock,FALSE);
 }
 NTSTATUS A830BridgeReserveDisplay(PVOID context,GPU_BO buffers[2]) {
     A830_ADAPTER *a=context;
@@ -110,7 +134,7 @@ NTSTATUS A830BridgeReserveDisplay(PVOID context,GPU_BO buffers[2]) {
     NTSTATUS status=Bridge.Adapter==a && Bridge.Hardware && Bridge.Hardware->Online?STATUS_SUCCESS:STATUS_DEVICE_NOT_READY;
     if(NT_SUCCESS(status))status=A830ScanoutStart(a);
     if(NT_SUCCESS(status) && !A830ScanoutStagingReady(a))status=STATUS_INSUFFICIENT_RESOURCES;
-    if(NT_SUCCESS(status) && a->Hardware.Submitted>(ULONGLONG)*(volatile ULONG *)a->Hardware.Memory.Cpu)status=STATUS_DEVICE_BUSY;
+    if(NT_SUCCESS(status) && a->Hardware.Submitted>*(volatile ULONGLONG *)a->Hardware.Memory.Cpu)status=STATUS_DEVICE_BUSY;
     for(ULONG i=0;NT_SUCCESS(status) && i<2;i++) {
         status=A830ScanoutStaging(a,i,buffers+i);
         if(NT_SUCCESS(status))status=GpuMap(&a->Hardware,0,buffers+i,0xc0000000ULL+i*0x04000000ULL);
@@ -452,6 +476,9 @@ static NTSTATUS Io(A830_BRIDGE *g,A830_CLIENT *c,PIRP request,ULONG code,ULONG i
         for(PLIST_ENTRY e=g->Shared.Flink;e!=&g->Shared;e=e->Flink) {
             A830_ALLOCATION *allocation=CONTAINING_RECORD(e,A830_ALLOCATION,Entry);
             if(allocation->Buffer.Address==import.Address && import.Size<=allocation->Buffer.Size) {
+                if(!allocation->References || allocation->ReleasePending || !SharedIsAuthorizedLocked(allocation,PsGetProcessId(c->Owner))) {
+                    status=STATUS_ACCESS_DENIED;break;
+                }
                 allocation->References++;c->Imports[slot]=allocation;*(PULONG)out=0x80000000u|(slot+1);bytes=sizeof(ULONG);status=STATUS_SUCCESS;break;
             }
         }
@@ -475,7 +502,7 @@ static NTSTATUS Io(A830_BRIDGE *g,A830_CLIENT *c,PIRP request,ULONG code,ULONG i
             ULONGLONG address=Address(g,bo->Size,0);
             if(!address){GpuFree(bo);status=STATUS_INSUFFICIENT_RESOURCES;break;}
             status=GpuMap(g->Hardware,0,bo,address);
-            if(!NT_SUCCESS(status)){FreeAddress(g,address,bo->Size);GpuStop(g->Hardware);GpuFree(bo);break;}
+            if(!NT_SUCCESS(status)){FreeAddress(g,address,bo->Size);GpuFree(bo);break;}
             KAPC_STATE state;BOOLEAN attach=PsGetCurrentProcess()!=c->Owner;
             if(attach)KeStackAttachProcess(c->Owner,&state);
             __try { c->Maps[i]=MmMapLockedPagesSpecifyCache(bo->Mdl,UserMode,bo->Cached?MmCached:MmWriteCombined,NULL,FALSE,NormalPagePriority|MdlMappingNoExecute); }
@@ -546,8 +573,17 @@ static NTSTATUS Dispatch(PDEVICE_OBJECT device,PIRP request) {
             if(c && c!=(PVOID)(ULONG_PTR)1) {
                 /* Closing the owner file revokes unsubmitted packets. Tokens
                    already transferred to Submit remain pinned and drain normally. */
-                c->Draining=TRUE;KeReleaseMutex(&Bridge.Lock,FALSE);
-                A830CancelRenderedClient(Bridge.Adapter,c->Owner,c->Lease);
+                c->Draining=TRUE;
+                A830_ADAPTER *adapter=NULL;
+                if(Bridge.Adapter && Bridge.AdapterActive && ExAcquireRundownProtection(&Bridge.AdapterAccess))
+                    adapter=Bridge.Adapter;
+                PEPROCESS owner=c->Owner;
+                ULONGLONG lease=c->Lease;
+                if(owner)ObReferenceObject(owner);
+                KeReleaseMutex(&Bridge.Lock,FALSE);
+                if(adapter && owner)A830CancelRenderedClient(adapter,owner,lease);
+                if(adapter)ExReleaseRundownProtection(&Bridge.AdapterAccess);
+                if(owner)ObDereferenceObject(owner);
                 KeWaitForSingleObject(&Bridge.Lock,Executive,KernelMode,FALSE,NULL);
                 DrainClient(c);if(Bridge.Hardware)Cleanup(&Bridge,c);
                 RemoveEntryList(&c->Entry);ExFreePoolWithTag(c,GPU_TAG);stack->FileObject->FsContext=NULL;
@@ -572,6 +608,7 @@ VOID A830BridgeAttach(A830_ADAPTER *adapter) {
     if(!Bridge.Device)return;
     KeWaitForSingleObject(&Bridge.Lock,Executive,KernelMode,FALSE,NULL);
     Bridge.Adapter=adapter;Bridge.Hardware=&adapter->Hardware;
+    if(!Bridge.AdapterActive){ExReInitializeRundownProtection(&Bridge.AdapterAccess);Bridge.AdapterActive=TRUE;}
     if(adapter->Hardware.Online)LoadPowerPolicy(&adapter->Hardware);
     adapter->BridgeAttached=TRUE;
     ResumeClock(&Bridge);
@@ -583,6 +620,7 @@ VOID A830BridgeDetach(A830_ADAPTER *adapter) {
     if(Bridge.Adapter==adapter) {
         adapter->BridgeAttached=FALSE;
         PauseClock(&Bridge);
+        if(Bridge.AdapterActive){Bridge.AdapterActive=FALSE;ExWaitForRundownProtectionRelease(&Bridge.AdapterAccess);}
         for(PLIST_ENTRY entry=Bridge.Clients.Flink;entry!=&Bridge.Clients;entry=entry->Flink)
             Cleanup(&Bridge,CONTAINING_RECORD(entry,A830_CLIENT,Entry));
         Bridge.Adapter=NULL;Bridge.Hardware=NULL;
@@ -614,6 +652,9 @@ NTSTATUS A830BridgeInitialize(PDRIVER_OBJECT object) {
     InitializeListHead(&Bridge.Clients);
     InitializeListHead(&Bridge.Shared);
     ExInitializeRundownProtection(&Bridge.ClockAccess);
+    ExInitializeRundownProtection(&Bridge.AdapterAccess);
+    ExWaitForRundownProtectionRelease(&Bridge.AdapterAccess);
+    Bridge.AdapterActive=FALSE;
     KeInitializeEvent(&Bridge.GovernorStop,NotificationEvent,FALSE);
     UNICODE_STRING name,link,sddl;
     RtlInitUnicodeString(&name,L"\\Device\\QcomGpu");RtlInitUnicodeString(&link,L"\\DosDevices\\QcomGpu");

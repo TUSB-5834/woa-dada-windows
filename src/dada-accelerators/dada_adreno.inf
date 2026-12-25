@@ -55,6 +55,14 @@ gen80000_aqe.fw
 [Render.NativeRegistry]
 HKR,,UserModeDriverName,0x00010000,"%13%\a830_umd.dll","%13%\a830_umd.dll","%13%\a830_umd.dll"
 HKR,,InstalledDisplayDrivers,0x00010000,a830_umd
+HKR,,VulkanDriverName,0x00010000,"%13%\freedreno_icd.json"
+HKR,,OpenGLDriverName,0x00000000,"%13%\a830_gl.dll"
+HKR,,OpenGLVersion,0x00010001,1
+HKR,,OpenGLFlags,0x00010001,1
+
+[Render.NativeRegistryMultiarch]
+HKR,,UserModeDriverName,0x00010000,"%13%\a830_umd.dll","%13%\a830_umd.dll","%13%\a830_umd.dll"
+HKR,,InstalledDisplayDrivers,0x00010000,a830_umd
 HKR,,VulkanDriverName,0x00010000,"%13%\freedreno_icd.json","%13%\freedreno_icd_x64.json"
 HKR,,OpenGLDriverName,0x00000000,"%13%\a830_gl.dll"
 HKR,,OpenGLVersion,0x00010001,1

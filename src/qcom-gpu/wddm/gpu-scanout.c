@@ -311,7 +311,7 @@ NTSTATUS QcomGpuScanoutIssue(PVOID context,ULONGLONG source,ULONG sourceBytes,UL
     /* Only CPU-side HDR conversion requires earlier GPU renders to drain first;
        direct GPU-to-framebuffer copy executes in-order on the GPU ring after
        each batch's CACHE_CLEAN and A830BuildGpuCopy's GPU-side WFI (0x26). */
-    if(needsConvert && a->Hardware.Submitted>(ULONGLONG)*(volatile ULONG *)a->Hardware.Memory.Cpu)return STATUS_DEVICE_BUSY;
+    if(needsConvert && a->Hardware.Submitted>*(volatile ULONGLONG *)a->Hardware.Memory.Cpu)return STATUS_DEVICE_BUSY;
     if(needsConvert) {
         ULONG bpp=A830PixelBytes(activeFormat);
         ULONG hdrPitch=(a->DisplayInfo.Width*4+255)&~255u;
@@ -343,7 +343,7 @@ NTSTATUS QcomGpuScanoutRetire(PVOID context) {
     if(!a->Hardware.Online || !a->Hardware.Memory.Cpu)return STATUS_DEVICE_NOT_READY;
     if(a->Hardware.Fault)return (NTSTATUS)a->Hardware.Fault;
     KeMemoryBarrier();
-    if((ULONGLONG)*(volatile ULONG *)a->Hardware.Memory.Cpu<s->Fence)return STATUS_PENDING;
+    if(*(volatile ULONGLONG *)a->Hardware.Memory.Cpu<s->Fence)return STATUS_PENDING;
     if(A830DpuEnabled(a)) {
         GPU_BO *frame=s->Staging+s->StagingIndex;
         DPU_COPY_ACCESS access={a,frame,s->Address,STATUS_UNSUCCESSFUL};BOOLEAN result=FALSE;
@@ -388,15 +388,21 @@ NTSTATUS QcomGpuScanoutStop(PVOID context) {
     if(KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_DEVICE_STATE;
     if(a->Hardware.Online) {
         NTSTATUS status=GpuWait(&a->Hardware,a->Hardware.Submitted,10000000);
-        if(!NT_SUCCESS(status))return status; /* keep borrowed mapping alive */
-        if(s->Commands.Address)GpuUnmap(&a->Hardware,0,&s->Commands);
-        if(s->HdrConvert.Address)GpuUnmap(&a->Hardware,0,&s->HdrConvert);
+        if(!NT_SUCCESS(status)) {
+            /* Force-quiesce hung GPU before releasing scanout buffers so DMA cannot touch freed pages. */
+            if(a->BridgeAttached)A830BridgeStopHardware(a);
+            else GpuStop(&a->Hardware);
+        }
+        if(a->Hardware.Online) {
+            if(s->Commands.Address)GpuUnmap(&a->Hardware,0,&s->Commands);
+            if(s->HdrConvert.Address)GpuUnmap(&a->Hardware,0,&s->HdrConvert);
 #ifdef DADA_UNIFIED_GPU
-        if(s->ColorShader.Address)GpuUnmap(&a->Hardware,0,&s->ColorShader);
-        if(s->ColorLut.Address)GpuUnmap(&a->Hardware,0,&s->ColorLut);
+            if(s->ColorShader.Address)GpuUnmap(&a->Hardware,0,&s->ColorShader);
+            if(s->ColorLut.Address)GpuUnmap(&a->Hardware,0,&s->ColorLut);
 #endif
-        if(s->Frame.Address)GpuUnmap(&a->Hardware,0,&s->Frame);
-        for(ULONG i=0;i<2;i++)if(s->Staging[i].Address)GpuUnmap(&a->Hardware,0,s->Staging+i);
+            if(s->Frame.Address)GpuUnmap(&a->Hardware,0,&s->Frame);
+            for(ULONG i=0;i<2;i++)if(s->Staging[i].Address)GpuUnmap(&a->Hardware,0,s->Staging+i);
+        }
     }
     REQUEST_ACCESS access={0};access.Adapter=a;access.Take=TRUE;
     NTSTATUS synchronized=SynchronizeRequest(&access);

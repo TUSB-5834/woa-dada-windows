@@ -12,6 +12,7 @@
 #include "voice.h"
 #include "phone_ipc.h"
 #include "voice_audio.h"
+#include "../dada-wwan/wwan_abi.h"
 
 typedef void (*DADA_MBIM_LOG_FN)(const char *line);
 
@@ -32,8 +33,12 @@ typedef struct {
     HANDLE WwanDev;
     HANDLE StopEvent;
     HANDLE Thread;
+    HANDLE WwanRefreshThread;
     HANDLE QrtrRxEvent;
     CRITICAL_SECTION QrtrLock;
+    CRITICAL_SECTION QmiOpLock;
+    CRITICAL_SECTION WwanTxLock;
+    DADA_WWAN_MBIM_MSG WwanTxBuf;
     DADA_MBIM_QRTR_SLOT QrtrQ[DADA_MBIM_QRTR_Q_SLOTS];
     dm_u32 QrtrHead;
     dm_u32 QrtrTail;

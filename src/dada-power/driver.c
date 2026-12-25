@@ -35,6 +35,8 @@ typedef struct {
     KEVENT StopEvent;
     KEVENT McaDoneEvent;
     volatile LONG McaPending;
+    volatile LONG McaSeq;
+    volatile LONG McaDoneSeq;
     DADA_POWER_MCA_REQ McaReq;
     DADA_POWER_MCA_REP McaRep;
     volatile LONG Stopping;
@@ -271,6 +273,8 @@ static VOID on_pmic_notify(void *ctx, dp_u32 owner, dp_u32 notify_type, const dp
     if (owner == DP_OWNER_USBC_PAN && (notify_type & 0xFFu) == DP_USBC_NOTIFY_IND && data && len >= 8u) {
         dp_u32 svid = (notify_type >> 16) & 0xFFFFu;
         if (svid == 0u) svid = (dp_u32)data[6] | ((dp_u32)data[7] << 8);
+        KIRQL irql;
+        KeAcquireSpinLock(&c->StatusLock, &irql);
         c->PanNotifyCount++;
         c->PanAckPort = data[0];
         c->PanOrient  = data[1]; /* 0=CC1(NORMAL), 1=CC2(REVERSE), 2=NONE */
@@ -288,6 +292,7 @@ static VOID on_pmic_notify(void *ctx, dp_u32 owner, dp_u32 notify_type, const dp
             c->PanHpdIrq   = 0u;
             c->PanHpdKnown = TRUE;
         }
+        KeReleaseSpinLock(&c->StatusLock, irql);
         c->PanNeedAck = 1u;
         c->DirtyFromNotify = 1u;
         c->UcsiDirty = 1u;
@@ -500,21 +505,24 @@ static VOID worker_tick(DP_CONTEXT *c, ULONG tick_no) {
             (void)DpPmicPanSendCmd(&c->Pmic, DP_ALTMODE_PAN_ACK, c->PanAckPort);
         }
 
-        if (InterlockedCompareExchange(&c->McaPending, 0, 0) != 0) {
+        LONG mca_seq = InterlockedExchange(&c->McaPending, 0);
+        if (mca_seq != 0) {
+            DADA_POWER_MCA_REQ mca_req = c->McaReq;
             DADA_POWER_MCA_REP rep;
             RtlZeroMemory(&rep, sizeof(rep));
-            rep.PropId = c->McaReq.PropId;
-            dp_u32 len = c->McaReq.DataLen;
+            rep.PropId = mca_req.PropId;
+            dp_u32 len = mca_req.DataLen;
             if (len == 0u || len > sizeof(rep.Data)) len = sizeof(rep.Data);
-            if (c->McaReq.IsWrite) {
-                rep.Ok = DpPmicMcaWriteBuf(&c->Pmic, c->McaReq.PropId, c->McaReq.Data, len,
+            if (mca_req.IsWrite) {
+                rep.Ok = DpPmicMcaWriteBuf(&c->Pmic, mca_req.PropId, mca_req.Data, len,
                                            &rep.RemoteRc, on_pmic_notify, c) ? 1u : 0u;
             } else {
-                rep.Ok = DpPmicMcaReadBuf(&c->Pmic, c->McaReq.PropId, rep.Data, len,
+                rep.Ok = DpPmicMcaReadBuf(&c->Pmic, mca_req.PropId, rep.Data, len,
                                           &rep.RemoteRc, on_pmic_notify, c) ? 1u : 0u;
             }
             c->McaRep = rep;
-            InterlockedExchange(&c->McaPending, 0);
+            KeMemoryBarrier();
+            InterlockedExchange(&c->McaDoneSeq, mca_seq);
             KeSetEvent(&c->McaDoneEvent, IO_NO_INCREMENT, FALSE);
         }
 
@@ -924,10 +932,13 @@ static VOID DpWorkerThread(PVOID ctx) {
         (void)KeWaitForSingleObject(&c->WakeEvent, Executive, KernelMode, FALSE, &timeout);
         KeClearEvent(&c->WakeEvent);
     }
-    if (InterlockedExchange(&c->McaPending, 0) != 0) {
+    LONG exit_mca_seq = InterlockedExchange(&c->McaPending, 0);
+    if (exit_mca_seq != 0) {
         RtlZeroMemory(&c->McaRep, sizeof(c->McaRep));
         c->McaRep.PropId = c->McaReq.PropId;
         c->McaRep.RemoteRc = 0xDEAD0002u;
+        KeMemoryBarrier();
+        InterlockedExchange(&c->McaDoneSeq, exit_mca_seq);
         KeSetEvent(&c->McaDoneEvent, IO_NO_INCREMENT, FALSE);
     }
     /* Mandatory safe shutdown: disable SC8585 CP switching over local I2C5 before exit.
@@ -1138,17 +1149,39 @@ static VOID EvtIoDeviceControl(WDFQUEUE queue, WDFREQUEST request, size_t out_le
         if (!NT_SUCCESS(st)) { WdfRequestComplete(request, st); return; }
 
         WdfWaitLockAcquire(c->McaIoLock, NULL);
+        LONG seq = InterlockedIncrement(&c->McaSeq);
+        if (seq == 0) seq = InterlockedIncrement(&c->McaSeq);
         KeClearEvent(&c->McaDoneEvent);
         c->McaReq = *req;
-        InterlockedExchange(&c->McaPending, 1);
+        KeMemoryBarrier();
+        InterlockedExchange(&c->McaPending, seq);
         KeSetEvent(&c->WakeEvent, IO_NO_INCREMENT, FALSE);
-        LARGE_INTEGER tmo;
-        tmo.QuadPart = -3000LL * 10000LL;
-        NTSTATUS wst = KeWaitForSingleObject(&c->McaDoneEvent, Executive, KernelMode, FALSE, &tmo);
-        if (wst == STATUS_SUCCESS) {
-            *rep = c->McaRep;
-        } else {
-            InterlockedExchange(&c->McaPending, 0);
+        ULONGLONG deadline = KeQueryInterruptTime() + 3000ULL * 10000ULL;
+        BOOLEAN matched = FALSE;
+        for (;;) {
+            ULONGLONG now = KeQueryInterruptTime();
+            if (now >= deadline) break;
+            LARGE_INTEGER tmo;
+            tmo.QuadPart = -(LONGLONG)(deadline - now);
+            NTSTATUS wst = KeWaitForSingleObject(&c->McaDoneEvent, Executive, KernelMode, FALSE, &tmo);
+            if (wst != STATUS_SUCCESS) break;
+            if (InterlockedCompareExchange(&c->McaDoneSeq, 0, 0) == seq) {
+                KeMemoryBarrier();
+                *rep = c->McaRep;
+                matched = TRUE;
+                break;
+            }
+            /* Stale completion from an earlier timed-out request; keep waiting for our seq. */
+            KeClearEvent(&c->McaDoneEvent);
+            if (InterlockedCompareExchange(&c->McaDoneSeq, 0, 0) == seq) {
+                KeMemoryBarrier();
+                *rep = c->McaRep;
+                matched = TRUE;
+                break;
+            }
+        }
+        if (!matched) {
+            (VOID)InterlockedCompareExchange(&c->McaPending, 0, seq);
             RtlZeroMemory(rep, sizeof(*rep));
             rep->PropId = req->PropId;
             rep->RemoteRc = 0xDEAD0001u;
@@ -1170,6 +1203,14 @@ static VOID EvtIoDeviceControl(WDFQUEUE queue, WDFREQUEST request, size_t out_le
         st = WdfRequestRetrieveOutputBuffer(request, sizeof(*rep), (PVOID *)&rep, NULL);
         if (!NT_SUCCESS(st)) { WdfRequestComplete(request, st); return; }
 
+        dp_i32 snap_cc_orient = 0;
+        {
+            KIRQL irql;
+            KeAcquireSpinLock(&c->StatusLock, &irql);
+            snap_cc_orient = c->Snapshot.TypecCcOrient;
+            KeReleaseSpinLock(&c->StatusLock, irql);
+        }
+
         WdfWaitLockAcquire(c->Lock, NULL);
         if (req->Op == DADA_DP_OP_PROBE) {
             DpHwProbe(&c->DpHw, &c->I2c3, c->Gpio152, rep);
@@ -1178,8 +1219,8 @@ static VOID EvtIoDeviceControl(WDFQUEUE queue, WDFREQUEST request, size_t out_le
         } else if (req->Op == DADA_DP_OP_SELFTEST_SBU) {
             DpHwSelfTestSbu(&c->DpHw, &c->I2c3, c->Gpio152, rep);
         } else if (req->Op == DADA_DP_OP_ENABLE_TPG) {
-            BOOLEAN rev = (req->ReverseCc2 == 2u) || (req->ReverseCc2 == 1u) ||
-                          (req->ReverseCc2 == 0u && c->Snapshot.TypecCcOrient == 2);
+            BOOLEAN rev = (req->ReverseCc2 == 2u) ||
+                          (req->ReverseCc2 == 0u && snap_cc_orient == 2);
             DpHwEnableTpg(&c->DpHw, &c->I2c3, rev, req->Lanes ? req->Lanes : 2u, rep);
         } else if (req->Op == DADA_DP_OP_DISABLE) {
             DpHwDisable(&c->DpHw, &c->I2c3);
@@ -1188,7 +1229,7 @@ static VOID EvtIoDeviceControl(WDFQUEUE queue, WDFREQUEST request, size_t out_le
             rep->Ok = 1u;
         } else if (req->Op == DADA_DP_OP_DUMP_DPCD) {
             BOOLEAN rev = (req->ReverseCc2 == 2u) ||
-                          (req->ReverseCc2 == 0u && c->Snapshot.TypecCcOrient == 2);
+                          (req->ReverseCc2 == 0u && snap_cc_orient == 2);
             DpHwDumpDpcd(&c->DpHw, &c->I2c3, rev, rep);
         } else {
             RtlZeroMemory(rep, sizeof(*rep));
@@ -1211,27 +1252,35 @@ static VOID EvtIoDeviceControl(WDFQUEUE queue, WDFREQUEST request, size_t out_le
         if (!NT_SUCCESS(st)) { WdfRequestComplete(request, st); return; }
 
         DADA_POWER_DP_VIDEO_REQ req_copy = *req;
-        BOOLEAN snap_attached = (c->Snapshot.TypecCcOrient == 1 || c->Snapshot.TypecCcOrient == 2 ||
-                                 c->Snapshot.UsbOnline != 0 || c->Snapshot.UcsiConnected != 0 ||
-                                 c->Snapshot.PdDataRole == 2 || c->Snapshot.OtgBoostEnStat != 0);
+        DADA_POWER_STATUS_REP snap_copy;
+        BOOLEAN pan_hpd_known = FALSE;
+        dp_u32 pan_hpd_state = 0u, pan_orient = 0xffu;
+        {
+            KIRQL irql;
+            KeAcquireSpinLock(&c->StatusLock, &irql);
+            snap_copy     = c->Snapshot;
+            pan_hpd_known = c->PanHpdKnown;
+            pan_hpd_state = c->PanHpdState;
+            pan_orient    = c->PanOrient;
+            KeReleaseSpinLock(&c->StatusLock, irql);
+        }
+        BOOLEAN snap_attached = (snap_copy.TypecCcOrient == 1 || snap_copy.TypecCcOrient == 2 ||
+                                 snap_copy.UsbOnline != 0 || snap_copy.UcsiConnected != 0 ||
+                                 snap_copy.PdDataRole == 2 || snap_copy.OtgBoostEnStat != 0);
         dp_u32 det_orient = 0u;
-        if (c->PanHpdKnown) {
-            if (c->PanHpdState != 0u && snap_attached) {
-                if (c->PanOrient == 0u || c->PanOrient == 1u) {
-                    det_orient = (c->PanOrient == 1u) ? 2u : 1u;
-                } else if (c->Snapshot.TypecCcOrient == 1 || c->Snapshot.TypecCcOrient == 2) {
-                    det_orient = (dp_u32)c->Snapshot.TypecCcOrient;
-                } else if (c->Typec.ActiveOrient == 1u || c->Typec.ActiveOrient == 2u) {
-                    det_orient = c->Typec.ActiveOrient;
+        if (pan_hpd_known) {
+            if (pan_hpd_state != 0u && snap_attached) {
+                if (pan_orient == 0u || pan_orient == 1u) {
+                    det_orient = (pan_orient == 1u) ? 2u : 1u;
+                } else if (snap_copy.TypecCcOrient == 1 || snap_copy.TypecCcOrient == 2) {
+                    det_orient = (dp_u32)snap_copy.TypecCcOrient;
                 }
             }
-        } else if (c->Snapshot.TypecCcOrient == 1 || c->Snapshot.TypecCcOrient == 2) {
-            det_orient = (dp_u32)c->Snapshot.TypecCcOrient;
-        } else if (snap_attached && (c->Typec.ActiveOrient == 1u || c->Typec.ActiveOrient == 2u)) {
-            det_orient = c->Typec.ActiveOrient;
+        } else if (snap_copy.TypecCcOrient == 1 || snap_copy.TypecCcOrient == 2) {
+            det_orient = (dp_u32)snap_copy.TypecCcOrient;
         }
         if (req_copy.Op == DADA_DP_VID_OP_PROBE_EDID && req_copy.ReverseCc2 == 0u &&
-            c->PanHpdKnown && c->PanHpdState == 0u) {
+            pan_hpd_known && pan_hpd_state == 0u) {
             RtlZeroMemory(rep, sizeof(*rep));
             rep->Size    = sizeof(*rep);
             rep->Version = DADA_POWER_ABI_VERSION;
@@ -1241,6 +1290,10 @@ static VOID EvtIoDeviceControl(WDFQUEUE queue, WDFREQUEST request, size_t out_le
             return;
         }
         WdfWaitLockAcquire(c->Lock, NULL);
+        if (det_orient == 0u && snap_attached && (!pan_hpd_known || pan_hpd_state != 0u) &&
+            (c->Typec.ActiveOrient == 1u || c->Typec.ActiveOrient == 2u)) {
+            det_orient = c->Typec.ActiveOrient;
+        }
         DpHwVideoControl(&c->DpHw, &c->I2c3, det_orient, &req_copy, rep);
         WdfWaitLockRelease(c->Lock);
         WdfRequestCompleteWithInformation(request, STATUS_SUCCESS, sizeof(*rep));
@@ -1378,9 +1431,12 @@ static NTSTATUS EvtDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init) {
     st = DpPmicCreate(&c->Pmic, device, &c->Stopping, &c->StopEvent);
     if (!NT_SUCCESS(st)) return st;
 
-    st = WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &c->Lock);
+    WDF_OBJECT_ATTRIBUTES lock_attrs;
+    WDF_OBJECT_ATTRIBUTES_INIT(&lock_attrs);
+    lock_attrs.ParentObject = device;
+    st = WdfWaitLockCreate(&lock_attrs, &c->Lock);
     if (!NT_SUCCESS(st)) return st;
-    st = WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &c->McaIoLock);
+    st = WdfWaitLockCreate(&lock_attrs, &c->McaIoLock);
     if (!NT_SUCCESS(st)) return st;
 
     st = WdfDeviceCreateSymbolicLink(device, &dos_name);

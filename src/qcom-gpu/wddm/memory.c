@@ -124,6 +124,7 @@ NTSTATUS APIENTRY A830Escape(HANDLE adapter,const DXGKARG_ESCAPE *p) {
     DXGKARG_RELEASE_HANDLE release=NULL;
     A830_ALLOCATION *allocation=a->Dxgk.DxgkCbAcquireHandleData(&get,&release);
     if(!allocation || !allocation->Buffer.Mdl){if(release){DXGKARGCB_RELEASEHANDLEDATA drop={release,DXGK_HANDLE_ALLOCATION};a->Dxgk.DxgkCbReleaseHandleData(drop);}return STATUS_INVALID_HANDLE;}
+    A830SharedAuthorize(allocation,PsGetCurrentProcessId());
     address->Address=allocation->Buffer.Address;address->Size=allocation->Buffer.Size;
     address->Pitch=allocation->Resource.Pitch;address->Format=allocation->Resource.Format;
     if(release){DXGKARGCB_RELEASEHANDLEDATA drop={release,DXGK_HANDLE_ALLOCATION};a->Dxgk.DxgkCbReleaseHandleData(drop);}

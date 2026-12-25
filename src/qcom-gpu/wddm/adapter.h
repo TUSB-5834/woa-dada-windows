@@ -150,8 +150,9 @@ static __forceinline VOID A830WakeDisplay(A830_ADAPTER *a) {
 }
 typedef struct { A830_ADAPTER *Adapter; A830_PROCESS *Process; } A830_DEVICE;
 struct A830_CONTEXT { A830_ADAPTER *Adapter; PEPROCESS Process; PKEVENT Completion; GPU_BO CompletionBuffer; PVOID CompletionMap; EX_RUNDOWN_REF Jobs; LIST_ENTRY Entry; ULONGLONG NotifiedSequence; KSPIN_LOCK TokenLock; LIST_ENTRY Rendered; BOOLEAN Closing,Virtual,System; ULONG Node; ULONGLONG ClientLease; A830_PROCESS *AddressSpace; };
-struct A830_ALLOCATION { A830_RESOURCE Resource; LIST_ENTRY Entry; GPU_BO Buffer; ULONG References; ULONGLONG ReleaseFence; BOOLEAN ReleasePending; volatile LONG ScanoutReferences;D3DGPU_PHYSICAL_ADDRESS Resident; };
+struct A830_ALLOCATION { A830_RESOURCE Resource; LIST_ENTRY Entry; GPU_BO Buffer; ULONG References; ULONGLONG ReleaseFence; BOOLEAN ReleasePending; volatile LONG ScanoutReferences; D3DGPU_PHYSICAL_ADDRESS Resident; HANDLE AuthorizedPids[16]; ULONG AuthorizedCount; };
 NTSTATUS A830SharedCreate(A830_ALLOCATION *allocation);
+VOID A830SharedAuthorize(A830_ALLOCATION *allocation,HANDLE pid);
 VOID A830SharedDestroy(A830_ALLOCATION *allocation);
 NTSTATUS APIENTRY A830Escape(HANDLE adapter,const DXGKARG_ESCAPE *args);
 VOID A830FinishJob(A830_JOB *job,BOOLEAN signal);

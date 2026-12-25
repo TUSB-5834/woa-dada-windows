@@ -101,7 +101,7 @@ VOID A830FinishJob(A830_JOB *job,BOOLEAN signal) {
     }
     A830ReleasePrepared(job->Dma.Prepared);job->Dma.Prepared=NULL;
     PKEVENT event=job->Dma.Completion;job->Dma.Completion=NULL;
-    if(event){KeSetEvent(event,IO_NO_INCREMENT,FALSE);ObDereferenceObject(event);}
+    if(event){KeSetEvent(event,IO_NO_INCREMENT,FALSE);ObDereferenceObjectDeferDelete(event);}
     if(c){ExReleaseRundownProtection(&c->Jobs);job->Dma.Context=NULL;}
 }
 static VOID CancelIncoming(A830_ADAPTER *a,const A830_DMA *dma) {

@@ -99,12 +99,14 @@ static NTSTATUS StartWorker(A830_ADAPTER *a) {
 }
 NTSTATUS A830AdapterStop(PVOID context) {
     A830_ADAPTER *a=context;
+    NTSTATUS status=STATUS_SUCCESS;
 
     StopWorker(a);
 #ifndef DADA_RENDER_ONLY
     NTSTATUS display=A830DpuStop(a);
-    if(!NT_SUCCESS(display))return display;
-    NTSTATUS copied=QcomGpuScanoutStop(a);if(!NT_SUCCESS(copied))return copied;
+    if(!NT_SUCCESS(display) && NT_SUCCESS(status))status=display;
+    NTSTATUS copied=QcomGpuScanoutStop(a);
+    if(!NT_SUCCESS(copied) && NT_SUCCESS(status))status=copied;
 #endif
     A830BridgeDetach(a);
     GpuStop(&a->Hardware);A830MemoryStop(a);GpuUnbind(&a->Hardware);
@@ -112,7 +114,7 @@ NTSTATUS A830AdapterStop(PVOID context) {
 #ifndef DADA_RENDER_ONLY
     A830DisplayStop(a);
 #endif
-    return STATUS_SUCCESS;
+    return status;
 }
 static NTSTATUS Start(PVOID context,PDXGK_START_INFO start,PDXGKRNL_INTERFACE dxgk,PULONG sources,PULONG children) {
     UNREFERENCED_PARAMETER(start);

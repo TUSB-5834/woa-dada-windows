@@ -294,15 +294,28 @@ static __forceinline void wr32(PUCHAR base, dp_u32 off, dp_u32 val) {
     KeMemoryBarrier();
 }
 
+static void dp_delay_us(ULONG us) {
+    if (us >= 500u && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        LARGE_INTEGER d;
+        d.QuadPart = -(LONGLONG)us * 10LL;
+        KeDelayExecutionThread(KernelMode, FALSE, &d);
+    } else if (us > 0u) {
+        KeStallExecutionProcessor(us);
+    }
+}
+
 static BOOLEAN poll_mask(PUCHAR base, dp_u32 off, dp_u32 mask, dp_u32 want, ULONG timeout_us, dp_u32 *last_out) {
     dp_u32 v = 0u;
-    for (ULONG elapsed = 0; elapsed <= timeout_us; elapsed += 50u) {
+    ULONG elapsed = 0u;
+    while (elapsed <= timeout_us) {
         v = rd32(base, off);
         if ((v & mask) == want) {
             if (last_out) *last_out = v;
             return TRUE;
         }
-        KeStallExecutionProcessor(50u);
+        ULONG step = (elapsed < 500u) ? 50u : 1000u;
+        dp_delay_us(step);
+        elapsed += step;
     }
     if (last_out) *last_out = v;
     return FALSE;
@@ -555,7 +568,7 @@ static void qmp_dp_tx_enable_tsync(
     }
 
     wr32(phy, DP_PHY_CFG, 0x18u);
-    KeStallExecutionProcessor(2000u);
+    dp_delay_us(2000u);
     wr32(phy, DP_PHY_CFG, 0x19u);
     (void)poll_mask(phy, DP_PHY_STATUS_V6, 0x02u, 0x02u, 10000u, &st6);
 
@@ -653,25 +666,31 @@ static BOOLEAN qmp_dp_power_on_and_lock(
     /* Poll V8 (0x2F0/0x2C8, sm8750 qmp_v8_usb3phy_regs_layout) AND V6 (0x1F8/0x1D0) simultaneously */
     dp_u32 cr6 = 0u, cr8 = 0u, cmn6 = 0u, cmn8 = 0u, st6 = 0u, st8 = 0u;
     BOOLEAN ok_cr = FALSE, ok_cmn = FALSE, ok_phy = FALSE;
-    for (ULONG us = 0u; us <= 10000u; us += 50u) {
+    for (ULONG us = 0u; us <= 10000u;) {
         cr6 = rd32(com, COM_C_READY_STATUS_V6);
         cr8 = rd32(com, COM_C_READY_STATUS_V8);
         if (((cr8 & 0x01u) != 0u) || ((cr6 & 0x01u) != 0u)) { ok_cr = TRUE; break; }
-        KeStallExecutionProcessor(50u);
+        ULONG step = (us < 500u) ? 50u : 1000u;
+        dp_delay_us(step);
+        us += step;
     }
-    for (ULONG us = 0u; us <= 10000u; us += 50u) {
+    for (ULONG us = 0u; us <= 10000u;) {
         cmn6 = rd32(com, COM_CMN_STATUS_V6);
         cmn8 = rd32(com, COM_CMN_STATUS_V8);
         if (((cmn8 & 0x03u) == 0x03u) || ((cmn6 & 0x03u) == 0x03u)) { ok_cmn = TRUE; break; }
-        KeStallExecutionProcessor(50u);
+        ULONG step = (us < 500u) ? 50u : 1000u;
+        dp_delay_us(step);
+        us += step;
     }
 
     wr32(phy, DP_PHY_CFG, 0x19u);
-    for (ULONG us = 0u; us <= 10000u; us += 50u) {
+    for (ULONG us = 0u; us <= 10000u;) {
         st6 = rd32(phy, DP_PHY_STATUS_V6);
         st8 = rd32(phy, DP_PHY_STATUS_V8);
         if (((st6 & 0x03u) == 0x03u) || ((st8 & 0x03u) == 0x03u)) { ok_phy = TRUE; break; }
-        KeStallExecutionProcessor(50u);
+        ULONG step = (us < 500u) ? 50u : 1000u;
+        dp_delay_us(step);
+        us += step;
     }
 
     if (run_tsync_now) {
@@ -692,7 +711,7 @@ static void qmp_dp_power_off_hw(DP_HW_CTX *hw, dp_u32 restore_com_mode) {
     wr32(hw->Qmp + QMP_DP_PHY_OFF, DP_PHY_CFG, 0x00u);
     wr32(hw->Qmp + QMP_DP_PHY_OFF, DP_PHY_PD_CTL, 0x02u); /* DP_PHY_PD_CTL_PSR_PWRDN */
     wr32(hw->Qmp, QMP_COM_TYPEC_CTRL, hw->SavedComTypec & 0xFFu);
-    wr32(hw->Qmp, QMP_COM_PHY_MODE_CTRL, (restore_com_mode & 0x01u) ? 0x01u : (restore_com_mode & 0x01u));
+    wr32(hw->Qmp, QMP_COM_PHY_MODE_CTRL, restore_com_mode & 0x01u);
 }
 
 VOID DpHwProbe(DP_HW_CTX *hw, DP_I2C_BUS *i2c3, PUCHAR gpio152, DADA_POWER_DP_REP *rep) {
@@ -785,6 +804,7 @@ VOID DpHwSelfTestPll(DP_HW_CTX *hw, DP_I2C_BUS *i2c3, PUCHAR gpio152, DADA_POWER
 
     dp_u32 orig_mode = rd32(hw->Qmp, QMP_COM_PHY_MODE_CTRL) & 0xFFu;
     dp_u32 orig_ovrd = rd32(hw->Qmp, QMP_COM_RESET_OVRD_CTRL) & 0xFFu;
+    hw->SavedComTypec = rd32(hw->Qmp, QMP_COM_TYPEC_CTRL) & 0xFFu;
     dp_u32 cr = 0u, cmn = 0u, st = 0u;
     static const dp_u32 kTestRates[3] = { 1620u, 2700u, 5400u };
     dp_u32 mask = 0u;
@@ -919,10 +939,12 @@ BOOLEAN DpHwAuxTransfer(
         wr32(hw->DpCtrl, REG_DP_AUX_TRANS_CTRL, ctrl);
 
         dp_u32 intr = 0u;
-        for (ULONG us = 0; us < 40000u; us += 100u) {
+        for (ULONG us = 0; us < 40000u;) {
             intr = rd32(hw->DpCtrl, REG_DP_INTR_STATUS);
             if (intr & ((1u << 3) | err_mask)) break;
-            KeStallExecutionProcessor(100u);
+            ULONG step = (us < 500u) ? 100u : 1000u;
+            dp_delay_us(step);
+            us += step;
         }
         g_last_aux_intr = intr;
         g_last_aux_status = rd32(hw->DpCtrl, REG_DP_AUX_STATUS);
@@ -949,7 +971,7 @@ BOOLEAN DpHwAuxTransfer(
         }
 
         if ((intr & defer_mask) != 0u || (!native && (intr & (1u << 18)) != 0u && attempt < 4u)) {
-            KeStallExecutionProcessor(2000u);
+            dp_delay_us(2000u);
             continue;
         }
         break;
@@ -969,7 +991,7 @@ VOID DpHwEnableTpg(
 ) {
     if (hw && hw->DpActive) {
         DpHwDisable(hw, i2c3);
-        KeStallExecutionProcessor(5000u);
+        dp_delay_us(5000u);
     }
     DpHwProbe(hw, i2c3, NULL, rep);
     rep->Op = DADA_DP_OP_ENABLE_TPG;
@@ -997,7 +1019,7 @@ VOID DpHwEnableTpg(
     (void)enable_branch(hw->Dispcc, DISPCC_DPTX0_AUX_CBCR, &hw->AuxClkAdded);
     wr32(hw->DpCtrl, REG_DP_PHY_CTRL, 0u);
     wr32(hw->DpCtrl, REG_DP_AUX_CTRL, 0x12u);
-    KeStallExecutionProcessor(1000u);
+    dp_delay_us(1000u);
     wr32(hw->DpCtrl, REG_DP_AUX_CTRL, 0x10u);
     wr32(hw->DpCtrl, REG_DP_TIMEOUT_COUNT, 0xFFFFu);
     wr32(hw->DpCtrl, REG_DP_AUX_LIMITS, 0xFFFFu);
@@ -1028,19 +1050,19 @@ VOID DpHwEnableTpg(
             wr32(hw->Qmp + QMP_DP_PHY_OFF, DP_PHY_CFG, 0x00u);
             wr32(hw->Qmp + QMP_DP_PHY_OFF, DP_PHY_MODE, reverse_cc2 ? 0x4Cu : 0x5Cu);
             qmp_dp_aux_init_hw(hw);
-            KeStallExecutionProcessor(1000u);
+            dp_delay_us(1000u);
         } else if (pass == 2u) {
             dp_u32 cr0 = 0u, cmn0 = 0u, st0 = 0u;
             (void)qmp_dp_power_on_and_lock(hw, 1620u, 2u, reverse_cc2, 0x0Au, 0x03u, 0x00u, TRUE, 0u, &cr0, &cmn0, &st0);
-            KeStallExecutionProcessor(2000u);
+            dp_delay_us(2000u);
         }
         for (unsigned si = 0u; si < 2u; si++) {
             if (i2c3 && rep->WcdPresent) {
                 (void)DpWcd939xSetAuxMode(i2c3, TRUE, sbu_candidates[si], TRUE);
-                KeStallExecutionProcessor(20000u);
+                dp_delay_us(20000u);
             }
             wr32(hw->DpCtrl, REG_DP_AUX_CTRL, 0x12u);
-            KeStallExecutionProcessor(1000u);
+            dp_delay_us(1000u);
             wr32(hw->DpCtrl, REG_DP_AUX_CTRL, 0x10u);
             wr32(hw->DpCtrl, REG_DP_TIMEOUT_COUNT, 0xFFFFu);
             wr32(hw->DpCtrl, REG_DP_AUX_LIMITS, 0xFFFFu);
@@ -1064,7 +1086,7 @@ VOID DpHwEnableTpg(
         dp_u8 pwr = 1u;
         BOOLEAN d0_ok = DpHwAuxTransfer(hw, TRUE, FALSE, 0x00600u, &pwr, 1u, FALSE, &got);
         edid_diag = (d0_ok ? 0x10000000u : 0u) | (g_last_aux_intr & 0x0FFFFFFFu);
-        KeStallExecutionProcessor(5000u);
+        dp_delay_us(5000u);
     }
 
     DP_EDID_MODE mode;
@@ -1174,7 +1196,7 @@ VOID DpHwEnableTpg(
         /* Step 3: Enable TX drivers & pulse TSYNC (0x18->0x19) AFTER link clocks are running! */
         qmp_dp_tx_enable_tsync(hw, try_rate, try_phy_l, variants[vi].PhyRev, 0x0Au);
         wr32(hw->DpCtrl, REG_DP_AUX_CTRL, 0x12u);
-        KeStallExecutionProcessor(500u);
+        dp_delay_us(500u);
         wr32(hw->DpCtrl, REG_DP_AUX_CTRL, 0x10u);
         wr32(hw->DpCtrl, REG_DP_TIMEOUT_COUNT, 0xFFFFu);
         wr32(hw->DpCtrl, REG_DP_AUX_LIMITS, 0xFFFFu);
@@ -1185,13 +1207,13 @@ VOID DpHwEnableTpg(
         wr32(hw->DpCtrl, REG_DP_TPG_MAIN_CONTROL, 0x00u);
         wr32(hw->DpCtrl, REG_DP_STATE_CTRL, 0x00u);
         wr32(hw->DpCtrl, REG_DP_MAINLINK_CTRL, 0x02u);
-        KeStallExecutionProcessor(1000u);
+        dp_delay_us(1000u);
         wr32(hw->DpCtrl, REG_DP_MAINLINK_CTRL, 0x00u);
         wr32(hw->DpCtrl, REG_DP_LANE_MAPPING, 0xE4u);
         dp_u32 cfg = 0x01u | ((dp_u32)(try_lanes - 1u) << 4) | (1u << 8) | (caps.EnhancedFraming ? 0x40u : 0u);
         wr32(hw->DpCtrl, REG_DP_CONFIG_CTRL, cfg);
         wr32(hw->DpCtrl, REG_DP_MAINLINK_CTRL, 0x02000001u); /* ENABLE | FB_BOUNDARY_SEL */
-        KeStallExecutionProcessor(1000u);
+        dp_delay_us(1000u);
 
         clk_active = rd32(hw->DpCtrl, REG_DP_CLK_ACTIVE);
         clk_ctrl   = rd32(hw->DpCtrl, REG_DP_CLK_CTRL);
@@ -1220,7 +1242,7 @@ VOID DpHwEnableTpg(
         RtlZeroMemory(lst, sizeof(lst));
         BOOLEAN v_cr = FALSE, v_eq = FALSE;
         for (unsigned tries = 0; tries < 5u; tries++) {
-            KeStallExecutionProcessor(1000u);
+            dp_delay_us(1000u);
             if (!DpHwAuxTransfer(hw, TRUE, TRUE, 0x00202u, lst, 6u, FALSE, &got)) break;
             if (DpCheckCrDone(lst, try_lanes)) { v_cr = TRUE; break; }
             dp_u8 vs[4], pe[4];
@@ -1249,7 +1271,7 @@ VOID DpHwEnableTpg(
             tp1[0] = dpcd_pat;
             (void)DpHwAuxTransfer(hw, TRUE, FALSE, 0x00102u, tp1, 1u + try_lanes, FALSE, &got);
             for (unsigned tries = 0; tries < 6u; tries++) {
-                KeStallExecutionProcessor(eq_wait_us);
+                dp_delay_us(eq_wait_us);
                 if (!DpHwAuxTransfer(hw, TRUE, TRUE, 0x00202u, lst, 6u, FALSE, &got)) break;
                 if (DpCheckEqDone(lst, try_lanes)) { v_eq = TRUE; break; }
                 dp_u8 vs[4], pe[4];
@@ -1370,7 +1392,7 @@ VOID DpHwEnableTpg(
         dp_u8 err_cnt[2] = {0};
         /* First read clears any stale link-training symbol errors */
         (void)DpHwAuxTransfer(hw, TRUE, TRUE, 0x00210u, err_cnt, 2u, FALSE, &got);
-        KeStallExecutionProcessor(60000u);
+        dp_delay_us(60000u);
         dp_u32 intr2 = rd32(hw->DpCtrl, REG_DP_INTR_STATUS2);
         (void)DpHwAuxTransfer(hw, TRUE, TRUE, 0x00202u, post_lst, 6u, FALSE, &got);
         (void)DpHwAuxTransfer(hw, TRUE, TRUE, 0x00210u, err_cnt, 2u, FALSE, &got);
@@ -1514,9 +1536,9 @@ static BOOLEAN probe_dpcd_and_edid_locked(
 
     if (!hw->DpActive) {
         wr32(hw->DpCtrl, REG_DP_SW_RESET, 0x01u);
-        KeStallExecutionProcessor(1000u);
+        dp_delay_us(1000u);
         wr32(hw->DpCtrl, REG_DP_SW_RESET, 0x00u);
-        KeStallExecutionProcessor(1000u);
+        dp_delay_us(1000u);
     }
     wr32(hw->DpCtrl, REG_DP_PHY_CTRL, 0u);
     wr32(hw->DpCtrl, REG_DP_HPD_CTRL, 0x01u);
@@ -1541,21 +1563,21 @@ static BOOLEAN probe_dpcd_and_edid_locked(
             wr32(hw->Qmp + QMP_DP_PHY_OFF, DP_PHY_CFG, 0x00u);
             wr32(hw->Qmp + QMP_DP_PHY_OFF, DP_PHY_MODE, reverse_cc2 ? 0x4Cu : 0x5Cu);
             qmp_dp_aux_init_hw(hw);
-            KeStallExecutionProcessor(1000u);
+            dp_delay_us(1000u);
         } else if (pass == 1u && !hw->DpActive) {
             dp_u32 cr0 = 0u, cmn0 = 0u, st0 = 0u;
             (void)qmp_dp_power_on_and_lock(hw, 1620u, 2u, reverse_cc2, 0x0Au, 0x03u, sw_tc, TRUE, 1u, &cr0, &cmn0, &st0);
-            KeStallExecutionProcessor(2000u);
+            dp_delay_us(2000u);
         }
         for (unsigned si = 0u; si < 2u; si++) {
             if (i2c3 && wcd_present) {
                 (void)DpWcd939xSetAuxMode(i2c3, TRUE, sbu_candidates[si], TRUE);
                 /* WCD939x analog switch + leakage canceller needs ~20ms to settle before AUX reset! */
-                KeStallExecutionProcessor(20000u);
+                dp_delay_us(20000u);
             }
             /* Reset MDSS_DP AUX controller AFTER QMP AUX PHY & WCD939x SBU switch have settled! */
             wr32(hw->DpCtrl, REG_DP_AUX_CTRL, 0x12u);
-            KeStallExecutionProcessor(1000u);
+            dp_delay_us(1000u);
             wr32(hw->DpCtrl, REG_DP_AUX_CTRL, 0x10u);
             wr32(hw->DpCtrl, REG_DP_TIMEOUT_COUNT, 0xFFFFu);
             wr32(hw->DpCtrl, REG_DP_AUX_LIMITS, 0xFFFFu);
@@ -1577,7 +1599,7 @@ static BOOLEAN probe_dpcd_and_edid_locked(
     dp_u8 sink_cnt = 0u;
     BOOLEAN sink_cnt_valid = FALSE;
     for (unsigned wait_ms = 0u; wait_ms < 120u; wait_ms += 10u) {
-        KeStallExecutionProcessor(10000u);
+        dp_delay_us(10000u);
         if (wait_ms >= 30u) {
             if (DpHwAuxTransfer(hw, TRUE, TRUE, 0x00200u, &sink_cnt, 1u, FALSE, &got) && got == 1u) {
                 sink_cnt_valid = TRUE;
@@ -1596,7 +1618,7 @@ static BOOLEAN probe_dpcd_and_edid_locked(
                 dp_u8 edid_retry[256];
                 dp_u32 elen_retry = 0u;
                 DP_EDID_MODE parsed_retry;
-                KeStallExecutionProcessor(80000u);
+                dp_delay_us(80000u);
                 if (read_edid_blocks(hw, edid_retry, &elen_retry) && elen_retry >= 128u &&
                     DpParseEdidBlock0(edid_retry, &parsed_retry)) {
                     RtlCopyMemory(edid_out, edid_retry, 256u);
@@ -1643,13 +1665,13 @@ VOID DpHwDumpDpcd(DP_HW_CTX *hw, DP_I2C_BUS *i2c3, BOOLEAN reverse_cc2, DADA_POW
         (void)rcg_set_parent(hw->Dispcc, DISPCC_DPTX0_AUX_RCGR, 0u, 1u);
         (void)enable_branch(hw->Dispcc, DISPCC_DPTX0_AUX_CBCR, &added_aux);
         wr32(hw->DpCtrl, REG_DP_SW_RESET, 0x01u);
-        KeStallExecutionProcessor(1000u);
+        dp_delay_us(1000u);
         wr32(hw->DpCtrl, REG_DP_SW_RESET, 0x00u);
-        KeStallExecutionProcessor(1000u);
+        dp_delay_us(1000u);
         wr32(hw->DpCtrl, REG_DP_PHY_CTRL, 0u);
         wr32(hw->DpCtrl, REG_DP_HPD_CTRL, 0x01u);
         wr32(hw->DpCtrl, REG_DP_AUX_CTRL, 0x12u);
-        KeStallExecutionProcessor(1000u);
+        dp_delay_us(1000u);
         wr32(hw->DpCtrl, REG_DP_AUX_CTRL, 0x10u);
         wr32(hw->DpCtrl, REG_DP_TIMEOUT_COUNT, 0xFFFFu);
         wr32(hw->DpCtrl, REG_DP_AUX_LIMITS, 0xFFFFu);
@@ -1682,13 +1704,13 @@ VOID DpHwDumpDpcd(DP_HW_CTX *hw, DP_I2C_BUS *i2c3, BOOLEAN reverse_cc2, DADA_POW
         wr32(hw->Qmp + QMP_DP_PHY_OFF, DP_PHY_MODE, reverse_cc2 ? 0x4Cu : 0x5Cu);
         qmp_dp_aux_init_hw(hw);
         wr32(hw->Qmp + QMP_DP_PHY_OFF, DP_PHY_PD_CTL, 0x7Du);
-        KeStallExecutionProcessor(1000u);
+        dp_delay_us(1000u);
     }
     for (unsigned ci = 0u; ci < 4u && !dpcd_ok; ci++) {
         if (!hw->DpActive) {
             wr32(hw->Qmp, QMP_COM_TYPEC_CTRL, combos[ci].tc);
             wr32(hw->DpCtrl, REG_DP_AUX_CTRL, 0x12u);
-            KeStallExecutionProcessor(1000u);
+            dp_delay_us(1000u);
             wr32(hw->DpCtrl, REG_DP_AUX_CTRL, 0x10u);
             wr32(hw->DpCtrl, REG_DP_TIMEOUT_COUNT, 0xFFFFu);
             wr32(hw->DpCtrl, REG_DP_AUX_LIMITS, 0xFFFFu);
@@ -1696,7 +1718,7 @@ VOID DpHwDumpDpcd(DP_HW_CTX *hw, DP_I2C_BUS *i2c3, BOOLEAN reverse_cc2, DADA_POW
         }
         if (i2c3 && rep->WcdPresent) {
             (void)DpWcd939xSetAuxMode(i2c3, TRUE, combos[ci].wcd_rev, TRUE);
-            KeStallExecutionProcessor(2000u);
+            dp_delay_us(2000u);
         }
         RtlZeroMemory(dpcd, sizeof(dpcd));
         if (DpHwAuxTransfer(hw, TRUE, TRUE, 0x00000u, dpcd, 16u, FALSE, &got) && got == 16u) {
@@ -1710,7 +1732,7 @@ VOID DpHwDumpDpcd(DP_HW_CTX *hw, DP_I2C_BUS *i2c3, BOOLEAN reverse_cc2, DADA_POW
     if (dpcd_ok) {
         dp_u8 pwr = 1u;
         (void)DpHwAuxTransfer(hw, TRUE, FALSE, 0x00600u, &pwr, 1u, FALSE, &got);
-        KeStallExecutionProcessor(10000u);
+        dp_delay_us(10000u);
         (void)DpHwAuxTransfer(hw, TRUE, TRUE, 0x00080u, dfp, 4u, FALSE, &got);
         (void)DpHwAuxTransfer(hw, TRUE, TRUE, 0x00200u, sink, 8u, FALSE, &got);
         (void)DpHwAuxTransfer(hw, TRUE, TRUE, 0x00500u, branch, 12u, FALSE, &got);
@@ -1992,7 +2014,7 @@ VOID DpHwVideoControl(
     /* ENABLE_VIDEO: full DP AUX + EDID + QMP PLL + DISPCC + TSYNC + Link Training + MSA + SEND_VIDEO (TPG=0, BIST=0) */
     if (hw->DpActive) {
         DpHwDisable(hw, i2c3);
-        KeStallExecutionProcessor(3000u);
+        dp_delay_us(3000u);
     }
 
     hw->SavedComMode  = 0x01u;
@@ -2135,7 +2157,7 @@ VOID DpHwVideoControl(
 
         /* Reset MDSS_DP AUX FSM after QMP PHY relock so Link Training AUX reads/writes never stall */
         wr32(hw->DpCtrl, REG_DP_AUX_CTRL, 0x12u);
-        KeStallExecutionProcessor(500u);
+        dp_delay_us(500u);
         wr32(hw->DpCtrl, REG_DP_AUX_CTRL, 0x10u);
         wr32(hw->DpCtrl, REG_DP_TIMEOUT_COUNT, 0xFFFFu);
         wr32(hw->DpCtrl, REG_DP_AUX_LIMITS, 0xFFFFu);
@@ -2146,13 +2168,13 @@ VOID DpHwVideoControl(
         wr32(hw->DpCtrl, REG_DP_TPG_MAIN_CONTROL, 0x00u);
         wr32(hw->DpCtrl, REG_DP_STATE_CTRL, 0x00u);
         wr32(hw->DpCtrl, REG_DP_MAINLINK_CTRL, 0x02u);
-        KeStallExecutionProcessor(1000u);
+        dp_delay_us(1000u);
         wr32(hw->DpCtrl, REG_DP_MAINLINK_CTRL, 0x00u);
         wr32(hw->DpCtrl, REG_DP_LANE_MAPPING, 0xE4u);
         dp_u32 cfg = 0x01u | ((dp_u32)(try_lanes - 1u) << 4) | (1u << 8) | (caps.EnhancedFraming ? 0x40u : 0u);
         wr32(hw->DpCtrl, REG_DP_CONFIG_CTRL, cfg);
         wr32(hw->DpCtrl, REG_DP_MAINLINK_CTRL, 0x02000001u);
-        KeStallExecutionProcessor(1000u);
+        dp_delay_us(1000u);
 
         dp_u8 bw_set[2] = { (dp_u8)(try_rate / 270u), (dp_u8)(try_lanes | (caps.EnhancedFraming ? 0x80u : 0u)) };
         dp_u8 coding_set[2] = { 0x00u, 0x01u };
@@ -2169,7 +2191,7 @@ VOID DpHwVideoControl(
         dp_u8 lst[6] = {0};
         BOOLEAN v_cr = FALSE, v_eq = FALSE;
         for (unsigned t = 0; t < 5u; t++) {
-            KeStallExecutionProcessor(1000u);
+            dp_delay_us(1000u);
             if (!DpHwAuxTransfer(hw, TRUE, TRUE, 0x00202u, lst, 6u, FALSE, &got)) break;
             if (DpCheckCrDone(lst, try_lanes)) {
                 dp_u8 vs[4], pe[4];
@@ -2210,7 +2232,7 @@ VOID DpHwVideoControl(
             tp[0] = dpcd_pat;
             (void)DpHwAuxTransfer(hw, TRUE, FALSE, 0x00102u, tp, 1u + try_lanes, FALSE, &got);
             for (unsigned t = 0; t < 6u; t++) {
-                KeStallExecutionProcessor(eq_wait_us);
+                dp_delay_us(eq_wait_us);
                 if (!DpHwAuxTransfer(hw, TRUE, TRUE, 0x00202u, lst, 6u, FALSE, &got)) break;
                 if (DpCheckEqDone(lst, try_lanes)) { v_eq = TRUE; break; }
                 dp_u8 vs[4], pe[4];

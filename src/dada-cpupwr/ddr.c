@@ -77,6 +77,16 @@ static __inline VOID DdrWr32(PUCHAR base, ULONG off, ULONG val) {
     WRITE_REGISTER_ULONG((PULONG)(base + off), val);
 }
 
+#ifndef _NTIFS_
+NTSYSCALLAPI NTSTATUS NTAPI ZwCreateEvent(
+    _Out_ PHANDLE EventHandle,
+    _In_ ACCESS_MASK DesiredAccess,
+    _In_opt_ POBJECT_ATTRIBUTES ObjectAttributes,
+    _In_ EVENT_TYPE EventType,
+    _In_ BOOLEAN InitialState
+);
+#endif
+
 static BOOLEAN DdrLockTryAcquire(DDR_LOCK_GUARD *g, PCWSTR event_name, LONGLONG timeout_100ns) {
     if (!g || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return FALSE;
@@ -86,17 +96,28 @@ static BOOLEAN DdrLockTryAcquire(DDR_LOCK_GUARD *g, PCWSTR event_name, LONGLONG 
 
     UNICODE_STRING name;
     RtlInitUnicodeString(&name, event_name);
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE | OBJ_OPENIF, NULL, NULL);
     KeEnterCriticalRegion();
-    g->Event = IoCreateSynchronizationEvent(&name, &g->Handle);
-    if (!g->Event) {
+    NTSTATUS st = ZwCreateEvent(&g->Handle, EVENT_ALL_ACCESS, &oa, SynchronizationEvent, TRUE);
+    if (!NT_SUCCESS(st)) {
         g->Handle = NULL;
+        KeLeaveCriticalRegion();
+        return FALSE;
+    }
+    st = ObReferenceObjectByHandle(g->Handle, EVENT_ALL_ACCESS, *ExEventObjectType, KernelMode, (PVOID *)&g->Event, NULL);
+    if (!NT_SUCCESS(st)) {
+        ZwClose(g->Handle);
+        g->Handle = NULL;
+        g->Event = NULL;
         KeLeaveCriticalRegion();
         return FALSE;
     }
     LARGE_INTEGER timeout;
     timeout.QuadPart = timeout_100ns;
-    NTSTATUS st = KeWaitForSingleObject(g->Event, Executive, KernelMode, FALSE, &timeout);
+    st = KeWaitForSingleObject(g->Event, Executive, KernelMode, FALSE, &timeout);
     if (st != STATUS_SUCCESS) {
+        ObDereferenceObject(g->Event);
         ZwClose(g->Handle);
         g->Handle = NULL;
         g->Event = NULL;
@@ -111,6 +132,7 @@ static VOID DdrLockRelease(DDR_LOCK_GUARD *g) {
     if (!g || !g->Owned)
         return;
     KeSetEvent(g->Event, IO_NO_INCREMENT, FALSE);
+    ObDereferenceObject(g->Event);
     ZwClose(g->Handle);
     g->Handle = NULL;
     g->Event = NULL;
