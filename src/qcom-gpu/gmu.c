@@ -6,13 +6,13 @@
 
 typedef struct { ULONG Status,Address,Type,Size,MessageSize,Dropped,RxWatermark,TxWatermark,RxRequest,TxRequest,Read,Write; } HFI_QUEUE;
 typedef struct { ULONG Version,Size,Offset,Stride,Count,Active; HFI_QUEUE Queue[3]; } HFI_TABLE;
-#if defined(DADA_RENDER_ONLY) || defined(DADA_UNIFIED_GPU)
+#if defined(DADA_RENDER_ONLY) || defined(DADA_UNIFIED_GPU) || defined(QCDX_KM_8750)
 PDRIVER_OBJECT DadaGpuDriverObject;
 #endif
 NTSTATUS GpuFirmware(PCWSTR name,PUCHAR *data,PULONG size) {
     UNICODE_STRING path;RtlInitUnicodeString(&path,name);
     HANDLE directory = NULL;
-#if defined(DADA_RENDER_ONLY) || defined(DADA_UNIFIED_GPU)
+#if defined(DADA_RENDER_ONLY) || defined(DADA_UNIFIED_GPU) || defined(QCDX_KM_8750)
     NTSTATUS openStatus = IoGetDriverDirectory(DadaGpuDriverObject, DriverDirectoryImage, 0, &directory);
     if (!NT_SUCCESS(openStatus)) return openStatus;
 #endif
@@ -190,7 +190,14 @@ static NTSTATUS Configure(GPU *g) {
         g->PerfKhz[index]=opp->Khz;g->PerfBw[index]=opp->Bandwidth;
         if(opp->Acd){acd[2]|=1u<<index;acd[5+acd[4]++]=opp->Acd;}
     }
+#ifdef QCDX_KM_8750
+    g->DownSamples=g->CoolingBand=0;
+    g->CoolingLast=0;
+    g->GpuUtilPct=0;
+    g->ClxStatus=0;
+#else
     g->MaxKhz=g->FixedKhz=g->DownSamples=g->CoolingBand=0;
+#endif
     perf[3]=g->PerfCount;ULONG at=5+g->PerfCount*3;
     perf[at++]=2;perf[at++]=2;perf[at++]=0;perf[at++]=0;perf[at++]=cx;perf[at++]=500000;
     status=Send(g,15,perf,at);if(!NT_SUCCESS(status))return status;
@@ -200,7 +207,30 @@ static NTSTATUS Configure(GPU *g) {
         status=AcdPower();if(!NT_SUCCESS(status))return status;
         ULONG feature[]={0,12,1,0};status=Send(g,11,feature,RTL_NUMBER_OF(feature));if(!NT_SUCCESS(status))return status;
         status=Send(g,7,acd,RTL_NUMBER_OF(acd));if(!NT_SUCCESS(status))return status;
+#ifdef QCDX_KM_8750
+        /* Match Xiaomi 15 Android gen8_hfi_send_acd_feature_ctrl post-table SET_VALUE(0x70, 0x2C). */
+        ULONG acdVal[]={0,0x70u,0x2Cu,0};
+        if(NT_SUCCESS(Send(g,13,acdVal,RTL_NUMBER_OF(acdVal))))g->ClxStatus|=4u;
+#endif
     }
+#ifdef QCDX_KM_8750
+    /*
+     * Enable GMU CLX (Feature 21 + Gen8 14-word threshold table msg 8), matching
+     * Xiaomi 15 Android msm_kgsl.ko gen8_hfi_send_clx_feature_ctrl. Non-fatal if
+     * firmware declines so boot stays resilient.
+     */
+    {
+        ULONG clxFeat[]={0,21u,1u,0};
+        if(NT_SUCCESS(Send(g,11,clxFeat,RTL_NUMBER_OF(clxFeat)))) {
+            g->ClxStatus|=1u;
+            ULONG clxTbl[]={
+                0,0x00020001u,0x31370000u,0,0,1u,0,100u,
+                0x30770000u,0,0,1u,0,50u
+            };
+            if(NT_SUCCESS(Send(g,8,clxTbl,RTL_NUMBER_OF(clxTbl))))g->ClxStatus|=2u;
+        }
+    }
+#endif
     ULONG start[]={0,0};status=Send(g,14,start,2);
     if(NT_SUCCESS(status))status=Send(g,10,start,1);
     if(NT_SUCCESS(status))status=GpuSetFrequency(g,1);
@@ -226,6 +256,24 @@ LONG GpuTemperature(GPU *g) {
     }
     return temperature;
 }
+#ifdef QCDX_KM_8750
+LONG GpuCpuTemperature(GPU *g,LONG *perfMaxOut,LONG *primeMaxOut) {
+    LONG domainMax[2]={MINLONG,MINLONG};
+    static const ULONG kMaxSensor[2]={14u,6u};
+    for(ULONG d=0;d<2;d++) {
+        if(!g->CpuThermal[d])continue;
+        for(ULONG i=1;i<=kMaxSensor[d];i++) {
+            ULONG raw=GpuRead(g->CpuThermal[d],0xA0+i*4);
+            LONG value=((LONG)(raw<<20))>>20;
+            if(raw!=MAXULONG && (raw&(1u<<21)) && value>=-400 && value<=2000)
+                domainMax[d]=max(domainMax[d],value);
+        }
+    }
+    if(perfMaxOut)*perfMaxOut=domainMax[0];
+    if(primeMaxOut)*primeMaxOut=domainMax[1];
+    return max(domainMax[0],domainMax[1]);
+}
+#endif
 static VOID GovernLocked(GPU *g) {
     if(!g->Online || !g->PerfCount || g->Fault)return;
     ULONGLONG now=KeQueryInterruptTime(),elapsed=now-g->PerfLast;
@@ -234,12 +282,39 @@ static VOID GovernLocked(GPU *g) {
     ULONGLONG busy=((ULONGLONG)high<<32)|low,delta=busy>=g->BusyLast?busy-g->BusyLast:0,ticks=elapsed*192/100;
     g->PerfLast=now;g->BusyLast=busy;
     ULONG utilization=delta>=ticks?100:(ULONG)(delta*100/ticks);
+#ifdef QCDX_KM_8750
+    g->GpuUtilPct=utilization;
+    if(g->PerfIndex<GPU_PERF_LEVELS) {
+        InterlockedExchangeAdd64(&g->FreqResidency[g->PerfIndex],(LONG64)ticks);
+    }
+    ULONGLONG busyTicks=delta<ticks?delta:ticks;
+    InterlockedExchangeAdd64(&g->PowerActiveTicks,(LONG64)busyTicks);
+    InterlockedExchangeAdd64(&g->PowerIdleTicks,(LONG64)(ticks-busyTicks));
+#endif
     LONG temperature=GpuTemperature(g);
-    if(temperature!=MINLONG)g->CoolingBand=GpuCoolingBand(g->CoolingBand,temperature);
     ULONG maximum=g->PerfCount-1;
     if(g->MaxKhz)while(maximum>1 && g->PerfKhz[maximum]>g->MaxKhz)maximum--;
+#ifdef QCDX_KM_8750
+    if(temperature!=MINLONG) {
+        ULONG maxBand=g->PerfCount>2?g->PerfCount-2:0;
+        ULONG targetDeciC=g->ThermalTargetDeciC?g->ThermalTargetDeciC:1100u;
+        ULONG emergDeciC=g->ThermalEmergDeciC?g->ThermalEmergDeciC:1180u;
+        ULONG floorBand=maxBand;
+        if(g->ThermalFloorKhz) {
+            ULONG floorIdx=GpuChooseLevel(g->PerfKhz,g->PerfCount-1,g->ThermalFloorKhz);
+            floorBand=(g->PerfCount-1>floorIdx)?(g->PerfCount-1-floorIdx):0u;
+            if(floorBand>maxBand)floorBand=maxBand;
+        }
+        g->CoolingBand=GpuStepWiseCooling(g->CoolingBand,maxBand,floorBand,temperature,
+                                          (int)targetDeciC,(int)emergDeciC,now,&g->CoolingLast);
+    }
+    ULONG thermalMax=(g->PerfCount-1>g->CoolingBand)?(g->PerfCount-1-g->CoolingBand):1u;
+    if(maximum>thermalMax)maximum=thermalMax;
+#else
+    if(temperature!=MINLONG)g->CoolingBand=GpuCoolingBand(g->CoolingBand,temperature);
     ULONG limit=GpuCoolingKhz(g->CoolingBand);
     if(limit)while(maximum>1 && g->PerfKhz[maximum]>limit)maximum--;
+#endif
     if(temperature==MINLONG)maximum=1;
     KIRQL old;KeAcquireSpinLock(&g->RingLock,&old);
     ULONGLONG completed=g->Memory.Cpu?*(volatile ULONGLONG *)g->Memory.Cpu:0;
@@ -250,11 +325,20 @@ static VOID GovernLocked(GPU *g) {
     else if(!g->PendingSince || completed!=g->PendingCompleted)g->PendingSince=now;
     g->PendingCompleted=completed;
     BOOLEAN slow=pending && g->PendingSince && now-g->PendingSince>=200000;
+#ifdef QCDX_KM_8750
+    BOOLEAN active=pending || (lastSubmit && now>=lastSubmit && (now-lastSubmit)<2500000ULL);
+    BOOLEAN hold=g->RaisedAt && now>=g->RaisedAt && (now-g->RaisedAt)<1000000ULL && active;
+    ULONG target=g->FixedKhz?GpuChooseLevel(g->PerfKhz,maximum,g->FixedKhz):
+        GpuResponsiveDemand(g->PerfKhz,g->PerfIndex,utilization,maximum,slow,hold);
+    target=g->FixedKhz?target:
+        GpuDelayDown8750(target,g->PerfIndex,utilization,maximum,active,&g->DownSamples);
+#else
     BOOLEAN hold=g->RaisedAt && now-g->RaisedAt<1000000 &&
         (pending || (lastSubmit && now-lastSubmit<=2000000));
     ULONG target=g->FixedKhz?GpuChooseLevel(g->PerfKhz,maximum,g->FixedKhz):
         GpuResponsiveDemand(g->PerfKhz,g->PerfIndex,utilization,maximum,slow,hold);
     target=GpuDelayDown(target,g->PerfIndex,utilization,maximum,&g->DownSamples);
+#endif
     if(target!=g->PerfIndex) {
         ULONG previous=g->PerfIndex;
         NTSTATUS status=GpuSetFrequency(g,target);

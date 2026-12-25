@@ -42,11 +42,33 @@ static NTSTATUS Tables(GPU_VM *vm) {
     RtlZeroMemory(b->Cpu,b->Size);vm->Used=1;
     return STATUS_SUCCESS;
 }
-static NTSTATUS Flush(GPU *g,ULONG vm) {
+static NTSTATUS FlushVaRangeLocked(GPU *g,ULONG vm,ULONGLONG startVa,ULONGLONG bytes) {
     PUCHAR cb=g->Registers+0xA0000+g->CbBase+g->Vm[vm].Bank*4096;
     KeMemoryBarrier();
+#ifdef QCDX_KM_8750
+    if(bytes && startVa<0x8000000000ULL && bytes<=0x8000000000ULL-startVa) {
+        ULONGLONG alignedStart=startVa&~4095ULL;
+        ULONGLONG alignedEnd=(startVa+bytes+4095ULL)&~4095ULL;
+        ULONGLONG pages=(alignedEnd-alignedStart)>>12;
+        if(pages>=1ULL && pages<=32ULL) {
+            /* ARMv8 SMMUv2 AArch64 Stage-1 TLBIVA (CB + 0x600):
+             * bits [63:48] = ASID (0), bits [43:0] = VA[55:12]. */
+            for(ULONGLONG va=alignedStart;va<alignedEnd;va+=4096ULL) {
+                GpuWrite64(cb,0x600,(va>>12)&0xFFFFFFFFFFFULL);
+            }
+            GpuWrite(cb,0x7F0,0);
+            return GpuPoll(cb,0x7F4,1,0,10000);
+        }
+    }
+#else
+    UNREFERENCED_PARAMETER(startVa);
+    UNREFERENCED_PARAMETER(bytes);
+#endif
     GpuWrite(cb,0x610,0);GpuWrite(cb,0x7F0,0);
     return GpuPoll(cb,0x7F4,1,0,10000);
+}
+static NTSTATUS Flush(GPU *g,ULONG vm) {
+    return FlushVaRangeLocked(g,vm,0ULL,0ULL);
 }
 static NTSTATUS MapRangeLocked(GPU *g,ULONG vm,ULONGLONG address,ULONGLONG size,GPU_BO *bo,ULONGLONG offset,BOOLEAN zero,BOOLEAN flush) {
     if(vm>1 || !size || ((address|size|offset)&4095) || !address || address>=GPU_VA_END || size>GPU_VA_END-address ||
@@ -114,14 +136,35 @@ static NTSTATUS MmuStartLocked(GPU *g) {
         GpuWrite(m,0x1800+i*4,1);
         GpuWrite(cb,0x10,0x38000|((id2>>4)&15)|0x10);
         /* AArch64 stage-1, 4K granule, 39-bit input (T0SZ=25). */
+#ifdef QCDX_KM_8750
+        /* ORGN0=01 (Outer WB-RWA, 0x400) enables 512 KiB LLCC_GPUHTW page-table walks;
+         * IRGN0=00 preserves coherency with MmWriteCombined / dc-cvac page tables.
+         * MAIR0 Attr0=0x44 (NC/NC), Attr1=0xFF (IWB/OWB), Attr2=0xF4 (Outer WB-RWA / Inner NC -> 5.5 MiB LLCC_GPU). */
+        GpuWrite(cb,0x30,g->EnableHtwLlcc?0x00803419u:0x00803019u);
+        GpuWrite(cb,0x20,(ULONG)vm->Tables.Physical);GpuWrite(cb,0x24,(ULONG)(vm->Tables.Physical>>32));
+        GpuWrite(cb,0x28,0);GpuWrite(cb,0x2C,0);
+        GpuWrite(cb,0x38,0x00F4FF44u);GpuWrite(cb,0x3C,0);
+#else
         GpuWrite(cb,0x30,0x803019);
         GpuWrite(cb,0x20,(ULONG)vm->Tables.Physical);GpuWrite(cb,0x24,(ULONG)(vm->Tables.Physical>>32));
         GpuWrite(cb,0x28,0);GpuWrite(cb,0x2C,0);
         GpuWrite(cb,0x38,0xFF44);GpuWrite(cb,0x3C,0);
+#endif
         GpuWrite(cb,0x58,0xFFFFFFFF);
+#ifdef QCDX_KM_8750
+        if(i==0) {
+            ULONG actlr=GpuRead(cb,4);
+            g->SmmuActlrOrig=actlr;
+            if(g->SmmuActlrOrMask)GpuWrite(cb,4,actlr|g->SmmuActlrOrMask);
+            g->SmmuActlrCur=GpuRead(cb,4);
+        }
+#endif
         GpuWrite(cb,0,0x1167);
     }
     g->LastRoot=0;
+#ifdef QCDX_KM_8750
+    g->HtwLlccActive=g->EnableHtwLlcc?1u:0u;
+#endif
     static const ULONG streams[]={0,1,5};
     for(ULONG i=0;i<RTL_NUMBER_OF(streams);i++) {
         ULONG sid=streams[i];
@@ -156,6 +199,12 @@ NTSTATUS GpuFlushMappings(GPU *g,ULONG vm) {
     if(vm>1 || KeGetCurrentIrql()>APC_LEVEL)return STATUS_INVALID_PARAMETER;
     KeWaitForSingleObject(&g->MappingLock,Executive,KernelMode,FALSE,NULL);
     NTSTATUS status=g->Registers && g->Vm[vm].Tables.Mdl?Flush(g,vm):STATUS_DEVICE_NOT_READY;
+    KeReleaseMutex(&g->MappingLock,FALSE);return status;
+}
+NTSTATUS GpuFlushVaRange(GPU *g,ULONG vm,ULONGLONG startVa,ULONGLONG bytes) {
+    if(vm>1 || KeGetCurrentIrql()>APC_LEVEL)return STATUS_INVALID_PARAMETER;
+    KeWaitForSingleObject(&g->MappingLock,Executive,KernelMode,FALSE,NULL);
+    NTSTATUS status=g->Registers && g->Vm[vm].Tables.Mdl?FlushVaRangeLocked(g,vm,startVa,bytes):STATUS_DEVICE_NOT_READY;
     KeReleaseMutex(&g->MappingLock,FALSE);return status;
 }
 NTSTATUS GpuMap(GPU *g,ULONG vm,GPU_BO *bo,ULONGLONG address) {

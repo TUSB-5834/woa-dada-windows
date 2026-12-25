@@ -1,6 +1,7 @@
 #pragma once
 #include <ntifs.h>
 #include "uapi.h"
+#include "preempt-protocol.h"
 
 #define GPU_TAG '083G'
 #define GPU_WINDOW 0xE0000
@@ -12,10 +13,59 @@ typedef struct { GPU_BO Tables; ULONG Used,Bank; } GPU_VM;
 typedef struct { GPU_BO *Buffer; ULONG Offset,Words; } GPU_COMMAND;
 typedef struct { ULONGLONG Address; ULONG Words; } GPU_IB;
 typedef VOID (*GPU_SYNCHRONIZE)(PVOID context);
+typedef BOOLEAN (*GPU_DIRQL_ROUTINE)(PVOID context);
+typedef BOOLEAN (*GPU_SYNC_EXEC)(PVOID host,GPU_DIRQL_ROUTINE routine,PVOID context);
+#ifdef QCDX_KM_8750
+typedef struct {
+    GPU_BO Ring;
+    GPU_BO PreemptRecord;
+    GPU_BO SmmuInfo;
+    volatile LONG WriteIndex;
+    ULONG HwWptr;
+    volatile LONG64 Submitted;
+    volatile LONG64 HeadPacked; /* ((wptr & MASK) << 32) | (Submitted & 0xFFFFFFFF) */
+    ULONGLONG HwSubmitted;      /* Submitted fence corresponding to HwWptr */
+    BOOLEAN LastContextValid;
+    ULONGLONG LastContextCookie;
+    ULONGLONG LastRoot;
+    ULONGLONG WaitStartTime;
+    volatile LONG64 SubmitCount;
+} GPU_RING;
+#endif
 typedef struct {
     PUCHAR Registers,Gcc,Rsc,Db,Thermal;
     GPU_VM Vm[2];
     GPU_BO Cache,Dummy,Debug,Log,Hfi,Sqe,Aqe,Ring,Memory,Prr;
+#ifdef QCDX_KM_8750
+    GPU_BO CtxSave;
+    GPU_BO PreemptPostamble;
+    GPU_BO PwrupReglist;
+    GPU_RING Rings[GPU_MAX_RINGS];
+    GPU_SYNC_EXEC SyncExec;
+    ULONG EnableMultiRing;
+    ULONG PreemptLevel;
+    ULONG PreemptSkipSaveRestore;
+    ULONG EnableIb1ListMarker;
+    ULONG PreemptTimeoutMs;
+    ULONG NrRings;
+    volatile ULONG CurRing;
+    volatile ULONG NextRing;
+    volatile LONG PreemptState;
+    volatile LONG RingSwitchPending;
+    ULONGLONG RingSwitchWaitStart;
+    BOOLEAN PostambleEnabled;
+    ULONGLONG PreemptTriggerTime;
+    volatile LONG64 PreemptTriggerCount;
+    volatile LONG64 PreemptCompleteCount;
+    volatile LONG64 PreemptFaultCount;
+    volatile LONG64 PreemptTimeoutCount;
+    volatile LONG64 PreemptRecoveredCount;
+    ULONG PreemptLastTimeoutCntl;
+    ULONG PreemptLastTimeoutRbbm;
+    volatile LONG64 PreemptTotal100ns;
+    volatile LONG64 PreemptMax100ns;
+    volatile LONG64 LastPreempt100ns;
+#endif
     KEVENT Event;
     GPU_SYNCHRONIZE Synchronize;
     PVOID Host;
@@ -33,6 +83,32 @@ typedef struct {
     ULONGLONG LastContextCookie;
     ULONGLONG LastRoot;
     ULONGLONG LastSubmitTime,PendingSince,PendingCompleted,RaisedAt;
+#ifdef QCDX_KM_8750
+    ULONG KgslRegFix;
+    ULONG RefRegInit; /* 1 = reference SM8750 0x8E06 RMW + TPL1 bicubic table (EnableRefRegInit) */
+    ULONGLONG CoolingLast;
+    PUCHAR CpuThermal[2]; /* TSENS0 (0x0C228000) + TSENS1 (0x0C229000) read-only */
+    ULONG GpuUtilPct;
+    ULONG LlccStatus;     /* bit0=GPU slice9, bit1=GPUHTW slice11, bit2=GBIF SCACHE, bit3=HTW TCR, bit4=LLCC PTE, bit5=Contig64K */
+    ULONG LlccHwInfo;
+    ULONG EnableHtwLlcc;  /* 1 = SMMU CB_TCR ORGN0=01 (Outer WB-RWA -> 512 KiB LLCC_GPUHTW) */
+    ULONG HtwLlccActive;  /* 1 = active in SMMU hardware */
+    ULONG ClxStatus;      /* bit0=CLX feat21, bit1=CLX tbl8, bit2=ACD setval 0x70 */
+    ULONG ThermalFloorKhz;    /* Floor below emergency temp (default 832000 kHz = 832 MHz) */
+    ULONG ThermalTargetDeciC; /* Passive step-down start (default 1100 = 110.0 C) */
+    ULONG ThermalEmergDeciC;  /* Emergency override below 120 C hot / 125 C crit (default 1180) */
+    ULONG SmmuActlrOrMask;    /* Opt-in CB0 ACTLR OR mask (default 0 = hardware reset) */
+    ULONG SmmuActlrOrig;      /* Observed CB0 ACTLR reset value */
+    ULONG SmmuActlrCur;       /* Active CB0 ACTLR value */
+    volatile LONG64 FreqResidency[GPU_PERF_LEVELS]; /* 19.2 MHz ticks per OPP */
+    volatile LONG64 PowerActiveTicks; /* 19.2 MHz busy ticks */
+    volatile LONG64 PowerIdleTicks;   /* 19.2 MHz idle ticks */
+    volatile LONG   PerfCtrActiveCount; /* Active selected perf counters (skips TTBR0 SRAM clear) */
+    volatile LONG   SubSameCtx;         /* Submits reusing same context & TTBR0 */
+    volatile LONG   SubSwitchedSameProc;/* Submits switching context within same TTBR0 */
+    volatile LONG   SubChangedProc;     /* Submits switching TTBR0 (cross-process) */
+    ULONG           EnableFastCtxSwitch;/* 1 = skip CP_WAIT_TIMESTAMP on same-TTBR0 ctx switch & SYNC_THREADS on same-ctx */
+#endif
 } GPU;
 VOID GpuInitialize(GPU *gpu,GPU_SYNCHRONIZE synchronize,PVOID host);
 NTSTATUS GpuBind(GPU *gpu,PHYSICAL_ADDRESS registers,ULONG length);
@@ -42,6 +118,7 @@ VOID GpuDpc(GPU *gpu);
 NTSTATUS GpuTimestamp(GPU *gpu,PULONGLONG counter);
 ULONG GpuRead(PUCHAR base,ULONG offset);
 VOID GpuWrite(PUCHAR base,ULONG offset,ULONG value);
+VOID GpuWrite64(PUCHAR base,ULONG offset,ULONGLONG value);
 NTSTATUS GpuPoll(PUCHAR base,ULONG offset,ULONG mask,ULONG value,ULONG timeout);
 NTSTATUS GpuAllocate(GPU_BO *bo,ULONG size);
 NTSTATUS GpuAllocateCached(GPU_BO *bo,ULONG size);
@@ -50,13 +127,14 @@ NTSTATUS GpuMap(GPU *gpu,ULONG vm,GPU_BO *bo,ULONGLONG address);
 VOID GpuUnmap(GPU *gpu,ULONG vm,GPU_BO *bo);
 NTSTATUS GpuMapRange(GPU *gpu,ULONG vm,ULONGLONG address,ULONGLONG size,GPU_BO *bo,ULONGLONG offset,BOOLEAN zero,BOOLEAN flush);
 NTSTATUS GpuFlushMappings(GPU *gpu,ULONG vm);
+NTSTATUS GpuFlushVaRange(GPU *gpu,ULONG vm,ULONGLONG startVa,ULONGLONG bytes);
 NTSTATUS GpuMmuStart(GPU *gpu);
 VOID GpuMmuStop(GPU *gpu);
 NTSTATUS GpuPower(GPU *gpu,BOOLEAN enable);
 NTSTATUS GpuDb(GPU *gpu,PCSTR name,PULONG address,PULONG auxiliary,PULONG length);
 NTSTATUS GpuArc(GPU *gpu,PCSTR primary,PCSTR secondary,ULONG level,PULONG vote);
 NTSTATUS GpuRscWrite(GPU *gpu,ULONG address,ULONG value);
-#if defined(DADA_RENDER_ONLY) || defined(DADA_UNIFIED_GPU)
+#if defined(DADA_RENDER_ONLY) || defined(DADA_UNIFIED_GPU) || defined(QCDX_KM_8750)
 extern PDRIVER_OBJECT DadaGpuDriverObject;
 #define GPU_FIRMWARE_PATH(leaf) leaf
 #else
@@ -69,6 +147,31 @@ NTSTATUS GpuSubmit(GPU *gpu,GPU_BO *bo,ULONG offset,ULONG words);
 NTSTATUS GpuSubmitBatch(GPU *gpu,const GPU_COMMAND *entries,ULONG count);
 NTSTATUS GpuSubmitContextBatch(GPU *gpu,const GPU_COMMAND *entries,ULONG count,ULONGLONG cookie);
 NTSTATUS GpuSubmitRootBatch(GPU *gpu,const GPU_IB *entries,ULONG count,ULONGLONG root,ULONGLONG cookie);
+#ifdef QCDX_KM_8750
+NTSTATUS GpuSubmitRootBatchRing(GPU *gpu,ULONG ring,const GPU_IB *entries,ULONG count,ULONGLONG root,ULONGLONG cookie,PULONGLONG outFence);
+NTSTATUS GpuRestoreDefaultRoot(GPU *gpu,ULONGLONG targetRoot);
+VOID GpuPreemptHandleRbbmIntDirql(GPU *gpu,ULONG rbbmIntStatus);
+VOID GpuPreemptRequestSync(GPU *gpu);
+VOID GpuPreemptCheckTimeout(GPU *gpu);
+static __forceinline ULONGLONG GpuRingCompletedFence(const GPU *g,ULONG ring) {
+    if(!g || !g->Memory.Cpu || ring>=GPU_MAX_RINGS)return 0ULL;
+    return *(volatile ULONGLONG *)(g->Memory.Cpu+GpuRingFenceOff(ring));
+}
+static __forceinline ULONGLONG GpuRingSubmittedFence(const GPU *g,ULONG ring) {
+    if(!g || ring>=GPU_MAX_RINGS)return 0ULL;
+    if(g->NrRings<=1u)return (ring==0u)?g->Submitted:0ULL;
+    return (ULONGLONG)InterlockedCompareExchange64((volatile LONG64 *)&g->Rings[ring].Submitted,0,0);
+}
+static __forceinline BOOLEAN GpuAllRingsIdle(const GPU *g) {
+    if(!g || !g->Memory.Cpu)return TRUE;
+    ULONG n=(g->NrRings>1u && g->NrRings<=GPU_MAX_RINGS)?g->NrRings:1u;
+    for(ULONG r=0u;r<n;r++) {
+        if(GpuRingCompletedFence(g,r)<GpuRingSubmittedFence(g,r))return FALSE;
+    }
+    if(n>1u && InterlockedCompareExchange((volatile LONG *)&g->PreemptState,0,0)!=GPU_PREEMPT_NONE)return FALSE;
+    return TRUE;
+}
+#endif
 NTSTATUS GpuWait(GPU *gpu,ULONGLONG fence,ULONGLONG timeout);
 VOID GpuSmc(ULONGLONG *registers);
 NTSTATUS GpuGmuStart(GPU *gpu);
@@ -76,6 +179,11 @@ VOID GpuGmuStop(GPU *gpu);
 NTSTATUS GpuSetFrequency(GPU *gpu,ULONG index);
 VOID GpuGovern(GPU *gpu);
 LONG GpuTemperature(GPU *gpu);
+#ifdef QCDX_KM_8750
+LONG GpuCpuTemperature(GPU *gpu,LONG *perfMaxOut,LONG *primeMaxOut);
+NTSTATUS GpuPerfCounterWriteSelect(GPU *gpu,ULONG pipe,ULONG selReg,ULONG countable);
+NTSTATUS GpuPerfCounterRead(GPU *gpu,ULONG regLo,BOOLEAN doFlush,PULONG outLo,PULONG outHi);
+#endif
 static __forceinline ULONG Gr(GPU *g,ULONG word) { return GpuRead(g->Registers,word*4); }
 static __forceinline VOID Gw(GPU *g,ULONG word,ULONG value) { GpuWrite(g->Registers,word*4,value); }
 static __forceinline VOID Gw64(GPU *g,ULONG word,ULONGLONG value) { Gw(g,word,(ULONG)value);Gw(g,word+1,(ULONG)(value>>32)); }

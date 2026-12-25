@@ -1,7 +1,11 @@
 #pragma once
 #include "uapi.h"
 #define GPU_CONTEXT_PREAMBLE_MAX_WORDS 11u
+#ifdef QCDX_KM_8750
+#define GPU_PAGETABLE_PREAMBLE_MAX_WORDS 43u
+#else
 #define GPU_PAGETABLE_PREAMBLE_MAX_WORDS 35u
+#endif
 static inline GPU_U32 GpuContextPacket(GPU_U32 operation,GPU_U32 words) {
     GPU_U32 a=operation,b=words;a^=a>>4;a^=a>>2;a^=a>>1;b^=b>>8;b^=b>>4;b^=b>>2;b^=b>>1;
     return 0x70000000u|(operation<<16)|words|((~a&1)<<23)|((~b&1)<<15);
@@ -25,18 +29,43 @@ static inline GPU_U32 GpuContextRegisterPacket(GPU_U32 reg) {
     GPU_U32 parity=reg;parity^=parity>>16;parity^=parity>>8;parity^=parity>>4;parity^=parity>>2;parity^=parity>>1;
     return 0x40000001u|(reg<<8)|((~parity&1)<<27);
 }
-static inline unsigned GpuBuildPageTablePreamble(GPU_U32 *out,unsigned capacity,
-    GPU_U64 fenceAddress,GPU_U32 previous,GPU_U64 root) {
+static inline unsigned GpuBuildPageTablePreambleFull(GPU_U32 *out,unsigned capacity,
+    GPU_U64 fenceAddress,GPU_U32 previous,GPU_U64 root,int clearPerfCtr,
+    GPU_U64 ttbrStoreAddress,GPU_U32 ctxIdr) {
     unsigned required=previous?GPU_PAGETABLE_PREAMBLE_MAX_WORDS:GPU_PAGETABLE_PREAMBLE_MAX_WORDS-5;
     if(!out || capacity<required || !root || (root&4095) || (root>>44))return 0;
     unsigned at=GpuBuildContextPreamble(out,capacity,fenceAddress,previous);if(!at)return 0;
     out[at++]=GpuContextPacket(0x46,1);out[at++]=0x26; /* LRZ cache flush */
     out[at++]=GpuContextPacket(0x17,1);out[at++]=0x80000001u;
-    out[at++]=GpuContextRegisterPacket(0x449);out[at++]=1;
-    out[at++]=GpuContextRegisterPacket(0x5e8);out[at++]=1;
+    if(clearPerfCtr) {
+        out[at++]=GpuContextRegisterPacket(0x449);out[at++]=1;
+        out[at++]=GpuContextRegisterPacket(0x5e8);out[at++]=1;
+    }
     out[at++]=GpuContextPacket(0x53,4);out[at++]=(GPU_U32)root;out[at++]=(GPU_U32)(root>>32);out[at++]=0;out[at++]=0;
+    if(ttbrStoreAddress) {
+        /* Linux a6xx_set_pagetable (a6xx_gpu.c:311-316): record live TTBR0 + ctxIdr in memstore for preemption restore. */
+        out[at++]=GpuContextPacket(0x3d,5);
+        out[at++]=(GPU_U32)ttbrStoreAddress;
+        out[at++]=(GPU_U32)(ttbrStoreAddress>>32);
+        out[at++]=(GPU_U32)root;
+        out[at++]=(GPU_U32)(root>>32);
+        out[at++]=ctxIdr;
+    }
     out[at++]=GpuContextPacket(0x17,1);out[at++]=0x80000001u;
     out[at++]=GpuContextPacket(0x46,1);out[at++]=0x33; /* A7xx/A8xx UCHE invalidate */
-    out[at++]=GpuContextPacket(0x3c,6);out[at++]=3;out[at++]=0x19f;out[at++]=0;out[at++]=1;out[at++]=1;out[at++]=0;
+    if(clearPerfCtr) {
+        out[at++]=GpuContextPacket(0x3c,6);out[at++]=3;out[at++]=0x19f;out[at++]=0;out[at++]=1;out[at++]=1;out[at++]=0;
+    }
+#ifdef QCDX_KM_8750
+    out[at++]=GpuContextPacket(0x17,1);out[at++]=0x80000003u; /* Restore SYNC_THREADS | BOTH (qcdxkm8480 0x140043bc8) */
+#endif
     return at;
+}
+static inline unsigned GpuBuildPageTablePreambleEx(GPU_U32 *out,unsigned capacity,
+    GPU_U64 fenceAddress,GPU_U32 previous,GPU_U64 root,int clearPerfCtr) {
+    return GpuBuildPageTablePreambleFull(out,capacity,fenceAddress,previous,root,clearPerfCtr,0ULL,0u);
+}
+static inline unsigned GpuBuildPageTablePreamble(GPU_U32 *out,unsigned capacity,
+    GPU_U64 fenceAddress,GPU_U32 previous,GPU_U64 root) {
+    return GpuBuildPageTablePreambleEx(out,capacity,fenceAddress,previous,root,1);
 }
