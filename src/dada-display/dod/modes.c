@@ -20,7 +20,7 @@ static ULONG SignalRate(const D3DKMDT_VIDEO_SIGNAL_INFO *s) {
        s->HSyncFreq.Numerator==D3DKMDT_FREQUENCY_NOTSPECIFIED &&
        s->HSyncFreq.Denominator==D3DKMDT_FREQUENCY_NOTSPECIFIED &&
        s->PixelRate==D3DKMDT_FREQUENCY_NOTSPECIFIED)return 120;
-    const ULONG rates[]={60,90,120};
+    static const ULONG rates[DADA_RATE_COUNT]={24,30,40,60,90,120};
     for(ULONG i=0;i<RTL_NUMBER_OF(rates);i++)
         if((UINT64)s->VSyncFreq.Denominator*rates[i]==s->VSyncFreq.Numerator &&
             s->PixelRate==(UINT64)1264*2760*rates[i] &&
@@ -91,7 +91,7 @@ static NTSTATUS TargetModes(DADA_ADAPTER *a,D3DKMDT_HVIDPN h,const DXGK_VIDPN_IN
         if(!NT_SUCCESS(pinnedStatus) && pinnedStatus!=STATUS_GRAPHICS_MODE_NOT_PINNED)return pinnedStatus;
     }
     NTSTATUS status=v->pfnCreateNewTargetModeSet(h,0,&set,&i);if(!NT_SUCCESS(status))return status;
-    ULONG rates[3]; ULONG rateCount=DadaModeRates(a,rates);
+    ULONG rates[DADA_RATE_COUNT]; ULONG rateCount=DadaModeRates(a,rates);
     for(ULONG n=0;n<rateCount;n++) {
         D3DKMDT_VIDPN_TARGET_MODE *m=NULL;status=i->pfnCreateNewModeInfo(set,&m);
         if(!NT_SUCCESS(status))break;
@@ -209,7 +209,7 @@ static NTSTATUS APIENTRY Update(HANDLE adapter,const DXGKARG_UPDATEACTIVEVIDPNPR
 }
 static NTSTATUS MonitorModesInfo(HANDLE adapter,const DXGKARG_RECOMMENDMONITORMODES *p) {
     DADA_ADAPTER *a=adapter;if(p->VideoPresentTargetId)return STATUS_INVALID_PARAMETER;
-    ULONG rates[3];ULONG rateCount=DadaModeRates(a,rates);
+    ULONG rates[DADA_RATE_COUNT];ULONG rateCount=DadaModeRates(a,rates);
     const DXGK_MONITORSOURCEMODESET_INTERFACE *i=p->pMonitorSourceModeSetInterface;
     for(ULONG n=0;n<rateCount;n++) {
         D3DKMDT_MONITOR_SOURCE_MODE *m;

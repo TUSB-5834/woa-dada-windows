@@ -734,7 +734,7 @@ static void run_modem_loop(int no_boot) {
     DadaTqftpServerInit(&tqftp);
     DadaIpaQmiServerInit(&ipaqmi);
 
-    log_line("dada_modem_service starting (v38 VoNR/VoLTE VoiceAudio + QMI_VOICE + QMI_WMS/MBIM-SMS + DadaPhone IPC)");
+    log_line("dada_modem_service starting (v39 SIM-first + WDS profile/sub + VoNR/VoLTE + SMS + DadaPhone IPC)");
 
     while (WaitForSingleObject(gStopEvent, 0) != WAIT_OBJECT_0) {
         gDev = CreateFileW(L"\\\\.\\DadaModem", GENERIC_READ | GENERIC_WRITE,

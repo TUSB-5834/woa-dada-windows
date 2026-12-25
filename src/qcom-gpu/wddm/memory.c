@@ -15,12 +15,20 @@ NTSTATUS A830MemoryStart(A830_ADAPTER *a) {
     if(NT_SUCCESS(status))status=A830Map(a,b,A830_SEGMENT_ADDRESS);
     if(NT_SUCCESS(status))status=GpuAllocate(&a->Memory.Commands,A830_COMMAND_BYTES);
     if(NT_SUCCESS(status))status=A830Map(a,&a->Memory.Commands,A830_COMMAND_ADDRESS);
+#ifndef DADA_RENDER_ONLY
+#ifdef DADA_UNIFIED_GPU
+    if(NT_SUCCESS(status) && a->EnableDpuDirectScanout)status=A830ScanoutStart(a);
+#else
     if(NT_SUCCESS(status))status=A830ScanoutStart(a);
+#endif
+#endif
     return status;
 }
 VOID A830MemoryStop(A830_ADAPTER *a) {
     a->PagingRoot=0;
+#ifndef DADA_RENDER_ONLY
     A830ScanoutStop(a);
+#endif
 
     A830SharedStop(a);GpuFree(&a->Memory.Commands);GpuFree(&a->Memory.Segment);
 }
@@ -202,8 +210,7 @@ NTSTATUS APIENTRY A830Paging(HANDLE adapter,DXGKARG_BUILDPAGINGBUFFER *p) {
         NTSTATUS status=UpdatePageTable(a,&p->UpdatePageTable);if(!NT_SUCCESS(status))return status;
     } else if(p->Operation==DXGK_OPERATION_FLUSH_TLB) {
         const D3DGPU_PHYSICAL_ADDRESS *root=&p->FlushTlb.RootPageTableAddress;
-        if(root->SegmentId>1 || (root->SegmentOffset&4095) || (root->SegmentOffset>>44) ||
-           (root->SegmentId==1 && root->SegmentOffset>A830_SEGMENT_BYTES-PAGE_SIZE))return STATUS_INVALID_PARAMETER;
+        if(root->SegmentId>1 || (root->SegmentId==1 && ((root->SegmentOffset&4095) || root->SegmentOffset>A830_SEGMENT_BYTES-PAGE_SIZE)))return STATUS_INVALID_PARAMETER;
         NTSTATUS status=GpuFlushMappings(&a->Hardware,0);if(!NT_SUCCESS(status))return status;
     } else if(p->Operation==DXGK_OPERATION_MAP_APERTURE_SEGMENT) {
         if(p->MapApertureSegment.SegmentId!=2)return STATUS_INVALID_PARAMETER;
@@ -221,15 +228,17 @@ NTSTATUS APIENTRY A830Paging(HANDLE adapter,DXGKARG_BUILDPAGINGBUFFER *p) {
         else RtlZeroMemory(&allocation->Resident,sizeof(allocation->Resident));
     } else if(p->Operation==DXGK_OPERATION_VIRTUAL_FILL) {
         A830_ALLOCATION *allocation=p->FillVirtual.hAllocation;ULONGLONG offset=p->FillVirtual.AllocationOffsetInBytes,bytes=p->FillVirtual.FillSizeInBytes;
+        ULONGLONG allocBytes=allocation?(((ULONGLONG)allocation->Resource.Size+PAGE_SIZE-1)&~(ULONGLONG)(PAGE_SIZE-1)):0;
         if(!bytes || bytes>MAXULONG || ((offset|bytes|p->FillVirtual.DestinationVirtualAddress)&3) ||
-           (allocation && (offset>allocation->Resource.Size || bytes>allocation->Resource.Size-offset)))return STATUS_INVALID_PARAMETER;
+           (allocation && (offset>allocBytes || bytes>allocBytes-offset)))return STATUS_INVALID_PARAMETER;
         dma->Operation=2;dma->Bytes=(ULONG)bytes;dma->Value=p->FillVirtual.FillPattern;
         NTSTATUS status=MapVirtualCpu(a,p->FillVirtual.DestinationVirtualAddress,(SIZE_T)bytes,&dma->Destination,&dma->DestinationMdl);
         if(!NT_SUCCESS(status))return status;
     } else if(p->Operation==DXGK_OPERATION_VIRTUAL_TRANSFER) {
         const DXGK_BUILDPAGINGBUFFER_TRANSFERVIRTUAL *v=&p->TransferVirtual;A830_ALLOCATION *allocation=v->hAllocation;
+        ULONGLONG allocBytes=allocation?(((ULONGLONG)allocation->Resource.Size+PAGE_SIZE-1)&~(ULONGLONG)(PAGE_SIZE-1)):0;
         if(!v->TransferSizeInBytes || v->TransferSizeInBytes>MAXULONG ||
-           (allocation && (v->AllocationOffsetInBytes>allocation->Resource.Size || v->TransferSizeInBytes>allocation->Resource.Size-v->AllocationOffsetInBytes)))return STATUS_INVALID_PARAMETER;
+           (allocation && (v->AllocationOffsetInBytes>allocBytes || v->TransferSizeInBytes>allocBytes-v->AllocationOffsetInBytes)))return STATUS_INVALID_PARAMETER;
         dma->Operation=3;dma->Bytes=(ULONG)v->TransferSizeInBytes;
         NTSTATUS status=MapVirtualCpu(a,v->SourceVirtualAddress,dma->Bytes,&dma->Source,&dma->SourceMdl);
         if(NT_SUCCESS(status))status=MapVirtualCpu(a,v->DestinationVirtualAddress,dma->Bytes,&dma->Destination,&dma->DestinationMdl);

@@ -65,6 +65,18 @@ static void mb_strcpy(char *dst, dm_u32 cap, const char *src) {
     dst[i] = '\0';
 }
 
+static int mb_stricmp(const char *a, const char *b) {
+    if (!a || !b) return (a == b) ? 0 : 1;
+    while (*a && *b) {
+        char ca = (*a >= 'A' && *a <= 'Z') ? (char)(*a - 'A' + 'a') : *a;
+        char cb = (*b >= 'A' && *b <= 'Z') ? (char)(*b - 'A' + 'a') : *b;
+        if (ca != cb) return (int)(unsigned char)ca - (int)(unsigned char)cb;
+        a++;
+        b++;
+    }
+    return (int)(unsigned char)*a - (int)(unsigned char)*b;
+}
+
 static void format_plmn(dm_u16 mcc, dm_u16 mnc, char *out, dm_u32 cap) {
     if (cap < 8u) return;
     out[0] = (char)('0' + (mcc / 100u) % 10u);
@@ -318,39 +330,80 @@ static int wwan_send_mbim(DADA_MBIM_BRIDGE *b, const dm_u8 *data, dm_u32 len) {
 
 /* ==================== QMI Cold-Boot Auto-Provision & State Refresh ==================== */
 
-static void ensure_sim_provisioned(DADA_MBIM_BRIDGE *b, const dm_u8 *card_resp, dm_u32 card_rlen) {
-    if (b->SimProvisioned) return;
+static void parse_uim_card_prov(const dm_u8 *card_resp, dm_u32 card_rlen,
+                                dm_u16 *gw_pri_out, dm_u8 *aid_out, dm_u8 aid_cap, dm_u8 *aid_len_out) {
+    *gw_pri_out = 0xFFFFu;
+    *aid_len_out = 0u;
     DADA_QMI_MSG q;
     if (!DadaQmiDecode(card_resp, card_rlen, &q)) return;
 
-    dm_u16 gw_pri = 0xFFFFu;
-    dm_u8 aid[32];
-    dm_u8 aid_len = 0;
     dm_u32 cur = 0;
     DADA_QMI_TLV tlv;
     while (DadaQmiTlvNext(q.Tlvs, q.TlvLen, &cur, &tlv)) {
         if (tlv.Type == 0x10u && tlv.Len >= 22u) {
-            gw_pri = (dm_u16)((dm_u16)tlv.Val[0] | ((dm_u16)tlv.Val[1] << 8));
+            *gw_pri_out = (dm_u16)((dm_u16)tlv.Val[0] | ((dm_u16)tlv.Val[1] << 8));
             const dm_u8 *p = tlv.Val + 9u; /* skip 4x u16 + num_slot */
             const dm_u8 *end = tlv.Val + tlv.Len;
             if (p + 6u <= end && p[5] >= 1u) {
                 p += 6u; /* slot 0 header -> app 0 */
                 if (p + 7u <= end) {
                     dm_u8 al = p[6];
-                    if (al > 0u && al <= sizeof(aid) && p + 7u + al <= end) {
-                        aid_len = al;
-                        memcpy(aid, p + 7u, al);
+                    if (al > 0u && al <= aid_cap && p + 7u + al <= end) {
+                        *aid_len_out = al;
+                        memcpy(aid_out, p + 7u, al);
                     }
                 }
             }
         }
     }
+}
+
+static void ensure_sim_provisioned(DADA_MBIM_BRIDGE *b, dm_u8 *card_resp, dm_u32 card_cap,
+                                   dm_u32 *card_rlen_io, int allow_wait) {
+    if (b->SimProvisioned || !card_resp || !card_rlen_io) return;
+
+    dm_u16 gw_pri = 0xFFFFu;
+    dm_u8 aid[32];
+    dm_u8 aid_len = 0u;
+    parse_uim_card_prov(card_resp, *card_rlen_io, &gw_pri, aid, (dm_u8)sizeof(aid), &aid_len);
 
     if (gw_pri != 0xFFFFu) {
         b->SimProvisioned = 1;
         return;
     }
     if (aid_len == 0u) return;
+
+    DWORD now = GetTickCount();
+    if (!b->SimFirstSeenTick) b->SimFirstSeenTick = now ? now : 1u;
+
+    /* Give MPSS up to 5s to finish its own USIM provisioning before host-driven 0x0038.
+       Historically, letting MPSS self-provision succeeds 100% on cold boot, whereas
+       racing 0x0038 against early DMS Online triggers late MCFG reloads and WDS failures. */
+    if (allow_wait) {
+        DWORD t0 = GetTickCount();
+        for (int tries = 0; tries < 20; tries++) {
+            if (WaitForSingleObject(b->StopEvent, 250u) == WAIT_OBJECT_0) return;
+            dm_u8 qreq[32];
+            dm_u32 qrlen = 0u;
+            dm_u16 qtxn = ++b->NextQmiTxn;
+            dm_u32 qn = DadaQmiBuildEmptyReq(qreq, sizeof(qreq), qtxn, DADA_UIM_GET_CARD_STATUS);
+            if (mbim_qmi_transact(b, DADA_QMI_SVC_UIM, DADA_UIM_GET_CARD_STATUS,
+                                  qreq, qn, qtxn, card_resp, card_cap, &qrlen)) {
+                *card_rlen_io = qrlen;
+                parse_uim_card_prov(card_resp, qrlen, &gw_pri, aid, (dm_u8)sizeof(aid), &aid_len);
+                if (gw_pri != 0xFFFFu) {
+                    b->SimProvisioned = 1;
+                    MBLOG lb = { { 0 }, 0 };
+                    ml_str(&lb, "MBIM_SIM_SELF_PROVISIONED waitMs=");
+                    ml_u32(&lb, (dm_u32)(GetTickCount() - t0));
+                    mb_log(b, lb.Buf);
+                    return;
+                }
+            }
+        }
+    } else if ((DWORD)(now - b->SimFirstSeenTick) < 5000u) {
+        return;
+    }
 
     dm_u8 req[128], resp[256];
     dm_u32 rlen = 0;
@@ -372,7 +425,23 @@ static void ensure_sim_provisioned(DADA_MBIM_BRIDGE *b, const dm_u8 *card_resp, 
     ml_str(&lb, " aidLen="); ml_u32(&lb, aid_len);
     ml_str(&lb, " ok="); ml_u32(&lb, (dm_u32)ok);
     mb_log(b, lb.Buf);
-    if (ok) b->SimProvisioned = 1;
+    if (ok) {
+        b->SimProvisioned = 1;
+        /* Allow the newly activated USIM session to settle before going online */
+        for (int tries = 0; tries < 8; tries++) {
+            if (WaitForSingleObject(b->StopEvent, 250u) == WAIT_OBJECT_0) return;
+            dm_u8 qreq[32];
+            dm_u32 qrlen = 0u;
+            dm_u16 qtxn = ++b->NextQmiTxn;
+            dm_u32 qn = DadaQmiBuildEmptyReq(qreq, sizeof(qreq), qtxn, DADA_UIM_GET_CARD_STATUS);
+            if (mbim_qmi_transact(b, DADA_QMI_SVC_UIM, DADA_UIM_GET_CARD_STATUS,
+                                  qreq, qn, qtxn, card_resp, card_cap, &qrlen)) {
+                *card_rlen_io = qrlen;
+                parse_uim_card_prov(card_resp, qrlen, &gw_pri, aid, (dm_u8)sizeof(aid), &aid_len);
+                if (gw_pri != 0xFFFFu) break;
+            }
+        }
+    }
 }
 
 static void refresh_modem_identity(DADA_MBIM_BRIDGE *b) {
@@ -444,29 +513,13 @@ static void refresh_dynamic_state(DADA_MBIM_BRIDGE *b, int push_ind) {
     dm_u32 old_s0 = b->State.SlotStates[0];
     dm_u32 old_s1 = b->State.SlotStates[1];
 
-    /* 1. DMS Operating Mode (auto-online on cold boot unless user explicitly turned radio off) */
+    /* 1. UIM Card Status + wait for MPSS SIM provisioning BEFORE bringing radio online */
+    DWORD boot_age = b->BootInitTick ? (DWORD)(GetTickCount() - b->BootInitTick) : 0u;
+    int sim_present_active = 0;
     txn = ++b->NextQmiTxn;
-    dm_u32 n = DadaQmiBuildEmptyReq(req, sizeof(req), txn, DADA_DMS_GET_OP_MODE);
-    if (mbim_qmi_transact(b, DADA_QMI_SVC_DMS, DADA_DMS_GET_OP_MODE, req, n, txn, resp, sizeof(resp), &rlen)) {
-        DADA_DMS_INFO dms;
-        if (DadaDmsDecodeOpModeResp(resp, rlen, &dms) && dms.HasOperatingMode) {
-            if (dms.OperatingMode != 0u && !b->UserRadioOff) {
-                dm_u16 otxn = ++b->NextQmiTxn;
-                dm_u32 on_n = DadaDmsBuildSetOpMode(req, sizeof(req), otxn, 0u);
-                if (mbim_qmi_transact(b, DADA_QMI_SVC_DMS, DADA_DMS_SET_OP_MODE, req, on_n, otxn, resp, sizeof(resp), &rlen)) {
-                    dms.OperatingMode = 0u;
-                    mb_log(b, "MBIM_AUTO_ONLINE ok=1");
-                }
-            }
-            b->State.SwRadioState = (dms.OperatingMode == 0u) ? 1u : 0u;
-        }
-    }
-
-    /* 2. UIM Card Status + auto-provision primary USIM session on cold boot */
-    txn = ++b->NextQmiTxn;
-    n = DadaQmiBuildEmptyReq(req, sizeof(req), txn, DADA_UIM_GET_CARD_STATUS);
+    dm_u32 n = DadaQmiBuildEmptyReq(req, sizeof(req), txn, DADA_UIM_GET_CARD_STATUS);
     if (mbim_qmi_transact(b, DADA_QMI_SVC_UIM, DADA_UIM_GET_CARD_STATUS, req, n, txn, resp, sizeof(resp), &rlen)) {
-        ensure_sim_provisioned(b, resp, rlen);
+        ensure_sim_provisioned(b, resp, sizeof(resp), &rlen, push_ind ? 0 : 1);
         DADA_UIM_CARD_STATUS uim;
         if (DadaUimDecodeCardStatus(resp, rlen, &uim)) {
             b->State.SlotCount = (uim.SlotCount >= 1u && uim.SlotCount <= 2u) ? uim.SlotCount : 2u;
@@ -479,15 +532,40 @@ static void refresh_dynamic_state(DADA_MBIM_BRIDGE *b, int push_ind) {
             }
             dm_u32 act = b->State.ActiveSlot < 2u ? b->State.ActiveSlot : 0u;
             if (b->State.SlotStates[act] == DADA_MBIM_SLOT_ACTIVE) {
-                if (!b->State.SimIccId[0] || !b->State.SubscriberId[0]) {
+                sim_present_active = 1;
+                if (b->SimProvisioned && (!b->State.SimIccId[0] || !b->State.SubscriberId[0])) {
                     refresh_modem_identity(b);
                 }
-                b->State.ReadyState = DADA_MBIM_READY_INITIALIZED;
+                if ((b->SimProvisioned && b->State.SimIccId[0] && b->State.SubscriberId[0]) ||
+                    boot_age >= 15000u) {
+                    b->State.ReadyState = DADA_MBIM_READY_INITIALIZED;
+                } else {
+                    b->State.ReadyState = DADA_MBIM_READY_OFF;
+                }
             } else if (b->State.SlotStates[act] == DADA_MBIM_SLOT_NOT_READY) {
                 b->State.ReadyState = DADA_MBIM_READY_OFF;
             } else {
                 b->State.ReadyState = DADA_MBIM_READY_SIM_NOT_INS;
             }
+        }
+    }
+
+    /* 2. DMS Operating Mode (auto-online only after SIM is provisioned or absent) */
+    int allow_online = (!sim_present_active || b->SimProvisioned || boot_age >= 10000u) ? 1 : 0;
+    txn = ++b->NextQmiTxn;
+    n = DadaQmiBuildEmptyReq(req, sizeof(req), txn, DADA_DMS_GET_OP_MODE);
+    if (mbim_qmi_transact(b, DADA_QMI_SVC_DMS, DADA_DMS_GET_OP_MODE, req, n, txn, resp, sizeof(resp), &rlen)) {
+        DADA_DMS_INFO dms;
+        if (DadaDmsDecodeOpModeResp(resp, rlen, &dms) && dms.HasOperatingMode) {
+            if (dms.OperatingMode != 0u && !b->UserRadioOff && allow_online) {
+                dm_u16 otxn = ++b->NextQmiTxn;
+                dm_u32 on_n = DadaDmsBuildSetOpMode(req, sizeof(req), otxn, 0u);
+                if (mbim_qmi_transact(b, DADA_QMI_SVC_DMS, DADA_DMS_SET_OP_MODE, req, on_n, otxn, resp, sizeof(resp), &rlen)) {
+                    dms.OperatingMode = 0u;
+                    mb_log(b, "MBIM_AUTO_ONLINE ok=1");
+                }
+            }
+            b->State.SwRadioState = (dms.OperatingMode == 0u) ? 1u : 0u;
         }
     }
 
@@ -1134,6 +1212,39 @@ static int mbim_op_set_radio(void *ctx, dm_u32 radio_on, DADA_MBIM_STATE *st) {
     return ok;
 }
 
+static dm_u8 wds_find_3gpp_profile(DADA_MBIM_BRIDGE *b, const char *apn) {
+    if (!apn || !apn[0]) return 0u;
+    dm_u8 req[64], resp[512];
+    for (dm_u8 p = 1u; p <= 8u; p++) {
+        dm_u8 pt[2] = { 0u /* 3GPP */, p };
+        dm_u16 txn = ++b->NextQmiTxn;
+        dm_u32 pos = DadaQmiBegin(req, sizeof(req), DADA_QMI_REQUEST, txn, 0x002Bu);
+        pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x01u, pt, 2u);
+        DadaQmiFinish(req, pos);
+        dm_u32 rlen = 0u;
+        if (!mbim_qmi_transact_to(b, DADA_QMI_SVC_WDS, 0x002Bu, req, pos, txn, resp, sizeof(resp), &rlen, 1000u)) {
+            continue;
+        }
+        DADA_QMI_MSG q;
+        if (!DadaQmiDecode(resp, rlen, &q)) continue;
+        dm_u32 cur = 0u;
+        DADA_QMI_TLV tlv;
+        char pname[64];
+        pname[0] = '\0';
+        while (DadaQmiTlvNext(q.Tlvs, q.TlvLen, &cur, &tlv)) {
+            if (tlv.Type == 0x14u && tlv.Len > 0u) {
+                dm_u32 n = tlv.Len < 63u ? tlv.Len : 63u;
+                memcpy(pname, tlv.Val, n);
+                pname[n] = '\0';
+            }
+        }
+        if (pname[0] && mb_stricmp(pname, apn) == 0) {
+            return p;
+        }
+    }
+    return 0u;
+}
+
 static int mbim_op_connect(void *ctx, dm_u32 session_id, dm_u32 activate, const char *apn, dm_u32 ip_type, DADA_MBIM_STATE *st) {
     DADA_MBIM_BRIDGE *b = (DADA_MBIM_BRIDGE *)ctx;
     if (session_id != 0u) return 0;
@@ -1178,43 +1289,83 @@ static int mbim_op_connect(void *ctx, dm_u32 session_id, dm_u32 activate, const 
         }
     }
 
-    /* 2. WDS BIND_MUX_DATA_PORT + SET_IP_FAMILY(4) + START_NETWORK_INTERFACE */
+    /* 2. WDS BIND_SUBSCRIPTION(PRIMARY) + BIND_MUX_DATA_PORT + SET_IP_FAMILY(4) */
     txn = ++b->NextQmiTxn;
-    dm_u32 n = DadaWdsBuildBindMux(req, sizeof(req), txn, 1u, 1u);
+    dm_u32 n = DadaWdsBuildBindSubscription(req, sizeof(req), txn, 1u /* PRIMARY_SUBS */);
+    (void)mbim_qmi_transact(b, DADA_QMI_SVC_WDS, DADA_WDS_BIND_SUBSCRIPTION, req, n, txn, resp, sizeof(resp), &rlen);
+
+    txn = ++b->NextQmiTxn;
+    n = DadaWdsBuildBindMux(req, sizeof(req), txn, 1u, 1u);
     (void)mbim_qmi_transact(b, DADA_QMI_SVC_WDS, DADA_WDS_BIND_MUX_DATA_PORT, req, n, txn, resp, sizeof(resp), &rlen);
 
     txn = ++b->NextQmiTxn;
     n = DadaWdsBuildSetIpFamily(req, sizeof(req), txn, 4u);
     (void)mbim_qmi_transact(b, DADA_QMI_SVC_WDS, DADA_WDS_SET_IP_FAMILY, req, n, txn, resp, sizeof(resp), &rlen);
 
-    txn = ++b->NextQmiTxn;
-    n = DadaWdsBuildStartNet(req, sizeof(req), txn, use_apn, 4u);
+    /* 3. WDS START_NETWORK_INTERFACE: prefer matching 3GPP profile index (TLV 0x31), fallback to APN */
+    dm_u8 prof_idx = wds_find_3gpp_profile(b, use_apn);
     DADA_WDS_START_RESP sr;
     memset(&sr, 0, sizeof(sr));
     int start_ok = 0;
-    if (mbim_qmi_transact_to(b, DADA_QMI_SVC_WDS, DADA_WDS_START_NET, req, n, txn, resp, sizeof(resp), &rlen, 5000u) &&
-        DadaWdsDecodeStartNet(resp, rlen, &sr)) {
-        if (sr.QmiResult == 0u || sr.QmiError == 0x001Au /* NO_EFFECT = already connected */) {
-            if (sr.PacketDataHandle) b->ActivePdh = sr.PacketDataHandle;
-            start_ok = 1;
+    int prof_timed_out = 0;
+
+    if (prof_idx > 0u) {
+        dm_u8 fam = 4u;
+        txn = ++b->NextQmiTxn;
+        dm_u32 pos = DadaQmiBegin(req, sizeof(req), DADA_QMI_REQUEST, txn, DADA_WDS_START_NET);
+        pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x31u, &prof_idx, 1u);
+        pos = DadaQmiAddTlv(req, sizeof(req), pos, 0x19u, &fam, 1u);
+        DadaQmiFinish(req, pos);
+        if (mbim_qmi_transact_to(b, DADA_QMI_SVC_WDS, DADA_WDS_START_NET, req, pos, txn, resp, sizeof(resp), &rlen, 15000u)) {
+            if (DadaWdsDecodeStartNet(resp, rlen, &sr) &&
+                (sr.QmiResult == 0u || sr.QmiError == 0x001Au /* NO_EFFECT = already connected */)) {
+                if (sr.PacketDataHandle) b->ActivePdh = sr.PacketDataHandle;
+                start_ok = 1;
+            }
+        } else {
+            prof_timed_out = 1;
         }
     }
 
-    /* 3. WDS GET_CURRENT_SETTINGS */
+    if (!start_ok && !prof_timed_out) {
+        txn = ++b->NextQmiTxn;
+        n = DadaWdsBuildStartNet(req, sizeof(req), txn, use_apn, 4u);
+        DADA_WDS_START_RESP sr2;
+        memset(&sr2, 0, sizeof(sr2));
+        if (mbim_qmi_transact_to(b, DADA_QMI_SVC_WDS, DADA_WDS_START_NET, req, n, txn, resp, sizeof(resp), &rlen, 15000u) &&
+            DadaWdsDecodeStartNet(resp, rlen, &sr2)) {
+            sr = sr2;
+            if (sr.QmiResult == 0u || sr.QmiError == 0x001Au /* NO_EFFECT = already connected */) {
+                if (sr.PacketDataHandle) b->ActivePdh = sr.PacketDataHandle;
+                start_ok = 1;
+            }
+        }
+    }
+
+    /* 4. WDS GET_CURRENT_SETTINGS (with brief settle retry on NO_EFFECT) */
     DADA_WDS_SETTINGS ws;
-    memset(&ws, 0, sizeof(ws));
-    txn = ++b->NextQmiTxn;
-    n = DadaWdsBuildGetSettings(req, sizeof(req), txn);
-    int gs_tx = mbim_qmi_transact_to(b, DADA_QMI_SVC_WDS, DADA_WDS_GET_SETTINGS, req, n, txn, resp, sizeof(resp), &rlen, 2500u);
-    int gs_dec = gs_tx ? DadaWdsDecodeSettings(resp, rlen, &ws) : 0;
-    int got_ip = (gs_dec && ws.HasIpv4 && ws.Ipv4Addr != 0u) ? 1 : 0;
+    int gs_tx = 0, gs_dec = 0, got_ip = 0;
+    for (int gs_try = 0; gs_try < 2; gs_try++) {
+        memset(&ws, 0, sizeof(ws));
+        txn = ++b->NextQmiTxn;
+        n = DadaWdsBuildGetSettings(req, sizeof(req), txn);
+        gs_tx = mbim_qmi_transact_to(b, DADA_QMI_SVC_WDS, DADA_WDS_GET_SETTINGS, req, n, txn, resp, sizeof(resp), &rlen, 2500u);
+        gs_dec = gs_tx ? DadaWdsDecodeSettings(resp, rlen, &ws) : 0;
+        got_ip = (gs_dec && ws.HasIpv4 && ws.Ipv4Addr != 0u) ? 1 : 0;
+        if (got_ip || !start_ok || gs_try > 0) break;
+        if (WaitForSingleObject(b->StopEvent, 1000u) == WAIT_OBJECT_0) break;
+    }
 
     if (!got_ip) {
         MBLOG lb = { { 0 }, 0 };
         ml_str(&lb, "MBIM_CONNECT FAILED apn="); ml_str(&lb, use_apn);
+        ml_str(&lb, " prof="); ml_u32(&lb, prof_idx);
         ml_str(&lb, " startOk="); ml_u32(&lb, (dm_u32)start_ok);
         ml_str(&lb, " qmiRes="); ml_u32(&lb, sr.QmiResult);
         ml_str(&lb, " qmiErr="); ml_u32(&lb, sr.QmiError);
+        ml_str(&lb, " cer="); ml_u32(&lb, sr.CallEndReason);
+        ml_str(&lb, " vtype="); ml_u32(&lb, sr.VerboseType);
+        ml_str(&lb, " vcode="); ml_u32(&lb, sr.VerboseReason);
         ml_str(&lb, " gsTx="); ml_u32(&lb, (dm_u32)gs_tx);
         ml_str(&lb, " gsDec="); ml_u32(&lb, (dm_u32)gs_dec);
         ml_str(&lb, " gsLen="); ml_u32(&lb, rlen);
@@ -1234,7 +1385,7 @@ static int mbim_op_connect(void *ctx, dm_u32 session_id, dm_u32 activate, const 
     st->Ipv4Dns2HostOrder = ws.Dns2;
     st->Mtu = (ws.Mtu >= 576u && ws.Mtu <= 1500u) ? ws.Mtu : 1500u;
 
-    /* 4. Bring up Raw IP QMAP link in dada_wwan.sys */
+    /* 5. Bring up Raw IP QMAP link in dada_wwan.sys */
     DADA_WWAN_LINK_CFG lcfg;
     memset(&lcfg, 0, sizeof(lcfg));
     lcfg.Size = sizeof(lcfg);
@@ -1250,6 +1401,7 @@ static int mbim_op_connect(void *ctx, dm_u32 session_id, dm_u32 activate, const 
 
     MBLOG lb = { { 0 }, 0 };
     ml_str(&lb, "MBIM_CONNECT OK apn="); ml_str(&lb, use_apn);
+    ml_str(&lb, " prof="); ml_u32(&lb, prof_idx);
     ml_str(&lb, " ip="); ml_ipv4(&lb, st->Ipv4HostOrder);
     ml_str(&lb, "/"); ml_u32(&lb, st->Ipv4PrefixLen);
     ml_str(&lb, " gw="); ml_ipv4(&lb, st->Ipv4GwHostOrder);
@@ -1270,6 +1422,8 @@ static int mbim_op_switch_slot(void *ctx, dm_u32 slot_index, DADA_MBIM_STATE *st
         st->ActiveSlot = slot_index;
         st->SimIccId[0] = '\0';
         st->SubscriberId[0] = '\0';
+        b->SimProvisioned = 0;
+        b->SimFirstSeenTick = 0u;
     }
     MBLOG lb = { { 0 }, 0 };
     ml_str(&lb, "MBIM_SWITCH_SLOT slot="); ml_u32(&lb, slot_index);
@@ -1665,6 +1819,10 @@ static DWORD WINAPI mbim_thread_fn(LPVOID param) {
             mb_log(b, lb.Buf);
 
             /* Initial QMI pull & push full state snapshot to Windows WwanSvc */
+            if (!b->BootInitTick) {
+                DWORD t = GetTickCount();
+                b->BootInitTick = t ? t : 1u;
+            }
             refresh_modem_identity(b);
             refresh_dynamic_state(b, 0);
             ensure_wms_initialized(b);

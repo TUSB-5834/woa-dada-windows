@@ -261,7 +261,12 @@ static PLARGE_INTEGER WorkerTimeout(A830_ADAPTER *a,BOOLEAN dpu,ULONGLONG now,UL
         if(pending && timeout->QuadPart<-100000)timeout->QuadPart=-100000;
         return timeout;
     }
-    if(!pending)return NULL;
+    if(!pending) {
+#ifdef DADA_UNIFIED_GPU
+        if(a->ColorConfig){timeout->QuadPart=-5000000;return timeout;}
+#endif
+        return NULL;
+    }
     timeout->QuadPart=-100000;return timeout;
 }
 /* Caller holds QueueLock. Ring records are single-producer, ISR consumes only
@@ -447,13 +452,12 @@ static NTSTATUS Execute(A830_ADAPTER *a,const A830_DMA *dma) {
     if(dma->Operation==6) {
         NTSTATUS status=A830MapPresent(a,(A830_DMA *)dma);if(!NT_SUCCESS(status))return status;
         status=A830CopyPresent(dma);if(!NT_SUCCESS(status))return status;
-
+#ifndef DADA_RENDER_ONLY
         if(!A830DpuEnabled(a) && a->Framebuffer && a->ScanoutPitch && dma->Destination==a->Memory.Segment.Cpu+(SIZE_T)a->ScanoutOffset) {
             status=A830CopyPresentToFrame(dma,a->Framebuffer,a->DisplayInfo.Pitch,a->DisplayInfo.Width,a->DisplayInfo.Height);
             if(!NT_SUCCESS(status))return status;
-
-
         }
+#endif
         KeMemoryBarrier();return STATUS_SUCCESS;
     }
     if(dma->Operation==5)
@@ -490,15 +494,30 @@ A830_JOB *A830TakePending(A830_ADAPTER *a) {
 }
 VOID A830Worker(PVOID context) {
     A830_ADAPTER *a=context;
-    const ULONGLONG vsyncPeriod=(10000000ULL+A830RefreshRate(a)/2)/A830RefreshRate(a);
+#ifndef DADA_RENDER_ONLY
+    ULONGLONG vsyncPeriod=(10000000ULL+A830RefreshRate(a)/2)/A830RefreshRate(a);
     ULONGLONG nextVsync=KeQueryInterruptTime()+vsyncPeriod;
+#endif
     for(;;) {
-        LARGE_INTEGER timeout;ULONGLONG now=KeQueryInterruptTime();
+        LARGE_INTEGER timeout;
+#ifdef DADA_RENDER_ONLY
+        KeWaitForSingleObject(&a->Wake,Executive,KernelMode,FALSE,WorkerTimeout(a,TRUE,0,0,&timeout));
+#else
+        ULONG currentHz=A830RefreshRate(a);
+        vsyncPeriod=(10000000ULL+currentHz/2)/currentHz;
+        ULONGLONG now=KeQueryInterruptTime();
+        if(nextVsync>now+vsyncPeriod)nextVsync=now+vsyncPeriod;
         BOOLEAN dpu=A830DpuEnabled(a);
         KeWaitForSingleObject(&a->Wake,Executive,KernelMode,FALSE,WorkerTimeout(a,dpu,now,nextVsync,&timeout));
+#endif
         PollCompletion(a);
         A830Retire(a);
+#ifndef DADA_RENDER_ONLY
         A830DpuWork(a);
+#endif
+#ifdef DADA_UNIFIED_GPU
+        A830ColorPoll(a,FALSE);
+#endif
         A830BridgeCollectShared();
         if(a->Stopping)break;
         LONG64 fault=InterlockedExchange64(&a->FaultFence,0);
@@ -510,9 +529,9 @@ VOID A830Worker(PVOID context) {
             a->Notify.DmaPageFaulted.FaultErrorCode.IsDeviceSpecificCode=1;
             a->Notify.DmaPageFaulted.FaultErrorCode.DeviceSpecificCode=(ULONG)a->Failed&0x7fffffffu;Signal(a);
         }
+#ifndef DADA_RENDER_ONLY
         now=KeQueryInterruptTime();BOOLEAN tick=!dpu && a->VsyncEnabled && now>=nextVsync;
         if(tick)nextVsync=now+vsyncPeriod;
-        if(QcomGpuScanoutEnabled(a))QcomGpuScanoutPump(a);
         if(!dpu && !QcomGpuScanoutEnabled(a) && (tick || !a->VsyncEnabled) && InterlockedExchange(&a->FlipPending,0) && a->Framebuffer && ExAcquireRundownProtection(&a->ScanoutAccess)) {
             ULONGLONG offset=a->ScanoutOffset;ULONG pitch=a->ScanoutPitch;
             PUCHAR source=a->ScanoutCpu?a->ScanoutCpu:a->Memory.Segment.Cpu+(SIZE_T)offset;
@@ -531,10 +550,14 @@ VOID A830Worker(PVOID context) {
             NTSTATUS status=a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle,NotifyVsync,a,0,&result);
             if(!NT_SUCCESS(status))InterlockedExchange(&a->Failed,status);
         }
+#endif
         InterlockedExchange(&a->WorkerBusy,1);
+        { KIRQL qOld; KeAcquireSpinLock(&a->QueueLock,&qOld); KeReleaseSpinLock(&a->QueueLock,qOld); }
         for(;;) {
             if(a->Failed || a->Stopping)break;
+#ifndef DADA_RENDER_ONLY
             if(QcomGpuScanoutEnabled(a) && QcomGpuScanoutPump(a))break;
+#endif
             if(a->PreemptPending && !IsListEmpty(&a->Inflight))break;
             ULONG node,preemption;
             while(TakePreemption(a,&node,&preemption)) {
@@ -548,7 +571,11 @@ VOID A830Worker(PVOID context) {
             if(a->Failed || a->Stopping){ExInterlockedInsertHeadList(&a->Pending,entry,&a->QueueLock);break;}
             /* CPU paging/Blt jobs form a global ordering barrier. Never run
                them before earlier GPU work, and never issue later work across one. */
-            if(!IsListEmpty(&a->Inflight) && job->Dma.Operation!=5) {
+            BOOLEAN gpuBusy=!IsListEmpty(&a->Inflight);
+#ifndef DADA_RENDER_ONLY
+            if(QcomGpuScanoutBusy(a))gpuBusy=TRUE;
+#endif
+            if(gpuBusy && !HardwareJob(&job->Dma)) {
                 ExInterlockedInsertHeadList(&a->Pending,entry,&a->QueueLock);break;
             }
             if((job->Dma.Operation==5 && job->Dma.Prepared) || job->Dma.Operation==7) {
@@ -584,7 +611,9 @@ VOID A830Worker(PVOID context) {
             A830FinishJob(job,TRUE);
             A830RecycleJob(a,CONTAINING_RECORD(entry,A830_JOB,Entry));
             if(a->Stopping || a->Failed)break;
+#ifndef DADA_RENDER_ONLY
             if(!dpu && a->VsyncEnabled && KeQueryInterruptTime()>=nextVsync)break;
+#endif
         }
         InterlockedExchange(&a->WorkerBusy,0);
     }

@@ -73,7 +73,7 @@ static void S8Advance(NETPACKETQUEUE Handle)
             else{RtlCopyMemory(Va,Data->Bytes,Data->Length);Frag->Offset=0;Frag->ValidLength=Data->Length;
                  }
 
-            RtlSecureZeroMemory(Data,sizeof(*Data));S->RxTail=(S->RxTail+1)%S8_RX_FRAMES;
+            Data->Length=0;S->RxTail=(S->RxTail+1)%S8_RX_FRAMES;
             F->BeginIndex=NetRingIncrementIndex(F,F->BeginIndex);
         }else{
             ULONG Next=(S->TxHead+1)%S8_TX_FRAMES,Size=0,Index=B->FragmentIndex;
@@ -186,11 +186,16 @@ void S8QueuesService(S8 *S)
         }
         NTSTATUS St=S->HotspotRole?WcnHotspotTx(S->D,Copy.Bytes,Copy.Length,Eapol):WcnStage7Tx(S->D,S->J,Copy.Bytes,Copy.Length,Eapol);
 
-        RtlSecureZeroMemory(&Copy,sizeof(Copy));if(St==STATUS_DEVICE_BUSY)break;
+        if(Eapol)RtlSecureZeroMemory(&Copy,sizeof(Copy));
+        if(St==STATUS_DEVICE_BUSY)break;
         if(NT_SUCCESS(St))Submitted=true;
         KeAcquireSpinLock(&S->Lock,&Irql);
         // Cancel may have emptied the queue while the copied buffer was submitted.
-        if(S->TxGeneration==Generation&&S->TxTail==Slot&&S->TxTail!=S->TxHead){RtlSecureZeroMemory(&S->Tx[Slot],sizeof(S8_FRAME));S->TxTail=(Slot+1)%S8_TX_FRAMES;Freed=true;}
+        if(S->TxGeneration==Generation&&S->TxTail==Slot&&S->TxTail!=S->TxHead){
+            if(Eapol)RtlSecureZeroMemory(&S->Tx[Slot],sizeof(S8_FRAME));
+            else S->Tx[Slot].Length=0;
+            S->TxTail=(Slot+1)%S8_TX_FRAMES;Freed=true;
+        }
 
         KeReleaseSpinLock(&S->Lock,Irql);
         if(!NT_SUCCESS(St)&&!S->HotspotRole&&S->J->Started){WcnStage7Fail(S->J);break;}

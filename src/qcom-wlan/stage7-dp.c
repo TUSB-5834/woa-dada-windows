@@ -75,7 +75,7 @@ NTSTATUS WcnStage7DpInit(PWCN_DEVICE D,PWCN_JOIN J)
         for(I=0;I<D->Dp.RingCount;I++)if(DcompletionRing(&D->Dp.Ring[I])){
             PWCN_DP_RING R=&D->Dp.Ring[I];ULONG Base=R->RegBase;
             WcnWrite(D,Base+0x4c,0);WcnWrite(D,Base+0x48,Low);WcnWrite(D,Base+0x50,Vector);
-            WcnWrite(D,Base+0x24,(8u*R->EntryDwords)|(8u<<16)); /* 8 entries or 64us */
+            WcnWrite(D,Base+0x24,(4u*R->EntryDwords)|(4u<<16)); /* 4 entries or 32us */
             WcnWrite(D,Base+0x4c,High|0x100u);
             if(WcnRead(D,Base+0x48)!=Low||WcnRead(D,Base+0x4c)!=(High|0x100u)||WcnRead(D,Base+0x50)!=Vector)return STATUS_DEVICE_HARDWARE_ERROR;
         }
@@ -107,7 +107,10 @@ NTSTATUS WcnDataTx(PWCN_DEVICE D,const UCHAR *F,ULONG N,BOOLEAN ClearEapol,ULONG
     if(ClearEapol){if(Jbe16(F+12)!=0x888e)return STATUS_INVALID_PARAMETER;Length=N+18;}
     if(!Dpointer(D,R,&Tail))return STATUS_DEVICE_HARDWARE_ERROR;
     Next=(R->Head+8)%(R->Entries*8);if(Next==Tail)return STATUS_DEVICE_BUSY;
-    for(I=0;I<WCN_TX_SLOTS;I++)if(!D->Runtime.TxUsed[I])break;if(I==WCN_TX_SLOTS)return STATUS_DEVICE_BUSY;
+    ULONG Start=D->Runtime.TxCursor%WCN_TX_SLOTS,Scan;
+    for(Scan=0;Scan<WCN_TX_SLOTS;Scan++){I=(Start+Scan)%WCN_TX_SLOTS;if(!D->Runtime.TxUsed[I])break;}
+    if(Scan==WCN_TX_SLOTS)return STATUS_DEVICE_BUSY;
+    D->Runtime.TxCursor=(I+1u)%WCN_TX_SLOTS;
     Out=D->Runtime.TxDma.Va+I*2048;Pa=D->Runtime.TxDma.La+I*2048; /* zeroed on allocation and before completion releases ownership */
     if(ClearEapol){
         /* Native WiFi, unprotected legacy data ToDS. Firmware supplies the
@@ -125,6 +128,7 @@ NTSTATUS WcnDataTx(PWCN_DEVICE D,const UCHAR *F,ULONG N,BOOLEAN ClearEapol,ULONG
     B[4]=Length;B[5]=1u|(MacId<<9)|(Vdev<<24); /* TID overwrite0, actual firmware MAC routing */
     B[6]=(Ast&0xfffffu)|((Hash&15)<<20)|(LookupOverride?(1u<<24):0);
     D->Runtime.TxUsed[I]=(UCHAR)((ClearEapol?2:1)|WcnTxOwner(Vdev)|((LookupOverride&&Vdev!=1)?0x20:0));R->Head=Next;
+    D->Runtime.TxInFlight++;D->Runtime.LastActivityAt=WcnNowMs();
 
     return STATUS_SUCCESS;
 }
@@ -155,7 +159,8 @@ static VOID DtxDone(PWCN_DEVICE D,const ULONG *B)
 
     if(Ack&&J&&!(D->Runtime.TxUsed[Cookie]&0x20))J->PeerSeenAt=WcnNowMs();
 
-    RtlSecureZeroMemory(D->Runtime.TxDma.Va+Cookie*2048,2048);D->Runtime.TxUsed[Cookie]=0;return;
+    if((D->Runtime.TxUsed[Cookie]&3u)==2u)RtlSecureZeroMemory(D->Runtime.TxDma.Va+Cookie*2048,2048);
+    D->Runtime.TxUsed[Cookie]=0;if(D->Runtime.TxInFlight)D->Runtime.TxInFlight--;return;
 Bad:D->Runtime.RuntimeErrors++;WcnStage7FailAll(D);
 }
 
@@ -271,16 +276,18 @@ static VOID Drefill(PWCN_DEVICE D)
 {
     PWCN_DP_RING R=Dring(D,160);ULONG Tail,Next,Index,Cookie,*B;ULONG64 Pa;
     if(!Dpointer(D,R,&Tail))return;
+    ULONG Refilled=0u;
     while(D->Runtime.RxPendingTail!=D->Runtime.RxPendingHead){
         Next=(R->Head+2)%(R->Entries*2);if(Next==Tail)break;
         Index=D->Runtime.RxPending[D->Runtime.RxPendingTail];Cookie=JRXPPT+Index;
         if(Index>=4095||D->Runtime.RxPosted[Index]){D->Runtime.RuntimeErrors++;WcnStage7FailAll(D);return;}
-        RtlZeroMemory(D->Dp.RxBuffer[Index/256].Va+(Index%256)*2048,2048);
+        RtlZeroMemory(D->Dp.RxBuffer[Index/256].Va+(Index%256)*2048,S6_QCC_DESCRIPTOR_BYTES);
         Pa=D->Dp.Cookies[Cookie].BufferAddress;B=(ULONG*)(R->Desc.Va+R->Head*4);
         B[0]=(ULONG)Pa;B[1]=(ULONG)(Pa>>32)|(6u<<8)|(Cookie<<12);
         D->Runtime.RxPosted[Index]=1;R->Head=Next;D->Runtime.RxPendingTail=(D->Runtime.RxPendingTail+1)&4095;
+        Refilled++;
     }
-    Dpublish(D,R);
+    if(Refilled)Dpublish(D,R);
 }
 static NTSTATUS DreoCommand(PWCN_DEVICE D,ULONG Owner,ULONG64 Base,ULONG Tid,ULONG Offset,ULONG Tag,ULONG Info0,ULONG Info1,ULONG Info2)
 {
@@ -346,26 +353,32 @@ NTSTATUS WcnStage7ReoRelease(PWCN_DEVICE D,PWCN_JOIN J)
 }
 VOID WcnStage7DpPoll(PWCN_DEVICE D)
 {
-    PWCN_DP_RING R;ULONG I,Head,Count,B[8];
-    if(!D->Runtime.Ready||D->Runtime.RuntimeErrors||D->Mhi.SysErr||D->Mhi.RddmFailed)return;
+    PWCN_DP_RING R;ULONG I,Head,Count,Total=0u,B[8];
+    if(!D->Runtime.Ready||D->Runtime.RuntimeErrors||D->Mhi.SysErr||D->Mhi.RddmFailed){D->Runtime.LastPollCount=0u;return;}
     for(I=0;I<D->Dp.RingCount;I++){
         R=&D->Dp.Ring[I];
         if(!DcompletionRing(R))continue;
-        if(!Dpointer(D,R,&Head))return;
+        if(!Dpointer(D,R,&Head)){D->Runtime.LastPollCount=Total;return;}
         Count=0;
-        while(R->Head!=Head&&Count++<256){
+        while(R->Head!=Head&&Count<256){
+            Count++;
             RtlCopyMemory(B,R->Desc.Va+R->Head*4,32);
             if(R->Id==21)DreoStatus(D,B);
             else if(R->Id==128||R->Id==130||R->Id==132)DtxDone(D,B);
             else if(R->Id==131)DrxDone(D,B,TRUE);
             else if(!(B[7]&1))DrxDone(D,B,FALSE);
             else {D->Runtime.RuntimeErrors++;WcnStage7FailAll(D);}
-            if(D->Runtime.RuntimeErrors)return;
+            if(D->Runtime.RuntimeErrors){D->Runtime.LastPollCount=Total;return;}
             R->Head=(R->Head+R->EntryDwords)%(R->Entries*R->EntryDwords);
         }
-        Dpublish(D,R);
-        if(R->Head!=Head)KeSetEvent(&D->WorkEvent,IO_NO_INCREMENT,FALSE);
+        if(Count){
+            Total+=Count;
+            Dpublish(D,R);
+            if(R->Head!=Head)KeSetEvent(&D->WorkEvent,IO_NO_INCREMENT,FALSE);
+        }
     }
+    D->Runtime.LastPollCount=Total;
+    if(Total)D->Runtime.LastActivityAt=WcnNowMs();
     Drefill(D);
 }
 

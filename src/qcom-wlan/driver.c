@@ -214,10 +214,16 @@ WcnThread (
         Status = WcnMhiPrepare (Dev); WCN_RECORD(Dev, 6, Status);
         if (NT_SUCCESS (Status)) {
 #ifdef DADA_WLAN
+            for (ULONG ctrl = 1u; ctrl < 8u; ctrl++) {
+                WcnDbiWrite(Dev, DBI_MSI_INTR0_MASK + ctrl * 0x0Cu, MAXULONG);
+                WcnDbiWrite(Dev, DBI_MSI_INTR0_ENABLE + ctrl * 0x0Cu, 0);
+                WcnDbiWrite(Dev, DBI_MSI_INTR0_STATUS + ctrl * 0x0Cu, MAXULONG);
+            }
             InterlockedExchange(&Dev->DadaMsiActive, 1);
             WcnDbiWrite(Dev, DBI_MSI_INTR0_STATUS, MAXULONG);
             WcnDbiWrite(Dev, DBI_MSI_INTR0_MASK, 0);
             WcnDbiWrite(Dev, DBI_MSI_INTR0_ENABLE, MAXULONG);
+            (VOID)WcnDbiRead(Dev, DBI_MSI_INTR0_STATUS);
             WcnCfgWrite(Dev, 0x04, (WcnCfgRead(Dev, 0x04) & 0xffff) | 4u);
             if (!(WcnCfgRead(Dev, 0x04) & 4u)) Status = STATUS_DEVICE_HARDWARE_ERROR;
             else
@@ -243,16 +249,45 @@ WcnThread (
         InterlockedIncrement((volatile LONG *)&Dev->DadaWorkerTicks);
         if (Dev->Ce.WmiReady && Dev->DadaStage < 10) WCN_RECORD(Dev, 10, STATUS_SUCCESS);
 #endif
-        WcnWait (Dev, 100);
+        ULONG WaitMs = 100u;
+        if (Dev->Runtime.Ready &&
+            (Dev->Runtime.TxInFlight != 0u || (WcnNowMs() - Dev->Runtime.LastActivityAt) < 25)) {
+            WaitMs = 1u;
+        }
+        BOOLEAN Woke = WcnWait (Dev, WaitMs);
         if (Dev->Stop) {
             break;
         }
+#ifdef DADA_WLAN
+        if (!Woke && InterlockedCompareExchange(&Dev->DadaMsiActive, 0, 0) && Dev->Dbi) {
+            if (WcnDbiRead(Dev, DBI_MSI_INTR0_MASK) != 0u) {
+                WcnDbiWrite(Dev, DBI_MSI_INTR0_MASK, 0u);
+            }
+            if (WcnDbiRead(Dev, DBI_MSI_INTR0_ENABLE) != MAXULONG) {
+                WcnDbiWrite(Dev, DBI_MSI_INTR0_ENABLE, MAXULONG);
+            }
+            ULONG Stuck = WcnDbiRead(Dev, DBI_MSI_INTR0_STATUS);
+            if (Stuck != 0u && Stuck != MAXULONG) {
+                WcnDbiWrite(Dev, DBI_MSI_INTR0_STATUS, Stuck);
+                (VOID)WcnDbiRead(Dev, DBI_MSI_INTR0_STATUS);
+            }
+        }
+#endif
         WcnMhiService (Dev);
         WcnCeService (Dev);
 
         WcnStage6Service (Dev);
         WcnStage7DpPoll (Dev); /* Reclaim completions before submitting the next batch. */
         WcnStage8Service (Dev);
+        if (Dev->Runtime.Ready && Dev->Runtime.LastPollCount != 0u) {
+            for (ULONG Burst = 0u; Burst < 3u && !Dev->Stop; Burst++) {
+                WcnStage7DpPoll (Dev);
+                WcnStage8Service (Dev);
+                if (Dev->Runtime.LastPollCount == 0u) {
+                    break;
+                }
+            }
+        }
         WcnStage7Service (Dev);
         WcnTdlsService (Dev);
     }
@@ -275,14 +310,23 @@ WcnEvtIsr (
 #ifdef DADA_WLAN
     if (!InterlockedCompareExchange(&Dev->DadaMsiActive, 0, 0) || !Dev->Dbi) return FALSE;
 #endif
-    Pending = WcnDbiRead (Dev, DBI_MSI_INTR0_STATUS);
-    if (Pending == 0 || Pending == MAXULONG) {
+    ULONG Any = 0u;
+    for (ULONG Pass = 0u; Pass < 8u; Pass++) {
+        Pending = WcnDbiRead (Dev, DBI_MSI_INTR0_STATUS);
+        if (Pending == 0 || Pending == MAXULONG) {
+            break;
+        }
+        WcnDbiWrite (Dev, DBI_MSI_INTR0_STATUS, Pending);
+        Any |= Pending;
+    }
+    if (Any == 0u) {
         return FALSE;
     }
+    /* Readback barrier ensures level-triggered DWC iMSI line de-asserts before GIC EOI. */
+    (VOID)WcnDbiRead (Dev, DBI_MSI_INTR0_STATUS);
 #ifdef DADA_WLAN
     InterlockedIncrement((volatile LONG *)&Dev->DadaInterrupts);
 #endif
-    WcnDbiWrite (Dev, DBI_MSI_INTR0_STATUS, Pending);
     WdfInterruptQueueDpcForIsr (Interrupt);
     return TRUE;
 }

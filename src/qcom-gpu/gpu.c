@@ -1,3 +1,9 @@
+#if defined(DADA_RENDER_ONLY) || defined(DADA_UNIFIED_GPU)
+#include "../dada-accelerators/gpu-render.h"
+#define START_STAGE(stage) DadaRenderRecord(stage, STATUS_PENDING)
+#else
+#define START_STAGE(stage) ((void)0)
+#endif
 #include "gpu.h"
 #include "regs.h"
 #include "tables.h"
@@ -130,8 +136,8 @@ static VOID Pipe(GPU *g,ULONG pipe) {
 }
 static NTSTATUS Buffers(GPU *g) {
 
-    NTSTATUS status=Microcode(g,&g->Sqe,L"\\SystemRoot\\System32\\drivers\\qcom-gpu\\gen80000_sqe.fw",0x40010000);
-    if(NT_SUCCESS(status))status=Microcode(g,&g->Aqe,L"\\SystemRoot\\System32\\drivers\\qcom-gpu\\gen80000_aqe.fw",0x40030000);
+    NTSTATUS status=Microcode(g,&g->Sqe,GPU_FIRMWARE_PATH(L"gen80000_sqe.fw"),0x40010000);
+    if(NT_SUCCESS(status))status=Microcode(g,&g->Aqe,GPU_FIRMWARE_PATH(L"gen80000_aqe.fw"),0x40030000);
     if(NT_SUCCESS(status))status=GpuAllocate(&g->Memory,4096);
     if(NT_SUCCESS(status))status=GpuMap(g,0,&g->Memory,0x40000000);
     if(NT_SUCCESS(status))status=GpuAllocate(&g->Ring,32768);
@@ -199,11 +205,26 @@ static NTSTATUS StartLocked(GPU *g) {
     g->Fault=0;g->Submitted=0;g->Sequence=0;g->GmuResetReleased=FALSE;
     g->LastSubmitTime=g->PendingSince=g->RaisedAt=0;
     g->Stage=1;
+    START_STAGE(DadaRenderPower);
     NTSTATUS status=GpuPower(g,TRUE);
-    if(NT_SUCCESS(status)){g->Powered=TRUE;g->Stage=2;status=GpuMmuStart(g);}
-    if(NT_SUCCESS(status))status=Buffers(g);
-    if(NT_SUCCESS(status)){g->Stage=3;status=GpuGmuStart(g);}
-    if(NT_SUCCESS(status))status=Core(g);
+    if(NT_SUCCESS(status)){
+        g->Powered=TRUE;g->Stage=2;
+        START_STAGE(DadaRenderMmu);
+        status=GpuMmuStart(g);
+    }
+    if(NT_SUCCESS(status)){
+        START_STAGE(DadaRenderBuffers);
+        status=Buffers(g);
+    }
+    if(NT_SUCCESS(status)){
+        g->Stage=3;
+        START_STAGE(DadaRenderGmu);
+        status=GpuGmuStart(g);
+    }
+    if(NT_SUCCESS(status)){
+        START_STAGE(DadaRenderCore);
+        status=Core(g);
+    }
     if(NT_SUCCESS(status)){KIRQL old;KeAcquireSpinLock(&g->RingLock,&old);g->Stage=7;g->Online=TRUE;KeReleaseSpinLock(&g->RingLock,old);}
     else {g->Fault=(ULONG)status;GpuStop(g);}
     return status;

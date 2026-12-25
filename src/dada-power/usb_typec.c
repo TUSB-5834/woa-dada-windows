@@ -277,6 +277,9 @@ VOID DpTypecSyncAndSample(
     /* Only touch DWC3/QSCRATCH/QMP MMIO when an actual USB Host/OTG/Hub device is active AND USB30 GDSC is ON!
      * Never poll DWC3/QSCRATCH while idle/unplugged or on a wall charger so Modern Standby / D3 can never NOC-abort. */
     if (!touch_usb_mmio || !usb30_pwr_on) {
+        if (desired_orient == 0u) {
+            hw->ActiveOrient = 0u;
+        }
         rep->QmpAccessible     = 0u;
         rep->ActiveOrient      = hw->ActiveOrient;
         rep->OrientSwitchCount = hw->OrientSwitchCount;
