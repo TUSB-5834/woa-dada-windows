@@ -424,37 +424,45 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
          *   Mode 3: + MM0, IP0, QUP1, SN4 (UNVOTE)                      [PROVEN SAFE]
          *   Mode 4: Mode 3 + CN1 (UNVOTE) + SN2 (FLOOR 0x60000001)
          *   Mode 5: Mode 3 + CN1 (FLOOR 0x60000001) + SN2 (FLOOR 0x60000001) */
-        /* Stage 21 (26.12.24.6): fix all 3 root causes verified against official Xiaomi 15 Android
-         * kernel (bcm-voter.c cmp_vcd, sun.c, gcc-sun.c) + live Android rpmh_send_msg ftrace + 26.12.23.8:
-         *   1. Restore MC0 (VCD 0) BEFORE SH0+SH1 (VCD 1) in WAKE TCS (exact Android cmp_vcd order!)
-         *   2. Remove QupGate (0x52008/0x52010): gcc-sun.c proves QUP1/2 M_AHB already have HWCG=1;
-         *      26.12.23.8 passed 25.9s without QupGate while 26.12.23.7 & 26.12.24.5 hung with it!
-         *   3. Fix VCD 3 atomic commit grouping: CMDDB proves SN0/SN2/SN4 are ALL in VCD 3, so
-         *      SN2(commit=0) -> SN4(commit=0) -> SN0(commit=1) with exact Android floor 0x4001 wake!
-         *   Mode 1: 8 non-VCD3 BCMs + SN0=0 ONLY (NO SN2, NO SN4, floor wake, MC0 first)
-         *   Mode 2: EXACT 26.12.23.8 Mode 1 (ALL 10 BCMs: SN2=0 + SN0=0, floor wake, MC0 first)
-         *   Mode 3: Mode 2 + SN4=0 (clears UEFI boot SN4=0x20004001 on HLOS DRV2 -> full VCD3=0!)
-         *   Mode 4: Mode 3 + cx=1 (RET) in TCS 4/5
-         *   Mode 5: Mode 3 + cx=0, mxc=1, mx=1 in TCS 4/5                              -> cxsd > 0!
-         *   Mode 6: Mode 5 + xo=0 in TCS 4/5                                           -> aosd > 0! */
-        BOOLEAN do_mc0      = TRUE;
-        BOOLEAN do_sh0      = TRUE;
-        BOOLEAN do_acv_wake = FALSE;
+        /* Stage 22 (26.12.24.7): add live-switchable diagnostic modes 7..14 to bisect
+         * Global VCD3==0 vs actual DDR (MC0/SH0) sleep vs CN0/CN1 vs WAKE TCS restore:
+         *   Mode 1:  8 non-VCD3 BCMs + SN0=0 ONLY (NO SN2, NO SN4)
+         *   Mode 2:  ALL 10 BCMs except SN4 (PROVEN SAFE: SN2=0 + SN0=0, HLOS SN4 kept)
+         *   Mode 3:  Mode 2 + SN4=0 (Global VCD3=0 + MC0/SH0=0 -> DDR sleep)
+         *   Mode 4:  Mode 3 + cx=1 (RET)
+         *   Mode 5:  Mode 3 + cx=0, mxc=1, mx=1                                       -> cxsd > 0
+         *   Mode 6:  Mode 5 + xo=0                                                    -> aosd > 0
+         *   Mode 7:  VCD3=0 ONLY (SN2=0, SN4=0, SN0=0), MC0/SH0/SH1 KEPT ON (NO DDR sleep!)
+         *   Mode 8:  Mode 3 EXCEPT SN0=FLOOR (0x60004001) (SN4=0, SN2=0, VCD3 kept alive!)
+         *   Mode 9:  Mode 2 (HLOS SN4 kept) + cx=1 (RET)
+         *   Mode 10: Mode 2 (HLOS SN4 kept) + cx=0, mxc=1, mx=1
+         *   Mode 11: Mode 2 (HLOS SN4 kept) + cx=0, mxc=1, mx=1, xo=0
+         *   Mode 12: Mode 3 with CN0/CN1 KEPT ON (do_cn=FALSE)
+         *   Mode 13: Mode 3 with ACV=1 restored in WAKE TCS (do_acv_wake=TRUE)
+         *   Mode 14: Mode 3 with higher MC0/SH0 wake (0x200) + BcmOrig SN0/2/4 + ACV=1 wake */
+        BOOLEAN do_mc0      = (target_level != 7u);
+        BOOLEAN do_sh0      = (target_level != 7u);
+        BOOLEAN do_acv_wake = (target_level == 13u || target_level == 14u);
         BOOLEAN do_mm0      = TRUE;
         BOOLEAN do_qup1     = TRUE;
         BOOLEAN do_ip0      = TRUE;
-        BOOLEAN do_cn       = TRUE;
+        BOOLEAN do_cn       = (target_level != 12u);
         BOOLEAN do_sn       = TRUE;
         BOOLEAN do_sn2      = (target_level >= 2u);
-        BOOLEAN sn0_floor   = FALSE;
-        BOOLEAN do_sn4      = (target_level >= 3u);
+        BOOLEAN sn0_floor   = (target_level == 8u);
+        BOOLEAN do_sn4      = (target_level >= 3u && target_level <= 8u) || (target_level >= 12u);
+        BOOLEAN wake_orig   = (target_level == 14u);
         BOOLEAN do_mc4      = FALSE; /* cmd-db verified MC4=0, SH5=0 at boot */
-        BOOLEAN do_cx       = (target_level >= 4u);
-        ULONG cx_sleep      = (target_level >= 5u) ? 0u : 1u;
-        BOOLEAN do_mxc      = (target_level >= 5u);
-        BOOLEAN do_mx       = (target_level >= 5u);
+        BOOLEAN do_cx       = (target_level >= 4u && target_level <= 6u) ||
+                              (target_level >= 9u && target_level <= 11u);
+        ULONG cx_sleep      = (target_level == 5u || target_level == 6u ||
+                               target_level == 10u || target_level == 11u) ? 0u : 1u;
+        BOOLEAN do_mxc      = (target_level == 5u || target_level == 6u ||
+                               target_level == 10u || target_level == 11u);
+        BOOLEAN do_mx       = (target_level == 5u || target_level == 6u ||
+                               target_level == 10u || target_level == 11u);
         BOOLEAN do_mmcx     = FALSE; /* Owned exclusively by qcdxkm8750 */
-        BOOLEAN do_xo       = (target_level >= 6u);
+        BOOLEAN do_xo       = (target_level == 6u || target_level == 11u);
         ULONG mx_sleep      = 1u;
         ULONG mxc_sleep     = 1u;
 
@@ -482,7 +490,7 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
             Sm.Ddr.Plan[0].Data[ns0] = 0u;
             ns0++;
         }
-        if (do_sn && do_sn4 && Sm.Ddr.BcmAddr[3] && (Sm.Ddr.BcmOrig[3] & (1u << 29))) { /* SN4 VCD 3 commit=0 (CMDDB VCD=3!) */
+        if (do_sn && do_sn4 && Sm.Ddr.BcmAddr[3]) { /* SN4 VCD 3 commit=0 (always clear HLOS SN4 when do_sn4=TRUE!) */
             Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.BcmAddr[3];
             Sm.Ddr.Plan[0].Data[ns0] = 0u;
             ns0++;
@@ -612,16 +620,17 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
 
         /* Exact official Android bcm-voter.c cmp_vcd ascending VCD wake order:
          * VCD 0 (MC0) FIRST -> VCD 1 (SH0+SH1) -> VCD 3 (SN2+SN4+SN0) -> VCD 4..8! */
+        ULONG mc_wake = wake_orig ? 0x200u : DDR_FLOOR_VOTE;
         if (do_mc0 && Sm.Ddr.Mc0Addr) { /* VCD 0 FIRST (matches Android ftrace!) */
             wb->Addr[*wn] = Sm.Ddr.Mc0Addr;
-            wb->Data[*wn] = DDR_BCM_TCS_CMD(DDR_FLOOR_VOTE, DDR_FLOOR_VOTE);
+            wb->Data[*wn] = DDR_BCM_TCS_CMD(mc_wake, mc_wake);
             *wr |= (1u << *wn);
             *ww |= (1u << *wn);
             (*wn)++;
         }
         if (do_sh0 && Sm.Ddr.Sh0Addr) { /* VCD 1 commit=0 */
             wb->Addr[*wn] = Sm.Ddr.Sh0Addr;
-            wb->Data[*wn] = DDR_BCM_TCS_CMD(DDR_FLOOR_VOTE, DDR_FLOOR_VOTE) & ~DDR_BCM_TCS_UNVOTE;
+            wb->Data[*wn] = DDR_BCM_TCS_CMD(mc_wake, mc_wake) & ~DDR_BCM_TCS_UNVOTE;
             (*wn)++;
         }
         if (do_sh0 && Sm.Ddr.BcmAddr[0]) { /* SH1 VCD 1 commit=1 */
@@ -631,19 +640,19 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
             *ww |= (1u << *wn);
             (*wn)++;
         }
-        if (do_sn && do_sn2 && Sm.Ddr.BcmAddr[2] && (Sm.Ddr.BcmOrig[2] & (1u << 29))) { /* SN2 VCD 3 commit=0: floor 0x20004001 */
+        if (do_sn && do_sn2 && Sm.Ddr.BcmAddr[2] && (Sm.Ddr.BcmOrig[2] & (1u << 29))) { /* SN2 VCD 3 commit=0 */
             wb->Addr[*wn] = Sm.Ddr.BcmAddr[2];
-            wb->Data[*wn] = 0x20004001u;
+            wb->Data[*wn] = wake_orig ? (Sm.Ddr.BcmOrig[2] & ~DDR_BCM_TCS_UNVOTE) : 0x20004001u;
             (*wn)++;
         }
-        if (do_sn && do_sn4 && Sm.Ddr.BcmAddr[3] && (Sm.Ddr.BcmOrig[3] & (1u << 29))) { /* SN4 VCD 3 commit=0: floor 0x20004001 */
+        if (do_sn && do_sn4 && Sm.Ddr.BcmAddr[3] && (Sm.Ddr.BcmOrig[3] & (1u << 29))) { /* SN4 VCD 3 commit=0 */
             wb->Addr[*wn] = Sm.Ddr.BcmAddr[3];
-            wb->Data[*wn] = 0x20004001u;
+            wb->Data[*wn] = wake_orig ? (Sm.Ddr.BcmOrig[3] & ~DDR_BCM_TCS_UNVOTE) : 0x20004001u;
             (*wn)++;
         }
-        if (do_sn && Sm.Ddr.BcmAddr[1]) { /* SN0 VCD 3 commit=1: Stock Android floor 0x60004001 */
+        if (do_sn && Sm.Ddr.BcmAddr[1]) { /* SN0 VCD 3 commit=1 */
             wb->Addr[*wn] = Sm.Ddr.BcmAddr[1];
-            wb->Data[*wn] = 0x60004001u;
+            wb->Data[*wn] = (wake_orig && (Sm.Ddr.BcmOrig[1] & (1u << 29))) ? (Sm.Ddr.BcmOrig[1] | DDR_BCM_TCS_UNVOTE) : 0x60004001u;
             *wr |= (1u << *wn);
             *ww |= (1u << *wn);
             (*wn)++;
@@ -978,7 +987,7 @@ VOID SmDdrInitialize(VOID) {
     InterlockedExchange(&Sm.Ddr.Mode, (LONG)mode);
     Sm.Ddr.AcvRelease = SmReadUlongParam(L"EnableIdleAcvRelease", 1u) ? 1u : 0u;
     ULONG smode = SmReadUlongParam(L"EnableRpmhSleep", 0u);
-    if (smode > 6u)
+    if (smode > 14u)
         smode = 0u;
     InterlockedExchange(&Sm.Ddr.SleepMode, (LONG)smode);
     Sm.Ddr.UfsAutoHibern8 = SmReadUlongParam(L"EnableUfsAutoHibern8", 1u) ? 1u : 0u;
@@ -1001,7 +1010,7 @@ VOID SmDdrSetMode(ULONG mode) {
 }
 
 VOID SmDdrSetSleepMode(ULONG mode) {
-    if (mode > 6u)
+    if (mode > 14u)
         mode = 0u;
     InterlockedExchange(&Sm.Ddr.SleepMode, (LONG)mode);
     InterlockedExchange(&Sm.Ddr.ForceRefresh, 1);
