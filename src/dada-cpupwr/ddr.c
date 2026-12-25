@@ -424,33 +424,33 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
          *   Mode 3: + MM0, IP0, QUP1, SN4 (UNVOTE)                      [PROVEN SAFE]
          *   Mode 4: Mode 3 + CN1 (UNVOTE) + SN2 (FLOOR 0x60000001)
          *   Mode 5: Mode 3 + CN1 (FLOOR 0x60000001) + SN2 (FLOOR 0x60000001) */
-        /* Stage 18 (26.12.24.3): Mode 3 (MC0+SH0+SH1) PASSED 51/51 apss (13.3s) with GPU=0!
-         * Now add ONE VCD at a time on top of proven-safe MC0+SH0+SH1 to pinpoint the exact
-         * failing BCM among {MM0, QUP1, CN1+CN0, SN2, SN0}:
-         *   Mode 1: MC0 + SH0+SH1 + MM0
-         *   Mode 2: Mode 1 + QUP1
-         *   Mode 3: Mode 2 + CN1+CN0                           (ALL except SN2+SN0)
-         *   Mode 4: Mode 3 + SN2=0 + SN0=FLOOR(0x60004001)     (tests SN2=0 w/ VCD3 non-zero)
-         *   Mode 5: Mode 3 + SN2=0 + SN0=0                     (ALL 10 BCMs -> full VCD3=0)
-         *   Mode 6: Mode 3 + cx=0, mxc=1, mx=1 (TCS4/5)        (cxsd test if Mode 3 hits ddr!) */
+        /* Stage 19 (26.12.24.4): 8 non-VCD3 BCMs (MC0+SH0+SH1+MM0+CN1+CN0+IP0+QUP1) PASSED 36.15s apss!
+         * Mode 4 (26.12.24.3) hung when SN2 was dropped to 0 and restored to 0x20004001 (instead of
+         * original BcmOrig[2]=0x213C44F0!) and SN0 was restored to 0x60004001 (instead of BcmOrig[1]!).
+         *   Mode 1: 8 BCMs + SN0=0 ONLY (NO SN2!), wake SN0=BcmOrig[1]          -> isolates SN0 alone
+         *   Mode 2: ALL 10 BCMs (SN2=0 + SN0=0), wake EXACT BcmOrig[2] & [1]    -> ddr > 0!
+         *   Mode 3: 8 BCMs + SN2=0 + SN0=BcmOrig[1], wake EXACT BcmOrig[2] & [1]-> isolates SN2 alone
+         *   Mode 4: Mode 2 + cx=1 (RET) in TCS 4/5
+         *   Mode 5: Mode 2 + cx=0, mxc=1, mx=1 in TCS 4/5                       -> cxsd > 0!
+         *   Mode 6: Mode 5 + xo=0 in TCS 4/5                                    -> aosd > 0! */
         BOOLEAN do_mc0      = TRUE;
         BOOLEAN do_sh0      = TRUE;
         BOOLEAN do_acv_wake = FALSE;
-        BOOLEAN do_mm0      = (target_level >= 1u);
-        BOOLEAN do_qup1     = (target_level >= 2u);
-        BOOLEAN do_ip0      = (target_level >= 2u);
-        BOOLEAN do_cn       = (target_level >= 3u);
-        BOOLEAN do_sn       = (target_level == 4u || target_level == 5u);
-        BOOLEAN do_sn2      = do_sn;
-        BOOLEAN sn0_floor   = (target_level == 4u);
+        BOOLEAN do_mm0      = TRUE;
+        BOOLEAN do_qup1     = TRUE;
+        BOOLEAN do_ip0      = TRUE;
+        BOOLEAN do_cn       = TRUE;
+        BOOLEAN do_sn       = TRUE;
+        BOOLEAN do_sn2      = (target_level >= 2u);
+        BOOLEAN sn0_floor   = (target_level == 3u);
         BOOLEAN do_sn4      = FALSE; /* PCI0 CESTA owns SN4 on r66+ */
         BOOLEAN do_mc4      = FALSE; /* cmd-db verified MC4=0, SH5=0 at boot */
-        BOOLEAN do_cx       = (target_level == 6u);
-        ULONG cx_sleep      = 0u;
-        BOOLEAN do_mxc      = (target_level == 6u);
-        BOOLEAN do_mx       = (target_level == 6u);
-        BOOLEAN do_mmcx     = FALSE;
-        BOOLEAN do_xo       = FALSE;
+        BOOLEAN do_cx       = (target_level >= 4u);
+        ULONG cx_sleep      = (target_level >= 5u) ? 0u : 1u;
+        BOOLEAN do_mxc      = (target_level >= 5u);
+        BOOLEAN do_mx       = (target_level >= 5u);
+        BOOLEAN do_mmcx     = FALSE; /* Owned exclusively by qcdxkm8750 */
+        BOOLEAN do_xo       = (target_level >= 6u);
         ULONG mx_sleep      = 1u;
         ULONG mxc_sleep     = 1u;
 
@@ -478,9 +478,10 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
             Sm.Ddr.Plan[0].Data[ns0] = 0u;
             ns0++;
         }
-        if (do_sn && Sm.Ddr.BcmAddr[1]) { /* SN0 VCD 3 commit=1: floor 0x60004001 or UNVOTE 0x40000000 */
+        if (do_sn && Sm.Ddr.BcmAddr[1]) { /* SN0 VCD 3 commit=1: original floor or UNVOTE 0x40000000 */
+            ULONG sn0_orig = (Sm.Ddr.BcmOrig[1] & (1u << 29)) ? (Sm.Ddr.BcmOrig[1] | DDR_BCM_TCS_UNVOTE) : 0x60004001u;
             Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.BcmAddr[1];
-            Sm.Ddr.Plan[0].Data[ns0] = sn0_floor ? 0x60004001u : DDR_BCM_TCS_UNVOTE;
+            Sm.Ddr.Plan[0].Data[ns0] = sn0_floor ? sn0_orig : DDR_BCM_TCS_UNVOTE;
             ns0++;
         }
         if (do_sn4 && Sm.Ddr.BcmAddr[3] && (Sm.Ddr.BcmOrig[3] & (1u << 29))) { /* SN4 (0x50020) own VCD commit=1! */
@@ -625,14 +626,14 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
             *ww |= (1u << *wn);
             (*wn)++;
         }
-        if (do_sn && do_sn2 && Sm.Ddr.BcmAddr[2] && (Sm.Ddr.BcmOrig[2] & (1u << 29))) { /* SN2 commit=0 */
+        if (do_sn && do_sn2 && Sm.Ddr.BcmAddr[2] && (Sm.Ddr.BcmOrig[2] & (1u << 29))) { /* SN2 commit=0: restore EXACT BcmOrig[2]! */
             wb->Addr[*wn] = Sm.Ddr.BcmAddr[2];
-            wb->Data[*wn] = 0x20004001u;
+            wb->Data[*wn] = Sm.Ddr.BcmOrig[2] & ~DDR_BCM_TCS_UNVOTE;
             (*wn)++;
         }
-        if (do_sn && Sm.Ddr.BcmAddr[1]) { /* SN0 commit=1 */
+        if (do_sn && Sm.Ddr.BcmAddr[1]) { /* SN0 commit=1: restore EXACT BcmOrig[1]! */
             wb->Addr[*wn] = Sm.Ddr.BcmAddr[1];
-            wb->Data[*wn] = 0x60004001u;
+            wb->Data[*wn] = (Sm.Ddr.BcmOrig[1] & (1u << 29)) ? (Sm.Ddr.BcmOrig[1] | DDR_BCM_TCS_UNVOTE) : 0x60004001u;
             *wr |= (1u << *wn);
             *ww |= (1u << *wn);
             (*wn)++;
