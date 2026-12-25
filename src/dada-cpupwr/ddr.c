@@ -424,15 +424,19 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
          *   Mode 3: + MM0, IP0, QUP1, SN4 (UNVOTE)                      [PROVEN SAFE]
          *   Mode 4: Mode 3 + CN1 (UNVOTE) + SN2 (FLOOR 0x60000001)
          *   Mode 5: Mode 3 + CN1 (FLOOR 0x60000001) + SN2 (FLOOR 0x60000001) */
-        /* Stage 20 (26.12.24.5): restore race-free QupGate (0x52008/0x52010, required for VCD 3 == 0;
-         * proven 104s+87.7s in 26.12.23.6) AND restore exact Android floor SN2=0x20004001 / SN0=0x60004001
-         * (NEVER 0x213C44F0 turbo in TCS 5!) + separate TCS 3/4 BCM/ARC + proper mx/mxc>=cx ordering:
-         *   Mode 1: ALL 10 BCMs (SN2=0, SN0=0, floor wake, race-free QupGate, 0 ARCs) -> ddr > 0!
-         *   Mode 2: Mode 1 + SN4=0 (clears boot SN4=0x20004001 on HLOS DRV2 if still set)
-         *   Mode 3: Mode 1 + cx=1 (RET) in TCS 4/5
-         *   Mode 4: Mode 1 + cx=0, mxc=1, mx=1 in TCS 4/5                              -> cxsd > 0!
-         *   Mode 5: Mode 4 + xo=0 in TCS 4/5                                           -> aosd > 0!
-         *   Mode 6: Mode 2 + cx=0, mxc=1, mx=1, xo=0 in TCS 4/5                        -> FULL! */
+        /* Stage 21 (26.12.24.6): fix all 3 root causes verified against official Xiaomi 15 Android
+         * kernel (bcm-voter.c cmp_vcd, sun.c, gcc-sun.c) + live Android rpmh_send_msg ftrace + 26.12.23.8:
+         *   1. Restore MC0 (VCD 0) BEFORE SH0+SH1 (VCD 1) in WAKE TCS (exact Android cmp_vcd order!)
+         *   2. Remove QupGate (0x52008/0x52010): gcc-sun.c proves QUP1/2 M_AHB already have HWCG=1;
+         *      26.12.23.8 passed 25.9s without QupGate while 26.12.23.7 & 26.12.24.5 hung with it!
+         *   3. Fix VCD 3 atomic commit grouping: CMDDB proves SN0/SN2/SN4 are ALL in VCD 3, so
+         *      SN2(commit=0) -> SN4(commit=0) -> SN0(commit=1) with exact Android floor 0x4001 wake!
+         *   Mode 1: 8 non-VCD3 BCMs + SN0=0 ONLY (NO SN2, NO SN4, floor wake, MC0 first)
+         *   Mode 2: EXACT 26.12.23.8 Mode 1 (ALL 10 BCMs: SN2=0 + SN0=0, floor wake, MC0 first)
+         *   Mode 3: Mode 2 + SN4=0 (clears UEFI boot SN4=0x20004001 on HLOS DRV2 -> full VCD3=0!)
+         *   Mode 4: Mode 3 + cx=1 (RET) in TCS 4/5
+         *   Mode 5: Mode 3 + cx=0, mxc=1, mx=1 in TCS 4/5                              -> cxsd > 0!
+         *   Mode 6: Mode 5 + xo=0 in TCS 4/5                                           -> aosd > 0! */
         BOOLEAN do_mc0      = TRUE;
         BOOLEAN do_sh0      = TRUE;
         BOOLEAN do_acv_wake = FALSE;
@@ -441,16 +445,16 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
         BOOLEAN do_ip0      = TRUE;
         BOOLEAN do_cn       = TRUE;
         BOOLEAN do_sn       = TRUE;
-        BOOLEAN do_sn2      = TRUE;
+        BOOLEAN do_sn2      = (target_level >= 2u);
         BOOLEAN sn0_floor   = FALSE;
-        BOOLEAN do_sn4      = (target_level == 2u || target_level == 6u);
+        BOOLEAN do_sn4      = (target_level >= 3u);
         BOOLEAN do_mc4      = FALSE; /* cmd-db verified MC4=0, SH5=0 at boot */
-        BOOLEAN do_cx       = (target_level >= 3u);
-        ULONG cx_sleep      = (target_level >= 4u) ? 0u : 1u;
-        BOOLEAN do_mxc      = (target_level >= 4u);
-        BOOLEAN do_mx       = (target_level >= 4u);
+        BOOLEAN do_cx       = (target_level >= 4u);
+        ULONG cx_sleep      = (target_level >= 5u) ? 0u : 1u;
+        BOOLEAN do_mxc      = (target_level >= 5u);
+        BOOLEAN do_mx       = (target_level >= 5u);
         BOOLEAN do_mmcx     = FALSE; /* Owned exclusively by qcdxkm8750 */
-        BOOLEAN do_xo       = (target_level >= 5u);
+        BOOLEAN do_xo       = (target_level >= 6u);
         ULONG mx_sleep      = 1u;
         ULONG mxc_sleep     = 1u;
 
@@ -478,15 +482,14 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
             Sm.Ddr.Plan[0].Data[ns0] = 0u;
             ns0++;
         }
-        if (do_sn && Sm.Ddr.BcmAddr[1]) { /* SN0 VCD 3 commit=1: original floor or UNVOTE 0x40000000 */
-            ULONG sn0_orig = (Sm.Ddr.BcmOrig[1] & (1u << 29)) ? (Sm.Ddr.BcmOrig[1] | DDR_BCM_TCS_UNVOTE) : 0x60004001u;
-            Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.BcmAddr[1];
-            Sm.Ddr.Plan[0].Data[ns0] = sn0_floor ? sn0_orig : DDR_BCM_TCS_UNVOTE;
+        if (do_sn && do_sn4 && Sm.Ddr.BcmAddr[3] && (Sm.Ddr.BcmOrig[3] & (1u << 29))) { /* SN4 VCD 3 commit=0 (CMDDB VCD=3!) */
+            Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.BcmAddr[3];
+            Sm.Ddr.Plan[0].Data[ns0] = 0u;
             ns0++;
         }
-        if (do_sn4 && Sm.Ddr.BcmAddr[3] && (Sm.Ddr.BcmOrig[3] & (1u << 29))) { /* SN4 (0x50020) own VCD commit=1! */
-            Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.BcmAddr[3];
-            Sm.Ddr.Plan[0].Data[ns0] = DDR_BCM_TCS_UNVOTE;
+        if (do_sn && Sm.Ddr.BcmAddr[1]) { /* SN0 VCD 3 commit=1 (last in VCD 3!) */
+            Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.BcmAddr[1];
+            Sm.Ddr.Plan[0].Data[ns0] = sn0_floor ? 0x60004001u : DDR_BCM_TCS_UNVOTE;
             ns0++;
         }
         if (do_mm0 && Sm.Ddr.BcmAddr[4] && (Sm.Ddr.BcmOrig[4] & (1u << 29))) { /* MM0 VCD 4 */
@@ -607,40 +610,40 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
         ULONG *wr = (nw0 > 0u) ? &wresp1 : &wresp0;
         ULONG *ww = (nw0 > 0u) ? &wwait1 : &wwait0;
 
-        if (do_sh0 && Sm.Ddr.Sh0Addr) {
-            wb->Addr[*wn] = Sm.Ddr.Sh0Addr;
-            wb->Data[*wn] = DDR_BCM_TCS_CMD(DDR_FLOOR_VOTE, DDR_FLOOR_VOTE) & ~DDR_BCM_TCS_UNVOTE;
-            (*wn)++;
-        }
-        if (do_sh0 && Sm.Ddr.BcmAddr[0]) { /* SH1 (wake SH0+SH1 before MC0) */
-            wb->Addr[*wn] = Sm.Ddr.BcmAddr[0];
-            wb->Data[*wn] = (Sm.Ddr.BcmOrig[0] & (1u << 29)) ? (Sm.Ddr.BcmOrig[0] | DDR_BCM_TCS_UNVOTE) : 0x60004001u;
-            *wr |= (1u << *wn);
-            *ww |= (1u << *wn);
-            (*wn)++;
-        }
-        if (do_mc0 && Sm.Ddr.Mc0Addr) {
+        /* Exact official Android bcm-voter.c cmp_vcd ascending VCD wake order:
+         * VCD 0 (MC0) FIRST -> VCD 1 (SH0+SH1) -> VCD 3 (SN2+SN4+SN0) -> VCD 4..8! */
+        if (do_mc0 && Sm.Ddr.Mc0Addr) { /* VCD 0 FIRST (matches Android ftrace!) */
             wb->Addr[*wn] = Sm.Ddr.Mc0Addr;
             wb->Data[*wn] = DDR_BCM_TCS_CMD(DDR_FLOOR_VOTE, DDR_FLOOR_VOTE);
             *wr |= (1u << *wn);
             *ww |= (1u << *wn);
             (*wn)++;
         }
-        if (do_sn && do_sn2 && Sm.Ddr.BcmAddr[2] && (Sm.Ddr.BcmOrig[2] & (1u << 29))) { /* SN2 commit=0: floor 0x20004001 (NEVER turbo!) */
-            wb->Addr[*wn] = Sm.Ddr.BcmAddr[2];
-            wb->Data[*wn] = 0x20004001u;
+        if (do_sh0 && Sm.Ddr.Sh0Addr) { /* VCD 1 commit=0 */
+            wb->Addr[*wn] = Sm.Ddr.Sh0Addr;
+            wb->Data[*wn] = DDR_BCM_TCS_CMD(DDR_FLOOR_VOTE, DDR_FLOOR_VOTE) & ~DDR_BCM_TCS_UNVOTE;
             (*wn)++;
         }
-        if (do_sn && Sm.Ddr.BcmAddr[1]) { /* SN0 commit=1: Stock Android floor 0x60004001 (NEVER turbo!) */
-            wb->Addr[*wn] = Sm.Ddr.BcmAddr[1];
-            wb->Data[*wn] = 0x60004001u;
+        if (do_sh0 && Sm.Ddr.BcmAddr[0]) { /* SH1 VCD 1 commit=1 */
+            wb->Addr[*wn] = Sm.Ddr.BcmAddr[0];
+            wb->Data[*wn] = (Sm.Ddr.BcmOrig[0] & (1u << 29)) ? (Sm.Ddr.BcmOrig[0] | DDR_BCM_TCS_UNVOTE) : 0x60004001u;
             *wr |= (1u << *wn);
             *ww |= (1u << *wn);
             (*wn)++;
         }
-        if (do_sn4 && Sm.Ddr.BcmAddr[3] && (Sm.Ddr.BcmOrig[3] & (1u << 29))) { /* SN4 commit=1 */
+        if (do_sn && do_sn2 && Sm.Ddr.BcmAddr[2] && (Sm.Ddr.BcmOrig[2] & (1u << 29))) { /* SN2 VCD 3 commit=0: floor 0x20004001 */
+            wb->Addr[*wn] = Sm.Ddr.BcmAddr[2];
+            wb->Data[*wn] = 0x20004001u;
+            (*wn)++;
+        }
+        if (do_sn && do_sn4 && Sm.Ddr.BcmAddr[3] && (Sm.Ddr.BcmOrig[3] & (1u << 29))) { /* SN4 VCD 3 commit=0: floor 0x20004001 */
             wb->Addr[*wn] = Sm.Ddr.BcmAddr[3];
-            wb->Data[*wn] = Sm.Ddr.BcmOrig[3] | DDR_BCM_TCS_UNVOTE;
+            wb->Data[*wn] = 0x20004001u;
+            (*wn)++;
+        }
+        if (do_sn && Sm.Ddr.BcmAddr[1]) { /* SN0 VCD 3 commit=1: Stock Android floor 0x60004001 */
+            wb->Addr[*wn] = Sm.Ddr.BcmAddr[1];
+            wb->Data[*wn] = 0x60004001u;
             *wr |= (1u << *wn);
             *ww |= (1u << *wn);
             (*wn)++;
@@ -848,73 +851,14 @@ done:
         DdrWr32(rsc, DDR_RSC_CTL_TCS_DATA_LO, lo);
         DdrWr32(rsc, DDR_RSC_CTL_TCS_DATA_HI, hi);
         __dsb(_ARM64_BARRIER_SY);
-
-        /* Race-free QUP1/QUP2 HLOS vote gate (0x52008 / 0x52010) across SS3 for VCD 3 == 0:
-         * set QupGated=1 BEFORE polling GccQup under QupGateLock, and re-verify AllCoresIdleMask
-         * before releasing lock so a waking core can never observe gated clocks without restoring! */
-        if (Sm.Ddr.Gcc52) {
-            while (InterlockedCompareExchange(&Sm.Ddr.QupGateLock, 1, 0) != 0)
-                KeStallExecutionProcessor(1);
-            if (InterlockedCompareExchange(&Sm.AllCoresIdleMask, 0, 0) == 0xFFL &&
-                InterlockedCompareExchange(&Sm.Ddr.QupGated, 0, 0) == 0) {
-                ULONG v8 = DdrRd32(Sm.Ddr.Gcc52, 0x08u);
-                ULONG v10 = DdrRd32(Sm.Ddr.Gcc52, 0x10u);
-                Sm.Ddr.SavedGcc52008 = v8;
-                Sm.Ddr.SavedGcc52010 = v10;
-                InterlockedExchange(&Sm.Ddr.QupGated, 1);
-                DdrWr32(Sm.Ddr.Gcc52, 0x08u, v8 & ~0x1FFCFD80u);
-                DdrWr32(Sm.Ddr.Gcc52, 0x10u, v10 & ~0x2003FFFFu);
-                __dsb(_ARM64_BARRIER_SY);
-                if (Sm.Ddr.GccQup) {
-                    for (ULONG i = 0; i < 50u; i++) {
-                        if ((DdrRd32(Sm.Ddr.GccQup, 0x140u) & 0x80000000u) != 0u &&
-                            (DdrRd32(Sm.Ddr.GccQup, 0x298u) & 0x80000000u) != 0u)
-                            break;
-                        KeStallExecutionProcessor(1);
-                    }
-                }
-                if (InterlockedCompareExchange(&Sm.AllCoresIdleMask, 0, 0) != 0xFFL) {
-                    DdrWr32(Sm.Ddr.Gcc52, 0x08u, v8);
-                    DdrWr32(Sm.Ddr.Gcc52, 0x10u, v10);
-                    __dsb(_ARM64_BARRIER_SY);
-                    InterlockedExchange(&Sm.Ddr.QupGated, 0);
-                    allow = FALSE;
-                }
-            }
-            InterlockedExchange(&Sm.Ddr.QupGateLock, 0);
-        }
     }
     InterlockedExchange(&Sm.Ddr.RscBusy, 0);
     return allow;
 }
 
 VOID SmDdrRestoreQupAtomic(VOID) {
-    if (InterlockedCompareExchange(&Sm.Ddr.QupGated, 0, 0) == 0)
-        return;
-    if (!Sm.Ddr.Gcc52)
-        return;
-    while (InterlockedCompareExchange(&Sm.Ddr.QupGateLock, 1, 0) != 0)
-        KeStallExecutionProcessor(1);
-    if (InterlockedCompareExchange(&Sm.Ddr.QupGated, 0, 0) != 0) {
-        ULONG v8 = Sm.Ddr.SavedGcc52008;
-        ULONG v10 = Sm.Ddr.SavedGcc52010;
-        DdrWr32(Sm.Ddr.Gcc52, 0x08u, v8);
-        DdrWr32(Sm.Ddr.Gcc52, 0x10u, v10);
-        __dsb(_ARM64_BARRIER_SY);
-        if (Sm.Ddr.GccQup) {
-            BOOLEAN wait1 = ((v8 & (1u << 20)) != 0u);
-            BOOLEAN wait2 = ((v10 & (1u << 2)) != 0u);
-            for (ULONG i = 0; i < 200u; i++) {
-                BOOLEAN ok1 = !wait1 || ((DdrRd32(Sm.Ddr.GccQup, 0x140u) & 0x80000000u) == 0u);
-                BOOLEAN ok2 = !wait2 || ((DdrRd32(Sm.Ddr.GccQup, 0x298u) & 0x80000000u) == 0u);
-                if (ok1 && ok2)
-                    break;
-                KeStallExecutionProcessor(1);
-            }
-        }
-        InterlockedExchange(&Sm.Ddr.QupGated, 0);
-    }
-    InterlockedExchange(&Sm.Ddr.QupGateLock, 0);
+    /* Removed: official Android gcc-sun.c proves QUP1/2 M_AHB already have HWCG=1, and
+     * forcibly clearing 0x52008/0x52010 across SS3 hung both 26.12.23.7 and 26.12.24.5. */
 }
 
 static ULONG DdrComputeVote(ULONG peak_kbps, ULONG buswidth, ULONG width, ULONG unit) {
