@@ -571,8 +571,8 @@ NTSTATUS GpuGmuStart(GPU *g) {
 
     if(GpuRead(g->Registers,0x50010)&(1u<<16)) {
         Gw(g,REG_A6XX_GMU_RSCC_CONTROL_REQ,2);
-        NTSTATUS status=GpuPoll(g->Registers,REG_A6XX_GMU_RSCC_CONTROL_ACK*4,2,2,10000);
-        if(NT_SUCCESS(status))status=GpuPoll(g->Registers,0x50404,MAXULONG,0,10000);
+        NTSTATUS status=GpuPoll(g->Registers,REG_A6XX_GMU_RSCC_CONTROL_ACK*4,2,2,100000);
+        if(NT_SUCCESS(status))status=GpuPoll(g->Registers,0x50404,MAXULONG,0,100000);
         Gw(g,REG_A6XX_GMU_RSCC_CONTROL_REQ,0);
         if(!NT_SUCCESS(status))return status;
     }
@@ -635,6 +635,61 @@ NTSTATUS GpuGmuStart(GPU *g) {
     return status;
 }
 VOID GpuGmuStop(GPU *g) {
+#ifdef QCDX_KM_8750
+    if(g->Stage>=4) {
+        if(!g->Fault) {
+            /* Match qualcomm-linux/kgsl adreno_gen8_gmu.c gen8_gmu_power_off():
+             * 1. Wait for lowest idle (IFPC: RPMH_POWER_STATE == 0xF && !GpuGxIsOn) */
+            if(g->IfpcActive) {
+                ULONGLONG endIfpc=KeQueryInterruptTime()+500000ULL; /* 50 ms */
+                while(KeQueryInterruptTime()<endIfpc) {
+                    if((Gr(g,REG_A8XX_GMU_PWR_COL_STATE)&0xFu)==0xFu && !GpuGxIsOn(g))break;
+                    KeStallExecutionProcessor(50);
+                }
+            }
+            /* 2. Complete any outstanding GPU RSCC TCS0..9 RPMh votes */
+            for(ULONG t=0u;t<10u;t++) {
+                (VOID)GpuPoll(g->Registers,0x50000u+(0x34Au+t*0xA8u)*4u,1u,1u,10000u);
+            }
+            /* 3. gen8_gmu_notify_slumber(): disable power counters, send PREPARE_SLUMBER
+             *    with {hdr, bw=1, freq=1}, allow AHB fence, assert FALNEXT_INTF Qactive */
+            Gw(g,REG_A6XX_GMU_POWER_COUNTER_ENABLE,0u);
+            {
+                ULONG slumber[]={0u,1u,1u};
+                (VOID)Send(g,33u,slumber,3u);
+            }
+            Gw(g,REG_A6XX_GMU_AHB_FENCE_STATUS_CLR,7u);
+            Gw(g,REG_A6XX_GMU_AO_AHB_FENCE_CTRL,0u);
+            Gw(g,REG_A8XX_GPU_GMU_CX_GMU_CX_FALNEXT_INTF,1u);
+            KeMemoryBarrier();
+            /* 4. gen8_gmu_wait_for_idle(): wait up to 100 ms for CXGXCPUBUSYIGNAHB (bit 30) == 0
+             *    so GMU CM3 finishes programming RSCC sleep TCS and unvoting GPU DDR/CX before reset! */
+            (VOID)GpuPoll(g->Registers,REG_A6XX_GMU_AO_GPU_CX_BUSY_STATUS*4u,1u<<30,0u,100000u);
+        } else {
+            Gw(g,REG_A6XX_GMU_POWER_COUNTER_ENABLE,0u);
+            Gw(g,REG_A6XX_GMU_AHB_FENCE_STATUS_CLR,7u);
+            Gw(g,REG_A6XX_GMU_AO_AHB_FENCE_CTRL,0u);
+            Gw(g,REG_A8XX_GPU_GMU_CX_GMU_CX_FALNEXT_INTF,1u);
+        }
+    }
+    if(g->GmuResetReleased) {
+        Gw(g,REG_A6XX_GMU_CM3_SYSRESET,1u);
+        KeMemoryBarrier();
+    }
+    if(g->Stage>=4) {
+        /* 5. gen8_rscc_sleep_sequence(): assert CM3_SYSRESET=1, trigger RSCC_CONTROL_REQ bit 0,
+         *    wait up to 100 ms for GEN8_GPU_RSCC_RSC_STATUS0_DRV0 (0x50010) bit 16 == 1. */
+        Gw(g,REG_A6XX_GMU_CM3_SYSRESET,1u);
+        KeMemoryBarrier();
+        Gw(g,REG_A6XX_GMU_RSCC_CONTROL_REQ,1u);
+        KeMemoryBarrier();
+        (VOID)GpuPoll(g->Registers,0x50010u,1u<<16,1u<<16,100000u);
+        Gw(g,REG_A6XX_GMU_RSCC_CONTROL_REQ,0u);
+        Gw(g,REG_A6XX_GMU_GMU2HOST_INTR_MASK,0xFFFFFFFFu);
+        Gw(g,REG_A6XX_GMU_AO_HOST_INTERRUPT_MASK,0xFFFFFFFFu);
+    }
+    g->GmuResetReleased=FALSE;
+#else
     if(g->Stage>=4) {
         ULONG slumber[]={0,0,0};Send(g,33,slumber,3);
         Gw(g,REG_A6XX_GMU_AHB_FENCE_STATUS_CLR,7);Gw(g,REG_A6XX_GMU_AO_AHB_FENCE_CTRL,0);
@@ -649,6 +704,7 @@ VOID GpuGmuStop(GPU *g) {
         Gw(g,REG_A6XX_GMU_RSCC_CONTROL_REQ,0);
     }
     g->GmuResetReleased=FALSE;
+#endif
 }
 #ifdef QCDX_KM_8750
 BOOLEAN GpuGxIsOn(GPU *g) {

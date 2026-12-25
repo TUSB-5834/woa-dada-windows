@@ -2126,6 +2126,15 @@ static VOID APIENTRY SetRootPageTable(HANDLE adapter, const DXGKARG_SETROOTPAGET
         return;
     }
     status = QcdxCopyKernelMappings(a, physical);
+    if (status == STATUS_DEVICE_NOT_READY &&
+        (InterlockedCompareExchange(&a->GmuSlumbered, 0, 0) != 0 || !a->Hardware.Online)) {
+        InterlockedExchange(&process->KernelMappedGen, 0);
+        InterlockedExchange64((volatile LONG64 *)&process->Root, (LONG64)physical);
+        KeReleaseMutex(&process->Lock, FALSE);
+        QcdxTraceRecord(a, QCT_TRACE_SET_ROOT_PT, (uint32_t)physical, (uint32_t)(physical >> 32),
+                        c->Node | 0x40000000u, STATUS_SUCCESS);
+        return;
+    }
     if (NT_SUCCESS(status)) {
         LONG curGen = InterlockedCompareExchange(&a->KernelMapGen, 0, 0);
         if (curGen) {

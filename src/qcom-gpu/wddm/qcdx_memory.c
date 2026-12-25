@@ -1777,14 +1777,25 @@ static NTSTATUS UpdatePageTableLocked(QCDX_ADAPTER *a, const DXGK_BUILDPAGINGBUF
 
     ULONGLONG kernelL0Entry = 0ULL;
     PULONGLONG kernelL1 = NULL;
+    BOOLEAN deferKernelInject = FALSE;
     if (needMappingLock) {
         KeWaitForSingleObject(&a->Hardware.MappingLock, Executive, KernelMode, FALSE, NULL);
         NTSTATUS kst = QcdxGetKernelTablesLocked(a, &kernelL0Entry, &kernelL1);
         if (!NT_SUCCESS(kst)) {
-            KeReleaseMutex(&a->Hardware.MappingLock, FALSE);
-            return kst;
+            if (kst == STATUS_DEVICE_NOT_READY &&
+                (InterlockedCompareExchange(&a->GmuSlumbered, 0, 0) != 0 || !a->Hardware.Online)) {
+                /* GPU is in display-off GMU Slumber (or mid-reset): kernel Vm[0].Tables are
+                 * temporarily freed. Write user PTEs cleanly and defer kernel L0/L1 injection
+                 * until QcdxWorker wakes GMU and runs QcdxCopyKernelMappings before submit. */
+                deferKernelInject = TRUE;
+                InterlockedExchange(&a->PendingTlbFlush, 1);
+                if (process) InterlockedExchange(&process->KernelMappedGen, 0);
+            } else {
+                KeReleaseMutex(&a->Hardware.MappingLock, FALSE);
+                return kst;
+            }
         }
-        if (isL0Root && l0Slot0Touched && l0Slot0NewL1Phys) {
+        if (!deferKernelInject && isL0Root && l0Slot0Touched && l0Slot0NewL1Phys) {
             NTSTATUS ist = QcdxInjectKernelL1Locked(a, l0Slot0NewL1Phys, kernelL1);
             if (!NT_SUCCESS(ist)) {
                 KeReleaseMutex(&a->Hardware.MappingLock, FALSE);
@@ -1815,9 +1826,9 @@ static NTSTATUS UpdatePageTableLocked(QCDX_ADAPTER *a, const DXGK_BUILDPAGINGBUF
     for (ULONG s = 0; s < totalSlots; s++) {
         ULONG slot = startSlot + s;
         if (isKernelL1 && slot >= 1u && slot < 4u) {
-            table[slot] = kernelL1[slot];
+            table[slot] = deferKernelInject ? 0ULL : kernelL1[slot];
         } else if (isL0Root && slot == 0u && !l0Slot0NewL1Phys) {
-            table[slot] = kernelL0Entry;
+            table[slot] = deferKernelInject ? 0ULL : kernelL0Entry;
         } else {
             table[slot] = entries[s];
         }
@@ -1950,7 +1961,11 @@ static NTSTATUS UpdatePageTable(QCDX_ADAPTER *a, const DXGK_BUILDPAGINGBUFFER_UP
                 flushBytes = (ULONGLONG)p->NumPageTableEntries * pageSize;
             }
             InterlockedIncrement(&a->SchedTlbFlushCnt);
-            (VOID)GpuFlushVaRange(&a->Hardware, 0, flushVa, flushBytes);
+            if (InterlockedCompareExchange(&a->GmuSlumbered, 0, 0) != 0 || !a->Hardware.Online) {
+                InterlockedExchange(&a->PendingTlbFlush, 1);
+            } else {
+                (VOID)GpuFlushVaRange(&a->Hardware, 0, flushVa, flushBytes);
+            }
         }
         InterlockedDecrement(&a->TlbInFlight);
     }
@@ -2010,7 +2025,11 @@ static NTSTATUS CopyPageTableEntries(QCDX_ADAPTER *a, const DXGK_BUILDPAGINGBUFF
 
     if (needFlush) {
         InterlockedIncrement(&a->SchedTlbFlushCnt);
-        (VOID)GpuFlushVaRange(&a->Hardware, 0, 0ULL, 0ULL);
+        if (InterlockedCompareExchange(&a->GmuSlumbered, 0, 0) != 0 || !a->Hardware.Online) {
+            InterlockedExchange(&a->PendingTlbFlush, 1);
+        } else {
+            (VOID)GpuFlushVaRange(&a->Hardware, 0, 0ULL, 0ULL);
+        }
         InterlockedDecrement(&a->TlbInFlight);
     }
 
@@ -2094,12 +2113,21 @@ NTSTATUS APIENTRY QcdxBuildPagingBuffer(HANDLE adapter, DXGKARG_BUILDPAGINGBUFFE
          */
         if (InterlockedCompareExchange(&a->TlbInFlight, 0, 0) != 0 ||
             InterlockedExchange(&a->TlbDirtyNonFlushed, 0) != 0) {
-            ULONGLONG startVa = p->FlushTlb.StartVirtualAddress;
-            ULONGLONG endVa = p->FlushTlb.EndVirtualAddress;
-            ULONGLONG bytes = (endVa > startVa) ? (endVa - startVa) : 0ULL;
             InterlockedIncrement(&a->SchedTlbFlushCnt);
-            NTSTATUS status = GpuFlushVaRange(&a->Hardware, 0, startVa, bytes);
-            if (!NT_SUCCESS(status)) return status;
+            if (InterlockedCompareExchange(&a->GmuSlumbered, 0, 0) != 0 || !a->Hardware.Online) {
+                InterlockedExchange(&a->PendingTlbFlush, 1);
+            } else {
+                ULONGLONG startVa = p->FlushTlb.StartVirtualAddress;
+                ULONGLONG endVa = p->FlushTlb.EndVirtualAddress;
+                ULONGLONG bytes = (endVa > startVa) ? (endVa - startVa) : 0ULL;
+                NTSTATUS status = GpuFlushVaRange(&a->Hardware, 0, startVa, bytes);
+                if (status == STATUS_DEVICE_NOT_READY &&
+                    (InterlockedCompareExchange(&a->GmuSlumbered, 0, 0) != 0 || !a->Hardware.Online)) {
+                    InterlockedExchange(&a->PendingTlbFlush, 1);
+                } else if (!NT_SUCCESS(status)) {
+                    return status;
+                }
+            }
         }
         dma->Operation = QcdxDmaNop;
     } else if (p->Operation == DXGK_OPERATION_MAP_APERTURE_SEGMENT) {

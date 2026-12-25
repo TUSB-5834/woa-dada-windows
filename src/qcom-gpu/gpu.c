@@ -1579,22 +1579,24 @@ static VOID StopLocked(GPU *g) {
     KIRQL old;KeAcquireSpinLock(&g->RingLock,&old);g->Online=FALSE;KeReleaseSpinLock(&g->RingLock,old);
     if(g->Powered && g->Stage>=6) {
 #ifdef QCDX_KM_8750
-        if(!g->IfpcBootOobHeld) {
-            (VOID)GpuOobSet(g,GPU_OOB_BOOT_SLUMBER);
-            g->IfpcBootOobHeld=1u;
-            g->IfpcActive=0u;
-        }
-        (VOID)GpuWaitActiveTransitionEx(g,10000u);
         if(g->NrRings>1u) {
             Gw(g,REG_A8XX_GMU_PWR_COL_PREEMPT_KEEPALIVE,0u);
             InterlockedExchange(&g->PreemptState,GPU_PREEMPT_NONE);
             g->CurRing=0u;g->NextRing=GPU_MAX_RINGS;
         }
-        Gw(g,REG_A8XX_CP_SQE_CNTL,3);
-        for(ULONG bit=1;bit<=2;bit++) {
-            Gw(g,REG_A6XX_GBIF_HALT,bit);GpuPoll(g->Registers,0x3C46*4,bit,bit,10000);
+        if(g->Fault) {
+            if(!g->IfpcBootOobHeld) {
+                (VOID)GpuOobSet(g,GPU_OOB_BOOT_SLUMBER);
+                g->IfpcBootOobHeld=1u;
+                g->IfpcActive=0u;
+            }
+            (VOID)GpuWaitActiveTransitionEx(g,10000u);
+            Gw(g,REG_A8XX_CP_SQE_CNTL,3);
+            for(ULONG bit=1;bit<=2;bit++) {
+                Gw(g,REG_A6XX_GBIF_HALT,bit);GpuPoll(g->Registers,0x3C46*4,bit,bit,10000);
+            }
+            Gw(g,REG_A6XX_GBIF_HALT,0);
         }
-        Gw(g,REG_A6XX_GBIF_HALT,0);
         if(g->IfpcBootOobHeld) {
             GpuOobClear(g,GPU_OOB_BOOT_SLUMBER);
             g->IfpcBootOobHeld=0u;
@@ -1608,6 +1610,16 @@ static VOID StopLocked(GPU *g) {
 #endif
     }
     if(g->Powered && g->Stage>=3)GpuGmuStop(g);
+#ifdef QCDX_KM_8750
+    if(g->Powered && g->Stage>=6 && !g->Fault) {
+        /* Match qualcomm-linux/kgsl adreno_gen8_gmu.c gen8_gmu_power_off():
+         * halt GBIF AFTER gen8_rscc_sleep_sequence() while CX GDSC is still on. */
+        for(ULONG bit=1;bit<=2;bit++) {
+            Gw(g,REG_A6XX_GBIF_HALT,bit);GpuPoll(g->Registers,0x3C46*4,bit,bit,10000);
+        }
+        Gw(g,REG_A6XX_GBIF_HALT,0);
+    }
+#endif
     BOOLEAN powered=g->Powered;g->Powered=FALSE;KeMemoryBarrier();
     if(g->Synchronize)g->Synchronize(g->Host);
     if(powered)GpuMmuStop(g);
