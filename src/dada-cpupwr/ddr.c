@@ -766,7 +766,8 @@ BOOLEAN SmDdrPrepareAppsPcAtomic(VOID) {
     if ((Sm.Ddr.SleepPlanMode >= 3u && Sm.Ddr.SleepPlanMode <= 7u) ||
         (Sm.Ddr.SleepPlanMode >= 12u && Sm.Ddr.SleepPlanMode <= 14u)) {
         if (!Sm.Ddr.Pcie0Gdsc ||
-            (READ_REGISTER_ULONG((PULONG)(Sm.Ddr.Pcie0Gdsc + 0x004u)) & 0x80000000u) != 0u)
+            (READ_REGISTER_ULONG((PULONG)(Sm.Ddr.Pcie0Gdsc + 0x004u)) & 0x80000000u) != 0u ||
+            Sm.Ddr.QupGated == 0 || Sm.Ddr.ScreenOffBcmsUnvoted == 0u)
             goto done;
     }
 
@@ -944,7 +945,7 @@ static VOID DdrEnsureMapped(VOID) {
     pa.QuadPart = 0x00152000ULL;
     Sm.Ddr.Gcc52 = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
     pa.QuadPart = 0x00123000ULL;
-    Sm.Ddr.GccQup = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READONLY | PAGE_NOCACHE);
+    Sm.Ddr.GccQup = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
     pa.QuadPart = 0x0F206000ULL;
     Sm.Ddr.TcsrUsb = (PUCHAR)MmMapIoSpaceEx(pa, 0x2000u, PAGE_READWRITE | PAGE_NOCACHE);
     pa.QuadPart = 0x00139000ULL;
@@ -1095,6 +1096,13 @@ VOID SmDdrUpdate(VOID) {
     ULONG desired_sleep = (!display_on) ? (ULONG)InterlockedCompareExchange(&Sm.Ddr.SleepMode, 0, 0) : 0u;
     BOOLEAN want_sleep_change = (desired_sleep != Sm.Ddr.SleepPlanMode);
 
+    if (!display_on) {
+        if (!Sm.Ddr.DisplayOffSince)
+            Sm.Ddr.DisplayOffSince = now;
+    } else {
+        Sm.Ddr.DisplayOffSince = 0ULL;
+    }
+
     /* Gate idle USB3_PHY_GDSC (0x150018) + tcsr_usb2/usb3_clkref_en (0x0F206008/0x0F207008)
      * whenever screen is OFF and USB30_PRIM_GDSC (0x139004) is already OFF (USB unplugged),
      * restoring cleanly on screen-on so XO/AOSD is never blocked by unused USB PHY buffers. */
@@ -1140,9 +1148,42 @@ VOID SmDdrUpdate(VOID) {
         Sm.Ddr.UsbPhyGated = 0u;
     }
 
+    /* Gate QUP1 (aggre1_noc -> VCD 3) & CE1/PRNG (aggre2_noc -> VCD 3) clocks at PASSIVE_LEVEL
+     * 500 ms after screen-off (after dada_touch has paused SPI) and restore immediately on screen-on! */
+    if (!display_on && !Sm.Ddr.QupGated && Sm.Ddr.Gcc52 && Sm.Ddr.GccQup &&
+        Sm.Ddr.DisplayOffSince != 0ULL && (now - Sm.Ddr.DisplayOffSince) >= 5000000ULL) {
+        ULONG g0 = DdrRd32(Sm.Ddr.Gcc52, 0x00u);
+        ULONG g8 = DdrRd32(Sm.Ddr.Gcc52, 0x08u);
+        ULONG g10 = DdrRd32(Sm.Ddr.Gcc52, 0x10u);
+        Sm.Ddr.SavedGcc52000 = g0;
+        Sm.Ddr.SavedGcc52008 = g8;
+        Sm.Ddr.SavedGcc52010 = g10;
+        /* Set HWCG BIT(1) on QUP1 M/S AHB (0x23140/0x23144) matching gcc-sun.c */
+        DdrWr32(Sm.Ddr.GccQup, 0x140u, DdrRd32(Sm.Ddr.GccQup, 0x140u) | 2u);
+        DdrWr32(Sm.Ddr.GccQup, 0x144u, DdrRd32(Sm.Ddr.GccQup, 0x144u) | 2u);
+        /* Clear CE1/PRNG (0x52000 bits 3,4,5,13) + QUP1 (0x52008 bits 18,19,20,21,24,25,27 + 0x52010 bits 16,29) */
+        DdrWr32(Sm.Ddr.Gcc52, 0x00u, g0 & ~((1u << 3) | (1u << 4) | (1u << 5) | (1u << 13)));
+        DdrWr32(Sm.Ddr.Gcc52, 0x08u, g8 & ~0x0BBC0000u);
+        DdrWr32(Sm.Ddr.Gcc52, 0x10u, g10 & ~0x20010000u);
+        __dsb(_ARM64_BARRIER_SY);
+        InterlockedExchange(&Sm.Ddr.QupGated, 1);
+    } else if (display_on && Sm.Ddr.QupGated && Sm.Ddr.Gcc52) {
+        ULONG mask0 = (1u << 3) | (1u << 4) | (1u << 5) | (1u << 13);
+        DdrWr32(Sm.Ddr.Gcc52, 0x00u, (DdrRd32(Sm.Ddr.Gcc52, 0x00u) & ~mask0) | (Sm.Ddr.SavedGcc52000 & mask0));
+        DdrWr32(Sm.Ddr.Gcc52, 0x08u, (DdrRd32(Sm.Ddr.Gcc52, 0x08u) & ~0x0BBC0000u) | (Sm.Ddr.SavedGcc52008 & 0x0BBC0000u));
+        DdrWr32(Sm.Ddr.Gcc52, 0x10u, (DdrRd32(Sm.Ddr.Gcc52, 0x10u) & ~0x20010000u) | (Sm.Ddr.SavedGcc52010 & 0x20010000u));
+        __dsb(_ARM64_BARRIER_SY);
+        InterlockedExchange(&Sm.Ddr.QupGated, 0);
+    }
+
+    BOOLEAN want_active_bcm_unvote = (!display_on && !Sm.Ddr.ScreenOffBcmsUnvoted &&
+                                      desired_sleep > 0u && Sm.Ddr.QupGated != 0);
+    BOOLEAN want_active_bcm_restore = (display_on && Sm.Ddr.ScreenOffBcmsUnvoted != 0u);
+
     BOOLEAN periodic_refresh = (desired_tier > 0u) &&
                                (Sm.Ddr.LastVoteTime == 0ULL || (now - Sm.Ddr.LastVoteTime) >= DDR_REFRESH_100NS);
-    if (!force && desired_tier == Sm.Ddr.CurrentTier && !periodic_refresh && !want_acv_release && !want_sleep_change)
+    if (!force && desired_tier == Sm.Ddr.CurrentTier && !periodic_refresh && !want_acv_release &&
+        !want_sleep_change && !want_active_bcm_unvote && !want_active_bcm_restore)
         return;
 
     ULONG peak_kbps = kDdrTierPeakKbps[desired_tier < 5u ? desired_tier : 4u];
@@ -1177,9 +1218,18 @@ VOID SmDdrUpdate(VOID) {
         return;
     }
 
-    /* If waking up (desired_sleep == 0), clear RAM plan before DDR votes. */
+    /* If waking up (desired_sleep == 0), clear RAM plan and restore Active-set MM0/CN1/QUP1 first. */
     if (want_sleep_change && desired_sleep == 0u) {
         DdrBuildSleepPlanLocked(0u);
+    }
+    if (want_active_bcm_restore && Sm.Ddr.SleepBaselineReady) {
+        if (Sm.Ddr.BcmAddr[4] && (Sm.Ddr.BcmOrig[4] & (1u << 29)))
+            (VOID)DdrRpmhWriteSingleLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, Sm.Ddr.BcmAddr[4], Sm.Ddr.BcmOrig[4] | DDR_BCM_TCS_UNVOTE);
+        if (Sm.Ddr.BcmAddr[6] && (Sm.Ddr.BcmOrig[6] & (1u << 29)))
+            (VOID)DdrRpmhWriteSingleLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, Sm.Ddr.BcmAddr[6], Sm.Ddr.BcmOrig[6] | DDR_BCM_TCS_UNVOTE);
+        if (Sm.Ddr.BcmAddr[8] && (Sm.Ddr.BcmOrig[8] & (1u << 29)))
+            (VOID)DdrRpmhWriteSingleLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, Sm.Ddr.BcmAddr[8], Sm.Ddr.BcmOrig[8] | DDR_BCM_TCS_UNVOTE);
+        Sm.Ddr.ScreenOffBcmsUnvoted = 0u;
     }
 
     NTSTATUS st = STATUS_SUCCESS;
@@ -1208,6 +1258,17 @@ VOID SmDdrUpdate(VOID) {
     /* If entering screen-off sleep (desired_sleep > 0), build RAM plan for last-CPU apps-pc flush. */
     if (want_sleep_change && desired_sleep > 0u) {
         DdrBuildSleepPlanLocked(desired_sleep);
+    }
+    /* Match Stock Android (229.341344..229.341460): unvote non-keepalive MM0/CN1/QUP1 in Active set
+     * once screen is OFF and QUP1 clocks are gated! */
+    if (want_active_bcm_unvote && Sm.Ddr.SleepBaselineReady) {
+        if (Sm.Ddr.BcmAddr[4])
+            (VOID)DdrRpmhWriteSingleLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, Sm.Ddr.BcmAddr[4], DDR_BCM_TCS_UNVOTE);
+        if (Sm.Ddr.BcmAddr[6])
+            (VOID)DdrRpmhWriteSingleLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, Sm.Ddr.BcmAddr[6], DDR_BCM_TCS_UNVOTE);
+        if (Sm.Ddr.BcmAddr[8])
+            (VOID)DdrRpmhWriteSingleLocked(Sm.Ddr.Rsc, Sm.Ddr.RscMajor, Sm.Ddr.BcmAddr[8], DDR_BCM_TCS_UNVOTE);
+        Sm.Ddr.ScreenOffBcmsUnvoted = 1u;
     }
 
     InterlockedExchange(&Sm.Ddr.RscBusy, 0);

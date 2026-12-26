@@ -80,8 +80,8 @@ typedef struct {
     ULONG UfsAhitApplied;
     PUCHAR UfsGdsc;             /* 0x00177000 (1 page RO) for UFS_PHY_GDSC PWR_ON interlock */
     PUCHAR Pcie0Gdsc;           /* 0x0016B000 (1 page RO) for PCIE_0_GDSC PWR_ON interlock */
-    PUCHAR Gcc52;               /* 0x00152000 (1 page RW) for atomic QUP1/QUP2 SS3 clock gate */
-    PUCHAR GccQup;              /* 0x00123000 (1 page RO) for QUP1/QUP2 M_AHB CLK_OFF poll */
+    PUCHAR Gcc52;               /* 0x00152000 (1 page RW) for screen-off QUP1/CE1 clock gate */
+    PUCHAR GccQup;              /* 0x00123000 (1 page RW) for QUP1 M/S AHB HWCG */
     PUCHAR TcsrUsb;             /* 0x0F206000 (2 pages RW) for tcsr_usb2/usb3_clkref_en */
     PUCHAR UsbPrimGdsc;         /* 0x00139000 (1 page RO) for USB30_PRIM_GDSC PWR_ON check */
     PUCHAR UsbPhyGdsc;          /* 0x00150000 (1 page RW) for USB3_PHY_GDSC screen-off collapse */
@@ -89,6 +89,9 @@ typedef struct {
     ULONG SavedTcsrUsb2;
     ULONG SavedTcsrUsb3;
     ULONG SavedUsbPhyGdsc;
+    ULONGLONG DisplayOffSince;
+    ULONG ScreenOffBcmsUnvoted;
+    ULONG SavedGcc52000;
     volatile LONG QupGateLock;
     volatile LONG QupGated;
     ULONG SavedGcc52008;
