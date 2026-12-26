@@ -1,0 +1,135 @@
+[Version]
+Signature="$WINDOWS NT$"
+Class=Camera
+ClassGuid={CA3E7AB9-B4C3-4AE6-8251-579EF933890F}
+Provider=%ProviderString%
+DriverVer=12/25/2026,26.12.25.75
+CatalogFile=dada_cam_avstream.cat
+PnpLockdown=1
+
+[DestinationDirs]
+DriverCopy=13
+
+[SourceDisksNames]
+1=%DiskDesc%,,,
+
+[SourceDisksFiles]
+dada_cam_avstream.sys=1
+
+[Manufacturer]
+%ManufacturerString%=Dada,NTarm64.10.0...26100
+
+[Dada.NTarm64.10.0...26100]
+%DeviceDesc%=DadaCamAvstream,ROOT\DADACAM_AVSTREAM
+
+[DadaCamAvstream.NT]
+Include=ks.inf,KSCAPTUR.inf
+Needs=KS.Registration,KSCAPTUR.Registration.NT
+CopyFiles=DriverCopy
+
+[DadaCamAvstream.NT.Interfaces]
+; Wide (OVX9100, Back panel, Rotation=0 / FSSensorOrientation=0 / AcpiPldRotation0; upright landscape readout, physical sensor mount 90 deg)
+AddInterface=%KSCATEGORY_CAPTURE%,%RefWide%,InterfaceWide
+AddInterface=%KSCATEGORY_VIDEO%,%RefWide%,InterfaceWide
+AddInterface=%KSCATEGORY_VIDEO_CAMERA%,%RefWide%,InterfaceWide
+; Tele 3x (S5KJN5, Back panel, Rotation=0 / FSSensorOrientation=0 / AcpiPldRotation0; upright landscape readout, physical sensor mount 90 deg)
+AddInterface=%KSCATEGORY_CAPTURE%,%RefTele3x%,InterfaceTele3x
+AddInterface=%KSCATEGORY_VIDEO%,%RefTele3x%,InterfaceTele3x
+AddInterface=%KSCATEGORY_VIDEO_CAMERA%,%RefTele3x%,InterfaceTele3x
+; Ultrawide (S5KJN1, Back panel, Rotation=0 / FSSensorOrientation=0 / AcpiPldRotation0; upright landscape readout, physical sensor mount 90 deg)
+AddInterface=%KSCATEGORY_CAPTURE%,%RefUltra%,InterfaceUltra
+AddInterface=%KSCATEGORY_VIDEO%,%RefUltra%,InterfaceUltra
+AddInterface=%KSCATEGORY_VIDEO_CAMERA%,%RefUltra%,InterfaceUltra
+; Front (OV32B40, Front panel, Rotation=0 / FSSensorOrientation=0 / AcpiPldRotation0; upright landscape readout, physical sensor mount 270 deg)
+AddInterface=%KSCATEGORY_CAPTURE%,%RefFront%,InterfaceFront
+AddInterface=%KSCATEGORY_VIDEO%,%RefFront%,InterfaceFront
+AddInterface=%KSCATEGORY_VIDEO_CAMERA%,%RefFront%,InterfaceFront
+
+[InterfaceWide]
+AddReg=InterfaceWideReg
+
+[InterfaceWideReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%FriendlyWide%
+HKR,,Panel,,%PanelBack%
+HKR,,Rotation,0x00010001,0
+HKR,,FSSensorOrientation,0x00010001,0
+HKR,,PhysicalDeviceLocation,0x00000001,82,00,00,00,00,00,00,00,69,01,00,00,00,00,00,00,00,00,00,00
+
+[InterfaceTele3x]
+AddReg=InterfaceTele3xReg
+
+[InterfaceTele3xReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%FriendlyTele3x%
+HKR,,Panel,,%PanelBack%
+HKR,,Rotation,0x00010001,0
+HKR,,FSSensorOrientation,0x00010001,0
+HKR,,PhysicalDeviceLocation,0x00000001,82,00,00,00,00,00,00,00,69,01,00,00,00,00,00,00,00,00,00,00
+
+[InterfaceUltra]
+AddReg=InterfaceUltraReg
+
+[InterfaceUltraReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%FriendlyUltra%
+HKR,,Panel,,%PanelBack%
+HKR,,Rotation,0x00010001,0
+HKR,,FSSensorOrientation,0x00010001,0
+HKR,,PhysicalDeviceLocation,0x00000001,82,00,00,00,00,00,00,00,69,01,00,00,00,00,00,00,00,00,00,00
+
+[InterfaceFront]
+AddReg=InterfaceFrontReg
+
+[InterfaceFrontReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%FriendlyFront%
+HKR,,Panel,,%PanelFront%
+HKR,,Rotation,0x00010001,0
+HKR,,FSSensorOrientation,0x00010001,0
+HKR,,PhysicalDeviceLocation,0x00000001,82,00,00,00,00,00,00,00,61,01,00,00,00,00,00,00,00,00,00,00
+
+[DadaCamAvstream.NT.Services]
+AddService=dada_cam_avstream,0x00000002,AvstreamService
+
+[AvstreamService]
+DisplayName=%ServiceDesc%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\dada_cam_avstream.sys
+AddReg=AvstreamServiceParams
+
+[AvstreamServiceParams]
+; Strict Default-OFF: dada has 4 RGB Bayer sensors and no physical IR imaging sensor
+; (dada-ir on QUPv3_2 SE7 is a TX-only SPI IR blaster LED).
+; Set EnableDiagnosticSensorCamera=1 only for explicit WinBio/FrameServer diagnostics.
+HKR,Parameters,EnableDiagnosticSensorCamera,0x00010001,0
+
+[DriverCopy]
+dada_cam_avstream.sys
+
+[Strings]
+ProviderString="Dada WoA"
+ManufacturerString="Xiaomi"
+DeviceDesc="Xiaomi 15 Quad-Camera AVStream Driver"
+ServiceDesc="Dada Camera AVStream Driver"
+DiskDesc="Dada ARM64 Camera AVStream Package"
+
+FriendlyWide="Xiaomi 15 Wide Camera (OVX9100)"
+FriendlyTele3x="Xiaomi 15 Tele 3x Camera (S5KJN5)"
+FriendlyUltra="Xiaomi 15 Ultrawide Camera (S5KJN1)"
+FriendlyFront="Xiaomi 15 Front Camera (OV32B40)"
+
+PanelBack="Back"
+PanelFront="Front"
+
+KSCATEGORY_CAPTURE="{65E8773D-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_VIDEO="{6994AD05-93EF-11D0-A3CC-00A0C9223196}"
+KSCATEGORY_VIDEO_CAMERA="{E5323777-F976-4F5B-9B55-B94699C46E44}"
+Proxy.CLSID="{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
+
+RefWide="{8A4F1C01-7D2B-4E9A-B101-444144414301}"
+RefTele3x="{8A4F1C02-7D2B-4E9A-B101-444144414302}"
+RefUltra="{8A4F1C03-7D2B-4E9A-B101-444144414303}"
+RefFront="{8A4F1C04-7D2B-4E9A-B101-444144414304}"

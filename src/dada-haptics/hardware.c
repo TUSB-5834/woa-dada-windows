@@ -54,14 +54,14 @@ static int SpmiTransfer(PUCHAR base, uint8_t reg, uint8_t *value, BOOLEAN write)
 
 static int IoReadReg(void *cookie, unsigned module, uint8_t reg, uint8_t *val) {
     DH_CONTEXT *c = (DH_CONTEXT *)cookie;
-    if (module >= 2u)
+    if (module >= DH_MOD_COUNT || !c->observer[module])
         return -1;
     return SpmiTransfer(c->observer[module], reg, val, FALSE);
 }
 
 static int IoWriteReg(void *cookie, unsigned module, uint8_t reg, uint8_t val) {
     DH_CONTEXT *c = (DH_CONTEXT *)cookie;
-    if (module >= 2u)
+    if (module >= 2u || !c->channel[module])
         return -1;
     return SpmiTransfer(c->channel[module], reg, &val, TRUE);
 }
@@ -71,11 +71,21 @@ static void IoStallUs(void *cookie, unsigned us) {
     KeStallExecutionProcessor(us);
 }
 
+static void IoSleepMs(void *cookie, unsigned ms) {
+    UNREFERENCED_PARAMETER(cookie);
+    if (ms == 0u)
+        return;
+    LARGE_INTEGER interval;
+    interval.QuadPart = -10000LL * (LONGLONG)ms;
+    (VOID)KeDelayExecutionThread(KernelMode, FALSE, &interval);
+}
+
 void DhBindIo(DH_CONTEXT *c, DH_IO *io) {
     io->cookie = c;
     io->read_reg = IoReadReg;
     io->write_reg = IoWriteReg;
     io->stall_us = IoStallUs;
+    io->sleep_ms = IoSleepMs;
 }
 
 VOID DhHardwareDisableIrqs(DH_CONTEXT *c) {
@@ -107,10 +117,12 @@ VOID DhRecordProbe(DH_CONTEXT *c, NTSTATUS status) {
 }
 
 NTSTATUS DhHardwareMap(DH_CONTEXT *c) {
-    c->apid[0] = MAXULONG;
-    c->apid[1] = MAXULONG;
-    c->irq_owner[0] = FALSE;
-    c->irq_owner[1] = FALSE;
+    for (ULONG i = 0; i < DH_MOD_COUNT; i++) {
+        c->apid[i] = MAXULONG;
+        c->irq_owner[i] = FALSE;
+        c->observer[i] = NULL;
+        c->channel[i] = NULL;
+    }
 
     PUCHAR core = MapIo(SPMI_CORE_PHYS, SPMI_CORE_BYTES, TRUE);
     PUCHAR cnfg = MapIo(SPMI_CNFG_PHYS, SPMI_CNFG_BYTES, TRUE);
@@ -135,13 +147,23 @@ NTSTATUS DhHardwareMap(DH_CONTEXT *c) {
         if (!map)
             continue;
         ULONG ppid = (map >> 8) & 0xfffu;
-        ULONG slot = (ppid == DH_PPID_CFG) ? 0u : (ppid == DH_PPID_PTN) ? 1u : 2u;
-        if (slot >= 2u)
+        ULONG slot = (ppid == DH_PPID_CFG)    ? DH_MOD_CFG
+                   : (ppid == DH_PPID_PTN)    ? DH_MOD_PTN
+                   : (ppid == DH_PPID_HBOOST) ? DH_MOD_HBOOST
+                   : (ppid == DH_PPID_SDAM)   ? DH_MOD_SDAM
+                                              : DH_MOD_COUNT;
+        if (slot >= DH_MOD_COUNT)
             continue;
         ULONG owner = Read32(cnfg, 4u * i) & 0x7u;
-        if (owner == 0u) {
-            c->apid[slot] = i;
-            c->irq_owner[slot] = (map & 0x01000000u) != 0u;
+        if (slot < 2u) {
+            if (owner == 0u) {
+                c->apid[slot] = i;
+                c->irq_owner[slot] = (map & 0x01000000u) != 0u;
+            }
+        } else {
+            /* Optional read-only observers (HBOOST / SDAM): prefer EE0, else accept first APID */
+            if (owner == 0u || c->apid[slot] == MAXULONG)
+                c->apid[slot] = i;
         }
     }
 
@@ -150,7 +172,7 @@ NTSTATUS DhHardwareMap(DH_CONTEXT *c) {
 
     if (!NT_SUCCESS(status))
         return status;
-    if (c->apid[0] == MAXULONG || c->apid[1] == MAXULONG)
+    if (c->apid[DH_MOD_CFG] == MAXULONG || c->apid[DH_MOD_PTN] == MAXULONG)
         return STATUS_ACCESS_DENIED;
 
     for (ULONG i = 0; i < 2u; i++) {
@@ -161,11 +183,17 @@ NTSTATUS DhHardwareMap(DH_CONTEXT *c) {
             return STATUS_INSUFFICIENT_RESOURCES;
         }
     }
+
+    /* Map optional read-only observers for HBOOST (0x7f2) and PMK8550 SDAM (0x09d) */
+    for (ULONG i = 2u; i < DH_MOD_COUNT; i++) {
+        if (c->apid[i] != MAXULONG)
+            c->observer[i] = MapIo(SPMI_OBSRVR_PHYS + 0x20ULL * c->apid[i], 0x20u, FALSE);
+    }
     return STATUS_SUCCESS;
 }
 
 VOID DhHardwareUnmap(DH_CONTEXT *c) {
-    for (ULONG i = 0; i < 2u; i++) {
+    for (ULONG i = 0; i < DH_MOD_COUNT; i++) {
         if (c->channel[i]) {
             MmUnmapIoSpace(c->channel[i], 0x1000u);
             c->channel[i] = NULL;
