@@ -60,11 +60,14 @@
 #define DADA_CAM_MIN_FRAME_BYTES DADA_NV12_SIZE(640u, 480u)
 #define DADA_CAM_MAX_FRAME_BYTES DADA_NV12_SIZE(8192u, 6144u) /* 75,497,472 B (50MP NV12); covers 8K (49,766,400 B) */
 
-/* Pool tags */
+/* Pool tags & struct magic guards (ks.sys initializes pin->Context = filter->Context
+ * before calling AVStrMiniPinSetDataFormat / AVStrMiniPinCreate) */
 #define DADA_TAG_DEV            'vDaD'
 #define DADA_TAG_FLT            'fDaD'
 #define DADA_TAG_PIN            'pDaD'
 #define DADA_TAG_BUF            'bDaD'
+#define DADA_AVSTREAM_FLT_MAGIC 0x46414444u /* 'DDAF' */
+#define DADA_AVSTREAM_PIN_MAGIC 0x50414444u /* 'DDAP' */
 
 /* Backend open & busy handoff retry parameters */
 #define DADA_BACKEND_OPEN_RETRIES   5u
@@ -112,6 +115,7 @@ typedef struct _DADA_AVSTREAM_DEVICE {
 } DADA_AVSTREAM_DEVICE;
 
 typedef struct _DADA_AVSTREAM_FILTER {
+    ULONG                 Magic;
     ULONG                 LensId;
     PKSDEVICE             KsDevice;
     DADA_AVSTREAM_DEVICE *DevCtx;
@@ -130,6 +134,7 @@ typedef struct _DADA_AVSTREAM_FILTER {
 } DADA_AVSTREAM_FILTER;
 
 typedef struct _DADA_AVSTREAM_PIN {
+    ULONG                 Magic;
     LIST_ENTRY            ListEntry;
     BOOLEAN               InDeviceList;
     BOOLEAN               IsStill;

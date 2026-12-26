@@ -560,10 +560,14 @@ const char *DadaSensorGetRegBlobName(uint32_t lens_id, uint32_t width, uint32_t 
         if (width == 4096u && height == 2560u && fps >= 45u) {
             return "ovx9100_4096x2560_60fps.bin";
         }
+        if (width == 4096u && height == 3072u && fps <= 30u) {
+            return lens->reg_blob_name; /* ovx9100_mode24.bin (4096x3072@30 4:3) */
+        }
         if (fps >= 45u) {
             return "ovx9100_4096x2304_60fps.bin";
         }
-        if (width >= 3840u || height >= 2160u) {
+        if (width >= 3840u || height >= 2160u ||
+            (width >= 1280u && height > 0u && width * 9u == height * 16u)) {
             return "ovx9100_4096x2304_30fps.bin";
         }
         return lens->reg_blob_name; /* ovx9100_mode24.bin */
@@ -579,6 +583,10 @@ const char *DadaSensorGetRegBlobName(uint32_t lens_id, uint32_t width, uint32_t 
             return lens->reg_blob_name; /* s5kjn5_tele3x.bin */
         }
         if (width >= 3840u && height > 0u && height <= 2560u && fps >= 25u && fps < 45u) {
+            return lens->reg_blob_name; /* s5kjn5_tele3x.bin */
+        }
+        if (width >= 1280u && height > 0u && width * 9u == height * 16u && fps > 0u && fps <= 45u) {
+            /* 16:9 preview (1920x1080/1280x720@30): use 4096x2560 60fps-capable mode for smooth 30fps & faster AF */
             return lens->reg_blob_name; /* s5kjn5_tele3x.bin */
         }
         if (fps == 0u || fps <= 30u) {

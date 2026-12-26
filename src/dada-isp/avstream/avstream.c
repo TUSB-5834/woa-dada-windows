@@ -76,7 +76,8 @@ static const DADA_CAM_LENS_META gLensMeta[DADA_CAM_LENS_COUNT] = {
         &DadaCamRefWide,
         L"8A4F1C01-7D2B-4E9A-B101-444144414301",
         L"Xiaomi 15 Wide Camera (OVX9100)",
-        FALSE, TRUE, TRUE, 4095u, 512u
+        /* Wide (OVX9100): AK7316 bidirectional Hall VCM (stock neutral 0x7E00>>4 = 2016) */
+        FALSE, TRUE, TRUE, 4095u, 2016u
     },
     {
         DADA_CAM_LENS_TELE3X,
@@ -1132,9 +1133,7 @@ static NTSTATUS PropExtGet(_In_ PIRP irp, _In_ PKSPROPERTY req, _In_ PVOID data)
         if (pw > 4096u || ph > 4096u) {
             mv->MaxVidFps.PreviewFPSNum = 0u;
             mv->MaxVidFps.PreviewFPSDenom = 1u;
-            if (flt->LensId == DADA_CAM_LENS_WIDE) {
-                mv->MaxVidFps.CaptureFPSNum = 30u;
-            } else if (flt->LensId == DADA_CAM_LENS_ULTRA) {
+            if (flt->LensId == DADA_CAM_LENS_ULTRA) {
                 mv->MaxVidFps.CaptureFPSNum = 10u;
             } else {
                 mv->MaxVidFps.CaptureFPSNum = 15u;
@@ -1493,17 +1492,16 @@ typedef struct _DADA_LENS_MODE_DIM {
 } DADA_LENS_MODE_DIM;
 
 static const DADA_LENS_MODE_DIM gLensModes[] = {
-    /* Lens 0: Wide (OVX9100) */
+    /* Lens 0: Wide (OVX9100) - match proven Windows Camera 4K60 Video + 50MP Still profile */
     { DADA_CAM_LENS_WIDE, FALSE, 1920u, 1080u, DADA_NV12_SIZE(1920u, 1080u), DADA_CAM_INTERVAL_60FPS, DADA_CAM_INTERVAL_MAX,   DADA_CAM_INTERVAL_30FPS },
     { DADA_CAM_LENS_WIDE, FALSE, 3840u, 2160u, DADA_NV12_SIZE(3840u, 2160u), DADA_CAM_INTERVAL_60FPS, DADA_CAM_INTERVAL_MAX,   DADA_CAM_INTERVAL_60FPS },
-    { DADA_CAM_LENS_WIDE, FALSE, 4096u, 2304u, DADA_NV12_SIZE(4096u, 2304u), DADA_CAM_INTERVAL_60FPS, DADA_CAM_INTERVAL_MAX,   DADA_CAM_INTERVAL_60FPS },
-    { DADA_CAM_LENS_WIDE, FALSE, 7680u, 4320u, DADA_NV12_SIZE(7680u, 4320u), DADA_CAM_INTERVAL_30FPS, DADA_CAM_INTERVAL_MAX,   DADA_CAM_INTERVAL_30FPS },
+    { DADA_CAM_LENS_WIDE, FALSE, 4096u, 2560u, DADA_NV12_SIZE(4096u, 2560u), DADA_CAM_INTERVAL_60FPS, DADA_CAM_INTERVAL_MAX,   DADA_CAM_INTERVAL_60FPS },
+    { DADA_CAM_LENS_WIDE, FALSE, 4096u, 3072u, DADA_NV12_SIZE(4096u, 3072u), DADA_CAM_INTERVAL_30FPS, DADA_CAM_INTERVAL_MAX,   DADA_CAM_INTERVAL_30FPS },
     { DADA_CAM_LENS_WIDE, FALSE, 2560u, 1920u, DADA_NV12_SIZE(2560u, 1920u), DADA_CAM_INTERVAL_30FPS, DADA_CAM_INTERVAL_MAX,   DADA_CAM_INTERVAL_30FPS },
     { DADA_CAM_LENS_WIDE, FALSE, 1280u,  720u, DADA_NV12_SIZE(1280u,  720u), DADA_CAM_INTERVAL_30FPS, DADA_CAM_INTERVAL_MAX,   DADA_CAM_INTERVAL_30FPS },
     { DADA_CAM_LENS_WIDE, FALSE,  640u,  480u, DADA_NV12_SIZE( 640u,  480u), DADA_CAM_INTERVAL_30FPS, DADA_CAM_INTERVAL_MAX,   DADA_CAM_INTERVAL_30FPS },
-    { DADA_CAM_LENS_WIDE, TRUE,  8192u, 6144u, DADA_NV12_SIZE(8192u, 6144u), DADA_CAM_INTERVAL_30FPS, DADA_CAM_INTERVAL_MAX,   DADA_CAM_INTERVAL_30FPS },
-    { DADA_CAM_LENS_WIDE, TRUE,  7680u, 4320u, DADA_NV12_SIZE(7680u, 4320u), DADA_CAM_INTERVAL_30FPS, DADA_CAM_INTERVAL_MAX,   DADA_CAM_INTERVAL_30FPS },
-    { DADA_CAM_LENS_WIDE, TRUE,  4096u, 2304u, DADA_NV12_SIZE(4096u, 2304u), DADA_CAM_INTERVAL_30FPS, DADA_CAM_INTERVAL_MAX,   DADA_CAM_INTERVAL_30FPS },
+    { DADA_CAM_LENS_WIDE, TRUE,  8192u, 6144u, DADA_NV12_SIZE(8192u, 6144u), 660000LL,                DADA_CAM_INTERVAL_MAX,   DADA_CAM_INTERVAL_15FPS },
+    { DADA_CAM_LENS_WIDE, TRUE,  4096u, 3072u, DADA_NV12_SIZE(4096u, 3072u), DADA_CAM_INTERVAL_30FPS, DADA_CAM_INTERVAL_MAX,   DADA_CAM_INTERVAL_30FPS },
     { DADA_CAM_LENS_WIDE, TRUE,  3840u, 2160u, DADA_NV12_SIZE(3840u, 2160u), DADA_CAM_INTERVAL_30FPS, DADA_CAM_INTERVAL_MAX,   DADA_CAM_INTERVAL_30FPS },
     { DADA_CAM_LENS_WIDE, TRUE,  2560u, 1920u, DADA_NV12_SIZE(2560u, 1920u), DADA_CAM_INTERVAL_30FPS, DADA_CAM_INTERVAL_MAX,   DADA_CAM_INTERVAL_30FPS },
     { DADA_CAM_LENS_WIDE, TRUE,  1920u, 1080u, DADA_NV12_SIZE(1920u, 1080u), DADA_CAM_INTERVAL_30FPS, DADA_CAM_INTERVAL_MAX,   DADA_CAM_INTERVAL_30FPS },
@@ -1673,13 +1671,6 @@ static const KS_DATARANGE_VIDEO2 RangeCap4k30V2       = DEFINE_DADA_VIDEO2_RANGE
 static const KS_DATARANGE_VIDEO  RangeCap4k60V1       = DEFINE_DADA_VIDEO_RANGE(3840, 2160, KS_VIDEOSTREAM_CAPTURE, DADA_CAM_INTERVAL_60FPS, 333332LL, DADA_CAM_INTERVAL_60FPS, 30, 60, 60);
 static const KS_DATARANGE_VIDEO2 RangeCap4k60V2       = DEFINE_DADA_VIDEO2_RANGE(3840, 2160, 16, 9, KS_VIDEOSTREAM_CAPTURE, DADA_CAM_INTERVAL_60FPS, 333332LL, DADA_CAM_INTERVAL_60FPS, 30, 60, 60);
 
-static const KS_DATARANGE_VIDEO  RangeCap4096x2304_60V1 = DEFINE_DADA_VIDEO_RANGE(4096, 2304, KS_VIDEOSTREAM_CAPTURE, DADA_CAM_INTERVAL_60FPS, 333332LL, DADA_CAM_INTERVAL_60FPS, 30, 60, 60);
-static const KS_DATARANGE_VIDEO2 RangeCap4096x2304_60V2 = DEFINE_DADA_VIDEO2_RANGE(4096, 2304, 16, 9, KS_VIDEOSTREAM_CAPTURE, DADA_CAM_INTERVAL_60FPS, 333332LL, DADA_CAM_INTERVAL_60FPS, 30, 60, 60);
-static const KS_DATARANGE_VIDEO  RangeCap4096x2304_30V1 = DEFINE_DADA_VIDEO_RANGE(4096, 2304, KS_VIDEOSTREAM_CAPTURE, DADA_CAM_INTERVAL_30FPS, DADA_CAM_INTERVAL_MAX, DADA_CAM_INTERVAL_30FPS, 10, 30, 30);
-static const KS_DATARANGE_VIDEO2 RangeCap4096x2304_30V2 = DEFINE_DADA_VIDEO2_RANGE(4096, 2304, 16, 9, KS_VIDEOSTREAM_CAPTURE, DADA_CAM_INTERVAL_30FPS, DADA_CAM_INTERVAL_MAX, DADA_CAM_INTERVAL_30FPS, 10, 30, 30);
-static const KS_DATARANGE_VIDEO  RangeCap7680x4320_30V1 = DEFINE_DADA_VIDEO_RANGE(7680, 4320, KS_VIDEOSTREAM_CAPTURE, DADA_CAM_INTERVAL_30FPS, DADA_CAM_INTERVAL_MAX, DADA_CAM_INTERVAL_30FPS, 10, 30, 30);
-static const KS_DATARANGE_VIDEO2 RangeCap7680x4320_30V2 = DEFINE_DADA_VIDEO2_RANGE(7680, 4320, 16, 9, KS_VIDEOSTREAM_CAPTURE, DADA_CAM_INTERVAL_30FPS, DADA_CAM_INTERVAL_MAX, DADA_CAM_INTERVAL_30FPS, 10, 30, 30);
-
 static const KS_DATARANGE_VIDEO  RangeCap4096x2560_60V1 = DEFINE_DADA_VIDEO_RANGE(4096, 2560, KS_VIDEOSTREAM_CAPTURE, DADA_CAM_INTERVAL_60FPS, 333332LL, DADA_CAM_INTERVAL_60FPS, 30, 60, 60);
 static const KS_DATARANGE_VIDEO2 RangeCap4096x2560_60V2 = DEFINE_DADA_VIDEO2_RANGE(4096, 2560, 16, 10, KS_VIDEOSTREAM_CAPTURE, DADA_CAM_INTERVAL_60FPS, 333332LL, DADA_CAM_INTERVAL_60FPS, 30, 60, 60);
 static const KS_DATARANGE_VIDEO  RangeCap4096x2560_30V1 = DEFINE_DADA_VIDEO_RANGE(4096, 2560, KS_VIDEOSTREAM_CAPTURE, DADA_CAM_INTERVAL_30FPS, DADA_CAM_INTERVAL_MAX, DADA_CAM_INTERVAL_30FPS, 10, 30, 30);
@@ -1718,10 +1709,6 @@ static const KS_DATARANGE_VIDEO  RangeDiagL8_1080p30V1 = DEFINE_DADA_L8_VIDEO_RA
 static const KS_DATARANGE_VIDEO2 RangeDiagL8_1080p30V2 = DEFINE_DADA_L8_VIDEO2_RANGE(1920, 1080, 16, 9, KS_VIDEOSTREAM_CAPTURE, DADA_CAM_INTERVAL_30FPS, DADA_CAM_INTERVAL_MAX, DADA_CAM_INTERVAL_30FPS, 10, 30, 30);
 
 /* Still pin ranges */
-static const KS_DATARANGE_VIDEO  RangeStill8192x6144_30V1 = DEFINE_DADA_VIDEO_RANGE(8192, 6144, KS_VIDEOSTREAM_STILL, DADA_CAM_INTERVAL_30FPS, DADA_CAM_INTERVAL_MAX, DADA_CAM_INTERVAL_30FPS, 10, 30, 30);
-static const KS_DATARANGE_VIDEO2 RangeStill8192x6144_30V2 = DEFINE_DADA_VIDEO2_RANGE(8192, 6144, 4, 3, KS_VIDEOSTREAM_STILL, DADA_CAM_INTERVAL_30FPS, DADA_CAM_INTERVAL_MAX, DADA_CAM_INTERVAL_30FPS, 10, 30, 30);
-static const KS_DATARANGE_VIDEO  RangeStill7680x4320_30V1 = DEFINE_DADA_VIDEO_RANGE(7680, 4320, KS_VIDEOSTREAM_STILL, DADA_CAM_INTERVAL_30FPS, DADA_CAM_INTERVAL_MAX, DADA_CAM_INTERVAL_30FPS, 10, 30, 30);
-static const KS_DATARANGE_VIDEO2 RangeStill7680x4320_30V2 = DEFINE_DADA_VIDEO2_RANGE(7680, 4320, 16, 9, KS_VIDEOSTREAM_STILL, DADA_CAM_INTERVAL_30FPS, DADA_CAM_INTERVAL_MAX, DADA_CAM_INTERVAL_30FPS, 10, 30, 30);
 static const KS_DATARANGE_VIDEO  RangeStill8192x6144_15V1 = DEFINE_DADA_VIDEO_RANGE(8192, 6144, KS_VIDEOSTREAM_STILL, 660000LL, DADA_CAM_INTERVAL_MAX, DADA_CAM_INTERVAL_15FPS, 10, 15, 15);
 static const KS_DATARANGE_VIDEO2 RangeStill8192x6144_15V2 = DEFINE_DADA_VIDEO2_RANGE(8192, 6144, 4, 3, KS_VIDEOSTREAM_STILL, 660000LL, DADA_CAM_INTERVAL_MAX, DADA_CAM_INTERVAL_15FPS, 10, 15, 15);
 static const KS_DATARANGE_VIDEO  RangeStill8160x6144_10V1 = DEFINE_DADA_VIDEO_RANGE(8160, 6144, KS_VIDEOSTREAM_STILL, 950000LL, DADA_CAM_INTERVAL_MAX, DADA_CAM_INTERVAL_10FPS, 10, 10, 10);
@@ -1729,8 +1716,6 @@ static const KS_DATARANGE_VIDEO2 RangeStill8160x6144_10V2 = DEFINE_DADA_VIDEO2_R
 static const KS_DATARANGE_VIDEO  RangeStill6528x4896_15V1 = DEFINE_DADA_VIDEO_RANGE(6528, 4896, KS_VIDEOSTREAM_STILL, DADA_CAM_INTERVAL_15FPS, DADA_CAM_INTERVAL_MAX, DADA_CAM_INTERVAL_15FPS, 10, 15, 15);
 static const KS_DATARANGE_VIDEO2 RangeStill6528x4896_15V2 = DEFINE_DADA_VIDEO2_RANGE(6528, 4896, 4, 3, KS_VIDEOSTREAM_STILL, DADA_CAM_INTERVAL_15FPS, DADA_CAM_INTERVAL_MAX, DADA_CAM_INTERVAL_15FPS, 10, 15, 15);
 
-static const KS_DATARANGE_VIDEO  RangeStill4096x2304_30V1 = DEFINE_DADA_VIDEO_RANGE(4096, 2304, KS_VIDEOSTREAM_STILL, DADA_CAM_INTERVAL_30FPS, DADA_CAM_INTERVAL_MAX, DADA_CAM_INTERVAL_30FPS, 10, 30, 30);
-static const KS_DATARANGE_VIDEO2 RangeStill4096x2304_30V2 = DEFINE_DADA_VIDEO2_RANGE(4096, 2304, 16, 9, KS_VIDEOSTREAM_STILL, DADA_CAM_INTERVAL_30FPS, DADA_CAM_INTERVAL_MAX, DADA_CAM_INTERVAL_30FPS, 10, 30, 30);
 static const KS_DATARANGE_VIDEO  RangeStill4096x3072_30V1 = DEFINE_DADA_VIDEO_RANGE(4096, 3072, KS_VIDEOSTREAM_STILL, DADA_CAM_INTERVAL_30FPS, DADA_CAM_INTERVAL_MAX, DADA_CAM_INTERVAL_30FPS, 10, 30, 30);
 static const KS_DATARANGE_VIDEO2 RangeStill4096x3072_30V2 = DEFINE_DADA_VIDEO2_RANGE(4096, 3072, 4, 3, KS_VIDEOSTREAM_STILL, DADA_CAM_INTERVAL_30FPS, DADA_CAM_INTERVAL_MAX, DADA_CAM_INTERVAL_30FPS, 10, 30, 30);
 static const KS_DATARANGE_VIDEO  RangeStill4080x3072_30V1 = DEFINE_DADA_VIDEO_RANGE(4080, 3072, KS_VIDEOSTREAM_STILL, DADA_CAM_INTERVAL_30FPS, DADA_CAM_INTERVAL_MAX, DADA_CAM_INTERVAL_30FPS, 10, 30, 30);
@@ -1756,12 +1741,12 @@ static const PKSDATARANGE PinCaptureRangesWide[] = {
     (PKSDATARANGE)&RangeCap4k60V1.DataRange,
     (PKSDATARANGE)&RangeCap4k30V2.DataRange,
     (PKSDATARANGE)&RangeCap4k30V1.DataRange,
-    (PKSDATARANGE)&RangeCap4096x2304_60V2.DataRange,
-    (PKSDATARANGE)&RangeCap4096x2304_60V1.DataRange,
-    (PKSDATARANGE)&RangeCap4096x2304_30V2.DataRange,
-    (PKSDATARANGE)&RangeCap4096x2304_30V1.DataRange,
-    (PKSDATARANGE)&RangeCap7680x4320_30V2.DataRange,
-    (PKSDATARANGE)&RangeCap7680x4320_30V1.DataRange,
+    (PKSDATARANGE)&RangeCap4096x2560_60V2.DataRange,
+    (PKSDATARANGE)&RangeCap4096x2560_60V1.DataRange,
+    (PKSDATARANGE)&RangeCap4096x2560_30V2.DataRange,
+    (PKSDATARANGE)&RangeCap4096x2560_30V1.DataRange,
+    (PKSDATARANGE)&RangeCap4096x3072_30V2.DataRange,
+    (PKSDATARANGE)&RangeCap4096x3072_30V1.DataRange,
     (PKSDATARANGE)&RangeCap2560x1920_30V2.DataRange,
     (PKSDATARANGE)&RangeCap2560x1920_30V1.DataRange,
     (PKSDATARANGE)&RangeCap720p30V2.DataRange,
@@ -1870,12 +1855,10 @@ static const PKSDATARANGE PinCaptureRangesFrontDiag[] = {
 
 /* Per-lens Still PinRanges */
 static const PKSDATARANGE PinStillRangesWide[] = {
-    (PKSDATARANGE)&RangeStill8192x6144_30V2.DataRange,
-    (PKSDATARANGE)&RangeStill8192x6144_30V1.DataRange,
-    (PKSDATARANGE)&RangeStill7680x4320_30V2.DataRange,
-    (PKSDATARANGE)&RangeStill7680x4320_30V1.DataRange,
-    (PKSDATARANGE)&RangeStill4096x2304_30V2.DataRange,
-    (PKSDATARANGE)&RangeStill4096x2304_30V1.DataRange,
+    (PKSDATARANGE)&RangeStill8192x6144_15V2.DataRange,
+    (PKSDATARANGE)&RangeStill8192x6144_15V1.DataRange,
+    (PKSDATARANGE)&RangeStill4096x3072_30V2.DataRange,
+    (PKSDATARANGE)&RangeStill4096x3072_30V1.DataRange,
     (PKSDATARANGE)&RangeStill3840x2160_30V2.DataRange,
     (PKSDATARANGE)&RangeStill3840x2160_30V1.DataRange,
     (PKSDATARANGE)&RangeStill2560x1920_30V2.DataRange,
@@ -2271,6 +2254,12 @@ static NTSTATUS OpenPinStream(_Inout_ DADA_AVSTREAM_PIN *pin_ctx, _In_ BOOLEAN f
     req.SlotCount = is_large_or_still ? 1u : 3u;
     req.TimeoutMs = (frame_timeout > 2000u) ? frame_timeout : 2000u;
 
+    if (!pin_ctx->IsStill) {
+        /* Acquire 1 ms kernel timer resolution BEFORE STREAM_OPEN so sensor/VCM/OIS/ICP bring-up
+         * sleeps never quantize to 15.6 ms OS ticks (cuts lens/mode switch latency by ~5x). */
+        AcquirePinHighResTimer(pin_ctx);
+    }
+
     NTSTATUS st = STATUS_UNSUCCESSFUL;
     for (ULONG attempt = 0; attempt < DADA_STREAM_BUSY_RETRIES; ++attempt) {
         RtlZeroMemory(&rep, sizeof(rep));
@@ -2319,6 +2308,7 @@ static NTSTATUS OpenPinStream(_Inout_ DADA_AVSTREAM_PIN *pin_ctx, _In_ BOOLEAN f
 
     if (!NT_SUCCESS(st) || !NT_SUCCESS(rep.NtStatus) || rep.StreamHandle == 0) {
         NTSTATUS fail = !NT_SUCCESS(st) ? st : (NT_SUCCESS(rep.NtStatus) ? STATUS_UNSUCCESSFUL : rep.NtStatus);
+        ReleasePinHighResTimer(pin_ctx);
         ZwClose(pin_ctx->StreamFile);
         pin_ctx->StreamFile = NULL;
         KeReleaseMutex(&pin_ctx->StreamMutex, FALSE);
@@ -2366,7 +2356,9 @@ static NTSTATUS OpenPinStream(_Inout_ DADA_AVSTREAM_PIN *pin_ctx, _In_ BOOLEAN f
         pin_ctx->IoBufBytes = need_io;
     }
 
-    if (fps > 30u && !pin_ctx->IsStill) {
+    if (!pin_ctx->IsStill) {
+        /* Always acquire 1 ms kernel timer resolution for active preview/video streams
+         * (including 30 fps) so 1 ms sensor/OFE/IPE waits never quantize to 15.6 ms! */
         AcquirePinHighResTimer(pin_ctx);
     }
 
@@ -2462,7 +2454,10 @@ static NTSTATUS UpdatePinAllocatorFraming(_Inout_ PKSPIN pin,
     if (!NT_SUCCESS(status)) return status;
 
     PKSALLOCATOR_FRAMING_EX framing = (PKSALLOCATOR_FRAMING_EX)desc_mut->AllocatorFraming;
-    framing->FramingItem[0].Frames = (is_still || width > 4096u) ? 1u : 3u;
+    /* Video/preview pins MUST have >= 2 buffers (even at 8K 7680x4320) so FrameServer /
+     * Windows Camera DXGI SwapChain can hold Frame N on screen while Frame N+1 is captured;
+     * Frames=1 on a live video pin deadlocks Windows Camera immediately after Frame 1. */
+    framing->FramingItem[0].Frames = is_still ? 1u : ((width > 4096u) ? 2u : 3u);
     framing->FramingItem[0].PhysicalRange.MinFrameSize = frame_bytes;
     framing->FramingItem[0].PhysicalRange.MaxFrameSize = frame_bytes;
     framing->FramingItem[0].PhysicalRange.Stepping = 0u;
@@ -2497,6 +2492,12 @@ static VOID PinBagFree(_In_ PVOID item) {
         KeReleaseMutex(&v->StreamMutex, FALSE);
         ExFreePoolWithTag(v, DADA_TAG_PIN);
     }
+}
+
+static DADA_AVSTREAM_PIN *GetPinCtx(_In_opt_ PKSPIN pin) {
+    if (!pin || !pin->Context) return NULL;
+    DADA_AVSTREAM_PIN *v = (DADA_AVSTREAM_PIN *)pin->Context;
+    return (v->Magic == DADA_AVSTREAM_PIN_MAGIC) ? v : NULL;
 }
 
 static NTSTATUS PinCreate(_In_ PKSPIN pin, _In_ PIRP irp) {
@@ -2536,6 +2537,7 @@ static NTSTATUS PinCreate(_In_ PKSPIN pin, _In_ PIRP irp) {
         return status;
     }
 
+    v->Magic = DADA_AVSTREAM_PIN_MAGIC;
     v->IsStill = is_still;
     v->IsL8 = is_l8;
     v->LensId = lens_id;
@@ -2561,7 +2563,7 @@ static NTSTATUS PinCreate(_In_ PKSPIN pin, _In_ PIRP irp) {
 
 static NTSTATUS PinClose(_In_ PKSPIN pin, _In_ PIRP irp) {
     UNREFERENCED_PARAMETER(irp);
-    DADA_AVSTREAM_PIN *v = (DADA_AVSTREAM_PIN *)pin->Context;
+    DADA_AVSTREAM_PIN *v = GetPinCtx(pin);
     if (v) {
         RemovePinFromDeviceList(v);
         ClosePinStream(v, TRUE);
@@ -2572,6 +2574,7 @@ static NTSTATUS PinClose(_In_ PKSPIN pin, _In_ PIRP irp) {
             v->IoBufBytes = 0;
         }
         KeReleaseMutex(&v->StreamMutex, FALSE);
+        v->Magic = 0u;
         pin->Context = NULL;
     }
     return STATUS_SUCCESS;
@@ -2605,12 +2608,17 @@ static NTSTATUS PinSetFormat(_In_ PKSPIN pin,
         return STATUS_NO_MATCH;
     }
 
-    DADA_AVSTREAM_PIN *v = (DADA_AVSTREAM_PIN *)pin->Context;
+    /* ks.sys calls AVStrMiniPinSetDataFormat during CKsPin::Init BEFORE PinCreate, when
+     * pin->Context still holds filter->Context (NOT DADA_AVSTREAM_PIN). Guard with both
+     * old_fmt != NULL and GetPinCtx() magic check so we never lock Filter->Context! */
+    DADA_AVSTREAM_PIN *v = (old_fmt != NULL) ? GetPinCtx(pin) : NULL;
     if (v) {
         KeWaitForSingleObject(&v->StreamMutex, Executive, KernelMode, FALSE, NULL);
-        if (v->StreamHandle != 0) {
+        if (v->StreamHandle != 0 || v->StreamFile != NULL) {
+            /* Dynamic Photo <-> Video format switch: cleanly close prior stream instead of failing! */
             KeReleaseMutex(&v->StreamMutex, FALSE);
-            return STATUS_INVALID_DEVICE_STATE;
+            ClosePinStream(v, FALSE);
+            KeWaitForSingleObject(&v->StreamMutex, Executive, KernelMode, FALSE, NULL);
         }
         ULONG need_io = (ULONG)sizeof(DADA_ISP_STREAM_FRAME_REPLY) + bytes;
         if (v->IoBuf && (need_io > v->IoBufBytes || v->IoBufBytes > (8u * 1024u * 1024u))) {
@@ -2625,13 +2633,13 @@ static NTSTATUS PinSetFormat(_In_ PKSPIN pin,
         v->FrameInterval = interval;
         v->Fps = IntervalToFps(interval);
         KeReleaseMutex(&v->StreamMutex, FALSE);
+        return UpdatePinAllocatorFraming(pin, bytes, is_still, w);
     }
-    return UpdatePinAllocatorFraming(pin, bytes, is_still, w);
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS PinState(_In_ PKSPIN pin, _In_ KSSTATE to, _In_ KSSTATE from) {
-    UNREFERENCED_PARAMETER(from);
-    DADA_AVSTREAM_PIN *v = (DADA_AVSTREAM_PIN *)pin->Context;
+    DADA_AVSTREAM_PIN *v = GetPinCtx(pin);
     if (!v) return STATUS_INVALID_DEVICE_STATE;
 
     if (to == KSSTATE_STOP) {
@@ -2643,10 +2651,13 @@ static NTSTATUS PinState(_In_ PKSPIN pin, _In_ KSSTATE to, _In_ KSSTATE from) {
     }
 
     if (to == KSSTATE_ACQUIRE) {
+        v->PinState = to;
+        if (from > KSSTATE_ACQUIRE) {
+            InterlockedExchange(&v->Closing, 1);
+        }
         if (v->StreamHandle != 0 || v->StreamFile != NULL) {
             ClosePinStream(v, FALSE);
         }
-        v->PinState = to;
         v->ConsecutiveErrors = 0u;
         InterlockedExchange(&v->Closing, 0);
         InterlockedExchange(&v->Preempted, 0);
@@ -2655,6 +2666,12 @@ static NTSTATUS PinState(_In_ PKSPIN pin, _In_ KSSTATE to, _In_ KSSTATE from) {
 
     if (!v->DevCtx || !InterlockedCompareExchange(&v->DevCtx->Online, 1, 1)) {
         return STATUS_DEVICE_NOT_READY;
+    }
+
+    if (to == KSSTATE_PAUSE && from == KSSTATE_RUN) {
+        /* Pausing/stopping an active stream: never trigger a fresh hardware open on the way down */
+        v->PinState = to;
+        return STATUS_SUCCESS;
     }
 
     InterlockedExchange(&v->Closing, 0);
@@ -2691,7 +2708,7 @@ static NTSTATUS PinState(_In_ PKSPIN pin, _In_ KSSTATE to, _In_ KSSTATE from) {
 }
 
 static VOID PinReset(_In_ PKSPIN pin) {
-    DADA_AVSTREAM_PIN *v = (DADA_AVSTREAM_PIN *)pin->Context;
+    DADA_AVSTREAM_PIN *v = GetPinCtx(pin);
     if (v) {
         v->FramesDelivered = 0;
         v->ConsecutiveErrors = 0u;
@@ -2713,10 +2730,14 @@ static NTSTATUS FailStreamPointer(_In_ PKSSTREAM_POINTER p, _In_ NTSTATUS status
 }
 
 static NTSTATUS PinProcess(_In_ PKSPIN pin) {
-    DADA_AVSTREAM_PIN *v = (DADA_AVSTREAM_PIN *)pin->Context;
-    if (!v || !v->DevCtx || !InterlockedCompareExchange(&v->DevCtx->Online, 1, 1) ||
-        InterlockedCompareExchange(&v->Closing, 1, 1)) {
+    DADA_AVSTREAM_PIN *v = GetPinCtx(pin);
+    if (!v || !v->DevCtx || !InterlockedCompareExchange(&v->DevCtx->Online, 1, 1)) {
         return STATUS_DEVICE_NOT_READY;
+    }
+    if (InterlockedCompareExchange(&v->Closing, 1, 1) ||
+        (!v->IsStill && v->PinState != KSSTATE_RUN)) {
+        /* Normal KSSTATE_STOP / PAUSE / ACQUIRE / mode switch: NEVER fail with STATUS_DEVICE_NOT_READY */
+        return STATUS_PENDING;
     }
 
     PKSSTREAM_POINTER p = KsPinGetLeadingEdgeStreamPointer(pin, KSSTREAM_POINTER_STATE_LOCKED);
@@ -2736,9 +2757,11 @@ static NTSTATUS PinProcess(_In_ PKSPIN pin) {
             LARGE_INTEGER wait;
             wait.QuadPart = -100000LL; /* 10 ms yield while still capture completes */
             KeDelayExecutionThread(KernelMode, FALSE, &wait);
-            if (!InterlockedCompareExchange(&v->DevCtx->Online, 1, 1) ||
-                InterlockedCompareExchange(&v->Closing, 1, 1)) {
+            if (!InterlockedCompareExchange(&v->DevCtx->Online, 1, 1)) {
                 return STATUS_DEVICE_NOT_READY;
+            }
+            if (InterlockedCompareExchange(&v->Closing, 1, 1) || v->PinState != KSSTATE_RUN) {
+                return STATUS_PENDING;
             }
             return STATUS_SUCCESS;
         }
@@ -2747,18 +2770,23 @@ static NTSTATUS PinProcess(_In_ PKSPIN pin) {
             LARGE_INTEGER wait;
             wait.QuadPart = -200000LL; /* 20 ms yield while another lens holds stream */
             KeDelayExecutionThread(KernelMode, FALSE, &wait);
-            if (!InterlockedCompareExchange(&v->DevCtx->Online, 1, 1) ||
-                InterlockedCompareExchange(&v->Closing, 1, 1)) {
+            if (!InterlockedCompareExchange(&v->DevCtx->Online, 1, 1)) {
                 return STATUS_DEVICE_NOT_READY;
+            }
+            if (InterlockedCompareExchange(&v->Closing, 1, 1) || v->PinState != KSSTATE_RUN) {
+                return STATUS_PENDING;
             }
             return STATUS_SUCCESS;
         }
         if (v->StreamHandle == 0 || v->StreamFile == NULL) {
             NTSTATUS restore_st = OpenPinStream(v, FALSE);
             if (!NT_SUCCESS(restore_st)) {
-                if (!InterlockedCompareExchange(&v->DevCtx->Online, 1, 1) ||
-                    InterlockedCompareExchange(&v->Closing, 1, 1)) {
+                if (!InterlockedCompareExchange(&v->DevCtx->Online, 1, 1)) {
                     return FailStreamPointer(p, STATUS_DEVICE_NOT_READY);
+                }
+                if (InterlockedCompareExchange(&v->Closing, 1, 1) || v->PinState != KSSTATE_RUN) {
+                    KsStreamPointerUnlock(p, FALSE);
+                    return STATUS_PENDING;
                 }
                 v->ConsecutiveErrors++;
                 if (!IsTransientStreamError(restore_st) || v->ConsecutiveErrors > 3u) {
@@ -2808,9 +2836,12 @@ static NTSTATUS PinProcess(_In_ PKSPIN pin) {
         if (!NT_SUCCESS(open_st)) {
             ForceFlashOff(v->DevCtx);
             InterlockedDecrement(&v->DevCtx->StillBusy);
-            if (!InterlockedCompareExchange(&v->DevCtx->Online, 1, 1) ||
-                InterlockedCompareExchange(&v->Closing, 1, 1)) {
-                open_st = STATUS_DEVICE_NOT_READY;
+            if (!InterlockedCompareExchange(&v->DevCtx->Online, 1, 1)) {
+                return FailStreamPointer(p, STATUS_DEVICE_NOT_READY);
+            }
+            if (InterlockedCompareExchange(&v->Closing, 1, 1)) {
+                KsStreamPointerUnlock(p, FALSE);
+                return STATUS_PENDING;
             }
             return FailStreamPointer(p, open_st);
         }
@@ -2823,73 +2854,79 @@ static NTSTATUS PinProcess(_In_ PKSPIN pin) {
     const ULONG timeout_ms = ComputeStreamTimeoutMs(v->Fps, is_large_or_still);
 
     KeWaitForSingleObject(&v->StreamMutex, Executive, KernelMode, FALSE, NULL);
+    BOOLEAN stream_absent = FALSE;
     if (InterlockedCompareExchange(&v->DevCtx->Online, 1, 1) &&
         !InterlockedCompareExchange(&v->Closing, 1, 1) &&
-        v->StreamFile != NULL && v->StreamHandle != 0 && v->IoBuf != NULL) {
-        BOOLEAN fired_strobe = FALSE;
-        if (v->IsStill && need_flash_strobe && flt != NULL) {
-            NTSTATUS fst = ApplyFlashMode(flt, DADA_ISP_FLASH_OP_FLASH, 600u, 300u);
-            if (NT_SUCCESS(fst)) {
-                fired_strobe = TRUE;
-            }
-        }
-
-        DADA_ISP_STREAM_FRAME_REQ req = { 0 };
-        req.Size = sizeof(req);
-        req.Abi = DADA_ISP_ABI_VERSION;
-        req.StreamHandle = v->StreamHandle;
-        req.TimeoutMs = timeout_ms;
-
-        ULONG_PTR bytes_ret = 0;
-        status = BackendIoctlSync(v->StreamFile, DADA_ISP_STREAM_FRAME_IOCTL,
-                                  &req, sizeof(req), v->IoBuf, v->IoBufBytes, &bytes_ret);
-        if (fired_strobe) {
-            ForceFlashOff(v->DevCtx);
-        }
-        if (status == STATUS_DEVICE_REMOVED || status == STATUS_INVALID_HANDLE ||
-            status == STATUS_FILE_CLOSED || status == STATUS_NO_SUCH_DEVICE) {
-            handle_dead = TRUE;
-        } else if (NT_SUCCESS(status)) {
-            if (bytes_ret < sizeof(DADA_ISP_STREAM_FRAME_REPLY)) {
-                status = STATUS_DATA_ERROR;
-            } else {
-                const DADA_ISP_STREAM_FRAME_REPLY *rep = (const DADA_ISP_STREAM_FRAME_REPLY *)v->IoBuf;
-                if (!NT_SUCCESS(rep->NtStatus)) {
-                    status = rep->NtStatus;
-                    if (status == STATUS_INVALID_HANDLE) handle_dead = TRUE;
-                } else if (rep->FrameOffset < sizeof(*rep) ||
-                           (ULONGLONG)rep->FrameOffset + (ULONGLONG)rep->FrameBytes > (ULONGLONG)bytes_ret ||
-                           rep->FrameBytes == 0) {
-                    status = STATUS_DATA_ERROR;
-                } else {
-                    ULONG src_w = rep->Width ? rep->Width : v->BackendWidth;
-                    ULONG src_h = rep->Height ? rep->Height : v->BackendHeight;
-                    ULONG src_stride = rep->Stride ? rep->Stride : src_w;
-                    if (v->IsL8) {
-                        CopyL8ToStreamBuffer(p->OffsetOut.Data,
-                                             p->OffsetOut.Remaining,
-                                             v->Width,
-                                             v->Height,
-                                             v->IoBuf + rep->FrameOffset,
-                                             rep->FrameBytes,
-                                             src_w,
-                                             src_h,
-                                             src_stride);
-                    } else {
-                        CopyNv12ToStreamBuffer(p->OffsetOut.Data,
-                                               p->OffsetOut.Remaining,
-                                               v->Width,
-                                               v->Height,
-                                               v->IoBuf + rep->FrameOffset,
-                                               rep->FrameBytes,
-                                               src_w,
-                                               src_h,
-                                               src_stride);
-                    }
-                    used_bytes = v->FrameBytes;
-                    status = STATUS_SUCCESS;
+        (v->IsStill || v->PinState == KSSTATE_RUN)) {
+        if (v->StreamFile != NULL && v->StreamHandle != 0 && v->IoBuf != NULL) {
+            BOOLEAN fired_strobe = FALSE;
+            if (v->IsStill && need_flash_strobe && flt != NULL) {
+                NTSTATUS fst = ApplyFlashMode(flt, DADA_ISP_FLASH_OP_FLASH, 600u, 300u);
+                if (NT_SUCCESS(fst)) {
+                    fired_strobe = TRUE;
                 }
             }
+
+            DADA_ISP_STREAM_FRAME_REQ req = { 0 };
+            req.Size = sizeof(req);
+            req.Abi = DADA_ISP_ABI_VERSION;
+            req.StreamHandle = v->StreamHandle;
+            req.TimeoutMs = timeout_ms;
+
+            ULONG_PTR bytes_ret = 0;
+            status = BackendIoctlSync(v->StreamFile, DADA_ISP_STREAM_FRAME_IOCTL,
+                                      &req, sizeof(req), v->IoBuf, v->IoBufBytes, &bytes_ret);
+            if (fired_strobe) {
+                ForceFlashOff(v->DevCtx);
+            }
+            if (status == STATUS_DEVICE_REMOVED || status == STATUS_INVALID_HANDLE ||
+                status == STATUS_FILE_CLOSED || status == STATUS_NO_SUCH_DEVICE) {
+                handle_dead = TRUE;
+            } else if (NT_SUCCESS(status)) {
+                if (bytes_ret < sizeof(DADA_ISP_STREAM_FRAME_REPLY)) {
+                    status = STATUS_DATA_ERROR;
+                } else {
+                    const DADA_ISP_STREAM_FRAME_REPLY *rep = (const DADA_ISP_STREAM_FRAME_REPLY *)v->IoBuf;
+                    if (!NT_SUCCESS(rep->NtStatus)) {
+                        status = rep->NtStatus;
+                        if (status == STATUS_INVALID_HANDLE) handle_dead = TRUE;
+                    } else if (rep->FrameOffset < sizeof(*rep) ||
+                               (ULONGLONG)rep->FrameOffset + (ULONGLONG)rep->FrameBytes > (ULONGLONG)bytes_ret ||
+                               rep->FrameBytes == 0) {
+                        status = STATUS_DATA_ERROR;
+                    } else {
+                        ULONG src_w = rep->Width ? rep->Width : v->BackendWidth;
+                        ULONG src_h = rep->Height ? rep->Height : v->BackendHeight;
+                        ULONG src_stride = rep->Stride ? rep->Stride : src_w;
+                        if (v->IsL8) {
+                            CopyL8ToStreamBuffer(p->OffsetOut.Data,
+                                                 p->OffsetOut.Remaining,
+                                                 v->Width,
+                                                 v->Height,
+                                                 v->IoBuf + rep->FrameOffset,
+                                                 rep->FrameBytes,
+                                                 src_w,
+                                                 src_h,
+                                                 src_stride);
+                        } else {
+                            CopyNv12ToStreamBuffer(p->OffsetOut.Data,
+                                                   p->OffsetOut.Remaining,
+                                                   v->Width,
+                                                   v->Height,
+                                                   v->IoBuf + rep->FrameOffset,
+                                                   rep->FrameBytes,
+                                                   src_w,
+                                                   src_h,
+                                                   src_stride);
+                        }
+                        used_bytes = v->FrameBytes;
+                        status = STATUS_SUCCESS;
+                    }
+                }
+            }
+        } else {
+            /* Stream closed concurrently by PinState(ACQUIRE/STOP) or preemption while waiting for StreamMutex */
+            stream_absent = TRUE;
         }
     }
     KeReleaseMutex(&v->StreamMutex, FALSE);
@@ -2925,13 +2962,28 @@ static NTSTATUS PinProcess(_In_ PKSPIN pin) {
         return STATUS_SUCCESS;
     }
 
-    if (handle_dead) {
+    if (!InterlockedCompareExchange(&v->DevCtx->Online, 1, 1)) {
         ClosePinStream(v, FALSE);
         return FailStreamPointer(p, STATUS_DEVICE_NOT_READY);
     }
-    if (!InterlockedCompareExchange(&v->DevCtx->Online, 1, 1) ||
-        InterlockedCompareExchange(&v->Closing, 1, 1)) {
-        return FailStreamPointer(p, STATUS_DEVICE_NOT_READY);
+    if (InterlockedCompareExchange(&v->Closing, 1, 1) || (!v->IsStill && v->PinState != KSSTATE_RUN)) {
+        /* Pin is pausing/acquiring/stopping (e.g. Photo <-> Video switch or StopRecord):
+         * unlock stream pointer cleanly so ks.sys cancels it on STOP instead of poisoning
+         * FrameServer/MediaCapture with HRESULT 0x80070015 (STATUS_DEVICE_NOT_READY)! */
+        KsStreamPointerUnlock(p, FALSE);
+        return STATUS_PENDING;
+    }
+    if (handle_dead || stream_absent) {
+        ClosePinStream(v, FALSE);
+        if (v->IsStill) {
+            return FailStreamPointer(p, STATUS_DEVICE_NOT_READY);
+        }
+        /* Preview/Video stream was closed/preempted while running: yield & auto-recover cleanly */
+        KsStreamPointerUnlock(p, FALSE);
+        LARGE_INTEGER wait;
+        wait.QuadPart = -100000LL; /* 10 ms */
+        KeDelayExecutionThread(KernelMode, FALSE, &wait);
+        return STATUS_SUCCESS;
     }
     if (v->IsStill) {
         return FailStreamPointer(p, status);
@@ -2971,6 +3023,7 @@ static NTSTATUS FilterCreate(_In_ PKSFILTER filter, _In_ PIRP irp) {
 
     ULONG lens_id = LensIdFromFilter(filter);
     const DADA_CAM_LENS_META *meta = GetLensMeta(lens_id);
+    flt->Magic = DADA_AVSTREAM_FLT_MAGIC;
     flt->LensId = lens_id;
     flt->KsDevice = device;
     flt->DevCtx = (DADA_AVSTREAM_DEVICE *)device->Context;
@@ -3328,7 +3381,7 @@ DECLARE_SIMPLE_FRAMING_EX(
     3,
     0,
     DADA_CAM_MIN_FRAME_BYTES,
-    DADA_NV12_SIZE(7680u, 4320u));
+    DADA_NV12_SIZE(4096u, 3072u));
 
 DECLARE_SIMPLE_FRAMING_EX(
     PinFramingCapTele3x,

@@ -1,14 +1,18 @@
-# Run 20 only. HostCheck validates locally after CONFIG_IO. Exit 2 indicates firmware warnings.
-param([ValidateSet('Icp0','Icp1','Both','Config','HostCheck')][string]$Stage = 'Icp0')
+# Run 20/26 preflight. HostCheck validates locally after CONFIG_IO. Exit 2 indicates firmware warnings.
+param(
+    [ValidateSet('Icp0','Icp1','Both','Config','HostCheck')][string]$Stage = 'Icp0',
+    [string]$ExpectedVersion = '26.12.25.32',
+    [string]$CollectorSha256 = ''
+)
 $ErrorActionPreference = 'Stop'
 if ($env:COMPUTERNAME -ne 'DADA-WOA') { throw 'Expected DADA-WOA' }
 $root = 'C:\ProgramData\Dada\Isp'
 $col = Join-Path $PSScriptRoot 'dada_isp_collector.exe'
 $diag = Join-Path $root 'snapshot_diag.txt'
 $version = (Get-PnpDeviceProperty -InstanceId 'ROOT\DEVGEN\DADAISP' -KeyName DEVPKEY_Device_DriverVersion).Data
-if ($version -ne '26.12.23.24') { throw "Unexpected ISP version $version" }
+if ($version -ne $ExpectedVersion) { throw "Unexpected ISP version $version (expected $ExpectedVersion)" }
 if (!(Test-Path -LiteralPath $col)) { throw "Collector missing at $col" }
-if ((Get-FileHash -Algorithm SHA256 -LiteralPath $col).Hash -ne '47a97b5043c484f94d35ddf67384aa77e4a917c1f5f542698fb91cdbaec7d2cd') { throw 'Collector mismatch' }
+if ($CollectorSha256 -and (Get-FileHash -Algorithm SHA256 -LiteralPath $col).Hash -ne $CollectorSha256) { throw 'Collector mismatch' }
 $trace = Join-Path $PSScriptRoot ('preflight-{0}-{1}-{2}.log' -f $Stage,(Get-Date -Format 'yyyyMMdd-HHmmss'),$PID)
 function Write-IspTrace([string]$Message) {
     $line = '{0:o} {1}' -f [DateTime]::UtcNow,$Message

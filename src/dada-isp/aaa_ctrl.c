@@ -33,9 +33,9 @@
 #define AAA_SAT_GUARD_PCT_Q8          (85u << 8)
 #define AAA_AF_EARLY_DROP_NUM         85u
 #define AAA_AF_EARLY_DROP_DEN         100u
-#define AAA_AF_SCENE_DROP_NUM         78u
+#define AAA_AF_SCENE_DROP_NUM         58u
 #define AAA_AF_SCENE_DROP_DEN         100u
-#define AAA_AF_SCENE_RISE_NUM         145u
+#define AAA_AF_SCENE_RISE_NUM         170u
 #define AAA_AF_SCENE_RISE_DEN         100u
 
 static uint32_t ClampU32(uint32_t v, uint32_t lo, uint32_t hi) {
@@ -69,33 +69,36 @@ static uint32_t AbsDiffU32(uint32_t a, uint32_t b) {
  */
 static uint32_t ComputeMaxExpLinesForFps(uint32_t lens_id, uint32_t fps) {
     const uint32_t eff_fps = (fps == 0u) ? 30u : fps;
-    uint32_t cap_still = 3232u;
-    uint32_t cap_30 = 2758u;
-    uint32_t cap_60 = 1370u;
+    uint32_t cap_still = 3212u;
+    uint32_t cap_30 = 2736u;
+    uint32_t cap_60 = 1350u;
 
     switch (lens_id) {
     case DADA_LENS_WIDE:
-        cap_still = 3232u;
-        cap_30 = 2758u;
-        cap_60 = 1370u;
+        /* OVX9100 hardware cliff proven live at 2758 (VTS=2774); keep >=36 lines margin */
+        cap_still = 3212u;
+        cap_30 = 2736u;
+        cap_60 = 1350u;
         break;
     case DADA_LENS_TELE3X:
-        cap_still = 6330u;
-        cap_30 = 3028u;
-        cap_60 = 2642u;
+        cap_still = 6310u;
+        cap_30 = 3008u;
+        cap_60 = 2624u;
         break;
     case DADA_LENS_ULTRA:
-        cap_still = 6384u;
-        cap_30 = 2144u;
-        cap_60 = 2258u;
+        /* S5KJN1 deployed s5kjn1_ultra.bin is M1 4080x3072@30fps (VTS=4092), M4 60fps (VTS=2274), M0 50MP (VTS=6400) */
+        cap_still = 6360u;
+        cap_30 = 4056u;
+        cap_60 = 2240u;
         break;
     case DADA_LENS_FRONT:
-        cap_still = 5316u;
-        cap_30 = 2646u;
-        cap_60 = 2646u;
+        /* OV32B40 stock mode VTS=2640; keep >=32 lines margin */
+        cap_still = 5296u;
+        cap_30 = 2608u;
+        cap_60 = 2608u;
         break;
     default:
-        return 2758u;
+        return 2736u;
     }
 
     if (eff_fps <= 15u) {
@@ -145,72 +148,115 @@ int Dada3aGetDefaultLensCaps(uint32_t lens_id, DADA_3A_LENS_CAPS *out_caps) {
     AAA_MEMSET(out_caps, 0, sizeof(*out_caps));
 
     out_caps->lens_id = lens_id;
-    out_caps->ae_target_luma = 118u;
+    out_caps->ae_target_luma = 98u;
     out_caps->ae_deadband = 8u;
     out_caps->ae_damp_q8 = 96u;    /* 0.375 */
     out_caps->awb_damp_q8 = 64u;   /* 0.250 */
-    out_caps->awb_sat_thresh = 240u;
+    out_caps->awb_sat_thresh = 196u;
 
     switch (lens_id) {
     case DADA_LENS_WIDE:
-        /* OVX9100 + AK7316 (12-bit VCM 0..4095), 30fps default FLL=2774 */
+        /* OVX9100 + AK7316 bidirectional Hall VCM (silent infinity ~1152, neutral 2016, macro ~3392) */
         out_caps->has_af = 1u;
         out_caps->vcm_dac_min = 0u;
         out_caps->vcm_dac_max = 4095u;
-        out_caps->vcm_dac_inf = 512u;
-        out_caps->vcm_dac_macro = 3328u;
-        out_caps->vcm_dac_step_coarse = 192u;
-        out_caps->vcm_dac_step_fine = 32u;
+        out_caps->vcm_dac_inf = 1152u;
+        out_caps->vcm_dac_macro = 3392u;
+        out_caps->vcm_dac_step_coarse = 320u;
+        out_caps->vcm_dac_step_fine = 64u;
         out_caps->exp_lines_min = 4u;
-        out_caps->exp_lines_max = 2758u;
-        out_caps->exp_lines_default = 600u;
+        out_caps->exp_lines_max = 2736u;
+        out_caps->exp_lines_default = 1600u;
         out_caps->gain_q8_min = 256u;
-        out_caps->gain_q8_max = 4096u;
-        out_caps->gain_q8_default = 256u;
+        out_caps->gain_q8_max = 6144u;
+        out_caps->gain_q8_default = 512u;
         return 0;
 
     case DADA_LENS_TELE3X:
-        /* S5KJN5 + GT9764V (10-bit VCM 0..1023), 30fps default FLL=3044 */
+        /* S5KJN5 + GT9764V (bi-directional 10-bit VCM 0..1023, neutral 512): stay clear of endstops [160..864] */
         out_caps->has_af = 1u;
         out_caps->vcm_dac_min = 0u;
         out_caps->vcm_dac_max = 1023u;
-        out_caps->vcm_dac_inf = 128u;
-        out_caps->vcm_dac_macro = 896u;
-        out_caps->vcm_dac_step_coarse = 64u;
-        out_caps->vcm_dac_step_fine = 12u;
+        out_caps->vcm_dac_inf = 160u;
+        out_caps->vcm_dac_macro = 864u;
+        out_caps->vcm_dac_step_coarse = 88u;
+        out_caps->vcm_dac_step_fine = 22u;
         out_caps->exp_lines_min = 4u;
-        out_caps->exp_lines_max = 3028u;
-        out_caps->exp_lines_default = 600u;
+        out_caps->exp_lines_max = 3008u;
+        out_caps->exp_lines_default = 1600u;
         out_caps->gain_q8_min = 256u;
-        out_caps->gain_q8_max = 4096u;
-        out_caps->gain_q8_default = 256u;
+        out_caps->gain_q8_max = 6144u;
+        out_caps->gain_q8_default = 512u;
         return 0;
 
     case DADA_LENS_ULTRA:
-        /* S5KJN1 fixed focus, 30fps default FLL=2160 */
+        /* S5KJN1 fixed focus, 4080x3072@30fps VTS=4092 (full 33ms exposure + 32x max gain for f/2.2 lens) */
         out_caps->has_af = 0u;
         out_caps->exp_lines_min = 4u;
-        out_caps->exp_lines_max = 2144u;
-        out_caps->exp_lines_default = 600u;
+        out_caps->exp_lines_max = 4056u;
+        out_caps->exp_lines_default = 2400u;
         out_caps->gain_q8_min = 256u;
-        out_caps->gain_q8_max = 4096u;
-        out_caps->gain_q8_default = 256u;
+        out_caps->gain_q8_max = 8192u;
+        out_caps->gain_q8_default = 768u;
         return 0;
 
     case DADA_LENS_FRONT:
-        /* OV32B40 fixed focus, 30fps default FLL=2662 */
+        /* OV32B40 fixed focus, 30fps default VTS=2640 */
         out_caps->has_af = 0u;
         out_caps->exp_lines_min = 4u;
-        out_caps->exp_lines_max = 2646u;
-        out_caps->exp_lines_default = 500u;
+        out_caps->exp_lines_max = 2608u;
+        out_caps->exp_lines_default = 1600u;
         out_caps->gain_q8_min = 256u;
-        out_caps->gain_q8_max = 4096u;
-        out_caps->gain_q8_default = 256u;
+        out_caps->gain_q8_max = 6144u;
+        out_caps->gain_q8_default = 512u;
         return 0;
 
     default:
         return -2;
     }
+}
+
+int Dada3aGetDefaultD65Gains(uint32_t lens_id,
+                             uint32_t *out_gain_r_q8,
+                             uint32_t *out_gain_g_q8,
+                             uint32_t *out_gain_b_q8) {
+    /*
+     * Per-lens calibrated D65 starting WB gains in Q8 (256 = 1.0x) for 12-bit linear OFE
+     * with black-pedestal out_offset compensation.
+     */
+    uint32_t gr = DADA_3A_Q8_ONE;
+    uint32_t gg = DADA_3A_Q8_ONE;
+    uint32_t gb = DADA_3A_Q8_ONE;
+
+    switch (lens_id) {
+    case DADA_LENS_WIDE:
+        /* Main OVX9100 (RGGB) */
+        gr = 408u; /* ~1.59x */
+        gb = 420u; /* ~1.64x */
+        break;
+    case DADA_LENS_TELE3X:
+        /* Tele 3x S5KJN5 (GRBG) */
+        gr = 416u; /* ~1.63x */
+        gb = 400u; /* ~1.56x */
+        break;
+    case DADA_LENS_ULTRA:
+        /* Ultrawide S5KJN1 (GRBG) */
+        gr = 416u; /* ~1.63x */
+        gb = 396u; /* ~1.55x */
+        break;
+    case DADA_LENS_FRONT:
+        /* Front OV32B40 (BGGR, calibrated against live r43 12-bit OFE telemetry) */
+        gr = 396u; /* ~1.55x */
+        gb = 416u; /* ~1.63x */
+        break;
+    default:
+        return -2;
+    }
+
+    if (out_gain_r_q8) *out_gain_r_q8 = gr;
+    if (out_gain_g_q8) *out_gain_g_q8 = gg;
+    if (out_gain_b_q8) *out_gain_b_q8 = gb;
+    return 0;
 }
 
 uint32_t Dada3aEstimateColorTempK(uint32_t gain_r_q8, uint32_t gain_b_q8) {
@@ -394,6 +440,41 @@ int Dada3aSetClosedLoopAwb(DADA_3A_CONTEXT *ctx, uint32_t enable) {
     return 0;
 }
 
+int Dada3aSeedState(DADA_3A_CONTEXT *ctx,
+                    uint32_t exp_lines, uint32_t gain_q8,
+                    uint32_t gain_r_q8, uint32_t gain_g_q8, uint32_t gain_b_q8,
+                    uint32_t vcm_dac) {
+    if (!ctx || !ctx->initialized) return -1;
+
+    if (exp_lines != 0u) {
+        ctx->out.exp_lines = ClampU32(exp_lines, ctx->caps.exp_lines_min, ctx->caps.exp_lines_max);
+    }
+    if (gain_q8 != 0u) {
+        ctx->out.gain_q8 = ClampU32(gain_q8, ctx->caps.gain_q8_min, ctx->caps.gain_q8_max);
+    }
+    ctx->ae_ev_q8 = (uint64_t)ctx->out.exp_lines * (uint64_t)ctx->out.gain_q8;
+
+    if (gain_r_q8 != 0u) {
+        ctx->out.gain_r_q8 = ClampU32(gain_r_q8, AAA_AWB_GAIN_MIN_Q8, AAA_AWB_GAIN_MAX_Q8);
+    }
+    if (gain_g_q8 != 0u) {
+        ctx->out.gain_g_q8 = ClampU32(gain_g_q8, AAA_AWB_GAIN_MIN_Q8, AAA_AWB_GAIN_MAX_Q8);
+    }
+    if (gain_b_q8 != 0u) {
+        ctx->out.gain_b_q8 = ClampU32(gain_b_q8, AAA_AWB_GAIN_MIN_Q8, AAA_AWB_GAIN_MAX_Q8);
+    }
+    ctx->out.color_temp_k = Dada3aEstimateColorTempK(ctx->out.gain_r_q8, ctx->out.gain_b_q8);
+    BuildCalibratedCcm(ctx->out.gain_r_q8, ctx->out.gain_b_q8, ctx->out.ccm_q10);
+
+    if (ctx->caps.has_af && vcm_dac != 0u) {
+        const uint32_t clamped_dac = ClampU32(vcm_dac, ctx->caps.vcm_dac_min, ctx->caps.vcm_dac_max);
+        ctx->out.vcm_dac = clamped_dac;
+        ctx->af_best_dac = clamped_dac;
+        ctx->out.af_best_dac = clamped_dac;
+    }
+    return 0;
+}
+
 int Dada3aTriggerAf(DADA_3A_CONTEXT *ctx) {
     if (!ctx || !ctx->initialized) return -1;
     if (!ctx->caps.has_af) {
@@ -415,6 +496,7 @@ int Dada3aTriggerAf(DADA_3A_CONTEXT *ctx) {
     ctx->af_lock_luma_q8 = 0u;
     ctx->af_drop_count = 0u;
     ctx->af_scene_change_count = 0u;
+    ctx->af_settle_skip = 1u;
     ctx->out.vcm_dac = ctx->caps.vcm_dac_inf;
     ctx->out.vcm_changed = 1u;
     return 0;
@@ -470,7 +552,7 @@ int Dada3aAnalyzeNv12(const uint8_t *y_plane, uint32_t y_stride,
     /* Subsample large frames (>= 512px) so 4K60/50MP 3A analysis runs well under 1ms,
      * while keeping <= 256px buffers pixel-exact for host unit tests. */
     uint32_t step = 1u;
-    if (width > 3840u || height > 2560u) step = 8u;
+    if (width >= 3840u || height >= 2160u) step = 8u;
     else if (width > 1280u || height > 960u) step = 4u;
     else if (width > 256u || height > 256u) step = 2u;
 
@@ -522,13 +604,20 @@ int Dada3aAnalyzeNv12(const uint8_t *y_plane, uint32_t y_stride,
                 const int32_t gy =
                     -(int32_t)r_prev[x - 1u] - 2 * (int32_t)r_prev[x] - (int32_t)r_prev[x + 1u]
                     + (int32_t)r_next[x - 1u] + 2 * (int32_t)r_next[x] + (int32_t)r_next[x + 1u];
-                grad_energy += (uint64_t)((int64_t)gx * (int64_t)gx + (int64_t)gy * (int64_t)gy);
+                /* On real camera frames (step >= 2, >256px), suppress low-amplitude ISO grain
+                 * (|gx|+|gy| <= 12 = ~1.5 DN/px) so out-of-focus noise floor drops sharply while
+                 * preserving dim/low-contrast optical edges for both Wide & Tele AF. */
+                const int32_t agx = (gx >= 0) ? gx : -gx;
+                const int32_t agy = (gy >= 0) ? gy : -gy;
+                if (step < 2u || (agx + agy) > 12) {
+                    grad_energy += (uint64_t)((int64_t)gx * (int64_t)gx + (int64_t)gy * (int64_t)gy);
+                }
                 grad_cnt++;
             }
 
             if (py >= sat_lim) {
                 sat_cnt++;
-            } else if (py >= 8u) {
+            } else if (py >= 28u) {
                 if (uv_row) {
                     const uint32_t uv_idx = x & ~1u;
                     const int32_t d = (int32_t)uv_row[uv_idx] - 128;
@@ -590,17 +679,28 @@ static void StepAe(DADA_3A_CONTEXT *ctx, const DADA_3A_STATS *stats) {
         return;
     }
 
-    /* Center-weighted luma blend (70% ROI + 30% mean), shifting to 50/50 under strong highlights */
+    /* Center-weighted luma blend (70% ROI + 30% mean), shifting to 50/50 under highlights,
+     * plus strong screen/highlight protection whenever pixels exceed awb_sat_thresh (208). */
     const uint32_t roi_y_q8 = stats->roi_luma_q8 ? stats->roi_luma_q8 : stats->mean_luma_q8;
-    const uint32_t roi_wt = (stats->saturated_pct_q8 > (25u << 8)) ? 50u : 70u;
+    const uint32_t roi_wt = (stats->saturated_pct_q8 > (6u << 8)) ? 50u : 70u;
     const uint32_t meas_q8 = (uint32_t)(((uint64_t)roi_y_q8 * roi_wt +
                                          (uint64_t)stats->mean_luma_q8 * (100u - roi_wt)) / 100ULL);
-    const uint32_t target_q8 = ctx->caps.ae_target_luma << 8;
+    uint32_t target_q8 = ctx->caps.ae_target_luma << 8;
+    if (stats->saturated_pct_q8 > (1u << 8)) {
+        uint32_t pullback_q8 = (stats->saturated_pct_q8 - (1u << 8)) * 4u;
+        if (pullback_q8 > (64u << 8)) pullback_q8 = (64u << 8);
+        if (target_q8 > pullback_q8 + (36u << 8)) {
+            target_q8 -= pullback_q8;
+        } else if (target_q8 > (36u << 8)) {
+            target_q8 = (36u << 8);
+        }
+    }
     const uint32_t deadband_q8 = ctx->caps.ae_deadband << 8;
     const uint32_t exit_deadband_q8 = deadband_q8 + (deadband_q8 >> 1);
     const uint32_t err_q8 = AbsDiffU32(meas_q8, target_q8);
+    const uint32_t hard_clip_active = (stats->saturated_pct_q8 >= (10u << 8)) ? 1u : 0u;
 
-    if (err_q8 <= deadband_q8) {
+    if (!hard_clip_active && err_q8 <= deadband_q8) {
         ctx->ae_stable_frames++;
         ctx->ae_out_of_band_frames = 0u;
         ctx->ae_prev_err_sign = 0;
@@ -609,7 +709,7 @@ static void StepAe(DADA_3A_CONTEXT *ctx, const DADA_3A_STATS *stats) {
     }
 
     /* Schmitt-trigger hysteresis: hold converged if error stays inside 1.5x deadband briefly */
-    if (ctx->out.ae_converged && err_q8 <= exit_deadband_q8 && ctx->ae_out_of_band_frames < 2u) {
+    if (!hard_clip_active && ctx->out.ae_converged && err_q8 <= exit_deadband_q8 && ctx->ae_out_of_band_frames < 2u) {
         ctx->ae_out_of_band_frames++;
         return;
     }
@@ -618,7 +718,7 @@ static void StepAe(DADA_3A_CONTEXT *ctx, const DADA_3A_STATS *stats) {
     ctx->ae_out_of_band_frames = 0u;
     ctx->out.ae_converged = 0u;
 
-    const int32_t err_sign = (meas_q8 < target_q8) ? 1 : -1;
+    const int32_t err_sign = (!hard_clip_active && meas_q8 < target_q8) ? 1 : -1;
     uint32_t eff_damp_q8 = ctx->caps.ae_damp_q8;
     if (ctx->ae_prev_err_sign != 0 && ctx->ae_prev_err_sign != err_sign && err_q8 <= (deadband_q8 * 2u)) {
         /* Anti-hunting: halve step damping when crossing target near deadband */
@@ -627,8 +727,15 @@ static void StepAe(DADA_3A_CONTEXT *ctx, const DADA_3A_STATS *stats) {
     ctx->ae_prev_err_sign = err_sign;
 
     const uint32_t safe_meas_q8 = (meas_q8 >= DADA_3A_Q8_ONE) ? meas_q8 : DADA_3A_Q8_ONE;
-    const uint32_t raw_ratio_q8 = ClampU32((uint32_t)(((uint64_t)target_q8 << 8) / safe_meas_q8),
-                                           AAA_AE_RATIO_MIN_Q8, AAA_AE_RATIO_MAX_Q8);
+    uint32_t raw_ratio_q8 = ClampU32((uint32_t)(((uint64_t)target_q8 << 8) / safe_meas_q8),
+                                     AAA_AE_RATIO_MIN_Q8, AAA_AE_RATIO_MAX_Q8);
+    if (hard_clip_active && raw_ratio_q8 > 212u) {
+        /* Bright screen/window (>=10% pixels >=208) in dark room: actively dial EV down */
+        raw_ratio_q8 = 212u;
+    } else if (stats->saturated_pct_q8 >= (5u << 8) && raw_ratio_q8 > DADA_3A_Q8_ONE) {
+        /* >=5% highlights already near ceiling: never raise exposure further */
+        raw_ratio_q8 = DADA_3A_Q8_ONE;
+    }
     const int64_t delta_q8 = (int64_t)raw_ratio_q8 - (int64_t)DADA_3A_Q8_ONE;
     const int64_t damped_delta = (delta_q8 * (int64_t)eff_damp_q8) / 256;
     const uint32_t eff_ratio_q8 = ClampU32((uint32_t)((int64_t)DADA_3A_Q8_ONE + damped_delta),
@@ -740,7 +847,11 @@ static void StepAwb(DADA_3A_CONTEXT *ctx, const DADA_3A_STATS *stats) {
 
     const uint32_t clamped_r = (uint32_t)ClampU64(tgt_r, AAA_AWB_GAIN_MIN_Q8, AAA_AWB_GAIN_MAX_Q8);
     const uint32_t clamped_b = (uint32_t)ClampU64(tgt_b, AAA_AWB_GAIN_MIN_Q8, AAA_AWB_GAIN_MAX_Q8);
-    const uint32_t damp = ctx->caps.awb_damp_q8;
+    uint32_t damp = ctx->caps.awb_damp_q8;
+    if (ctx->awb_closed_loop && ctx->out.frame_count < 3u && damp < 144u) {
+        /* Fast initial lock during first 3 closed-loop frames so brief preview/still bursts settle rapidly */
+        damp = 144u;
+    }
     const uint32_t inv_damp = DADA_3A_Q8_ONE - damp;
 
     const uint32_t next_r = (uint32_t)(((uint64_t)prev_r * inv_damp + (uint64_t)clamped_r * damp + 128ULL) >> 8);
@@ -779,6 +890,7 @@ static void EnterFineScan(DADA_3A_CONTEXT *ctx) {
     ctx->af_fine_end = fine_end;
     ctx->af_best_sharpness = 0ULL;
     ctx->af_drop_count = 0u;
+    ctx->af_settle_skip = 1u;
     ctx->out.vcm_dac = fine_start;
     ctx->out.af_converged = 0u;
 }
@@ -814,7 +926,26 @@ static void StepAf(DADA_3A_CONTEXT *ctx, const DADA_3A_STATS *stats) {
         return;
     }
 
-    const uint64_t sharp = stats->center_sharpness;
+    /* Normalize sharpness by mean luma so AE exposure ramps do not bias AF toward brighter frames */
+    const uint32_t luma_norm_den = (stats->mean_luma_q8 > (32u << 8)) ? stats->mean_luma_q8 : (32u << 8);
+    const uint64_t sharp = (stats->center_sharpness <= ((~0ULL) >> 8))
+                               ? ((stats->center_sharpness << 8) / (uint64_t)luma_norm_den)
+                               : (stats->center_sharpness / (uint64_t)(luma_norm_den >> 8));
+
+    /* Wait settle frame(s) after every VCM move during COARSE/FINE scan AND immediately after
+     * jumping back to af_best_dac on FINE_SCAN -> LOCKED so sharpness is always measured AFTER
+     * the lens mechanically settles & exposes at ctx->out.vcm_dac. */
+    if ((ctx->out.af_state == DADA_AF_STATE_COARSE_SCAN ||
+         ctx->out.af_state == DADA_AF_STATE_FINE_SCAN ||
+         ctx->out.af_state == DADA_AF_STATE_LOCKED) &&
+        ctx->af_settle_skip > 0u) {
+        ctx->af_settle_skip--;
+        ctx->out.vcm_changed = 0u;
+        if (ctx->out.af_state == DADA_AF_STATE_LOCKED) {
+            ctx->out.af_converged = 1u;
+        }
+        return;
+    }
 
     switch (ctx->out.af_state) {
     case DADA_AF_STATE_IDLE:
@@ -824,6 +955,7 @@ static void StepAf(DADA_3A_CONTEXT *ctx, const DADA_3A_STATS *stats) {
         ctx->af_best_dac = ctx->caps.vcm_dac_inf;
         ctx->af_best_sharpness = 0ULL;
         ctx->af_drop_count = 0u;
+        ctx->af_settle_skip = 1u;
         ctx->out.vcm_dac = ctx->caps.vcm_dac_inf;
         ctx->out.af_converged = 0u;
         break;
@@ -834,8 +966,12 @@ static void StepAf(DADA_3A_CONTEXT *ctx, const DADA_3A_STATS *stats) {
             ctx->af_best_dac = ctx->out.vcm_dac;
             ctx->af_drop_count = 0u;
         } else if (ctx->af_best_sharpness > 0ULL &&
-                   sharp < ScaledThreshold(ctx->af_best_sharpness, AAA_AF_EARLY_DROP_NUM, AAA_AF_EARLY_DROP_DEN)) {
+                   sharp < ScaledThreshold(ctx->af_best_sharpness, 80u, 100u)) {
+            /* Require 2 consecutive coarse steps below 80% of best so a single noisy/AE-dip frame
+             * can never abort the sweep before reaching the true optical peak. */
             ctx->af_drop_count++;
+        } else {
+            ctx->af_drop_count = 0u;
         }
 
         if (ctx->af_drop_count >= 2u || ctx->out.vcm_dac >= ctx->caps.vcm_dac_macro) {
@@ -845,6 +981,7 @@ static void StepAf(DADA_3A_CONTEXT *ctx, const DADA_3A_STATS *stats) {
             if (next64 > (uint64_t)ctx->caps.vcm_dac_macro) next64 = (uint64_t)ctx->caps.vcm_dac_macro;
             ctx->af_scan_dac = (uint32_t)next64;
             ctx->out.vcm_dac = (uint32_t)next64;
+            ctx->af_settle_skip = 1u;
         }
         break;
 
@@ -852,15 +989,28 @@ static void StepAf(DADA_3A_CONTEXT *ctx, const DADA_3A_STATS *stats) {
         if (sharp > ctx->af_best_sharpness || (sharp > 0ULL && sharp == ctx->af_best_sharpness)) {
             ctx->af_best_sharpness = sharp;
             ctx->af_best_dac = ctx->out.vcm_dac;
+            ctx->af_drop_count = 0u;
+        } else if (ctx->af_best_sharpness > 0ULL &&
+                   sharp < ScaledThreshold(ctx->af_best_sharpness, 85u, 100u)) {
+            /* Require 2 consecutive drops past the fine peak before locking so 1 frame of jitter
+             * never locks blurry on the edge of the fine bracket. */
+            ctx->af_drop_count++;
+        } else {
+            ctx->af_drop_count = 0u;
         }
 
-        if (ctx->out.vcm_dac >= ctx->af_fine_end) {
+        if (ctx->af_drop_count >= 2u || ctx->out.vcm_dac >= ctx->af_fine_end) {
             ctx->out.vcm_dac = ctx->af_best_dac;
             ctx->out.af_best_dac = ctx->af_best_dac;
             ctx->out.af_best_sharpness = ctx->af_best_sharpness;
-            ctx->af_lock_sharpness = ctx->af_best_sharpness;
+            /* Re-baseline lock sharpness on the first settled LOCKED frame so scan-time AE/noise
+             * differences never cause an immediate false re-trigger 3 frames after locking! */
+            ctx->af_lock_sharpness = 0ULL;
             ctx->af_lock_luma_q8 = stats->mean_luma_q8;
             ctx->af_scene_change_count = 0u;
+            /* Allow 2 settle frames for VCM to return from af_fine_end -> af_best_dac before
+             * LOCKED monitors for scene changes (eliminates focus-then-blurry re-trigger!). */
+            ctx->af_settle_skip = 2u;
             ctx->out.af_state = DADA_AF_STATE_LOCKED;
             ctx->out.af_converged = 1u;
         } else {
@@ -868,13 +1018,20 @@ static void StepAf(DADA_3A_CONTEXT *ctx, const DADA_3A_STATS *stats) {
             if (next64 > (uint64_t)ctx->af_fine_end) next64 = (uint64_t)ctx->af_fine_end;
             ctx->af_scan_dac = (uint32_t)next64;
             ctx->out.vcm_dac = (uint32_t)next64;
+            ctx->af_settle_skip = 1u;
         }
         break;
 
     case DADA_AF_STATE_LOCKED: {
         ctx->out.af_converged = 1u;
+        if (ctx->af_lock_sharpness == 0ULL) {
+            ctx->af_lock_sharpness = (sharp > 0ULL) ? sharp : 1ULL;
+            ctx->af_lock_luma_q8 = stats->mean_luma_q8;
+            ctx->af_scene_change_count = 0u;
+            break;
+        }
         uint32_t sharp_changed = 0u;
-        if (ctx->af_lock_sharpness > 0ULL) {
+        {
             const uint64_t low_th = ScaledThreshold(ctx->af_lock_sharpness, AAA_AF_SCENE_DROP_NUM, AAA_AF_SCENE_DROP_DEN);
             const uint64_t high_th = ScaledThreshold(ctx->af_lock_sharpness, AAA_AF_SCENE_RISE_NUM, AAA_AF_SCENE_RISE_DEN);
             if (sharp < low_th || sharp > high_th) {
@@ -882,15 +1039,20 @@ static void StepAf(DADA_3A_CONTEXT *ctx, const DADA_3A_STATS *stats) {
             }
         }
         const uint32_t luma_delta = AbsDiffU32(stats->mean_luma_q8, ctx->af_lock_luma_q8);
-        const uint32_t luma_thresh = (ctx->af_lock_luma_q8 >> 2) > (24u << 8)
-                                         ? (ctx->af_lock_luma_q8 >> 2)
-                                         : (24u << 8);
+        const uint32_t luma_pct_th = (uint32_t)(((uint64_t)ctx->af_lock_luma_q8 * 38ULL) / 100ULL);
+        const uint32_t luma_thresh = (luma_pct_th > (40u << 8)) ? luma_pct_th : (40u << 8);
         const uint32_t luma_changed = (ctx->af_lock_luma_q8 > 0u && luma_delta > luma_thresh) ? 1u : 0u;
 
         if (sharp_changed || luma_changed) {
-            ctx->af_scene_change_count++;
-            if (ctx->af_scene_change_count >= 3u) {
-                (void)Dada3aTriggerAf(ctx);
+            /* Do not hunt continuously in pitch-dark featureless scenes (Y < 24 and tiny sharpness) */
+            if (stats->mean_luma_q8 < (24u << 8) && stats->center_sharpness < 400ULL && !luma_changed) {
+                ctx->af_scene_change_count = 0u;
+            } else {
+                const uint32_t need_frames = (ctx->lens_id == DADA_LENS_TELE3X) ? 18u : 6u;
+                ctx->af_scene_change_count++;
+                if (ctx->af_scene_change_count >= need_frames) {
+                    (void)Dada3aTriggerAf(ctx);
+                }
             }
         } else {
             ctx->af_scene_change_count = 0u;
@@ -912,20 +1074,37 @@ static void StepAf(DADA_3A_CONTEXT *ctx, const DADA_3A_STATS *stats) {
     ctx->out.vcm_changed = (ctx->out.vcm_dac != prev_dac) ? 1u : 0u;
 }
 
-int Dada3aStep(DADA_3A_CONTEXT *ctx, const DADA_3A_STATS *stats, DADA_3A_OUTPUT *out) {
+int Dada3aStepEx(DADA_3A_CONTEXT *ctx, const DADA_3A_STATS *stats,
+                 uint32_t step_flags, DADA_3A_OUTPUT *out) {
     if (!ctx || !ctx->initialized || !stats) return -1;
 
-    StepAe(ctx, stats);
-    StepAwb(ctx, stats);
-    StepAf(ctx, stats);
+    if ((step_flags & DADA_3A_STEP_HOLDOFF_AE_AWB) == 0u) {
+        StepAe(ctx, stats);
+        StepAwb(ctx, stats);
+    } else {
+        ctx->out.exposure_changed = 0u;
+        ctx->out.wb_changed = 0u;
+    }
+
+    if ((step_flags & DADA_3A_STEP_HOLDOFF_AF) == 0u) {
+        StepAf(ctx, stats);
+    } else {
+        ctx->out.vcm_changed = 0u;
+    }
 
     ctx->out.mean_luma_q8 = stats->mean_luma_q8;
     ctx->out.sharpness = stats->center_sharpness;
-    ctx->out.frame_count++;
+    if ((step_flags & DADA_3A_STEP_HOLDOFF_AE_AWB) == 0u) {
+        ctx->out.frame_count++;
+    }
     if (out) {
         *out = ctx->out;
     }
     return 0;
+}
+
+int Dada3aStep(DADA_3A_CONTEXT *ctx, const DADA_3A_STATS *stats, DADA_3A_OUTPUT *out) {
+    return Dada3aStepEx(ctx, stats, 0u, out);
 }
 
 void Dada3aGetLastTelemetry(const DADA_3A_CONTEXT *ctx,
@@ -942,7 +1121,17 @@ int Dada3aBuildHwIqParams(const DADA_3A_CONTEXT *ctx, DADA_3A_HW_IQ_PARAMS *out_
     out_iq->gain_r_q8 = ctx->out.gain_r_q8 ? ctx->out.gain_r_q8 : DADA_3A_Q8_ONE;
     out_iq->gain_g_q8 = ctx->out.gain_g_q8 ? ctx->out.gain_g_q8 : DADA_3A_Q8_ONE;
     out_iq->gain_b_q8 = ctx->out.gain_b_q8 ? ctx->out.gain_b_q8 : DADA_3A_Q8_ONE;
-    out_iq->digital_gain_q8 = (ctx->out.gain_q8 > 1024u) ? 1024u : (ctx->out.gain_q8 ? ctx->out.gain_q8 : DADA_3A_Q8_ONE);
+    /* Apply gentle low-light digital gain ONLY above 16x analog (4096..6144 Q8 -> 1.0x..1.5x in OFE;
+     * up to 1.85x for f/2.2 Ultrawide S5KJN1) so 13-bit signed OFE matrix never saturates 4090. */
+    {
+        uint32_t dg_q8 = DADA_3A_Q8_ONE;
+        const uint32_t dg_cap = (ctx->lens_id == DADA_LENS_ULTRA) ? 474u : 384u;
+        if (ctx->out.gain_q8 > 4096u) {
+            dg_q8 = (uint32_t)(((uint64_t)ctx->out.gain_q8 * 256ULL) / 4096ULL);
+            if (dg_q8 > dg_cap) dg_q8 = dg_cap;
+        }
+        out_iq->digital_gain_q8 = dg_q8;
+    }
     AAA_MEMCPY(out_iq->ccm_q10, ctx->out.ccm_q10, sizeof(out_iq->ccm_q10));
     out_iq->color_temp_k = ctx->out.color_temp_k ? ctx->out.color_temp_k : 5000u;
     out_iq->mean_luma_q8 = ctx->out.mean_luma_q8;

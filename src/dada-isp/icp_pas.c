@@ -86,6 +86,7 @@ typedef struct {
     BOOLEAN SysInitDone;
     BOOLEAN UbwcCfgDone;
     BOOLEAN HwWedged;
+    BOOLEAN UnsafeToTeardown;
     BOOLEAN LastNrtErrSeen;
     ULONG   LastNrtErrPtype;
     ULONG   LastNrtErrVld;
@@ -94,6 +95,9 @@ typedef struct {
     ULONG   ActiveOfeHandle;
     ULONG   ActiveOfeHandleType;
     ULONG   ActiveIpeHandle;
+    PEX_TIMER HfiWaitTimer;
+    KEVENT    HfiWaitEvent;
+    BOOLEAN   HfiWaitEventInit;
 } ISP_CORE_RUNTIME;
 
 static ISP_CORE_RUNTIME gCores[2] = {
@@ -197,6 +201,7 @@ typedef struct _ISP_STREAM_STATE {
     ULONG            BayerOrder;
     ULONG            Flags;
     ULONG            TimeoutMs;
+    ULONG            RequestedFps;
     ULONG            OisMode;
     ULONG            ActiveSlotCount;
     BOOLEAN          Synthetic;
@@ -207,6 +212,14 @@ typedef struct _ISP_STREAM_STATE {
     BOOLEAN          FlashSync;
     BOOLEAN          FlashTriggered;
     BOOLEAN          IsFallback;
+    BOOLEAN          OutNv12Dirty;
+    BOOLEAN          Last3aValid;
+    BOOLEAN          PipelineEnabled;
+    BOOLEAN          Pipe3StageEnabled;
+    BOOLEAN          PipeOfeInFlight;
+    BOOLEAN          PipeOfeHasIq;
+    BOOLEAN          PipeIpeInFlight;
+    BOOLEAN          PipeIpeHasIq;
     BOOLEAN          BootedIcp0ByStream;
     BOOLEAN          BootedIcp1ByStream;
     BOOLEAN          BusAcquiredByStream;
@@ -215,23 +228,67 @@ typedef struct _ISP_STREAM_STATE {
     ULONG            DroppedFrames;
     ULONG            HwFramesExecuted;
     DADA_SENSOR_STREAM *SensorStream;
+    PUCHAR           Icp0CsrVa;
+    PUCHAR           Icp1CsrVa;
+    ULONG            PipeOfeMidIdx;
+    ULONGLONG        PipeOfeRawPa;
+    ULONG            PipeOfePackets;
+    ULONG            PipeOfePairedMatch;
+    DADA_HFI_IQ_3A_CFG PipeOfeIq;
+    ULONG            PipeIpeOutIdx;
+    ULONG            PipeIpeMidIdx;
+    ULONG            PipeIpePackets;
+    ULONG            PipeIpePairedMatch;
+    DADA_HFI_IQ_3A_CFG PipeIpeIq;
+    DADA_3A_STATS    Last3aStats;
+    DADA_3A_OUTPUT   Last3aOut;
+    ULONG            AeHoldoffFrames;
+    ULONG            AfHoldoffFrames;
+    ULONG            Applied3aGen;
+    ULONG            PerfFrames;
+    ULONGLONG        PerfPollTicks;
+    ULONGLONG        PerfOfeTicks;
+    ULONGLONG        PerfIpeTicks;
+    ULONGLONG        PerfPostTicks;
+    ULONGLONG        Perf3aTicks;
+    ULONGLONG        PerfCopyTicks;
+    UCHAR            PerfLumaSeq[16];
+    ULONG            PerfLumaSeqCount;
     PUCHAR           RawSynthVa;
     ULONGLONG        RawSynthPa;
     ULONG            RawAllocBytes;
     PUCHAR           MidNv12Va;
     ULONGLONG        MidNv12Pa;
+    PUCHAR           MidNv12BVa;
+    ULONGLONG        MidNv12BPa;
+    ULONG            MidNv12BAllocBytes;
+    ULONG            MidNv12Stride;
     MEMORY_CACHING_TYPE MidNv12Caching;
     PUCHAR           OutNv12Va;
     ULONGLONG        OutNv12Pa;
+    PUCHAR           OutNv12BVa;
+    ULONGLONG        OutNv12BPa;
+    ULONG            OutAllocBBytes;
+    ULONG            OutNv12Stride;
     ULONG            OutAllocBytes;
     MEMORY_CACHING_TYPE OutNv12Caching;
     ULONG            Nv12AllocBytes;
     PUCHAR           CdmVa;
     ULONGLONG        CdmPa;
+    ULONG            CdmAllocBytes;
+    PUCHAR           IpeCdmVa;
+    ULONGLONG        IpeCdmPa;
+    ULONG            IpeCdmAllocBytes;
+    PUCHAR           IpeScratchVa;
+    ULONGLONG        IpeScratchPa;
+    ULONG            IpeScratchAllocBytes;
     PUCHAR           RefDs64Va;
     ULONGLONG        RefDs64Pa;
     ULONG            RefDs64AllocBytes;
     ULONG            IpeRefFlags;
+    ULONG            OfeHostCdmArrBytes;
+    ULONG            OfeHostCdmTotBytes;
+    ULONG            LastHwDiag;
     DADA_3A_CONTEXT  Ctx3a;
 } ISP_STREAM_STATE;
 
@@ -243,9 +300,39 @@ static WDFWAITLOCK gHfiLocks[2] = { NULL, NULL };
 static WDFWAITLOCK g3aLock = NULL;
 static DADA_3A_MANUAL_CTRL gPending3a[DADA_LENS_COUNT];
 static BOOLEAN gPending3aSet[DADA_LENS_COUNT] = { FALSE, FALSE, FALSE, FALSE };
+static ULONG gPending3aGen[DADA_LENS_COUNT] = { 0u, 0u, 0u, 0u };
 static ULONG gLast3aLumaQ8[DADA_LENS_COUNT] = { 0u, 0u, 0u, 0u };
 static ULONGLONG gLast3aSharpness[DADA_LENS_COUNT] = { 0ULL, 0ULL, 0ULL, 0ULL };
+typedef struct _ISP_LAST_3A_STATE {
+    BOOLEAN Valid;
+    ULONG   ExpLines;
+    ULONG   GainQ8;
+    ULONG   GainRQ8;
+    ULONG   GainGQ8;
+    ULONG   GainBQ8;
+    ULONG   VcmDac;
+} ISP_LAST_3A_STATE;
+static ISP_LAST_3A_STATE gLast3aState[DADA_LENS_COUNT];
 static ULONG gNextStreamHandle = 1u;
+static BOOLEAN gWarmIcpHeld = FALSE;
+static BOOLEAN gWarmIcpBusHeld = FALSE;
+static BOOLEAN gWarmHrTimerHeld = FALSE;
+static WDFTIMER gWarmIcpTimer = NULL;
+static BOOLEAN gShuttingDownDevice = FALSE;
+
+static VOID AcquireIspHrTimerLocked(VOID) {
+    if (!gWarmHrTimerHeld) {
+        (VOID)ExSetTimerResolution(10000u, TRUE); /* 1.0 ms OS timer tick for fast bring-up & transitions */
+        gWarmHrTimerHeld = TRUE;
+    }
+}
+
+static VOID ReleaseIspHrTimerLocked(VOID) {
+    if (gWarmHrTimerHeld) {
+        (VOID)ExSetTimerResolution(0u, FALSE);
+        gWarmHrTimerHeld = FALSE;
+    }
+}
 
 static VOID BuildHfiIq3aFromParams(_In_ const DADA_3A_HW_IQ_PARAMS *iq, _Out_ DADA_HFI_IQ_3A_CFG *out_cfg) {
     RtlZeroMemory(out_cfg, sizeof(*out_cfg));
@@ -284,6 +371,7 @@ VOID DadaIspSetDevice(_In_opt_ WDFDEVICE device) {
         gHfiLocks[0] = NULL;
         gHfiLocks[1] = NULL;
         g3aLock = NULL;
+        gWarmIcpTimer = NULL;
     }
 }
 
@@ -868,11 +956,11 @@ static NTSTATUS TopPowerAcquireLocked(VOID) {
     static const struct { ULONG rcg; ULONG cfg; } kCamRcgs[] = {
         { 0x10100u, 0x10020Eu }, /* cam_cc_slow_ahb_clk_src       = 80 MHz */
         { 0x100DCu, 0x100203u }, /* cam_cc_fast_ahb_clk_src       = 300 MHz */
-        { 0x100A4u, 0x100105u }, /* cam_cc_camnoc_rt_axi_clk_src  = 400 MHz (qcom-cam/platform.c) */
+        { 0x100A4u, 0x100103u }, /* cam_cc_camnoc_rt_axi_clk_src  = 600 MHz (PLL0_MAIN 1200 / 2) */
         { 0x1126Cu, 0x10021Fu }, /* cam_cc_cci_0_clk_src          = 37.5 MHz */
-        { 0x11288u, 0x10021Fu }, /* cam_cc_cci_1_clk_src     = 37.5 MHz */
-        { 0x11214u, 0x100203u }, /* cam_cc_icp_0_clk_src     = 300 MHz */
-        { 0x1123Cu, 0x100203u }, /* cam_cc_icp_1_clk_src     = 300 MHz */
+        { 0x11288u, 0x10021Fu }, /* cam_cc_cci_1_clk_src          = 37.5 MHz */
+        { 0x11214u, 0x100201u }, /* cam_cc_icp_0_clk_src          = 600 MHz (PLL0_EVEN 600 / 1) */
+        { 0x1123Cu, 0x100201u }, /* cam_cc_icp_1_clk_src          = 600 MHz (PLL0_EVEN 600 / 1) */
         { 0x11364u, 0x100001u }, /* cam_cc_sleep/xo ref */
     };
     for (ULONG i = 0; i < RTL_NUMBER_OF(kCamRcgs) && NT_SUCCESS(st); i++) {
@@ -1618,12 +1706,14 @@ static NTSTATUS IcpBusAcquireLocked(VOID) {
 
     /* 6. Enable IPE0 (ICP0 engine) & OFE (ICP1 engine) PLL1/PLL2 -> RCGs -> pre-GDSC BCR -> GDSCs -> CPAS clamps -> branches.
      *    BCR MUST be pulsed BEFORE enabling IPE0/OFE GDSCs and clearing CPAS 0x40/0x100 clamps (matches 1f63d49
-     *    non-resetting baseline; pulsing BCR while GDSCs & CPAS Q-channel are live wedges AXI/NIU state). */
+     *    non-resetting baseline; pulsing BCR while GDSCs & CPAS Q-channel are live wedges AXI/NIU state).
+     *    With mmcx.lvl voted to TURBO (384), lock PLL1/PLL2 at 1497.6 MHz VCO (L=0x4E) -> 748.8 MHz out_even
+     *    for >2.2x higher OFE + IPE0 4K60 throughput over the 332.5/338.8 MHz LOW_SVS boot clocks. */
     st = EnablePll(gIcpBus.BusSaves, &gIcpBus.BusSaveCount, RTL_NUMBER_OF(gIcpBus.BusSaves),
-                   gTopPower.Camcc, 0x1000u, 0x22u, 0xA2AAu, 0x0400u); /* PLL1: 332.5 MHz out_even */
+                   gTopPower.Camcc, 0x1000u, 0x4Eu, 0x0000u, 0x0400u); /* PLL1: 748.8 MHz out_even */
     if (NT_SUCCESS(st)) {
         st = EnablePll(gIcpBus.BusSaves, &gIcpBus.BusSaveCount, RTL_NUMBER_OF(gIcpBus.BusSaves),
-                       gTopPower.Camcc, 0x2000u, 0x23u, 0x4AAAu, 0x0400u); /* PLL2: 338.8 MHz out_even */
+                       gTopPower.Camcc, 0x2000u, 0x4Eu, 0x0000u, 0x0400u); /* PLL2: 748.8 MHz out_even */
     }
     if (NT_SUCCESS(st)) {
         /* cam_cc_ipe_nps_clk_src (0x10190) -> src 4 (PLL1_OUT_EVEN), div 1 (shared by ipe_nps_clk & ipe_pps_clk) */
@@ -1722,8 +1812,8 @@ static VOID IcpBusReleaseLocked(VOID) {
         gIcpBus.RefCount--;
         return;
     }
-    /* Never gate off CAMCC/GDSCs/CPAS/CAMNOC_NRT while any ICP core is still wedged (would deadlock AXI -> SoC WDT reset) */
-    if (gCores[0].HwWedged || gCores[1].HwWedged) return;
+    /* Never gate off CAMCC/GDSCs/CPAS/CAMNOC_NRT while any ICP core is still wedged or had a HW timeout (would deadlock AXI -> SoC WDT reset) */
+    if (gCores[0].HwWedged || gCores[1].HwWedged || gCores[0].UnsafeToTeardown || gCores[1].UnsafeToTeardown) return;
     gIcpBus.RefCount = 0u;
 
     /* Gate off kIpeOfeBranches, IPE0/OFE GDSCs, RCGs, and PLLs BEFORE closing CPAS Q-channels / CAMNOC AXI branches */
@@ -2757,6 +2847,7 @@ static NTSTATUS BootOneIcpCore(ISP_CORE_RUNTIME *core, BOOLEAN set_remstate) {
     core->SysInitDone = FALSE;
     core->UbwcCfgDone = FALSE;
     core->HwWedged = FALSE;
+    core->UnsafeToTeardown = FALSE;
     core->ActiveOfeHandle = 0u;
     core->ActiveIpeHandle = 0u;
     st->Booted = 1u;
@@ -3040,6 +3131,35 @@ static VOID FinishOfeSample(OFE_CDM_SAMPLE *sample) {
     sample->Copy = NULL;
 }
 
+static VOID HfiWaitTimerCallback(_In_ PEX_TIMER Timer, _In_opt_ PVOID Context) {
+    UNREFERENCED_PARAMETER(Timer);
+    if (Context) {
+        KeSetEvent((PKEVENT)Context, IO_NO_INCREMENT, FALSE);
+    }
+}
+
+static VOID HfiWaitSleepUs(ISP_CORE_RUNTIME *core, ULONG us) {
+    if (core) {
+        if (!core->HfiWaitEventInit) {
+            KeInitializeEvent(&core->HfiWaitEvent, SynchronizationEvent, FALSE);
+            core->HfiWaitEventInit = TRUE;
+        }
+        if (!core->HfiWaitTimer) {
+            core->HfiWaitTimer = ExAllocateTimer(HfiWaitTimerCallback, &core->HfiWaitEvent, EX_TIMER_HIGH_RESOLUTION);
+        }
+        if (core->HfiWaitTimer) {
+            EXT_SET_PARAMETERS params;
+            ExInitializeSetTimerParameters(&params);
+            params.NoWakeTolerance = 0;
+            KeClearEvent(&core->HfiWaitEvent);
+            (VOID)ExSetTimer(core->HfiWaitTimer, -((LONGLONG)us * 10LL), 0LL, &params);
+            KeWaitForSingleObject(&core->HfiWaitEvent, Executive, KernelMode, FALSE, NULL);
+            return;
+        }
+    }
+    SleepUs(us);
+}
+
 static NTSTATUS HfiWaitForPacketEx(ISP_CORE_RUNTIME *core, PUCHAR csr, ULONG expected_ptype,
                                  ULONG timeout_ms, UCHAR *out_buf, ULONG out_cap,
                                  ULONG *out_got, ULONG *out_first_other, OFE_CDM_SAMPLE *sample) {
@@ -3047,7 +3167,11 @@ static NTSTATUS HfiWaitForPacketEx(ISP_CORE_RUNTIME *core, PUCHAR csr, ULONG exp
     const ULONGLONG deadline = start_tick + (ULONGLONG)timeout_ms * 10000ULL;
     const BOOLEAN is_frame_wait = (expected_ptype == DADA_HFI_MSG_OFE_ASYNC_CMD_INDIRECT_ACK ||
                                    expected_ptype == DADA_HFI_MSG_IPEBPS_ASYNC_CMD_INDIRECT_ACK);
-    const ULONGLONG fast_spin_until = start_tick + (is_frame_wait ? 500000ULL : 30000ULL);
+    /* Zero-lag / low-CPU wait for Titan 980 hardware ISP frames:
+     * 1) Immediate fast poll for up to 2.0 ms (10us step) -> catches already-completed pipelined
+     *    OFE frames in 0us and short frames with 0ms scheduler wakeup lag.
+     * 2) High-res 250us timer sleeps (0% CPU, <0.25ms jitter) while HW crunches 4K/8K/50MP. */
+    const ULONGLONG fast_spin_until = start_tick + (is_frame_wait ? 20000ULL : 5000ULL);
     ULONGLONG next_ring = start_tick + 1000000ULL;
     DADA_HFI_Q_HDR *cmd_q = DadaHfiGetQueueHeader(core->SharedVa, DADA_HFI_Q_CMD_INDEX);
     if (out_got) *out_got = 0u;
@@ -3091,9 +3215,9 @@ static NTSTATUS HfiWaitForPacketEx(ISP_CORE_RUNTIME *core, PUCHAR csr, ULONG exp
                 next_ring = now + 1000000ULL;
             }
             if (now < fast_spin_until) {
-                KeStallExecutionProcessor(25u);
+                KeStallExecutionProcessor(10u);
             } else {
-                SleepUs(200u);
+                HfiWaitSleepUs(core, 250u);
             }
         }
     }
@@ -3210,13 +3334,24 @@ static ULONG OfeOpModeForHandleType(ULONG htype) {
     return DADA_OFE_OPMODE_NRT;
 }
 
-/* CAMERAICP_EBADPARM (4) is a pure SW parameter rejection prior to HW/CDM submission;
- * only real HW/CDM faults (e.g. CAMERAICP_EHWVIOLATION = 11) or non-EBADPARM errors wedge the engine. */
+/* Pre-HW firmware parameter/config rejections never touch HW/CDM and leave the ICP
+ * core healthy: CAMERAICP_EBADPARM (HFI err=4 / 0x000A0001), CAMERAICP_ENOMEMORY
+ * (HFI err=5 / 0x000A0002), and CAMERAICP_EUNSUPPORTED (HFI err=6 / 0x000A0003).
+ * Only real HW/CDM/timeout faults wedge the engine. */
 #define DADA_HFI_ERR_BADPARM          4u
+#define DADA_HFI_ERR_ENOMEMORY        5u
+#define DADA_HFI_ERR_EUNSUPPORTED     6u
 
 static BOOLEAN HfiFrameErrWedgesHw(ULONG error_type, ULONG frame_result) {
     if (error_type == 0u && frame_result == 0u) return FALSE;
-    if (error_type == DADA_HFI_ERR_BADPARM) return FALSE;
+    if (error_type == DADA_HFI_ERR_BADPARM ||
+        error_type == DADA_HFI_ERR_ENOMEMORY ||
+        error_type == DADA_HFI_ERR_EUNSUPPORTED) {
+        return FALSE;
+    }
+    if (frame_result == 0x000A0001u || frame_result == 0x000A0002u || frame_result == 0x000A0003u) {
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -3459,7 +3594,55 @@ static BOOLEAN SaveRawDebugRingToFile(const UCHAR *ring, ULONG dbg_bytes, const 
     return saved;
 }
 
+static ULONG NormalizeCdmBufBytes(ULONG requested_bytes) {
+    ULONG sz = (requested_bytes > DADA_ISP_CDM_BUF_BYTES) ? requested_bytes : DADA_ISP_CDM_BUF_BYTES;
+    if (sz > DADA_ISP_CDM_BUF_MAX_BYTES) sz = DADA_ISP_CDM_BUF_MAX_BYTES;
+    return (sz + 0xFFFu) & ~0xFFFu;
+}
+
+static ULONG NormalizeIpeScratchBytes(ULONG requested_bytes) {
+    ULONG sz = (requested_bytes > DADA_IPE_SCRATCH_MIN_BYTES) ? requested_bytes : DADA_IPE_SCRATCH_MIN_BYTES;
+    if (sz > DADA_IPE_SCRATCH_MAX_BYTES) sz = DADA_IPE_SCRATCH_MAX_BYTES;
+    return (sz + 0xFFFu) & ~0xFFFu;
+}
+
 /* Only exact packed RAW10 files may enter a real single-frame or chained pass. */
+static VOID FillSyntheticRaw10Pattern(UCHAR *dst, ULONG width, ULONG height) {
+    /* Bright 10-bit MIPI RAW10 Bayer pattern (4 pixels -> 5 bytes):
+     * horizontal ramp 128..960 across X with 3 distinct vertical color bands
+     * (top=neutral gray, mid=warm R>G>B, bot=cool B>G>R) for unambiguous OFE verification. */
+    const ULONG row_bytes = (width * 5u) / 4u;
+    const ULONG h3 = height / 3u;
+    for (ULONG y = 0u; y < height; y++) {
+        UCHAR *row = dst + (SIZE_T)y * (SIZE_T)row_bytes;
+        const ULONG band = (y < h3) ? 0u : ((y < 2u * h3) ? 1u : 2u);
+        for (ULONG x = 0u; x + 3u < width; x += 4u) {
+            ULONG p[4];
+            for (ULONG k = 0u; k < 4u; k++) {
+                const ULONG gx = x + k;
+                ULONG v = 128u + ((gx * 832u) / (width > 1u ? (width - 1u) : 1u));
+                const ULONG bayer_phase = ((y & 1u) << 1u) | (gx & 1u);
+                if (band == 1u) {
+                    if (bayer_phase == 0u) v = (v * 5u) / 4u;      /* boost R/Gr */
+                    else if (bayer_phase == 3u) v = v / 2u;        /* cut B */
+                } else if (band == 2u) {
+                    if (bayer_phase == 3u) v = (v * 5u) / 4u;      /* boost B */
+                    else if (bayer_phase == 0u) v = v / 2u;        /* cut R */
+                }
+                if (v > 1020u) v = 1020u;
+                p[k] = v;
+            }
+            const ULONG o = (x / 4u) * 5u;
+            row[o + 0u] = (UCHAR)(p[0] >> 2u);
+            row[o + 1u] = (UCHAR)(p[1] >> 2u);
+            row[o + 2u] = (UCHAR)(p[2] >> 2u);
+            row[o + 3u] = (UCHAR)(p[3] >> 2u);
+            row[o + 4u] = (UCHAR)((p[0] & 3u) | ((p[1] & 3u) << 2u) |
+                                  ((p[2] & 3u) << 4u) | ((p[3] & 3u) << 6u));
+        }
+    }
+}
+
 static NTSTATUS LoadCapturedRaw10(UCHAR *dst, ULONG bytes) {
     PUCHAR buf = NULL;
     ULONG size = 0u;
@@ -3512,11 +3695,12 @@ NTSTATUS DadaIspOfeFrame(_In_ const DADA_ISP_OFE_FRAME_REQ *req, _Out_ DADA_ISP_
         reply->NtStatus = STATUS_INVALID_PARAMETER;
         return STATUS_INVALID_PARAMETER;
     }
+    const ULONG nv12_stride = DadaHfiNv12DmaStride(width);
     const ULONGLONG raw_bytes64 = (((ULONGLONG)width * 5ULL) / 4ULL) * (ULONGLONG)height;
-    const ULONGLONG y_bytes64 = (ULONGLONG)width * (ULONGLONG)height;
-    const ULONGLONG uv_bytes64 = y_bytes64 / 2ULL;
+    const ULONGLONG y_bytes64 = (ULONGLONG)nv12_stride * (ULONGLONG)height;
+    const ULONGLONG uv_bytes64 = (ULONGLONG)nv12_stride * (ULONGLONG)(height / 2u);
     const ULONGLONG nv12_bytes64 = y_bytes64 + uv_bytes64;
-    if (raw_bytes64 > 0x20000000ULL || nv12_bytes64 > 0x20000000ULL) {
+    if (nv12_stride == 0u || raw_bytes64 > 0x20000000ULL || nv12_bytes64 > 0x20000000ULL) {
         MmUnmapIoSpace(csr, DADA_ICP0_CSR_SIZE);
         InterlockedExchange(&gIspBusy, 0);
         reply->NtStatus = STATUS_INVALID_PARAMETER;
@@ -3532,6 +3716,8 @@ NTSTATUS DadaIspOfeFrame(_In_ const DADA_ISP_OFE_FRAME_REQ *req, _Out_ DADA_ISP_
     PUCHAR raw_va = NULL;
     PUCHAR nv12_va = NULL;
     PUCHAR cdm_va = NULL;
+    ULONG cdm_alloc = DADA_ISP_CDM_BUF_BYTES;
+    ULONG cfg_cdm_req = 0u;
 
     UCHAR msg_buf[256];
     ULONG got = 0u, other = 0u;
@@ -3563,7 +3749,7 @@ NTSTATUS DadaIspOfeFrame(_In_ const DADA_ISP_OFE_FRAME_REQ *req, _Out_ DADA_ISP_
     }
     const ULONGLONG raw_pa_base = (ULONGLONG)MmGetPhysicalAddress(raw_va).QuadPart;
     const ULONGLONG nv12_pa_base = (ULONGLONG)MmGetPhysicalAddress(nv12_va).QuadPart;
-    const ULONGLONG cdm_pa = (ULONGLONG)MmGetPhysicalAddress(cdm_va).QuadPart;
+    ULONGLONG cdm_pa = (ULONGLONG)MmGetPhysicalAddress(cdm_va).QuadPart;
     const ULONG pa8_off = (in_req.Flags & DADA_ISP_OFE_FLAG_PA8_CROSS) ? 0x100u : 0u;
     const ULONGLONG raw_pa = raw_pa_base + pa8_off;
     const ULONGLONG nv12_pa = nv12_pa_base + pa8_off;
@@ -3581,9 +3767,14 @@ NTSTATUS DadaIspOfeFrame(_In_ const DADA_ISP_OFE_FRAME_REQ *req, _Out_ DADA_ISP_
 
     ULONG y_rows = 0u, uv_rows = 0u;
     if (!host_check && !(in_req.Flags & DADA_ISP_OFE_FLAG_CFG_ONLY)) {
-        status = LoadCapturedRaw10(raw_data, raw_bytes);
-        if (!NT_SUCCESS(status)) goto cleanup;
-        reply->RawLoadedOk = 1u;
+        if (in_req.Flags & DADA_ISP_OFE_FLAG_SYNTHETIC) {
+            FillSyntheticRaw10Pattern(raw_data, width, height);
+            reply->RawLoadedOk = 1u;
+        } else {
+            status = LoadCapturedRaw10(raw_data, raw_bytes);
+            if (!NT_SUCCESS(status)) goto cleanup;
+            reply->RawLoadedOk = 1u;
+        }
     }
     StreamCacheCleanInvalidate(raw_va, raw_alloc);
     StreamCacheCleanInvalidate(nv12_va, nv12_alloc);
@@ -3643,6 +3834,7 @@ NTSTATUS DadaIspOfeFrame(_In_ const DADA_ISP_OFE_FRAME_REQ *req, _Out_ DADA_ISP_
     /* Step 4: Send OFE_CONFIG_IO (FE0 MIPI_10 -> VIDEO_FULL LINEAR_NV12) */
     reply->Step = 4u;
     BOOLEAN fack_failed = FALSE;
+    BOOLEAN keep_dma_pinned = FALSE;
     UCHAR *shmem_va = core->SharedVa + DADA_HFI_SHARED_MEM_OFFSET;
     const ULONG shmem_iova = core->HfiLayout.shared_mem_iova;
     DADA_OFE_CONFIG_IO *cfg_va = (DADA_OFE_CONFIG_IO *)(shmem_va + DADA_OFE_SHMEM_CONFIG_IO_OFF);
@@ -3671,36 +3863,59 @@ NTSTATUS DadaIspOfeFrame(_In_ const DADA_ISP_OFE_FRAME_REQ *req, _Out_ DADA_ISP_
         goto destroy_handle;
     }
     {
-        const DADA_HFI_PKT_DEV_ASYNC_ACK_HDR *cack = (const DADA_HFI_PKT_DEV_ASYNC_ACK_HDR *)msg_buf;
-        reply->ConfigErrType = cack->error_type;
-        if (got >= sizeof(*cack) + 4u) reply->ConfigRc = *(const ULONG *)(msg_buf + sizeof(*cack));
-        if (cack->error_type != 0u || reply->ConfigRc != 0u) {
+        uint32_t cfg_err = 0u, cfg_rc = 0u, cdm_req = 0u;
+        if (DadaHfiParseOfeConfigIoAck(msg_buf, got, &cfg_err, &cfg_rc, &cdm_req) != 0) {
+            status = STATUS_DATA_ERROR;
+            goto destroy_handle;
+        }
+        cfg_cdm_req = cdm_req;
+        reply->ConfigErrType = cfg_err;
+        reply->ConfigRc = cfg_rc;
+        DbgPrint("dada_isp: OFE_CONFIG_IO err=%u rc=0x%08x cdmReq=%u\n", cfg_err, cfg_rc, cfg_cdm_req);
+        if (cfg_err != 0u || cfg_rc != 0u) {
             status = STATUS_DEVICE_HARDWARE_ERROR;
             goto destroy_handle;
         }
     }
 
-    /* Step 5: Stage slout + dedicated 512 KiB <4 GiB cdmBuffer + OFE_FRAME_PROCESS and submit
+    /* Step 5: Stage slout + dedicated <4 GiB cdmBuffer + OFE_FRAME_PROCESS and submit
      * Flags bit1 (0x2): stop after CONFIG_IO + DBG_Q (no FRAME_PROCESS)
      * Flags bit2 (0x4): host-check the normal descriptor even when CFG_ONLY is set */
     if (!host_check && (in_req.Flags & DADA_ISP_OFE_FLAG_CFG_ONLY)) {
         goto destroy_handle;
+    }
+    if (cfg_cdm_req > cdm_alloc) {
+        if (cfg_cdm_req > DADA_ISP_CDM_BUF_MAX_BYTES) {
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            goto destroy_handle;
+        }
+        const ULONG bigger_cdm = NormalizeCdmBufBytes(cfg_cdm_req);
+        PUCHAR new_cdm_va = AllocateIcpDma(bigger_cdm, MmNonCached);
+        if (!new_cdm_va) {
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            goto destroy_handle;
+        }
+        RtlZeroMemory(new_cdm_va, bigger_cdm);
+        MmFreeContiguousMemorySpecifyCache(cdm_va, cdm_alloc, MmNonCached);
+        cdm_va = new_cdm_va;
+        cdm_pa = (ULONGLONG)MmGetPhysicalAddress(cdm_va).QuadPart;
+        cdm_alloc = bigger_cdm;
     }
     reply->Step = 5u;
     UCHAR *slout_va = shmem_va + DADA_OFE_SHMEM_SLOUT_OFF;
     const ULONG slout_iova = shmem_iova + DADA_OFE_SHMEM_SLOUT_OFF;
     UCHAR *ofe_iq_va = shmem_va + DADA_OFE_SHMEM_IQ_OFF;
     const ULONG ofe_iq_iova = shmem_iova + DADA_OFE_SHMEM_IQ_OFF;
-    const BOOLEAN use_host_cdm = ((in_req.Flags & DADA_ISP_OFE_FLAG_HOST_CDM) != 0u);
+    const BOOLEAN use_host_cdm = ((in_req.Flags & DADA_ISP_OFE_FLAG_DIAG_NOIQ) == 0u);
     uint32_t cdm_arr_bytes = 0u, cdm_tot_bytes = 0u;
     if (DadaHfiBuildOfeSlout(slout_va, DADA_OFE_SHMEM_SLOUT_BYTES, width, height, out_port, in_req.Flags) != 0 ||
         DadaHfiBuildOfeIqSettings(ofe_iq_va, DADA_OFE_SHMEM_AUX_BYTES,
                                   DADA_OFE_FMT_MIPI_10, out_port, DADA_OFE_FMT_LINEAR_NV12) != 0 ||
         (use_host_cdm &&
-         DadaHfiBuildOfeHostCdm(ofe_iq_va + DADA_OFE_HOST_CDM_IN_IQ_OFF, DADA_OFE_HOST_CDM_TOTAL_BYTES,
-                                ofe_iq_iova + DADA_OFE_HOST_CDM_IN_IQ_OFF,
-                                out_port, DADA_OFE_FMT_LINEAR_NV12,
-                                &cdm_arr_bytes, &cdm_tot_bytes) != 0)) {
+         DadaHfiBuildOfeHostCdmDiag(ofe_iq_va + DADA_OFE_HOST_CDM_IN_IQ_OFF, DADA_OFE_HOST_CDM_TOTAL_BYTES,
+                                    ofe_iq_iova + DADA_OFE_HOST_CDM_IN_IQ_OFF,
+                                    out_port, DADA_OFE_FMT_LINEAR_NV12, in_req.Flags,
+                                    &cdm_arr_bytes, &cdm_tot_bytes) != 0)) {
         status = STATUS_INVALID_PARAMETER;
         goto destroy_handle;
     }
@@ -3711,7 +3926,7 @@ NTSTATUS DadaIspOfeFrame(_In_ const DADA_ISP_OFE_FRAME_REQ *req, _Out_ DADA_ISP_
                                     DADA_OFE_IN_PORT_FE0, (ULONG)raw_pa,
                                     out_port, (ULONG)nv12_pa, (ULONG)(nv12_pa + y_bytes),
                                     slout_iova, DADA_OFE_SHMEM_SLOUT_BYTES,
-                                    (ULONG)cdm_pa, DADA_ISP_CDM_BUF_BYTES) != 0 ||
+                                    (ULONG)cdm_pa, cdm_alloc) != 0 ||
         (!(in_req.Flags & DADA_ISP_OFE_FLAG_DIAG_NOIQ) &&
          DadaHfiSetOfeIqSettings(fp_va, ofe_iq_iova, DADA_OFE_IQ_SETTINGS_BYTES) != 0) ||
         (use_host_cdm &&
@@ -3794,8 +4009,8 @@ NTSTATUS DadaIspOfeFrame(_In_ const DADA_ISP_OFE_FRAME_REQ *req, _Out_ DADA_ISP_
     StreamCacheCleanInvalidate(nv12_va, nv12_alloc);
     KeMemoryBarrier();
     {
-        const DADA_PLANE_STATS y_stats = DadaHfiPlaneStats(nv12_data, y_bytes, width);
-        const DADA_PLANE_STATS uv_stats = DadaHfiPlaneStats(nv12_data + y_bytes, uv_bytes, width);
+        const DADA_PLANE_STATS y_stats = DadaHfiPlaneStats(nv12_data, y_bytes, nv12_stride);
+        const DADA_PLANE_STATS uv_stats = DadaHfiPlaneStats(nv12_data + y_bytes, uv_bytes, nv12_stride);
         const ULONG nz_y = y_stats.nonzero, nz_uv = uv_stats.nonzero;
         sent_y_chg = y_stats.changed;
         sent_uv_chg = uv_stats.changed;
@@ -3825,6 +4040,8 @@ NTSTATUS DadaIspOfeFrame(_In_ const DADA_ISP_OFE_FRAME_REQ *req, _Out_ DADA_ISP_
 
 destroy_handle:
     if (!core->HwWedged && core->ActiveOfeHandle != 0u) {
+        /* Let CAMERA_ICP_1 finish post-frame FrameDone release before DESTROY (avoids basemodule.c:589 race). */
+        SleepMs(10u);
         DADA_HFI_PKT_DEV_ASYNC_DESTROY dst_cmd;
         DadaHfiBuildDevAsyncDestroy(&dst_cmd, DADA_HFI_CMD_OFE_ASYNC_CMD_DIRECT,
                                     DADA_HFI_OFE_OPCODE_DESTROY, core->ActiveOfeHandle,
@@ -3849,7 +4066,22 @@ destroy_handle:
         core->ActiveOfeHandle = 0u;
     }
     if (fack_failed) {
-        core->HwWedged = TRUE;
+        /* If CAMERA_ICP_1 cleanly aborted CDM (CAMERAICP_ETIMEDOUT=9) AND cleanly completed
+         * OFE_OPCODE_DESTROY with zero CAMNOC_NRT/SMMU/WDT faults, pin this frame's DMA buffers
+         * and disable PAS_SHUTDOWN/BusRelease (UnsafeToTeardown=TRUE) for SoC safety, while
+         * leaving HwWedged=FALSE so subsequent diagnostic OFE frames can run in the same boot. */
+        const BOOLEAN clean_fw_abort =
+            (!core->HwWedged) &&
+            (reply->FrameErrType == 9u) &&
+            (reply->DestroyAckType == DADA_HFI_MSG_OFE_ASYNC_CMD_ACK) &&
+            (reply->DestroyErrType == 0u) &&
+            (!nrt_diag.Valid || (nrt_diag.ErrVld & 1u) == 0u) &&
+            (!smmu_flt_valid || (cb63_flt.Fsr == 0u && cb62_flt.Fsr == 0u && cb63_flt.Gfsr == 0u));
+        core->UnsafeToTeardown = TRUE;
+        keep_dma_pinned = TRUE;
+        if (!clean_fw_abort) {
+            core->HwWedged = TRUE;
+        }
     }
     goto cleanup;
 
@@ -3884,7 +4116,7 @@ emergency_shutdown:
                             core->LastNrtErrSeen ? core->LastNrtErrVld : other);
         DbgPrint("dada_isp: OFE emergency_shutdown step=%u st=0x%08x ack=0x%08x dbg=%u (HwWedged=1, bus kept active)\n",
                  reply->Step, (ULONG)status, reply->FrameAckType, dbg_bytes);
-        (VOID)WriteKernelFile(L"\\??\\C:\\ProgramData\\Dada\\Isp\\ofe_cdm.bin", cdm_va, DADA_ISP_CDM_BUF_BYTES);
+        (VOID)WriteKernelFile(L"\\??\\C:\\ProgramData\\Dada\\Isp\\ofe_cdm.bin", cdm_va, cdm_alloc);
         if (core->SharedVa) {
             (VOID)WriteKernelFile(L"\\??\\C:\\ProgramData\\Dada\\Isp\\ofe_bl.bin",
                                   core->SharedVa + DADA_HFI_SEC_HEAP_OFFSET, 0x20000u);
@@ -3909,7 +4141,7 @@ emergency_shutdown:
             PrependNrtTag(reply->DebugLog, &nrt_diag);
         }
         if (reply->Step < 5u) {
-            if (cdm_va)  MmFreeContiguousMemorySpecifyCache(cdm_va, DADA_ISP_CDM_BUF_BYTES, MmNonCached);
+            if (cdm_va)  MmFreeContiguousMemorySpecifyCache(cdm_va, cdm_alloc, MmNonCached);
             if (nv12_va) { if (frame_cache == MmCached) StreamCacheCleanInvalidate(nv12_va, nv12_alloc); MmFreeContiguousMemorySpecifyCache(nv12_va, nv12_alloc, frame_cache); }
             if (raw_va)  { if (frame_cache == MmCached) StreamCacheCleanInvalidate(raw_va, raw_alloc); MmFreeContiguousMemorySpecifyCache(raw_va, raw_alloc, frame_cache); }
         }
@@ -3960,7 +4192,7 @@ cleanup:
                                 core->LastNrtErrSeen ? core->LastNrtErrVld : other);
         }
         if (submitted && cdm_va) {
-            (VOID)WriteKernelFile(L"\\??\\C:\\ProgramData\\Dada\\Isp\\ofe_cdm.bin", cdm_va, DADA_ISP_CDM_BUF_BYTES);
+            (VOID)WriteKernelFile(L"\\??\\C:\\ProgramData\\Dada\\Isp\\ofe_cdm.bin", cdm_va, cdm_alloc);
         }
         if (bl_snap) {
             (VOID)WriteKernelFile(L"\\??\\C:\\ProgramData\\Dada\\Isp\\ofe_bl.bin", bl_snap, 0x20000u);
@@ -3998,15 +4230,15 @@ cleanup:
             }
         }
     }
-    /* Never free <4 GiB DMA/CDM/HangDump buffers back to Windows if OFE/CDM hit a HW fault (HwWedged=1)
+    /* Never free <4 GiB DMA/CDM/HangDump buffers back to Windows if OFE/CDM hit a HW fault/timeout
      * after Step 5 submission: flipping PTE cacheability or handing pages back while OFE/CAMNOC/ICP1
      * may still have residual bus/cache state risks delayed DMA-after-free or SoC reset. */
-    if (!(core->HwWedged && reply->Step >= 5u)) {
+    if (!((core->HwWedged || keep_dma_pinned) && reply->Step >= 5u)) {
         if (reply->Step >= 5u) {
             KeMemoryBarrier();
             SleepMs(5u);
         }
-        if (cdm_va)  MmFreeContiguousMemorySpecifyCache(cdm_va, DADA_ISP_CDM_BUF_BYTES, MmNonCached);
+        if (cdm_va)  MmFreeContiguousMemorySpecifyCache(cdm_va, cdm_alloc, MmNonCached);
         if (nv12_va) { if (frame_cache == MmCached) StreamCacheCleanInvalidate(nv12_va, nv12_alloc); MmFreeContiguousMemorySpecifyCache(nv12_va, nv12_alloc, frame_cache); }
         if (raw_va)  { if (frame_cache == MmCached) StreamCacheCleanInvalidate(raw_va, raw_alloc); MmFreeContiguousMemorySpecifyCache(raw_va, raw_alloc, frame_cache); }
     }
@@ -4018,11 +4250,12 @@ cleanup:
 /* Helper to run a single OFE frame when CSR/buffers are already prepared by DadaIspIpeFrame (OFE->IPE0 chaining) */
 static NTSTATUS RunOfePassOnIcp1(PUCHAR csr1, ULONG timeout_ms, ULONG width, ULONG height,
                                  ULONG out_port, ULONGLONG raw_pa, ULONGLONG nv12_pa,
-                                 ULONGLONG cdm_pa, ULONG *out_handle, ULONG *out_cfg_rc, ULONG *out_fp_res) {
+                                 PUCHAR *io_cdm_va, ULONGLONG *io_cdm_pa, ULONG *io_cdm_bytes,
+                                 ULONG *out_handle, ULONG *out_cfg_rc, ULONG *out_fp_res) {
     ISP_CORE_RUNTIME *core1 = &gCores[1];
     UCHAR msg_buf[256];
     ULONG got = 0u, other = 0u;
-    const ULONG y_bytes = width * height;
+    const ULONG y_bytes = DadaHfiNv12DmaStride(width) * height;
     if (out_cfg_rc) *out_cfg_rc = 0u;
     if (out_fp_res) *out_fp_res = 0u;
     if (!core1->Booted || !core1->SharedVa) return STATUS_DEVICE_NOT_READY;
@@ -4096,21 +4329,48 @@ static NTSTATUS RunOfePassOnIcp1(PUCHAR csr1, ULONG timeout_ms, ULONG width, ULO
         goto destroy1;
     }
     {
-        const DADA_HFI_PKT_DEV_ASYNC_ACK_HDR *cack = (const DADA_HFI_PKT_DEV_ASYNC_ACK_HDR *)msg_buf;
-        ULONG rc = (got >= sizeof(*cack) + 4u) ? *(const ULONG *)(msg_buf + sizeof(*cack)) : 0u;
+        uint32_t cfg_err = 0u, rc = 0u, cfg_cdm_req = 0u;
+        if (DadaHfiParseOfeConfigIoAck(msg_buf, got, &cfg_err, &rc, &cfg_cdm_req) != 0) {
+            st = STATUS_DATA_ERROR;
+            goto destroy1;
+        }
         if (out_cfg_rc) *out_cfg_rc = rc;
-        if (cack->error_type != 0u || rc != 0u) {
+        if (cfg_err != 0u || rc != 0u) {
             st = STATUS_DEVICE_HARDWARE_ERROR;
             goto destroy1;
+        }
+        if (cfg_cdm_req > *io_cdm_bytes) {
+            if (cfg_cdm_req > DADA_ISP_CDM_BUF_MAX_BYTES) {
+                st = STATUS_INSUFFICIENT_RESOURCES;
+                goto destroy1;
+            }
+            const ULONG bigger_cdm = NormalizeCdmBufBytes(cfg_cdm_req);
+            PUCHAR new_cdm_va = AllocateIcpDma(bigger_cdm, MmNonCached);
+            if (!new_cdm_va) {
+                st = STATUS_INSUFFICIENT_RESOURCES;
+                goto destroy1;
+            }
+            RtlZeroMemory(new_cdm_va, bigger_cdm);
+            if (*io_cdm_va) {
+                MmFreeContiguousMemorySpecifyCache(*io_cdm_va, *io_cdm_bytes, MmNonCached);
+            }
+            *io_cdm_va = new_cdm_va;
+            *io_cdm_pa = (ULONGLONG)MmGetPhysicalAddress(new_cdm_va).QuadPart;
+            *io_cdm_bytes = bigger_cdm;
         }
     }
 
     UCHAR *slout1 = shmem1 + DADA_OFE_SHMEM_SLOUT_OFF;
     UCHAR *ofe_iq1 = shmem1 + DADA_OFE_SHMEM_IQ_OFF;
     const ULONG ofe_iq1_iova = shmem1_iova + DADA_OFE_SHMEM_IQ_OFF;
+    uint32_t cdm_arr_bytes1 = 0u, cdm_tot_bytes1 = 0u;
     if (DadaHfiBuildOfeSlout(slout1, DADA_OFE_SHMEM_SLOUT_BYTES, width, height, out_port, 0u) != 0 ||
         DadaHfiBuildOfeIqSettings(ofe_iq1, DADA_OFE_SHMEM_AUX_BYTES,
-                                  DADA_OFE_FMT_MIPI_10, out_port, DADA_OFE_FMT_LINEAR_NV12) != 0) {
+                                  DADA_OFE_FMT_MIPI_10, out_port, DADA_OFE_FMT_LINEAR_NV12) != 0 ||
+        DadaHfiBuildOfeHostCdm(ofe_iq1 + DADA_OFE_HOST_CDM_IN_IQ_OFF, DADA_OFE_HOST_CDM_TOTAL_BYTES,
+                               ofe_iq1_iova + DADA_OFE_HOST_CDM_IN_IQ_OFF,
+                               out_port, DADA_OFE_FMT_LINEAR_NV12,
+                               &cdm_arr_bytes1, &cdm_tot_bytes1) != 0) {
         st = STATUS_INVALID_PARAMETER;
         goto destroy1;
     }
@@ -4119,8 +4379,10 @@ static NTSTATUS RunOfePassOnIcp1(PUCHAR csr1, ULONG timeout_ms, ULONG width, ULO
                                     DADA_OFE_IN_PORT_FE0, (ULONG)raw_pa,
                                     out_port, (ULONG)nv12_pa, (ULONG)(nv12_pa + y_bytes),
                                     shmem1_iova + DADA_OFE_SHMEM_SLOUT_OFF, DADA_OFE_SHMEM_SLOUT_BYTES,
-                                    (ULONG)cdm_pa, DADA_ISP_CDM_BUF_BYTES) != 0 ||
-        DadaHfiSetOfeIqSettings(fp1, ofe_iq1_iova, DADA_OFE_IQ_SETTINGS_BYTES) != 0) {
+                                    (ULONG)(*io_cdm_pa), *io_cdm_bytes) != 0 ||
+        DadaHfiSetOfeIqSettings(fp1, ofe_iq1_iova, DADA_OFE_IQ_SETTINGS_BYTES) != 0 ||
+        DadaHfiSetOfeHostCdm(fp1, ofe_iq1_iova + DADA_OFE_HOST_CDM_IN_IQ_OFF,
+                             cdm_arr_bytes1, cdm_tot_bytes1) != 0) {
         st = STATUS_INVALID_PARAMETER;
         goto destroy1;
     }
@@ -4166,6 +4428,8 @@ static NTSTATUS RunOfePassOnIcp1(PUCHAR csr1, ULONG timeout_ms, ULONG width, ULO
 
 destroy1:
     if (!core1->HwWedged && core1->ActiveOfeHandle != 0u) {
+        /* Let CAMERA_ICP_1 finish post-frame FrameDone release before DESTROY (avoids basemodule.c:589 race). */
+        SleepMs(10u);
         DADA_HFI_PKT_DEV_ASYNC_DESTROY dst_cmd;
         DadaHfiBuildDevAsyncDestroy(&dst_cmd, DADA_HFI_CMD_OFE_ASYNC_CMD_DIRECT,
                                     DADA_HFI_OFE_OPCODE_DESTROY, core1->ActiveOfeHandle,
@@ -4234,6 +4498,8 @@ static VOID ComputeIpeRefScratchLayout(ULONG width, ULONG height, ULONG ds_fmt, 
             stride = (rw * 2u + 63u) & ~63u;
         } else if (fmt == DADA_OFE_FMT_ARGB_16_16_16_16) {
             stride = (rw * 8u + 63u) & ~63u;
+        } else if (fmt == DADA_OFE_FMT_LINEAR_NV12) {
+            stride = DadaHfiNv12DmaStride(rw);
         } else {
             stride = (rw + 63u) & ~63u;
         }
@@ -4302,11 +4568,12 @@ NTSTATUS DadaIspIpeFrame(_In_ const DADA_ISP_IPE_FRAME_REQ *req, _Out_ DADA_ISP_
         reply->NtStatus = STATUS_INVALID_PARAMETER;
         return STATUS_INVALID_PARAMETER;
     }
+    const ULONG nv12_stride = DadaHfiNv12DmaStride(width);
     const ULONGLONG raw_bytes64 = (((ULONGLONG)width * 5ULL) / 4ULL) * (ULONGLONG)height;
-    const ULONGLONG y_bytes64 = (ULONGLONG)width * (ULONGLONG)height;
-    const ULONGLONG uv_bytes64 = y_bytes64 / 2ULL;
+    const ULONGLONG y_bytes64 = (ULONGLONG)nv12_stride * (ULONGLONG)height;
+    const ULONGLONG uv_bytes64 = (ULONGLONG)nv12_stride * (ULONGLONG)(height / 2u);
     const ULONGLONG nv12_bytes64 = y_bytes64 + uv_bytes64;
-    if (raw_bytes64 > 0x20000000ULL || nv12_bytes64 > 0x20000000ULL) {
+    if (nv12_stride == 0u || raw_bytes64 > 0x20000000ULL || nv12_bytes64 > 0x20000000ULL) {
         if (csr0) MmUnmapIoSpace(csr0, DADA_ICP0_CSR_SIZE);
         if (csr1) MmUnmapIoSpace(csr1, DADA_ICP0_CSR_SIZE);
         InterlockedExchange(&gIspBusy, 0);
@@ -4331,8 +4598,14 @@ NTSTATUS DadaIspIpeFrame(_In_ const DADA_ISP_IPE_FRAME_REQ *req, _Out_ DADA_ISP_
     PUCHAR in_nv12_va = NULL;
     PUCHAR out_nv12_va = NULL;
     PUCHAR cdm_va = NULL;
+    PUCHAR scratch_va = NULL;
     PUCHAR ds64_va = NULL;
     PUCHAR in_ref_va = NULL;
+    ULONG cdm_alloc = DADA_ISP_CDM_BUF_BYTES;
+    ULONG scratch_alloc = 0u;
+    ULONG cfg_scratch_req = 0u;
+    ULONG cfg_cdm_req = 0u;
+    ULONGLONG scratch_pa = 0ULL;
     ULONG ref_offs[8] = {0};
     ULONG in_ref_offs[8] = {0};
     ULONG ds64_alloc = 0u;
@@ -4383,7 +4656,7 @@ NTSTATUS DadaIspIpeFrame(_In_ const DADA_ISP_IPE_FRAME_REQ *req, _Out_ DADA_ISP_
 
     const ULONGLONG in_pa_base = (ULONGLONG)MmGetPhysicalAddress(in_nv12_va).QuadPart;
     const ULONGLONG out_pa_base = (ULONGLONG)MmGetPhysicalAddress(out_nv12_va).QuadPart;
-    const ULONGLONG cdm_pa = (ULONGLONG)MmGetPhysicalAddress(cdm_va).QuadPart;
+    ULONGLONG cdm_pa = (ULONGLONG)MmGetPhysicalAddress(cdm_va).QuadPart;
     const ULONGLONG ds64_pa = ds64_va ? (ULONGLONG)MmGetPhysicalAddress(ds64_va).QuadPart : 0ULL;
     const ULONGLONG in_ref_pa = in_ref_va ? (ULONGLONG)MmGetPhysicalAddress(in_ref_va).QuadPart : 0ULL;
     const ULONGLONG raw_pa_base = chain_ofe ? (ULONGLONG)MmGetPhysicalAddress(raw_va).QuadPart : 0ULL;
@@ -4412,8 +4685,12 @@ NTSTATUS DadaIspIpeFrame(_In_ const DADA_ISP_IPE_FRAME_REQ *req, _Out_ DADA_ISP_
     if (chain_ofe) {
         RtlZeroMemory(raw_va, raw_alloc);
         UCHAR *raw_data = raw_va + pa8_off;
-        status = LoadCapturedRaw10(raw_data, raw_bytes);
-        if (!NT_SUCCESS(status)) goto cleanup;
+        if (in_req.Flags & DADA_ISP_IPE_FLAG_SYNTHETIC) {
+            FillSyntheticRaw10Pattern(raw_data, width, height);
+        } else {
+            status = LoadCapturedRaw10(raw_data, raw_bytes);
+            if (!NT_SUCCESS(status)) goto cleanup;
+        }
         StreamCacheCleanInvalidate(raw_va, raw_alloc);
         StreamCacheCleanInvalidate(in_nv12_va, nv12_alloc);
         KeMemoryBarrier();
@@ -4422,7 +4699,8 @@ NTSTATUS DadaIspIpeFrame(_In_ const DADA_ISP_IPE_FRAME_REQ *req, _Out_ DADA_ISP_
         reply->Step = 2u;
         ULONG ofe_cfg_rc = 0u, ofe_fp_res = 0u;
         status = RunOfePassOnIcp1(csr1, timeout_ms, width, height,
-                                  DADA_OFE_OUT_PORT_VIDEO_FULL, raw_pa, in_pa, cdm_pa,
+                                  DADA_OFE_OUT_PORT_VIDEO_FULL, raw_pa, in_pa,
+                                  &cdm_va, &cdm_pa, &cdm_alloc,
                                   &reply->OfeHandle, &ofe_cfg_rc, &ofe_fp_res);
         if (!NT_SUCCESS(status)) {
             fault_core = core1;
@@ -4440,7 +4718,7 @@ NTSTATUS DadaIspIpeFrame(_In_ const DADA_ISP_IPE_FRAME_REQ *req, _Out_ DADA_ISP_
             status = STATUS_DEVICE_HARDWARE_ERROR;
             goto cleanup;
         }
-        RtlZeroMemory(cdm_va, DADA_ISP_CDM_BUF_BYTES);
+        RtlZeroMemory(cdm_va, cdm_alloc);
     } else {
         for (ULONG i = 0u; i < y_bytes; i++) in_data[i] = (UCHAR)(0x20u + (i & 0x7Fu));
         for (ULONG i = 0u; i < uv_bytes; i++) in_data[y_bytes + i] = 0x80u;
@@ -4548,10 +4826,18 @@ NTSTATUS DadaIspIpeFrame(_In_ const DADA_ISP_IPE_FRAME_REQ *req, _Out_ DADA_ISP_
         goto destroy_ipe_handle;
     }
     {
-        const DADA_HFI_PKT_DEV_ASYNC_ACK_HDR *cack = (const DADA_HFI_PKT_DEV_ASYNC_ACK_HDR *)msg_buf;
-        reply->ConfigErrType = cack->error_type;
-        if (got >= sizeof(*cack) + 4u) reply->ConfigRc = *(const ULONG *)(msg_buf + sizeof(*cack));
-        if (cack->error_type != 0u || reply->ConfigRc != 0u) {
+        uint32_t cfg_err = 0u, cfg_rc = 0u, scratch_req = 0u, cdm_req = 0u;
+        if (DadaHfiParseIpeConfigIoAck(msg_buf, got, &cfg_err, &cfg_rc, &scratch_req, &cdm_req) != 0) {
+            status = STATUS_DATA_ERROR;
+            goto destroy_ipe_handle;
+        }
+        cfg_scratch_req = scratch_req;
+        cfg_cdm_req = cdm_req;
+        reply->ConfigErrType = cfg_err;
+        reply->ConfigRc = cfg_rc;
+        DbgPrint("dada_isp: IPE_CONFIG_IO err=%u rc=0x%08x scratchReq=%u cdmReq=%u\n",
+                 cfg_err, cfg_rc, cfg_scratch_req, cfg_cdm_req);
+        if (cfg_err != 0u || cfg_rc != 0u) {
             status = STATUS_DEVICE_HARDWARE_ERROR;
             goto destroy_ipe_handle;
         }
@@ -4560,7 +4846,36 @@ NTSTATUS DadaIspIpeFrame(_In_ const DADA_ISP_IPE_FRAME_REQ *req, _Out_ DADA_ISP_
         goto destroy_ipe_handle;
     }
 
-    /* Step 6: Stage IPE slout + iqSettings + ica_geo_params + IPE_FRAME_PROCESS and execute on ICP0 */
+    /* Step 6: Allocate dedicated IPE scratch buffer (from IPE_CONFIG_IO scratchMemSize) and grow
+     * cdmBuffer if needed so buffers[DADA_IPE_IMG_SCRATCH] never aliases or overflows cdm_va. */
+    if (cfg_scratch_req > DADA_IPE_SCRATCH_MAX_BYTES || cfg_cdm_req > DADA_ISP_CDM_BUF_MAX_BYTES) {
+        status = STATUS_INSUFFICIENT_RESOURCES;
+        goto destroy_ipe_handle;
+    }
+    scratch_alloc = NormalizeIpeScratchBytes(cfg_scratch_req);
+    scratch_va = AllocateIcpDma(scratch_alloc, MmCached);
+    if (!scratch_va) {
+        status = STATUS_INSUFFICIENT_RESOURCES;
+        goto destroy_ipe_handle;
+    }
+    scratch_pa = (ULONGLONG)MmGetPhysicalAddress(scratch_va).QuadPart;
+    RtlZeroMemory(scratch_va, scratch_alloc);
+    StreamCacheCleanInvalidate(scratch_va, scratch_alloc);
+    if (cfg_cdm_req > cdm_alloc) {
+        const ULONG bigger_cdm = NormalizeCdmBufBytes(cfg_cdm_req);
+        PUCHAR new_cdm_va = AllocateIcpDma(bigger_cdm, MmNonCached);
+        if (!new_cdm_va) {
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            goto destroy_ipe_handle;
+        }
+        RtlZeroMemory(new_cdm_va, bigger_cdm);
+        MmFreeContiguousMemorySpecifyCache(cdm_va, cdm_alloc, MmNonCached);
+        cdm_va = new_cdm_va;
+        cdm_pa = (ULONGLONG)MmGetPhysicalAddress(cdm_va).QuadPart;
+        cdm_alloc = bigger_cdm;
+    }
+
+    /* Stage IPE slout + iqSettings + ica_geo_params + IPE_FRAME_PROCESS and execute on ICP0 */
     reply->Step = 6u;
     UCHAR *slout0 = shmem0 + DADA_IPE_SHMEM_SLOUT_OFF;
     UCHAR *iq0 = shmem0 + DADA_IPE_SHMEM_IQ_OFF;
@@ -4578,8 +4893,9 @@ NTSTATUS DadaIspIpeFrame(_In_ const DADA_ISP_IPE_FRAME_REQ *req, _Out_ DADA_ISP_
                                     out_image_id, (ULONG)out_pa, (ULONG)(out_pa + y_bytes),
                                     shmem0_iova + DADA_IPE_SHMEM_SLOUT_OFF,
                                     shmem0_iova + DADA_IPE_SHMEM_IQ_OFF,
-                                    (ULONG)cdm_pa, DADA_ISP_CDM_BUF_BYTES,
+                                    (ULONG)cdm_pa, cdm_alloc,
                                     0x4950454650303031ULL) != 0 ||
+        DadaHfiSetIpeScratchBuffer(fp0, (ULONG)scratch_pa) != 0 ||
         ((cfg0->cmd_data.images[DADA_IPE_IMG_OUT_REF].format != 0u)
              ? (ds64_pa == 0ULL ||
                 DadaHfiSetIpeRefBuffers(fp0,
@@ -4763,7 +5079,7 @@ emergency_shutdown:
         }
         DbgPrint("dada_isp: IPE emergency_shutdown core=%u step=%u st=0x%08x ack=0x%08x dbg=%u (HwWedged=1, bus kept active)\n",
                  fault_idx, reply->Step, (ULONG)status, reply->FrameAckType, dbg_bytes);
-        (VOID)WriteKernelFile(L"\\??\\C:\\ProgramData\\Dada\\Isp\\ipe_cdm.bin", cdm_va, DADA_ISP_CDM_BUF_BYTES);
+        (VOID)WriteKernelFile(L"\\??\\C:\\ProgramData\\Dada\\Isp\\ipe_cdm.bin", cdm_va, cdm_alloc);
         if (fault_core == core1 && core1->SharedVa) {
             (VOID)WriteKernelFile(L"\\??\\C:\\ProgramData\\Dada\\Isp\\ofe_bl.bin",
                                   core1->SharedVa + DADA_HFI_SEC_HEAP_OFFSET, 0x20000u);
@@ -4787,10 +5103,21 @@ emergency_shutdown:
         if (nrt_diag.Valid) {
             PrependNrtTag(reply->DebugLog, &nrt_diag);
         }
+        if (reply->Step >= 5u) {
+            UCHAR cfg_tag[64] = {0};
+            ULONG pos = 0u;
+            AppendAsciiStr(cfg_tag, sizeof(cfg_tag), &pos, "CFG[scr=");
+            AppendHex32(cfg_tag, sizeof(cfg_tag), &pos, cfg_scratch_req);
+            AppendAsciiStr(cfg_tag, sizeof(cfg_tag), &pos, ",cdm=");
+            AppendHex32(cfg_tag, sizeof(cfg_tag), &pos, cfg_cdm_req);
+            AppendAsciiStr(cfg_tag, sizeof(cfg_tag), &pos, "] ");
+            PrependTagBuf(reply->DebugLog, cfg_tag, pos);
+        }
         if (reply->Step < 6u && !(chain_ofe && reply->Step == 2u)) {
             if (in_ref_va)   { StreamCacheCleanInvalidate(in_ref_va, in_ref_alloc); MmFreeContiguousMemorySpecifyCache(in_ref_va, in_ref_alloc, MmCached); }
             if (ds64_va)     { StreamCacheCleanInvalidate(ds64_va, ds64_alloc); MmFreeContiguousMemorySpecifyCache(ds64_va, ds64_alloc, MmCached); }
-            if (cdm_va)      MmFreeContiguousMemorySpecifyCache(cdm_va, DADA_ISP_CDM_BUF_BYTES, MmNonCached);
+            if (scratch_va)  { StreamCacheCleanInvalidate(scratch_va, scratch_alloc); MmFreeContiguousMemorySpecifyCache(scratch_va, scratch_alloc, MmCached); }
+            if (cdm_va)      MmFreeContiguousMemorySpecifyCache(cdm_va, cdm_alloc, MmNonCached);
             if (out_nv12_va) { StreamCacheCleanInvalidate(out_nv12_va, nv12_alloc); MmFreeContiguousMemorySpecifyCache(out_nv12_va, nv12_alloc, MmCached); }
             if (in_nv12_va)  { StreamCacheCleanInvalidate(in_nv12_va, nv12_alloc); MmFreeContiguousMemorySpecifyCache(in_nv12_va, nv12_alloc, MmCached); }
             if (raw_va)      { StreamCacheCleanInvalidate(raw_va, raw_alloc); MmFreeContiguousMemorySpecifyCache(raw_va, raw_alloc, MmCached); }
@@ -4856,7 +5183,7 @@ cleanup:
                                 saw_nrt ? log_core->LastNrtErrVld : other);
         }
         if (reply->Step >= 6u && cdm_va) {
-            (VOID)WriteKernelFile(L"\\??\\C:\\ProgramData\\Dada\\Isp\\ipe_cdm.bin", cdm_va, DADA_ISP_CDM_BUF_BYTES);
+            (VOID)WriteKernelFile(L"\\??\\C:\\ProgramData\\Dada\\Isp\\ipe_cdm.bin", cdm_va, cdm_alloc);
         }
         if (dbg_snap) {
             if (dbg_bytes > 0u && SaveRawDebugRingToFile(dbg_snap, dbg_bytes,
@@ -4870,6 +5197,16 @@ cleanup:
         }
         if (nrt_diag.Valid) {
             PrependNrtTag(reply->DebugLog, &nrt_diag);
+        }
+        if (reply->Step >= 5u) {
+            UCHAR cfg_tag[64] = {0};
+            ULONG pos = 0u;
+            AppendAsciiStr(cfg_tag, sizeof(cfg_tag), &pos, "CFG[scr=");
+            AppendHex32(cfg_tag, sizeof(cfg_tag), &pos, cfg_scratch_req);
+            AppendAsciiStr(cfg_tag, sizeof(cfg_tag), &pos, ",cdm=");
+            AppendHex32(cfg_tag, sizeof(cfg_tag), &pos, cfg_cdm_req);
+            AppendAsciiStr(cfg_tag, sizeof(cfg_tag), &pos, "] ");
+            PrependTagBuf(reply->DebugLog, cfg_tag, pos);
         }
         if (reply->Step >= 7u) {
             PrependSentinelTag(reply->DebugLog, sent_y_chg, sent_uv_chg, sent_b0, sent_b1);
@@ -4893,7 +5230,8 @@ cleanup:
             }
             if (in_ref_va)   { StreamCacheCleanInvalidate(in_ref_va, in_ref_alloc); MmFreeContiguousMemorySpecifyCache(in_ref_va, in_ref_alloc, MmCached); }
             if (ds64_va)     { StreamCacheCleanInvalidate(ds64_va, ds64_alloc); MmFreeContiguousMemorySpecifyCache(ds64_va, ds64_alloc, MmCached); }
-            if (cdm_va)      MmFreeContiguousMemorySpecifyCache(cdm_va, DADA_ISP_CDM_BUF_BYTES, MmNonCached);
+            if (scratch_va)  { StreamCacheCleanInvalidate(scratch_va, scratch_alloc); MmFreeContiguousMemorySpecifyCache(scratch_va, scratch_alloc, MmCached); }
+            if (cdm_va)      MmFreeContiguousMemorySpecifyCache(cdm_va, cdm_alloc, MmNonCached);
             if (out_nv12_va) { StreamCacheCleanInvalidate(out_nv12_va, nv12_alloc); MmFreeContiguousMemorySpecifyCache(out_nv12_va, nv12_alloc, MmCached); }
             if (in_nv12_va)  { StreamCacheCleanInvalidate(in_nv12_va, nv12_alloc); MmFreeContiguousMemorySpecifyCache(in_nv12_va, nv12_alloc, MmCached); }
             if (raw_va)      { StreamCacheCleanInvalidate(raw_va, raw_alloc); MmFreeContiguousMemorySpecifyCache(raw_va, raw_alloc, MmCached); }
@@ -4958,7 +5296,9 @@ static NTSTATUS ShutdownIcpInternal(_In_ ULONG core_mask, _Out_ DADA_ISP_BOOT_RE
                 }
                 core->ActiveOfeHandle = 0u;
             }
-            if (core->HwWedged || gCores[0].HwWedged || gCores[1].HwWedged) {
+            if (core->HwWedged || core->UnsafeToTeardown ||
+                gCores[0].HwWedged || gCores[1].HwWedged ||
+                gCores[0].UnsafeToTeardown || gCores[1].UnsafeToTeardown) {
                 /* NEVER call SET_REMOTE_STATE, PAS_SHUTDOWN, or DadaIspIcpBusRelease() when any core is wedged:
                  * shared ICP/CAMNOC_NRT AXI transactions could deadlock NOC and trigger SoC WDT reset. */
                 core->Booted = FALSE;
@@ -5016,7 +5356,18 @@ NTSTATUS DadaIspShutdownIcp(_In_ ULONG core_mask, _Out_ DADA_ISP_BOOT_REPLY *rep
         reply->OverallStatus = STATUS_DEVICE_BUSY;
         return STATUS_DEVICE_BUSY;
     }
+    if (gWarmIcpTimer != NULL) {
+        (VOID)WdfTimerStop(gWarmIcpTimer, FALSE);
+    }
+    const BOOLEAN was_warm_bus = gWarmIcpBusHeld;
+    gWarmIcpHeld = FALSE;
+    gWarmIcpBusHeld = FALSE;
     NTSTATUS overall = ShutdownIcpInternal(core_mask, reply);
+    if (was_warm_bus && !gCores[0].Booted && !gCores[1].Booted &&
+        !gCores[0].HwWedged && !gCores[1].HwWedged) {
+        DadaIspIcpBusRelease();
+        ReleaseIspHrTimerLocked();
+    }
     InterlockedExchange(&gIspBusy, 0);
     if (gStreamLock != NULL) WdfWaitLockRelease(gStreamLock);
     return overall;
@@ -5295,16 +5646,18 @@ NTSTATUS DadaIsp3aCtrl(_In_ const DADA_ISP_3A_REQ *req, _Out_ DADA_ISP_3A_REPLY 
 
     if (!gPending3aSet[in_req.LensId]) {
         DADA_3A_LENS_CAPS caps;
+        uint32_t d65_r = DADA_3A_Q8_ONE, d65_g = DADA_3A_Q8_ONE, d65_b = DADA_3A_Q8_ONE;
         RtlZeroMemory(&caps, sizeof(caps));
         (VOID)Dada3aGetDefaultLensCaps(in_req.LensId, &caps);
+        (VOID)Dada3aGetDefaultD65Gains(in_req.LensId, &d65_r, &d65_g, &d65_b);
         gPending3a[in_req.LensId].ae_mode = DADA_3A_MODE_AUTO;
         gPending3a[in_req.LensId].awb_mode = DADA_3A_MODE_AUTO;
         gPending3a[in_req.LensId].af_mode = caps.has_af ? DADA_3A_MODE_AUTO : DADA_3A_MODE_OFF;
         gPending3a[in_req.LensId].manual_exp_lines = caps.exp_lines_default;
         gPending3a[in_req.LensId].manual_gain_q8 = caps.gain_q8_default;
-        gPending3a[in_req.LensId].manual_gain_r_q8 = DADA_3A_Q8_ONE;
-        gPending3a[in_req.LensId].manual_gain_g_q8 = DADA_3A_Q8_ONE;
-        gPending3a[in_req.LensId].manual_gain_b_q8 = DADA_3A_Q8_ONE;
+        gPending3a[in_req.LensId].manual_gain_r_q8 = d65_r;
+        gPending3a[in_req.LensId].manual_gain_g_q8 = d65_g;
+        gPending3a[in_req.LensId].manual_gain_b_q8 = d65_b;
         gPending3a[in_req.LensId].manual_vcm_dac = caps.vcm_dac_inf;
         gPending3a[in_req.LensId].af_trigger = 0u;
         gPending3aSet[in_req.LensId] = TRUE;
@@ -5336,14 +5689,22 @@ NTSTATUS DadaIsp3aCtrl(_In_ const DADA_ISP_3A_REQ *req, _Out_ DADA_ISP_3A_REPLY 
             ctrl.af_trigger = in_req.AfTrigger;
         }
         gPending3a[in_req.LensId] = ctrl;
+        gPending3aGen[in_req.LensId]++;
         if (active_match && gStream.Ctx3a.initialized) {
             (VOID)Dada3aSetManual(&gStream.Ctx3a, &ctrl);
+            gPending3a[in_req.LensId].af_trigger = 0u;
+            gStream.Applied3aGen = gPending3aGen[in_req.LensId];
+            gStream.AeHoldoffFrames = 0u; /* Allow immediate manual AE/AF response */
+            gStream.AfHoldoffFrames = 0u;
         }
     } else if (in_req.Op == DADA_ISP_3A_OP_TRIGGER_AF) {
         ctrl.af_trigger = 1u;
         gPending3a[in_req.LensId] = ctrl;
+        gPending3aGen[in_req.LensId]++;
         if (active_match && gStream.Ctx3a.initialized) {
             (VOID)Dada3aTriggerAf(&gStream.Ctx3a);
+            gPending3a[in_req.LensId].af_trigger = 0u;
+            gStream.Applied3aGen = gPending3aGen[in_req.LensId];
         }
     } else if (in_req.Op != DADA_ISP_3A_OP_GET_STATUS) {
         status = STATUS_INVALID_PARAMETER;
@@ -5373,15 +5734,16 @@ NTSTATUS DadaIsp3aCtrl(_In_ const DADA_ISP_3A_REQ *req, _Out_ DADA_ISP_3A_REPLY 
             reply->Sharpness = (ULONGLONG)tel_sharp;
         }
     } else {
+        const ISP_LAST_3A_STATE *last = &gLast3aState[in_req.LensId];
         reply->AeMode = ctrl.ae_mode;
         reply->AwbMode = ctrl.awb_mode;
         reply->AfMode = ctrl.af_mode;
-        reply->ExpLines = ctrl.manual_exp_lines;
-        reply->GainQ8 = ctrl.manual_gain_q8;
-        reply->GainRQ8 = ctrl.manual_gain_r_q8;
-        reply->GainGQ8 = ctrl.manual_gain_g_q8;
-        reply->GainBQ8 = ctrl.manual_gain_b_q8;
-        reply->VcmDac = ctrl.manual_vcm_dac;
+        reply->ExpLines = (ctrl.ae_mode == DADA_3A_MODE_AUTO && last->Valid && last->ExpLines) ? last->ExpLines : ctrl.manual_exp_lines;
+        reply->GainQ8 = (ctrl.ae_mode == DADA_3A_MODE_AUTO && last->Valid && last->GainQ8) ? last->GainQ8 : ctrl.manual_gain_q8;
+        reply->GainRQ8 = (ctrl.awb_mode == DADA_3A_MODE_AUTO && last->Valid && last->GainRQ8) ? last->GainRQ8 : ctrl.manual_gain_r_q8;
+        reply->GainGQ8 = (ctrl.awb_mode == DADA_3A_MODE_AUTO && last->Valid && last->GainGQ8) ? last->GainGQ8 : ctrl.manual_gain_g_q8;
+        reply->GainBQ8 = (ctrl.awb_mode == DADA_3A_MODE_AUTO && last->Valid && last->GainBQ8) ? last->GainBQ8 : ctrl.manual_gain_b_q8;
+        reply->VcmDac = (ctrl.af_mode == DADA_3A_MODE_AUTO && last->Valid && last->VcmDac) ? last->VcmDac : ctrl.manual_vcm_dac;
         reply->AfState = DADA_AF_STATE_IDLE;
         reply->MeanLumaQ8 = gLast3aLumaQ8[in_req.LensId];
         reply->Sharpness = gLast3aSharpness[in_req.LensId];
@@ -5424,7 +5786,10 @@ static VOID StreamCacheCleanInvalidate(_In_opt_ PVOID va, _In_ ULONG bytes) {
 #endif
 }
 
-static NTSTATUS StreamOfeOpenAndConfig(ULONG width, ULONG height, ULONG bayer_order, ULONG timeout_ms) {
+static NTSTATUS StreamOfeOpenAndConfig(ULONG width, ULONG height, ULONG bayer_order,
+                                       _In_opt_ const DADA_HFI_IQ_3A_CFG *iq3a, ULONG timeout_ms,
+                                       _Out_opt_ ULONG *out_cdm_bytes) {
+    if (out_cdm_bytes) *out_cdm_bytes = 0u;
     ISP_CORE_RUNTIME *core1 = &gCores[1];
     if (core1->HwWedged) return STATUS_DEVICE_HARDWARE_ERROR;
     if (!core1->Booted || !core1->SharedVa) return STATUS_DEVICE_NOT_READY;
@@ -5474,13 +5839,21 @@ static NTSTATUS StreamOfeOpenAndConfig(ULONG width, ULONG height, ULONG bayer_or
         } else {
             UCHAR *slout1 = shmem1 + DADA_OFE_SHMEM_SLOUT_OFF;
             UCHAR *ofe_iq1 = shmem1 + DADA_OFE_SHMEM_IQ_OFF;
+            const ULONG ofe_iq1_iova = shmem1_iova + DADA_OFE_SHMEM_IQ_OFF;
+            uint32_t str_cdm_arr = 0u, str_cdm_tot = 0u;
             if (DadaHfiBuildOfeSlout(slout1, DADA_OFE_SHMEM_SLOUT_BYTES, width, height,
                                      DADA_OFE_OUT_PORT_VIDEO_FULL, 0u) != 0 ||
                 DadaHfiBuildOfeIqSettings(ofe_iq1, DADA_OFE_SHMEM_AUX_BYTES,
                                           DADA_OFE_FMT_MIPI_10, DADA_OFE_OUT_PORT_VIDEO_FULL,
-                                          DADA_OFE_FMT_LINEAR_NV12) != 0) {
+                                          DADA_OFE_FMT_LINEAR_NV12) != 0 ||
+                DadaHfiBuildOfeHostCdmWith3a(ofe_iq1 + DADA_OFE_HOST_CDM_IN_IQ_OFF, DADA_OFE_HOST_CDM_TOTAL_BYTES,
+                                             ofe_iq1_iova + DADA_OFE_HOST_CDM_IN_IQ_OFF,
+                                             DADA_OFE_OUT_PORT_VIDEO_FULL, DADA_OFE_FMT_LINEAR_NV12,
+                                             iq3a, &str_cdm_arr, &str_cdm_tot) != 0) {
                 st = STATUS_INVALID_PARAMETER;
             } else {
+                gStream.OfeHostCdmArrBytes = str_cdm_arr;
+                gStream.OfeHostCdmTotBytes = str_cdm_tot;
                 KeMemoryBarrier();
                 DADA_HFI_PKT_DEV_ASYNC_INDIRECT cfg_cmd;
                 DadaHfiBuildDevAsyncIndirect(&cfg_cmd, DADA_HFI_CMD_OFE_ASYNC_CMD_INDIRECT,
@@ -5493,10 +5866,10 @@ static NTSTATUS StreamOfeOpenAndConfig(ULONG width, ULONG height, ULONG bayer_or
                     Wr32(csr1, ICP_CSR_HOST2ICPINT, 1u);
                     st = HfiWaitForPacket(core1, csr1, DADA_HFI_MSG_OFE_ASYNC_CMD_INDIRECT_ACK, timeout_ms, msg_buf, sizeof(msg_buf), &got, &other);
                     if (NT_SUCCESS(st)) {
-                        const DADA_HFI_PKT_DEV_ASYNC_ACK_HDR *cack = (const DADA_HFI_PKT_DEV_ASYNC_ACK_HDR *)msg_buf;
-                        ULONG rc = (got >= sizeof(*cack) + 4u) ? *(const ULONG *)(msg_buf + sizeof(*cack)) : 0u;
-                        if (got < sizeof(*cack)) st = STATUS_DATA_ERROR;
-                        else if (cack->error_type != 0u || rc != 0u) st = STATUS_DEVICE_HARDWARE_ERROR;
+                        uint32_t cfg_err = 0u, rc = 0u, cdm_req = 0u;
+                        if (DadaHfiParseOfeConfigIoAck(msg_buf, got, &cfg_err, &rc, &cdm_req) != 0) st = STATUS_DATA_ERROR;
+                        else if (cfg_err != 0u || rc != 0u) st = STATUS_DEVICE_HARDWARE_ERROR;
+                        else if (out_cdm_bytes) *out_cdm_bytes = cdm_req;
                     } else if (st == STATUS_IO_TIMEOUT) {
                         if (core1->ActiveOfeHandle != 0u) {
                             DADA_HFI_PKT_DEV_ASYNC_DESTROY ab_cmd;
@@ -5527,31 +5900,53 @@ static NTSTATUS StreamOfeOpenAndConfig(ULONG width, ULONG height, ULONG bayer_or
     return st;
 }
 
-static NTSTATUS StreamOfeRunFrame(ULONG frame_idx, ULONG width, ULONG height,
-                                  ULONGLONG raw_pa, ULONGLONG nv12_pa, ULONGLONG cdm_pa, ULONG timeout_ms) {
+static NTSTATUS StreamOfeSubmitFrame(ULONG frame_idx, ULONG width, ULONG height,
+                                     ULONGLONG raw_pa, ULONGLONG nv12_pa,
+                                     ULONGLONG cdm_pa, ULONG cdm_bytes,
+                                     _In_opt_ const DADA_HFI_IQ_3A_CFG *iq3a) {
     ISP_CORE_RUNTIME *core1 = &gCores[1];
     if (core1->HwWedged) return STATUS_DEVICE_HARDWARE_ERROR;
     if (!core1->Booted || !core1->SharedVa || core1->ActiveOfeHandle == 0u) return STATUS_DEVICE_NOT_READY;
     if (!NT_SUCCESS(EnsureSmmuCameraConfigured())) return STATUS_DEVICE_CONFIGURATION_ERROR;
-    PUCHAR csr1 = MapMmio(core1->CsrPhys, DADA_ICP0_CSR_SIZE, FALSE);
-    if (!csr1) return STATUS_INSUFFICIENT_RESOURCES;
+    PUCHAR csr1 = gStream.Icp1CsrVa;
+    BOOLEAN csr1_local = FALSE;
+    if (!csr1) {
+        csr1 = MapMmio(core1->CsrPhys, DADA_ICP0_CSR_SIZE, FALSE);
+        if (!csr1) return STATUS_INSUFFICIENT_RESOURCES;
+        csr1_local = TRUE;
+    }
 
     if (gHfiLocks[1] != NULL) WdfWaitLockAcquire(gHfiLocks[1], NULL);
     UCHAR *shmem1 = core1->SharedVa + DADA_HFI_SHARED_MEM_OFFSET;
     const ULONG shmem1_iova = core1->HfiLayout.shared_mem_iova;
     const DADA_OFE_CONFIG_IO *cfg1 = (const DADA_OFE_CONFIG_IO *)(shmem1 + DADA_OFE_SHMEM_CONFIG_IO_OFF);
     const UCHAR *slout1 = shmem1 + DADA_OFE_SHMEM_SLOUT_OFF;
+    UCHAR *ofe_iq1 = shmem1 + DADA_OFE_SHMEM_IQ_OFF;
     const ULONG ofe_iq1_iova = shmem1_iova + DADA_OFE_SHMEM_IQ_OFF;
     DADA_OFE_FRAME_PROCESS *fp1 = (DADA_OFE_FRAME_PROCESS *)(shmem1 + DADA_OFE_SHMEM_FRAME_PROC_OFF);
-    const ULONG y_bytes = width * height;
+    const ULONG y_bytes = DadaHfiNv12DmaStride(width) * height;
     NTSTATUS st = STATUS_SUCCESS;
 
+    /* Rebuild 21-pair OFE Host CDM per frame so hardware MAIN_COLOR_XFORM tracks live 3A WB + CCM */
+    uint32_t dyn_cdm_arr = 0u, dyn_cdm_tot = 0u;
+    if (DadaHfiBuildOfeHostCdmWith3a(ofe_iq1 + DADA_OFE_HOST_CDM_IN_IQ_OFF, DADA_OFE_HOST_CDM_TOTAL_BYTES,
+                                     ofe_iq1_iova + DADA_OFE_HOST_CDM_IN_IQ_OFF,
+                                     DADA_OFE_OUT_PORT_VIDEO_FULL, DADA_OFE_FMT_LINEAR_NV12,
+                                     iq3a, &dyn_cdm_arr, &dyn_cdm_tot) == 0) {
+        gStream.OfeHostCdmArrBytes = dyn_cdm_arr;
+        gStream.OfeHostCdmTotBytes = dyn_cdm_tot;
+    }
+    const ULONG str_cdm_arr = gStream.OfeHostCdmArrBytes ? gStream.OfeHostCdmArrBytes : (ULONG)sizeof(DADA_HFI_CDM_PROGRAM_ARRAY);
+    const ULONG str_cdm_tot = gStream.OfeHostCdmTotBytes ? gStream.OfeHostCdmTotBytes : (DADA_OFE_HOST_CDM_PAYLOAD_OFF + 4u + 21u * 8u);
+    gStream.LastHwDiag = 0u;
     if (DadaHfiBuildOfeFrameProcess(fp1, (uint32_t)(frame_idx + 1u),
                                     DADA_OFE_IN_PORT_FE0, (ULONG)raw_pa,
                                     DADA_OFE_OUT_PORT_VIDEO_FULL, (ULONG)nv12_pa, (ULONG)(nv12_pa + y_bytes),
                                     shmem1_iova + DADA_OFE_SHMEM_SLOUT_OFF, DADA_OFE_SHMEM_SLOUT_BYTES,
-                                    (ULONG)cdm_pa, DADA_ISP_CDM_BUF_BYTES) != 0 ||
-        DadaHfiSetOfeIqSettings(fp1, ofe_iq1_iova, DADA_OFE_IQ_SETTINGS_BYTES) != 0) {
+                                    (ULONG)cdm_pa, cdm_bytes) != 0 ||
+        DadaHfiSetOfeIqSettings(fp1, ofe_iq1_iova, DADA_OFE_IQ_SETTINGS_BYTES) != 0 ||
+        DadaHfiSetOfeHostCdm(fp1, ofe_iq1_iova + DADA_OFE_HOST_CDM_IN_IQ_OFF,
+                             str_cdm_arr, str_cdm_tot) != 0) {
         st = STATUS_INVALID_PARAMETER;
     } else {
         fp1->frame_op_mode = OfeOpModeForHandleType(core1->ActiveOfeHandleType);
@@ -5569,41 +5964,82 @@ static NTSTATUS StreamOfeRunFrame(ULONG frame_idx, ULONG width, ULONG height,
             if (DadaHfiQueueWrite(core1->SharedVa, DADA_HFI_Q_CMD_INDEX, &fp_cmd, sizeof(fp_cmd)) != 0) {
                 st = STATUS_IO_DEVICE_ERROR;
             } else {
-                UCHAR msg_buf[256];
-                ULONG got = 0u, other = 0u;
                 Wr32(csr1, ICP_CSR_HOST2ICPINT, 1u);
-                st = HfiWaitForPacket(core1, csr1, DADA_HFI_MSG_OFE_ASYNC_CMD_INDIRECT_ACK, timeout_ms, msg_buf, sizeof(msg_buf), &got, &other);
-                if (NT_SUCCESS(st)) {
-                    const DADA_HFI_PKT_DEV_ASYNC_ACK_HDR *fack = (const DADA_HFI_PKT_DEV_ASYNC_ACK_HDR *)msg_buf;
-                    ULONG res = (got >= sizeof(*fack) + 4u) ? *(const ULONG *)(msg_buf + sizeof(*fack)) : 0u;
-                    if (got < sizeof(*fack)) {
-                        core1->HwWedged = TRUE;
-                        st = STATUS_DATA_ERROR;
-                    } else if (fack->error_type != 0u || res != 0u) {
-                        if (HfiFrameErrWedgesHw(fack->error_type, res)) {
-                            core1->HwWedged = TRUE;
-                        }
-                        st = STATUS_DEVICE_HARDWARE_ERROR;
-                    }
-                } else if (st == STATUS_IO_TIMEOUT || other == 0xDEAD0010u) {
-                    core1->HwWedged = TRUE;
-                }
             }
         }
     }
     if (gHfiLocks[1] != NULL) WdfWaitLockRelease(gHfiLocks[1]);
-    MmUnmapIoSpace(csr1, DADA_ICP0_CSR_SIZE);
+    if (csr1_local) MmUnmapIoSpace(csr1, DADA_ICP0_CSR_SIZE);
     return st;
+}
+
+static NTSTATUS StreamOfeWaitFrame(ULONG width, ULONG height, ULONGLONG raw_pa,
+                                   ULONGLONG nv12_pa, ULONG timeout_ms) {
+    ISP_CORE_RUNTIME *core1 = &gCores[1];
+    if (core1->HwWedged) return STATUS_DEVICE_HARDWARE_ERROR;
+    if (!core1->Booted || !core1->SharedVa || core1->ActiveOfeHandle == 0u) return STATUS_DEVICE_NOT_READY;
+    PUCHAR csr1 = gStream.Icp1CsrVa;
+    BOOLEAN csr1_local = FALSE;
+    if (!csr1) {
+        csr1 = MapMmio(core1->CsrPhys, DADA_ICP0_CSR_SIZE, FALSE);
+        if (!csr1) return STATUS_INSUFFICIENT_RESOURCES;
+        csr1_local = TRUE;
+    }
+
+    if (gHfiLocks[1] != NULL) WdfWaitLockAcquire(gHfiLocks[1], NULL);
+    UCHAR msg_buf[256];
+    ULONG got = 0u, other = 0u;
+    NTSTATUS st = HfiWaitForPacket(core1, csr1, DADA_HFI_MSG_OFE_ASYNC_CMD_INDIRECT_ACK, timeout_ms, msg_buf, sizeof(msg_buf), &got, &other);
+    if (NT_SUCCESS(st)) {
+        const DADA_HFI_PKT_DEV_ASYNC_ACK_HDR *fack = (const DADA_HFI_PKT_DEV_ASYNC_ACK_HDR *)msg_buf;
+        ULONG res = (got >= sizeof(*fack) + 4u) ? *(const ULONG *)(msg_buf + sizeof(*fack)) : 0u;
+        if (got < sizeof(*fack)) {
+            core1->HwWedged = TRUE;
+            st = STATUS_DATA_ERROR;
+        } else if (fack->error_type != 0u || res != 0u) {
+            gStream.LastHwDiag = 0x10000000u | ((fack->error_type & 0xFFu) << 20u) | (res & 0xFFFFFu);
+            DbgPrint("dada_isp: StreamOfeRunFrame err=%u res=0x%08x w=%u h=%u raw=0x%llx nv12=0x%llx\n",
+                     fack->error_type, res, width, height, raw_pa, nv12_pa);
+            if (HfiFrameErrWedgesHw(fack->error_type, res)) {
+                core1->HwWedged = TRUE;
+            }
+            st = STATUS_DEVICE_HARDWARE_ERROR;
+        }
+    } else if (st == STATUS_IO_TIMEOUT || other == 0xDEAD0010u) {
+        gStream.LastHwDiag = 0x1F000000u | (other & 0x00FFFFFFu);
+        core1->HwWedged = TRUE;
+    }
+    if (gHfiLocks[1] != NULL) WdfWaitLockRelease(gHfiLocks[1]);
+    if (csr1_local) MmUnmapIoSpace(csr1, DADA_ICP0_CSR_SIZE);
+    return st;
+}
+
+static NTSTATUS StreamOfeRunFrame(ULONG frame_idx, ULONG width, ULONG height,
+                                  ULONGLONG raw_pa, ULONGLONG nv12_pa,
+                                  ULONGLONG cdm_pa, ULONG cdm_bytes,
+                                  _In_opt_ const DADA_HFI_IQ_3A_CFG *iq3a, ULONG timeout_ms) {
+    NTSTATUS st = StreamOfeSubmitFrame(frame_idx, width, height, raw_pa, nv12_pa, cdm_pa, cdm_bytes, iq3a);
+    if (!NT_SUCCESS(st)) return st;
+    return StreamOfeWaitFrame(width, height, raw_pa, nv12_pa, timeout_ms);
 }
 
 static NTSTATUS StreamIpeOpenAndConfig(ULONG in_w, ULONG in_h, ULONG out_w, ULONG out_h,
                                        ULONG ref_flags,
-                                       _In_opt_ const DADA_HFI_IQ_3A_CFG *iq3a, ULONG timeout_ms) {
+                                       _In_opt_ const DADA_HFI_IQ_3A_CFG *iq3a, ULONG timeout_ms,
+                                       _Out_opt_ ULONG *out_scratch_bytes,
+                                       _Out_opt_ ULONG *out_cdm_bytes) {
+    if (out_scratch_bytes) *out_scratch_bytes = 0u;
+    if (out_cdm_bytes) *out_cdm_bytes = 0u;
     ISP_CORE_RUNTIME *core0 = &gCores[0];
     if (core0->HwWedged) return STATUS_DEVICE_HARDWARE_ERROR;
     if (!core0->Booted || !core0->SharedVa) return STATUS_DEVICE_NOT_READY;
-    PUCHAR csr0 = MapMmio(core0->CsrPhys, DADA_ICP0_CSR_SIZE, FALSE);
-    if (!csr0) return STATUS_INSUFFICIENT_RESOURCES;
+    PUCHAR csr0 = gStream.Icp0CsrVa;
+    BOOLEAN csr0_local = FALSE;
+    if (!csr0) {
+        csr0 = MapMmio(core0->CsrPhys, DADA_ICP0_CSR_SIZE, FALSE);
+        if (!csr0) return STATUS_INSUFFICIENT_RESOURCES;
+        csr0_local = TRUE;
+    }
 
     if (gHfiLocks[0] != NULL) WdfWaitLockAcquire(gHfiLocks[0], NULL);
     UCHAR msg_buf[256];
@@ -5661,10 +6097,13 @@ static NTSTATUS StreamIpeOpenAndConfig(ULONG in_w, ULONG in_h, ULONG out_w, ULON
                 Wr32(csr0, ICP_CSR_HOST2ICPINT, 1u);
                 st = HfiWaitForPacket(core0, csr0, DADA_HFI_MSG_IPEBPS_ASYNC_CMD_INDIRECT_ACK, timeout_ms, msg_buf, sizeof(msg_buf), &got, &other);
                 if (NT_SUCCESS(st)) {
-                    const DADA_HFI_PKT_DEV_ASYNC_ACK_HDR *cack = (const DADA_HFI_PKT_DEV_ASYNC_ACK_HDR *)msg_buf;
-                    ULONG rc = (got >= sizeof(*cack) + 4u) ? *(const ULONG *)(msg_buf + sizeof(*cack)) : 0u;
-                    if (got < sizeof(*cack)) st = STATUS_DATA_ERROR;
-                    else if (cack->error_type != 0u || rc != 0u) st = STATUS_DEVICE_HARDWARE_ERROR;
+                    uint32_t cfg_err = 0u, rc = 0u, scratch_req = 0u, cdm_req = 0u;
+                    if (DadaHfiParseIpeConfigIoAck(msg_buf, got, &cfg_err, &rc, &scratch_req, &cdm_req) != 0) st = STATUS_DATA_ERROR;
+                    else if (cfg_err != 0u || rc != 0u) st = STATUS_DEVICE_HARDWARE_ERROR;
+                    else {
+                        if (out_scratch_bytes) *out_scratch_bytes = scratch_req;
+                        if (out_cdm_bytes) *out_cdm_bytes = cdm_req;
+                    }
                 } else if (st == STATUS_IO_TIMEOUT) {
                     if (core0->ActiveIpeHandle != 0u) {
                         DADA_HFI_PKT_DEV_ASYNC_DESTROY ab_cmd;
@@ -5690,25 +6129,31 @@ static NTSTATUS StreamIpeOpenAndConfig(ULONG in_w, ULONG in_h, ULONG out_w, ULON
         }
     }
     if (gHfiLocks[0] != NULL) WdfWaitLockRelease(gHfiLocks[0]);
-    MmUnmapIoSpace(csr0, DADA_ICP0_CSR_SIZE);
+    if (csr0_local) MmUnmapIoSpace(csr0, DADA_ICP0_CSR_SIZE);
     return st;
 }
 
-static NTSTATUS StreamIpeRunFrame(ULONG frame_idx, ULONG in_w, ULONG in_h, ULONG out_w, ULONG out_h,
-                                  ULONGLONG in_pa, ULONGLONG out_pa, ULONGLONG cdm_pa,
-                                  _In_opt_ const DADA_HFI_IQ_3A_CFG *iq3a, ULONG timeout_ms) {
+static NTSTATUS StreamIpeSubmitFrame(ULONG frame_idx, ULONG in_w, ULONG in_h, ULONG out_w, ULONG out_h,
+                                     ULONGLONG in_pa, ULONGLONG out_pa,
+                                     ULONGLONG cdm_pa, ULONG cdm_bytes, ULONGLONG scratch_pa,
+                                     _In_opt_ const DADA_HFI_IQ_3A_CFG *iq3a) {
     ISP_CORE_RUNTIME *core0 = &gCores[0];
     if (core0->HwWedged) return STATUS_DEVICE_HARDWARE_ERROR;
     if (!core0->Booted || !core0->SharedVa || core0->ActiveIpeHandle == 0u) return STATUS_DEVICE_NOT_READY;
     if (!NT_SUCCESS(EnsureSmmuCameraConfigured())) return STATUS_DEVICE_CONFIGURATION_ERROR;
-    const ULONG in_y_bytes = in_w * in_h;
-    const ULONG out_y_bytes = out_w * out_h;
-    if (in_pa == 0ULL || out_pa == 0ULL || cdm_pa == 0ULL ||
-        ((in_pa | (in_pa + in_y_bytes) | out_pa | (out_pa + out_y_bytes) | cdm_pa) & 0xFFULL) != 0ULL) {
+    const ULONG in_y_bytes = DadaHfiNv12DmaStride(in_w) * in_h;
+    const ULONG out_y_bytes = DadaHfiNv12DmaStride(out_w) * out_h;
+    if (in_pa == 0ULL || out_pa == 0ULL || cdm_pa == 0ULL || scratch_pa == 0ULL ||
+        ((in_pa | (in_pa + in_y_bytes) | out_pa | (out_pa + out_y_bytes) | cdm_pa | scratch_pa) & 0xFFULL) != 0ULL) {
         return STATUS_INVALID_PARAMETER;
     }
-    PUCHAR csr0 = MapMmio(core0->CsrPhys, DADA_ICP0_CSR_SIZE, FALSE);
-    if (!csr0) return STATUS_INSUFFICIENT_RESOURCES;
+    PUCHAR csr0 = gStream.Icp0CsrVa;
+    BOOLEAN csr0_local = FALSE;
+    if (!csr0) {
+        csr0 = MapMmio(core0->CsrPhys, DADA_ICP0_CSR_SIZE, FALSE);
+        if (!csr0) return STATUS_INSUFFICIENT_RESOURCES;
+        csr0_local = TRUE;
+    }
 
     if (gHfiLocks[0] != NULL) WdfWaitLockAcquire(gHfiLocks[0], NULL);
     UCHAR *shmem0 = core0->SharedVa + DADA_HFI_SHARED_MEM_OFFSET;
@@ -5735,8 +6180,9 @@ static NTSTATUS StreamIpeRunFrame(ULONG frame_idx, ULONG in_w, ULONG in_h, ULONG
                                     DADA_IPE_IMG_OUT_DISPLAY, (ULONG)out_pa, (ULONG)(out_pa + out_y_bytes),
                                     shmem0_iova + DADA_IPE_SHMEM_SLOUT_OFF,
                                     shmem0_iova + DADA_IPE_SHMEM_IQ_OFF,
-                                    (ULONG)cdm_pa, DADA_ISP_CDM_BUF_BYTES,
+                                    (ULONG)cdm_pa, cdm_bytes,
                                     0x5354524946500000ULL | (ULONGLONG)frame_idx) != 0 ||
+        DadaHfiSetIpeScratchBuffer(fp0, (ULONG)scratch_pa) != 0 ||
         (cfg0->cmd_data.images[DADA_IPE_IMG_OUT_REF].format != 0u &&
          (gStream.RefDs64Pa == 0ULL || gStream.RefDs64AllocBytes < stream_ref_total ||
           DadaHfiSetIpeRefBuffers(fp0,
@@ -5783,30 +6229,61 @@ static NTSTATUS StreamIpeRunFrame(ULONG frame_idx, ULONG in_w, ULONG in_h, ULONG
         if (DadaHfiQueueWrite(core0->SharedVa, DADA_HFI_Q_CMD_INDEX, &fp0_cmd, sizeof(fp0_cmd)) != 0) {
             st = STATUS_IO_DEVICE_ERROR;
         } else {
-            UCHAR msg_buf[256];
-            ULONG got = 0u, other = 0u;
             Wr32(csr0, ICP_CSR_HOST2ICPINT, 1u);
-            st = HfiWaitForPacket(core0, csr0, DADA_HFI_MSG_IPEBPS_ASYNC_CMD_INDIRECT_ACK, timeout_ms, msg_buf, sizeof(msg_buf), &got, &other);
-            if (NT_SUCCESS(st)) {
-                const DADA_HFI_PKT_DEV_ASYNC_ACK_HDR *fack = (const DADA_HFI_PKT_DEV_ASYNC_ACK_HDR *)msg_buf;
-                ULONG res = (got >= sizeof(*fack) + 4u) ? *(const ULONG *)(msg_buf + sizeof(*fack)) : 0u;
-                if (got < sizeof(*fack)) {
-                    core0->HwWedged = TRUE;
-                    st = STATUS_DATA_ERROR;
-                } else if (fack->error_type != 0u || res != 0u) {
-                    if (HfiFrameErrWedgesHw(fack->error_type, res)) {
-                        core0->HwWedged = TRUE;
-                    }
-                    st = STATUS_DEVICE_HARDWARE_ERROR;
-                }
-            } else if (st == STATUS_IO_TIMEOUT || other == 0xDEAD0010u) {
-                core0->HwWedged = TRUE;
-            }
         }
     }
     if (gHfiLocks[0] != NULL) WdfWaitLockRelease(gHfiLocks[0]);
-    MmUnmapIoSpace(csr0, DADA_ICP0_CSR_SIZE);
+    if (csr0_local) MmUnmapIoSpace(csr0, DADA_ICP0_CSR_SIZE);
     return st;
+}
+
+static NTSTATUS StreamIpeWaitFrame(ULONG in_w, ULONG in_h, ULONG out_w, ULONG out_h, ULONG timeout_ms) {
+    ISP_CORE_RUNTIME *core0 = &gCores[0];
+    if (core0->HwWedged) return STATUS_DEVICE_HARDWARE_ERROR;
+    if (!core0->Booted || !core0->SharedVa || core0->ActiveIpeHandle == 0u) return STATUS_DEVICE_NOT_READY;
+    PUCHAR csr0 = gStream.Icp0CsrVa;
+    BOOLEAN csr0_local = FALSE;
+    if (!csr0) {
+        csr0 = MapMmio(core0->CsrPhys, DADA_ICP0_CSR_SIZE, FALSE);
+        if (!csr0) return STATUS_INSUFFICIENT_RESOURCES;
+        csr0_local = TRUE;
+    }
+
+    if (gHfiLocks[0] != NULL) WdfWaitLockAcquire(gHfiLocks[0], NULL);
+    UCHAR msg_buf[256];
+    ULONG got = 0u, other = 0u;
+    NTSTATUS st = HfiWaitForPacket(core0, csr0, DADA_HFI_MSG_IPEBPS_ASYNC_CMD_INDIRECT_ACK, timeout_ms, msg_buf, sizeof(msg_buf), &got, &other);
+    if (NT_SUCCESS(st)) {
+        const DADA_HFI_PKT_DEV_ASYNC_ACK_HDR *fack = (const DADA_HFI_PKT_DEV_ASYNC_ACK_HDR *)msg_buf;
+        ULONG res = (got >= sizeof(*fack) + 4u) ? *(const ULONG *)(msg_buf + sizeof(*fack)) : 0u;
+        if (got < sizeof(*fack)) {
+            core0->HwWedged = TRUE;
+            st = STATUS_DATA_ERROR;
+        } else if (fack->error_type != 0u || res != 0u) {
+            gStream.LastHwDiag = 0x20000000u | ((fack->error_type & 0xFFu) << 20u) | (res & 0xFFFFFu);
+            DbgPrint("dada_isp: StreamIpeRunFrame err=%u res=0x%08x in=%ux%u out=%ux%u\n",
+                     fack->error_type, res, in_w, in_h, out_w, out_h);
+            if (HfiFrameErrWedgesHw(fack->error_type, res)) {
+                core0->HwWedged = TRUE;
+            }
+            st = STATUS_DEVICE_HARDWARE_ERROR;
+        }
+    } else if (st == STATUS_IO_TIMEOUT || other == 0xDEAD0010u) {
+        gStream.LastHwDiag = 0x2F000000u | (other & 0x00FFFFFFu);
+        core0->HwWedged = TRUE;
+    }
+    if (gHfiLocks[0] != NULL) WdfWaitLockRelease(gHfiLocks[0]);
+    if (csr0_local) MmUnmapIoSpace(csr0, DADA_ICP0_CSR_SIZE);
+    return st;
+}
+
+static NTSTATUS StreamIpeRunFrame(ULONG frame_idx, ULONG in_w, ULONG in_h, ULONG out_w, ULONG out_h,
+                                  ULONGLONG in_pa, ULONGLONG out_pa,
+                                  ULONGLONG cdm_pa, ULONG cdm_bytes, ULONGLONG scratch_pa,
+                                  _In_opt_ const DADA_HFI_IQ_3A_CFG *iq3a, ULONG timeout_ms) {
+    NTSTATUS st = StreamIpeSubmitFrame(frame_idx, in_w, in_h, out_w, out_h, in_pa, out_pa, cdm_pa, cdm_bytes, scratch_pa, iq3a);
+    if (!NT_SUCCESS(st)) return st;
+    return StreamIpeWaitFrame(in_w, in_h, out_w, out_h, timeout_ms);
 }
 
 static VOID StreamDestroyIcpHandles(VOID) {
@@ -5836,6 +6313,7 @@ static VOID StreamDestroyIcpHandles(VOID) {
         PUCHAR csr1 = MapMmio(gCores[1].CsrPhys, DADA_ICP0_CSR_SIZE, FALSE);
         if (csr1) {
             if (gHfiLocks[1] != NULL) WdfWaitLockAcquire(gHfiLocks[1], NULL);
+            SleepMs(10u);
             DADA_HFI_PKT_DEV_ASYNC_DESTROY dst_cmd;
             DadaHfiBuildDevAsyncDestroy(&dst_cmd, DADA_HFI_CMD_OFE_ASYNC_CMD_DIRECT,
                                         DADA_HFI_OFE_OPCODE_DESTROY, gCores[1].ActiveOfeHandle,
@@ -5854,22 +6332,22 @@ static VOID StreamDestroyIcpHandles(VOID) {
     }
 }
 
-static VOID Nv12ResizeCopy(_In_reads_bytes_(src_w * src_h * 3u / 2u) const UCHAR *src,
-                           ULONG src_w, ULONG src_h,
+static VOID Nv12ResizeCopy(_In_reads_bytes_(src_stride * src_h * 3u / 2u) const UCHAR *src,
+                           ULONG src_w, ULONG src_h, ULONG src_stride,
                            _Out_writes_bytes_(dst_stride * dst_h * 3u / 2u) UCHAR *dst,
                            ULONG dst_w, ULONG dst_h, ULONG dst_stride) {
-    if (src_w == dst_w && src_h == dst_h && dst_stride == dst_w) {
-        RtlCopyMemory(dst, src, dst_w * dst_h + (dst_w * dst_h) / 2u);
+    if (src_w == dst_w && src_h == dst_h && src_stride == dst_w && dst_stride == dst_w) {
+        RtlCopyMemory(dst, src, (SIZE_T)dst_w * (SIZE_T)dst_h + ((SIZE_T)dst_w * (SIZE_T)dst_h) / 2u);
         return;
     }
     const UCHAR *src_y = src;
-    const UCHAR *src_uv = src + src_w * src_h;
+    const UCHAR *src_uv = src + (SIZE_T)src_stride * (SIZE_T)src_h;
     UCHAR *dst_y = dst;
-    UCHAR *dst_uv = dst + dst_stride * dst_h;
+    UCHAR *dst_uv = dst + (SIZE_T)dst_stride * (SIZE_T)dst_h;
     for (ULONG y = 0u; y < dst_h; y++) {
         const ULONG sy = (y * src_h) / dst_h;
-        const UCHAR *srow = src_y + sy * src_w;
-        UCHAR *drow = dst_y + y * dst_stride;
+        const UCHAR *srow = src_y + (SIZE_T)sy * (SIZE_T)src_stride;
+        UCHAR *drow = dst_y + (SIZE_T)y * (SIZE_T)dst_stride;
         if (src_w == dst_w) {
             RtlCopyMemory(drow, srow, dst_w);
         } else {
@@ -5884,8 +6362,8 @@ static VOID Nv12ResizeCopy(_In_reads_bytes_(src_w * src_h * 3u / 2u) const UCHAR
     const ULONG src_cw = src_w / 2u;
     for (ULONG y = 0u; y < dst_uv_h; y++) {
         const ULONG sy = (y * src_uv_h) / dst_uv_h;
-        const UCHAR *srow = src_uv + sy * src_w;
-        UCHAR *drow = dst_uv + y * dst_stride;
+        const UCHAR *srow = src_uv + (SIZE_T)sy * (SIZE_T)src_stride;
+        UCHAR *drow = dst_uv + (SIZE_T)y * (SIZE_T)dst_stride;
         if (src_w == dst_w) {
             RtlCopyMemory(drow, srow, dst_w);
         } else {
@@ -5973,12 +6451,16 @@ typedef struct _STREAM_DMA_CACHE_SLOT {
     MEMORY_CACHING_TYPE Cache;
 } STREAM_DMA_CACHE_SLOT;
 
-#define STREAM_DMA_SLOT_MID_NV12   0u
-#define STREAM_DMA_SLOT_OUT_NV12   1u
-#define STREAM_DMA_SLOT_CDM        2u
-#define STREAM_DMA_SLOT_REF_DS64   3u
-#define STREAM_DMA_SLOT_RAW_SYNTH  4u
-#define STREAM_DMA_SLOT_COUNT      5u
+#define STREAM_DMA_SLOT_MID_NV12    0u
+#define STREAM_DMA_SLOT_OUT_NV12    1u
+#define STREAM_DMA_SLOT_CDM         2u
+#define STREAM_DMA_SLOT_REF_DS64    3u
+#define STREAM_DMA_SLOT_RAW_SYNTH   4u
+#define STREAM_DMA_SLOT_IPE_SCRATCH 5u
+#define STREAM_DMA_SLOT_MID_NV12_B  6u
+#define STREAM_DMA_SLOT_IPE_CDM     7u
+#define STREAM_DMA_SLOT_OUT_NV12_B  8u
+#define STREAM_DMA_SLOT_COUNT       9u
 
 static STREAM_DMA_CACHE_SLOT gStreamDmaCache[STREAM_DMA_SLOT_COUNT] = {0};
 
@@ -5999,6 +6481,7 @@ static VOID StreamDmaCacheFreeAll(VOID) {
     for (ULONG i = 0u; i < STREAM_DMA_SLOT_COUNT; i++) {
         StreamDmaCacheFreeSlot(i);
     }
+    DadaSensorBusFreeDmaCache();
 }
 
 static NTSTATUS StreamDmaCacheAcquire(ULONG idx, ULONG bytes, MEMORY_CACHING_TYPE cache,
@@ -6047,8 +6530,12 @@ static VOID StreamDmaCacheRelease(ULONG idx, _Inout_ PUCHAR *va_io, ULONGLONG pa
     if (!va_io || *va_io == NULL) return;
     PUCHAR va = *va_io;
     *va_io = NULL;
+    const ULONG cache_cap = (idx == STREAM_DMA_SLOT_MID_NV12 || idx == STREAM_DMA_SLOT_MID_NV12_B ||
+                             idx == STREAM_DMA_SLOT_OUT_NV12 || idx == STREAM_DMA_SLOT_OUT_NV12_B)
+                                ? (80u * 1024u * 1024u)
+                                : (32u * 1024u * 1024u);
     if (idx < STREAM_DMA_SLOT_COUNT && alloc_bytes > 0u &&
-        alloc_bytes <= (32u * 1024u * 1024u) &&
+        alloc_bytes <= cache_cap &&
         gStreamDmaCache[idx].Va == NULL) {
         gStreamDmaCache[idx].Va = va;
         gStreamDmaCache[idx].Pa = pa;
@@ -6062,10 +6549,116 @@ static VOID StreamDmaCacheRelease(ULONG idx, _Inout_ PUCHAR *va_io, ULONGLONG pa
     MmFreeContiguousMemorySpecifyCache(va, alloc_bytes, cache);
 }
 
+static VOID TraceAppendDec32(CHAR *buf, ULONG cap, ULONG *pos, ULONG val) {
+    CHAR tmp[16];
+    ULONG n = 0u;
+    if (val == 0u) {
+        tmp[n++] = '0';
+    } else {
+        while (val > 0u && n < sizeof(tmp)) {
+            tmp[n++] = (CHAR)('0' + (val % 10u));
+            val /= 10u;
+        }
+    }
+    while (n > 0u && *pos + 1u < cap) {
+        buf[(*pos)++] = tmp[--n];
+    }
+}
+
+static VOID PersistStreamPerfSummaryLocked(VOID) {
+    if (gStream.PerfFrames < 3u) return;
+    const ULONG n = gStream.PerfFrames;
+    const ULONG poll_us = (ULONG)((gStream.PerfPollTicks / 10ULL) / (ULONGLONG)n);
+    const ULONG ofe_us  = (ULONG)((gStream.PerfOfeTicks  / 10ULL) / (ULONGLONG)n);
+    const ULONG ipe_us  = (ULONG)((gStream.PerfIpeTicks  / 10ULL) / (ULONGLONG)n);
+    const ULONG post_us = (ULONG)((gStream.PerfPostTicks / 10ULL) / (ULONGLONG)n);
+    const ULONG a3_us   = (ULONG)((gStream.Perf3aTicks   / 10ULL) / (ULONGLONG)n);
+    const ULONG copy_us = (ULONG)((gStream.PerfCopyTicks / 10ULL) / (ULONGLONG)n);
+    const ULONG tot_us  = poll_us + ofe_us + ipe_us + post_us + a3_us + copy_us;
+    CHAR buf[256];
+    ULONG pos = 0u;
+    const ULONG cap = sizeof(buf);
+    TraceAppendStr(buf, cap, &pos, "lens="); TraceAppendDec32(buf, cap, &pos, gStream.LensId);
+    TraceAppendStr(buf, cap, &pos, " nat=");  TraceAppendDec32(buf, cap, &pos, gStream.NativeWidth);
+    TraceAppendStr(buf, cap, &pos, "x");      TraceAppendDec32(buf, cap, &pos, gStream.NativeHeight);
+    TraceAppendStr(buf, cap, &pos, " out=");  TraceAppendDec32(buf, cap, &pos, gStream.OutputWidth);
+    TraceAppendStr(buf, cap, &pos, "x");      TraceAppendDec32(buf, cap, &pos, gStream.OutputHeight);
+    TraceAppendStr(buf, cap, &pos, "@");      TraceAppendDec32(buf, cap, &pos, gStream.RequestedFps);
+    TraceAppendStr(buf, cap, &pos, " n=");    TraceAppendDec32(buf, cap, &pos, n);
+    TraceAppendStr(buf, cap, &pos, " poll_us="); TraceAppendDec32(buf, cap, &pos, poll_us);
+    TraceAppendStr(buf, cap, &pos, " ofe_us=");  TraceAppendDec32(buf, cap, &pos, ofe_us);
+    TraceAppendStr(buf, cap, &pos, " ipe_us=");  TraceAppendDec32(buf, cap, &pos, ipe_us);
+    TraceAppendStr(buf, cap, &pos, " post_us="); TraceAppendDec32(buf, cap, &pos, post_us);
+    TraceAppendStr(buf, cap, &pos, " a3_us=");   TraceAppendDec32(buf, cap, &pos, a3_us);
+    TraceAppendStr(buf, cap, &pos, " copy_us="); TraceAppendDec32(buf, cap, &pos, copy_us);
+    TraceAppendStr(buf, cap, &pos, " tot_us=");  TraceAppendDec32(buf, cap, &pos, tot_us);
+    if (gStream.PerfLumaSeqCount > 0u) {
+        TraceAppendStr(buf, cap, &pos, " Y=");
+        const ULONG cnt = (gStream.PerfLumaSeqCount < 16u) ? gStream.PerfLumaSeqCount : 16u;
+        for (ULONG i = 0u; i < cnt; i++) {
+            if (i > 0u) TraceAppendStr(buf, cap, &pos, ",");
+            TraceAppendDec32(buf, cap, &pos, gStream.PerfLumaSeq[i]);
+        }
+    }
+    TraceAppendStr(buf, cap, &pos, "\r\n");
+    if (pos > 0u) {
+        (VOID)WriteKernelFile(L"\\??\\C:\\ProgramData\\Dada\\Isp\\stream_perf.txt",
+                              (const UCHAR *)buf, pos);
+    }
+}
+
+static VOID WarmIcpIdleTimerCallback(_In_ WDFTIMER Timer) {
+    UNREFERENCED_PARAMETER(Timer);
+    if (gStreamLock != NULL) WdfWaitLockAcquire(gStreamLock, NULL);
+    if (gWarmIcpHeld && !gStream.Active) {
+        gWarmIcpHeld = FALSE;
+        const BOOLEAN shut0 = gCores[0].Booted && !gCores[0].HwWedged;
+        const BOOLEAN shut1 = gCores[1].Booted && !gCores[1].HwWedged;
+        if (shut0 || shut1) {
+            DADA_ISP_BOOT_REPLY dummy;
+            (VOID)ShutdownIcpInternal(CoreMaskFromFlags(shut0, shut1), &dummy);
+        }
+        if (gWarmIcpBusHeld) {
+            if (!gCores[0].HwWedged && !gCores[1].HwWedged) {
+                DadaIspIcpBusRelease();
+            }
+            gWarmIcpBusHeld = FALSE;
+        }
+        ReleaseIspHrTimerLocked();
+    }
+    if (gStreamLock != NULL) WdfWaitLockRelease(gStreamLock);
+}
+
+static VOID EnsureWarmIcpTimerLocked(VOID) {
+    if (gWarmIcpTimer != NULL || gIspDevice == NULL) return;
+    WDF_TIMER_CONFIG tcfg;
+    WDF_TIMER_CONFIG_INIT(&tcfg, WarmIcpIdleTimerCallback);
+    WDF_OBJECT_ATTRIBUTES attrs;
+    WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
+    attrs.ExecutionLevel = WdfExecutionLevelPassive;
+    attrs.ParentObject = gIspDevice;
+    (VOID)WdfTimerCreate(&tcfg, &attrs, &gWarmIcpTimer);
+}
+
 static VOID StreamTeardownHardwareLocked(VOID) {
     if (!gStream.Active) return;
 
+    PersistStreamPerfSummaryLocked();
     (VOID)DadaFlashForceOff();
+
+    /* Drain any in-flight pipelined IPE0/OFE frames before stopping sensor/handles */
+    if (gStream.PipeIpeInFlight) {
+        (VOID)StreamIpeWaitFrame(gStream.NativeWidth, gStream.NativeHeight,
+                                 gStream.OutputWidth, gStream.OutputHeight, 500u);
+        gStream.PipeIpeInFlight = FALSE;
+    }
+    if (gStream.PipeOfeInFlight) {
+        const ULONGLONG drain_mid_pa = (gStream.PipeOfeMidIdx == 1u && gStream.MidNv12BPa != 0ULL)
+                                           ? gStream.MidNv12BPa : gStream.MidNv12Pa;
+        (VOID)StreamOfeWaitFrame(gStream.NativeWidth, gStream.NativeHeight,
+                                 gStream.PipeOfeRawPa, drain_mid_pa, 500u);
+        gStream.PipeOfeInFlight = FALSE;
+    }
 
     if (!gStream.Synthetic && gStream.LensId < DADA_LENS_COUNT) {
         (VOID)DadaVcmParkAndStandby(gStream.LensId);
@@ -6078,21 +6671,48 @@ static VOID StreamTeardownHardwareLocked(VOID) {
         gStream.SensorStream = NULL;
     }
 
+    if (gStream.Icp0CsrVa != NULL) {
+        MmUnmapIoSpace(gStream.Icp0CsrVa, DADA_ICP0_CSR_SIZE);
+        gStream.Icp0CsrVa = NULL;
+    }
+    if (gStream.Icp1CsrVa != NULL) {
+        MmUnmapIoSpace(gStream.Icp1CsrVa, DADA_ICP0_CSR_SIZE);
+        gStream.Icp1CsrVa = NULL;
+    }
+
     StreamDestroyIcpHandles();
     {
         const BOOLEAN shut0 = gStream.BootedIcp0ByStream && !gCores[0].HwWedged;
         const BOOLEAN shut1 = gStream.BootedIcp1ByStream && !gCores[1].HwWedged;
-        if (shut0 || shut1) {
-            DADA_ISP_BOOT_REPLY dummy;
-            (VOID)ShutdownIcpInternal(CoreMaskFromFlags(shut0, shut1), &dummy);
+        const BOOLEAN can_keep_warm = (!gShuttingDownDevice && gIspDevice != NULL &&
+                                       gStream.BusAcquiredByStream && (shut0 || shut1) &&
+                                       !gCores[0].HwWedged && !gCores[1].HwWedged);
+        if (can_keep_warm) {
+            EnsureWarmIcpTimerLocked();
+            if (gWarmIcpTimer != NULL) {
+                /* Keep ICP0/ICP1 + CAMNOC bus warm for 8s so lens switches, Photo <-> Video
+                 * switches, and still captures skip ~1.2s cold PAS/MDT reboot completely! */
+                gWarmIcpHeld = TRUE;
+                gWarmIcpBusHeld = TRUE;
+                gStream.BusAcquiredByStream = FALSE;
+                gStream.BootedIcp0ByStream = FALSE;
+                gStream.BootedIcp1ByStream = FALSE;
+                (VOID)WdfTimerStart(gWarmIcpTimer, WDF_REL_TIMEOUT_IN_MS(8000));
+            }
         }
-    }
-
-    if (gStream.BusAcquiredByStream) {
-        if (!gCores[0].HwWedged && !gCores[1].HwWedged) {
-            DadaIspIcpBusRelease();
+        if (!gWarmIcpHeld) {
+            if (shut0 || shut1) {
+                DADA_ISP_BOOT_REPLY dummy;
+                (VOID)ShutdownIcpInternal(CoreMaskFromFlags(shut0, shut1), &dummy);
+            }
+            if (gStream.BusAcquiredByStream) {
+                if (!gCores[0].HwWedged && !gCores[1].HwWedged) {
+                    DadaIspIcpBusRelease();
+                }
+                gStream.BusAcquiredByStream = FALSE;
+            }
+            ReleaseIspHrTimerLocked();
         }
-        gStream.BusAcquiredByStream = FALSE;
     }
 
     if (!gCores[0].HwWedged && !gCores[1].HwWedged) {
@@ -6100,6 +6720,8 @@ static VOID StreamTeardownHardwareLocked(VOID) {
                               gStream.RawAllocBytes, MmCached);
         StreamDmaCacheRelease(STREAM_DMA_SLOT_MID_NV12, &gStream.MidNv12Va, gStream.MidNv12Pa,
                               gStream.Nv12AllocBytes, gStream.MidNv12Caching);
+        StreamDmaCacheRelease(STREAM_DMA_SLOT_MID_NV12_B, &gStream.MidNv12BVa, gStream.MidNv12BPa,
+                              gStream.MidNv12BAllocBytes, gStream.MidNv12Caching);
         {
             const ULONG free_bytes = gStream.OutAllocBytes
                                          ? gStream.OutAllocBytes
@@ -6107,8 +6729,14 @@ static VOID StreamTeardownHardwareLocked(VOID) {
             StreamDmaCacheRelease(STREAM_DMA_SLOT_OUT_NV12, &gStream.OutNv12Va, gStream.OutNv12Pa,
                                   free_bytes, gStream.OutNv12Caching);
         }
+        StreamDmaCacheRelease(STREAM_DMA_SLOT_OUT_NV12_B, &gStream.OutNv12BVa, gStream.OutNv12BPa,
+                              gStream.OutAllocBBytes, gStream.OutNv12Caching);
         StreamDmaCacheRelease(STREAM_DMA_SLOT_CDM, &gStream.CdmVa, gStream.CdmPa,
-                              DADA_ISP_CDM_BUF_BYTES, MmNonCached);
+                              gStream.CdmAllocBytes ? gStream.CdmAllocBytes : DADA_ISP_CDM_BUF_BYTES, MmNonCached);
+        StreamDmaCacheRelease(STREAM_DMA_SLOT_IPE_CDM, &gStream.IpeCdmVa, gStream.IpeCdmPa,
+                              gStream.IpeCdmAllocBytes ? gStream.IpeCdmAllocBytes : DADA_ISP_CDM_BUF_BYTES, MmNonCached);
+        StreamDmaCacheRelease(STREAM_DMA_SLOT_IPE_SCRATCH, &gStream.IpeScratchVa, gStream.IpeScratchPa,
+                              gStream.IpeScratchAllocBytes, MmCached);
         StreamDmaCacheRelease(STREAM_DMA_SLOT_REF_DS64, &gStream.RefDs64Va, gStream.RefDs64Pa,
                               gStream.RefDs64AllocBytes, MmCached);
     }
@@ -6226,6 +6854,7 @@ NTSTATUS DadaIspStreamOpen(_In_opt_ WDFFILEOBJECT file_obj,
     gStream.LensId = in_req.LensId;
     gStream.Flags = in_req.Flags;
     gStream.TimeoutMs = timeout_ms;
+    gStream.RequestedFps = in_req.Fps;
     gStream.ActiveSlotCount = slots;
     gStream.Synthetic = synthetic;
     gStream.UseOfe = use_ofe;
@@ -6240,12 +6869,28 @@ NTSTATUS DadaIspStreamOpen(_In_opt_ WDFFILEOBJECT file_obj,
     DADA_SENSOR_MODE_INFO mode_info;
     RtlZeroMemory(&mode_info, sizeof(mode_info));
 
-    /* Step 1: Acquire ICP/CAMNOC bus & boot ICP cores BEFORE starting sensor TFE/CSID streaming */
+    /* Step 1: Acquire 1ms timer resolution + ICP/CAMNOC bus & boot ICP cores (or reuse warm ICP!) */
     reply->Step = 1u;
+    AcquireIspHrTimerLocked();
+    if (gWarmIcpTimer != NULL) {
+        (VOID)WdfTimerStop(gWarmIcpTimer, FALSE);
+    }
     if (!synthetic || use_ofe || use_ipe) {
-        status = DadaIspIcpBusAcquire();
-        if (NT_SUCCESS(status)) {
+        if (gWarmIcpHeld && gWarmIcpBusHeld) {
+            /* Reuse warm booted ICP0/ICP1 + CAMNOC bus (0 ms!) */
+            gWarmIcpHeld = FALSE;
+            gWarmIcpBusHeld = FALSE;
             gStream.BusAcquiredByStream = TRUE;
+            if (gCores[0].Booted) gStream.BootedIcp0ByStream = TRUE;
+            if (gCores[1].Booted) gStream.BootedIcp1ByStream = TRUE;
+            status = STATUS_SUCCESS;
+        } else {
+            status = DadaIspIcpBusAcquire();
+            if (NT_SUCCESS(status)) {
+                gStream.BusAcquiredByStream = TRUE;
+            }
+        }
+        if (NT_SUCCESS(status)) {
             if (use_ofe || use_ipe) {
                 const BOOLEAN need_boot0 = (use_ipe && !gCores[0].Booted);
                 const BOOLEAN need_boot1 = (use_ofe && !gCores[1].Booted);
@@ -6255,6 +6900,14 @@ NTSTATUS DadaIspStreamOpen(_In_opt_ WDFFILEOBJECT file_obj,
                     /* Track every core that actually booted so partial failure shuts it down cleanly */
                     if (need_boot0 && gCores[0].Booted) gStream.BootedIcp0ByStream = TRUE;
                     if (need_boot1 && gCores[1].Booted) gStream.BootedIcp1ByStream = TRUE;
+                }
+            }
+            if (NT_SUCCESS(status)) {
+                if (use_ipe && gCores[0].Booted && !gStream.Icp0CsrVa) {
+                    gStream.Icp0CsrVa = MapMmio(gCores[0].CsrPhys, DADA_ICP0_CSR_SIZE, FALSE);
+                }
+                if (use_ofe && gCores[1].Booted && !gStream.Icp1CsrVa) {
+                    gStream.Icp1CsrVa = MapMmio(gCores[1].CsrPhys, DADA_ICP0_CSR_SIZE, FALSE);
                 }
             }
         }
@@ -6282,16 +6935,37 @@ NTSTATUS DadaIspStreamOpen(_In_opt_ WDFFILEOBJECT file_obj,
     }
 
     /* Step 2: Start live sensor ring stream & query active mode geometry */
+    BOOLEAN highres_ica_retried = FALSE;
+    ULONG sensor_req_w = in_req.Width;
+    ULONG sensor_req_h = in_req.Height;
+    if (sensor_req_w > 4096u || sensor_req_h > 4096u) {
+        /* Free cached 1080p/4K DMA slots upfront so 8K/50MP allocations see unfragmented <4GB RAM */
+        StreamDmaCacheFreeAll();
+    }
+retry_sensor_mode:
     reply->Step = 2u;
     if (!synthetic) {
-        if (still_mode || in_req.Width > 4096u || in_req.Height > 4096u) {
-            StreamDmaCacheFreeAll();
-        }
         DADA_SENSOR_STREAM_CFG scfg;
         RtlZeroMemory(&scfg, sizeof(scfg));
         scfg.SlotCount = slots;
         status = DadaSensorStreamStartMode(&gStream.SensorStream, in_req.LensId,
-                                           in_req.Width, in_req.Height, in_req.Fps, &scfg);
+                                           sensor_req_w, sensor_req_h, in_req.Fps, &scfg);
+        if (status == STATUS_INSUFFICIENT_RESOURCES) {
+            StreamDmaCacheFreeAll();
+            status = DadaSensorStreamStartMode(&gStream.SensorStream, in_req.LensId,
+                                               sensor_req_w, sensor_req_h, in_req.Fps, &scfg);
+        }
+        if (status == STATUS_INSUFFICIENT_RESOURCES &&
+            !still_mode && !highres_ica_retried &&
+            (sensor_req_w > 4096u || sensor_req_h > 4096u)) {
+            /* Graceful 8K video resilience: if <4GB contiguous RAM cannot hold 8192x6144 RAW10,
+             * fall back to 4096x2304 native sensor + Titan 980 IPE0 ICA 1.875x hardware upscale. */
+            highres_ica_retried = TRUE;
+            sensor_req_w = 4096u;
+            sensor_req_h = 2304u;
+            StreamDmaCacheFreeAll();
+            goto retry_sensor_mode;
+        }
         if (!NT_SUCCESS(status)) goto fail;
         if (!DadaSensorStreamGetModeInfo(gStream.SensorStream, &mode_info)) {
             status = STATUS_INVALID_DEVICE_STATE;
@@ -6314,8 +6988,9 @@ NTSTATUS DadaIspStreamOpen(_In_opt_ WDFFILEOBJECT file_obj,
         goto fail;
     }
     const ULONGLONG raw_bytes64 = ((ULONGLONG)mode_info.frame_bytes + 0xFFULL) & ~0xFFULL;
-    const ULONGLONG native_nv12_64 = (ULONGLONG)native_w * (ULONGLONG)native_h +
-                                     ((ULONGLONG)native_w * (ULONGLONG)native_h) / 2ULL;
+    const ULONG mid_nv12_stride = DadaHfiNv12DmaStride(native_w);
+    const ULONGLONG native_nv12_64 = (ULONGLONG)mid_nv12_stride * (ULONGLONG)native_h +
+                                     (ULONGLONG)mid_nv12_stride * (ULONGLONG)(native_h / 2u);
     ULONG out_w = raw_only ? native_w : (in_req.Width ? (in_req.Width & ~1u) : native_w);
     ULONG out_h = raw_only ? native_h : (in_req.Height ? (in_req.Height & ~1u) : native_h);
     if (out_w < 16u || out_h < 16u || out_w > 8192u || out_h > 8192u) {
@@ -6323,6 +6998,9 @@ NTSTATUS DadaIspStreamOpen(_In_opt_ WDFFILEOBJECT file_obj,
         goto fail;
     }
     const ULONG out_stride = raw_only ? native_stride : out_w;
+    const ULONG out_nv12_stride = DadaHfiNv12DmaStride(out_w);
+    const ULONGLONG out_nv12_dma_64 = (ULONGLONG)out_nv12_stride * (ULONGLONG)out_h +
+                                      (ULONGLONG)out_nv12_stride * (ULONGLONG)(out_h / 2u);
     const ULONGLONG out_nv12_64 = (ULONGLONG)out_stride * (ULONGLONG)out_h +
                                   ((ULONGLONG)out_stride * (ULONGLONG)out_h) / 2ULL;
     const ULONGLONG out_fbytes64 = raw_only
@@ -6331,7 +7009,9 @@ NTSTATUS DadaIspStreamOpen(_In_opt_ WDFFILEOBJECT file_obj,
                                               ? ((ULONGLONG)out_stride * (ULONGLONG)out_h)
                                               : out_nv12_64);
     if (raw_bytes64 == 0ULL || raw_bytes64 > 0x20000000ULL ||
-        native_nv12_64 > 0x20000000ULL || out_nv12_64 > 0x20000000ULL || out_fbytes64 > 0x20000000ULL) {
+        mid_nv12_stride == 0u || out_nv12_stride == 0u ||
+        native_nv12_64 > 0x20000000ULL || out_nv12_dma_64 > 0x20000000ULL ||
+        out_nv12_64 > 0x20000000ULL || out_fbytes64 > 0x20000000ULL) {
         status = STATUS_INVALID_PARAMETER;
         goto fail;
     }
@@ -6356,6 +7036,8 @@ NTSTATUS DadaIspStreamOpen(_In_opt_ WDFFILEOBJECT file_obj,
     gStream.OutputWidth = out_w;
     gStream.OutputHeight = out_h;
     gStream.OutputStride = out_stride;
+    gStream.MidNv12Stride = mid_nv12_stride;
+    gStream.OutNv12Stride = out_nv12_stride;
     gStream.OutputFrameBytes = out_fbytes;
     gStream.BayerOrder = mode_info.bayer_order;
     gStream.IsFallback = (mode_info.is_fallback != 0u) || synthetic ||
@@ -6372,20 +7054,55 @@ NTSTATUS DadaIspStreamOpen(_In_opt_ WDFFILEOBJECT file_obj,
         status = StreamDmaCacheAcquire(STREAM_DMA_SLOT_MID_NV12, nv12_alloc, nv12_cache,
                                        (use_ofe || use_ipe) ? TRUE : FALSE,
                                        &gStream.MidNv12Va, &gStream.MidNv12Pa, &gStream.Nv12AllocBytes);
-        if (!NT_SUCCESS(status)) goto fail;
+        if (!NT_SUCCESS(status)) {
+            if (status == STATUS_INSUFFICIENT_RESOURCES &&
+                !still_mode && !synthetic && !highres_ica_retried &&
+                (native_w > 4096u || native_h > 4096u)) {
+                highres_ica_retried = TRUE;
+                if (gStream.SensorStream) {
+                    DadaSensorStreamStop(gStream.SensorStream);
+                    gStream.SensorStream = NULL;
+                }
+                StreamDmaCacheFreeAll();
+                sensor_req_w = 4096u;
+                sensor_req_h = 2304u;
+                goto retry_sensor_mode;
+            }
+            goto fail;
+        }
     }
     if (use_ipe || (synthetic && raw_only)) {
-        const ULONG out_alloc = raw_only ? raw_alloc : (ULONG)((out_nv12_64 + 0x1000ULL + 0xFFFULL) & ~0xFFFULL);
+        const ULONG out_alloc = raw_only ? raw_alloc : (ULONG)((out_nv12_dma_64 + 0x1000ULL + 0xFFFULL) & ~0xFFFULL);
         const MEMORY_CACHING_TYPE out_cache = raw_only ? MmNonCached : MmCached;
         gStream.OutNv12Caching = out_cache;
         status = StreamDmaCacheAcquire(STREAM_DMA_SLOT_OUT_NV12, out_alloc, out_cache, TRUE,
                                        &gStream.OutNv12Va, &gStream.OutNv12Pa, &gStream.OutAllocBytes);
-        if (!NT_SUCCESS(status)) goto fail;
+        if (!NT_SUCCESS(status)) {
+            if (status == STATUS_INSUFFICIENT_RESOURCES &&
+                !still_mode && !synthetic && !highres_ica_retried &&
+                (native_w > 4096u || native_h > 4096u)) {
+                highres_ica_retried = TRUE;
+                if (gStream.MidNv12Va) {
+                    StreamDmaCacheRelease(STREAM_DMA_SLOT_MID_NV12, &gStream.MidNv12Va,
+                                          gStream.MidNv12Pa, gStream.Nv12AllocBytes, gStream.MidNv12Caching);
+                    gStream.MidNv12Pa = 0ULL;
+                    gStream.Nv12AllocBytes = 0u;
+                }
+                if (gStream.SensorStream) {
+                    DadaSensorStreamStop(gStream.SensorStream);
+                    gStream.SensorStream = NULL;
+                }
+                StreamDmaCacheFreeAll();
+                sensor_req_w = 4096u;
+                sensor_req_h = 2304u;
+                goto retry_sensor_mode;
+            }
+            goto fail;
+        }
     }
     if (use_ofe || use_ipe) {
-        ULONG cdm_alloc = 0u;
         status = StreamDmaCacheAcquire(STREAM_DMA_SLOT_CDM, DADA_ISP_CDM_BUF_BYTES, MmNonCached, FALSE,
-                                       &gStream.CdmVa, &gStream.CdmPa, &cdm_alloc);
+                                       &gStream.CdmVa, &gStream.CdmPa, &gStream.CdmAllocBytes);
         if (!NT_SUCCESS(status)) goto fail;
     }
     if (use_ipe) {
@@ -6407,32 +7124,102 @@ NTSTATUS DadaIspStreamOpen(_In_opt_ WDFFILEOBJECT file_obj,
         if (!NT_SUCCESS(status)) goto fail;
     }
 
-    /* Step 4: Initialize 3A control context (FPS-aware & AWB closed-loop mode) BEFORE IPE0 IQ setup */
+    /* Step 4: Initialize 3A control context (FPS-aware, per-lens D65/carry-over seed, closed-loop AWB) BEFORE OFE/IPE0 setup */
     reply->Step = 4u;
     DADA_3A_HW_IQ_PARAMS init_iq;
     DADA_HFI_IQ_3A_CFG init_hfi_iq;
+    ULONG init_exp_lines = 0u, init_gain_q8 = 0u, init_vcm_dac = 0u;
     if (g3aLock != NULL) WdfWaitLockAcquire(g3aLock, NULL);
     (VOID)Dada3aInit(&gStream.Ctx3a, in_req.LensId, NULL, NULL);
     (VOID)Dada3aConfigureFps(&gStream.Ctx3a, in_req.Fps);
-    (VOID)Dada3aSetClosedLoopAwb(&gStream.Ctx3a, (!raw_only && !gray_l8 && enable_3a && (use_ipe || !use_ofe)) ? 1u : 0u);
+    (VOID)Dada3aSetClosedLoopAwb(&gStream.Ctx3a, (!raw_only && !gray_l8 && enable_3a && (use_ofe || use_ipe)) ? 1u : 0u);
+    if (!synthetic && !raw_only && !gray_l8 && enable_3a) {
+        const ISP_LAST_3A_STATE *last = &gLast3aState[in_req.LensId];
+        if (last->Valid) {
+            (VOID)Dada3aSeedState(&gStream.Ctx3a, last->ExpLines, last->GainQ8,
+                                  last->GainRQ8, last->GainGQ8, last->GainBQ8, last->VcmDac);
+        } else {
+            uint32_t d65_r = DADA_3A_Q8_ONE, d65_g = DADA_3A_Q8_ONE, d65_b = DADA_3A_Q8_ONE;
+            if (Dada3aGetDefaultD65Gains(in_req.LensId, &d65_r, &d65_g, &d65_b) == 0) {
+                (VOID)Dada3aSeedState(&gStream.Ctx3a, 0u, 0u, d65_r, d65_g, d65_b, 0u);
+            }
+        }
+    }
     if (!still_mode) {
         gLast3aLumaQ8[in_req.LensId] = 0u;
         gLast3aSharpness[in_req.LensId] = 0ULL;
     }
     if (gPending3aSet[in_req.LensId]) {
         (VOID)Dada3aSetManual(&gStream.Ctx3a, &gPending3a[in_req.LensId]);
+        gPending3a[in_req.LensId].af_trigger = 0u;
     }
+    gStream.Applied3aGen = gPending3aGen[in_req.LensId];
+    init_exp_lines = gStream.Ctx3a.out.exp_lines;
+    init_gain_q8 = gStream.Ctx3a.out.gain_q8;
+    init_vcm_dac = gStream.Ctx3a.out.vcm_dac;
     (VOID)Dada3aBuildHwIqParams(&gStream.Ctx3a, &init_iq);
     BuildHfiIq3aFromParams(&init_iq, &init_hfi_iq);
     if (g3aLock != NULL) WdfWaitLockRelease(g3aLock);
 
+    /* Apply initial exposure/gain to live sensor immediately so frame 0 starts at seeded AE */
+    if (!synthetic && !raw_only && enable_3a && gStream.SensorStream != NULL && init_exp_lines != 0u && init_gain_q8 != 0u) {
+        (VOID)DadaSensorBusApplyExposureGain(gStream.SensorStream, in_req.LensId, init_exp_lines, init_gain_q8);
+    }
+
     /* Step 5: Configure OFE/IPE0 from mode_info + initial 3A IQ and initialize VCM/OIS */
     reply->Step = 5u;
+    ULONG ofe_cdm_req = 0u, ipe_scratch_req = 0u, ipe_cdm_req = 0u;
     if (use_ofe) {
-        status = StreamOfeOpenAndConfig(native_w, native_h, mode_info.bayer_order, gStream.TimeoutMs);
+        status = StreamOfeOpenAndConfig(native_w, native_h, mode_info.bayer_order,
+                                        (!synthetic && !gray_l8 && enable_3a) ? &init_hfi_iq : NULL,
+                                        gStream.TimeoutMs, &ofe_cdm_req);
     }
     if (NT_SUCCESS(status) && use_ipe) {
-        status = StreamIpeOpenAndConfig(native_w, native_h, out_w, out_h, gStream.IpeRefFlags, &init_hfi_iq, gStream.TimeoutMs);
+        status = StreamIpeOpenAndConfig(native_w, native_h, out_w, out_h, gStream.IpeRefFlags, &init_hfi_iq, gStream.TimeoutMs,
+                                        &ipe_scratch_req, &ipe_cdm_req);
+    }
+    if (NT_SUCCESS(status) && (use_ofe || use_ipe)) {
+        const ULONG max_cdm_req = (ipe_cdm_req > ofe_cdm_req) ? ipe_cdm_req : ofe_cdm_req;
+        if (max_cdm_req > DADA_ISP_CDM_BUF_MAX_BYTES || ipe_scratch_req > DADA_IPE_SCRATCH_MAX_BYTES) {
+            status = STATUS_INSUFFICIENT_RESOURCES;
+        } else {
+            if (max_cdm_req > gStream.CdmAllocBytes) {
+                const ULONG bigger_cdm = NormalizeCdmBufBytes(max_cdm_req);
+                StreamDmaCacheRelease(STREAM_DMA_SLOT_CDM, &gStream.CdmVa, gStream.CdmPa,
+                                      gStream.CdmAllocBytes, MmNonCached);
+                gStream.CdmPa = 0ULL;
+                gStream.CdmAllocBytes = 0u;
+                status = StreamDmaCacheAcquire(STREAM_DMA_SLOT_CDM, bigger_cdm, MmNonCached, FALSE,
+                                               &gStream.CdmVa, &gStream.CdmPa, &gStream.CdmAllocBytes);
+            }
+            if (NT_SUCCESS(status) && use_ipe) {
+                const ULONG need_scratch = NormalizeIpeScratchBytes(ipe_scratch_req);
+                status = StreamDmaCacheAcquire(STREAM_DMA_SLOT_IPE_SCRATCH, need_scratch, MmCached, TRUE,
+                                               &gStream.IpeScratchVa, &gStream.IpeScratchPa, &gStream.IpeScratchAllocBytes);
+            }
+        }
+    }
+    /* Enable dual-core ICP1(OFE) || ICP0(IPE0) ping-pong pipelining for all live video streams (>=24fps)
+     * when >= 3 sensor ring slots are active and a 2nd mid-NV12 + dedicated IPE CDM fit below 4 GiB. */
+    if (NT_SUCCESS(status) && !synthetic && !raw_only && !gray_l8 && !still_mode &&
+        use_ofe && use_ipe && gStream.RequestedFps >= 24u &&
+        native_w <= 4096u && native_h <= 4096u &&
+        DadaSensorStreamGetSlotCount(gStream.SensorStream) >= 3u) {
+        const ULONG ipe_cdm_need = gStream.CdmAllocBytes ? gStream.CdmAllocBytes : DADA_ISP_CDM_BUF_BYTES;
+        if (NT_SUCCESS(StreamDmaCacheAcquire(STREAM_DMA_SLOT_MID_NV12_B, nv12_alloc, MmCached, TRUE,
+                                             &gStream.MidNv12BVa, &gStream.MidNv12BPa, &gStream.MidNv12BAllocBytes)) &&
+            NT_SUCCESS(StreamDmaCacheAcquire(STREAM_DMA_SLOT_IPE_CDM, ipe_cdm_need, MmNonCached, FALSE,
+                                             &gStream.IpeCdmVa, &gStream.IpeCdmPa, &gStream.IpeCdmAllocBytes))) {
+            gStream.PipelineEnabled = TRUE;
+            /* Acquire 2nd IPE0 output buffer for full 3-stage pipelining ONLY on 60fps modes (>=45fps):
+             * 30fps modes already hit locked 30.0 fps with 2-stage pipelining and lower latency! */
+            if (gStream.RequestedFps >= 45u &&
+                gStream.OutNv12Caching == MmCached && gStream.OutAllocBytes > 0u &&
+                NT_SUCCESS(StreamDmaCacheAcquire(STREAM_DMA_SLOT_OUT_NV12_B, gStream.OutAllocBytes, MmCached, TRUE,
+                                                 &gStream.OutNv12BVa, &gStream.OutNv12BPa, &gStream.OutAllocBBytes))) {
+                gStream.Pipe3StageEnabled = TRUE;
+            }
+        }
     }
     if (!NT_SUCCESS(status)) {
         if (synthetic) {
@@ -6469,6 +7256,9 @@ NTSTATUS DadaIspStreamOpen(_In_opt_ WDFFILEOBJECT file_obj,
     if (!synthetic && !raw_only) {
         if (lens->actuator_type != DADA_ACTUATOR_NONE) {
             (VOID)DadaVcmProbeAndInit(in_req.LensId, NULL);
+            if (enable_3a && init_vcm_dac != 0u) {
+                (VOID)DadaVcmSetPosition(in_req.LensId, init_vcm_dac, NULL);
+            }
         }
         if ((in_req.Flags & DADA_ISP_STREAM_FLAG_ENABLE_OIS) != 0u && lens->ois_type != DADA_OIS_NONE) {
             DADA_OIS_STATUS ois_st;
@@ -6501,6 +7291,538 @@ fail:
     if (gStreamLock != NULL) WdfWaitLockRelease(gStreamLock);
     reply->NtStatus = status;
     return status;
+}
+
+/* Fast L1-cached BT.709/sRGB luma tone curve LUT for linear 10-bit->8-bit OFE NV12 output.
+ * Preserves studio black pedestal (Y<=16 -> Y, zero shadow noise boost) and uses highlight-safe
+ * smartphone gamma (c=0.025, gamma=0.58, soft highlight ceiling 226 at studio 235) so bright
+ * screens/lamps remain readable without glaring white blowout. */
+static const UCHAR kDadaSrgbLumaLut[256] = {
+      0u,   1u,   2u,   3u,   4u,   5u,   6u,   7u,   8u,   9u,  10u,  11u,  12u,  13u,  14u,  15u,
+     16u,  19u,  21u,  24u,  26u,  29u,  31u,  33u,  35u,  37u,  39u,  41u,  42u,  44u,  46u,  48u,
+     49u,  51u,  53u,  54u,  56u,  57u,  59u,  60u,  62u,  63u,  64u,  66u,  67u,  69u,  70u,  71u,
+     73u,  74u,  75u,  76u,  78u,  79u,  80u,  81u,  83u,  84u,  85u,  86u,  87u,  88u,  90u,  91u,
+     92u,  93u,  94u,  95u,  96u,  97u,  98u,  99u, 101u, 102u, 103u, 104u, 105u, 106u, 107u, 108u,
+    109u, 110u, 111u, 112u, 113u, 114u, 115u, 116u, 117u, 118u, 119u, 119u, 120u, 121u, 122u, 123u,
+    124u, 125u, 126u, 127u, 128u, 129u, 130u, 130u, 131u, 132u, 133u, 134u, 135u, 136u, 137u, 137u,
+    138u, 139u, 140u, 141u, 142u, 143u, 143u, 144u, 145u, 146u, 147u, 148u, 148u, 149u, 150u, 151u,
+    152u, 152u, 153u, 154u, 155u, 156u, 156u, 157u, 158u, 159u, 160u, 160u, 161u, 162u, 163u, 163u,
+    164u, 165u, 166u, 166u, 167u, 168u, 169u, 169u, 170u, 171u, 172u, 172u, 173u, 174u, 175u, 175u,
+    176u, 177u, 178u, 178u, 179u, 180u, 180u, 181u, 182u, 183u, 183u, 184u, 185u, 185u, 186u, 187u,
+    187u, 188u, 189u, 190u, 190u, 191u, 192u, 192u, 193u, 194u, 194u, 195u, 196u, 196u, 197u, 198u,
+    198u, 199u, 200u, 200u, 201u, 202u, 202u, 203u, 204u, 204u, 205u, 206u, 206u, 207u, 208u, 208u,
+    209u, 210u, 210u, 211u, 212u, 212u, 213u, 213u, 214u, 215u, 215u, 216u, 217u, 217u, 218u, 219u,
+    219u, 220u, 220u, 221u, 222u, 222u, 223u, 224u, 224u, 225u, 225u, 226u, 227u, 228u, 229u, 230u,
+    231u, 232u, 233u, 234u, 235u, 236u, 237u, 238u, 239u, 240u, 241u, 242u, 243u, 244u, 245u, 246u
+};
+
+/* Fused exact-black-level subtraction + sRGB luma tone curve + gamma-matched chroma restoration +
+ * highlight purple-clip suppressor on NV12.
+ *
+ * 1. Exact Y black pedestal removal: Titan980 OFE MAIN_COLOR_XFORM multiplies 64-DN RAW10 sensor
+ *    black (256 in 12-bit) by row 0 of (BT601 * CCM * WB * digital_gain), lifting pure black to
+ *    Y_lin = 20..41 (which gamma turned into a milky Y=44..65 gray veil and caused AWB to meter
+ *    dark black!). Computing exact y_black from cst_m[0][0..2] restores true studio black Y=16.
+ * 2. Gamma-matched chroma restoration: applying sRGB gamma (~^0.45) to Y alone cuts color
+ *    saturation by 2x..3x in indoor/midtone scenes. Scaling (Cb-128, Cr-128) via a precomputed
+ *    256-entry LUT (tapered down in shadows to avoid chroma noise, capped at 1.75x) restores
+ *    rich, natural color while preserving the highlight purple-clip suppressor above ym >= 176. */
+static VOID BuildSrgbToneAndChromaLuts(_In_opt_ const DADA_HFI_IQ_3A_CFG *ofe_iq3a,
+                                       ULONG eff_gain_q8,
+                                       _Out_writes_(256) UCHAR eff_lut[256],
+                                       _Out_writes_(256) USHORT uv_scale_q8[256]) {
+    /* Compute exact 8-bit linear Y black level produced by OFE MAIN_COLOR_XFORM for 64-DN RAW10 */
+    ULONG y_black = 16u;
+    if (ofe_iq3a != NULL) {
+        int16_t cst_m[3][3];
+        DadaHfiComputeOfeColorXformMatrix(ofe_iq3a, cst_m);
+        const LONG row0_sum = (LONG)cst_m[0][0] + (LONG)cst_m[0][1] + (LONG)cst_m[0][2];
+        if (row0_sum > 0) {
+            const LONG y_blk_12 = (row0_sum * 256L + 512L) >> 10;
+            ULONG y_blk_8 = (ULONG)((y_blk_12 + 8L) >> 4);
+            if (y_blk_8 > 16u) y_black = y_blk_8;
+            if (y_black > 80u) y_black = 80u;
+        }
+    }
+
+    /* Gain-adaptive chroma cap & shadow floor:
+     * Keep full 1.75x vivid chroma restoration in bright daylight (<=3x gain), and smoothly
+     * taper down to 1.19x at high ISO (>=16x) while suppressing dark-floor chroma speckles. */
+    const ULONG gq8 = (eff_gain_q8 >= 256u) ? eff_gain_q8 : 256u;
+    ULONG max_cg = 448u;
+    if (gq8 >= 4096u) {
+        max_cg = 304u;
+    } else if (gq8 > 768u) {
+        max_cg = 448u - (((gq8 - 768u) * 144u) / (4096u - 768u));
+    }
+    ULONG floor_cg = 144u;
+    if (gq8 >= 2048u) {
+        floor_cg = 96u;
+    } else if (gq8 > 768u) {
+        floor_cg = 144u - (((gq8 - 768u) * 48u) / (2048u - 768u));
+    }
+
+    const ULONG span = (235u > y_black) ? (235u - y_black) : 1u;
+    for (ULONG i = 0u; i < 256u; i++) {
+        if (i <= y_black) {
+            eff_lut[i] = (i < 16u) ? (UCHAR)i : 16u;
+            uv_scale_q8[i] = (USHORT)floor_cg; /* Suppress dark-floor chroma noise */
+        } else if (i >= 235u) {
+            eff_lut[i] = kDadaSrgbLumaLut[i];
+            uv_scale_q8[i] = 0u;
+        } else {
+            const ULONG y_net = i - y_black;
+            const ULONG y_norm = 16u + ((y_net * 219u + (span >> 1)) / span);
+            const UCHAR y_out = kDadaSrgbLumaLut[(y_norm < 256u) ? y_norm : 255u];
+            eff_lut[i] = y_out;
+
+            if (i >= 232u) {
+                uv_scale_q8[i] = 0u;
+            } else if (i >= 200u) {
+                uv_scale_q8[i] = (USHORT)((232u - i) * 8u);
+            } else if (i >= 176u) {
+                uv_scale_q8[i] = 256u;
+            } else if (y_net <= 8u) {
+                /* Smooth shadow ramp from floor_cg up toward midtone chroma without amplifying dark grain */
+                const ULONG ramp_top = (max_cg > 288u) ? 288u : max_cg;
+                uv_scale_q8[i] = (USHORT)(floor_cg + ((y_net * (ramp_top - floor_cg)) >> 3));
+            } else {
+                const ULONG out_net = (y_out > 16u) ? (ULONG)(y_out - 16u) : 0u;
+                ULONG luma_ratio_q8 = (out_net * 256u) / y_net;
+                if (luma_ratio_q8 < 256u) luma_ratio_q8 = 256u;
+                ULONG cg = 256u + (((luma_ratio_q8 - 256u) * 192u) >> 8);
+                if (cg > max_cg) cg = max_cg;
+                uv_scale_q8[i] = (USHORT)cg;
+            }
+        }
+    }
+}
+
+/* Up to 6-core parallel post-processing worker pool (5 persistent kernel worker threads + caller thread).
+ * Uses 4 Oryon cores on 1080p and 6 Oryon cores on 4K (SM8750 has 8 all-big Oryon cores) so full
+ * 5-tap edge-preserving luma + 5-tap edge-preserving chroma denoise stays locked at 4K60! */
+#define DADA_POST_WORKERS 5u
+
+typedef struct _DADA_POST_JOB {
+    const UCHAR *SrcVa;
+    ULONG        SrcStride;
+    PUCHAR       DstVa;
+    ULONG        DstStride;
+    ULONG        Width;
+    ULONG        Height;
+    BOOLEAN      InvalidateSrc;
+    UCHAR        LumaDenoiseTh;     /* 0=off (bright daylight), 4..16 linear DN edge threshold */
+    BOOLEAN      LumaStrong;        /* TRUE at >=4x ISO: 4c+3*(L+R+U+D)>>4 vs gentle 4c+(L+R+U+D)>>3 */
+    UCHAR        UvDenoiseTh;       /* 6..22 per-channel chroma edge threshold (5-tap cross bilateral) */
+    UCHAR        EffLut[256];
+    USHORT       UvScaleQ8[256];
+} DADA_POST_JOB;
+
+typedef struct _DADA_POST_POOL {
+    BOOLEAN        Initialized;
+    volatile LONG  Stop;
+    ULONG          ActiveCount;
+    PKTHREAD       Threads[DADA_POST_WORKERS];
+    KEVENT         StartEvt[DADA_POST_WORKERS];
+    KEVENT         DoneEvt[DADA_POST_WORKERS];
+    ULONG          BandY0[DADA_POST_WORKERS];
+    ULONG          BandY1[DADA_POST_WORKERS];
+    DADA_POST_JOB  Job;
+} DADA_POST_POOL;
+
+static DADA_POST_POOL gPostPool = {0};
+
+static __forceinline LONG EpPick(LONG c, LONG n, LONG th, ULONG th2) {
+    /* Branchless ARM64 CSEL: accept neighbor n iff |n - c| <= th, else keep center c. */
+    return ((ULONG)(n - c + th) <= th2) ? n : c;
+}
+
+static VOID RunSrgbPostBand(_In_ const DADA_POST_JOB *job, ULONG y_start, ULONG y_end) {
+    const ULONG pair_w = job->Width & ~1u;
+    const ULONG y0 = y_start & ~1u;
+    const ULONG y1 = y_end & ~1u;
+    if (y1 <= y0 || pair_w < 2u) return;
+
+    const UCHAR *src_va = job->SrcVa;
+    const ULONG src_stride = job->SrcStride;
+    PUCHAR dst_va = job->DstVa;
+    const ULONG dst_stride = job->DstStride;
+    const UCHAR *src_uv_base = src_va + (SIZE_T)src_stride * (SIZE_T)job->Height;
+    PUCHAR dst_uv_base = dst_va + (SIZE_T)dst_stride * (SIZE_T)job->Height;
+    const UCHAR *eff_lut = job->EffLut;
+    const USHORT *uv_scale_q8 = job->UvScaleQ8;
+    const LONG y_th = (LONG)job->LumaDenoiseTh;
+    const ULONG y_th2 = (ULONG)(y_th * 2);
+    const BOOLEAN y_strong = job->LumaStrong;
+    const LONG uv_th = (LONG)job->UvDenoiseTh;
+    const ULONG uv_th2 = (ULONG)(uv_th * 2);
+
+    /* Step A: Parallel per-band cache invalidation of IPE0 MmCached DMA output */
+    if (job->InvalidateSrc) {
+        const SIZE_T y_off  = (SIZE_T)y0 * (SIZE_T)src_stride;
+        const ULONG  y_len  = (y1 - y0) * src_stride;
+        const SIZE_T uv_off = (SIZE_T)(y0 >> 1) * (SIZE_T)src_stride;
+        const ULONG  uv_len = ((y1 - y0) >> 1) * src_stride;
+        StreamCacheCleanInvalidate((PVOID)(src_va + y_off), y_len);
+        StreamCacheCleanInvalidate((PVOID)(src_uv_base + uv_off), uv_len);
+    }
+
+    /* Step B: Y plane — pure sequential LUT copy in bright daylight, or branchless 5-tap cross
+     * edge-preserving linear-domain denoise + sRGB LUT at >=1.25x ISO. Vertical neighbors are
+     * clamped inside [y0, y1 - 1] so parallel bands have zero inter-band cache races! */
+    if (y_th == 0 || pair_w < 4u) {
+        for (ULONG y = y0; y < y1; y++) {
+            const UCHAR *srow = src_va + (SIZE_T)y * (SIZE_T)src_stride;
+            PUCHAR drow = dst_va + (SIZE_T)y * (SIZE_T)dst_stride;
+            ULONG x = 0u;
+            for (; x + 8u <= pair_w; x += 8u) {
+                const ULONGLONG packed =
+                    ((ULONGLONG)eff_lut[srow[x + 0u]]) |
+                    ((ULONGLONG)eff_lut[srow[x + 1u]] << 8) |
+                    ((ULONGLONG)eff_lut[srow[x + 2u]] << 16) |
+                    ((ULONGLONG)eff_lut[srow[x + 3u]] << 24) |
+                    ((ULONGLONG)eff_lut[srow[x + 4u]] << 32) |
+                    ((ULONGLONG)eff_lut[srow[x + 5u]] << 40) |
+                    ((ULONGLONG)eff_lut[srow[x + 6u]] << 48) |
+                    ((ULONGLONG)eff_lut[srow[x + 7u]] << 56);
+                *(UNALIGNED ULONGLONG *)(drow + x) = packed;
+            }
+            for (; x < pair_w; x++) {
+                drow[x] = eff_lut[srow[x]];
+            }
+        }
+    } else if (y_strong) {
+        for (ULONG y = y0; y < y1; y++) {
+            const UCHAR *srow = src_va + (SIZE_T)y * (SIZE_T)src_stride;
+            const UCHAR *sup  = (y > y0) ? (srow - (SIZE_T)src_stride) : srow;
+            const UCHAR *sdn  = (y + 1u < y1) ? (srow + (SIZE_T)src_stride) : srow;
+            PUCHAR drow = dst_va + (SIZE_T)y * (SIZE_T)dst_stride;
+            drow[0] = eff_lut[srow[0]];
+            const ULONG x_end = pair_w - 1u;
+            ULONG x = 1u;
+            for (; x + 4u <= x_end; x += 4u) {
+                const LONG p0 = (LONG)srow[x - 1u];
+                const LONG p1 = (LONG)srow[x + 0u];
+                const LONG p2 = (LONG)srow[x + 1u];
+                const LONG p3 = (LONG)srow[x + 2u];
+                const LONG p4 = (LONG)srow[x + 3u];
+                const LONG p5 = (LONG)srow[x + 4u];
+                const LONG s0 = EpPick(p1, p0, y_th, y_th2) + EpPick(p1, p2, y_th, y_th2) +
+                                EpPick(p1, (LONG)sup[x + 0u], y_th, y_th2) + EpPick(p1, (LONG)sdn[x + 0u], y_th, y_th2);
+                const LONG s1 = EpPick(p2, p1, y_th, y_th2) + EpPick(p2, p3, y_th, y_th2) +
+                                EpPick(p2, (LONG)sup[x + 1u], y_th, y_th2) + EpPick(p2, (LONG)sdn[x + 1u], y_th, y_th2);
+                const LONG s2 = EpPick(p3, p2, y_th, y_th2) + EpPick(p3, p4, y_th, y_th2) +
+                                EpPick(p3, (LONG)sup[x + 2u], y_th, y_th2) + EpPick(p3, (LONG)sdn[x + 2u], y_th, y_th2);
+                const LONG s3 = EpPick(p4, p3, y_th, y_th2) + EpPick(p4, p5, y_th, y_th2) +
+                                EpPick(p4, (LONG)sup[x + 3u], y_th, y_th2) + EpPick(p4, (LONG)sdn[x + 3u], y_th, y_th2);
+                const ULONG packed =
+                    ((ULONG)eff_lut[(ULONG)((p1 * 4 + s0 * 3 + 8) >> 4)]) |
+                    ((ULONG)eff_lut[(ULONG)((p2 * 4 + s1 * 3 + 8) >> 4)] << 8) |
+                    ((ULONG)eff_lut[(ULONG)((p3 * 4 + s2 * 3 + 8) >> 4)] << 16) |
+                    ((ULONG)eff_lut[(ULONG)((p4 * 4 + s3 * 3 + 8) >> 4)] << 24);
+                *(UNALIGNED ULONG *)(drow + x) = packed;
+            }
+            for (; x < x_end; x++) {
+                const LONG c = (LONG)srow[x];
+                const LONG s = EpPick(c, (LONG)srow[x - 1u], y_th, y_th2) +
+                               EpPick(c, (LONG)srow[x + 1u], y_th, y_th2) +
+                               EpPick(c, (LONG)sup[x],       y_th, y_th2) +
+                               EpPick(c, (LONG)sdn[x],       y_th, y_th2);
+                drow[x] = eff_lut[(ULONG)((c * 4 + s * 3 + 8) >> 4)];
+            }
+            drow[x_end] = eff_lut[srow[x_end]];
+        }
+    } else {
+        for (ULONG y = y0; y < y1; y++) {
+            const UCHAR *srow = src_va + (SIZE_T)y * (SIZE_T)src_stride;
+            const UCHAR *sup  = (y > y0) ? (srow - (SIZE_T)src_stride) : srow;
+            const UCHAR *sdn  = (y + 1u < y1) ? (srow + (SIZE_T)src_stride) : srow;
+            PUCHAR drow = dst_va + (SIZE_T)y * (SIZE_T)dst_stride;
+            drow[0] = eff_lut[srow[0]];
+            const ULONG x_end = pair_w - 1u;
+            ULONG x = 1u;
+            for (; x + 4u <= x_end; x += 4u) {
+                const LONG p0 = (LONG)srow[x - 1u];
+                const LONG p1 = (LONG)srow[x + 0u];
+                const LONG p2 = (LONG)srow[x + 1u];
+                const LONG p3 = (LONG)srow[x + 2u];
+                const LONG p4 = (LONG)srow[x + 3u];
+                const LONG p5 = (LONG)srow[x + 4u];
+                const LONG s0 = EpPick(p1, p0, y_th, y_th2) + EpPick(p1, p2, y_th, y_th2) +
+                                EpPick(p1, (LONG)sup[x + 0u], y_th, y_th2) + EpPick(p1, (LONG)sdn[x + 0u], y_th, y_th2);
+                const LONG s1 = EpPick(p2, p1, y_th, y_th2) + EpPick(p2, p3, y_th, y_th2) +
+                                EpPick(p2, (LONG)sup[x + 1u], y_th, y_th2) + EpPick(p2, (LONG)sdn[x + 1u], y_th, y_th2);
+                const LONG s2 = EpPick(p3, p2, y_th, y_th2) + EpPick(p3, p4, y_th, y_th2) +
+                                EpPick(p3, (LONG)sup[x + 2u], y_th, y_th2) + EpPick(p3, (LONG)sdn[x + 2u], y_th, y_th2);
+                const LONG s3 = EpPick(p4, p3, y_th, y_th2) + EpPick(p4, p5, y_th, y_th2) +
+                                EpPick(p4, (LONG)sup[x + 3u], y_th, y_th2) + EpPick(p4, (LONG)sdn[x + 3u], y_th, y_th2);
+                const ULONG packed =
+                    ((ULONG)eff_lut[(ULONG)((p1 * 4 + s0 + 4) >> 3)]) |
+                    ((ULONG)eff_lut[(ULONG)((p2 * 4 + s1 + 4) >> 3)] << 8) |
+                    ((ULONG)eff_lut[(ULONG)((p3 * 4 + s2 + 4) >> 3)] << 16) |
+                    ((ULONG)eff_lut[(ULONG)((p4 * 4 + s3 + 4) >> 3)] << 24);
+                *(UNALIGNED ULONG *)(drow + x) = packed;
+            }
+            for (; x < x_end; x++) {
+                const LONG c = (LONG)srow[x];
+                const LONG s = EpPick(c, (LONG)srow[x - 1u], y_th, y_th2) +
+                               EpPick(c, (LONG)srow[x + 1u], y_th, y_th2) +
+                               EpPick(c, (LONG)sup[x],       y_th, y_th2) +
+                               EpPick(c, (LONG)sdn[x],       y_th, y_th2);
+                drow[x] = eff_lut[(ULONG)((c * 4 + s + 4) >> 3)];
+            }
+            drow[x_end] = eff_lut[srow[x_end]];
+        }
+    }
+
+    /* Step C: Fast 5-tap cross edge-preserving chroma denoise ((4*c + 3*(L+R+U+D) + 8) >> 4) +
+     * gamma-matched chroma restoration + highlight purple-clip suppressor (half the ops of 3x3
+     * while crushing indoor green/magenta color blotches with zero color bleed). */
+    const ULONG uv_y0 = y0 >> 1;
+    const ULONG uv_y1 = y1 >> 1;
+    for (ULONG uy = uv_y0; uy < uv_y1; uy++) {
+        const UCHAR *srow0 = src_va + (SIZE_T)(uy << 1) * (SIZE_T)src_stride;
+        const UCHAR *suv   = src_uv_base + (SIZE_T)uy * (SIZE_T)src_stride;
+        const UCHAR *suv_u = (uy > uv_y0) ? (suv - (SIZE_T)src_stride) : suv;
+        const UCHAR *suv_d = (uy + 1u < uv_y1) ? (suv + (SIZE_T)src_stride) : suv;
+        PUCHAR duv = dst_uv_base + (SIZE_T)uy * (SIZE_T)dst_stride;
+
+        for (ULONG x = 0u; x < pair_w; x += 2u) {
+            const ULONG xp = (x >= 2u) ? (x - 2u) : x;
+            const ULONG xn = (x + 2u < pair_w) ? (x + 2u) : x;
+            const LONG uc = (LONG)suv[x];
+            const LONG vc = (LONG)suv[x + 1u];
+
+            LONG u_filt = uc;
+            LONG v_filt = vc;
+            if (uv_th > 0) {
+                const LONG u_cross =
+                    EpPick(uc, (LONG)suv[xp],  uv_th, uv_th2) +
+                    EpPick(uc, (LONG)suv[xn],  uv_th, uv_th2) +
+                    EpPick(uc, (LONG)suv_u[x], uv_th, uv_th2) +
+                    EpPick(uc, (LONG)suv_d[x], uv_th, uv_th2);
+                u_filt = (uc * 4 + u_cross * 3 + 8) >> 4;
+
+                const LONG v_cross =
+                    EpPick(vc, (LONG)suv[xp + 1u],  uv_th, uv_th2) +
+                    EpPick(vc, (LONG)suv[xn + 1u],  uv_th, uv_th2) +
+                    EpPick(vc, (LONG)suv_u[x + 1u], uv_th, uv_th2) +
+                    EpPick(vc, (LONG)suv_d[x + 1u], uv_th, uv_th2);
+                v_filt = (vc * 4 + v_cross * 3 + 8) >> 4;
+            }
+
+            const LONG du = u_filt - 128;
+            const LONG dv = v_filt - 128;
+            const ULONG yref = (ULONG)srow0[x];
+            LONG cg = (LONG)uv_scale_q8[yref];
+            if (yref >= 176u && du > 4 && dv > 4) {
+                cg = (yref >= 208u) ? 0 : (LONG)(208u - yref) * 8;
+            }
+            LONG u2 = 128 + ((du * cg + 128) >> 8);
+            LONG v2 = 128 + ((dv * cg + 128) >> 8);
+            u2 = (u2 < 16) ? 16 : ((u2 > 240) ? 240 : u2);
+            v2 = (v2 < 16) ? 16 : ((v2 > 240) ? 240 : v2);
+            duv[x]      = (UCHAR)u2;
+            duv[x + 1u] = (UCHAR)v2;
+        }
+    }
+}
+
+static VOID PostWorkerThreadProc(_In_ PVOID Context) {
+    const ULONG idx = (ULONG)(ULONG_PTR)Context;
+    KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
+    for (;;) {
+        KeWaitForSingleObject(&gPostPool.StartEvt[idx], Executive, KernelMode, FALSE, NULL);
+        if (InterlockedCompareExchange(&gPostPool.Stop, 0, 0) != 0) {
+            break;
+        }
+        RunSrgbPostBand(&gPostPool.Job, gPostPool.BandY0[idx], gPostPool.BandY1[idx]);
+        KeSetEvent(&gPostPool.DoneEvt[idx], IO_NO_INCREMENT, FALSE);
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+static VOID DestroyPostWorkers(VOID) {
+    if (!gPostPool.Initialized) return;
+    InterlockedExchange(&gPostPool.Stop, 1);
+    for (ULONG i = 0u; i < gPostPool.ActiveCount; i++) {
+        KeSetEvent(&gPostPool.StartEvt[i], IO_NO_INCREMENT, FALSE);
+    }
+    for (ULONG i = 0u; i < gPostPool.ActiveCount; i++) {
+        if (gPostPool.Threads[i]) {
+            KeWaitForSingleObject(gPostPool.Threads[i], Executive, KernelMode, FALSE, NULL);
+            ObDereferenceObject(gPostPool.Threads[i]);
+            gPostPool.Threads[i] = NULL;
+        }
+    }
+    RtlZeroMemory(&gPostPool, sizeof(gPostPool));
+}
+
+static VOID EnsurePostWorkers(VOID) {
+    if (gPostPool.Initialized) return;
+    RtlZeroMemory(&gPostPool, sizeof(gPostPool));
+    gPostPool.Initialized = TRUE;
+    for (ULONG i = 0u; i < DADA_POST_WORKERS; i++) {
+        KeInitializeEvent(&gPostPool.StartEvt[i], SynchronizationEvent, FALSE);
+        KeInitializeEvent(&gPostPool.DoneEvt[i], SynchronizationEvent, FALSE);
+        HANDLE th = NULL;
+        NTSTATUS st = PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL, NULL, NULL,
+                                           PostWorkerThreadProc, (PVOID)(ULONG_PTR)i);
+        if (!NT_SUCCESS(st)) {
+            DestroyPostWorkers();
+            return;
+        }
+        PKTHREAD tobj = NULL;
+        st = ObReferenceObjectByHandle(th, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID *)&tobj, NULL);
+        ZwClose(th);
+        if (!NT_SUCCESS(st) || !tobj) {
+            DestroyPostWorkers();
+            return;
+        }
+        gPostPool.Threads[i] = tobj;
+        gPostPool.ActiveCount = i + 1u;
+    }
+}
+
+/* Fused read-only DMA -> output payload sRGB tone + chroma restoration + highlight desat.
+ * Never dirties src_va (IPE0 out_nv12_va), eliminating both the 12.4 MiB RtlCopyMemory AND
+ * the 12.4 MiB pre-IPE dc civac cache clean; runs across 4 Oryon cores on >=1080p frames! */
+static VOID CopyWithSrgbToneAndHighlightDesat(_In_reads_bytes_(src_stride * height + src_stride * (height / 2u)) const UCHAR *src_va,
+                                              ULONG src_stride,
+                                              _Out_writes_bytes_(dst_stride * height + dst_stride * (height / 2u)) PUCHAR dst_va,
+                                              ULONG dst_stride,
+                                              ULONG width, ULONG height,
+                                              _In_opt_ const DADA_HFI_IQ_3A_CFG *ofe_iq3a,
+                                              ULONG eff_gain_q8,
+                                              BOOLEAN invalidate_src) {
+    if (!src_va || !dst_va || width < 2u || height < 2u || src_stride < width || dst_stride < width) return;
+    const ULONG pair_h = height & ~1u;
+    const ULONG gq8 = (eff_gain_q8 >= 256u) ? eff_gain_q8 : 256u;
+
+    /* Compute gain-adaptive edge-preserving denoise thresholds (linear domain before sRGB LUT):
+     *  - Bright daylight (<=1.25x): Y denoise OFF (pure detail), light UV chroma clean (th=6).
+     *  - Indoor / low-light (1.25x..24x+): Y th scales smoothly 4..16 linear DN, UV th 8..22. */
+    UCHAR y_th = 0u;
+    if (gq8 > 320u) {
+        ULONG t = (gq8 >= 6144u) ? 15u : (4u + (((gq8 - 320u) * 11u) / (6144u - 320u)));
+        if (t > 16u) t = 16u;
+        y_th = (UCHAR)t;
+    }
+    UCHAR uv_th = 6u;
+    if (gq8 > 320u) {
+        ULONG t = (gq8 >= 4096u) ? 22u : (6u + (((gq8 - 320u) * 16u) / (4096u - 320u)));
+        if (t > 24u) t = 24u;
+        uv_th = (UCHAR)t;
+    }
+
+    DADA_POST_JOB *job = &gPostPool.Job;
+    job->SrcVa = src_va;
+    job->SrcStride = src_stride;
+    job->DstVa = dst_va;
+    job->DstStride = dst_stride;
+    job->Width = width;
+    job->Height = height;
+    job->InvalidateSrc = invalidate_src;
+    job->LumaDenoiseTh = y_th;
+    job->LumaStrong = (gq8 >= 1024u) ? TRUE : FALSE;
+    job->UvDenoiseTh = uv_th;
+    BuildSrgbToneAndChromaLuts(ofe_iq3a, gq8, job->EffLut, job->UvScaleQ8);
+
+    if (width >= 1920u && pair_h >= 1080u) {
+        EnsurePostWorkers();
+    }
+    const ULONG use_workers = (width >= 3840u && gPostPool.ActiveCount >= 5u) ? 5u
+                            : ((width >= 1920u && pair_h >= 1080u && gPostPool.ActiveCount >= 3u) ? 3u : 0u);
+    if (use_workers > 0u) {
+        const ULONG bands = use_workers + 1u;
+        const ULONG b0_end = (pair_h / bands) & ~1u;
+        ULONG prev_y = b0_end;
+        for (ULONG i = 0u; i < use_workers; i++) {
+            const ULONG next_y = (i + 1u == use_workers)
+                                     ? pair_h
+                                     : (((pair_h * (i + 2u)) / bands) & ~1u);
+            gPostPool.BandY0[i] = prev_y;
+            gPostPool.BandY1[i] = next_y;
+            prev_y = next_y;
+        }
+        KeMemoryBarrier();
+        for (ULONG i = 0u; i < use_workers; i++) {
+            KeSetEvent(&gPostPool.StartEvt[i], IO_NO_INCREMENT, FALSE);
+        }
+        RunSrgbPostBand(job, 0u, b0_end);
+        for (ULONG i = 0u; i < use_workers; i++) {
+            KeWaitForSingleObject(&gPostPool.DoneEvt[i], Executive, KernelMode, FALSE, NULL);
+        }
+    } else {
+        RunSrgbPostBand(job, 0u, pair_h);
+    }
+}
+
+static VOID ApplySrgbToneAndHighlightDesat(_Inout_updates_bytes_(stride * height + stride * (height / 2u)) PUCHAR nv12_va,
+                                           ULONG width, ULONG height, ULONG stride,
+                                           _In_opt_ const DADA_HFI_IQ_3A_CFG *ofe_iq3a,
+                                           ULONG eff_gain_q8) {
+    if (!nv12_va || width < 2u || height < 2u || stride < width) return;
+    PUCHAR uv_base = nv12_va + (SIZE_T)stride * (SIZE_T)height;
+    const ULONG pair_w = width & ~1u;
+    const ULONG pair_h = height & ~1u;
+
+    UCHAR eff_lut[256];
+    USHORT uv_scale_q8[256];
+    BuildSrgbToneAndChromaLuts(ofe_iq3a, eff_gain_q8, eff_lut, uv_scale_q8);
+
+    /* Pass 1: Fast UV pass (1/4 pixel count, precomputed highlight desat + chroma restoration) */
+    for (ULONG y = 0u; y < pair_h; y += 2u) {
+        const UCHAR *row0 = nv12_va + (SIZE_T)y * (SIZE_T)stride;
+        const UCHAR *row1 = row0 + (SIZE_T)stride;
+        PUCHAR uv = uv_base + (SIZE_T)(y >> 1) * (SIZE_T)stride;
+
+        for (ULONG x = 0u; x < pair_w; x += 2u) {
+            const UCHAR u0 = uv[x];
+            const UCHAR v0 = uv[x + 1u];
+            if (u0 == 128u && v0 == 128u) continue;
+
+            const UCHAR y0 = row0[x];
+            const UCHAR y1 = row1[x];
+            const ULONG yref = (y0 >= y1) ? (ULONG)y0 : (ULONG)y1;
+            const LONG du = (LONG)u0 - 128;
+            const LONG dv = (LONG)v0 - 128;
+            LONG cg = (LONG)uv_scale_q8[yref];
+            if (yref >= 176u && du > 4 && dv > 4) {
+                cg = (yref >= 208u) ? 0 : (LONG)(208u - yref) * 8;
+            }
+            if (cg == 0) {
+                uv[x]      = 128u;
+                uv[x + 1u] = 128u;
+            } else if (cg != 256) {
+                LONG u2 = 128 + ((du * cg + 128) >> 8);
+                LONG v2 = 128 + ((dv * cg + 128) >> 8);
+                if (u2 < 16) u2 = 16; else if (u2 > 240) u2 = 240;
+                if (v2 < 16) v2 = 16; else if (v2 > 240) v2 = 240;
+                uv[x]      = (UCHAR)u2;
+                uv[x + 1u] = (UCHAR)v2;
+            }
+        }
+    }
+
+    /* Pass 2: 8x-unrolled sequential Y LUT sweep (peak ARM64 L1 prefetcher throughput) */
+    for (ULONG y = 0u; y < pair_h; y++) {
+        PUCHAR row = nv12_va + (SIZE_T)y * (SIZE_T)stride;
+        ULONG x = 0u;
+        for (; x + 8u <= pair_w; x += 8u) {
+            row[x + 0u] = eff_lut[row[x + 0u]];
+            row[x + 1u] = eff_lut[row[x + 1u]];
+            row[x + 2u] = eff_lut[row[x + 2u]];
+            row[x + 3u] = eff_lut[row[x + 3u]];
+            row[x + 4u] = eff_lut[row[x + 4u]];
+            row[x + 5u] = eff_lut[row[x + 5u]];
+            row[x + 6u] = eff_lut[row[x + 6u]];
+            row[x + 7u] = eff_lut[row[x + 7u]];
+        }
+        for (; x < pair_w; x++) {
+            row[x] = eff_lut[row[x]];
+        }
+    }
 }
 
 static __forceinline LONG ClampU8(LONG v) {
@@ -6631,14 +7953,28 @@ NTSTATUS DadaIspStreamFrame(_In_ const DADA_ISP_STREAM_FRAME_REQ *req,
     ULONGLONG raw_synth_pa = gStream.RawSynthPa;
     const PUCHAR mid_nv12_va = gStream.MidNv12Va;
     const ULONGLONG mid_nv12_pa = gStream.MidNv12Pa;
+    const ULONG mid_nv12_stride = gStream.MidNv12Stride ? gStream.MidNv12Stride : native_w;
     const MEMORY_CACHING_TYPE mid_cache = gStream.MidNv12Caching;
     const PUCHAR out_nv12_va = gStream.OutNv12Va;
     const ULONGLONG out_nv12_pa = gStream.OutNv12Pa;
+    const PUCHAR out_nv12_b_va = gStream.OutNv12BVa;
+    const ULONGLONG out_nv12_b_pa = gStream.OutNv12BPa;
+    const ULONG out_nv12_stride = gStream.OutNv12Stride ? gStream.OutNv12Stride : out_w;
     const ULONG out_alloc = gStream.OutAllocBytes;
     const MEMORY_CACHING_TYPE out_cache = gStream.OutNv12Caching;
     const ULONG nv12_alloc = gStream.Nv12AllocBytes;
     const ULONGLONG cdm_pa = gStream.CdmPa;
+    const ULONG cdm_bytes = gStream.CdmAllocBytes ? gStream.CdmAllocBytes : DADA_ISP_CDM_BUF_BYTES;
+    const ULONGLONG ipe_cdm_pa = gStream.IpeCdmPa ? gStream.IpeCdmPa : cdm_pa;
+    const ULONGLONG mid_nv12_b_pa = gStream.MidNv12BPa;
+    const BOOLEAN use_pipeline = gStream.PipelineEnabled && !flash_trigger &&
+                                 mid_nv12_b_pa != 0ULL && gStream.IpeCdmPa != 0ULL;
+    const BOOLEAN use_pipe3 = use_pipeline && gStream.Pipe3StageEnabled &&
+                              out_nv12_b_va != NULL && out_nv12_b_pa != 0ULL &&
+                              (!(in_req.Flags & 1u) && out_bytes >= sizeof(*reply) + out_fbytes);
+    const ULONGLONG ipe_scratch_pa = gStream.IpeScratchPa;
     const ULONG frame_idx = gStream.FramesDelivered;
+    const ULONG requested_fps = gStream.RequestedFps;
     DADA_3A_OUTPUT a3_snap;
     DADA_3A_HW_IQ_PARAMS iq_snap;
     DADA_HFI_IQ_3A_CFG hfi_iq;
@@ -6662,140 +7998,509 @@ NTSTATUS DadaIspStreamFrame(_In_ const DADA_ISP_STREAM_FRAME_REQ *req,
     ULONGLONG raw_src_pa = raw_synth_pa;
     BOOLEAN flash_synced = FALSE;
 
-    /* Step 1: Acquire RAW10 frame (live sensor ring or synthetic) */
-    reply->Step = 1u;
-    if (!synthetic) {
-        BOOLEAN flash_active = FALSE;
-        ULONGLONG t_flash_on = 0ULL;
-        if (flash_trigger && !raw_only) {
-            DADA_FLASH_REQ freq;
-            RtlZeroMemory(&freq, sizeof(freq));
-            freq.Mode = DADA_FLASH_MODE_FLASH;
-            freq.ChannelMask = 0x03u;
-            freq.CurrentMa = 500u;
-            freq.DurationMs = 300u;
-            if (NT_SUCCESS(DadaFlashSet(&freq, NULL))) {
-                flash_active = TRUE;
-                flash_synced = TRUE;
-                t_flash_on = KeQueryInterruptTime();
+    /* Step 1 + Step 2: Acquire RAW10 & run HW OFE (ICP1) + HW IPE0 (ICP0).
+     * When use_pipeline is TRUE (60fps video with >=3 sensor ring slots), ICP1 (OFE Frame N+1)
+     * runs concurrently in hardware alongside ICP0 (IPE0 Frame N) + CPU post/3A (Frame N),
+     * cutting steady-state 4K60 frame time from (OFE + IPE0 + Post) down to max(OFE, IPE0 + Post)! */
+    const ULONGLONG t_step0 = KeQueryInterruptTime();
+    ULONGLONG t_after_poll = t_step0;
+    ULONGLONG t_after_ofe = t_step0;
+    ULONGLONG t_after_ipe = t_step0;
+    ULONGLONG t_after_post = t_step0;
+    ULONGLONG t_after_3a = t_step0;
+    PUCHAR final_va = raw_src_va;
+    ULONG final_w = native_w;
+    ULONG final_h = native_h;
+    ULONG final_stride = mid_nv12_stride;
+    BOOLEAN ofe_ran = FALSE;
+    BOOLEAN ipe_ran = FALSE;
+    BOOLEAN awb_applied = FALSE;
+    BOOLEAN payload_copied = FALSE;
+    BOOLEAN need_post_invalidate = FALSE;
+    ULONG post_invalidate_bytes = 0u;
+    const BOOLEAN want_payload = (!(in_req.Flags & 1u) && out_bytes >= sizeof(*reply) + out_fbytes);
+    DADA_HFI_IQ_3A_CFG frame_iq = hfi_iq;
+    BOOLEAN frame_has_iq = (!synthetic && !gray_l8 && enable_3a);
+
+    if (use_pipe3) {
+        /* Full 3-stage pipeline: ICP1(OFE N+2) || ICP0(IPE0 N+1) || 4-Core Oryon CPU Post(N).
+         * Steady-state frame time drops from (IPE0 + Post) = 19.7 ms to max(OFE, IPE0, Post) ~ 12 ms -> locked 4K60! */
+        const ULONG out_clean_bytes = ((out_nv12_stride * out_h + (out_nv12_stride * (out_h / 2u)) + 0xFFFu) & ~0xFFFu);
+        const ULONG out_clean = (out_clean_bytes > 0u && out_clean_bytes < out_alloc) ? out_clean_bytes : out_alloc;
+        ULONG cur_out_idx = 0u;
+        ULONG free_mid_idx = 0u;
+
+        if (!gStream.PipeIpeInFlight) {
+            /* Prime Frame 0: Poll(0) -> OFE(0)->Mid[0] -> IPE0(0)->Out[0] while priming OFE(1)->Mid[1] */
+            reply->Step = 1u;
+            status = DadaSensorStreamPollFrame(sensor_stream, timeout_ms, &sframe);
+            if (!NT_SUCCESS(status)) {
+                InterlockedIncrement((volatile LONG *)&gStream.DroppedFrames);
+                goto done;
             }
-        }
-        status = DadaSensorStreamPollFrame(sensor_stream, timeout_ms, &sframe);
-        if (NT_SUCCESS(status) && flash_active) {
-            /* If EOF arrived <20 ms after strobe enable, advance one frame so capture overlaps active flash illumination */
-            if ((KeQueryInterruptTime() - t_flash_on) < 200000ULL) {
-                DADA_SENSOR_FRAME_INFO next_frame;
-                if (NT_SUCCESS(DadaSensorStreamPollFrame(sensor_stream, timeout_ms, &next_frame))) {
-                    sframe = next_frame;
+            reply->SensorPackets = sframe.Packets;
+            reply->PairedMatch = sframe.PairedMatch;
+            reply->Step = 2u;
+            status = StreamOfeRunFrame(frame_idx, native_w, native_h, sframe.FramePa, mid_nv12_pa,
+                                       cdm_pa, cdm_bytes, frame_has_iq ? &frame_iq : NULL, timeout_ms);
+            if (!NT_SUCCESS(status)) {
+                InterlockedIncrement((volatile LONG *)&gStream.DroppedFrames);
+                goto done;
+            }
+            status = StreamIpeSubmitFrame(frame_idx, native_w, native_h, out_w, out_h,
+                                          mid_nv12_pa, out_nv12_pa, ipe_cdm_pa, cdm_bytes, ipe_scratch_pa, &frame_iq);
+            if (!NT_SUCCESS(status)) {
+                InterlockedIncrement((volatile LONG *)&gStream.DroppedFrames);
+                goto done;
+            }
+            if (!gStream.Closing) {
+                DADA_SENSOR_FRAME_INFO sf1;
+                if (NT_SUCCESS(DadaSensorStreamPollFrame(sensor_stream, timeout_ms, &sf1))) {
+                    const DADA_HFI_IQ_3A_CFG *iq1 = enable_3a ? &hfi_iq : NULL;
+                    if (NT_SUCCESS(StreamOfeSubmitFrame(frame_idx + 1u, native_w, native_h,
+                                                        sf1.FramePa, mid_nv12_b_pa, cdm_pa, cdm_bytes, iq1))) {
+                        gStream.PipeOfeInFlight = TRUE;
+                        gStream.PipeOfeMidIdx = 1u;
+                        gStream.PipeOfeRawPa = sf1.FramePa;
+                        gStream.PipeOfePackets = sf1.Packets;
+                        gStream.PipeOfePairedMatch = sf1.PairedMatch;
+                        gStream.PipeOfeHasIq = (iq1 != NULL);
+                        if (iq1) gStream.PipeOfeIq = *iq1;
+                    }
                 }
             }
+            status = StreamIpeWaitFrame(native_w, native_h, out_w, out_h, timeout_ms);
+            if (!NT_SUCCESS(status)) {
+                InterlockedIncrement((volatile LONG *)&gStream.DroppedFrames);
+                goto done;
+            }
+            cur_out_idx = 0u;
+            free_mid_idx = 0u;
+            t_after_ofe = KeQueryInterruptTime();
+        } else {
+            /* Steady state: wait for IPE0(N) already in-flight on ICP0 (already overlapped with Frame N-1 post!) */
+            reply->Step = 2u;
+            cur_out_idx = gStream.PipeIpeOutIdx;
+            free_mid_idx = gStream.PipeIpeMidIdx;
+            status = StreamIpeWaitFrame(native_w, native_h, out_w, out_h, timeout_ms);
+            gStream.PipeIpeInFlight = FALSE;
+            if (!NT_SUCCESS(status)) {
+                InterlockedIncrement((volatile LONG *)&gStream.DroppedFrames);
+                goto done;
+            }
+            reply->SensorPackets = gStream.PipeIpePackets;
+            reply->PairedMatch = gStream.PipeIpePairedMatch;
+            frame_has_iq = gStream.PipeIpeHasIq;
+            if (frame_has_iq) frame_iq = gStream.PipeIpeIq;
+            t_after_ofe = KeQueryInterruptTime();
         }
-        if (flash_active) {
-            (VOID)DadaFlashForceOff();
-            flash_active = FALSE;
+
+        /* Kick off IPE0(N+1) -> Out[cur_out^1] and OFE(N+2) -> Mid[free_mid] BEFORE CPU runs Post(N) on Out[cur_out]! */
+        if (!gStream.Closing) {
+            const ULONGLONG t_p0 = KeQueryInterruptTime();
+            if (gStream.PipeOfeInFlight) {
+                const ULONG next_mid = gStream.PipeOfeMidIdx;
+                const ULONGLONG next_mid_pa = (next_mid == 1u) ? mid_nv12_b_pa : mid_nv12_pa;
+                const ULONG next_out = cur_out_idx ^ 1u;
+                const ULONGLONG next_out_pa = (next_out == 1u) ? out_nv12_b_pa : out_nv12_pa;
+                NTSTATUS ofe_st = StreamOfeWaitFrame(native_w, native_h, gStream.PipeOfeRawPa, next_mid_pa, timeout_ms);
+                gStream.PipeOfeInFlight = FALSE;
+                if (NT_SUCCESS(ofe_st)) {
+                    DADA_HFI_IQ_3A_CFG next_ipe_iq = gStream.PipeOfeHasIq ? gStream.PipeOfeIq : hfi_iq;
+                    if (NT_SUCCESS(StreamIpeSubmitFrame(frame_idx + 1u, native_w, native_h, out_w, out_h,
+                                                        next_mid_pa, next_out_pa, ipe_cdm_pa, cdm_bytes,
+                                                        ipe_scratch_pa, &next_ipe_iq))) {
+                        gStream.PipeIpeInFlight = TRUE;
+                        gStream.PipeIpeOutIdx = next_out;
+                        gStream.PipeIpeMidIdx = next_mid;
+                        gStream.PipeIpePackets = gStream.PipeOfePackets;
+                        gStream.PipeIpePairedMatch = gStream.PipeOfePairedMatch;
+                        gStream.PipeIpeHasIq = gStream.PipeOfeHasIq;
+                        gStream.PipeIpeIq = next_ipe_iq;
+                        free_mid_idx = next_mid ^ 1u;
+                    }
+                }
+            }
+            /* Poll Sensor N+2 & submit OFE(N+2) -> Mid[free_mid_idx] concurrently with IPE0(N+1) + CPU Post(N)! */
+            if (!gStream.PipeOfeInFlight) {
+                DADA_SENSOR_FRAME_INFO next_sf;
+                if (NT_SUCCESS(DadaSensorStreamPollFrame(sensor_stream, timeout_ms, &next_sf))) {
+                    const ULONGLONG free_mid_pa = (free_mid_idx == 1u) ? mid_nv12_b_pa : mid_nv12_pa;
+                    const DADA_HFI_IQ_3A_CFG *next_iq = enable_3a ? &hfi_iq : NULL;
+                    if (NT_SUCCESS(StreamOfeSubmitFrame(frame_idx + 2u, native_w, native_h,
+                                                        next_sf.FramePa, free_mid_pa, cdm_pa, cdm_bytes, next_iq))) {
+                        gStream.PipeOfeInFlight = TRUE;
+                        gStream.PipeOfeMidIdx = free_mid_idx;
+                        gStream.PipeOfeRawPa = next_sf.FramePa;
+                        gStream.PipeOfePackets = next_sf.Packets;
+                        gStream.PipeOfePairedMatch = next_sf.PairedMatch;
+                        gStream.PipeOfeHasIq = (next_iq != NULL);
+                        if (next_iq) gStream.PipeOfeIq = *next_iq;
+                    }
+                }
+            }
+            t_after_poll = t_step0 + (KeQueryInterruptTime() - t_p0);
         }
+
+        ofe_ran = TRUE;
+        ipe_ran = TRUE;
+        if (frame_has_iq) awb_applied = TRUE;
+        final_va = (cur_out_idx == 1u) ? out_nv12_b_va : out_nv12_va;
+        final_w = out_w;
+        final_h = out_h;
+        final_stride = out_nv12_stride;
+        t_after_ipe = KeQueryInterruptTime();
+        if (out_cache == MmCached) {
+            need_post_invalidate = TRUE;
+            post_invalidate_bytes = out_clean;
+        }
+    } else if (use_pipeline) {
+        const ULONG out_clean_bytes = ((out_nv12_stride * out_h + (out_nv12_stride * (out_h / 2u)) + 0xFFFu) & ~0xFFFu);
+        const ULONG out_clean = (out_clean_bytes > 0u && out_clean_bytes < out_alloc) ? out_clean_bytes : out_alloc;
+        ULONG cur_mid_idx = 0u;
+        reply->Step = 1u;
+        if (!gStream.PipeOfeInFlight) {
+            /* Prime pipeline on Frame 0: poll sensor -> run OFE(0) into Mid[0] */
+            status = DadaSensorStreamPollFrame(sensor_stream, timeout_ms, &sframe);
+            if (!NT_SUCCESS(status)) {
+                InterlockedIncrement((volatile LONG *)&gStream.DroppedFrames);
+                goto done;
+            }
+            t_after_poll = KeQueryInterruptTime();
+            reply->SensorPackets = sframe.Packets;
+            reply->PairedMatch = sframe.PairedMatch;
+            reply->Step = 2u;
+            status = StreamOfeRunFrame(frame_idx, native_w, native_h, sframe.FramePa, mid_nv12_pa,
+                                       cdm_pa, cdm_bytes, frame_has_iq ? &frame_iq : NULL, timeout_ms);
+            if (!NT_SUCCESS(status)) {
+                InterlockedIncrement((volatile LONG *)&gStream.DroppedFrames);
+                goto done;
+            }
+            cur_mid_idx = 0u;
+            t_after_ofe = KeQueryInterruptTime();
+        } else {
+            /* Steady state: wait for OFE(N) already in-flight on ICP1 (usually 0us!) */
+            cur_mid_idx = gStream.PipeOfeMidIdx;
+            const ULONGLONG wait_mid_pa = (cur_mid_idx == 1u) ? mid_nv12_b_pa : mid_nv12_pa;
+            reply->Step = 2u;
+            status = StreamOfeWaitFrame(native_w, native_h, gStream.PipeOfeRawPa, wait_mid_pa, timeout_ms);
+            gStream.PipeOfeInFlight = FALSE;
+            if (!NT_SUCCESS(status)) {
+                InterlockedIncrement((volatile LONG *)&gStream.DroppedFrames);
+                goto done;
+            }
+            reply->SensorPackets = gStream.PipeOfePackets;
+            reply->PairedMatch = gStream.PipeOfePairedMatch;
+            frame_has_iq = gStream.PipeOfeHasIq;
+            if (frame_has_iq) frame_iq = gStream.PipeOfeIq;
+            t_after_ofe = KeQueryInterruptTime();
+            t_after_poll = t_step0;
+        }
+        ofe_ran = TRUE;
+        if (frame_has_iq) awb_applied = TRUE;
+
+        const ULONGLONG cur_mid_pa = (cur_mid_idx == 1u) ? mid_nv12_b_pa : mid_nv12_pa;
+        if (out_cache == MmCached && gStream.OutNv12Dirty) {
+            StreamCacheCleanInvalidate(out_nv12_va, out_clean);
+            gStream.OutNv12Dirty = FALSE;
+        }
+        /* Submit IPE0(Frame N) ASYNC on ICP0 */
+        status = StreamIpeSubmitFrame(frame_idx, native_w, native_h, out_w, out_h,
+                                      cur_mid_pa, out_nv12_pa, ipe_cdm_pa, cdm_bytes, ipe_scratch_pa, &frame_iq);
         if (!NT_SUCCESS(status)) {
             InterlockedIncrement((volatile LONG *)&gStream.DroppedFrames);
             goto done;
         }
-        raw_src_va = sframe.FrameVa;
-        raw_src_pa = sframe.FramePa;
-        reply->SensorPackets = sframe.Packets;
-        reply->PairedMatch = sframe.PairedMatch;
-    } else if (raw_only) {
-        GenerateSyntheticPattern(frame_idx, &a3_snap, TRUE, out_nv12_va, native_w, native_h, native_stride);
-        raw_src_va = out_nv12_va;
-    } else if (use_ofe) {
-        GenerateSyntheticPattern(frame_idx, &a3_snap, TRUE, raw_synth_va, native_w, native_h, native_stride);
-        StreamCacheCleanInvalidate(raw_synth_va, gStream.RawAllocBytes);
-    } else {
-        GenerateSyntheticPattern(frame_idx, &a3_snap, FALSE, mid_nv12_va, native_w, native_h, native_w);
-    }
 
-    /* Step 2: Run HW OFE (RAW10 -> NV12) + HW IPE0 (strict HW ISP; no SW demosaic fallback on live streams) */
-    reply->Step = 2u;
-    PUCHAR final_va = raw_src_va;
-    ULONG final_w = native_w;
-    ULONG final_h = native_h;
-    ULONG final_stride = native_w;
-    BOOLEAN ofe_ran = FALSE;
-    BOOLEAN ipe_ran = FALSE;
-    BOOLEAN awb_applied = FALSE;
-    if (!raw_only) {
-        if (!synthetic && (!use_ofe || !use_ipe)) {
-            status = STATUS_INVALID_DEVICE_STATE;
+        /* Overlap Sensor Poll(N+1) + OFE(N+1) on ICP1 while IPE0(N) runs on ICP0! */
+        if (!gStream.Closing) {
+            const ULONGLONG t_p0 = KeQueryInterruptTime();
+            DADA_SENSOR_FRAME_INFO next_sf;
+            if (NT_SUCCESS(DadaSensorStreamPollFrame(sensor_stream, timeout_ms, &next_sf))) {
+                const ULONG next_mid = cur_mid_idx ^ 1u;
+                const ULONGLONG next_mid_pa = (next_mid == 1u) ? mid_nv12_b_pa : mid_nv12_pa;
+                const DADA_HFI_IQ_3A_CFG *next_iq = enable_3a ? &hfi_iq : NULL;
+                if (NT_SUCCESS(StreamOfeSubmitFrame(frame_idx + 1u, native_w, native_h,
+                                                    next_sf.FramePa, next_mid_pa, cdm_pa, cdm_bytes, next_iq))) {
+                    gStream.PipeOfeInFlight = TRUE;
+                    gStream.PipeOfeMidIdx = next_mid;
+                    gStream.PipeOfeRawPa = next_sf.FramePa;
+                    gStream.PipeOfePackets = next_sf.Packets;
+                    gStream.PipeOfePairedMatch = next_sf.PairedMatch;
+                    gStream.PipeOfeHasIq = (next_iq != NULL);
+                    if (next_iq) gStream.PipeOfeIq = *next_iq;
+                }
+            }
+            /* Account overlap poll time separately */
+            t_after_poll = t_step0 + (KeQueryInterruptTime() - t_p0);
+        }
+
+        /* Wait for IPE0(Frame N) ACK on ICP0 */
+        status = StreamIpeWaitFrame(native_w, native_h, out_w, out_h, timeout_ms);
+        if (!NT_SUCCESS(status)) {
             InterlockedIncrement((volatile LONG *)&gStream.DroppedFrames);
             goto done;
         }
-        if (use_ofe) {
-            if (mid_cache == MmCached) {
-                StreamCacheCleanInvalidate(mid_nv12_va, nv12_alloc);
+        ipe_ran = TRUE;
+        final_va = out_nv12_va;
+        final_w = out_w;
+        final_h = out_h;
+        final_stride = out_nv12_stride;
+        t_after_ipe = KeQueryInterruptTime();
+        if (out_cache == MmCached) {
+            need_post_invalidate = TRUE;
+            post_invalidate_bytes = out_clean;
+        }
+    } else {
+        reply->Step = 1u;
+        if (!synthetic) {
+            BOOLEAN flash_active = FALSE;
+            ULONGLONG t_flash_on = 0ULL;
+            if (flash_trigger && !raw_only) {
+                DADA_FLASH_REQ freq;
+                RtlZeroMemory(&freq, sizeof(freq));
+                freq.Mode = DADA_FLASH_MODE_FLASH;
+                freq.ChannelMask = 0x03u;
+                freq.CurrentMa = 500u;
+                freq.DurationMs = 300u;
+                if (NT_SUCCESS(DadaFlashSet(&freq, NULL))) {
+                    flash_active = TRUE;
+                    flash_synced = TRUE;
+                    t_flash_on = KeQueryInterruptTime();
+                }
             }
-            status = StreamOfeRunFrame(frame_idx, native_w, native_h, raw_src_pa, mid_nv12_pa, cdm_pa, timeout_ms);
+            status = DadaSensorStreamPollFrame(sensor_stream, timeout_ms, &sframe);
+            if (NT_SUCCESS(status) && flash_active) {
+                /* If EOF arrived <20 ms after strobe enable, advance one frame so capture overlaps active flash illumination */
+                if ((KeQueryInterruptTime() - t_flash_on) < 200000ULL) {
+                    DADA_SENSOR_FRAME_INFO next_frame;
+                    if (NT_SUCCESS(DadaSensorStreamPollFrame(sensor_stream, timeout_ms, &next_frame))) {
+                        sframe = next_frame;
+                    }
+                }
+            }
+            if (flash_active) {
+                (VOID)DadaFlashForceOff();
+                flash_active = FALSE;
+            }
             if (!NT_SUCCESS(status)) {
                 InterlockedIncrement((volatile LONG *)&gStream.DroppedFrames);
                 goto done;
             }
-            ofe_ran = TRUE;
-        } else if (use_ipe && mid_cache == MmCached) {
-            StreamCacheClean(mid_nv12_va, nv12_alloc);
+            raw_src_va = sframe.FrameVa;
+            raw_src_pa = sframe.FramePa;
+            reply->SensorPackets = sframe.Packets;
+            reply->PairedMatch = sframe.PairedMatch;
+        } else if (raw_only) {
+            GenerateSyntheticPattern(frame_idx, &a3_snap, TRUE, out_nv12_va, native_w, native_h, native_stride);
+            gStream.OutNv12Dirty = TRUE;
+            raw_src_va = out_nv12_va;
+        } else if (use_ofe) {
+            GenerateSyntheticPattern(frame_idx, &a3_snap, TRUE, raw_synth_va, native_w, native_h, native_stride);
+            StreamCacheCleanInvalidate(raw_synth_va, gStream.RawAllocBytes);
+        } else {
+            GenerateSyntheticPattern(frame_idx, &a3_snap, FALSE, mid_nv12_va, native_w, native_h, mid_nv12_stride);
         }
-        final_va = mid_nv12_va;
-        if (use_ipe) {
-            if (out_cache == MmCached) {
-                StreamCacheCleanInvalidate(out_nv12_va, out_alloc);
-            }
-            status = StreamIpeRunFrame(frame_idx, native_w, native_h, out_w, out_h,
-                                       mid_nv12_pa, out_nv12_pa, cdm_pa, &hfi_iq, timeout_ms);
-            if (!NT_SUCCESS(status)) {
+        t_after_poll = KeQueryInterruptTime();
+        t_after_ofe = t_after_poll;
+        t_after_ipe = t_after_poll;
+        t_after_post = t_after_poll;
+        t_after_3a = t_after_poll;
+
+        /* Step 2: Run HW OFE (RAW10 -> NV12) + HW IPE0 (strict HW ISP; no SW demosaic fallback on live streams) */
+        reply->Step = 2u;
+        final_va = raw_src_va;
+        if (!raw_only) {
+            if (!synthetic && (!use_ofe || !use_ipe)) {
+                status = STATUS_INVALID_DEVICE_STATE;
                 InterlockedIncrement((volatile LONG *)&gStream.DroppedFrames);
                 goto done;
             }
-            ipe_ran = TRUE;
-            final_va = out_nv12_va;
-            final_w = out_w;
-            final_h = out_h;
-            final_stride = out_w;
-            if (out_cache == MmCached) {
-                StreamCacheCleanInvalidate(final_va, out_alloc);
+            const ULONG mid_clean_bytes = ((mid_nv12_stride * native_h + (mid_nv12_stride * (native_h / 2u)) + 0xFFFu) & ~0xFFFu);
+            const ULONG out_clean_bytes = ((out_nv12_stride * out_h + (out_nv12_stride * (out_h / 2u)) + 0xFFFu) & ~0xFFFu);
+            const ULONG mid_clean = (mid_clean_bytes > 0u && mid_clean_bytes < nv12_alloc) ? mid_clean_bytes : nv12_alloc;
+            const ULONG out_clean = (out_clean_bytes > 0u && out_clean_bytes < out_alloc) ? out_clean_bytes : out_alloc;
+            if (use_ofe) {
+                /* Only clean-invalidate mid_nv12_va when CPU will read it (no IPE0); in OFE->IPE0
+                 * hardware pipeline, CPU never touches mid_nv12_va after StreamDmaCacheAcquire! */
+                if (mid_cache == MmCached && !use_ipe) {
+                    StreamCacheCleanInvalidate(mid_nv12_va, mid_clean);
+                }
+                const DADA_HFI_IQ_3A_CFG *ofe_iq3a = frame_has_iq ? &frame_iq : NULL;
+                status = StreamOfeRunFrame(frame_idx, native_w, native_h, raw_src_pa, mid_nv12_pa, cdm_pa, cdm_bytes, ofe_iq3a, timeout_ms);
+                if (!NT_SUCCESS(status)) {
+                    InterlockedIncrement((volatile LONG *)&gStream.DroppedFrames);
+                    goto done;
+                }
+                ofe_ran = TRUE;
+                if (ofe_iq3a != NULL) {
+                    /* Titan980 OFE MAIN_COLOR_XFORM already applied 12-bit hardware WB + 3x3 CCM */
+                    awb_applied = TRUE;
+                }
+            } else if (use_ipe && mid_cache == MmCached) {
+                StreamCacheClean(mid_nv12_va, mid_clean);
             }
-        } else if (use_ofe && mid_cache == MmCached) {
-            StreamCacheCleanInvalidate(final_va, nv12_alloc);
+            t_after_ofe = KeQueryInterruptTime();
+            final_va = mid_nv12_va;
+            if (use_ipe) {
+                if (out_cache == MmCached && gStream.OutNv12Dirty) {
+                    StreamCacheCleanInvalidate(out_nv12_va, out_clean);
+                    gStream.OutNv12Dirty = FALSE;
+                }
+                status = StreamIpeRunFrame(frame_idx, native_w, native_h, out_w, out_h,
+                                           mid_nv12_pa, out_nv12_pa, ipe_cdm_pa, cdm_bytes, ipe_scratch_pa, &frame_iq, timeout_ms);
+                if (!NT_SUCCESS(status)) {
+                    InterlockedIncrement((volatile LONG *)&gStream.DroppedFrames);
+                    goto done;
+                }
+                ipe_ran = TRUE;
+                final_va = out_nv12_va;
+                final_w = out_w;
+                final_h = out_h;
+                final_stride = out_nv12_stride;
+                t_after_ipe = KeQueryInterruptTime();
+                if (out_cache == MmCached) {
+                    need_post_invalidate = TRUE;
+                    post_invalidate_bytes = out_clean;
+                }
+            } else {
+                t_after_ipe = t_after_ofe;
+                if (use_ofe && mid_cache == MmCached) {
+                    need_post_invalidate = TRUE;
+                    post_invalidate_bytes = mid_clean;
+                }
+            }
         }
-        if (!gray_l8 && enable_3a && (ipe_ran || ofe_ran)) {
-            if (FastApplyNv12ChromaAwb(final_va, final_w, final_h, final_stride,
-                                       hfi_iq.gain_r_q8, hfi_iq.gain_g_q8, hfi_iq.gain_b_q8)) {
-                awb_applied = TRUE;
+    }
+
+    if (!raw_only) {
+        const ULONG base_gain_q8 = (enable_3a && a3_snap.gain_q8 >= 256u) ? a3_snap.gain_q8 : 512u;
+        const ULONG dig_gain_q8  = (frame_has_iq && frame_iq.digital_gain_q8 > 256u) ? frame_iq.digital_gain_q8 : 256u;
+        const ULONG eff_gain_q8  = (ULONG)(((ULONGLONG)base_gain_q8 * (ULONGLONG)dig_gain_q8) >> 8);
+        const BOOLEAN need_sw_awb = (!gray_l8 && enable_3a && !awb_applied && (ipe_ran || ofe_ran));
+        const BOOLEAN can_fuse_srgb = want_payload && !synthetic && !gray_l8 && !need_sw_awb &&
+                                      (ofe_ran || ipe_ran) && final_w == out_w && final_h == out_h;
+        if (can_fuse_srgb) {
+            PUCHAR dst = (PUCHAR)out_buf + sizeof(*reply);
+            CopyWithSrgbToneAndHighlightDesat(final_va, final_stride, dst, out_stride,
+                                              out_w, out_h, frame_has_iq ? &frame_iq : NULL,
+                                              eff_gain_q8, need_post_invalidate);
+            final_va = dst;
+            final_stride = out_stride;
+            payload_copied = TRUE;
+        } else {
+            if (need_post_invalidate) {
+                StreamCacheCleanInvalidate(final_va, post_invalidate_bytes);
+            }
+            if (need_sw_awb) {
+                if (FastApplyNv12ChromaAwb(final_va, final_w, final_h, final_stride,
+                                           frame_iq.gain_r_q8, frame_iq.gain_g_q8, frame_iq.gain_b_q8)) {
+                    awb_applied = TRUE;
+                    if (final_va == out_nv12_va) gStream.OutNv12Dirty = TRUE;
+                }
+            }
+            if (!synthetic && !gray_l8 && (ofe_ran || ipe_ran)) {
+                ApplySrgbToneAndHighlightDesat(final_va, final_w, final_h, final_stride,
+                                               frame_has_iq ? &frame_iq : NULL, eff_gain_q8);
+                if (final_va == out_nv12_va) gStream.OutNv12Dirty = TRUE;
             }
         }
         KeMemoryBarrier();
+        t_after_post = KeQueryInterruptTime();
 
-        /* Step 3: Per-frame zero-heap 3A stats + AE/AWB/AF update */
+        /* Step 3: Per-frame zero-heap 3A stats + decoupled AE/AWB and AF update.
+         * - AeHoldoffFrames holds off AE/AWB after exposure writes (zero closed-loop flicker),
+         *   while allowing active AF scans (COARSE/FINE) to advance at full frame rate!
+         * - AfHoldoffFrames accounts for 2-stage 30fps pipeline latency (OFE N+1 already in flight)
+         *   so StepAf measures strictly settled frames at the exact commanded VCM DAC (zero phase lag). */
         reply->Step = 3u;
         if (enable_3a) {
+            const BOOLEAN pending_3a_dirty = (gPending3aSet[lens_id] && gStream.Applied3aGen != gPending3aGen[lens_id]);
+            BOOLEAN holdoff_ae = FALSE;
+            if (gStream.AeHoldoffFrames > 0u && !pending_3a_dirty && gStream.Last3aValid) {
+                gStream.AeHoldoffFrames--;
+                holdoff_ae = TRUE;
+            }
+            BOOLEAN holdoff_af = FALSE;
+            if (gStream.AfHoldoffFrames > 0u && !pending_3a_dirty && gStream.Last3aValid) {
+                gStream.AfHoldoffFrames--;
+                holdoff_af = TRUE;
+            }
+            const BOOLEAN cadence_ok = (requested_fps < 45u || frame_idx < 4u ||
+                                        (frame_idx & 1u) == 0u || !gStream.Last3aValid ||
+                                        pending_3a_dirty);
+            const BOOLEAN af_active_scan = (lens_id == DADA_LENS_TELE3X) &&
+                                           (!gStream.Last3aValid ||
+                                            gStream.Last3aOut.af_state == DADA_AF_STATE_COARSE_SCAN ||
+                                            gStream.Last3aOut.af_state == DADA_AF_STATE_FINE_SCAN);
+            /* On Wide 60fps, AK7316 uses software micro-stepping (20 DAC/ms); pace AF steps so
+             * smooth silent ramping never stalls 4K60/1080p60 frame cadence. */
+            const BOOLEAN wide_60_af_pace = (lens_id == DADA_LENS_WIDE && requested_fps >= 45u &&
+                                             frame_idx >= 4u && (frame_idx & 3u) != 0u && !pending_3a_dirty);
+            const BOOLEAN run_ae_awb = cadence_ok && !holdoff_ae;
+            const BOOLEAN run_af     = cadence_ok && !holdoff_af && !wide_60_af_pace && (run_ae_awb || af_active_scan);
+            const BOOLEAN run_3a_now = run_ae_awb || run_af;
             DADA_3A_STATS stats;
             DADA_3A_OUTPUT a3_out;
             RtlZeroMemory(&stats, sizeof(stats));
             RtlZeroMemory(&a3_out, sizeof(a3_out));
-            if (gStreamLock != NULL) WdfWaitLockAcquire(gStreamLock, NULL);
-            if (g3aLock != NULL) WdfWaitLockAcquire(g3aLock, NULL);
-            if (gStream.Active && !gStream.Closing && gStream.Ctx3a.initialized) {
-                if (gPending3aSet[lens_id]) {
-                    (VOID)Dada3aSetManual(&gStream.Ctx3a, &gPending3a[lens_id]);
-                    gPending3a[lens_id].af_trigger = 0u;
+            if (run_3a_now) {
+                const ULONG step_flags =
+                    (run_ae_awb ? 0u : DADA_3A_STEP_HOLDOFF_AE_AWB) |
+                    (run_af     ? 0u : DADA_3A_STEP_HOLDOFF_AF);
+                if (gStreamLock != NULL) WdfWaitLockAcquire(gStreamLock, NULL);
+                if (g3aLock != NULL) WdfWaitLockAcquire(g3aLock, NULL);
+                if (gStream.Active && !gStream.Closing && gStream.Ctx3a.initialized) {
+                    if (gPending3aSet[lens_id] && gStream.Applied3aGen != gPending3aGen[lens_id]) {
+                        (VOID)Dada3aSetManual(&gStream.Ctx3a, &gPending3a[lens_id]);
+                        gPending3a[lens_id].af_trigger = 0u;
+                        gStream.Applied3aGen = gPending3aGen[lens_id];
+                    }
+                    const UCHAR sat_thresh = (UCHAR)((gStream.Ctx3a.caps.awb_sat_thresh >= 180u &&
+                                                      gStream.Ctx3a.caps.awb_sat_thresh <= 250u)
+                                                     ? gStream.Ctx3a.caps.awb_sat_thresh : 196u);
+                    if (gray_l8) {
+                        (VOID)Dada3aAnalyzeLuma(final_va, final_stride, final_w, final_h, sat_thresh, &stats);
+                    } else {
+                        (VOID)Dada3aAnalyzeNv12(final_va, final_stride, final_va + (SIZE_T)final_stride * (SIZE_T)final_h,
+                                                final_stride, final_w, final_h, sat_thresh, &stats);
+                    }
+                    (VOID)Dada3aStepEx(&gStream.Ctx3a, &stats, step_flags, &a3_out);
+                    gStream.Last3aStats = stats;
+                    gStream.Last3aOut = a3_out;
+                    gStream.Last3aValid = TRUE;
+                    gLast3aLumaQ8[lens_id] = stats.mean_luma_q8;
+                    gLast3aSharpness[lens_id] = stats.center_sharpness;
+                    if (!synthetic && !gray_l8 && stats.valid_pixels > 0u) {
+                        gLast3aState[lens_id].Valid = TRUE;
+                        gLast3aState[lens_id].ExpLines = a3_out.exp_lines;
+                        gLast3aState[lens_id].GainQ8 = a3_out.gain_q8;
+                        gLast3aState[lens_id].GainRQ8 = a3_out.gain_r_q8;
+                        gLast3aState[lens_id].GainGQ8 = a3_out.gain_g_q8;
+                        gLast3aState[lens_id].GainBQ8 = a3_out.gain_b_q8;
+                        gLast3aState[lens_id].VcmDac = a3_out.vcm_dac;
+                    }
                 }
-                if (gray_l8) {
-                    (VOID)Dada3aAnalyzeLuma(final_va, final_stride, final_w, final_h, 240u, &stats);
-                } else {
-                    (VOID)Dada3aAnalyzeNv12(final_va, final_stride, final_va + (SIZE_T)final_stride * (SIZE_T)final_h,
-                                            final_stride, final_w, final_h, 240u, &stats);
+                if (g3aLock != NULL) WdfWaitLockRelease(g3aLock);
+                if (gStreamLock != NULL) WdfWaitLockRelease(gStreamLock);
+
+                if (!synthetic) {
+                    if (a3_out.exposure_changed) {
+                        (VOID)DadaSensorBusApplyExposureGain(sensor_stream, lens_id, a3_out.exp_lines, a3_out.gain_q8);
+                        /* Wait for new sensor exposure to propagate through Sensor(2) + HW Pipeline(1..3) */
+                        gStream.AeHoldoffFrames = use_pipe3 ? 5u : (use_pipeline ? 4u : 2u);
+                    }
+                    if (a3_out.vcm_changed) {
+                        (VOID)DadaVcmSetPosition(lens_id, a3_out.vcm_dac, NULL);
+                        /* On 30fps 2-stage pipeline, OFE(N+1) was already polled at old DAC; skip 1 frame
+                         * here + 1 frame in StepAf(af_settle_skip) so Frame N+3 is 100% settled at new DAC. */
+                        gStream.AfHoldoffFrames = (use_pipeline && !use_pipe3 && requested_fps < 45u) ? 1u : 0u;
+                    }
                 }
-                (VOID)Dada3aStep(&gStream.Ctx3a, &stats, &a3_out);
-                gLast3aLumaQ8[lens_id] = stats.mean_luma_q8;
-                gLast3aSharpness[lens_id] = stats.center_sharpness;
+            } else {
+                stats = gStream.Last3aStats;
+                a3_out = gStream.Last3aOut;
             }
-            if (g3aLock != NULL) WdfWaitLockRelease(g3aLock);
-            if (gStreamLock != NULL) WdfWaitLockRelease(gStreamLock);
 
             reply->MeanLumaQ8 = stats.mean_luma_q8;
             reply->Sharpness = stats.center_sharpness;
@@ -6809,16 +8514,8 @@ NTSTATUS DadaIspStreamFrame(_In_ const DADA_ISP_STREAM_FRAME_REQ *req,
             reply->AeConverged = a3_out.ae_converged;
             reply->AwbConverged = a3_out.awb_converged;
             reply->AfConverged = a3_out.af_converged;
-
-            if (!synthetic) {
-                if (a3_out.exposure_changed) {
-                    (VOID)DadaSensorBusApplyExposureGain(sensor_stream, lens_id, a3_out.exp_lines, a3_out.gain_q8);
-                }
-                if (a3_out.vcm_changed) {
-                    (VOID)DadaVcmSetPosition(lens_id, a3_out.vcm_dac, NULL);
-                }
-            }
         }
+        t_after_3a = KeQueryInterruptTime();
     }
 
     /* Step 4: Deliver header (+ pixel payload when output buffer fits) */
@@ -6845,20 +8542,22 @@ NTSTATUS DadaIspStreamFrame(_In_ const DADA_ISP_STREAM_FRAME_REQ *req,
     reply->FrameBytes = out_fbytes;
     reply->TimestampUs = KeQueryInterruptTime() / 10ULL;
 
-    if (!(in_req.Flags & 1u) && out_bytes >= sizeof(*reply) + out_fbytes) {
-        PUCHAR dst = (PUCHAR)out_buf + sizeof(*reply);
-        if (raw_only) {
-            RtlCopyMemory(dst, final_va, raw_bytes);
-        } else if (gray_l8) {
-            if (final_w == out_w && final_h == out_h && final_stride == out_stride) {
+    if (want_payload) {
+        if (!payload_copied) {
+            PUCHAR dst = (PUCHAR)out_buf + sizeof(*reply);
+            if (raw_only) {
+                RtlCopyMemory(dst, final_va, raw_bytes);
+            } else if (gray_l8) {
+                if (final_w == out_w && final_h == out_h && final_stride == out_stride) {
+                    RtlCopyMemory(dst, final_va, out_fbytes);
+                } else {
+                    L8ResizeCopy(final_va, final_w, final_h, final_stride, dst, out_w, out_h, out_stride);
+                }
+            } else if (final_w == out_w && final_h == out_h && final_stride == out_stride) {
                 RtlCopyMemory(dst, final_va, out_fbytes);
             } else {
-                L8ResizeCopy(final_va, final_w, final_h, final_stride, dst, out_w, out_h, out_stride);
+                Nv12ResizeCopy(final_va, final_w, final_h, final_stride, dst, out_w, out_h, out_stride);
             }
-        } else if (final_w == out_w && final_h == out_h && final_stride == out_stride) {
-            RtlCopyMemory(dst, final_va, out_fbytes);
-        } else {
-            Nv12ResizeCopy(final_va, final_w, final_h, dst, out_w, out_h, out_stride);
         }
         reply->FrameOffset = sizeof(*reply);
         *out_written = sizeof(*reply) + out_fbytes;
@@ -6866,9 +8565,54 @@ NTSTATUS DadaIspStreamFrame(_In_ const DADA_ISP_STREAM_FRAME_REQ *req,
         reply->FrameOffset = 0u;
         *out_written = sizeof(*reply);
     }
+    {
+        const ULONGLONG t_done = KeQueryInterruptTime();
+        if (frame_idx >= 2u) {
+            if (use_pipe3 || use_pipeline) {
+                gStream.PerfPollTicks += (t_after_poll - t_step0);
+                gStream.PerfOfeTicks  += (t_after_ofe  - t_step0);
+                gStream.PerfIpeTicks  += (t_after_ipe  - t_after_ofe);
+            } else {
+                gStream.PerfPollTicks += (t_after_poll - t_step0);
+                gStream.PerfOfeTicks  += (t_after_ofe  - t_after_poll);
+                gStream.PerfIpeTicks  += (t_after_ipe  - t_after_ofe);
+            }
+            gStream.PerfPostTicks += (t_after_post - t_after_ipe);
+            gStream.Perf3aTicks   += (t_after_3a   - t_after_post);
+            gStream.PerfCopyTicks += (t_done       - t_after_3a);
+            if (gStream.PerfLumaSeqCount < 16u) {
+                gStream.PerfLumaSeq[gStream.PerfLumaSeqCount++] = (UCHAR)(reply->MeanLumaQ8 >> 8);
+            }
+            gStream.PerfFrames++;
+        }
+    }
     status = STATUS_SUCCESS;
 
 done:
+    if (!NT_SUCCESS(status) && gStream.LastHwDiag != 0u) {
+        reply->Reserved = gStream.LastHwDiag;
+        const ULONG err_core_idx = ((gStream.LastHwDiag >> 28u) == 1u) ? 1u : 0u;
+        ISP_CORE_RUNTIME *ecore = &gCores[err_core_idx];
+        if (ecore->SharedVa) {
+            DADA_HFI_Q_HDR *dbg_q = DadaHfiGetQueueHeader(ecore->SharedVa, DADA_HFI_Q_DBG_INDEX);
+            if (dbg_q && dbg_q->qhdr_write_idx > 0u) {
+                ULONG dbg_bytes = dbg_q->qhdr_write_idx * 4u;
+                if (dbg_bytes > DADA_HFI_DBG_Q_BYTES) dbg_bytes = DADA_HFI_DBG_Q_BYTES;
+                UCHAR *dbg_snap = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, DADA_HFI_DBG_Q_BYTES, 'sDdI');
+                if (dbg_snap) {
+                    RtlCopyMemory(dbg_snap, ecore->SharedVa + DADA_HFI_DBG_RING_OFFSET, DADA_HFI_DBG_Q_BYTES);
+                    UCHAR dummy_tail[512];
+                    RtlZeroMemory(dummy_tail, sizeof(dummy_tail));
+                    (VOID)SaveRawDebugRingToFile(dbg_snap, dbg_bytes,
+                        (err_core_idx == 1u)
+                            ? L"\\??\\C:\\ProgramData\\Dada\\Isp\\ofe_dbg.log"
+                            : L"\\??\\C:\\ProgramData\\Dada\\Isp\\ipe_dbg.log",
+                        dummy_tail);
+                    ExFreePool(dbg_snap);
+                }
+            }
+        }
+    }
     reply->NtStatus = status;
     if (*out_written == 0u) *out_written = sizeof(*reply);
     InterlockedDecrement(&gStream.InFlightFrames);
@@ -6898,7 +8642,18 @@ VOID DadaIspOnFileClose(_In_opt_ WDFFILEOBJECT file_obj) {
 }
 
 VOID DadaIspPowerDown(VOID) {
+    gShuttingDownDevice = TRUE;
+    if (gWarmIcpTimer != NULL) {
+        (VOID)WdfTimerStop(gWarmIcpTimer, TRUE);
+    }
     (VOID)QuiesceAndCloseStream(0u, FALSE, NULL, TRUE, NULL, NULL);
+
+    if (gStreamLock != NULL) WdfWaitLockAcquire(gStreamLock, NULL);
+    const BOOLEAN release_warm_bus = gWarmIcpBusHeld;
+    gWarmIcpHeld = FALSE;
+    gWarmIcpBusHeld = FALSE;
+    ReleaseIspHrTimerLocked();
+    if (gStreamLock != NULL) WdfWaitLockRelease(gStreamLock);
 
     if (g3aLock != NULL) WdfWaitLockAcquire(g3aLock, NULL);
     for (ULONG i = 0u; i < DADA_LENS_COUNT; i++) {
@@ -6920,23 +8675,29 @@ VOID DadaIspPowerDown(VOID) {
         DADA_ISP_BOOT_REPLY dummy;
         (VOID)ShutdownIcpInternal(DADA_ISP_CORE_BOTH, &dummy);
     }
+    if (release_warm_bus && !gCores[0].HwWedged && !gCores[1].HwWedged) {
+        DadaIspIcpBusRelease();
+    }
     for (ULONG i = 0; i < 2u; i++) {
-        if (gCores[i].SharedVa && !gCores[i].Booted && !gCores[i].HwWedged) {
+        if (gCores[i].SharedVa && !gCores[i].Booted && !gCores[i].HwWedged && !gCores[i].UnsafeToTeardown) {
             MmFreeContiguousMemorySpecifyCache(gCores[i].SharedVa, DADA_HFI_SHARED_TOTAL_BYTES, MmNonCached);
             gCores[i].SharedVa = NULL;
             gCores[i].SharedPa.QuadPart = 0;
         }
     }
+    gShuttingDownDevice = FALSE;
 }
 
 VOID DadaIspCleanupAll(VOID) {
     DadaIspPowerDown();
+    DestroyPostWorkers();
     if (gStreamLock != NULL) WdfWaitLockAcquire(gStreamLock, NULL);
     StreamDmaCacheFreeAll();
     if (gStreamLock != NULL) WdfWaitLockRelease(gStreamLock);
     if (gIcpBus.SmmuSinkAllocVa != NULL &&
         !gCores[0].Booted && !gCores[1].Booted &&
-        !gCores[0].HwWedged && !gCores[1].HwWedged) {
+        !gCores[0].HwWedged && !gCores[1].HwWedged &&
+        !gCores[0].UnsafeToTeardown && !gCores[1].UnsafeToTeardown) {
         StreamCacheCleanInvalidate(gIcpBus.SmmuSinkAllocVa, gIcpBus.SmmuSinkAllocBytes);
         MmFreeContiguousMemorySpecifyCache(gIcpBus.SmmuSinkAllocVa, gIcpBus.SmmuSinkAllocBytes, MmCached);
         gIcpBus.SmmuSinkAllocVa = NULL;
@@ -6946,6 +8707,12 @@ VOID DadaIspCleanupAll(VOID) {
         gIcpBus.SmmuSinkHiVa = NULL;
         gIcpBus.SmmuSinkHiPa = 0ULL;
         gIcpBus.SmmuSinkholeActive = FALSE;
+    }
+    for (ULONG i = 0u; i < 2u; i++) {
+        if (gCores[i].HfiWaitTimer != NULL) {
+            ExDeleteTimer(gCores[i].HfiWaitTimer, TRUE, TRUE, NULL);
+            gCores[i].HfiWaitTimer = NULL;
+        }
     }
     DadaHwDevicesCleanup();
     DadaSensorBusCleanup();

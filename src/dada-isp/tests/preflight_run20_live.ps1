@@ -1,4 +1,4 @@
-# Run 20 live staged ISP preflight: same live stages as Run 19, version guard updated to 26.12.23.24.
+# Run 20/30 live staged ISP preflight, version guard updated to 26.12.25.42.
 # Stages (run one per Windows boot, strictly in this order; stop at the first failure):
 #   Icp0 / Icp1 / Both : boot + ping only
 #   Config             : both cores, CONFIG_IO only (ofe/ipe cfgonly)
@@ -7,14 +7,17 @@
 #   IpeLive            : ICP0 IPE0 FRAME_PROCESS, real IPE HW + CDM (NV12 -> NV12)
 # Every command is traced and flushed to disk BEFORE it runs, so a hard reset still leaves the
 # last BEGIN line in preflight-<Stage>-*.log. Exit 2 = passed with firmware warnings.
-param([ValidateSet('Icp0','Icp1','Both','Config','OfeDryrun','OfeLive','IpeLive')][string]$Stage = 'Icp0')
+param(
+    [ValidateSet('Icp0','Icp1','Both','Config','OfeDryrun','OfeLive','IpeLive')][string]$Stage = 'Icp0',
+    [string]$ExpectedVersion = '26.12.25.42'
+)
 $ErrorActionPreference = 'Stop'
 if ($env:COMPUTERNAME -ne 'DADA-WOA') { throw 'Expected DADA-WOA' }
 $root = 'C:\ProgramData\Dada\Isp'
 $col = Join-Path $PSScriptRoot 'dada_isp_collector.exe'
 $diag = Join-Path $root 'snapshot_diag.txt'
 $version = (Get-PnpDeviceProperty -InstanceId 'ROOT\DEVGEN\DADAISP' -KeyName DEVPKEY_Device_DriverVersion).Data
-if ($version -ne '26.12.23.24') { throw "Unexpected ISP version $version" }
+if ($version -ne $ExpectedVersion) { throw "Unexpected ISP version $version (expected $ExpectedVersion)" }
 if (!(Test-Path -LiteralPath $col)) { throw "Collector missing at $col" }
 $trace = Join-Path $PSScriptRoot ('preflight-{0}-{1}-{2}.log' -f $Stage,(Get-Date -Format 'yyyyMMdd-HHmmss'),$PID)
 
@@ -29,7 +32,7 @@ function Write-IspTrace([string]$Message) {
     } finally { $file.Dispose() }
 }
 
-$allowed = '^(?:(?:boot-icp|ping) [01]|shutdown (?:[01]|both)|snapshot|(?:ofe|ipe)-frame wide cfgonly|ofe-frame wide dryrun|ofe-frame wide|ipe-frame wide)$'
+$allowed = '^(?:(?:boot-icp|ping) [01]|shutdown (?:[01]|both)|snapshot|(?:ofe|ipe)-frame wide cfgonly|ofe-frame wide(?: (?:dryrun|noconv21|nodemosaic|disp|stripe256))*|ipe-frame wide)$'
 function Invoke-IspCheck([string[]]$CommandArgs, [switch]$AllowFail) {
     $joined = $CommandArgs -join ' '
     if ($joined -notmatch $allowed) { throw "Command outside Run 19 scope: $joined" }

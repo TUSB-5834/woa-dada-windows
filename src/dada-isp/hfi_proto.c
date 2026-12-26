@@ -307,6 +307,66 @@ void DadaHfiBuildDevAsyncDestroy(DADA_HFI_PKT_DEV_ASYNC_DESTROY *pkt, uint32_t p
     pkt->destroy_user_data = destroy_user_data;
 }
 
+int DadaHfiParseOfeConfigIoAck(const void *pkt, uint32_t pkt_bytes,
+                               uint32_t *out_err_type, uint32_t *out_rc,
+                               uint32_t *out_cdm_buf_size) {
+    if (out_err_type) *out_err_type = 0u;
+    if (out_rc) *out_rc = 0u;
+    if (out_cdm_buf_size) *out_cdm_buf_size = 0u;
+    if (!pkt || pkt_bytes < (uint32_t)sizeof(DADA_HFI_PKT_DEV_ASYNC_ACK_HDR)) return -1;
+
+    DADA_HFI_PKT_DEV_ASYNC_ACK_HDR hdr;
+    HFI_MEMCPY(&hdr, pkt, sizeof(hdr));
+    if (out_err_type) *out_err_type = hdr.error_type;
+
+    const uint8_t *payload = (const uint8_t *)pkt + sizeof(hdr);
+    const uint32_t payload_bytes = pkt_bytes - (uint32_t)sizeof(hdr);
+    if (payload_bytes >= 4u && out_rc) {
+        uint32_t rc = 0u;
+        HFI_MEMCPY(&rc, payload, sizeof(rc));
+        *out_rc = rc;
+    }
+    if (payload_bytes >= 8u && out_cdm_buf_size) {
+        uint32_t cdm_sz = 0u;
+        HFI_MEMCPY(&cdm_sz, payload + 4u, sizeof(cdm_sz));
+        *out_cdm_buf_size = cdm_sz;
+    }
+    return 0;
+}
+
+int DadaHfiParseIpeConfigIoAck(const void *pkt, uint32_t pkt_bytes,
+                               uint32_t *out_err_type, uint32_t *out_rc,
+                               uint32_t *out_scratch_mem_size, uint32_t *out_cdm_buf_size) {
+    if (out_err_type) *out_err_type = 0u;
+    if (out_rc) *out_rc = 0u;
+    if (out_scratch_mem_size) *out_scratch_mem_size = 0u;
+    if (out_cdm_buf_size) *out_cdm_buf_size = 0u;
+    if (!pkt || pkt_bytes < (uint32_t)sizeof(DADA_HFI_PKT_DEV_ASYNC_ACK_HDR)) return -1;
+
+    DADA_HFI_PKT_DEV_ASYNC_ACK_HDR hdr;
+    HFI_MEMCPY(&hdr, pkt, sizeof(hdr));
+    if (out_err_type) *out_err_type = hdr.error_type;
+
+    const uint8_t *payload = (const uint8_t *)pkt + sizeof(hdr);
+    const uint32_t payload_bytes = pkt_bytes - (uint32_t)sizeof(hdr);
+    if (payload_bytes >= 4u && out_rc) {
+        uint32_t rc = 0u;
+        HFI_MEMCPY(&rc, payload, sizeof(rc));
+        *out_rc = rc;
+    }
+    if (payload_bytes >= 8u && out_scratch_mem_size) {
+        uint32_t scratch_sz = 0u;
+        HFI_MEMCPY(&scratch_sz, payload + 4u, sizeof(scratch_sz));
+        *out_scratch_mem_size = scratch_sz;
+    }
+    if (payload_bytes >= 12u && out_cdm_buf_size) {
+        uint32_t cdm_sz = 0u;
+        HFI_MEMCPY(&cdm_sz, payload + 8u, sizeof(cdm_sz));
+        *out_cdm_buf_size = cdm_sz;
+    }
+    return 0;
+}
+
 int DadaHfiFormatIsTwoPlane(uint32_t fmt) {
     switch (fmt) {
         case DADA_OFE_FMT_UBWC_NV_12:
@@ -397,7 +457,8 @@ int DadaHfiBuildOfeConfigIo(DADA_OFE_CONFIG_IO *cfg, uint32_t width, uint32_t he
     in_d->pix_align = 0u; /* LSB */
 
     DADA_OFE_IMAGE_DESC *out_d = &cfg->out_images[0][out_port];
-    HfiFillImageDesc(out_d, out_format, width, height, 1u);
+    HfiFillImageDesc(out_d, out_format, width, height,
+                     (out_format == DADA_OFE_FMT_LINEAR_NV12) ? DADA_HFI_ADDR_EXTN_ALIGN : 1u);
 
     cfg->max_batch_size = 1u;
     cfg->num_passes = 1u;
@@ -421,10 +482,11 @@ static void SloutWriteI32(uint8_t *base, uint32_t off, int32_t val) {
     HFI_MEMCPY(base + off, &val, sizeof(val));
 }
 
-static void OfeWriteCrc1d(uint8_t *base, uint32_t off, uint16_t input_size, uint16_t first_out, uint16_t last_out) {
+static void OfeWriteCrc1dEx(uint8_t *base, uint32_t off, uint16_t input_size,
+                            uint16_t crop_enable, uint16_t first_out, uint16_t last_out) {
     /* SL_V2_CRC1DParams { uint16_t inputSize, cropEnable, firstOut, lastOut } */
     SloutWriteU16(base, off + 0u, input_size);
-    SloutWriteU16(base, off + 2u, 0u);
+    SloutWriteU16(base, off + 2u, crop_enable);
     SloutWriteU16(base, off + 4u, first_out);
     SloutWriteU16(base, off + 6u, last_out);
 }
@@ -438,8 +500,9 @@ static uint16_t OfeDeriveMndsInterpReso(uint32_t phase_step) {
     return 0u;
 }
 
-static void OfeWriteMnds1d(uint8_t *base, uint32_t off, uint32_t phase_step,
-                           uint16_t en, uint16_t in_len, uint16_t out_len) {
+static void OfeWriteMnds1dEx(uint8_t *base, uint32_t off, uint32_t phase_step,
+                             uint16_t en, uint16_t in_len, uint16_t out_len,
+                             uint16_t round_mode, uint16_t round_mode2) {
     /* SL_V2_MNScaleDownv23Striping1dOutputParams (0x20 B) */
     SloutWriteU32(base, off + 0x00u, 0u);                                  /* phase_init */
     SloutWriteU32(base, off + 0x04u, phase_step);                          /* phase_step */
@@ -448,6 +511,31 @@ static void OfeWriteMnds1d(uint8_t *base, uint32_t off, uint32_t phase_step,
     SloutWriteU16(base, off + 0x0Cu, out_len);                             /* output_l */
     SloutWriteU16(base, off + 0x0Eu, 0u);                                  /* pixel_offset */
     SloutWriteU16(base, off + 0x10u, OfeDeriveMndsInterpReso(phase_step)); /* interp_reso */
+    SloutWriteU16(base, off + 0x12u, round_mode);                          /* rounding_mode */
+    SloutWriteU16(base, off + 0x14u, round_mode2);                         /* rounding_mode_2 */
+}
+
+static void OfeWriteMnds1d(uint8_t *base, uint32_t off, uint32_t phase_step,
+                           uint16_t en, uint16_t in_len, uint16_t out_len) {
+    OfeWriteMnds1dEx(base, off, phase_step, en, in_len, out_len, 0u, 0u);
+}
+
+static void OfeWriteChromaUp1d(uint8_t *base, uint32_t off, uint16_t len,
+                               int is_vertical, int has_left_ov) {
+    /* SL_V2_ChromaUpv201dStripingOutputParams (12 B, verified against libofestriping.so @ 0x505E0..0x506A4):
+     *   +0x00 enable (u16)           = 1
+     *   +0x02 output_l (u16)         = len - 1
+     *   +0x04 index_offset (i16)     = has_left_ov ? +1 : -1
+     *         (4:2:0 cosited=0 chroma centers at 0.5, 2.5, ...:
+     *          no left overlap -> x=0 maps to chroma -0.25 = -1 + 0.75;
+     *          4px left overlap -> x=4 maps to chroma +1.75 = +1 + 0.75)
+     *   +0x06 rounding_pattern (i16) = is_vertical ? 2 : 1
+     *   +0x08 initial_phase (i32)    = 0x00180000 (0.75 * 2^21 Q21) */
+    SloutWriteU16(base, off + 0x00u, 1u);
+    SloutWriteU16(base, off + 0x02u, (uint16_t)(len - 1u));
+    SloutWriteI16(base, off + 0x04u, (int16_t)(has_left_ov ? 1 : -1));
+    SloutWriteI16(base, off + 0x06u, (int16_t)(is_vertical ? 2 : 1));
+    SloutWriteI32(base, off + 0x08u, 0x00180000);
 }
 
 static void OfeWriteRange1d(uint8_t *base, uint32_t off, uint32_t first_px, uint32_t last_px) {
@@ -455,101 +543,93 @@ static void OfeWriteRange1d(uint8_t *base, uint32_t off, uint32_t first_px, uint
     SloutWriteI16(base, off + 2u, (int16_t)last_px);
 }
 
-static void OfeFillCropBlock(uint8_t *crop_base, uint32_t luma_sz, uint32_t chroma_sz) {
-    const uint16_t l_sz = (uint16_t)luma_sz;
-    const uint16_t l_last = (uint16_t)(luma_sz - 1u);
-    const uint16_t c_sz = (uint16_t)chroma_sz;
-    const uint16_t c_last = (uint16_t)(chroma_sz - 1u);
-    static const uint16_t kLumaCropOffs[] = {
-        0x000u, /* preRemosaic */
-        0x008u, /* prePdpcBpcGic */
-        0x010u, /* preLsc */
-        0x028u, /* idealRawOut */
-        0x030u, /* preX2Upscalar */
-        0x050u, /* chromaDownY */
-        0x060u, /* postAnrChromaUpY */
-        0x070u, /* preAnrChromaUpY */
-        0x080u, /* mainInChromaUpY */
-        0x0A8u, /* ChromaUpForYUV422ToYUV444Y */
-        0x0B8u, /* preVsrUpscalar */
-        0x0C0u, /* preMndsVideoY */
-        0x0D0u, /* preMndsDispY */
-        0x110u, /* videoFullOutY */
-        0x130u, /* dispFullOutY */
-    };
-    static const uint16_t kChromaCropOffs[] = {
-        0x058u, /* chromaDownC */
-        0x0B0u, /* ChromaUpForYUV422ToYUV444C */
-        0x0C8u, /* preMndsVideoC */
-        0x0D8u, /* preMndsDispC */
-        0x118u, /* videoFullOutC */
-        0x138u, /* dispFullOutC */
-    };
-    for (uint32_t i = 0u; i < (uint32_t)(sizeof(kLumaCropOffs) / sizeof(kLumaCropOffs[0])); i++) {
-        OfeWriteCrc1d(crop_base, kLumaCropOffs[i], l_sz, 0u, l_last);
-    }
-    for (uint32_t i = 0u; i < (uint32_t)(sizeof(kChromaCropOffs) / sizeof(kChromaCropOffs[0])); i++) {
-        OfeWriteCrc1d(crop_base, kChromaCropOffs[i], c_sz, 0u, c_last);
-    }
+static void OfeWriteActiveCropBlock(uint8_t *crop_base, uint32_t cu_in_len, uint32_t left_pad,
+                                    uint32_t luma_sz, uint32_t chroma_sz, uint16_t disp_active) {
+    /* Titan980 OFE active-port crops + HDR ANR 4:2:0 bridge crops (libofestriping.so @ 0x506CC & 0x508B8):
+     *   +0x050/+0x058 chromaDown{Y,C}       (OFE_CRC_POST_BICA 0x12060 before chromaDown 0x12260)
+     *   +0x060/+0x068 postAnrChromaUp{Y,C}  (CLC_OFE_CHROMA_UP_1 0x13460 trims ±4px overlap -> luma_sz)
+     *   +0x0C0/+0x0C8 (or +0x0D0/+0x0D8) preMnds{Video,Disp}{Y,C}
+     *   +0x110/+0x118 (or +0x130/+0x138) {video,disp}FullOut{Y,C} */
+    const uint16_t cu_in_last = (uint16_t)(cu_in_len - 1u);
+    const uint16_t l_last     = (uint16_t)(luma_sz - 1u);
+    const uint16_t c_last     = (uint16_t)(chroma_sz - 1u);
+    const uint16_t cu_c_in    = (uint16_t)(((cu_in_len + 1u) / 2u) - 1u);
+    const uint16_t cu_c_last  = (uint16_t)((cu_in_len - 1u) / 2u);
+    OfeWriteCrc1dEx(crop_base, 0x050u, 0u,         1u, 0u,                 cu_in_last);
+    OfeWriteCrc1dEx(crop_base, 0x058u, 0u,         1u, 0u,                 cu_in_last);
+    OfeWriteCrc1dEx(crop_base, 0x060u, cu_in_last, 1u, (uint16_t)left_pad, (uint16_t)(left_pad + l_last));
+    OfeWriteCrc1dEx(crop_base, 0x068u, cu_c_in,    1u, 0u,                 cu_c_last);
+
+    const uint32_t pre_y_off = disp_active ? 0x0D0u : 0x0C0u; /* preMnds{Disp,Video}Y */
+    const uint32_t pre_c_off = disp_active ? 0x0D8u : 0x0C8u; /* preMnds{Disp,Video}C */
+    const uint32_t out_y_off = disp_active ? 0x130u : 0x110u; /* {disp,video}FullOutY */
+    const uint32_t out_c_off = disp_active ? 0x138u : 0x118u; /* {disp,video}FullOutC */
+    OfeWriteCrc1dEx(crop_base, pre_y_off, 0u, 1u, 0u, l_last);
+    OfeWriteCrc1dEx(crop_base, pre_c_off, 0u, 1u, 0u, l_last);
+    OfeWriteCrc1dEx(crop_base, out_y_off, 0u, 1u, 0u, l_last);
+    OfeWriteCrc1dEx(crop_base, out_c_off, 0u, 1u, 0u, c_last);
 }
 
-static void OfeFillScalarBlock(uint8_t *scalar_base, uint32_t luma_sz,
-                               uint32_t chroma_in_sz, uint32_t chroma_out_sz,
-                               uint16_t vid_chroma_ds_en, uint16_t disp_chroma_ds_en) {
-    /* CAMERA_ICP_1.elf instBaseAddrs_Mnds & _MNDSInstanceOfe:
-     *   +0x078 chromaDown : OFE_DOWNSCALE_MN_C_POST_BICA_1 (HDR/BICA domain — MUST be disabled in MAIN-only mode)
-     *   +0x0D4 mndsVideoY : OFE_DOWNSCALE_MN_VID_OUT_Y (MAIN Video luma)
-     *   +0x0F4 mndsVideoC : OFE_DOWNSCALE_MN_VID_OUT_C (MAIN Video chroma — 2:1 vertical decimation for NV12)
-     *   +0x114 mndsDispY  : OFE_DOWNSCALE_MN_DISP_OUT_Y (MAIN Display luma)
-     *   +0x134 mndsDispC  : OFE_DOWNSCALE_MN_DISP_OUT_C (MAIN Display chroma — 2:1 vertical decimation for NV12)
-     * GetMNDSStepQ21 + MNDSAddStripeParamsV23 expect Q21 phase_step (1.0 = 0x200000, 2.0 = 0x400000). */
-    const uint16_t vc_en   = (vid_chroma_ds_en && chroma_in_sz > chroma_out_sz) ? 1u : 0u;
-    const uint32_t vc_step = vc_en ? 0x00400000u : 0x00200000u;
-    const uint16_t vc_in   = vc_en ? (uint16_t)chroma_in_sz : (uint16_t)chroma_out_sz;
-    const uint16_t dc_en   = (disp_chroma_ds_en && chroma_in_sz > chroma_out_sz) ? 1u : 0u;
-    const uint32_t dc_step = dc_en ? 0x00400000u : 0x00200000u;
-    const uint16_t dc_in   = dc_en ? (uint16_t)chroma_in_sz : (uint16_t)chroma_out_sz;
-    OfeWriteMnds1d(scalar_base, 0x078u, 0x00200000u, 0u,    (uint16_t)chroma_out_sz, (uint16_t)chroma_out_sz);
-    OfeWriteMnds1d(scalar_base, 0x0D4u, 0x00200000u, 0u,    (uint16_t)luma_sz,       (uint16_t)luma_sz);
-    OfeWriteMnds1d(scalar_base, 0x0F4u, vc_step,     vc_en, vc_in,                   (uint16_t)chroma_out_sz);
-    OfeWriteMnds1d(scalar_base, 0x114u, 0x00200000u, 0u,    (uint16_t)luma_sz,       (uint16_t)luma_sz);
-    OfeWriteMnds1d(scalar_base, 0x134u, dc_step,     dc_en, dc_in,                   (uint16_t)chroma_out_sz);
+static void OfeWriteActiveScalarBlock(uint8_t *scalar_base, uint32_t cu_in_start, uint32_t cu_in_len,
+                                      uint32_t luma_sz, uint32_t chroma_out_sz, uint16_t disp_active,
+                                      int is_vertical, int has_left_ov) {
+    /* Titan980 OFE scalers:
+     *   +0x078 chromaDown      (OFE_DOWNSCALE_MN_C_POST_BICA_1 0x12260: 4:4:4 -> 4:2:0 on cu_in_len)
+     *   +0x098 postAnrChromaUp (CLC_OFE_CHROMA_UP_1 0x13460: 4:2:0 -> 4:4:4, trims overlap -> luma_sz)
+     *   +0x0D4/+0x0F4 (or +0x114/+0x134) mnds{Video,Disp}{Y,C} (MAIN output Y 1:1 & C 2:1 to NV12) */
+    const uint32_t y_off   = disp_active ? 0x114u : 0x0D4u; /* mnds{Disp,Video}Y */
+    const uint32_t c_off   = disp_active ? 0x134u : 0x0F4u; /* mnds{Disp,Video}C */
+    const uint16_t c_en    = (luma_sz > chroma_out_sz) ? 1u : 0u;
+    const uint32_t c_stp   = c_en ? 0x00400000u : 0x00200000u;
+    const uint16_t cd_out  = (uint16_t)(cu_in_len / 2u);
+    const uint16_t cd_en   = (cu_in_len > (uint32_t)cd_out) ? 1u : 0u;
+    const uint32_t cd_stp  = cd_en ? 0x00400000u : 0x00200000u;
+    /* libofestriping.so @ 0x50984..0x509b8: rounding_mode=1(H)/2(V), rounding_mode_2=2, flipped by ^3 if (in_start & 2) */
+    uint16_t cd_rm1 = is_vertical ? 2u : 1u;
+    uint16_t cd_rm2 = 2u;
+    if ((cu_in_start & 2u) != 0u) {
+        cd_rm1 ^= 3u;
+        cd_rm2 ^= 3u;
+    }
+    OfeWriteMnds1dEx(scalar_base, 0x078u, cd_stp, cd_en, (uint16_t)cu_in_len, cd_out, cd_rm1, cd_rm2);
+    OfeWriteChromaUp1d(scalar_base, 0x098u, (uint16_t)luma_sz, is_vertical, has_left_ov);
+    OfeWriteMnds1d(scalar_base, y_off,  0x00200000u, 1u,   (uint16_t)luma_sz, (uint16_t)luma_sz);
+    OfeWriteMnds1d(scalar_base, c_off,  c_stp,       c_en, (uint16_t)luma_sz, (uint16_t)chroma_out_sz);
 }
 
-static void OfeFillRangeBlock(uint8_t *range_base, uint32_t l0, uint32_t l1, uint32_t c0, uint32_t c1) {
-    static const uint16_t kLumaRangeOffs[] = {
-        0x000u, /* univPDPCBPC_In */
-        0x004u, /* univRemo_In */
-        0x008u, /* pdpcBpcGic_In */
-        0x00Cu, /* abfBinCor_In */
-        0x010u, /* lsc_In */
-        0x018u, /* lcac_In */
-        0x01Cu, /* demosaic_In */
-        0x098u, /* us_preCrop_In */
-        0x09Cu, /* us_preCrop_Out */
-        0x0A0u, /* us_Out */
-        0x0A4u, /* conv21_In */
-        0x0A8u, /* videoDSLumaPreCrop_In */
-        0x0ACu, /* videoDSLumaPreCrop_Out */
-        0x0B0u, /* videoDSLuma_Out */
-        0x0D8u, /* dispDSLumaPreCrop_In */
-        0x0DCu, /* dispDSLumaPreCrop_Out */
-        0x0E0u, /* dispDSLuma_Out */
-    };
-    static const uint16_t kChromaRangeOffs[] = {
-        0x0B4u, /* videoDSChromaPreCrop_In */
-        0x0B8u, /* videoDSChromaPreCrop_Out */
-        0x0BCu, /* videoDSChroma_Out */
-        0x0E4u, /* dispDSChromaPreCrop_In */
-        0x0E8u, /* dispDSChromaPreCrop_Out */
-        0x0ECu, /* dispDSChroma_Out */
-    };
-    for (uint32_t i = 0u; i < (uint32_t)(sizeof(kLumaRangeOffs) / sizeof(kLumaRangeOffs[0])); i++) {
-        OfeWriteRange1d(range_base, kLumaRangeOffs[i], l0, l1);
+static void OfeWriteActiveRangeBlock(uint8_t *range_base, int is_horizontal, int demosaic_en,
+                                     uint32_t fe0, uint32_t fe1,
+                                     uint32_t cu0, uint32_t cu1,
+                                     uint32_t l0, uint32_t l1, uint16_t disp_active) {
+    /* Verified against Qualcomm libofestriping.so (_Ofe_StripingRanges):
+     *   +0x01C demosaic_In (H only when demosaic active): [fe0, fe1]
+     *   +0x074..+0x084 postANR_chromaUp_{Y_In,Y_Out,preCrop_C_In,preCrop_C_Out,C_Out} (0x2caf0)
+     *   +0x0A8/+0x0AC/+0x0B0 (or +0x0D8/+0x0DC/+0x0E0) DSLumaPreCrop_{In,Out}, DSLuma_Out: [l0, l1]
+     *   +0x0B4/+0x0BC (or +0x0E4/+0x0EC) DSChromaPreCrop_In, DSChroma_Out: [l0/2, (l1+1)/2 - 1]
+     *   +0x0B8 (or +0x0E8) DSChromaPreCrop_Out: [l0/2, l0/2 + 3*((l1-l0+1)/2) - 2] */
+    if (is_horizontal && demosaic_en) {
+        OfeWriteRange1d(range_base, 0x01Cu, fe0, fe1);
     }
-    for (uint32_t i = 0u; i < (uint32_t)(sizeof(kChromaRangeOffs) / sizeof(kChromaRangeOffs[0])); i++) {
-        OfeWriteRange1d(range_base, kChromaRangeOffs[i], c0, c1);
-    }
+    const uint32_t cu_c0 = cu0 / 2u;
+    const uint32_t cu_c1 = ((cu1 + 1u) / 2u) - 1u;
+    const uint32_t c0 = l0 / 2u;
+    const uint32_t c_len = (l1 - l0 + 1u) / 2u;
+    const uint32_t c1 = c0 + c_len - 1u;
+    OfeWriteRange1d(range_base, 0x074u, cu0, cu1);
+    OfeWriteRange1d(range_base, 0x078u, l0, l1);
+    OfeWriteRange1d(range_base, 0x07Cu, cu_c0, cu_c1);
+    OfeWriteRange1d(range_base, 0x080u, cu_c0, cu_c1);
+    OfeWriteRange1d(range_base, 0x084u, c0, c1);
+
+    const uint32_t luma_base   = disp_active ? 0x0D8u : 0x0A8u;
+    const uint32_t chroma_base = disp_active ? 0x0E4u : 0x0B4u;
+    const uint32_t c_pre_out_end = (c_len >= 1u) ? (c0 + 3u * c_len - 2u) : c1;
+    OfeWriteRange1d(range_base, luma_base + 0x00u, l0, l1);
+    OfeWriteRange1d(range_base, luma_base + 0x04u, l0, l1);
+    OfeWriteRange1d(range_base, luma_base + 0x08u, l0, l1);
+    OfeWriteRange1d(range_base, chroma_base + 0x00u, c0, c1);
+    OfeWriteRange1d(range_base, chroma_base + 0x04u, c0, c_pre_out_end);
+    OfeWriteRange1d(range_base, chroma_base + 0x08u, c0, c1);
 }
 
 int DadaHfiBuildOfeSlout(uint8_t *slout_va, uint32_t slout_bytes,
@@ -559,40 +639,32 @@ int DadaHfiBuildOfeSlout(uint8_t *slout_va, uint32_t slout_bytes,
         (width & 1u) != 0u || (height & 1u) != 0u) return -2;
     if (out_port >= DADA_OFE_MAX_OUT_PORTS) return -3;
 
-    /* Titan980 (SM8750) OFE hardware line buffer width is 448 pixels (CAMERA_ICP_1.elf
-     * OfeCoreInfo980v1.lineBufferSize = 0x1C0). Exceeding 448 px per stripe immediately
-     * overflows MAIN line buffers and triggers MAIN violationStatus = 0x2c on line 0. */
+    /* Titan980 (SM8750) OFE hardware line buffer width is 448 pixels (OfeCoreInfo980v1 = 0x1C0).
+     * Per Qualcomm libofestriping.so (sl_v2_chromaUpScaleBack @ 0x53550 + DEMOSAIC_V39_FE0):
+     *   - postAnrChromaUp (0x13460) requires ±4px horizontal overlap at every interior stripe edge;
+     *   - ANCHOR DEMOSAIC_V39_FE0 (0x0DC60) adds ±4px on top -> total ±8px at every interior edge.
+     * Thus interior stripes consume up to 16px overlap (max_out_w = stripe_limit - 16 = 432px):
+     *   FE0 [x_start-8 .. x_end+8] -> DEMOSAIC drops ±4 -> chromaDown/postAnrChromaUp [x_start-4 .. x_end+4]
+     *   -> postAnrChromaUp crops & upsamples -> MAIN/MNDS/WE [x_start .. x_end]. */
+    const int demosaic_en = ((skip_flags & DADA_ISP_OFE_FLAG_DIAG_NO_DEMOSAIC) == 0u) ? 1 : 0;
     const uint32_t stripe_limit = (skip_flags & DADA_ISP_OFE_FLAG_STRIPE256)
                                       ? 256u : DADA_OFE_MAX_STRIPE_WIDTH;
+    const uint32_t side_ov = demosaic_en ? 8u : 4u;
+    const uint32_t max_out_w = (width > stripe_limit)
+                                   ? (stripe_limit - 2u * side_ov)
+                                   : stripe_limit;
     const uint32_t num_stripes = (width > stripe_limit)
-                                     ? ((width + stripe_limit - 1u) / stripe_limit)
+                                     ? ((width + max_out_w - 1u) / max_out_w)
                                      : 1u;
     if (num_stripes == 0u || num_stripes > DADA_OFE_SLOUT_MAX_STRIPES) return -4;
     if (DADA_OFE_SLOUT_STRIPE_OFFSET + num_stripes * DADA_OFE_SLOUT_STRIPE_STRIDE > slout_bytes) return -5;
 
     HFI_MEMSET(slout_va, 0, DADA_OFE_SHMEM_SLOUT_BYTES);
-    /* Verified against CAMERA_ICP_1.elf DWARF (_OFE_StripingLibOutput 0x05DC & _Ofe_StripingLibOutPerStripe 0x06D8):
-     *   +0x000         : int16_t structSize = 0x05DC (1500)
-     *   +0x004         : OFE_PASS passID = 0 (OFE_FULL)
-     *   +0x008..+0x057 : vCoordinate (FE0 +0x008, videoOut +0x030, dispOut +0x038)
-     *   +0x058..+0x1B7 : vCrop (_Ofe_StripingLibOut1DCrop, 0x160 B)
-     *   +0x1B8..+0x35F : vScalar (_Ofe_StripingLibOut1DScalar, 0x1A8 B)
-     *   +0x360..+0x493 : vRange (_Ofe_StripingRanges, 0x134 B)
-     *   +0x5B4 (1460)  : int16_t numStripes
-     *   +0x5DC (1500)  : stripe[s] (_Ofe_StripingLibOutPerStripe, stride = 0x06D8 = 1752 B)
-     *     +0x000         : int16_t structSize = 0x06D8 (1752)
-     *     +0x004..+0x053 : hCoordinate (FE0 +0x004, videoOut +0x02C, dispOut +0x034)
-     *     +0x054..+0x1B3 : hCrop (0x160 B)
-     *     +0x1B4..+0x35B : hScalar (0x1A8 B)
-     *     +0x35C..+0x48F : hRange (0x134 B)
-     *     +0x490/+0x494  : leftStripe / rightStripe */
-    /* HOST_CDM changes the auxiliary program only. All passes need a striping header. */
     SloutWriteI16(slout_va, 0x000u, (int16_t)DADA_OFE_SLOUT_HEADER_BYTES);
     SloutWriteU32(slout_va, 0x004u, 0u); /* OFE_FULL passID */
     SloutWriteU32(slout_va, 0x008u, 0u);
     SloutWriteU32(slout_va, 0x00Cu, height - 1u);
     const uint16_t disp_active = (out_port == DADA_OFE_OUT_PORT_DISPLAY_FULL) ? 1u : 0u;
-    const uint16_t vid_active  = disp_active ? 0u : 1u;
     if (disp_active) {
         SloutWriteU32(slout_va, 0x038u, 0u);
         SloutWriteU32(slout_va, 0x03Cu, height - 1u);
@@ -600,20 +672,10 @@ int DadaHfiBuildOfeSlout(uint8_t *slout_va, uint32_t slout_bytes,
         SloutWriteU32(slout_va, 0x030u, 0u);
         SloutWriteU32(slout_va, 0x034u, height - 1u);
     }
-    OfeFillCropBlock(slout_va + 0x058u, height, height / 2u);
-    /* Conv21 performs horizontal-only 4:4:4 -> 4:2:2 decimation, so vertical chroma entering
-     * preMndsVideoC (+0x0C8) / preMndsDispC (+0x0D8) is still full height; the active output
-     * port's MNDS (mndsVideoC +0x0F4 or mndsDispC +0x134) performs 2:1 vertical decimation
-     * (height -> height/2) while HDR-domain vScalar.chromaDown (+0x078) stays disabled. */
-    OfeWriteCrc1d(slout_va + 0x058u, 0x0C8u, (uint16_t)height, 0u, (uint16_t)(height - 1u)); /* preMndsVideoC */
-    OfeWriteCrc1d(slout_va + 0x058u, 0x0D8u, (uint16_t)height, 0u, (uint16_t)(height - 1u)); /* preMndsDispC */
-    OfeFillScalarBlock(slout_va + 0x1B8u, height, height, height / 2u, vid_active, disp_active);
-    OfeFillRangeBlock(slout_va + 0x360u, 0u, height - 1u, 0u, (height / 2u) - 1u);
-    /* Vertical chroma pre-crop ranges match vCrop.preMnds{Video,Disp}C (0..height-1) before 2:1 MNDS */
-    OfeWriteRange1d(slout_va + 0x360u, 0x0B4u, 0u, height - 1u); /* videoDSChromaPreCrop_In */
-    OfeWriteRange1d(slout_va + 0x360u, 0x0B8u, 0u, height - 1u); /* videoDSChromaPreCrop_Out */
-    OfeWriteRange1d(slout_va + 0x360u, 0x0E4u, 0u, height - 1u); /* dispDSChromaPreCrop_In */
-    OfeWriteRange1d(slout_va + 0x360u, 0x0E8u, 0u, height - 1u); /* dispDSChromaPreCrop_Out */
+    OfeWriteActiveCropBlock(slout_va + 0x058u, height, 0u, height, height / 2u, disp_active);
+    OfeWriteActiveScalarBlock(slout_va + 0x1B8u, 0u, height, height, height / 2u, disp_active, 1, 0);
+    OfeWriteActiveRangeBlock(slout_va + 0x360u, 0, demosaic_en, 0u, height - 1u, 0u, height - 1u,
+                             0u, height - 1u, disp_active);
     SloutWriteI16(slout_va, 1460u, (int16_t)num_stripes);
 
     uint32_t x_start = 0u;
@@ -624,31 +686,40 @@ int DadaHfiBuildOfeSlout(uint8_t *slout_va, uint32_t slout_bytes,
         if (rem_stripes == 1u) {
             w_s = rem_w;
         } else {
-            /* Prefer 64px interior boundaries (80 B MIPI_10 = 16-byte bus aligned) within <= 448 px */
+            /* Balance output stripes evenly in 4-pixel multiples (matching libofestriping.so)
+             * while keeping every FE0 fetch width (w_s + up to 16 px overlap) <= stripe_limit. */
             const uint32_t avg = (rem_w + rem_stripes - 1u) / rem_stripes;
-            w_s = (avg + 63u) & ~63u;
-            if (w_s > stripe_limit) w_s = stripe_limit;
-            const uint32_t min_for_this = (rem_w > (rem_stripes - 1u) * stripe_limit)
-                                              ? (rem_w - (rem_stripes - 1u) * stripe_limit)
+            w_s = (avg + 3u) & ~3u;
+            if (w_s > max_out_w) w_s = max_out_w & ~3u;
+            const uint32_t min_for_this = (rem_w > (rem_stripes - 1u) * max_out_w)
+                                              ? (rem_w - (rem_stripes - 1u) * max_out_w)
                                               : 16u;
             const uint32_t max_for_this = (rem_w > (rem_stripes - 1u) * 16u)
                                               ? (rem_w - (rem_stripes - 1u) * 16u)
                                               : (rem_w - (rem_stripes - 1u) * 2u);
             if (w_s > max_for_this) {
-                w_s = max_for_this & ~15u;
+                w_s = max_for_this & ~3u;
                 if (w_s == 0u || w_s > max_for_this) w_s = max_for_this & ~1u;
             }
             if (w_s < min_for_this) {
                 w_s = (min_for_this + 1u) & ~1u;
             }
         }
-        const uint32_t x_end = x_start + w_s - 1u;
-        const uint32_t base = DADA_OFE_SLOUT_STRIPE_OFFSET + s * DADA_OFE_SLOUT_STRIPE_STRIDE;
+        const uint32_t x_end       = x_start + w_s - 1u;
+        const uint32_t cu_ov       = (num_stripes > 1u) ? 4u : 0u;
+        const uint32_t dem_ov      = (demosaic_en && num_stripes > 1u) ? 4u : 0u;
+        const uint32_t cu_in_start = (s == 0u) ? 0u : (x_start - cu_ov);
+        const uint32_t cu_in_end   = (s + 1u == num_stripes) ? (width - 1u) : (x_end + cu_ov);
+        const uint32_t cu_in_len   = cu_in_end - cu_in_start + 1u;
+        const uint32_t left_pad    = x_start - cu_in_start;
+        const uint32_t fe_start    = (s == 0u) ? 0u : (cu_in_start - dem_ov);
+        const uint32_t fe_end      = (s + 1u == num_stripes) ? (width - 1u) : (cu_in_end + dem_ov);
+        const uint32_t base        = DADA_OFE_SLOUT_STRIPE_OFFSET + s * DADA_OFE_SLOUT_STRIPE_STRIDE;
 
         SloutWriteI16(slout_va, base + 0x000u, (int16_t)DADA_OFE_SLOUT_STRIPE_STRIDE);
         if (!(skip_flags & DADA_ISP_OFE_FLAG_DIAG_NOFE)) {
-            SloutWriteU32(slout_va, base + 0x004u, x_start);
-            SloutWriteU32(slout_va, base + 0x008u, x_end);
+            SloutWriteU32(slout_va, base + 0x004u, fe_start);
+            SloutWriteU32(slout_va, base + 0x008u, fe_end);
         }
         if (!(skip_flags & DADA_ISP_OFE_FLAG_DIAG_NOWE)) {
             if (disp_active) {
@@ -659,20 +730,14 @@ int DadaHfiBuildOfeSlout(uint8_t *slout_va, uint32_t slout_bytes,
                 SloutWriteU32(slout_va, base + 0x030u, x_end);
             }
         }
-        OfeFillCropBlock(slout_va + base + 0x054u, w_s, w_s / 2u);
-        /* Conv21 halves horizontal chroma. Keep Q21 unity on that axis.
-         * Run 21 had V phase 0x400000 but stripe MODULE_CFG 0 on video C.
-         * Enable the active stripe instance for the vertical 2:1 operation. */
-        OfeFillScalarBlock(slout_va + base + 0x1B4u, w_s, w_s / 2u, w_s / 2u, 0u, 0u);
-        if (out_port == DADA_OFE_OUT_PORT_VIDEO_FULL || disp_active) {
-            const uint32_t chroma = disp_active ? 0x134u : 0x0F4u;
-            SloutWriteU16(slout_va, base + 0x1B4u + chroma + 0x08u, 1u);
-        }
-        OfeFillRangeBlock(slout_va + base + 0x35Cu, x_start, x_end, x_start / 2u, ((x_start + w_s) / 2u) - 1u);
+        OfeWriteActiveCropBlock(slout_va + base + 0x054u, cu_in_len, left_pad, w_s, w_s / 2u, disp_active);
+        OfeWriteActiveScalarBlock(slout_va + base + 0x1B4u, cu_in_start, cu_in_len, w_s, w_s / 2u,
+                                  disp_active, 0, (left_pad != 0u) ? 1 : 0);
+        OfeWriteActiveRangeBlock(slout_va + base + 0x35Cu, 1, demosaic_en, fe_start, fe_end,
+                                 cu_in_start, cu_in_end, x_start, x_end, disp_active);
         SloutWriteI32(slout_va, base + 0x490u, (s == 0u) ? 1 : 0);
         SloutWriteI32(slout_va, base + 0x494u, (s + 1u == num_stripes) ? 1 : 0);
-        SloutWriteU16(slout_va, base + 0x508u, 1u);  /* SL_V2_Demosaicv39OutputParams.enable */
-        SloutWriteU32(slout_va, base + 0x674u, w_s); /* SL_V2_Conv21StripingOutputParams.input_image_line_width */
+        SloutWriteU16(slout_va, base + 0x508u, demosaic_en ? 1u : 0u); /* SL_V2_Demosaicv39OutputParams.enable */
         x_start += w_s;
     }
     return 0;
@@ -684,43 +749,60 @@ int DadaHfiBuildOfeIqSettings(uint8_t *iq_va, uint32_t iq_bytes,
     if (in_format == 0u || out_format == 0u || out_port >= DADA_OFE_MAX_OUT_PORTS) return -2;
 
     HFI_MEMSET(iq_va, 0, DADA_OFE_IQ_SETTINGS_BYTES);
-    uint32_t unpack_mode = DADA_OFE_UNPACK_MIPI_10;
+    /* OFE_OFE_0_TOP_CORE_CFG_0 (0x0005A8) FE0_UNPACK_MODE[4:0] is the top-level pipeline input
+     * class (0 = RAW/Bayer, 1 = YUV; verified against libcamxofehwl.so GetTopCoreConfig0_980
+     * @ 0x6CC28..0x6CD44), NOT the FE0 DMA unpacker enum 13 (MIPI_10), which firmware programs
+     * automatically into 0x0009E8 from OFE_CONFIG_IO.format. Writing 13 into 0x0005A8[4:0]
+     * selects an invalid top input mux mode and drops all FE0 pixels to 0 (Y=0, UV=0x80). */
+    uint32_t top_fe0_mode = DADA_OFE_TOP_FE0_MODE_RAW;
     switch (in_format) {
-        case DADA_OFE_FMT_MIPI_10:        unpack_mode = DADA_OFE_UNPACK_MIPI_10; break;
-        case DADA_OFE_FMT_PD_10:          unpack_mode = DADA_OFE_UNPACK_PLAIN_16_10; break;
+        case DADA_OFE_FMT_LINEAR_NV12:
+        case DADA_OFE_FMT_LINEAR_P010:
+        case DADA_OFE_FMT_UBWC_P010:
         case DADA_OFE_FMT_LINEAR_TP_10:
-        case DADA_OFE_FMT_UBWC_TP_10:     unpack_mode = DADA_OFE_UNPACK_TP_10; break;
-        case DADA_OFE_FMT_LINEAR_PLAIN_8: unpack_mode = DADA_OFE_UNPACK_PLAIN_8; break;
-        case DADA_OFE_FMT_LINEAR_P010:    unpack_mode = DADA_OFE_UNPACK_PLAIN_16_10; break;
-        case DADA_OFE_FMT_LINEAR_PLAIN_16:unpack_mode = DADA_OFE_UNPACK_PLAIN_16_16; break;
-        default:                          unpack_mode = DADA_OFE_UNPACK_MIPI_10; break;
+        case DADA_OFE_FMT_UBWC_TP_10:
+            top_fe0_mode = DADA_OFE_TOP_FE0_MODE_YUV;
+            break;
+        default:
+            top_fe0_mode = DADA_OFE_TOP_FE0_MODE_RAW;
+            break;
     }
-    /* _OfePassIQSettings (0x0290 B, CAMERA_ICP_1.elf DWARF):
-     *   +0x000 topConfig0: FE0_UNPACK_MODE[4:0], plus DISP/VID_DS4_R2PD_DISABLE (bits 17..18)
-     *          when DS4 write clients are unused (masked by configTopCore 0x8fff7200).
+    /* _OfePassIQSettings (0x0290 B, CAMERA_ICP_1.elf DWARF & libcamxofehwl.so FillIQSettings):
+     *   +0x000 topConfig0: FE0 top input class [4:0] (0=RAW, 1=YUV), plus DISP/VID_DS4_R2PD_DISABLE
+     *          (bits 17..18) when DS4 write clients are unused.
      *   +0x008 mainDemuxParameters: left 0 (bypass) — ANCHOR_CLC_DEMOSAIC already converts
      *          Bayer RAW -> RGB before MAIN, and MAIN_PP_CLC_DEMUX gains are unprogrammed without CDM.
      *   +0x01C mainColorTransformParameters: MUST stay 0 (bypass) when cdmProgramAddr == 0 —
      *          _OFEColorTransformParameters is 4 B (moduleCfg only) while the 3x3 matrix coeffs
      *          live in CDM; enabling EN=1 with power-on-reset zero matrix multiplies all pixels by 0!
-     *   +0x074 mainConv21Parameters: EN=1 (bit 0) for 4:4:4->4:2:2 horizontal chroma
+     *   +0x074 mainConv21Parameters: MUST stay 0 (bypass) when OFE_CONV21_LUT_PROGRAM is absent —
+     *          CONV21 (0x9A60, LUT banks 0x9A58/0x9A5C) is a DMI-LUT convolution block, NOT a 4:4:4->4:2:2
+     *          chroma subsampler; enabling EN=1 without a weight LUT stalls MAIN after row 2.
      *   +0x0DC anchorDemosaicParameters: EN=1 (bit 0) for Bayer RAW -> RGB before MAIN
-     *   +0x140/+0x158 video/displayRoundAndClampParameters: [0..255] for 8-bit NV12 */
-    uint32_t top_cfg0 = (unpack_mode & 0x1Fu);
+     *   +0x140/+0x158 video/displayRoundAndClampParameters: [0..1023] (10-bit pre-round max)
+     *   +0x284 quarterScalingParameters: default {0x7D, 0x5B, 0x90} (FillIQSettings @ 0x6D9E4) */
+    uint32_t top_cfg0 = (top_fe0_mode & 0x1Fu);
+    if (top_fe0_mode == DADA_OFE_TOP_FE0_MODE_RAW) {
+        /* Verified on Titan980 (SM8750) silicon & libcamxofehwl.so GetTopCoreConfig0_980 @ 0x6D3A0:
+         * MUX_ANR_SRC_SEL (bit 14 = 0x4000) routes ANCHOR (FE0 Bayer -> Demosaic) output into MAIN;
+         * leaving bit 14 = 0 stalls MAIN at TOP_MAIN_DEBUG_IDLE_0 = 0xFFFFFFFD. */
+        top_cfg0 |= DADA_OFE_TOP_CFG0_MUX_ANR_SRC_SEL;
+    }
     if (out_port == DADA_OFE_OUT_PORT_VIDEO_FULL || out_port == DADA_OFE_OUT_PORT_DISPLAY_FULL) {
         top_cfg0 |= DADA_OFE_TOP_CFG0_DISP_DS4_R2PD_DIS | DADA_OFE_TOP_CFG0_VID_DS4_R2PD_DIS;
     }
     SloutWriteU32(iq_va, 0x000u, top_cfg0);
     if (in_format == DADA_OFE_FMT_MIPI_10 || in_format == DADA_OFE_FMT_PD_10 ||
         in_format == DADA_OFE_FMT_LINEAR_PLAIN_16) {
-        SloutWriteU32(iq_va, 0x0DCu, 1u); /* OFE_OFE_0_ANCHOR_CLC_DEMOSAIC_MODULE_CFG.EN */
+        SloutWriteU32(iq_va, 0x01Cu, 1u);          /* OFE_OFE_0_MAIN_PP_CLC_COLOR_XFORM_MODULE_CFG.EN (YUV_CSTR2Y) */
+        SloutWriteU32(iq_va, 0x0DCu, 0x00004001u); /* OFE_OFE_0_ANCHOR_CLC_DEMOSAIC_MODULE_CFG: EN=1 | DYN_G_CLAMP_EN=1 */
     }
-    if (DadaHfiFormatIsTwoPlane(out_format)) {
-        SloutWriteU32(iq_va, 0x074u, 1u);
-    }
-    const uint32_t clamp_max = (out_format == DADA_OFE_FMT_LINEAR_P010 || out_format == DADA_OFE_FMT_UBWC_P010 ||
-                                out_format == DADA_OFE_FMT_LINEAR_TP_10 || out_format == DADA_OFE_FMT_UBWC_TP_10)
-                                   ? 1023u : 255u;
+    SloutWriteU32(iq_va, 0x074u, 0u); /* OFE_OFE_0_MAIN_PP_CLC_CONV21_MODULE_CFG.EN = 0 (bypass) */
+    /* On Titan980 (CAMERA_ICP_1.elf CrcAddPassParamsV13 + libcamxofehwl.so FillIQSettings 0x6D9F4):
+     * OFE_CRC_{VID,DISP}_FULL_{Y,C} (0x5F60/0x6160 = 0x0002AA01) clamps pre-round 10-bit samples
+     * before applying 2-bit right-shift (>> 2) for 8-bit NV12 (0xFF >> 2 = 0x3F; 0x3FF >> 2 = 0xFF,
+     * neutral chroma 0x200 >> 2 = 0x80) and >> 0 for 10-bit P010/TP10. */
+    const uint32_t clamp_max = 1023u;
     /* Populate both video (+0x140) and display (+0x158) RoundAndClamp ranges [0..clamp_max] */
     static const uint32_t kRcOffs[2] = { 0x140u, 0x158u };
     for (uint32_t i = 0u; i < 2u; i++) {
@@ -730,16 +812,66 @@ int DadaHfiBuildOfeIqSettings(uint8_t *iq_va, uint32_t iq_bytes,
         SloutWriteU32(iq_va, rc_off + 0x08u, 0u);        /* chromaClampParameters.clampMin */
         SloutWriteU32(iq_va, rc_off + 0x0Cu, clamp_max); /* chromaClampParameters.clampMax */
     }
+    SloutWriteU32(iq_va, 0x284u, 0x7Du);
+    SloutWriteU32(iq_va, 0x288u, 0x5Bu);
+    SloutWriteU32(iq_va, 0x28Cu, 0x90u);
     return 0;
 }
 
 void DadaHfiApplyOfeIqDiag(uint8_t *iq_va, uint32_t flags) {
     if (!iq_va) return;
+    if (flags & DADA_ISP_OFE_FLAG_HOST_CDM) {
+        SloutWriteU32(iq_va, 0x01Cu, 1u); /* OFE_OFE_0_MAIN_PP_CLC_COLOR_XFORM_MODULE_CFG.EN (YUV_CSTR2Y) */
+    }
     if (flags & DADA_ISP_OFE_FLAG_DIAG_NO_DEMOSAIC) {
         SloutWriteU32(iq_va, 0x0DCu, 0u); /* OFE_OFE_0_ANCHOR_CLC_DEMOSAIC_MODULE_CFG.EN */
     }
     if (flags & DADA_ISP_OFE_FLAG_DIAG_NO_CONV21) {
         SloutWriteU32(iq_va, 0x074u, 0u); /* OFE_OFE_0_MAIN_PP_CLC_CONV21_MODULE_CFG.EN */
+    }
+    if (flags & DADA_ISP_OFE_FLAG_DIAG_MUX_RGB) {
+        uint32_t top0 = 0u;
+        HFI_MEMCPY(&top0, iq_va + 0x000u, sizeof(top0));
+        top0 |= DADA_OFE_TOP_CFG0_MUX_RGB_OUT;
+        SloutWriteU32(iq_va, 0x000u, top0);
+    }
+    if (flags & DADA_ISP_OFE_FLAG_DIAG_MUX_ANR) {
+        uint32_t top0 = 0u;
+        HFI_MEMCPY(&top0, iq_va + 0x000u, sizeof(top0));
+        top0 |= (1u << 14u); /* OFE_OFE_0_TOP_CORE_CFG_0.MUX_ANR_SRC_SEL */
+        SloutWriteU32(iq_va, 0x000u, top0);
+    }
+    if (flags & DADA_ISP_OFE_FLAG_DIAG_TOP_GBR) {
+        uint32_t top0 = 0u;
+        HFI_MEMCPY(&top0, iq_va + 0x000u, sizeof(top0));
+        top0 = (top0 & ~0x1Fu) | 1u; /* FE0_UNPACK_MODE = 1 (GBR) */
+        SloutWriteU32(iq_va, 0x000u, top0);
+    }
+    if (flags & DADA_ISP_OFE_FLAG_DIAG_TOP_YUV) {
+        uint32_t top0 = 0u;
+        HFI_MEMCPY(&top0, iq_va + 0x000u, sizeof(top0));
+        top0 = (top0 & ~0x1Fu) | 13u; /* FE0_UNPACK_MODE = 13 (YUV420 NV12_8B control) */
+        SloutWriteU32(iq_va, 0x000u, top0);
+    }
+    if (flags & DADA_ISP_OFE_FLAG_DIAG_DEMUX) {
+        SloutWriteU32(iq_va, 0x008u, 1u); /* OFE_OFE_0_MAIN_PP_CLC_DEMUX_MODULE_CFG.EN */
+    }
+    if (flags & DADA_ISP_OFE_FLAG_DIAG_NO_XFORM) {
+        SloutWriteU32(iq_va, 0x01Cu, 0u); /* OFE_OFE_0_MAIN_PP_CLC_COLOR_XFORM_MODULE_CFG.EN = 0 (bypass) */
+    }
+    if (flags & DADA_ISP_OFE_FLAG_DIAG_COSITED) {
+        uint32_t dem = 0u;
+        HFI_MEMCPY(&dem, iq_va + 0x0DCu, sizeof(dem));
+        dem |= (1u << 10u); /* OFE_OFE_0_ANCHOR_CLC_DEMOSAIC_MODULE_CFG.COSITED_RGB_EN */
+        SloutWriteU32(iq_va, 0x0DCu, dem);
+    }
+    if (flags & DADA_ISP_OFE_FLAG_DIAG_CLAMP14) {
+        static const uint32_t kRcOffs[2] = { 0x140u, 0x158u };
+        const uint32_t c14 = (255u << 6u);
+        for (uint32_t i = 0u; i < 2u; i++) {
+            SloutWriteU32(iq_va, kRcOffs[i] + 0x04u, c14);
+            SloutWriteU32(iq_va, kRcOffs[i] + 0x0Cu, c14);
+        }
     }
 }
 
@@ -810,42 +942,188 @@ int DadaHfiBuildCdmRegRandomProgram(uint8_t *cdm_prog_va, uint32_t cdm_prog_byte
     return 0;
 }
 
-int DadaHfiBuildOfeHostCdm(uint8_t *cdm_prog_va, uint32_t cdm_prog_bytes,
-                           uint32_t cdm_prog_iova, uint32_t out_port, uint32_t out_format,
-                           uint32_t *out_array_bytes, uint32_t *out_total_bytes) {
-    if (!cdm_prog_va || out_port >= DADA_OFE_MAX_OUT_PORTS || out_format == 0u) return -1;
+static void OfeAppendCst12Pairs(DADA_CDM_REG_PAIR *pairs, uint32_t *io_n,
+                                uint32_t base_reg, const int16_t m[3][3],
+                                const uint32_t out_off[3], const uint32_t in_off[3],
+                                uint32_t clamp_max) {
+    uint32_t n = *io_n;
+    for (uint32_t r = 0u; r < 3u; r++) {
+        const uint32_t row_base = base_reg + 0x08u + r * 0x18u;
+        const uint32_t c0 = ((uint32_t)(int32_t)m[r][0]) & 0x1FFFu;
+        const uint32_t c1 = ((uint32_t)(int32_t)m[r][1]) & 0x1FFFu;
+        const uint32_t c2 = ((uint32_t)(int32_t)m[r][2]) & 0x1FFFu;
+        pairs[n].reg_offset = row_base + 0x00u; pairs[n].value = c0 | (c1 << 16u); n++;
+        pairs[n].reg_offset = row_base + 0x04u; pairs[n].value = c2;               n++;
+        pairs[n].reg_offset = row_base + 0x08u; pairs[n].value = out_off[r];       n++; /* out_offset */
+        pairs[n].reg_offset = row_base + 0x0Cu; pairs[n].value = in_off[r];        n++; /* in_offset */
+        pairs[n].reg_offset = row_base + 0x10u; pairs[n].value = 0u;               n++; /* clamp_min */
+        pairs[n].reg_offset = row_base + 0x14u; pairs[n].value = clamp_max;        n++; /* clamp_max */
+    }
+    *io_n = n;
+}
 
-    /* Titan980 chipInfoTitan980v1.isCrcMSBalignment (+0x9C) == 1:
-     * Touch ONLY the active output port's CRC instances (never write disabled DISP_FULL CRC
-     * when OutPort == VIDEO_FULL, or vice versa) plus explicit MAIN_COLOR_XFORM bypass (0x004F60 = 0).
-     * Every register offset is verified against CAMERA_ICP_1.elf ofeSwiOffsets & CrcAddPassParamsV13. */
-    const uint32_t clamp_max_msb = (out_format == DADA_OFE_FMT_LINEAR_P010 || out_format == DADA_OFE_FMT_UBWC_P010 ||
-                                    out_format == DADA_OFE_FMT_LINEAR_TP_10 || out_format == DADA_OFE_FMT_UBWC_TP_10)
-                                       ? (1023u << 4u)
-                                       : (255u << 6u);
-    const uint32_t crc_bases[2] = {
-        (out_port == DADA_OFE_OUT_PORT_DISPLAY_FULL) ? DADA_OFE_REG_CRC_DISP_FULL_Y_BASE
-                                                     : DADA_OFE_REG_CRC_VID_FULL_Y_BASE,
-        (out_port == DADA_OFE_OUT_PORT_DISPLAY_FULL) ? DADA_OFE_REG_CRC_DISP_FULL_C_BASE
-                                                     : DADA_OFE_REG_CRC_VID_FULL_C_BASE,
+static int32_t RoundDivSigned64(int64_t num, int64_t den) {
+    if (den <= 0) return 0;
+    if (num >= 0) return (int32_t)((num + (den / 2)) / den);
+    return -(int32_t)((-num + (den / 2)) / den);
+}
+
+void DadaHfiComputeOfeColorXformMatrix(const DADA_HFI_IQ_3A_CFG *iq3a, int16_t out_m[3][3]) {
+    /*
+     * Compose Titan980 OFE MAIN_COLOR_XFORM (12-bit linear G,B,R -> Y,Cb,Cr, Q10 13-bit signed):
+     *   M_OFE = M_BT601_RGB * M_CCM_RGB * diag(gain_r, gain_g, gain_b), reordered to [G, B, R] columns.
+     * Executing WB + 3x3 CCM inside OFE silicon operates on full 12-bit linear RGB before 8-bit NV12
+     * quantization/chroma subsampling and eliminates per-frame CPU pixel sweeps.
+     */
+    static const int16_t kBt601Gbr[3][3] = {
+        {  601,  117,  306 }, /* Y  =  0.587 G + 0.114 B + 0.299 R  (sum = 1024) */
+        { -338,  510, -172 }, /* Cb = -0.330 G + 0.498 B - 0.168 R + 2048 (sum = 0) */
+        { -427,  -83,  510 }, /* Cr = -0.417 G - 0.081 B + 0.498 R + 2048 (sum = 0) */
+    };
+    static const int32_t kBt601Rgb[3][3] = {
+        {  306,  601,  117 }, /* Y  in (R, G, B) order */
+        { -172, -338,  510 }, /* Cb in (R, G, B) order */
+        {  510, -427,  -83 }, /* Cr in (R, G, B) order */
     };
 
-    DADA_CDM_REG_PAIR pairs[13];
-    uint32_t n = 0u;
-    pairs[n].reg_offset = DADA_OFE_REG_MAIN_COLOR_XFORM_BASE; pairs[n].value = 0u; n++;
-    for (uint32_t c = 0u; c < 2u; c++) {
-        const uint32_t base = crc_bases[c];
-        pairs[n].reg_offset = base + DADA_OFE_CRC_OFF_CH0_CLAMP_MIN; pairs[n].value = 0u;            n++;
-        pairs[n].reg_offset = base + DADA_OFE_CRC_OFF_CH1_CLAMP_MIN; pairs[n].value = 0u;            n++;
-        pairs[n].reg_offset = base + DADA_OFE_CRC_OFF_CH2_CLAMP_MIN; pairs[n].value = 0u;            n++;
-        pairs[n].reg_offset = base + DADA_OFE_CRC_OFF_CH0_CLAMP_MAX; pairs[n].value = clamp_max_msb; n++;
-        pairs[n].reg_offset = base + DADA_OFE_CRC_OFF_CH1_CLAMP_MAX; pairs[n].value = clamp_max_msb; n++;
-        pairs[n].reg_offset = base + DADA_OFE_CRC_OFF_CH2_CLAMP_MAX; pairs[n].value = clamp_max_msb; n++;
+    if (!out_m) return;
+    if (!iq3a) {
+        HFI_MEMCPY(out_m, kBt601Gbr, sizeof(kBt601Gbr));
+        return;
     }
+
+    int32_t gr = (int32_t)(iq3a->gain_r_q8 ? iq3a->gain_r_q8 : 256u);
+    int32_t gg = (int32_t)(iq3a->gain_g_q8 ? iq3a->gain_g_q8 : 256u);
+    int32_t gb = (int32_t)(iq3a->gain_b_q8 ? iq3a->gain_b_q8 : 256u);
+    if (gr < 128) gr = 128; else if (gr > 1024) gr = 1024;
+    if (gg < 128) gg = 128; else if (gg > 1024) gg = 1024;
+    if (gb < 128) gb = 128; else if (gb > 1024) gb = 1024;
+
+    /* Apply optional 12-bit OFE hardware digital gain (256..512 = 1.0x..2.0x; live 3A caps at 1.5x) */
+    int32_t dg = (int32_t)iq3a->digital_gain_q8;
+    if (dg < 256) dg = 256;
+    else if (dg > 512) dg = 512;
+    if (dg > 256) {
+        gr = RoundDivSigned64((int64_t)gr * (int64_t)dg, 256);
+        gg = RoundDivSigned64((int64_t)gg * (int64_t)dg, 256);
+        gb = RoundDivSigned64((int64_t)gb * (int64_t)dg, 256);
+    }
+
+    int32_t ccm[9];
+    int ccm_nonzero = 0;
+    for (uint32_t i = 0u; i < 9u; i++) {
+        ccm[i] = iq3a->ccm_q10[i];
+        if (ccm[i] != 0) ccm_nonzero = 1;
+    }
+    if (!ccm_nonzero) {
+        HFI_MEMSET(ccm, 0, sizeof(ccm));
+        ccm[0] = 1024;
+        ccm[4] = 1024;
+        ccm[8] = 1024;
+    }
+
+    /* Step 1: C_rgb = M_BT601_RGB * CCM_RGB (Q10), enforcing exact neutral row sums (1024, 0, 0). */
+    int32_t c_rgb[3][3];
+    static const int32_t kRowTarget[3] = { 1024, 0, 0 };
+    for (uint32_t r = 0u; r < 3u; r++) {
+        int32_t row_sum = 0;
+        for (uint32_t c = 0u; c < 3u; c++) {
+            const int64_t acc = (int64_t)kBt601Rgb[r][0] * (int64_t)ccm[0u + c] +
+                                (int64_t)kBt601Rgb[r][1] * (int64_t)ccm[3u + c] +
+                                (int64_t)kBt601Rgb[r][2] * (int64_t)ccm[6u + c];
+            c_rgb[r][c] = RoundDivSigned64(acc, 1024);
+            row_sum += c_rgb[r][c];
+        }
+        c_rgb[r][1] += (kRowTarget[r] - row_sum);
+    }
+
+    /* Step 2: Apply WB channel gains and map RGB columns (0=R,1=G,2=B) -> OFE (G, B, R) order. */
+    int32_t raw[3][3];
+    int32_t max_abs = 0;
+    for (uint32_t r = 0u; r < 3u; r++) {
+        raw[r][0] = RoundDivSigned64((int64_t)c_rgb[r][1] * (int64_t)gg, 256); /* G */
+        raw[r][1] = RoundDivSigned64((int64_t)c_rgb[r][2] * (int64_t)gb, 256); /* B */
+        raw[r][2] = RoundDivSigned64((int64_t)c_rgb[r][0] * (int64_t)gr, 256); /* R */
+        for (uint32_t c = 0u; c < 3u; c++) {
+            const int32_t a = (raw[r][c] >= 0) ? raw[r][c] : -raw[r][c];
+            if (a > max_abs) max_abs = a;
+        }
+    }
+
+    /* Step 3: Guard 13-bit signed coefficient register range [-4090..+4090] with uniform scaling. */
+    if (max_abs > 4090) {
+        for (uint32_t r = 0u; r < 3u; r++) {
+            for (uint32_t c = 0u; c < 3u; c++) {
+                raw[r][c] = RoundDivSigned64((int64_t)raw[r][c] * 4090LL, (int64_t)max_abs);
+            }
+        }
+    }
+
+    for (uint32_t r = 0u; r < 3u; r++) {
+        for (uint32_t c = 0u; c < 3u; c++) {
+            if (raw[r][c] < -4096) raw[r][c] = -4096;
+            else if (raw[r][c] > 4095) raw[r][c] = 4095;
+            out_m[r][c] = (int16_t)raw[r][c];
+        }
+    }
+}
+
+int DadaHfiBuildOfeHostCdmWith3a(uint8_t *cdm_prog_va, uint32_t cdm_prog_bytes,
+                                 uint32_t cdm_prog_iova, uint32_t out_port, uint32_t out_format,
+                                 const DADA_HFI_IQ_3A_CFG *iq3a,
+                                 uint32_t *out_array_bytes, uint32_t *out_total_bytes) {
+    if (!cdm_prog_va || out_port >= DADA_OFE_MAX_OUT_PORTS || out_format == 0u) return -1;
+
+    int16_t cst_m[3][3];
+    DadaHfiComputeOfeColorXformMatrix(iq3a, cst_m);
+
+    static const uint32_t kZeroOff[3] = { 0u, 0u, 0u };
+    uint32_t out_off[3] = { 0u, 2048u, 2048u };
+    if (iq3a) {
+        /* Compensate 64-DN RAW10 sensor black pedestal (256 in 12-bit linear RGB) inside
+         * verified chroma out_offset[1..2]:
+         *   sum_c M[r][c] * (in[c] - 256) + 2048 == sum_c M[r][c] * in[c] + (2048 - 256 * sum_c M[r][c] / 1024)
+         * Guarantees pure black/shadow pixels map to exact neutral Cb=2048, Cr=2048 instead of
+         * turning purple/magenta and skewing closed-loop AWB green! */
+        for (uint32_t r = 1u; r < 3u; r++) {
+            const int64_t row_sum = (int64_t)cst_m[r][0] + (int64_t)cst_m[r][1] + (int64_t)cst_m[r][2];
+            const int32_t ped_bias = RoundDivSigned64(row_sum * 256LL, 1024LL);
+            int32_t off_val = 2048 - ped_bias;
+            if (off_val < 0) off_val = 0;
+            else if (off_val > 4095) off_val = 4095;
+            out_off[r] = (uint32_t)off_val;
+        }
+    }
+    const uint32_t clamp_max = 4095u;
+
+    DADA_CDM_REG_PAIR pairs[32];
+    uint32_t n = 0u;
+    OfeAppendCst12Pairs(pairs, &n, DADA_OFE_REG_MAIN_COLOR_XFORM_BASE, cst_m, out_off, kZeroOff, clamp_max);
+
+    pairs[n].reg_offset = DADA_OFE_REG_ANCHOR_DEMOSAIC_BASE + 0x08u; pairs[n].value = 0x00000080u; n++;
+    pairs[n].reg_offset = DADA_OFE_REG_ANCHOR_DEMOSAIC_BASE + 0x10u; pairs[n].value = 0x00000080u; n++;
+    pairs[n].reg_offset = DADA_OFE_REG_ANCHOR_DEMOSAIC_BASE + 0x14u; pairs[n].value = 0x00000066u; n++;
 
     return DadaHfiBuildCdmRegRandomProgram(cdm_prog_va, cdm_prog_bytes, cdm_prog_iova,
                                            DADA_HFI_CDM_PROG_TYPE_GENERIC, pairs, n,
                                            out_array_bytes, out_total_bytes);
+}
+
+int DadaHfiBuildOfeHostCdmDiag(uint8_t *cdm_prog_va, uint32_t cdm_prog_bytes,
+                               uint32_t cdm_prog_iova, uint32_t out_port, uint32_t out_format,
+                               uint32_t diag_flags,
+                               uint32_t *out_array_bytes, uint32_t *out_total_bytes) {
+    (void)diag_flags;
+    return DadaHfiBuildOfeHostCdmWith3a(cdm_prog_va, cdm_prog_bytes, cdm_prog_iova,
+                                        out_port, out_format, NULL,
+                                        out_array_bytes, out_total_bytes);
+}
+
+int DadaHfiBuildOfeHostCdm(uint8_t *cdm_prog_va, uint32_t cdm_prog_bytes,
+                           uint32_t cdm_prog_iova, uint32_t out_port, uint32_t out_format,
+                           uint32_t *out_array_bytes, uint32_t *out_total_bytes) {
+    return DadaHfiBuildOfeHostCdmDiag(cdm_prog_va, cdm_prog_bytes, cdm_prog_iova,
+                                      out_port, out_format, 0u, out_array_bytes, out_total_bytes);
 }
 
 int DadaHfiSetOfeHostCdm(DADA_OFE_FRAME_PROCESS *fp, uint32_t cdm_prog_iova,
@@ -957,7 +1235,7 @@ int DadaHfiValidateOfeFrame(const DADA_OFE_CONFIG_IO *cfg,
     const DADA_OFE_IMAGE_DESC *in_d = &cfg->in_images[0][in_port];
     const DADA_OFE_IMAGE_DESC *out_d = &cfg->out_images[0][out_port];
     if (in_d->format == 0u || in_d->width < 64u || in_d->height < 64u || in_d->buf_layout[0].stride == 0u) return -3;
-    if (out_d->format == 0u || out_d->width < 64u || out_d->height < 64u || out_d->buf_layout[0].stride == 0u) return -4;
+    if (out_d->format == 0u || out_d->width < 64u || out_d->height < 64u || out_d->buf_layout[0].stride < out_d->width) return -4;
     if (in_d->reserved_1c[0] != (uint32_t)(DadaHfiFormatIsUbwc(in_d->format) ? 4u : 0u) ||
         in_d->reserved_1c[2] != 0u) return -5;
     if (out_d->reserved_1c[0] != (uint32_t)(DadaHfiFormatIsUbwc(out_d->format) ? 4u : 0u) ||
@@ -1015,7 +1293,6 @@ int DadaHfiValidateOfeFrame(const DADA_OFE_CONFIG_IO *cfg,
     const uint32_t we_v1 = HfiReadU32(slout_va, we_voff + 4u);
     if (we_v1 <= we_v0 || we_v1 >= out_d->height) return -15;
 
-    uint32_t next_fe_x = 0u;
     uint32_t next_we_x = 0u;
     for (uint32_t s = 0u; s < (uint32_t)num_stripes; s++) {
         const uint32_t base = DADA_OFE_SLOUT_STRIPE_OFFSET + s * DADA_OFE_SLOUT_STRIPE_STRIDE;
@@ -1027,24 +1304,26 @@ int DadaHfiValidateOfeFrame(const DADA_OFE_CONFIG_IO *cfg,
         if (ls != ((s == 0u) ? 1u : 0u) || rs != ((s + 1u == (uint32_t)num_stripes) ? 1u : 0u)) {
             return -13;
         }
-        if (in_port == DADA_OFE_IN_PORT_FE0) {
-            const uint32_t fe_h0 = HfiReadU32(slout_va, base + 0x004u);
-            const uint32_t fe_h1 = HfiReadU32(slout_va, base + 0x008u);
-            if (fe_h0 != next_fe_x || fe_h1 <= fe_h0 || fe_h1 >= in_d->width ||
-                (fe_h1 - fe_h0 + 1u) > DADA_OFE_MAX_STRIPE_WIDTH) {
-                return -14;
-            }
-            next_fe_x = fe_h1 + 1u;
-        }
         const uint32_t we_h0 = HfiReadU32(slout_va, base + we_hoff);
         const uint32_t we_h1 = HfiReadU32(slout_va, base + we_hoff + 4u);
         if (we_h0 != next_we_x || we_h1 <= we_h0 || we_h1 >= out_d->width ||
             (we_h1 - we_h0 + 1u) > DADA_OFE_MAX_STRIPE_WIDTH) {
             return -15;
         }
+        if (in_port == DADA_OFE_IN_PORT_FE0) {
+            const uint32_t fe_h0 = HfiReadU32(slout_va, base + 0x004u);
+            const uint32_t fe_h1 = HfiReadU32(slout_va, base + 0x008u);
+            const uint32_t dem_en = (uint32_t)HfiReadI16(slout_va, base + 0x508u);
+            const uint32_t ov = (num_stripes > 1) ? ((dem_en != 0u ? 4u : 0u) + 4u) : 0u;
+            const uint32_t exp_fe0 = (s == 0u) ? 0u : (we_h0 - ov);
+            const uint32_t exp_fe1 = (s + 1u == (uint32_t)num_stripes) ? (in_d->width - 1u) : (we_h1 + ov);
+            if (fe_h0 != exp_fe0 || fe_h1 != exp_fe1 || fe_h1 <= fe_h0 || fe_h1 >= in_d->width ||
+                (fe_h1 - fe_h0 + 1u) > DADA_OFE_MAX_STRIPE_WIDTH) {
+                return -14;
+            }
+        }
         next_we_x = we_h1 + 1u;
     }
-    if (in_port == DADA_OFE_IN_PORT_FE0 && next_fe_x != in_d->width) return -14;
     if (next_we_x != out_d->width) return -15;
     return 0;
 }
@@ -1071,7 +1350,8 @@ int DadaHfiConfigureIpeRefImages(DADA_IPE_CONFIG_IO *cfg, uint32_t width, uint32
             if (rw < 8u) rw = 8u;
             if (rh < 8u) rh = 8u;
             uint32_t fmt = (k == 0u) ? DADA_OFE_FMT_LINEAR_NV12 : ds_fmt;
-            HfiFillImageDesc(&cfg->cmd_data.images[10u + k], fmt, rw, rh, 64u);
+            HfiFillImageDesc(&cfg->cmd_data.images[10u + k], fmt, rw, rh,
+                             (fmt == DADA_OFE_FMT_LINEAR_NV12) ? DADA_HFI_ADDR_EXTN_ALIGN : 64u);
         }
     }
     if (ref_flags & 0x0020u) {
@@ -1081,7 +1361,8 @@ int DadaHfiConfigureIpeRefImages(DADA_IPE_CONFIG_IO *cfg, uint32_t width, uint32
             uint32_t rh = (height / divs[k]) & ~1u;
             if (rw < 8u) rw = 8u;
             if (rh < 8u) rh = 8u;
-            HfiFillImageDesc(&cfg->cmd_data.images[1u + k], ds_fmt, rw, rh, 64u);
+            HfiFillImageDesc(&cfg->cmd_data.images[1u + k], ds_fmt, rw, rh,
+                             (ds_fmt == DADA_OFE_FMT_LINEAR_NV12) ? DADA_HFI_ADDR_EXTN_ALIGN : 64u);
         }
     }
     if (ref_flags & 0x0010u) {
@@ -1092,17 +1373,19 @@ int DadaHfiConfigureIpeRefImages(DADA_IPE_CONFIG_IO *cfg, uint32_t width, uint32
             if (rw < 8u) rw = 8u;
             if (rh < 8u) rh = 8u;
             uint32_t fmt = (k == 0u) ? DADA_OFE_FMT_LINEAR_NV12 : ds_fmt;
-            HfiFillImageDesc(&cfg->cmd_data.images[4u + k], fmt, rw, rh, 64u);
+            HfiFillImageDesc(&cfg->cmd_data.images[4u + k], fmt, rw, rh,
+                             (fmt == DADA_OFE_FMT_LINEAR_NV12) ? DADA_HFI_ADDR_EXTN_ALIGN : 64u);
         }
     }
     if (ref_flags & 0x0100u) {
         /* Main_Tf1_Tf4 minimal reference loop: OUT_REF + OUT_REF_DS_4 + IN_REF + IN_REF_DS_4 (no DS_16/DS_64) */
         const uint32_t w4 = ((width / 4u) & ~1u) >= 8u ? ((width / 4u) & ~1u) : 8u;
         const uint32_t h4 = ((height / 4u) & ~1u) >= 8u ? ((height / 4u) & ~1u) : 8u;
-        HfiFillImageDesc(&cfg->cmd_data.images[DADA_IPE_IMG_OUT_REF],      DADA_OFE_FMT_LINEAR_NV12, width, height, 64u);
-        HfiFillImageDesc(&cfg->cmd_data.images[DADA_IPE_IMG_OUT_REF_DS_4], ds_fmt, w4, h4, 64u);
-        HfiFillImageDesc(&cfg->cmd_data.images[DADA_IPE_IMG_IN_REF],       DADA_OFE_FMT_LINEAR_NV12, width, height, 64u);
-        HfiFillImageDesc(&cfg->cmd_data.images[DADA_IPE_IMG_IN_REF_DS_4],  ds_fmt, w4, h4, 64u);
+        const uint32_t ds_align = (ds_fmt == DADA_OFE_FMT_LINEAR_NV12) ? DADA_HFI_ADDR_EXTN_ALIGN : 64u;
+        HfiFillImageDesc(&cfg->cmd_data.images[DADA_IPE_IMG_OUT_REF],      DADA_OFE_FMT_LINEAR_NV12, width, height, DADA_HFI_ADDR_EXTN_ALIGN);
+        HfiFillImageDesc(&cfg->cmd_data.images[DADA_IPE_IMG_OUT_REF_DS_4], ds_fmt, w4, h4, ds_align);
+        HfiFillImageDesc(&cfg->cmd_data.images[DADA_IPE_IMG_IN_REF],       DADA_OFE_FMT_LINEAR_NV12, width, height, DADA_HFI_ADDR_EXTN_ALIGN);
+        HfiFillImageDesc(&cfg->cmd_data.images[DADA_IPE_IMG_IN_REF_DS_4],  ds_fmt, w4, h4, ds_align);
     }
     if (ref_flags & 0x0200u) {
         /* SM8750 TOPOLOGY_TYPE_DEFAULT NRT (Snapshot passes): OUT_REF + OUT_REF_DS_4 + OUT_REF_DS_64 (no OUT_REF_DS_16) */
@@ -1114,7 +1397,8 @@ int DadaHfiConfigureIpeRefImages(DADA_IPE_CONFIG_IO *cfg, uint32_t width, uint32
             if (rw < 8u) rw = 8u;
             if (rh < 8u) rh = 8u;
             uint32_t fmt = (k == 0u) ? DADA_OFE_FMT_LINEAR_NV12 : ds_fmt;
-            HfiFillImageDesc(&cfg->cmd_data.images[ids[k]], fmt, rw, rh, 64u);
+            HfiFillImageDesc(&cfg->cmd_data.images[ids[k]], fmt, rw, rh,
+                             (fmt == DADA_OFE_FMT_LINEAR_NV12) ? DADA_HFI_ADDR_EXTN_ALIGN : 64u);
         }
     }
     if (ref_flags & 0x0370u) {
@@ -1165,15 +1449,17 @@ static void IpeWriteWindowRegion(uint8_t *base, uint32_t off,
 }
 
 static void IpeWriteIcaParams(uint8_t *base, uint32_t off,
-                              uint32_t in_w, uint32_t in_h,
-                              uint32_t cx, uint32_t cy, uint32_t cw, uint32_t ch) {
+                              uint32_t in_w, uint32_t in_h) {
     /* CAMERA_ICP.elf DWARF _IcaParameters (0x270 B):
      *   +0x00 zoomWindow (_WindowRegion)
      *   +0x1C ifeZoomWindow (_WindowRegion)
      *   +0x38 virtualMarginWindow (_WindowRegion)
      *   +0x54 yInterpolationMode (1 = BILINEAR_INTERPOLATION_TYPE; avoids zeroed LUT0/1/2)
-     *   +0xD4 isGridEnable = 0, +0xD8 isPerspectiveEnable = 0, +0xE8 forceWarpOn = 0 */
-    IpeWriteWindowRegion(base, off + 0x00u, in_w, in_h, (int32_t)cx, (int32_t)cy, cw, ch, 0u);
+     *   +0xD4 isGridEnable = 0, +0xD8 isPerspectiveEnable = 0, +0xE8 forceWarpOn = 0
+     * ConfigICA1Mapping (ipepassmanager.c:719) enforces ZoomWindowsEqual(&ifeZoomWindow, &zoomWindow)
+     * (returns 0x000A0003 otherwise) and then composes stripingPassOutput->zoomWindow[0] (lines 739..756)
+     * to perform the exact aspect-ratio crop (cx, cy, cw, ch) without double-cropping. */
+    IpeWriteWindowRegion(base, off + 0x00u, in_w, in_h, 0, 0, in_w, in_h, 0u);
     IpeWriteWindowRegion(base, off + 0x1Cu, in_w, in_h, 0, 0, in_w, in_h, 0u);
     IpeWriteWindowRegion(base, off + 0x38u, in_w, in_h, 0, 0, in_w, in_h, 0u);
     HfiWriteU32(base, off + 0x54u, 1u); /* BILINEAR_INTERPOLATION_TYPE */
@@ -1195,10 +1481,8 @@ int DadaHfiBuildIpeIqSettings(uint8_t *iq_va, uint32_t iq_bytes,
      *   +0x0F00 videoClampParameters     (_IpeClampParameters: luma [0..255], chroma [0..255])
      *   +0x0F10 displayClampParameters   (_IpeClampParameters: luma [0..255], chroma [0..255])
      *   +0x12A8 useGeoLibOutput          (0 = IcaConfigurator derives exact CTC regs from zoomWindow) */
-    uint32_t cx = 0u, cy = 0u, cw = in_w, ch = in_h;
-    DadaHfiComputeAspectCrop(in_w, in_h, out_w, out_h, &cx, &cy, &cw, &ch);
-    IpeWriteIcaParams(iq_va, 0x0000u, in_w, in_h, cx, cy, cw, ch);
-    IpeWriteIcaParams(iq_va, 0x0270u, in_w, in_h, cx, cy, cw, ch);
+    IpeWriteIcaParams(iq_va, 0x0000u, in_w, in_h);
+    IpeWriteIcaParams(iq_va, 0x0270u, in_w, in_h);
 
     /* 8-bit NV12 output clamp ranges (avoid zero clampMax turning output solid black) */
     HfiWriteU32(iq_va, 0x0F00u, 0u);   /* videoClampParameters.lumaClamp.clampMin */
@@ -1283,16 +1567,18 @@ int DadaHfiBuildIpeConfigIoScaled(DADA_IPE_CONFIG_IO *cfg,
 
     HFI_MEMSET(cfg, 0, sizeof(*cfg));
 
-    HfiFillImageDesc(&cfg->cmd_data.images[DADA_IPE_IMG_IN_FULL], DADA_OFE_FMT_LINEAR_NV12, in_w, in_h, 1u);
-    HfiFillImageDesc(&cfg->cmd_data.images[out_image_id], DADA_OFE_FMT_LINEAR_NV12, out_w, out_h, 1u);
+    HfiFillImageDesc(&cfg->cmd_data.images[DADA_IPE_IMG_IN_FULL], DADA_OFE_FMT_LINEAR_NV12, in_w, in_h, DADA_HFI_ADDR_EXTN_ALIGN);
+    HfiFillImageDesc(&cfg->cmd_data.images[out_image_id], DADA_OFE_FMT_LINEAR_NV12, out_w, out_h, DADA_HFI_ADDR_EXTN_ALIGN);
 
+    uint32_t cx = 0u, cy = 0u, cw = in_w, ch = in_h;
+    DadaHfiComputeAspectCrop(in_w, in_h, out_w, out_h, &cx, &cy, &cw, &ch);
     uint32_t up_q16 = 0x10000u;
-    if (out_w > in_w) {
-        const uint32_t q = (uint32_t)((((uint64_t)out_w << 16) + in_w - 1ULL) / in_w);
+    if (out_w > cw) {
+        const uint32_t q = (uint32_t)((((uint64_t)out_w << 16) + cw - 1ULL) / cw);
         if (q > up_q16) up_q16 = q;
     }
-    if (out_h > in_h) {
-        const uint32_t q = (uint32_t)((((uint64_t)out_h << 16) + in_h - 1ULL) / in_h);
+    if (out_h > ch) {
+        const uint32_t q = (uint32_t)((((uint64_t)out_h << 16) + ch - 1ULL) / ch);
         if (q > up_q16) up_q16 = q;
     }
     cfg->cmd_data.ica_max_upscaling_q16 = up_q16;
@@ -1334,6 +1620,31 @@ static void IpeWriteMndsV21Passthrough(uint8_t *base, uint32_t off, uint16_t len
     HfiWriteU16(base, off + 0x18u, OfeDeriveMndsInterpReso(0x00200000u));   /* interp_reso = 3 */
 }
 
+static void IpeWriteMndsV21Downscale2x(uint8_t *base, uint32_t off, uint16_t in_len) {
+    /* 4:4:4 -> 4:2:0 chroma downscaler after PPS (pairs with CLC_IPE_CHROMA_UP 0x10C60) */
+    IpeWriteCrcV10(base, off + 0x00u, 1, 0, (int16_t)(in_len - 1u));
+    SloutWriteI32(base, off + 0x08u, 0);                                    /* phase_init */
+    HfiWriteU32(base, off + 0x0Cu, 0x00400000u);                            /* phase_step = Q21 2.0 */
+    HfiWriteU16(base, off + 0x10u, 1u);                                     /* en = 1 */
+    HfiWriteU16(base, off + 0x12u, in_len);                                 /* input_l */
+    HfiWriteU16(base, off + 0x14u, (uint16_t)(in_len / 2u));                /* output_l */
+    HfiWriteU16(base, off + 0x16u, 0u);                                     /* pixel_offset */
+    HfiWriteU16(base, off + 0x18u, OfeDeriveMndsInterpReso(0x00400000u));   /* interp_reso = 3 */
+}
+
+static void IpeWriteChromaUpV21(uint8_t *base, uint32_t off,
+                                uint16_t cu_in_len, uint16_t left_pad,
+                                uint16_t out_len, int is_vertical) {
+    /* CAMERA_ICP.elf DWARF _ChromaUpv21SLibParams (28 B at module1d.chromaUp[0] = +0x34)
+     * & libipebpsstriping480.so @ 0x4bf84..0x4c0d0 / 0x6b3c0..0x6b450:
+     *   +0x00 ChromaUpv201dStripingOutputParams (12 B; index_offset = left_pad ? +1 : -1)
+     *   +0x0C cropParams[0] (_CRCv10SLibParams, 8 B: Y [left_pad .. left_pad + out_len - 1])
+     *   +0x14 cropParams[1] (_CRCv10SLibParams, 8 B: C [0 .. cu_in_len / 2 - 1]) */
+    OfeWriteChromaUp1d(base, off + 0x00u, out_len, is_vertical, (left_pad != 0u) ? 1 : 0);
+    IpeWriteCrcV10(base, off + 0x0Cu, 1, (int16_t)left_pad, (int16_t)(left_pad + out_len - 1u));
+    IpeWriteCrcV10(base, off + 0x14u, 1, 0, (int16_t)((cu_in_len / 2u) - 1u));
+}
+
 int DadaHfiBuildIpeSloutScaled(uint8_t *slout_va, uint32_t slout_bytes,
                                uint32_t in_w, uint32_t in_h,
                                uint32_t out_w, uint32_t out_h,
@@ -1349,11 +1660,15 @@ int DadaHfiBuildIpeSloutScaled(uint8_t *slout_va, uint32_t slout_bytes,
         return -3;
     }
 
-    /* Titan980 (SM8750) IPE0 ICA stripe limits (CAMERA_ICP.elf ipeicaconfigurator.c:687..695
-     * & IpeCoreInfo980v1.lineBufferSize = 0x150): every ICA output strip (pixel_range[MAIN_FETCH])
-     * must satisfy 30 <= width <= 336 pixels. */
+    /* Titan980 (SM8750) IPE0 ICA stripe limits (CAMERA_ICP.elf ipeicaconfigurator.c:687..695,
+     * IpeCoreInfo980v1.lineBufferSize = 0x150 = 336 px, and libipebpsstriping480.so @ 0x6b3c0):
+     * SL_IPE_CHROMA_UP_PPS (0x10C60) requires ±4px horizontal overlap at every interior stripe
+     * edge, so interior stripes consume 8px overlap (max_out_w = 336 - 8 = 328px) while every
+     * ICA1 output strip (pixel_range[MAIN_FETCH]) satisfies 30 <= width <= 336 pixels. */
+    const uint32_t cu_ov = (out_w > DADA_IPE_MAX_STRIPE_WIDTH) ? 4u : 0u;
+    const uint32_t max_out_w = DADA_IPE_MAX_STRIPE_WIDTH - 2u * cu_ov;
     const uint32_t num_stripes = (out_w > DADA_IPE_MAX_STRIPE_WIDTH)
-                                     ? ((out_w + DADA_IPE_MAX_STRIPE_WIDTH - 1u) / DADA_IPE_MAX_STRIPE_WIDTH)
+                                     ? ((out_w + max_out_w - 1u) / max_out_w)
                                      : 1u;
     if (num_stripes == 0u || num_stripes > DADA_IPE_SLOUT_MAX_STRIPES || in_w > 16384u || out_w > 16384u) {
         return -4;
@@ -1392,12 +1707,13 @@ int DadaHfiBuildIpeSloutScaled(uint8_t *slout_va, uint32_t slout_bytes,
      *   +0x258 zoomWindow[0] (_IpeStripingLibraryOutputPassZoomWindow: startX, startY, sizeX, sizeY, isZoomEnable)
      *   +0x29C lineRange[43][2]
      *   +0x364 cropPass[22] (_CRCv10SLibParams[4..7]: POST_DOWNSCALE_MN_{VIDEO,DISP}_{Y,C})
-     *   +0x434 mndsPass[8]  (_MNDSv21SLibParams[0..3]: {VIDEO,DISPLAY}_{Y,C})
+     *   +0x434 mndsPass[8]  (_MNDSv21SLibParams[1..4]: mndsInstMapping {VIDEO,DISPLAY}_{Y,C})
      *   +0x59C formatsArrayOffset = &passes[0] - &formats[0] (0x42; FW subtracts from p0!)
      *   +0x5A4 stripesArrayOffset = &stripes[0] - &passes[0] (0x33D4; FW adds to p0!) */
     HfiWriteU16(p0_raw, 0x000u, (uint16_t)out_h); /* module1d.upscalar.paramsV20.input_l */
     HfiWriteU16(p0_raw, 0x002u, (uint16_t)out_h); /* module1d.upscalar.paramsV20.output_l */
     SloutWriteI32(p0_raw, 0x020u, 0);             /* module1d.upscalar.enable = 0 */
+    IpeWriteChromaUpV21(p0_raw, 0x034u, (uint16_t)out_h, 0u, (uint16_t)out_h, 1); /* SL_IPE_CHROMA_UP_PPS 0x10C60 */
 
     SloutWriteI16(p0_raw, 0x258u + 0x00u, (int16_t)cx);
     SloutWriteI16(p0_raw, 0x258u + 0x02u, (int16_t)cy);
@@ -1415,10 +1731,14 @@ int DadaHfiBuildIpeSloutScaled(uint8_t *slout_va, uint32_t slout_bytes,
     IpeWriteCrcV10(p0_raw, 0x364u + 6u * 0x08u, 0, 0, (int16_t)(out_h - 1u));
     IpeWriteCrcV10(p0_raw, 0x364u + 7u * 0x08u, 0, 0, (int16_t)((out_h / 2u) - 1u));
 
+    /* CAMERA_ICP.elf mndsInstMapping @ 0x4950 = {1, 2, 3, 4, 5, 6}:
+     *   [1]=VIDEO_Y (0x9060) passthrough, [2]=VIDEO_C (0x9260) 2x downscale,
+     *   [3]=DISP_Y  (0x9860) passthrough, [4]=DISP_C  (0x9A60) 2x downscale. */
     IpeWriteMndsV21Passthrough(p0_raw, 0x434u + 0u * 0x2Cu, (uint16_t)out_h);
-    IpeWriteMndsV21Passthrough(p0_raw, 0x434u + 1u * 0x2Cu, (uint16_t)(out_h / 2u));
-    IpeWriteMndsV21Passthrough(p0_raw, 0x434u + 2u * 0x2Cu, (uint16_t)out_h);
-    IpeWriteMndsV21Passthrough(p0_raw, 0x434u + 3u * 0x2Cu, (uint16_t)(out_h / 2u));
+    IpeWriteMndsV21Passthrough(p0_raw, 0x434u + 1u * 0x2Cu, (uint16_t)out_h);
+    IpeWriteMndsV21Downscale2x(p0_raw, 0x434u + 2u * 0x2Cu, (uint16_t)out_h);
+    IpeWriteMndsV21Passthrough(p0_raw, 0x434u + 3u * 0x2Cu, (uint16_t)out_h);
+    IpeWriteMndsV21Downscale2x(p0_raw, 0x434u + 4u * 0x2Cu, (uint16_t)out_h);
 
     /* Both offsets are relative to &mf->frame.passes[0] (verified in CAMERA_ICP.elf CreateIcaPasses,
      * AddStripingPassDataFeWe, AddReadClientRegistersToPass, and AddWriteClientRegistersToPass):
@@ -1440,26 +1760,32 @@ int DadaHfiBuildIpeSloutScaled(uint8_t *slout_va, uint32_t slout_bytes,
             ow_s = rem_ow;
         } else {
             const uint32_t avg = (rem_ow + rem_stripes - 1u) / rem_stripes;
-            ow_s = (avg + 15u) & ~15u;
-            if (ow_s > DADA_IPE_MAX_STRIPE_WIDTH) ow_s = DADA_IPE_MAX_STRIPE_WIDTH;
-            const uint32_t min_for_this = (rem_ow > (rem_stripes - 1u) * DADA_IPE_MAX_STRIPE_WIDTH)
-                                              ? (rem_ow - (rem_stripes - 1u) * DADA_IPE_MAX_STRIPE_WIDTH)
+            ow_s = (avg + 3u) & ~3u;
+            if (ow_s > (max_out_w & ~3u)) ow_s = max_out_w & ~3u;
+            const uint32_t min_for_this = (rem_ow > (rem_stripes - 1u) * max_out_w)
+                                              ? (rem_ow - (rem_stripes - 1u) * max_out_w)
                                               : DADA_IPE_MIN_STRIPE_WIDTH;
             const uint32_t max_for_this = rem_ow - (rem_stripes - 1u) * DADA_IPE_MIN_STRIPE_WIDTH;
             if (ow_s > max_for_this) {
-                ow_s = max_for_this & ~15u;
+                ow_s = max_for_this & ~3u;
                 if (ow_s < min_for_this || ow_s > max_for_this) ow_s = max_for_this & ~1u;
             }
             if (ow_s < min_for_this) {
-                ow_s = (min_for_this + 1u) & ~1u;
+                ow_s = (min_for_this + 3u) & ~3u;
+                if (ow_s > max_for_this) ow_s = (min_for_this + 1u) & ~1u;
             }
         }
-        const uint32_t ox_end = ox_start + ow_s - 1u;
+        const uint32_t ox_end      = ox_start + ow_s - 1u;
+        const uint32_t cu_in_start = (s == 0u) ? 0u : (ox_start - cu_ov);
+        const uint32_t cu_in_end   = (s + 1u == num_stripes) ? (out_w - 1u) : (ox_end + cu_ov);
+        const uint32_t cu_in_len   = cu_in_end - cu_in_start + 1u;
+        const uint32_t left_pad    = ox_start - cu_in_start;
 
         uint8_t *st_raw = (uint8_t *)&stripes[s];
-        /* CreateIcaPasses reads pixel_range[IPE_MAIN_FETCH (0)] as ICA1 output strip range [ox_start, ox_end] */
-        stripes[s].pixel_range[DADA_IPE_STRIPE_PORT_MAIN_FETCH][0] = (uint16_t)ox_start;
-        stripes[s].pixel_range[DADA_IPE_STRIPE_PORT_MAIN_FETCH][1] = (uint16_t)ox_end;
+        /* CreateIcaPasses reads pixel_range[IPE_MAIN_FETCH (0)] as ICA1 output strip range
+         * (including ±4px overlap for SL_IPE_CHROMA_UP_PPS); WE writes trimmed [ox_start, ox_end]. */
+        stripes[s].pixel_range[DADA_IPE_STRIPE_PORT_MAIN_FETCH][0] = (uint16_t)cu_in_start;
+        stripes[s].pixel_range[DADA_IPE_STRIPE_PORT_MAIN_FETCH][1] = (uint16_t)cu_in_end;
         stripes[s].pixel_range[out_stripe_port][0] = (uint16_t)ox_start;
         stripes[s].pixel_range[out_stripe_port][1] = (uint16_t)ox_end;
 
@@ -1473,11 +1799,13 @@ int DadaHfiBuildIpeSloutScaled(uint8_t *slout_va, uint32_t slout_bytes,
 
         /* _IpeStripingLibOutStripe DWARF layout (0x0958 B):
          *   +0x0B0 module1d.upscalar (input_l +0x00, output_l +0x02, enable +0x20=0)
+         *   +0x0E4 module1d.chromaUp[0] (SL_IPE_CHROMA_UP_PPS 0x10C60: trims ±4px overlap -> ow_s)
          *   +0x58C cropStripe[22]    (_CRCv10SLibParams[4..7]: POST_DOWNSCALE_MN_{VIDEO,DISP}_{Y,C})
-         *   +0x65C mndsStripe[8]     (_MNDSv21SLibParams[0..3]: {VIDEO,DISPLAY}_{Y,C}) */
-        HfiWriteU16(st_raw, 0x0B0u + 0x00u, (uint16_t)ow_s);
-        HfiWriteU16(st_raw, 0x0B0u + 0x02u, (uint16_t)ow_s);
+         *   +0x65C mndsStripe[8]     (_MNDSv21SLibParams[1..4]: {VIDEO,DISPLAY}_{Y,C}) */
+        HfiWriteU16(st_raw, 0x0B0u + 0x00u, (uint16_t)cu_in_len);
+        HfiWriteU16(st_raw, 0x0B0u + 0x02u, (uint16_t)cu_in_len);
         SloutWriteI32(st_raw, 0x0B0u + 0x20u, 0);
+        IpeWriteChromaUpV21(st_raw, 0x0B0u + 0x34u, (uint16_t)cu_in_len, (uint16_t)left_pad, (uint16_t)ow_s, 0);
 
         IpeWriteCrcV10(st_raw, 0x58Cu + 4u * 0x08u, 0, 0, (int16_t)(ow_s - 1u));
         IpeWriteCrcV10(st_raw, 0x58Cu + 5u * 0x08u, 0, 0, (int16_t)((ow_s / 2u) - 1u));
@@ -1485,9 +1813,10 @@ int DadaHfiBuildIpeSloutScaled(uint8_t *slout_va, uint32_t slout_bytes,
         IpeWriteCrcV10(st_raw, 0x58Cu + 7u * 0x08u, 0, 0, (int16_t)((ow_s / 2u) - 1u));
 
         IpeWriteMndsV21Passthrough(st_raw, 0x65Cu + 0u * 0x2Cu, (uint16_t)ow_s);
-        IpeWriteMndsV21Passthrough(st_raw, 0x65Cu + 1u * 0x2Cu, (uint16_t)(ow_s / 2u));
-        IpeWriteMndsV21Passthrough(st_raw, 0x65Cu + 2u * 0x2Cu, (uint16_t)ow_s);
-        IpeWriteMndsV21Passthrough(st_raw, 0x65Cu + 3u * 0x2Cu, (uint16_t)(ow_s / 2u));
+        IpeWriteMndsV21Passthrough(st_raw, 0x65Cu + 1u * 0x2Cu, (uint16_t)ow_s);
+        IpeWriteMndsV21Downscale2x(st_raw, 0x65Cu + 2u * 0x2Cu, (uint16_t)ow_s);
+        IpeWriteMndsV21Passthrough(st_raw, 0x65Cu + 3u * 0x2Cu, (uint16_t)ow_s);
+        IpeWriteMndsV21Downscale2x(st_raw, 0x65Cu + 4u * 0x2Cu, (uint16_t)ow_s);
 
         ox_start += ow_s;
     }
@@ -1539,7 +1868,9 @@ int DadaHfiBuildIpeFrameProcess(DADA_IPE_FRAME_PROCESS *fp, uint32_t request_id,
                                          : (cdm_buf_iova & ~0xFFu);
     fp->cmd_data.frame_sets[0].buffers[DADA_IPE_IMG_SCRATCH].buf_ptr[0] = HfiEncodeFrameBufPtr(default_scratch);
     fp->cmd_data.reconfig_io_valid = 0u;
-    fp->cmd_data.domain_id = 1u;
+    /* Titan980 (SM8750) supportsMultipleDomains == 1: HLOS non-secure domain is 0
+     * (matches OFE domainId = 0 and SM8750 DT; domain_id = 1 triggers CDM domain switch). */
+    fp->cmd_data.domain_id = 0u;
     fp->user_arg = user_arg;
     return 0;
 }

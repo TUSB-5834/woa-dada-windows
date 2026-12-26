@@ -260,6 +260,8 @@
 #define DADA_OFE_REG_MAIN_CONV21_BASE         0x009A60u /* +0x00 cfg, +0x08..+0x10 (3 regs) */
 #define DADA_OFE_REG_ANCHOR_WB_GAIN_BASE      0x00D860u /* +0x00 cfg, +0x08..+0x28 (9 regs) */
 #define DADA_OFE_REG_ANCHOR_DEMOSAIC_BASE     0x00DC60u /* +0x00 cfg, +0x08, +0x10..+0x14 */
+#define DADA_OFE_REG_HDR_CSTR2Y_BASE          0x011E60u /* HDR_Anchor_CSTR2Y: +0x00 cfg, +0x08..+0x4C (18 regs) */
+#define DADA_OFE_REG_HDR_CSTY2R_BASE          0x013860u /* HDR_Anchor_CSTY2R: +0x00 cfg, +0x08..+0x4C (18 regs) */
 
 /* OFE CRCv13 per-instance register offsets (decoded from CrcAddPassParamsV13 @ 0x04400228) */
 #define DADA_OFE_CRC_OFF_MODULE_CFG           0x00u
@@ -272,14 +274,26 @@
 #define DADA_OFE_CRC_OFF_CH0_CLAMP_MAX        0x28u
 #define DADA_OFE_CRC_OFF_CH1_CLAMP_MAX        0x2Cu
 #define DADA_OFE_CRC_OFF_CH2_CLAMP_MAX        0x30u
+/* OFE_OFE_0_TOP_CORE_CFG_0 (0x0005A8) FE0_UNPACK_MODE[4:0] top-level pipeline input class
+ * (verified against libcamxofehwl.so GetTopCoreConfig0_980 @ 0x6CC28..0x6D0C4):
+ *   0 = RAW / Bayer (MIPI_10 / PD_10 / PLAIN_16 / PLAIN_8 — FE0 DMA unpacker 0x9E8 is set by FW from CONFIG_IO)
+ *   1 = YUV (NV12 / P010 / TP10)
+ *   2 = RGB
+ *   8 = ARGB */
+#define DADA_OFE_TOP_FE0_MODE_RAW             0u
+#define DADA_OFE_TOP_FE0_MODE_YUV             1u
+#define DADA_OFE_TOP_FE0_MODE_RGB             2u
+#define DADA_OFE_TOP_FE0_MODE_ARGB            8u
 #define DADA_OFE_UNPACK_PLAIN_8               1u
 #define DADA_OFE_UNPACK_PLAIN_16_10           2u
 #define DADA_OFE_UNPACK_TP_10                 11u
 #define DADA_OFE_UNPACK_MIPI_8                12u
-#define DADA_OFE_UNPACK_MIPI_10               13u /* UNPACKER_MODE_MIPI_10 (CAMERA_ICP_1.elf DWARF) */
+#define DADA_OFE_UNPACK_MIPI_10               13u /* UNPACKER_MODE_MIPI_10 (FE0 DMA 0x9E8, set by FW) */
 #define DADA_OFE_UNPACK_MIPI_12               14u
 #define DADA_OFE_UNPACK_MIPI_14               15u
 #define DADA_OFE_UNPACK_PLAIN_16_16           16u
+#define DADA_OFE_TOP_CFG0_MUX_RGB_OUT         (1u << 13)
+#define DADA_OFE_TOP_CFG0_MUX_ANR_SRC_SEL     (1u << 14)
 #define DADA_OFE_TOP_CFG0_DISP_DS4_R2PD_DIS   (1u << 17)
 #define DADA_OFE_TOP_CFG0_VID_DS4_R2PD_DIS    (1u << 18)
 
@@ -290,7 +304,10 @@
 #define DADA_IPE_SHMEM_SLOUT_BYTES            0x20000u
 #define DADA_IPE_SHMEM_IQ_OFF                 0x50000u /* 7,084 B IpeIQSettings (64 KiB slot -> ends 0x60000 <= 0xB0000) */
 #define DADA_IPE_SHMEM_IQ_BYTES               0x10000u
-#define DADA_ISP_CDM_BUF_BYTES                0x80000u /* Dedicated 512 KiB <4 GiB CDM + HangDump DMA buffer */
+#define DADA_ISP_CDM_BUF_BYTES                0x100000u  /* Default dedicated 1 MiB <4 GiB CDM + HangDump DMA buffer (OFE CONFIG_IO requests 1 MiB) */
+#define DADA_ISP_CDM_BUF_MAX_BYTES            0x400000u  /* 4 MiB upper cap for dynamically sized CDM buffers */
+#define DADA_IPE_SCRATCH_MIN_BYTES            0x10000u   /* 64 KiB floor when IPE_CONFIG_IO reports 0 */
+#define DADA_IPE_SCRATCH_MAX_BYTES            0x8000000u /* 128 MiB upper cap for dedicated IPE scratch DMA buffer */
 
 #define DADA_HFI_MSG_SYS_INIT_DONE            0x00020001u
 #define DADA_HFI_MSG_SYS_PC_PREP_DONE         0x00020002u
@@ -480,6 +497,22 @@ typedef struct _DADA_HFI_PKT_DEV_ASYNC_ACK_HDR {
     uint64_t user_data2;
     uint32_t error_type;
 } DADA_HFI_PKT_DEV_ASYNC_ACK_HDR;
+
+/* Verified against CAMERA_ICP_1.elf DWARF _OfeConfigIoDone (0x10 B, ofe_data.h:310) */
+typedef struct _DADA_OFE_CONFIG_IO_DONE {
+    uint32_t rc;              /* +0x00 FWSTATUS */
+    uint32_t cdm_buffer_size; /* +0x04 _OfeConfigIoResult.cdmBufferSize */
+    uint64_t user_arg;        /* +0x08 FWUSERARG */
+} DADA_OFE_CONFIG_IO_DONE;
+
+/* Verified against CAMERA_ICP.elf DWARF _IpeConfigIoDone (0x98 B, ipe_data.h:2038)
+ * and _IpeConfigIoResult (0x88 B, ipe_data.h:354): leading 12 bytes carry rc,
+ * scratchMemSize, and cdmBufferSize immediately after DADA_HFI_PKT_DEV_ASYNC_ACK_HDR. */
+typedef struct _DADA_IPE_CONFIG_IO_DONE_HDR {
+    uint32_t rc;               /* +0x00 FWSTATUS */
+    uint32_t scratch_mem_size; /* +0x04 _IpeConfigIoResult.scratchMemSize */
+    uint32_t cdm_buffer_size;  /* +0x08 _IpeConfigIoResult.cdmBufferSize */
+} DADA_IPE_CONFIG_IO_DONE_HDR;
 
 typedef struct _DADA_OFE_BUF_LAYOUT {
     uint32_t stride;
@@ -733,6 +766,11 @@ _Static_assert(sizeof(DADA_HFI_PKT_CREATE_HANDLE_ACK) == 0x20u, "CREATE_HANDLE_A
 _Static_assert(sizeof(DADA_HFI_PKT_DEV_ASYNC_INDIRECT) == 0x28u, "DEV_ASYNC_INDIRECT size mismatch");
 _Static_assert(sizeof(DADA_HFI_PKT_DEV_ASYNC_DESTROY) == 0x2Cu, "DEV_ASYNC_DESTROY size mismatch");
 _Static_assert(sizeof(DADA_HFI_PKT_DEV_ASYNC_ACK_HDR) == 0x20u, "DEV_ASYNC_ACK_HDR size mismatch");
+_Static_assert(sizeof(DADA_OFE_CONFIG_IO_DONE) == 0x10u, "OFE_CONFIG_IO_DONE size mismatch");
+_Static_assert(offsetof(DADA_OFE_CONFIG_IO_DONE, cdm_buffer_size) == 0x04u, "OFE cdm_buffer_size offset mismatch");
+_Static_assert(sizeof(DADA_IPE_CONFIG_IO_DONE_HDR) == 0x0Cu, "IPE_CONFIG_IO_DONE_HDR size mismatch");
+_Static_assert(offsetof(DADA_IPE_CONFIG_IO_DONE_HDR, scratch_mem_size) == 0x04u, "IPE scratch_mem_size offset mismatch");
+_Static_assert(offsetof(DADA_IPE_CONFIG_IO_DONE_HDR, cdm_buffer_size) == 0x08u, "IPE cdm_buffer_size offset mismatch");
 _Static_assert(sizeof(DADA_OFE_IMAGE_DESC) == 0x70u, "OFE_IMAGE_DESC size mismatch");
 _Static_assert(offsetof(DADA_OFE_CONFIG_IO, out_images) == 0x3D40u, "OFE_CONFIG_IO out_images offset mismatch");
 _Static_assert(offsetof(DADA_OFE_CONFIG_IO, num_passes) == 0xA1E4u, "OFE_CONFIG_IO num_passes offset mismatch");
@@ -848,6 +886,21 @@ void DadaHfiBuildDevAsyncIndirect(DADA_HFI_PKT_DEV_ASYNC_INDIRECT *pkt, uint32_t
 void DadaHfiBuildDevAsyncDestroy(DADA_HFI_PKT_DEV_ASYNC_DESTROY *pkt, uint32_t packet_type,
                                  uint32_t opcode, uint32_t fw_handle,
                                  uint64_t user_data1, uint64_t user_data2, uint64_t destroy_user_data);
+int  DadaHfiParseOfeConfigIoAck(const void *pkt, uint32_t pkt_bytes,
+                                uint32_t *out_err_type, uint32_t *out_rc,
+                                uint32_t *out_cdm_buf_size);
+int  DadaHfiParseIpeConfigIoAck(const void *pkt, uint32_t pkt_bytes,
+                                uint32_t *out_err_type, uint32_t *out_rc,
+                                uint32_t *out_scratch_mem_size, uint32_t *out_cdm_buf_size);
+static inline uint32_t DadaHfiNv12DmaStride(uint32_t width) {
+    /* Titan980 addressExtnEnabled == 1 shifts FrameBufferPtr by 8 bits (256-byte units).
+     * Aligning LINEAR_NV12 DMA row stride to 256 bytes guarantees uv_iova = y_iova + stride*height
+     * stays 256-byte aligned for every even sensor/output width (e.g. Front 3264x1836, Ultra 3456x2160)
+     * while leaving 256-multiple widths (2560, 3840, 4096, 7680, 8192) unchanged. */
+    if (width == 0u || width > 0xFFFF0000u) return 0u;
+    return (width + (DADA_HFI_ADDR_EXTN_ALIGN - 1u)) & ~(DADA_HFI_ADDR_EXTN_ALIGN - 1u);
+}
+
 int  DadaHfiBuildOfeConfigIo(DADA_OFE_CONFIG_IO *cfg, uint32_t width, uint32_t height,
                              uint32_t in_port, uint32_t in_format, uint32_t in_bayer_order,
                              uint32_t out_port, uint32_t out_format, uint64_t user_data);
@@ -893,6 +946,10 @@ int  DadaHfiBuildCdmRegRandomProgram(uint8_t *cdm_prog_va, uint32_t cdm_prog_byt
                                      uint32_t cdm_prog_iova, uint32_t program_type,
                                      const DADA_CDM_REG_PAIR *pairs, uint32_t num_pairs,
                                      uint32_t *out_array_bytes, uint32_t *out_total_bytes);
+int  DadaHfiBuildOfeHostCdmDiag(uint8_t *cdm_prog_va, uint32_t cdm_prog_bytes,
+                                uint32_t cdm_prog_iova, uint32_t out_port, uint32_t out_format,
+                                uint32_t diag_flags,
+                                uint32_t *out_array_bytes, uint32_t *out_total_bytes);
 int  DadaHfiBuildOfeHostCdm(uint8_t *cdm_prog_va, uint32_t cdm_prog_bytes,
                             uint32_t cdm_prog_iova, uint32_t out_port, uint32_t out_format,
                             uint32_t *out_array_bytes, uint32_t *out_total_bytes);
@@ -940,6 +997,11 @@ int  DadaHfiBuildIpeIqSettingsWith3a(uint8_t *iq_va, uint32_t iq_bytes,
                                      uint32_t in_w, uint32_t in_h,
                                      uint32_t out_w, uint32_t out_h,
                                      const DADA_HFI_IQ_3A_CFG *iq3a);
+void DadaHfiComputeOfeColorXformMatrix(const DADA_HFI_IQ_3A_CFG *iq3a, int16_t out_m[3][3]);
+int  DadaHfiBuildOfeHostCdmWith3a(uint8_t *cdm_prog_va, uint32_t cdm_prog_bytes,
+                                  uint32_t cdm_prog_iova, uint32_t out_port, uint32_t out_format,
+                                  const DADA_HFI_IQ_3A_CFG *iq3a,
+                                  uint32_t *out_array_bytes, uint32_t *out_total_bytes);
 int  DadaHfiSetIpeIcaGeo(DADA_IPE_FRAME_PROCESS *fp,
                          uint32_t in_w, uint32_t in_h,
                          uint32_t crop_x, uint32_t crop_y, uint32_t crop_w, uint32_t crop_h,

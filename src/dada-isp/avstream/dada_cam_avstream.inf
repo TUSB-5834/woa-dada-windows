@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=Camera
 ClassGuid={CA3E7AB9-B4C3-4AE6-8251-579EF933890F}
 Provider=%ProviderString%
-DriverVer=12/22/2026,26.12.22.19
+DriverVer=12/25/2026,26.12.25.75
 CatalogFile=dada_cam_avstream.cat
 PnpLockdown=1
 

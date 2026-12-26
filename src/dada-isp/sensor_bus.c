@@ -274,6 +274,10 @@ struct _DADA_SENSOR_STREAM {
     ULONG                 RegisteredSlot;
     ULONG                 SlotCount;
     ULONG                 ActiveSlot;
+    ULONG                 HwSlot;
+    ULONG                 QueuedSlot;
+    BOOLEAN               RegUpdPending;
+    ULONGLONG             LastSof;
     PEX_TIMER             PollTimer;
     KEVENT                PollEvent;
     DADA_SENSOR_RING_SLOT Slots[DADA_SENSOR_RING_MAX_SLOTS];
@@ -282,11 +286,15 @@ struct _DADA_SENSOR_STREAM {
 static WDFDEVICE gSbDevice = NULL;
 static WDFWAITLOCK gBusLocks[DADA_BUS_COUNT] = { NULL, NULL, NULL, NULL };
 static WDFWAITLOCK gStreamTableLock = NULL;
+static WDFWAITLOCK gSlotCacheLock = NULL;
 static volatile LONG gBusLocksInit = 0;
 static volatile LONG gLensActiveRef[DADA_LENS_COUNT] = { 0, 0, 0, 0 };
 static DADA_SENSOR_STREAM *gActiveStreams[SB_MAX_ACTIVE_STREAMS] = {0};
+static DADA_SENSOR_RING_SLOT gSlotCache[DADA_SENSOR_RING_MAX_SLOTS] = {0};
 static ULONG gQup2SharedVoteRef = 0u;
 static ULONG gQup2SavedSharedBits = 0u;
+
+#define SB_RING_SLOT_CACHE_MAX_BYTES (24u * 1024u * 1024u)
 
 BOOLEAN DadaSensorBusIsLensActive(_In_ ULONG lens_id) {
     if (lens_id >= DADA_LENS_COUNT) return FALSE;
@@ -328,17 +336,21 @@ static VOID SbPollTimerCallback(_In_ PEX_TIMER Timer, _In_opt_ PVOID Context) {
     }
 }
 
-static VOID SbWaitPollInterval(_In_ DADA_SENSOR_STREAM *stream, _In_ ULONG ms) {
+static VOID SbWaitPollIntervalUs(_In_ DADA_SENSOR_STREAM *stream, _In_ ULONG us) {
     if (stream && stream->PollTimer) {
         EXT_SET_PARAMETERS params;
         ExInitializeSetTimerParameters(&params);
         params.NoWakeTolerance = 0;
         KeClearEvent(&stream->PollEvent);
-        (VOID)ExSetTimer(stream->PollTimer, -((LONGLONG)ms * 10000LL), 0LL, &params);
+        (VOID)ExSetTimer(stream->PollTimer, -((LONGLONG)us * 10LL), 0LL, &params);
         KeWaitForSingleObject(&stream->PollEvent, Executive, KernelMode, FALSE, NULL);
         return;
     }
-    SbSleepMs(ms);
+    SbSleepUs(us);
+}
+
+static VOID SbWaitPollInterval(_In_ DADA_SENSOR_STREAM *stream, _In_ ULONG ms) {
+    SbWaitPollIntervalUs(stream, ms * 1000u);
 }
 
 static NTSTATUS SbPollReg(PUCHAR base, ULONG off, ULONG mask, ULONG expected, ULONG timeout_us) {
@@ -387,6 +399,19 @@ static NTSTATUS SbEnsureLocks(VOID) {
             attrs.ParentObject = gSbDevice;
             NTSTATUS st = WdfWaitLockCreate(&attrs, &gStreamTableLock);
             if (!NT_SUCCESS(st)) {
+                for (ULONG j = 0; j < DADA_BUS_COUNT; j++) {
+                    if (gBusLocks[j]) { WdfObjectDelete(gBusLocks[j]); gBusLocks[j] = NULL; }
+                }
+                InterlockedExchange(&gBusLocksInit, 0);
+                return st;
+            }
+        }
+        if (!gSlotCacheLock) {
+            WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
+            attrs.ParentObject = gSbDevice;
+            NTSTATUS st = WdfWaitLockCreate(&attrs, &gSlotCacheLock);
+            if (!NT_SUCCESS(st)) {
+                if (gStreamTableLock) { WdfObjectDelete(gStreamTableLock); gStreamTableLock = NULL; }
                 for (ULONG j = 0; j < DADA_BUS_COUNT; j++) {
                     if (gBusLocks[j]) { WdfObjectDelete(gBusLocks[j]); gBusLocks[j] = NULL; }
                 }
@@ -459,6 +484,11 @@ VOID DadaSensorBusCleanup(VOID) {
             WdfWaitLockRelease(gStreamTableLock);
             WdfObjectDelete(gStreamTableLock);
             gStreamTableLock = NULL;
+        }
+        DadaSensorBusFreeDmaCache();
+        if (gSlotCacheLock) {
+            WdfObjectDelete(gSlotCacheLock);
+            gSlotCacheLock = NULL;
         }
         for (ULONG i = 0; i < DADA_BUS_COUNT; i++) {
             if (gBusLocks[i]) {
@@ -2838,9 +2868,30 @@ static NTSTATUS SbWriteKernelFile(const WCHAR *nt_path, const UCHAR *buf, ULONG 
     return (NT_SUCCESS(st) && iosb.Information == size) ? STATUS_SUCCESS : (NT_SUCCESS(st) ? STATUS_IO_DEVICE_ERROR : st);
 }
 
+static VOID SbCacheCleanInvalidate(_In_opt_ PVOID va, _In_ ULONG bytes) {
+    if (!va || bytes == 0u) return;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    ULONG_PTR p = (ULONG_PTR)va & ~(ULONG_PTR)63u;
+    const ULONG_PTR end = (ULONG_PTR)va + (ULONG_PTR)bytes;
+    while (p < end) {
+        __asm__ __volatile__("dc civac, %0" : : "r"(p) : "memory");
+        p += 64u;
+    }
+    __asm__ __volatile__("dsb sy" : : : "memory");
+#else
+    KeMemoryBarrier();
+#endif
+}
+
 static VOID SbAllocRingSlotFree(DADA_SENSOR_RING_SLOT *slot) {
+    if (slot->Buf1Va) {
+        MmFreeContiguousMemorySpecifyCache(slot->Buf1Va, slot->Buf1AllocBytes, MmCached);
+        slot->Buf1Va = NULL;
+    }
+    slot->Buf1Pa.QuadPart = 0;
+    slot->Buf1AllocBytes = 0u;
     if (slot->Va) {
-        MmFreeContiguousMemorySpecifyCache(slot->Va, slot->AllocBytes, MmNonCached);
+        MmFreeContiguousMemorySpecifyCache(slot->Va, slot->AllocBytes, MmCached);
         slot->Va = NULL;
     }
     slot->Pa.QuadPart = 0;
@@ -2848,63 +2899,223 @@ static VOID SbAllocRingSlotFree(DADA_SENSOR_RING_SLOT *slot) {
     slot->Buf1Offset = 0u;
 }
 
-static NTSTATUS SbAllocRingSlot(DADA_SENSOR_RING_SLOT *slot, ULONG frame_bytes) {
-    RtlZeroMemory(slot, sizeof(*slot));
-    if (frame_bytes == 0u || frame_bytes > 0x08000000u) {
-        return STATUS_INVALID_PARAMETER;
+VOID DadaSensorBusFreeDmaCache(VOID) {
+    if (gSlotCacheLock) {
+        WdfWaitLockAcquire(gSlotCacheLock, NULL);
     }
-    const ULONG buf1_off = ((frame_bytes + 0xFFFu) & ~0xFFFu) | 0x100u;
-    const ULONG alloc_sz = buf1_off + frame_bytes + 0x1000u;
+    for (ULONG i = 0; i < DADA_SENSOR_RING_MAX_SLOTS; i++) {
+        SbAllocRingSlotFree(&gSlotCache[i]);
+    }
+    if (gSlotCacheLock) {
+        WdfWaitLockRelease(gSlotCacheLock);
+    }
+}
+
+static VOID SbReleaseRingSlotCached(ULONG slot_idx, DADA_SENSOR_RING_SLOT *slot) {
+    if (!slot || !slot->Va) return;
+    if (slot_idx < DADA_SENSOR_RING_MAX_SLOTS && gSlotCacheLock &&
+        slot->Buf1Va != NULL &&
+        slot->AllocBytes <= SB_RING_SLOT_CACHE_MAX_BYTES &&
+        slot->Buf1AllocBytes <= SB_RING_SLOT_CACHE_MAX_BYTES) {
+        DADA_SENSOR_RING_SLOT evicted = {0};
+        WdfWaitLockAcquire(gSlotCacheLock, NULL);
+        if (gSlotCache[slot_idx].Va == NULL ||
+            gSlotCache[slot_idx].AllocBytes < slot->AllocBytes ||
+            gSlotCache[slot_idx].Buf1AllocBytes < slot->Buf1AllocBytes) {
+            evicted = gSlotCache[slot_idx];
+            gSlotCache[slot_idx] = *slot;
+            RtlZeroMemory(slot, sizeof(*slot));
+        }
+        WdfWaitLockRelease(gSlotCacheLock);
+        if (evicted.Va || evicted.Buf1Va) {
+            SbAllocRingSlotFree(&evicted);
+        }
+        if (!slot->Va) return;
+    }
+    SbAllocRingSlotFree(slot);
+}
+
+static PUCHAR SbAllocBelow4G(ULONG alloc_sz, BOOLEAN prefer_outside_icp, _Out_ PHYSICAL_ADDRESS *out_pa) {
     PHYSICAL_ADDRESS low = {0}, high = {0}, boundary = {0};
-    high.QuadPart = 0xFFFF0000ULL;
-    PUCHAR va = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(alloc_sz, low, high, boundary, MmNonCached);
-    if (!va) return STATUS_INSUFFICIENT_RESOURCES;
+    out_pa->QuadPart = 0;
+    PUCHAR va = NULL;
+    if (prefer_outside_icp) {
+        low.QuadPart = 0ULL;
+        high.QuadPart = 0x9FFFFFFFULL;
+        va = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(alloc_sz, low, high, boundary, MmCached);
+        if (!va) {
+            low.QuadPart = 0xE0000000ULL;
+            high.QuadPart = 0xFFFF0000ULL;
+            va = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(alloc_sz, low, high, boundary, MmCached);
+        }
+    }
+    if (!va) {
+        low.QuadPart = 0ULL;
+        high.QuadPart = 0xFFFF0000ULL;
+        va = (PUCHAR)MmAllocateContiguousMemorySpecifyCache(alloc_sz, low, high, boundary, MmCached);
+    }
+    if (!va) return NULL;
     PHYSICAL_ADDRESS pa = MmGetPhysicalAddress(va);
     if (pa.HighPart != 0 ||
         (ULONGLONG)pa.QuadPart + alloc_sz > 0x100000000ULL ||
         (pa.LowPart & 0xFFFu) != 0u) {
-        MmFreeContiguousMemorySpecifyCache(va, alloc_sz, MmNonCached);
-        return STATUS_DEVICE_CONFIGURATION_ERROR;
+        MmFreeContiguousMemorySpecifyCache(va, alloc_sz, MmCached);
+        return NULL;
     }
-    RtlZeroMemory(va, alloc_sz);
-    slot->Va         = va;
-    slot->Pa         = pa;
-    slot->AllocBytes = alloc_sz;
-    slot->Buf1Offset = buf1_off;
+    *out_pa = pa;
+    return va;
+}
+
+static NTSTATUS SbAllocRingSlot(ULONG slot_idx, DADA_SENSOR_RING_SLOT *slot, ULONG frame_bytes) {
+    RtlZeroMemory(slot, sizeof(*slot));
+    if (frame_bytes == 0u || frame_bytes > 0x08000000u) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    /* Split buf0 (RDI0 even + OFE input) and buf1 (RDI1 odd stitch-only) into two
+     * independent MmCached contiguous allocations so CPU RDI0+RDI1 stitching runs at
+     * cached RAM bandwidth (~1-2ms instead of 30-45ms on MmNonCached).
+     * Reuse high-water cached slots across camera switches to prevent <4 GiB fragmentation. */
+    const ULONG buf0_alloc = (frame_bytes + 0x1FFFu) & ~0xFFFu;
+    const ULONG buf1_off   = 0x100u;
+    const ULONG buf1_alloc = (frame_bytes + buf1_off + 0x1FFFu) & ~0xFFFu;
+
+    if (slot_idx < DADA_SENSOR_RING_MAX_SLOTS && gSlotCacheLock) {
+        DADA_SENSOR_RING_SLOT cached = {0};
+        DADA_SENSOR_RING_SLOT undersized = {0};
+        WdfWaitLockAcquire(gSlotCacheLock, NULL);
+        if (gSlotCache[slot_idx].Va != NULL && gSlotCache[slot_idx].Buf1Va != NULL) {
+            if (gSlotCache[slot_idx].AllocBytes >= buf0_alloc &&
+                gSlotCache[slot_idx].Buf1AllocBytes >= buf1_alloc) {
+                cached = gSlotCache[slot_idx];
+                RtlZeroMemory(&gSlotCache[slot_idx], sizeof(gSlotCache[slot_idx]));
+            } else {
+                undersized = gSlotCache[slot_idx];
+                RtlZeroMemory(&gSlotCache[slot_idx], sizeof(gSlotCache[slot_idx]));
+            }
+        }
+        WdfWaitLockRelease(gSlotCacheLock);
+        if (undersized.Va || undersized.Buf1Va) {
+            SbAllocRingSlotFree(&undersized);
+        }
+        if (cached.Va) {
+            cached.Buf1Offset = buf1_off;
+            RtlZeroMemory(cached.Va, frame_bytes);
+            RtlZeroMemory(cached.Buf1Va + buf1_off, frame_bytes);
+            SbCacheCleanInvalidate(cached.Va, frame_bytes);
+            SbCacheCleanInvalidate(cached.Buf1Va + buf1_off, frame_bytes);
+            *slot = cached;
+            return STATUS_SUCCESS;
+        }
+    }
+
+    PHYSICAL_ADDRESS pa0 = {0}, pa1 = {0};
+    PUCHAR va0 = SbAllocBelow4G(buf0_alloc, FALSE, &pa0);
+    if (!va0) {
+        DadaSensorBusFreeDmaCache();
+        va0 = SbAllocBelow4G(buf0_alloc, FALSE, &pa0);
+        if (!va0) return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    PUCHAR va1 = SbAllocBelow4G(buf1_alloc, TRUE, &pa1);
+    if (!va1) {
+        DadaSensorBusFreeDmaCache();
+        va1 = SbAllocBelow4G(buf1_alloc, TRUE, &pa1);
+        if (!va1) {
+            MmFreeContiguousMemorySpecifyCache(va0, buf0_alloc, MmCached);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
+    RtlZeroMemory(va0, buf0_alloc);
+    RtlZeroMemory(va1, buf1_alloc);
+    SbCacheCleanInvalidate(va0, buf0_alloc);
+    SbCacheCleanInvalidate(va1, buf1_alloc);
+    slot->Va             = va0;
+    slot->Pa             = pa0;
+    slot->AllocBytes     = buf0_alloc;
+    slot->Buf1Offset     = buf1_off;
+    slot->Buf1Va         = va1;
+    slot->Buf1Pa         = pa1;
+    slot->Buf1AllocBytes = buf1_alloc;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS SbAllocRingSlots(DADA_SENSOR_STREAM *s) {
+    (VOID)SbEnsureLocks();
+    for (ULONG i = 0; i < s->SlotCount; i++) {
+        NTSTATUS st = SbAllocRingSlot(i, &s->Slots[i], s->Parsed.mode.frame_bytes);
+        if (!NT_SUCCESS(st)) {
+            if (st == STATUS_INSUFFICIENT_RESOURCES && i >= 1u) {
+                /* Graceful step-down (3 -> 2 -> 1) when <4 GiB contiguous RAM is tight */
+                s->SlotCount = i;
+                return STATUS_SUCCESS;
+            }
+            return st;
+        }
+    }
     return STATUS_SUCCESS;
 }
 
 static BOOLEAN SbStitchPairedSlot(const DADA_SENSOR_RING_SLOT *slot, ULONG frame_bytes,
                                   PULONG out_even, PULONG out_odd) {
-    KeMemoryBarrier();
-    const PUCHAR buf1_va = slot->Va + slot->Buf1Offset;
-    ULONG even_nz = 0u, odd_nz = 0u;
+    const PUCHAR buf1_va = (slot->Buf1Va ? slot->Buf1Va : slot->Va) + slot->Buf1Offset;
     const ULONG expected_even = (frame_bytes + 0x1FFu) >> 9;
     const ULONG expected_odd  = frame_bytes >> 9;
 
-    for (ULONG off = 0u; off < frame_bytes; off += 0x200u) {
-        const ULONG lim = (frame_bytes - off < 0x100u) ? (frame_bytes - off) : 0x100u;
-        for (ULONG j = 0u; j < lim; j += 4u) {
-            if (*(const ULONG *)(slot->Va + off + j) != 0u) { even_nz++; break; }
-        }
+    /* Fast 64-checkpoint probe: invalidate ONLY the 64 sampled 256B even+odd probe sectors
+     * (32 KiB instead of 26 MiB) before verifying both RDI0 and RDI1 DMA populated fresh data. */
+    ULONG sample_even_nz = 0u, sample_odd_nz = 0u, sample_cnt = 0u;
+    const ULONG step_sectors = (expected_odd > 64u) ? (expected_odd / 64u) : 1u;
+    const ULONG step_bytes = step_sectors << 9;
+    for (ULONG off = 0u; off + 0x100u < frame_bytes && sample_cnt < 64u; off += step_bytes) {
+        sample_cnt++;
+        const ULONG odd_len = (frame_bytes - (off + 0x100u) < 0x100u) ? (frame_bytes - (off + 0x100u)) : 0x100u;
+        SbCacheCleanInvalidate(slot->Va + off, 0x100u);
+        SbCacheCleanInvalidate(buf1_va + off + 0x100u, odd_len);
+        const ULONG *p0 = (const ULONG *)(slot->Va + off);
+        const ULONG *p1 = (const ULONG *)(buf1_va + off + 0x100u);
+        if ((p0[0] | p0[16] | p0[32] | p0[48]) != 0u) sample_even_nz++;
+        if ((p1[0] | p1[16] | p1[32] | p1[48]) != 0u) sample_odd_nz++;
     }
-    for (ULONG off = 0x100u; off < frame_bytes; off += 0x200u) {
-        const ULONG lim = (frame_bytes - off < 0x100u) ? (frame_bytes - off) : 0x100u;
-        for (ULONG j = 0u; j < lim; j += 4u) {
-            if (*(const ULONG *)(buf1_va + off + j) != 0u) { odd_nz++; break; }
-        }
-    }
-    if (out_even) *out_even = even_nz;
-    if (out_odd)  *out_odd  = odd_nz;
 
-    if (even_nz > 0u && odd_nz > 0u) {
+    const BOOLEAN have_both = (sample_even_nz > 0u && sample_odd_nz > 0u);
+    if (have_both) {
+        /* Pass 1: Invalidate ONLY odd 256B sectors of buf1_va (6.5 MiB) with ONE dsb sy. */
+#if defined(__aarch64__) || defined(_M_ARM64)
         for (ULONG off = 0x100u; off < frame_bytes; off += 0x200u) {
             const ULONG chunk = (frame_bytes - off < 0x100u) ? (frame_bytes - off) : 0x100u;
-            RtlCopyMemory(slot->Va + off, buf1_va + off, chunk);
+            const ULONG_PTR s0 = (ULONG_PTR)(buf1_va + off) & ~(ULONG_PTR)63u;
+            const ULONG_PTR s1 = (ULONG_PTR)(buf1_va + off) + chunk;
+            for (ULONG_PTR p = s0; p < s1; p += 64u) {
+                __asm__ __volatile__("dc civac, %0" : : "r"(p) : "memory");
+            }
         }
-        return (even_nz == expected_even && odd_nz == expected_odd);
+        __asm__ __volatile__("dsb sy" : : : "memory");
+#endif
+        /* Pass 2: Copy odd 256B sectors buf1_va -> slot->Va and clean+invalidate each dst odd
+         * sector while hot in L1 cache, finishing with ONE dsb sy (3x fewer dc civac total). */
+        for (ULONG off = 0x100u; off < frame_bytes; off += 0x200u) {
+            const ULONG chunk = (frame_bytes - off < 0x100u) ? (frame_bytes - off) : 0x100u;
+            PUCHAR dst_odd = slot->Va + off;
+            RtlCopyMemory(dst_odd, buf1_va + off, chunk);
+#if defined(__aarch64__) || defined(_M_ARM64)
+            const ULONG_PTR d0 = (ULONG_PTR)dst_odd & ~(ULONG_PTR)63u;
+            const ULONG_PTR d1 = (ULONG_PTR)dst_odd + chunk;
+            for (ULONG_PTR p = d0; p < d1; p += 64u) {
+                __asm__ __volatile__("dc civac, %0" : : "r"(p) : "memory");
+            }
+#endif
+        }
+#if defined(__aarch64__) || defined(_M_ARM64)
+        __asm__ __volatile__("dsb sy" : : : "memory");
+#else
+        KeMemoryBarrier();
+#endif
     }
-    return FALSE;
+
+    const ULONG even_est = (sample_cnt > 0u && sample_even_nz == sample_cnt) ? expected_even : sample_even_nz;
+    const ULONG odd_est  = (sample_cnt > 0u && sample_odd_nz == sample_cnt)  ? expected_odd  : sample_odd_nz;
+    if (out_even) *out_even = even_est;
+    if (out_odd)  *out_odd  = odd_est;
+    return (have_both && sample_even_nz == sample_cnt && sample_odd_nz == sample_cnt);
 }
 
 /* ---- Public API: Multi-Lens Probe (CCI0/CCI1/QUPv3_2 SE0/SE1) ---- */
@@ -3230,10 +3441,8 @@ static NTSTATUS SbSensorStreamStartInternal(_Out_ DADA_SENSOR_STREAM **out_strea
             s->IcpBusHeld = TRUE;
         }
         if (!s->RxOnly) {
-            for (ULONG i = 0; i < s->SlotCount; i++) {
-                status = SbAllocRingSlot(&s->Slots[i], s->Parsed.mode.frame_bytes);
-                if (!NT_SUCCESS(status)) goto fail;
-            }
+            status = SbAllocRingSlots(s);
+            if (!NT_SUCCESS(status)) goto fail;
         }
     }
 
@@ -3443,9 +3652,10 @@ static NTSTATUS SbSensorStreamStartInternal(_Out_ DADA_SENSOR_STREAM **out_strea
     if (NT_SUCCESS(status)) {
         status = SbApplyRegSectionLocked(lens, &s->Qup, s->Ctrl, s->ActiveSlave7, &s->Parsed, DADA_REG_SEC_MODE, &regs_written, use_burst);
     }
-    if (NT_SUCCESS(status) && lens_id == DADA_LENS_WIDE && s->Parsed.mode.width <= 4096u) {
-        status = SbRawWrite16Locked(lens, &s->Qup, s->Ctrl, s->ActiveSlave7, 0x4684u, target_dt, 1u);
-    } else if (NT_SUCCESS(status) && lens_id == DADA_LENS_FRONT) {
+    /* Note: OVX9100 0x4684 is the interleaved PD stream Data Type (stock 0x19 for modes with 0x468f=0x20);
+     * NEVER overwrite 0x4684 to target_dt (0x2B), otherwise CSID RDI0/RDI1 cannot filter out PD lines and
+     * injects 1 PD line every 4 image lines directly into the main Bayer frame. */
+    if (NT_SUCCESS(status) && lens_id == DADA_LENS_FRONT) {
         /* OV32B40 MODE tables emit VC=2/0x10 in 0x4813; align sensor MIPI VC to CSID target_vc */
         status = SbRawWrite16Locked(lens, &s->Qup, s->Ctrl, s->ActiveSlave7, 0x4813u, target_vc, 1u);
     } else if (NT_SUCCESS(status) && lens_id == DADA_LENS_TELE3X && s->Parsed.magic != 0u &&
@@ -3468,10 +3678,8 @@ static NTSTATUS SbSensorStreamStartInternal(_Out_ DADA_SENSOR_STREAM **out_strea
             s->IcpBusHeld = TRUE;
         }
         if (!s->RxOnly) {
-            for (ULONG i = 0; i < s->SlotCount; i++) {
-                status = SbAllocRingSlot(&s->Slots[i], s->Parsed.mode.frame_bytes);
-                if (!NT_SUCCESS(status)) goto fail;
-            }
+            status = SbAllocRingSlots(s);
+            if (!NT_SUCCESS(status)) goto fail;
         }
         s->Power.Camcc = SbMapMmio(DADA_CAMCC_PHYS, DADA_CAMCC_SIZE, FALSE);
         s->Phy         = SbMapMmio(lens->csiphy.mmio_phys, lens->csiphy.mmio_size, FALSE);
@@ -3511,7 +3719,10 @@ static NTSTATUS SbSensorStreamStartInternal(_Out_ DADA_SENSOR_STREAM **out_strea
     s->PhyOn = TRUE;
 
     ULONGLONG buf0_pa = s->RxOnly ? 0ULL : (ULONGLONG)s->Slots[0].Pa.QuadPart;
-    ULONGLONG buf1_pa = s->RxOnly ? 0ULL : (ULONGLONG)(s->Slots[0].Pa.QuadPart + s->Slots[0].Buf1Offset);
+    ULONGLONG buf1_pa = s->RxOnly ? 0ULL
+                        : ((s->Slots[0].Buf1Pa.QuadPart != 0)
+                               ? (ULONGLONG)(s->Slots[0].Buf1Pa.QuadPart + s->Slots[0].Buf1Offset)
+                               : (ULONGLONG)(s->Slots[0].Pa.QuadPart + s->Slots[0].Buf1Offset));
 
     SbProgramCsidAndTfe(s->Csid, s->Tfe, lens, &s->Parsed.mode, target_vc, target_dt, s->RxOnly, buf0_pa, buf1_pa);
     s->RxOn = TRUE;
@@ -3618,6 +3829,26 @@ BOOLEAN DadaSensorStreamGetModeInfo(_In_ const DADA_SENSOR_STREAM *stream,
     return TRUE;
 }
 
+ULONG DadaSensorStreamGetSlotCount(_In_ const DADA_SENSOR_STREAM *stream) {
+    return stream ? stream->SlotCount : 0u;
+}
+
+static VOID SbQueueNextSlot(_Inout_ DADA_SENSOR_STREAM *stream) {
+    if (!stream || stream->SlotCount <= 1u || stream->RegUpdPending) return;
+    const ULONG next_idx = (stream->HwSlot + 1u) % stream->SlotCount;
+    const ULONGLONG next_pa0 = (ULONGLONG)stream->Slots[next_idx].Pa.QuadPart;
+    const ULONGLONG next_pa1 = (stream->Slots[next_idx].Buf1Pa.QuadPart != 0)
+                                   ? ((ULONGLONG)stream->Slots[next_idx].Buf1Pa.QuadPart + (ULONGLONG)stream->Slots[next_idx].Buf1Offset)
+                                   : (next_pa0 + (ULONGLONG)stream->Slots[next_idx].Buf1Offset);
+    SbWr32(stream->Tfe, 0x2404u, (ULONG)(next_pa0 >> 8));
+    SbWr32(stream->Tfe, 0x2504u, (ULONG)(next_pa1 >> 8));
+    SbWr32(stream->Csid, 0x18u, 0x300u);
+    SbWr32(stream->Csid, 0x1Cu, 0x300u);
+    SbWr32(stream->Csid, 0x20u, 1u);
+    stream->QueuedSlot = next_idx;
+    stream->RegUpdPending = TRUE;
+}
+
 NTSTATUS DadaSensorStreamPollFrame(_In_ DADA_SENSOR_STREAM *stream,
                                    _In_ ULONG timeout_ms,
                                    _Out_ DADA_SENSOR_FRAME_INFO *out_frame) {
@@ -3645,36 +3876,80 @@ NTSTATUS DadaSensorStreamPollFrame(_In_ DADA_SENSOR_STREAM *stream,
             continue;
         }
 
+        /* Track SOF transitions mid-frame so WM23/WM24 REG_UPDATE is ALWAYS pre-queued
+         * BEFORE the next SOF! This guarantees TFE hardware atomically switches ring slots
+         * at every frame boundary and NEVER overwrites a slot while CPU/OFE reads it (zero tearing!). */
+        ULONGLONG sof0 = ((ULONGLONG)SbRd32(stream->Csid, 0xEA4u) << 32) | (ULONGLONG)SbRd32(stream->Csid, 0xEA0u);
+        ULONGLONG eof0 = ((ULONGLONG)SbRd32(stream->Csid, 0xEB4u) << 32) | (ULONGLONG)SbRd32(stream->Csid, 0xEB0u);
+        BOOLEAN advanced_on_sof = FALSE;
+        ULONG prev_hw_slot = stream->HwSlot;
+        if (sof0 != 0ULL && sof0 != stream->LastSof) {
+            if (stream->RegUpdPending) {
+                prev_hw_slot = stream->HwSlot;
+                stream->HwSlot = stream->QueuedSlot;
+                stream->RegUpdPending = FALSE;
+                advanced_on_sof = TRUE;
+            }
+            stream->LastSof = sof0;
+            /* Pre-queue next slot NOW (mid-frame) so the upcoming SOF switches atomically */
+            SbQueueNextSlot(stream);
+        }
+
         ULONG rdi0_irq = SbRd32(stream->Csid, 0x114u);
         ULONG rdi1_irq = SbRd32(stream->Csid, 0x124u);
         if ((rdi0_irq & rdi1_irq) & 0x08u) {
-            ULONGLONG sof0 = ((ULONGLONG)SbRd32(stream->Csid, 0xEA4u) << 32) | (ULONGLONG)SbRd32(stream->Csid, 0xEA0u);
+            sof0 = ((ULONGLONG)SbRd32(stream->Csid, 0xEA4u) << 32) | (ULONGLONG)SbRd32(stream->Csid, 0xEA0u);
             ULONGLONG sof1 = ((ULONGLONG)SbRd32(stream->Csid, 0x10A4u) << 32) | (ULONGLONG)SbRd32(stream->Csid, 0x10A0u);
-            ULONGLONG eof0 = ((ULONGLONG)SbRd32(stream->Csid, 0xEB4u) << 32) | (ULONGLONG)SbRd32(stream->Csid, 0xEB0u);
+            eof0 = ((ULONGLONG)SbRd32(stream->Csid, 0xEB4u) << 32) | (ULONGLONG)SbRd32(stream->Csid, 0xEB0u);
             ULONGLONG eof1 = ((ULONGLONG)SbRd32(stream->Csid, 0x10B4u) << 32) | (ULONGLONG)SbRd32(stream->Csid, 0x10B0u);
+            if (sof0 != 0ULL && sof0 != stream->LastSof) {
+                if (stream->RegUpdPending) {
+                    prev_hw_slot = stream->HwSlot;
+                    stream->HwSlot = stream->QueuedSlot;
+                    stream->RegUpdPending = FALSE;
+                    advanced_on_sof = TRUE;
+                }
+                stream->LastSof = sof0;
+                SbQueueNextSlot(stream);
+            }
             ULONGLONG sof_diff = (sof0 >= sof1) ? (sof0 - sof1) : (sof1 - sof0);
             ULONGLONG eof_diff = (eof0 >= eof1) ? (eof0 - eof1) : (eof1 - eof0);
             /* Accept exact or <=64-tick paired SOF/EOF match, or timestamp-unclocked CSID1 (sof==eof==0) when both RDI0/RDI1 EOF fired */
             BOOLEAN paired_match = ((sof0 != 0ULL && eof0 > sof0 && sof_diff <= 64ULL && eof_diff <= 64ULL) ||
                                     (sof0 == 0ULL && sof1 == 0ULL && eof0 == 0ULL && eof1 == 0ULL));
 
-            /* Clear RDI0/RDI1 EOF & rotate WM23/WM24 to next ring slot */
+            /* Clear RDI0/RDI1 EOF */
             SbWr32(stream->Csid, 0x118u, 0x08u);
             SbWr32(stream->Csid, 0x128u, 0x08u);
             SbWr32(stream->Csid, 0x14u, 1u);
 
-            ULONG completed_idx = stream->ActiveSlot;
-            ULONG next_idx = (completed_idx + 1u) % stream->SlotCount;
-            if (stream->SlotCount > 1u) {
-                ULONGLONG next_pa0 = (ULONGLONG)stream->Slots[next_idx].Pa.QuadPart;
-                ULONGLONG next_pa1 = next_pa0 + (ULONGLONG)stream->Slots[next_idx].Buf1Offset;
-                SbWr32(stream->Tfe, 0x2404u, (ULONG)(next_pa0 >> 8));
-                SbWr32(stream->Tfe, 0x2504u, (ULONG)(next_pa1 >> 8));
-                SbWr32(stream->Csid, 0x18u, 0x300u);
-                SbWr32(stream->Csid, 0x1Cu, 0x300u);
-                SbWr32(stream->Csid, 0x20u, 1u);
-                stream->ActiveSlot = next_idx;
+            ULONG completed_idx = stream->HwSlot;
+            if (sof0 == 0ULL && eof0 == 0ULL) {
+                /* Timestamp-unclocked CSID fallback */
+                completed_idx = stream->ActiveSlot;
+                ULONG next_idx = (completed_idx + 1u) % stream->SlotCount;
+                if (stream->SlotCount > 1u) {
+                    stream->HwSlot = completed_idx;
+                    stream->RegUpdPending = FALSE;
+                    SbQueueNextSlot(stream);
+                    stream->ActiveSlot = next_idx;
+                }
+            } else if (eof0 >= sof0) {
+                /* Clean VBLANK: completed frame is in HwSlot; ensure next slot is queued before upcoming SOF */
+                completed_idx = stream->HwSlot;
+                SbQueueNextSlot(stream);
+            } else if (advanced_on_sof) {
+                /* Next SOF already fired and hardware atomically switched away from prev_hw_slot -> prev_hw_slot is 100% frozen! */
+                completed_idx = prev_hw_slot;
+                SbQueueNextSlot(stream);
+            } else if (stream->SlotCount > 1u) {
+                /* Next SOF fired WITHOUT a queued slot switch -> TFE is actively overwriting HwSlot right now.
+                 * Arm next slot and skip this torn frame so OFE never reads a half-overwritten buffer! */
+                SbQueueNextSlot(stream);
+                SbWaitPollIntervalUs(stream, 250u);
+                continue;
             }
+            stream->ActiveSlot = stream->HwSlot;
 
             DADA_SENSOR_RING_SLOT *done_slot = &stream->Slots[completed_idx];
             ULONG even_cnt = 0u, odd_cnt = 0u;
@@ -3701,7 +3976,7 @@ NTSTATUS DadaSensorStreamPollFrame(_In_ DADA_SENSOR_STREAM *stream,
             out_frame->EofTimestamp    = eof0;
             return STATUS_SUCCESS;
         }
-        SbWaitPollInterval(stream, 1u);
+        SbWaitPollIntervalUs(stream, 250u);
     }
     return STATUS_IO_TIMEOUT;
 }
@@ -3788,7 +4063,7 @@ static VOID SbStreamQuiesceHardware(_Inout_ DADA_SENSOR_STREAM *stream) {
     SbUnmapMmio(&stream->Tlmm, DADA_TLMM_SIZE);
 
     for (ULONG i = 0; i < DADA_SENSOR_RING_MAX_SLOTS; i++) {
-        SbAllocRingSlotFree(&stream->Slots[i]);
+        SbReleaseRingSlotCached(i, &stream->Slots[i]);
     }
 }
 
@@ -4060,8 +4335,10 @@ NTSTATUS DadaSensorBusApplyExposureGain(_In_opt_ DADA_SENSOR_STREAM *stream, _In
 
     if (reg_vw == DADA_REG_VAL_WIDTH_16) {
         /* Samsung S5KJN5 (Tele) & S5KJN1 (Ultra): explicitly select bank 0xFCFC = 0x4000
-         * and wrap exposure + gain in stock group parameter hold (0x0104) so runtime AE
-         * updates always land on the direct control page and latch atomically. */
+         * and wrap exposure + gain in stock group parameter hold (0x0104).
+         * S5KJN5 mode blobs initialize BOTH 0x0202 (primary CIT) and 0x0226 (CIT2) to 0x0014
+         * (20 lines = pitch black), so update both primary (0x0202/0x0204) and secondary
+         * (0x0226/0x0206) registers atomically on S5KJN5! */
         const BOOLEAN is_jn5 = (lens_id == DADA_LENS_TELE3X);
         BOOLEAN hold_entered = FALSE;
 
@@ -4072,9 +4349,24 @@ NTSTATUS DadaSensorBusApplyExposureGain(_In_opt_ DADA_SENSOR_STREAM *stream, _In
                                     0x0104u, is_jn5 ? 0x0101u : 0x0001u, is_jn5 ? 2u : 1u);
             if (NT_SUCCESS(st)) hold_entered = TRUE;
         }
+        if (NT_SUCCESS(st) && is_jn5 && stream->Parsed.mode.height == 2560u) {
+            /* S5KJN5 4096x2560 (s5kjn5_tele3x.bin) has stock FLL=0x0A62 (2658); extend 0x0340
+             * atomically whenever CIT > 2624 so low-light exposure up to 3008 lines never clamps. */
+            const USHORT fll_val = (exp_val > 2624u) ? (USHORT)(exp_val + 32u) : 0x0A62u;
+            st = SbRawWrite16Locked(lens, &stream->Qup, stream->Ctrl, stream->ActiveSlave7,
+                                    0x0340u, fll_val, 2u);
+        }
+        if (NT_SUCCESS(st) && is_jn5 && exp_reg != 0x0202u) {
+            st = SbRawWrite16Locked(lens, &stream->Qup, stream->Ctrl, stream->ActiveSlave7,
+                                    0x0202u, exp_val, 2u);
+        }
         if (NT_SUCCESS(st)) {
             st = SbRawWrite16Locked(lens, &stream->Qup, stream->Ctrl, stream->ActiveSlave7,
                                     exp_reg, exp_val, 2u);
+        }
+        if (NT_SUCCESS(st) && is_jn5 && gain_reg != 0x0204u) {
+            st = SbRawWrite16Locked(lens, &stream->Qup, stream->Ctrl, stream->ActiveSlave7,
+                                    0x0204u, gain_val, 2u);
         }
         if (NT_SUCCESS(st)) {
             st = SbRawWrite16Locked(lens, &stream->Qup, stream->Ctrl, stream->ActiveSlave7,
@@ -4086,9 +4378,12 @@ NTSTATUS DadaSensorBusApplyExposureGain(_In_opt_ DADA_SENSOR_STREAM *stream, _In
             if (NT_SUCCESS(st)) st = hst;
         }
     } else {
-        /* OmniVision OVX9100 (Wide, group 0) & OV32B40 (Front, group 3): wrap exposure
-         * (including upper byte 0x3500 = 0x00) and gain in stock 0x3208 group hold + launch. */
+        /* OmniVision OVX9100 (Wide, group 0) & OV32B40 (Front, stock group 3):
+         * wrap exposure (including upper byte 0x3500 = 0x00) and gain in stock 0x3208 group hold + launch.
+         * Stock com.qti.sensor.dada_ofilm_ovx9100_wide_i.so masks both 0x3502 and 0x3509 to even (& 0xFE). */
         const UCHAR grp = (lens_id == DADA_LENS_FRONT) ? 3u : 0u;
+        const USHORT exp_eff = (lens_id == DADA_LENS_WIDE && exp_val > 4u) ? (USHORT)(exp_val & 0xFFFEu) : exp_val;
+        const USHORT gain_lo = (lens_id == DADA_LENS_WIDE) ? (USHORT)(gain_val & 0xFEu) : (USHORT)(gain_val & 0xFFu);
         BOOLEAN hold_entered = FALSE;
 
         st = SbRawWrite16Locked(lens, &stream->Qup, stream->Ctrl, stream->ActiveSlave7,
@@ -4100,11 +4395,11 @@ NTSTATUS DadaSensorBusApplyExposureGain(_In_opt_ DADA_SENSOR_STREAM *stream, _In
         }
         if (NT_SUCCESS(st)) {
             st = SbRawWrite16Locked(lens, &stream->Qup, stream->Ctrl, stream->ActiveSlave7,
-                                    exp_reg, (USHORT)((exp_val >> 8) & 0xFFu), 1u);
+                                    exp_reg, (USHORT)((exp_eff >> 8) & 0xFFu), 1u);
         }
         if (NT_SUCCESS(st)) {
             st = SbRawWrite16Locked(lens, &stream->Qup, stream->Ctrl, stream->ActiveSlave7,
-                                    (USHORT)(exp_reg + 1u), (USHORT)(exp_val & 0xFFu), 1u);
+                                    (USHORT)(exp_reg + 1u), (USHORT)(exp_eff & 0xFFu), 1u);
         }
         if (NT_SUCCESS(st)) {
             st = SbRawWrite16Locked(lens, &stream->Qup, stream->Ctrl, stream->ActiveSlave7,
@@ -4112,7 +4407,7 @@ NTSTATUS DadaSensorBusApplyExposureGain(_In_opt_ DADA_SENSOR_STREAM *stream, _In
         }
         if (NT_SUCCESS(st)) {
             st = SbRawWrite16Locked(lens, &stream->Qup, stream->Ctrl, stream->ActiveSlave7,
-                                    (USHORT)(gain_reg + 1u), (USHORT)(gain_val & 0xFFu), 1u);
+                                    (USHORT)(gain_reg + 1u), gain_lo, 1u);
         }
         if (hold_entered) {
             NTSTATUS end_st = SbRawWrite16Locked(lens, &stream->Qup, stream->Ctrl, stream->ActiveSlave7,

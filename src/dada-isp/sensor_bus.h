@@ -20,6 +20,9 @@ typedef struct _DADA_SENSOR_RING_SLOT {
     PHYSICAL_ADDRESS Pa;
     ULONG            AllocBytes;
     ULONG            Buf1Offset;
+    PUCHAR           Buf1Va;
+    PHYSICAL_ADDRESS Buf1Pa;
+    ULONG            Buf1AllocBytes;
 } DADA_SENSOR_RING_SLOT;
 
 typedef struct _DADA_SENSOR_FRAME_INFO {
@@ -52,6 +55,7 @@ typedef struct _DADA_SENSOR_STREAM DADA_SENSOR_STREAM;
 /* Lifecycle & per-bus SensorBusLock initialization */
 NTSTATUS DadaSensorBusInit(_In_opt_ WDFDEVICE device);
 VOID     DadaSensorBusPowerDown(VOID);
+VOID     DadaSensorBusFreeDmaCache(VOID);
 VOID     DadaSensorBusCleanup(VOID);
 
 /* Multi-lens probe, EEPROM read, and single-frame paired-RDI capture */
@@ -74,6 +78,7 @@ NTSTATUS DadaSensorStreamStartMode(_Out_ DADA_SENSOR_STREAM **out_stream,
                                    _In_opt_ const DADA_SENSOR_STREAM_CFG *cfg);
 BOOLEAN  DadaSensorStreamGetModeInfo(_In_ const DADA_SENSOR_STREAM *stream,
                                      _Out_ DADA_SENSOR_MODE_INFO *out_mode);
+ULONG    DadaSensorStreamGetSlotCount(_In_ const DADA_SENSOR_STREAM *stream);
 NTSTATUS DadaSensorStreamPollFrame(_In_ DADA_SENSOR_STREAM *stream,
                                    _In_ ULONG timeout_ms,
                                    _Out_ DADA_SENSOR_FRAME_INFO *out_frame);

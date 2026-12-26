@@ -530,8 +530,17 @@ void mainCRTStartup(void) {
         if (WstrHasToken(cmd, "rawpa")) req.Flags |= DADA_ISP_OFE_FLAG_DIAG_RAWPA;
         if (WstrHasToken(cmd, "noiq")) req.Flags |= DADA_ISP_OFE_FLAG_DIAG_NOIQ;
         if (WstrHasToken(cmd, "hostcdm")) req.Flags |= DADA_ISP_OFE_FLAG_HOST_CDM;
+        if (WstrHasToken(cmd, "synthetic")) req.Flags |= DADA_ISP_OFE_FLAG_SYNTHETIC;
         if (WstrHasToken(cmd, "nodemosaic")) req.Flags |= DADA_ISP_OFE_FLAG_DIAG_NO_DEMOSAIC;
         if (WstrHasToken(cmd, "noconv21")) req.Flags |= DADA_ISP_OFE_FLAG_DIAG_NO_CONV21;
+        if (WstrHasToken(cmd, "muxrgb")) req.Flags |= DADA_ISP_OFE_FLAG_DIAG_MUX_RGB;
+        if (WstrHasToken(cmd, "clamp14")) req.Flags |= DADA_ISP_OFE_FLAG_DIAG_CLAMP14;
+        if (WstrHasToken(cmd, "muxanr")) req.Flags |= DADA_ISP_OFE_FLAG_DIAG_MUX_ANR;
+        if (WstrHasToken(cmd, "topgbr")) req.Flags |= DADA_ISP_OFE_FLAG_DIAG_TOP_GBR;
+        if (WstrHasToken(cmd, "demux")) req.Flags |= DADA_ISP_OFE_FLAG_DIAG_DEMUX;
+        if (WstrHasToken(cmd, "topyuv")) req.Flags |= DADA_ISP_OFE_FLAG_DIAG_TOP_YUV;
+        if (WstrHasToken(cmd, "noxform")) req.Flags |= DADA_ISP_OFE_FLAG_DIAG_NO_XFORM;
+        if (WstrHasToken(cmd, "cosited")) req.Flags |= DADA_ISP_OFE_FLAG_DIAG_COSITED;
         req.Flags |= (ParseLensId(cmd) & 0xFu) << 24;
         {
             uint32_t v = 0u;
@@ -586,6 +595,7 @@ void mainCRTStartup(void) {
             is_chain ? is_chain : DADA_ISP_IPE_FLAG_SYNTHETIC, 0u
         };
         if (WstrHasToken(cmd, "video")) req.OutPort = 1u;
+        if (WstrHasToken(cmd, "synthetic")) req.Flags |= DADA_ISP_IPE_FLAG_SYNTHETIC;
         if (WstrHasToken(cmd, "pa8")) req.Flags |= DADA_ISP_IPE_FLAG_PA8_CROSS;
         if (WstrHasToken(cmd, "cfgonly")) req.Flags |= DADA_ISP_IPE_FLAG_CFG_ONLY;
         if (WstrContains(cmd, " opmode=rt")) req.Flags |= DADA_ISP_IPE_FLAG_OPMODE_RT;

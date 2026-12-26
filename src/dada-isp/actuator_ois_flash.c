@@ -30,6 +30,7 @@
 #include "actuator_ois_flash.h"
 #include "isp.h"
 #include "../platform/lock.h"
+#include <ntstrsafe.h>
 
 NTSTATUS DadaIspTopPowerAcquire(VOID);
 VOID     DadaIspTopPowerRelease(VOID);
@@ -62,15 +63,18 @@ BOOLEAN  DadaSensorBusIsLensActive(_In_ ULONG lens_id);
 /* ---- VCM I2C definitions ---- */
 #define VCM_SLAVE7_ADDR               0x0Cu
 
-/* AK7316 (12-bit DAC shifted << 4 into 0x00/0x01, reg 0x02 control) */
+/* AK7316 (12-bit DAC shifted << 4 into 0x00/0x01, reg 0x02 control, reg 0x84/0x85 Hall ADC) */
 #define AK7316_REG_POS_MSB            0x00u
 #define AK7316_REG_POS_LSB            0x01u
 #define AK7316_REG_CONT               0x02u
+#define AK7316_REG_WHOAMI             0x03u
+#define AK7316_REG_HALL_MSB           0x84u /* Verified in stock wide_i.bin rid=0x156d6 (2-byte Hall readout) */
 #define AK7316_MODE_ACTIVE            0x00u
+#define AK7316_MODE_SLEEP             0x20u /* Hall ADC + I2C DAC awake, coil H-bridge OFF (0 mA, silent) */
 #define AK7316_MODE_STANDBY           0x40u
 #define AK7316_DAC_MAX                4095u
 
-/* GT9764V (10-bit DAC in 0x03/0x04, reg 0x02 control, reg 0x06 AAC mode) */
+/* GT9764V (10-bit bi-directional VCM: POR mid-spring rest = 512, reg 0x02 control, reg 0x06 AAC3) */
 #define GT9764V_REG_IC_INFO           0x00u
 #define GT9764V_REG_CONT              0x02u
 #define GT9764V_REG_MSB               0x03u
@@ -79,6 +83,8 @@ BOOLEAN  DadaSensorBusIsLensActive(_In_ ULONG lens_id);
 #define GT9764V_MODE_ACTIVE           0x00u
 #define GT9764V_MODE_POWERDOWN        0x01u
 #define GT9764V_MODE_RING_CTRL        0x02u
+#define GT9764V_AAC_MODE_AAC3         0x40u
+#define GT9764V_REST_DAC              512u
 #define GT9764V_DAC_MAX               1023u
 
 /* ---- BU24619 OIS definitions (Tele 3x, CCI1 M0, stock 8-bit 0x78 -> 7-bit 0x3C) ---- */
@@ -155,6 +161,66 @@ static DADA_OIS_STATUS    gOisStatus[DADA_LENS_COUNT];
 static DADA_FLASH_RUNTIME gFlash = { 0 };
 static BOOLEAN            gTeleOisStandaloneOwned = FALSE;
 static volatile LONG      gTeleOisPowerCycled = 0;
+static ULONG              gAk7316RestDac = 2016u;
+static PEX_TIMER          gVcmHrTimer = NULL;
+static KEVENT             gVcmHrEvent;
+static BOOLEAN            gVcmHrEventInit = FALSE;
+
+static VOID VcmHrTimerCallback(_In_ PEX_TIMER Timer, _In_opt_ PVOID Context) {
+    UNREFERENCED_PARAMETER(Timer);
+    if (Context) {
+        KeSetEvent((PKEVENT)Context, IO_NO_INCREMENT, FALSE);
+    }
+}
+
+static VOID VcmHighResSleepUs(ULONG us) {
+    if (us <= 50u) {
+        KeStallExecutionProcessor(us);
+        return;
+    }
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        if (!gVcmHrEventInit) {
+            KeInitializeEvent(&gVcmHrEvent, SynchronizationEvent, FALSE);
+            gVcmHrEventInit = TRUE;
+        }
+        if (!gVcmHrTimer) {
+            gVcmHrTimer = ExAllocateTimer(VcmHrTimerCallback, &gVcmHrEvent, EX_TIMER_HIGH_RESOLUTION);
+        }
+        if (gVcmHrTimer) {
+            EXT_SET_PARAMETERS params;
+            ExInitializeSetTimerParameters(&params);
+            params.NoWakeTolerance = 0;
+            KeClearEvent(&gVcmHrEvent);
+            (VOID)ExSetTimer(gVcmHrTimer, -((LONGLONG)us * 10LL), 0LL, &params);
+            KeWaitForSingleObject(&gVcmHrEvent, Executive, KernelMode, FALSE, NULL);
+            return;
+        }
+    }
+    LARGE_INTEGER d;
+    d.QuadPart = -(LONGLONG)us * 10LL;
+    KeDelayExecutionThread(KernelMode, FALSE, &d);
+}
+
+static VOID WriteVcmDiagFile(_In_z_ const CHAR *text) {
+    if (!text || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    SIZE_T len = 0;
+    if (!NT_SUCCESS(RtlStringCbLengthA(text, 512u, &len)) || len == 0) return;
+
+    UNICODE_STRING upath;
+    RtlInitUnicodeString(&upath, L"\\??\\C:\\ProgramData\\Dada\\Isp\\vcm_diag.txt");
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &upath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    HANDLE fh = NULL;
+    IO_STATUS_BLOCK iosb;
+    RtlZeroMemory(&iosb, sizeof(iosb));
+    NTSTATUS st = ZwCreateFile(&fh, FILE_GENERIC_WRITE, &oa, &iosb, NULL, FILE_ATTRIBUTE_NORMAL,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OVERWRITE_IF,
+                               FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0u);
+    if (NT_SUCCESS(st) && fh != NULL) {
+        (VOID)ZwWriteFile(fh, NULL, NULL, NULL, &iosb, (PVOID)text, (ULONG)len, NULL, NULL);
+        ZwClose(fh);
+    }
+}
 
 VOID DadaOisNotifyTelePowerCycle(VOID) {
     InterlockedExchange(&gTeleOisPowerCycled, 1);
@@ -942,6 +1008,185 @@ static NTSTATUS VcmWriteDacLocked(PUCHAR cci, ULONG model, ULONG master, ULONG d
     return STATUS_NOT_SUPPORTED;
 }
 
+static NTSTATUS Ak7316ReadRaw2Locked(PUCHAR cci, ULONG master, UCHAR reg_msb, USHORT *out_raw, ULONG *out_irq) {
+    UCHAR bytes[2] = { 0u, 0u };
+    NTSTATUS st = CciReadReg(cci, master, VCM_SLAVE7_ADDR, reg_msb, 1u, bytes, 2u, out_irq);
+    if (NT_SUCCESS(st) && out_raw) {
+        *out_raw = (USHORT)(((USHORT)bytes[0] << 8) | (USHORT)bytes[1]);
+    }
+    return st;
+}
+
+static NTSTATUS Ak7316SilentWakeLocked(PUCHAR cci, ULONG master, DADA_VCM_STATUS *v) {
+    /*
+     * Deterministic Zero-Click AK7316 Pre-Energize Hall Lock (r74):
+     * - After 0x02=0x00 (Active), AK7316's Hall ADC settles by t=3.0ms while its H-bridge coil
+     *   driver stays off until t~5-6ms.
+     * - CRITICAL: Never use an OS scheduler sleep (VcmHighResSleepUs) during the 0..5ms window,
+     *   because even 2.5ms of preemption jitter lets the H-bridge turn on BEFORE 0x00/0x01 is
+     *   locked to the Hall position (causing a loud ballistic slam!).
+     * - Instead, pre-fill 0x00/0x01 with gAk7316RestDac, hardware-stall with KeQueryPerformanceCounter
+     *   + KeStallExecutionProcessor for an exact 3.00ms, read 0x84/0x85, and latch 0x00/0x01 to
+     *   clamp(hdac, 32, 4064) by t~3.2ms (guaranteed >=2ms BEFORE H-bridge energize!).
+     */
+    UCHAR mode_active = AK7316_MODE_ACTIVE;
+    UCHAR reg02_por = 0xFFu, chip_id = 0u;
+    USHORT h3ms = 0x00FFu, h8ms = 0x00FFu, dac8ms = 0x00FFu;
+    ULONG locked_dac = (gAk7316RestDac <= AK7316_DAC_MAX) ? gAk7316RestDac : 2016u;
+    ULONG dt_lock_us = 0u;
+
+    (VOID)CciReadReg(cci, master, VCM_SLAVE7_ADDR, AK7316_REG_CONT, 1u, &reg02_por, 1u, &v->CciIrq);
+    (VOID)CciReadReg(cci, master, VCM_SLAVE7_ADDR, AK7316_REG_WHOAMI, 1u, &chip_id, 1u, &v->CciIrq);
+
+    LARGE_INTEGER freq = { 0 };
+    LARGE_INTEGER t0 = KeQueryPerformanceCounter(&freq);
+    NTSTATUS active_st = CciWriteReg(cci, master, VCM_SLAVE7_ADDR, AK7316_REG_CONT, 1u, &mode_active, 1u, &v->CciIrq);
+    NTSTATUS dac_st = STATUS_UNSUCCESSFUL;
+    if (NT_SUCCESS(active_st)) {
+        /* Immediately clear POR 0x00FF (DAC 15) to last known gravity rest DAC */
+        dac_st = VcmWriteDacLocked(cci, DADA_VCM_AK7316, master, locked_dac, &v->CciIrq);
+        if (!NT_SUCCESS(dac_st)) {
+            KeStallExecutionProcessor(50u);
+            dac_st = VcmWriteDacLocked(cci, DADA_VCM_AK7316, master, locked_dac, &v->CciIrq);
+        }
+
+        /* Exact 3.00ms hardware stall in WDK-compliant 50us slices (zero scheduler jitter, < 5ms H-bridge turn-on) */
+        for (ULONG i = 0u; i < 120u; i++) {
+            LARGE_INTEGER now = KeQueryPerformanceCounter(NULL);
+            ULONGLONG elapsed_us = (freq.QuadPart > 0)
+                                       ? (ULONGLONG)(((now.QuadPart - t0.QuadPart) * 1000000LL) / freq.QuadPart)
+                                       : ((ULONGLONG)i * 50ULL);
+            if (elapsed_us >= 3000ULL) break;
+            KeStallExecutionProcessor(50u);
+        }
+
+        NTSTATUS hall_st = Ak7316ReadRaw2Locked(cci, master, AK7316_REG_HALL_MSB, &h3ms, &v->CciIrq);
+        if (NT_SUCCESS(hall_st) && h3ms != 0x00FFu) {
+            ULONG hdac = (ULONG)(h3ms >> 4);
+            if (hdac < 32u) hdac = 32u;
+            if (hdac > 4064u) hdac = 4064u;
+            locked_dac = hdac;
+            dac_st = VcmWriteDacLocked(cci, DADA_VCM_AK7316, master, locked_dac, &v->CciIrq);
+        }
+        {
+            LARGE_INTEGER tlock = KeQueryPerformanceCounter(NULL);
+            if (freq.QuadPart > 0) {
+                dt_lock_us = (ULONG)(((tlock.QuadPart - t0.QuadPart) * 1000000LL) / freq.QuadPart);
+            }
+        }
+
+        /* Wait 5 ms for H-bridge soft-start to settle gently at locked_dac before ramping */
+        VcmHighResSleepUs(5000u);
+        (VOID)Ak7316ReadRaw2Locked(cci, master, AK7316_REG_HALL_MSB, &h8ms, &v->CciIrq);
+        (VOID)Ak7316ReadRaw2Locked(cci, master, AK7316_REG_POS_MSB, &dac8ms, &v->CciIrq);
+
+        v->CurrentDac = locked_dac;
+        gAk7316RestDac = locked_dac;
+    }
+
+    CHAR diag[256];
+    if (NT_SUCCESS(RtlStringCbPrintfA(
+            diag, sizeof(diag),
+            "r74 r02=0x%02X id=0x%02X dt=%uus h3ms=0x%04X(%u) lock=%u h8ms=0x%04X(%u) dac8ms=0x%04X(%u)\r\n",
+            (ULONG)reg02_por, (ULONG)chip_id, dt_lock_us, (ULONG)h3ms, (ULONG)(h3ms >> 4),
+            locked_dac, (ULONG)h8ms, (ULONG)(h8ms >> 4), (ULONG)dac8ms, (ULONG)(dac8ms >> 4)))) {
+        WriteVcmDiagFile(diag);
+    }
+
+    return NT_SUCCESS(active_st) ? dac_st : active_st;
+}
+
+static NTSTATUS Ak7316RampDacLocked(PUCHAR cci, ULONG master, DADA_VCM_STATUS *v, ULONG target_dac, BOOLEAN ultra_gentle) {
+    UNREFERENCED_PARAMETER(ultra_gentle);
+    const ULONG clamped = (target_dac > AK7316_DAC_MAX) ? AK7316_DAC_MAX : target_dac;
+    ULONG cur = (v->CurrentDac <= AK7316_DAC_MAX) ? v->CurrentDac : gAk7316RestDac;
+    if (cur == clamped) {
+        return VcmWriteDacLocked(cci, DADA_VCM_AK7316, master, clamped, &v->CciIrq);
+    }
+    /* Always micro-step smoothly at 20 DAC / 1.0 ms (20,000 DAC/s) so the heavy OVX9100 lens
+     * never excites mechanical resonance or clicks on large or small AF/park moves. */
+    const ULONG step_dac = 20u;
+    const ULONG step_us  = 1000u;
+
+    NTSTATUS st = STATUS_SUCCESS;
+    for (ULONG s = 0u; s < 256u && cur != clamped && NT_SUCCESS(st); s++) {
+        if (clamped > cur) {
+            cur = (clamped - cur > step_dac) ? (cur + step_dac) : clamped;
+        } else {
+            cur = (cur - clamped > step_dac) ? (cur - step_dac) : clamped;
+        }
+        st = VcmWriteDacLocked(cci, DADA_VCM_AK7316, master, cur, &v->CciIrq);
+        if (NT_SUCCESS(st)) {
+            v->CurrentDac = cur;
+            if (cur != clamped) {
+                VcmHighResSleepUs(step_us);
+            }
+        }
+    }
+    return st;
+}
+
+static NTSTATUS Gt9764vInitLocked(PUCHAR cci, ULONG master, DADA_VCM_STATUS *v, BOOLEAN probe_info) {
+    /* Silent bi-directional GT9764V init:
+     *   0x02 = 0x00 (exit power-down at POR neutral 512, 5 ms)
+     *   0x02 = 0x02 (enable AAC ringing control, 1 ms)
+     *   0x06 = 0x40 (AAC3 mode, 2 ms)
+     * Do NOT write proprietary 0x0B/0x07 overrides or slam straight to DAC 64/0! */
+    NTSTATUS st = STATUS_SUCCESS;
+    if (probe_info) {
+        UCHAR info_byte = 0u;
+        st = CciReadReg(cci, master, VCM_SLAVE7_ADDR, GT9764V_REG_IC_INFO, 1u, &info_byte, 1u, &v->CciIrq);
+    }
+    if (NT_SUCCESS(st)) {
+        UCHAR mode_active = GT9764V_MODE_ACTIVE;
+        st = CciWriteReg(cci, master, VCM_SLAVE7_ADDR, GT9764V_REG_CONT, 1u, &mode_active, 1u, &v->CciIrq);
+    }
+    if (NT_SUCCESS(st)) {
+        VcmHighResSleepUs(5000u);
+        UCHAR ctrl_ring = GT9764V_MODE_RING_CTRL;
+        st = CciWriteReg(cci, master, VCM_SLAVE7_ADDR, GT9764V_REG_CONT, 1u, &ctrl_ring, 1u, &v->CciIrq);
+    }
+    if (NT_SUCCESS(st)) {
+        VcmHighResSleepUs(1000u);
+        UCHAR aac_cfg = GT9764V_AAC_MODE_AAC3;
+        st = CciWriteReg(cci, master, VCM_SLAVE7_ADDR, GT9764V_REG_AAC_MODE, 1u, &aac_cfg, 1u, &v->CciIrq);
+    }
+    if (NT_SUCCESS(st)) {
+        VcmHighResSleepUs(2000u);
+        v->CurrentDac = GT9764V_REST_DAC;
+    }
+    return st;
+}
+
+static NTSTATUS Gt9764vRampDacLocked(PUCHAR cci, ULONG master, DADA_VCM_STATUS *v, ULONG target_dac) {
+    /* Soft-ramp GT9764V in 24-DAC / 1.0ms micro-steps so the floating Tele 3x lens never slams
+     * audibly on init, coarse AF steps, CAF re-trigger jumps, or close-time park! */
+    const ULONG clamped = (target_dac > GT9764V_DAC_MAX) ? GT9764V_DAC_MAX : target_dac;
+    ULONG cur = (v->CurrentDac <= GT9764V_DAC_MAX) ? v->CurrentDac : GT9764V_REST_DAC;
+    if (cur == clamped) {
+        return VcmWriteDacLocked(cci, DADA_VCM_GT9764V, master, clamped, &v->CciIrq);
+    }
+    const ULONG step_dac = 24u;
+    const ULONG step_us  = 1000u;
+
+    NTSTATUS st = STATUS_SUCCESS;
+    for (ULONG s = 0u; s < 64u && cur != clamped && NT_SUCCESS(st); s++) {
+        if (clamped > cur) {
+            cur = (clamped - cur > step_dac) ? (cur + step_dac) : clamped;
+        } else {
+            cur = (cur - clamped > step_dac) ? (cur - step_dac) : clamped;
+        }
+        st = VcmWriteDacLocked(cci, DADA_VCM_GT9764V, master, cur, &v->CciIrq);
+        if (NT_SUCCESS(st)) {
+            v->CurrentDac = cur;
+            if (cur != clamped) {
+                VcmHighResSleepUs(step_us);
+            }
+        }
+    }
+    return st;
+}
+
 NTSTATUS DadaVcmProbeAndInit(_In_ ULONG lens_id, _Out_opt_ DADA_VCM_STATUS *out_status) {
     if (lens_id >= DADA_LENS_COUNT) {
         if (out_status) RtlZeroMemory(out_status, sizeof(*out_status));
@@ -994,35 +1239,9 @@ NTSTATUS DadaVcmProbeAndInit(_In_ ULONG lens_id, _Out_opt_ DADA_VCM_STATUS *out_
     NTSTATUS st = CciEnsureMasterReady(cci, master, &v->CciVersion);
     if (NT_SUCCESS(st)) {
         if (model == DADA_VCM_AK7316) {
-            UCHAR mode_active = AK7316_MODE_ACTIVE;
-            st = CciWriteReg(cci, master, VCM_SLAVE7_ADDR, AK7316_REG_CONT, 1u, &mode_active, 1u, &v->CciIrq);
-            if (NT_SUCCESS(st)) {
-                SleepUs(10000u);
-                v->CurrentDac = 512u;
-                st = VcmWriteDacLocked(cci, model, master, v->CurrentDac, &v->CciIrq);
-            }
+            st = Ak7316SilentWakeLocked(cci, master, v);
         } else {
-            /* GT9764V: probe IC info (0x00), exit power-down (1ms), enable AAC ring damping, park near infinity */
-            UCHAR info_byte = 0u;
-            st = CciReadReg(cci, master, VCM_SLAVE7_ADDR, GT9764V_REG_IC_INFO, 1u, &info_byte, 1u, &v->CciIrq);
-            if (NT_SUCCESS(st)) {
-                UCHAR mode_active = GT9764V_MODE_ACTIVE;
-                st = CciWriteReg(cci, master, VCM_SLAVE7_ADDR, GT9764V_REG_CONT, 1u, &mode_active, 1u, &v->CciIrq);
-            }
-            if (NT_SUCCESS(st)) {
-                SleepUs(1000u);
-                UCHAR ctrl_ring = GT9764V_MODE_RING_CTRL;
-                st = CciWriteReg(cci, master, VCM_SLAVE7_ADDR, GT9764V_REG_CONT, 1u, &ctrl_ring, 1u, &v->CciIrq);
-            }
-            if (NT_SUCCESS(st)) {
-                UCHAR aac_cfg = 0x40u;
-                st = CciWriteReg(cci, master, VCM_SLAVE7_ADDR, GT9764V_REG_AAC_MODE, 1u, &aac_cfg, 1u, &v->CciIrq);
-            }
-            if (NT_SUCCESS(st)) {
-                SleepUs(2000u);
-                v->CurrentDac = 128u;
-                st = VcmWriteDacLocked(cci, model, master, v->CurrentDac, &v->CciIrq);
-            }
+            st = Gt9764vInitLocked(cci, master, v, TRUE);
         }
     }
 
@@ -1062,13 +1281,20 @@ NTSTATUS DadaVcmSetPosition(_In_ ULONG lens_id, _In_ ULONG dac_pos, _Out_opt_ DA
     v->MinDac = 0u;
     v->MaxDac = max_dac;
 
+    /* Fast-path during active sensor streaming: sensor_bus already holds TopPower, VCM rails,
+     * TLMM CCI pins, and active CCI master state. Avoid per-frame RPMh AMC reads and NEVER
+     * reset the live CCI master mid-stream (cuts VCM move overhead from ~25ms to <0.2ms). */
+    const BOOLEAN fast_streaming = (DadaSensorBusIsLensActive(lens_id) && v->Initialized != 0u) ? TRUE : FALSE;
     VCM_STANDALONE_POWER pwr;
-    NTSTATUS pwr_st = VcmEnsureCciReady(lens_id, cci_idx, &pwr);
-    if (!NT_SUCCESS(pwr_st)) {
-        v->NtStatus = pwr_st;
-        if (out_status) *out_status = *v;
-        ReleaseBusLock(cci_idx);
-        return v->NtStatus;
+    RtlZeroMemory(&pwr, sizeof(pwr));
+    if (!fast_streaming) {
+        NTSTATUS pwr_st = VcmEnsureCciReady(lens_id, cci_idx, &pwr);
+        if (!NT_SUCCESS(pwr_st)) {
+            v->NtStatus = pwr_st;
+            if (out_status) *out_status = *v;
+            ReleaseBusLock(cci_idx);
+            return v->NtStatus;
+        }
     }
 
     PUCHAR cci = MapMmio(cci_pa, DADA_CCI0_SIZE, FALSE);
@@ -1080,39 +1306,42 @@ NTSTATUS DadaVcmSetPosition(_In_ ULONG lens_id, _In_ ULONG dac_pos, _Out_opt_ DA
         return v->NtStatus;
     }
 
-    NTSTATUS st = CciEnsureMasterReady(cci, master, &v->CciVersion);
+    NTSTATUS st = STATUS_SUCCESS;
+    if (fast_streaming) {
+        ULONG ver = Rd32(cci, CCI_HW_VERSION_OFF);
+        v->CciVersion = ver;
+        if (ver < 0x10000000u || ver == MAXULONG) {
+            st = STATUS_DEVICE_NOT_READY;
+        } else {
+            ULONG mbase, qbase, qtrig, rd_done, wr_done, err_mask, halt_ack;
+            CciGetMasterGeometry(master, &mbase, &qbase, &qtrig, &rd_done, &wr_done, &err_mask, &halt_ack);
+            if (Rd32(cci, qbase + 0x04u) != 0u) {
+                (VOID)PollReg(cci, qbase + 0x04u, MAXULONG, 0u, 5000u);
+            }
+        }
+    } else {
+        st = CciEnsureMasterReady(cci, master, &v->CciVersion);
+    }
     if (NT_SUCCESS(st)) {
         const ULONG clamped = (dac_pos > max_dac) ? max_dac : dac_pos;
         if (!v->Initialized) {
             if (model == DADA_VCM_AK7316) {
-                UCHAR active_mode = AK7316_MODE_ACTIVE;
-                st = CciWriteReg(cci, master, VCM_SLAVE7_ADDR, AK7316_REG_CONT, 1u, &active_mode, 1u, &v->CciIrq);
+                st = Ak7316SilentWakeLocked(cci, master, v);
                 if (NT_SUCCESS(st)) {
-                    SleepUs(10000u);
                     v->Initialized = 1u;
                 }
             } else {
-                UCHAR mode_active = GT9764V_MODE_ACTIVE;
-                st = CciWriteReg(cci, master, VCM_SLAVE7_ADDR, GT9764V_REG_CONT, 1u, &mode_active, 1u, &v->CciIrq);
+                st = Gt9764vInitLocked(cci, master, v, FALSE);
                 if (NT_SUCCESS(st)) {
-                    SleepUs(1000u);
-                    UCHAR ctrl_ring = GT9764V_MODE_RING_CTRL;
-                    st = CciWriteReg(cci, master, VCM_SLAVE7_ADDR, GT9764V_REG_CONT, 1u, &ctrl_ring, 1u, &v->CciIrq);
-                }
-                if (NT_SUCCESS(st)) {
-                    UCHAR aac_cfg = 0x40u;
-                    st = CciWriteReg(cci, master, VCM_SLAVE7_ADDR, GT9764V_REG_AAC_MODE, 1u, &aac_cfg, 1u, &v->CciIrq);
-                }
-                if (NT_SUCCESS(st)) {
-                    SleepUs(2000u);
                     v->Initialized = 1u;
                 }
             }
         }
         if (NT_SUCCESS(st)) {
-            st = VcmWriteDacLocked(cci, model, master, clamped, &v->CciIrq);
-            if (NT_SUCCESS(st)) {
-                v->CurrentDac = clamped;
+            if (model == DADA_VCM_AK7316) {
+                st = Ak7316RampDacLocked(cci, master, v, clamped, !fast_streaming);
+            } else {
+                st = Gt9764vRampDacLocked(cci, master, v, clamped);
             }
         }
     }
@@ -1168,15 +1397,28 @@ NTSTATUS DadaVcmParkAndStandby(_In_ ULONG lens_id) {
 
     NTSTATUS st = CciEnsureMasterReady(cci, master, &v->CciVersion);
     if (NT_SUCCESS(st)) {
-        /* Soft-park lens near mechanical rest before entering standby to avoid audible click */
-        (VOID)VcmWriteDacLocked(cci, model, master, 0u, &v->CciIrq);
-        SleepUs(2000u);
-        UCHAR standby = (model == DADA_VCM_AK7316) ? AK7316_MODE_STANDBY : GT9764V_MODE_POWERDOWN;
-        UCHAR reg_cont = (model == DADA_VCM_AK7316) ? AK7316_REG_CONT : GT9764V_REG_CONT;
-        st = CciWriteReg(cci, master, VCM_SLAVE7_ADDR, reg_cont, 1u, &standby, 1u, &v->CciIrq);
+        if (model == DADA_VCM_AK7316) {
+            /* Return softly to the exact physical gravity resting position measured at open
+             * (gAk7316RestDac), then release coil via Sleep (0x20) -> Standby (0x40). */
+            const ULONG rest_dac = (gAk7316RestDac <= AK7316_DAC_MAX) ? gAk7316RestDac : 2016u;
+            (VOID)Ak7316RampDacLocked(cci, master, v, rest_dac, TRUE);
+            VcmHighResSleepUs(3000u);
+            UCHAR sleep_mode = AK7316_MODE_SLEEP;
+            (VOID)CciWriteReg(cci, master, VCM_SLAVE7_ADDR, AK7316_REG_CONT, 1u, &sleep_mode, 1u, &v->CciIrq);
+            VcmHighResSleepUs(2000u);
+            UCHAR standby = AK7316_MODE_STANDBY;
+            st = CciWriteReg(cci, master, VCM_SLAVE7_ADDR, AK7316_REG_CONT, 1u, &standby, 1u, &v->CciIrq);
+        } else {
+            /* GT9764V (bi-directional VCM): zero-current mid-spring rest is DAC 512!
+             * Soft-ramp back to 512 before PowerDown so the lens never snaps back on power cut. */
+            (VOID)Gt9764vRampDacLocked(cci, master, v, GT9764V_REST_DAC);
+            VcmHighResSleepUs(3000u);
+            UCHAR standby = GT9764V_MODE_POWERDOWN;
+            st = CciWriteReg(cci, master, VCM_SLAVE7_ADDR, GT9764V_REG_CONT, 1u, &standby, 1u, &v->CciIrq);
+        }
     }
 
-    v->CurrentDac = 0u;
+    v->CurrentDac = (model == DADA_VCM_AK7316) ? gAk7316RestDac : GT9764V_REST_DAC;
     v->Initialized = 0u;
     v->NtStatus = st;
     MmUnmapIoSpace(cci, DADA_CCI0_SIZE);
@@ -2541,6 +2783,10 @@ VOID DadaHwDevicesPowerDown(VOID) {
 
 VOID DadaHwDevicesCleanup(VOID) {
     DadaHwDevicesPowerDown();
+    if (gVcmHrTimer != NULL) {
+        ExDeleteTimer(gVcmHrTimer, TRUE, TRUE, NULL);
+        gVcmHrTimer = NULL;
+    }
     if (NT_SUCCESS(AcquireFlashLock())) {
         FlashUnmapLocked();
         ReleaseFlashLock();

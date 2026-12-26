@@ -170,6 +170,7 @@ typedef struct _DADA_3A_CONTEXT {
     uint64_t af_lock_sharpness;
     uint32_t af_drop_count;
     uint32_t af_scene_change_count;
+    uint32_t af_settle_skip;
 
     /* Extended FPS, hysteresis, closed-loop AWB, and CAF scene-change state */
     uint32_t fps;
@@ -181,6 +182,19 @@ typedef struct _DADA_3A_CONTEXT {
 
 /* Query default hardware capabilities for a lens (30 fps baseline; 0 = OK, <0 = invalid lens_id). */
 int Dada3aGetDefaultLensCaps(uint32_t lens_id, DADA_3A_LENS_CAPS *out_caps);
+
+/* Query per-lens calibrated D65 starting WB gains in Q8 (256 = 1.0x) to eliminate frame-0 Bayer green cast. */
+int Dada3aGetDefaultD65Gains(uint32_t lens_id,
+                             uint32_t *out_gain_r_q8,
+                             uint32_t *out_gain_g_q8,
+                             uint32_t *out_gain_b_q8);
+
+/* Seed initial 3A state (e.g. cold D65 defaults or preview->still carry-over) and rebuild CCM/CCT.
+ * Passing 0 for any parameter keeps the current value for that field. */
+int Dada3aSeedState(DADA_3A_CONTEXT *ctx,
+                    uint32_t exp_lines, uint32_t gain_q8,
+                    uint32_t gain_r_q8, uint32_t gain_g_q8, uint32_t gain_b_q8,
+                    uint32_t vcm_dac);
 
 /* Query hardware capabilities clamped to a specific frame rate (e.g. 60 fps <= 16.6ms vs 30 fps <= 33.3ms). */
 int Dada3aGetLensCapsForFps(uint32_t lens_id, uint32_t fps, DADA_3A_LENS_CAPS *out_caps);
@@ -216,8 +230,16 @@ int Dada3aAnalyzeLuma(const uint8_t *y_plane, uint32_t y_stride,
                       uint32_t width, uint32_t height,
                       uint8_t sat_thresh, DADA_3A_STATS *out_stats);
 
+/* Flags for Dada3aStepEx(): selectively hold off AE/AWB or AF while the other runs at full rate. */
+#define DADA_3A_STEP_HOLDOFF_AE_AWB   0x01u
+#define DADA_3A_STEP_HOLDOFF_AF       0x02u
+
 /* Advance AE, AWB, and AF control loops by one frame. */
 int Dada3aStep(DADA_3A_CONTEXT *ctx, const DADA_3A_STATS *stats, DADA_3A_OUTPUT *out);
+
+/* Advance selected 3A control loops by one frame (0 flags == Dada3aStep). */
+int Dada3aStepEx(DADA_3A_CONTEXT *ctx, const DADA_3A_STATS *stats,
+                 uint32_t step_flags, DADA_3A_OUTPUT *out);
 
 /* Estimate correlated color temperature (Kelvin, 2800..7500K) from Q8 R/B WB gains. */
 uint32_t Dada3aEstimateColorTempK(uint32_t gain_r_q8, uint32_t gain_b_q8);
