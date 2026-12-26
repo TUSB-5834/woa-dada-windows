@@ -15,12 +15,12 @@ typedef struct {
     WDFWAITLOCK lock;
     PVOID display_callback;
 
-    /* SPMI PMIC Arbiter v7 mapped slices for PPIDs 0x7f0 (cfg) and 0x7f1 (ptn) */
-    PUCHAR observer[2];
-    PUCHAR channel[2];
+    /* SPMI PMIC Arbiter v7 mapped slices: 0=cfg(0x7f0), 1=ptn(0x7f1), 2=hboost(0x7f2 RO), 3=sdam(0x09d RO) */
+    PUCHAR observer[DH_MOD_COUNT];
+    PUCHAR channel[DH_MOD_COUNT];
     ULONG spmi_version;
-    ULONG apid[2];
-    BOOLEAN irq_owner[2];
+    ULONG apid[DH_MOD_COUNT];
+    BOOLEAN irq_owner[DH_MOD_COUNT];
 
     DH_CORE core;
 } DH_CONTEXT;
