@@ -357,6 +357,7 @@ static NTSTATUS IspDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init) {
     DECLARE_CONST_UNICODE_STRING(sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
 
     WdfDeviceInitSetIoType(init, WdfDeviceIoBuffered);
+    WdfDeviceInitSetCharacteristics(init, FILE_DEVICE_SECURE_OPEN, TRUE);
     WDF_FILEOBJECT_CONFIG fcfg;
     WDF_FILEOBJECT_CONFIG_INIT(&fcfg, WDF_NO_EVENT_CALLBACK, IspFileClose, WDF_NO_EVENT_CALLBACK);
     WdfDeviceInitSetFileObjectConfig(init, &fcfg, WDF_NO_OBJECT_ATTRIBUTES);

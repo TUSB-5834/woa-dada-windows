@@ -490,19 +490,32 @@ static NTSTATUS DhPrepare(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST trans
         DhRecordProbe(c, status);
         return status;
     }
+    if (c->control_device) {
+        WDFQUEUE q = WdfDeviceGetDefaultQueue(c->control_device);
+        if (q)
+            WdfIoQueueStart(q);
+    }
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS DhRelease(WDFDEVICE device, WDFCMRESLIST resources) {
     UNREFERENCED_PARAMETER(resources);
     DH_CONTEXT *c = DhContext(device);
+    if (c->control_device) {
+        WDFQUEUE q = WdfDeviceGetDefaultQueue(c->control_device);
+        if (q)
+            WdfIoQueueStopSynchronously(q);
+    }
     if (c->reads)
         WdfIoQueuePurgeSynchronously(c->reads);
     if (c->display_callback) {
         PoUnregisterPowerSettingCallback(c->display_callback);
         c->display_callback = NULL;
     }
+    WdfWaitLockAcquire(c->lock, NULL);
+    c->core.online = 0u;
     DhHardwareUnmap(c);
+    WdfWaitLockRelease(c->lock);
     return STATUS_SUCCESS;
 }
 

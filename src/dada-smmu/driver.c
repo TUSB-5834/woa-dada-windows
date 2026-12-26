@@ -745,6 +745,7 @@ static NTSTATUS DadaSmmuAdd(WDFDRIVER driver, PWDFDEVICE_INIT init) {
     DECLARE_CONST_UNICODE_STRING(dos_link, DADA_SMMU_DEVICE_DOS_PATH);
     DECLARE_CONST_UNICODE_STRING(sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
 
+    WdfDeviceInitSetCharacteristics(init, FILE_DEVICE_SECURE_OPEN, TRUE);
     NTSTATUS status = WdfDeviceInitAssignName(init, &dev_name);
     if (!NT_SUCCESS(status)) return status;
     status = WdfDeviceInitAssignSDDLString(init, &sddl);

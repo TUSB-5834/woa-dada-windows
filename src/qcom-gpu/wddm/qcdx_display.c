@@ -5677,9 +5677,24 @@ static NTSTATUS APIENTRY GetScanLine(HANDLE adapter, DXGKARG_GETSCANLINE *p) {
     return STATUS_SUCCESS;
 }
 
+static BOOLEAN QcdxCallerIsAdmin(VOID) {
+    if (ExGetPreviousMode() == KernelMode) return TRUE;
+    SECURITY_SUBJECT_CONTEXT subj;
+    SeCaptureSubjectContext(&subj);
+    SeLockSubjectContext(&subj);
+    PACCESS_TOKEN tok = SeQuerySubjectContextToken(&subj);
+    BOOLEAN isAdmin = (tok && SeTokenIsAdmin(tok)) ? TRUE : FALSE;
+    SeUnlockSubjectContext(&subj);
+    SeReleaseSubjectContext(&subj);
+    return isAdmin;
+}
+
 NTSTATUS QcdxDisplayHandleVirtCtlEscape(QCDX_ADAPTER *a, qct_escape_dada_vdisp_ctl_t *ctl) {
     if (!a || !ctl) return STATUS_INVALID_PARAMETER;
     ULONG action = ctl->action;
+    if (action != 0u && !QcdxCallerIsAdmin()) {
+        return STATUS_ACCESS_DENIED;
+    }
     ULONG reqW = ctl->reqWidth;
     ULONG reqH = ctl->reqHeight;
     ULONG reqHz = ctl->reqHz;

@@ -388,8 +388,12 @@ static NTSTATUS ModemDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init) {
     UNREFERENCED_PARAMETER(driver);
     DECLARE_CONST_UNICODE_STRING(dev_name, L"\\Device\\DadaModem");
     DECLARE_CONST_UNICODE_STRING(sym_name, L"\\DosDevices\\DadaModem");
+    DECLARE_CONST_UNICODE_STRING(sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
 
+    WdfDeviceInitSetCharacteristics(init, FILE_DEVICE_SECURE_OPEN, TRUE);
     NTSTATUS st = WdfDeviceInitAssignName(init, &dev_name);
+    if (!NT_SUCCESS(st)) return st;
+    st = WdfDeviceInitAssignSDDLString(init, &sddl);
     if (!NT_SUCCESS(st)) return st;
 
     WDF_PNPPOWER_EVENT_CALLBACKS pnp;

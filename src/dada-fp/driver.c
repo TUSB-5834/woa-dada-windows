@@ -669,7 +669,7 @@ static VOID DadaFpCtrlCleanup(WDFOBJECT Object) {
 }
 
 static NTSTATUS CreateDiagControlDevice(WDFDRIVER Driver, WDFDEVICE Parent, DADA_FP_CONTEXT *Ctx) {
-    DECLARE_CONST_UNICODE_STRING(sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;AU)");
+    DECLARE_CONST_UNICODE_STRING(sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
     DECLARE_CONST_UNICODE_STRING(nt_name, L"\\Device\\DadaFpDiag");
     DECLARE_CONST_UNICODE_STRING(dos_link, L"\\DosDevices\\DadaFpDiag");
 
@@ -721,14 +721,27 @@ static NTSTATUS DadaFpPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMR
     UNREFERENCED_PARAMETER(Raw);
     UNREFERENCED_PARAMETER(Translated);
     DADA_FP_CONTEXT *ctx = DadaFpContext(Device);
-    return FpHwMap(&ctx->Hw);
+    WdfWaitLockAcquire(ctx->StateLock, NULL);
+    NTSTATUS st = FpHwMap(&ctx->Hw);
+    WdfWaitLockRelease(ctx->StateLock);
+    if (NT_SUCCESS(st) && ctx->ControlDevice) {
+        WDFQUEUE q = WdfDeviceGetDefaultQueue(ctx->ControlDevice);
+        if (q) WdfIoQueueStart(q);
+    }
+    return st;
 }
 
 static NTSTATUS DadaFpReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Resources) {
     UNREFERENCED_PARAMETER(Resources);
     DADA_FP_CONTEXT *ctx = DadaFpContext(Device);
+    if (ctx->ControlDevice) {
+        WDFQUEUE q = WdfDeviceGetDefaultQueue(ctx->ControlDevice);
+        if (q) WdfIoQueueStopSynchronously(q);
+    }
     DadaFpQteeCleanup();
+    WdfWaitLockAcquire(ctx->StateLock, NULL);
     FpHwUnmap(&ctx->Hw);
+    WdfWaitLockRelease(ctx->StateLock);
     return STATUS_SUCCESS;
 }
 

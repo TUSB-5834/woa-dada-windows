@@ -101,7 +101,7 @@ static NTSTATUS HrSync(DADA_FP_HW_CTX *Hw, ULONG Off, ULONG Value) {
         if (RegRd(Hw->Rsc, Off) == Value) {
             return STATUS_SUCCESS;
         }
-        KeStallExecutionProcessor(1000u);
+        SleepMs(1u);
     }
     return STATUS_IO_DEVICE_ERROR;
 }
@@ -285,7 +285,7 @@ static NTSTATUS HrVoteLdoLocked(
 
     for (ULONG t = 0; t < 40u && !done; t++) {
         BOOLEAN all_ok = TRUE;
-        KeStallExecutionProcessor(1000u);
+        SleepMs(1u);
         for (ULONG c = 0; c < 3u; c++) {
             ULONG cs = RegRd(Hw->Rsc, base + L->CmdStatus + c * L->CmdStride);
             if (cs == 0xFFFFFFFFu || (cs & 0x10100u) != 0x10100u) {
@@ -310,7 +310,7 @@ cleanup:
             for (wait_i = 0; wait_i < 20u; wait_i++) {
                 ULONG irq_after = RegRd(Hw->Rsc, FP_HR_TCS_OFF + 4u);
                 if (irq_after != MAXULONG && (irq_after & bit) == 0u) break;
-                KeStallExecutionProcessor(1000u);
+                SleepMs(1u);
             }
             cleanup_ok = (wait_i < 20u) && cleanup_ok;
         }

@@ -653,6 +653,7 @@ typedef struct QCDX_IRIS_STATE {
     ULONG     GlobalDbgFlags;
     ULONGLONG TimestampStoreVa;
     ULONG     TimestampStoreSize;
+    PVOID     TimestampStoreOwnerProcess;
     ULONG     ActiveSessionCount;
     ULONG     EncSubmitCount;
     ULONG     EncSubmitFailCount;
@@ -1377,7 +1378,13 @@ static NTSTATUS IrisRpmhVoteArc(QCDX_IRIS_STATE *s, const CHAR *name, ULONG corn
     }
     ULONG target = (idx > orig) ? idx : orig;
     st = IrisRpmhXfer1(s->RpmhRsc, addr, &target, TRUE);
-    KeStallExecutionProcessor(500);
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        LARGE_INTEGER delay;
+        delay.QuadPart = -5000LL; /* 500 us */
+        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    } else {
+        KeStallExecutionProcessor(500);
+    }
     return st;
 }
 
@@ -2666,6 +2673,15 @@ static IRIS_SESSION *IrisLookupSession(QCDX_IRIS_STATE *s, uint64_t handle) {
     if (!s || handle == 0ULL || handle > IRIS_MAX_SESSIONS) return NULL;
     IRIS_SESSION *sess = &s->Sessions[handle - 1ULL];
     return sess->Active ? sess : NULL;
+}
+
+static IRIS_SESSION *IrisLookupOwnedSession(QCDX_IRIS_STATE *s, uint64_t handle, PVOID ownerDevice) {
+    IRIS_SESSION *sess = IrisLookupSession(s, handle);
+    if (!sess) return NULL;
+    PVOID curProc = (PVOID)PsGetCurrentProcess();
+    if (sess->OwnerProcess && sess->OwnerProcess != curProc) return NULL;
+    if (ownerDevice && sess->OwnerDevice && sess->OwnerDevice != ownerDevice) return NULL;
+    return sess;
 }
 
 static ULONG IrisCollectEncodeSlotsLocked(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
@@ -4918,6 +4934,7 @@ NTSTATUS QcdxIrisHandleVedEscape(QCDX_ADAPTER *a, PVOID ownerDevice, PVOID buf, 
         }
         s->TimestampStoreVa = esc->timestampVa;
         s->TimestampStoreSize = esc->timestampSize;
+        s->TimestampStoreOwnerProcess = (PVOID)PsGetCurrentProcess();
         hdr->status = 0u;
         break;
     }
@@ -5012,6 +5029,13 @@ NTSTATUS QcdxIrisHandleVedEscape(QCDX_ADAPTER *a, PVOID ownerDevice, PVOID buf, 
             hdr->status = 2u;
             break;
         }
+        IRIS_SESSION *preSess = &s->Sessions[esc->preamble.sessionHandle - 1ULL];
+        if (preSess->Active &&
+            ((preSess->OwnerProcess && preSess->OwnerProcess != (PVOID)PsGetCurrentProcess()) ||
+             (ownerDevice && preSess->OwnerDevice && preSess->OwnerDevice != ownerDevice))) {
+            hdr->status = 2u;
+            break;
+        }
         /* Drain pending VideoWorker / WorkerThread video commands & in-flight HFI frames before teardown */
         if (InterlockedCompareExchange(&a->VideoPendingCount, 0, 0) > 0 ||
             InterlockedCompareExchange(&a->CpuBarriers, 0, 0) > 0) {
@@ -5026,8 +5050,13 @@ NTSTATUS QcdxIrisHandleVedEscape(QCDX_ADAPTER *a, PVOID ownerDevice, PVOID buf, 
             KeWaitForSingleObject(&s->Lock, Executive, KernelMode, FALSE, NULL);
         }
         IRIS_SESSION *sess = &s->Sessions[esc->preamble.sessionHandle - 1ULL];
-        /* Idempotent teardown: succeed cleanly even if already destroyed */
+        /* Idempotent teardown: succeed cleanly even if already destroyed; enforce caller ownership */
         if (sess->Active) {
+            if ((sess->OwnerProcess && sess->OwnerProcess != (PVOID)PsGetCurrentProcess()) ||
+                (ownerDevice && sess->OwnerDevice && sess->OwnerDevice != ownerDevice)) {
+                hdr->status = 2u;
+                break;
+            }
             IrisDestroySessionLocked(a, s, sess);
         }
         hdr->status = 0u;
@@ -5037,7 +5066,7 @@ NTSTATUS QcdxIrisHandleVedEscape(QCDX_ADAPTER *a, PVOID ownerDevice, PVOID buf, 
     case QCT_ESCAPE_VED_SESSION_SET_PROPERTY: {
         if (size < sizeof(dx_ved_esc_prop_hdr_t)) break;
         const dx_ved_esc_prop_hdr_t *ph = (const dx_ved_esc_prop_hdr_t *)buf;
-        IRIS_SESSION *sess = IrisLookupSession(s, ph->preamble.sessionHandle);
+        IRIS_SESSION *sess = IrisLookupOwnedSession(s, ph->preamble.sessionHandle, ownerDevice);
         if (!sess) {
             hdr->status = 2u;
             break;
@@ -5328,7 +5357,7 @@ NTSTATUS QcdxIrisHandleVedEscape(QCDX_ADAPTER *a, PVOID ownerDevice, PVOID buf, 
     case QCT_ESCAPE_VED_SESSION_GET_PROPERTY: {
         if (size < sizeof(dx_ved_esc_prop_hdr_t)) break;
         const dx_ved_esc_prop_hdr_t *ph = (const dx_ved_esc_prop_hdr_t *)buf;
-        IRIS_SESSION *sess = IrisLookupSession(s, ph->preamble.sessionHandle);
+        IRIS_SESSION *sess = IrisLookupOwnedSession(s, ph->preamble.sessionHandle, ownerDevice);
         if (!sess) {
             hdr->status = 2u;
             break;
@@ -5393,7 +5422,7 @@ NTSTATUS QcdxIrisHandleVedEscape(QCDX_ADAPTER *a, PVOID ownerDevice, PVOID buf, 
     case QCT_ESCAPE_VED_SESSION_SET_DBG_INFO: {
         if (size < QCT_VED_ESC_SESSION_SET_DBG_SIZE) break;
         const dx_ved_esc_session_set_dbg_info_t *esc = (const dx_ved_esc_session_set_dbg_info_t *)buf;
-        IRIS_SESSION *sess = IrisLookupSession(s, esc->preamble.sessionHandle);
+        IRIS_SESSION *sess = IrisLookupOwnedSession(s, esc->preamble.sessionHandle, ownerDevice);
         if (!sess) {
             hdr->status = 2u;
             break;
@@ -5408,7 +5437,7 @@ NTSTATUS QcdxIrisHandleVedEscape(QCDX_ADAPTER *a, PVOID ownerDevice, PVOID buf, 
     case QCT_ESCAPE_VED_GET_NEXT_EVT: {
         if (size < QCT_VED_ESC_GET_NEXT_EVT_SIZE) break;
         dx_ved_esc_get_next_evt_t *esc = (dx_ved_esc_get_next_evt_t *)buf;
-        IRIS_SESSION *sess = IrisLookupSession(s, esc->preamble.sessionHandle);
+        IRIS_SESSION *sess = IrisLookupOwnedSession(s, esc->preamble.sessionHandle, ownerDevice);
         if (!sess) {
             /* Session already torn down (e.g. after VPU recovery): return NONE + error status
              * so qcvidencarm64xum.DLL's event thread exits instead of spinning on FATAL_ERROR. */
@@ -5459,7 +5488,7 @@ NTSTATUS QcdxIrisHandleVedEscape(QCDX_ADAPTER *a, PVOID ownerDevice, PVOID buf, 
     case QCT_ESCAPE_VED_SESSION_POWER_IND: {
         if (size < QCT_VED_ESC_POWER_IND_SIZE) break;
         const dx_ved_esc_session_power_ind_t *esc = (const dx_ved_esc_session_power_ind_t *)buf;
-        IRIS_SESSION *sess = IrisLookupSession(s, esc->preamble.sessionHandle);
+        IRIS_SESSION *sess = IrisLookupOwnedSession(s, esc->preamble.sessionHandle, ownerDevice);
         if (!sess) {
             hdr->status = 2u;
             break;
@@ -7261,7 +7290,7 @@ static NTSTATUS IrisExecuteDirectVedCmd(QCDX_ADAPTER *a, QCDX_IRIS_STATE *s,
         if (ch->cmdSize != DX_VED_QUERY_TIMESTAMP_SIZE) return STATUS_INVALID_PARAMETER;
         ULONGLONG tsVa = 0ULL;
         RtlCopyMemory(&tsVa, cmdBytes + 0x28u, sizeof(tsVa));
-        if (!tsVa) tsVa = s->TimestampStoreVa;
+        if (!tsVa && s->TimestampStoreOwnerProcess == sess->OwnerProcess) tsVa = s->TimestampStoreVa;
         if (tsVa != 0ULL) {
             PVOID tsCpu = NULL;
             PMDL tsMdl = NULL;

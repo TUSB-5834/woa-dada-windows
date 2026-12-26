@@ -1703,6 +1703,7 @@ VOID DadaFpQteeCleanup(VOID) {
     }
     KeReleaseSpinLock(&gFpQtee.Lock, irql);
 
+    KeWaitForSingleObject(&gFpQtee.InvokeMutex, Executive, KernelMode, FALSE, NULL);
     if (gFpQtee.Ready) {
         if (gFpQtee.KmSvcObjId != QTEE_OBJ_NULL) {
             (VOID)QteeInvokeRaw(gFpQtee.KmSvcObjId, QTEE_OBJ_OP_RELEASE,
@@ -1741,17 +1742,28 @@ VOID DadaFpQteeCleanup(VOID) {
         }
     }
 
+    FP_QTEE_DMA_BUF to_free[QTEE_MAX_MEM_SLOTS];
+    RtlZeroMemory(to_free, sizeof(to_free));
+    KeAcquireSpinLock(&gFpQtee.Lock, &irql);
     for (ULONG i = 0; i < QTEE_MAX_MEM_SLOTS; i++) {
         if (gFpQtee.MemSlots[i].Used) {
-            QteeFreeDmaBuf(&gFpQtee.MemSlots[i].Dma);
+            to_free[i] = gFpQtee.MemSlots[i].Dma;
             RtlZeroMemory(&gFpQtee.MemSlots[i], sizeof(gFpQtee.MemSlots[i]));
         }
     }
     RtlZeroMemory(gFpQtee.MapRefs, sizeof(gFpQtee.MapRefs));
     RtlZeroMemory(gFpQtee.Listeners, sizeof(gFpQtee.Listeners));
-    QteeFreeDmaBuf(&gFpQtee.OutBuf);
-    QteeFreeDmaBuf(&gFpQtee.InBuf);
     gFpQtee.TaMemObjId = QTEE_OBJ_NULL;
     gFpQtee.TaMemSlot = MAXULONG;
     gFpQtee.Ready = FALSE;
+    KeReleaseSpinLock(&gFpQtee.Lock, irql);
+
+    for (ULONG i = 0; i < QTEE_MAX_MEM_SLOTS; i++) {
+        if (to_free[i].Vaddr) {
+            QteeFreeDmaBuf(&to_free[i]);
+        }
+    }
+    QteeFreeDmaBuf(&gFpQtee.OutBuf);
+    QteeFreeDmaBuf(&gFpQtee.InBuf);
+    KeReleaseMutex(&gFpQtee.InvokeMutex, FALSE);
 }

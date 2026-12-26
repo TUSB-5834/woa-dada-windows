@@ -893,6 +893,14 @@ static int qs_fp_gpfs_try_dispatch(DADA_QTEE_SVC *svc, dm_u8 *buf, dm_u32 buf_le
         dm_i32 off = (dm_i32)qs_rd32(buf + 4u + QS_TZ_MAX_NAME);
         dm_u32 count = qs_rd32(buf + 8u + QS_TZ_MAX_NAME);
         if (count > QS_TZ_GPFS_MAX_DATA) count = QS_TZ_GPFS_MAX_DATA;
+        if (off < 0 || 12u + count > buf_len) {
+            qs_wr32(buf + 0u, cmd);
+            qs_wr32(buf + 4u, 22u); /* EINVAL */
+            qs_wr32(buf + 8u, 0u);
+            *wlen_out = 16u;
+            qs_log_fs_op(svc, "FP_GPFS", cmd, path, -1, 22);
+            return 1;
+        }
         HANDLE h = CreateFileW(wp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
         if (h == INVALID_HANDLE_VALUE && fb[0] != 0) {
             h = CreateFileW(fb, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -922,6 +930,14 @@ static int qs_fp_gpfs_try_dispatch(DADA_QTEE_SVC *svc, dm_u8 *buf, dm_u32 buf_le
         dm_i32 off = (dm_i32)qs_rd32(buf + 4u + QS_TZ_MAX_NAME);
         dm_u32 count = qs_rd32(buf + 8u + QS_TZ_MAX_NAME);
         if (count > QS_TZ_GPFS_MAX_DATA) count = QS_TZ_GPFS_MAX_DATA;
+        if (off < 0 || 12u + QS_TZ_MAX_NAME + count > buf_len) {
+            qs_wr32(buf + 0u, cmd);
+            qs_wr32(buf + 4u, 22u); /* EINVAL */
+            qs_wr32(buf + 8u, 0u);
+            *wlen_out = 16u;
+            qs_log_fs_op(svc, "FP_GPFS", cmd, path, -1, 22);
+            return 1;
+        }
         qs_ensure_parent_dirs(wp);
         HANDLE h = CreateFileW(wp, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -1134,6 +1150,22 @@ static DWORD WINAPI qtee_listener_thread(LPVOID param) {
         DeviceIoControl(svc->CbDev, DADA_MODEM_QTEE_CB_REPLY_IOCTL, &rep, sizeof(rep), NULL, 0, &got, NULL);
     }
 
+    for (int i = 0; i < QS_FP_MAX_FDS; i++) {
+        if (gQsFpFds[i].Used && gQsFpFds[i].Handle != INVALID_HANDLE_VALUE) {
+            CloseHandle(gQsFpFds[i].Handle);
+        }
+        gQsFpFds[i].Used = 0;
+        gQsFpFds[i].Append = 0;
+        gQsFpFds[i].Handle = INVALID_HANDLE_VALUE;
+    }
+    for (int i = 0; i < QS_FP_MAX_DIRS; i++) {
+        if (gQsFpDirs[i].Used && gQsFpDirs[i].FindHandle != INVALID_HANDLE_VALUE) {
+            FindClose(gQsFpDirs[i].FindHandle);
+        }
+        gQsFpDirs[i].Used = 0;
+        gQsFpDirs[i].FirstPending = 0;
+        gQsFpDirs[i].FindHandle = INVALID_HANDLE_VALUE;
+    }
     VirtualFree(work, 0, MEM_RELEASE);
     return 0;
 }
