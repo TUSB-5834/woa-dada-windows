@@ -34,8 +34,8 @@ From the parent repository:
 
 ```sh
 clang-18 -std=c17 -Wall -Wextra -Werror -fsanitize=address,undefined \
-  sources/woa-oneplus-ace5-pro/src/dada-keys/core.c \
-  sources/woa-oneplus-ace5-pro/src/dada-keys/tests/core_test.c \
+  sources/woa-dada/src/dada-keys/core.c \
+  sources/woa-dada/src/dada-keys/tests/core_test.c \
   -o /tmp/dada-keys-core-test
 /tmp/dada-keys-core-test
 python3 tools/build-dada-keys.py --kit '/mnt/d/Windows Kits/10' \
