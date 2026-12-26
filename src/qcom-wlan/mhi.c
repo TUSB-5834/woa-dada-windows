@@ -344,6 +344,9 @@ WcnMhiLpmTick (
     LONG DispOn = InterlockedCompareExchange (&Dev->DisplayOn, 0, 0);
     if (DispOn != 0) {
         Mhi->DisplayOffMs = 0;
+        if (Dev->EnablePcieCesta == 1u && InterlockedCompareExchange (&Dev->CestaInDrv, 0, 0) != 0) {
+            WcnPcieCestaSetDrv (Dev, FALSE);
+        }
         if (Mhi->InM3) {
             WcnMhiResumeFromM3 (Dev);
         }

@@ -1083,6 +1083,25 @@ CestaAppsRscWriteBcm (
     return Ok;
 }
 
+static VOID
+CestaClearSwDrv1 (
+    _In_ PUCHAR CrmBase
+    )
+{
+    for (ULONG n = 0; n < 16u; n++) {
+        ULONG off = CESTA_SW1_BASE + CESTA_SW1_BW_PT + n * 0x10u;
+        CestaWr (CrmBase, off + 0u, CESTA_BW_PT_ZERO);
+        CestaWr (CrmBase, off + 4u, CESTA_BW_PT_ZERO);
+        CestaWr (CrmBase, off + 8u, CESTA_BW_PT_ZERO);
+    }
+    KeMemoryBarrier ();
+    CestaWr (CrmBase, CESTA_SW1_BASE + CESTA_SW1_PT_TRIG, 1u);
+    KeStallExecutionProcessor (5);
+    CestaWr (CrmBase, CESTA_SW1_BASE + CESTA_SW1_PT_TRIG, 0u);
+    KeStallExecutionProcessor (200);
+    CestaWr (CrmBase, CESTA_SW1_BASE + CESTA_SW1_IRQ_CLR, 1u);
+}
+
 VOID
 WcnPcieCestaEnsureInit (
     _In_ PWCN_DEVICE Dev
@@ -1120,18 +1139,7 @@ WcnPcieCestaEnsureInit (
 
     /* 0. Clear any stale SW_DRV1 (0x01D023B0) BW_PT votes (0xA0000001) so CRMB_PT
      *    can drop cleanly to 0x60000000 in L1.2 (idempotent if UEFI already cleared it). */
-    for (ULONG n = 0; n < 16u; n++) {
-        ULONG off = CESTA_SW1_BASE + CESTA_SW1_BW_PT + n * 0x10u;
-        CestaWr (Dev->CestaCrmBase, off + 0u, CESTA_BW_PT_ZERO);
-        CestaWr (Dev->CestaCrmBase, off + 4u, CESTA_BW_PT_ZERO);
-        CestaWr (Dev->CestaCrmBase, off + 8u, CESTA_BW_PT_ZERO);
-    }
-    KeMemoryBarrier ();
-    CestaWr (Dev->CestaCrmBase, CESTA_SW1_BASE + CESTA_SW1_PT_TRIG, 1u);
-    KeStallExecutionProcessor (5);
-    CestaWr (Dev->CestaCrmBase, CESTA_SW1_BASE + CESTA_SW1_PT_TRIG, 0u);
-    KeStallExecutionProcessor (200);
-    CestaWr (Dev->CestaCrmBase, CESTA_SW1_BASE + CESTA_SW1_IRQ_CLR, 1u);
+    CestaClearSwDrv1 (Dev->CestaCrmBase);
 
     /* 1. Ensure PCIE_SM 13+7 sequence is loaded and started (skip reload if UEFI already started it) */
     if ((CestaRd (Dev->CestaSm, CESTA_SM_START_OFF) & 1u) == 0u) {
@@ -1202,6 +1210,13 @@ WcnPcieCestaSetDrv (
     KeAcquireSpinLock (&Dev->CestaLock, &OldIrql);
     if (EnterDrv) {
         if (InterlockedCompareExchange (&Dev->CestaInDrv, 0, 0) == 0) {
+            /* Guard against SW_DRV1 (0x01D023B0) reverting to 0xA0000001 (which holds
+             * ACV=1 & IP0=1 in CRMB_PT and blocks ddr/cxsd/aosd even during L1.2!). */
+            if (CestaRd (Dev->CestaCrmBase, CESTA_SW1_BASE + CESTA_SW1_BW_PT) != 0x20000000u ||
+                CestaRd (Dev->CestaCrmBase, CESTA_SW1_BASE + CESTA_SW1_BW_PT + 4u * 0x10u) != 0x20000000u ||
+                CestaRd (Dev->CestaCrmBase, CESTA_SW1_BASE + CESTA_SW1_BW_PT + 5u * 0x10u) != 0x20000000u) {
+                CestaClearSwDrv1 (Dev->CestaCrmBase);
+            }
             /* Match Stock Android msm_pcie_cesta_enable_drv() + 2-step CRM switch:
              * 1. Arm L1SS timeout + TLMM GPIO 103 wake BIT(7) + PCIE_PDC (64, 0xA).
              * 2. Step 1 switch: PERF_OL ST0=1 (L1SS), ST1=Gen1, BW_PT ST0=ACTIVE, ST1=ACTIVE.

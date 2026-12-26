@@ -449,20 +449,24 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
         BOOLEAN do_cn       = (target_level != 12u);
         BOOLEAN do_sn       = TRUE;
         BOOLEAN do_sn2      = (target_level >= 2u);
-        BOOLEAN sn0_floor   = (target_level == 8u);
+        BOOLEAN sn0_floor   = (target_level == 8u || target_level == 15u || target_level == 16u);
         BOOLEAN do_sn4      = (target_level >= 3u && target_level <= 8u) || (target_level >= 12u);
         BOOLEAN wake_orig   = (target_level == 14u);
         BOOLEAN do_mc4      = FALSE; /* cmd-db verified MC4=0, SH5=0 at boot */
         BOOLEAN do_cx       = (target_level >= 4u && target_level <= 6u) ||
-                              (target_level >= 9u && target_level <= 11u);
+                              (target_level >= 9u && target_level <= 11u) ||
+                              (target_level == 15u || target_level == 16u);
         ULONG cx_sleep      = (target_level == 5u || target_level == 6u ||
-                               target_level == 10u || target_level == 11u) ? 0u : 1u;
+                               target_level == 10u || target_level == 11u ||
+                               target_level == 15u || target_level == 16u) ? 0u : 1u;
         BOOLEAN do_mxc      = (target_level == 5u || target_level == 6u ||
-                               target_level == 10u || target_level == 11u);
+                               target_level == 10u || target_level == 11u ||
+                               target_level == 15u || target_level == 16u);
         BOOLEAN do_mx       = (target_level == 5u || target_level == 6u ||
-                               target_level == 10u || target_level == 11u);
+                               target_level == 10u || target_level == 11u ||
+                               target_level == 15u || target_level == 16u);
         BOOLEAN do_mmcx     = FALSE; /* Owned exclusively by qcdxkm8750 */
-        BOOLEAN do_xo       = (target_level == 6u || target_level == 11u);
+        BOOLEAN do_xo       = (target_level == 6u || target_level == 11u || target_level == 16u);
         ULONG mx_sleep      = 1u;
         ULONG mxc_sleep     = 1u;
 
@@ -525,7 +529,7 @@ static VOID DdrBuildSleepPlanLocked(ULONG target_level) {
             Sm.Ddr.Plan[0].Data[ns0] = DDR_BCM_TCS_UNVOTE;
             ns0++;
         }
-        if (do_acv_wake && Sm.Ddr.AcvAddr && ns0 < 16u) { /* ACV VCD 13 */
+        if (Sm.Ddr.AcvAddr && ns0 < 16u) { /* ACV VCD 13: always ensure HLOS ACV=0 in sleep */
             Sm.Ddr.Plan[0].Addr[ns0] = Sm.Ddr.AcvAddr;
             Sm.Ddr.Plan[0].Data[ns0] = DDR_BCM_TCS_UNVOTE;
             ns0++;
@@ -760,7 +764,7 @@ BOOLEAN SmDdrPrepareAppsPcAtomic(VOID) {
     /* Gate modes that drop VCD 3 == 0 (SN4=0 + SN0=0: Modes 3..7, 12..14) strictly on
      * PCIE_0_GDSC (0x0016B004) == OFF (guarantees CESTA PERF_OL=1 L1SS + all 11 PCIe0 GCC clocks OFF)! */
     if ((Sm.Ddr.SleepPlanMode >= 3u && Sm.Ddr.SleepPlanMode <= 7u) ||
-        Sm.Ddr.SleepPlanMode >= 12u) {
+        (Sm.Ddr.SleepPlanMode >= 12u && Sm.Ddr.SleepPlanMode <= 14u)) {
         if (!Sm.Ddr.Pcie0Gdsc ||
             (READ_REGISTER_ULONG((PULONG)(Sm.Ddr.Pcie0Gdsc + 0x004u)) & 0x80000000u) != 0u)
             goto done;
@@ -941,6 +945,12 @@ static VOID DdrEnsureMapped(VOID) {
     Sm.Ddr.Gcc52 = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
     pa.QuadPart = 0x00123000ULL;
     Sm.Ddr.GccQup = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READONLY | PAGE_NOCACHE);
+    pa.QuadPart = 0x0F206000ULL;
+    Sm.Ddr.TcsrUsb = (PUCHAR)MmMapIoSpaceEx(pa, 0x2000u, PAGE_READWRITE | PAGE_NOCACHE);
+    pa.QuadPart = 0x00139000ULL;
+    Sm.Ddr.UsbPrimGdsc = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READONLY | PAGE_NOCACHE);
+    pa.QuadPart = 0x00150000ULL;
+    Sm.Ddr.UsbPhyGdsc = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
     pa.QuadPart = 0x16080000ULL;
     Sm.Gicr = (PUCHAR)MmMapIoSpaceEx(pa, 0x200000u, PAGE_READWRITE | PAGE_NOCACHE);
     if (!Sm.Ddr.CmdDb || !Sm.Ddr.Rsc) {
@@ -998,7 +1008,7 @@ VOID SmDdrInitialize(VOID) {
     InterlockedExchange(&Sm.Ddr.Mode, (LONG)mode);
     Sm.Ddr.AcvRelease = SmReadUlongParam(L"EnableIdleAcvRelease", 1u) ? 1u : 0u;
     ULONG smode = SmReadUlongParam(L"EnableRpmhSleep", 0u);
-    if (smode > 14u)
+    if (smode > 16u)
         smode = 0u;
     InterlockedExchange(&Sm.Ddr.SleepMode, (LONG)smode);
     Sm.Ddr.UfsAutoHibern8 = SmReadUlongParam(L"EnableUfsAutoHibern8", 1u) ? 1u : 0u;
@@ -1021,7 +1031,7 @@ VOID SmDdrSetMode(ULONG mode) {
 }
 
 VOID SmDdrSetSleepMode(ULONG mode) {
-    if (mode > 14u)
+    if (mode > 16u)
         mode = 0u;
     InterlockedExchange(&Sm.Ddr.SleepMode, (LONG)mode);
     InterlockedExchange(&Sm.Ddr.ForceRefresh, 1);
@@ -1084,6 +1094,51 @@ VOID SmDdrUpdate(VOID) {
 
     ULONG desired_sleep = (!display_on) ? (ULONG)InterlockedCompareExchange(&Sm.Ddr.SleepMode, 0, 0) : 0u;
     BOOLEAN want_sleep_change = (desired_sleep != Sm.Ddr.SleepPlanMode);
+
+    /* Gate idle USB3_PHY_GDSC (0x150018) + tcsr_usb2/usb3_clkref_en (0x0F206008/0x0F207008)
+     * whenever screen is OFF and USB30_PRIM_GDSC (0x139004) is already OFF (USB unplugged),
+     * restoring cleanly on screen-on so XO/AOSD is never blocked by unused USB PHY buffers. */
+    if (!display_on && !Sm.Ddr.UsbPhyGated &&
+        Sm.Ddr.UsbPrimGdsc && Sm.Ddr.UsbPhyGdsc && Sm.Ddr.TcsrUsb) {
+        if ((DdrRd32(Sm.Ddr.UsbPrimGdsc, 0x004u) & 0x80000000u) == 0u) {
+            ULONG u2 = DdrRd32(Sm.Ddr.TcsrUsb, 0x0008u);
+            ULONG u3 = DdrRd32(Sm.Ddr.TcsrUsb, 0x1008u);
+            ULONG pg = DdrRd32(Sm.Ddr.UsbPhyGdsc, 0x0018u);
+            Sm.Ddr.SavedTcsrUsb2 = u2;
+            Sm.Ddr.SavedTcsrUsb3 = u3;
+            Sm.Ddr.SavedUsbPhyGdsc = pg;
+            if (u2 & 1u) DdrWr32(Sm.Ddr.TcsrUsb, 0x0008u, u2 & ~1u);
+            if (u3 & 1u) DdrWr32(Sm.Ddr.TcsrUsb, 0x1008u, u3 & ~1u);
+            if (pg & 0x80000000u) {
+                DdrWr32(Sm.Ddr.UsbPhyGdsc, 0x0018u, pg | 1u);
+                (VOID)DdrRd32(Sm.Ddr.UsbPhyGdsc, 0x0018u);
+                for (ULONG i = 0; i < 200u; i++) {
+                    if ((DdrRd32(Sm.Ddr.UsbPhyGdsc, 0x0018u) & 0x80000000u) == 0u)
+                        break;
+                    KeStallExecutionProcessor(10);
+                }
+            }
+            Sm.Ddr.UsbPhyGated = 1u;
+        }
+    } else if (display_on && Sm.Ddr.UsbPhyGated) {
+        if (Sm.Ddr.UsbPhyGdsc && !(Sm.Ddr.SavedUsbPhyGdsc & 1u)) {
+            ULONG pg = DdrRd32(Sm.Ddr.UsbPhyGdsc, 0x0018u);
+            DdrWr32(Sm.Ddr.UsbPhyGdsc, 0x0018u, pg & ~1u);
+            (VOID)DdrRd32(Sm.Ddr.UsbPhyGdsc, 0x0018u);
+            for (ULONG i = 0; i < 200u; i++) {
+                if ((DdrRd32(Sm.Ddr.UsbPhyGdsc, 0x0018u) & 0x80000000u) != 0u)
+                    break;
+                KeStallExecutionProcessor(10);
+            }
+        }
+        if (Sm.Ddr.TcsrUsb) {
+            if (Sm.Ddr.SavedTcsrUsb2 & 1u)
+                DdrWr32(Sm.Ddr.TcsrUsb, 0x0008u, DdrRd32(Sm.Ddr.TcsrUsb, 0x0008u) | 1u);
+            if (Sm.Ddr.SavedTcsrUsb3 & 1u)
+                DdrWr32(Sm.Ddr.TcsrUsb, 0x1008u, DdrRd32(Sm.Ddr.TcsrUsb, 0x1008u) | 1u);
+        }
+        Sm.Ddr.UsbPhyGated = 0u;
+    }
 
     BOOLEAN periodic_refresh = (desired_tier > 0u) &&
                                (Sm.Ddr.LastVoteTime == 0ULL || (now - Sm.Ddr.LastVoteTime) >= DDR_REFRESH_100NS);
@@ -1179,6 +1234,18 @@ VOID SmDdrClose(VOID) {
     if (Sm.Gicr) {
         MmUnmapIoSpace(Sm.Gicr, 0x200000u);
         Sm.Gicr = NULL;
+    }
+    if (Sm.Ddr.UsbPhyGdsc) {
+        MmUnmapIoSpace(Sm.Ddr.UsbPhyGdsc, PAGE_SIZE);
+        Sm.Ddr.UsbPhyGdsc = NULL;
+    }
+    if (Sm.Ddr.UsbPrimGdsc) {
+        MmUnmapIoSpace(Sm.Ddr.UsbPrimGdsc, PAGE_SIZE);
+        Sm.Ddr.UsbPrimGdsc = NULL;
+    }
+    if (Sm.Ddr.TcsrUsb) {
+        MmUnmapIoSpace(Sm.Ddr.TcsrUsb, 0x2000u);
+        Sm.Ddr.TcsrUsb = NULL;
     }
     if (Sm.Ddr.GccQup) {
         MmUnmapIoSpace(Sm.Ddr.GccQup, PAGE_SIZE);

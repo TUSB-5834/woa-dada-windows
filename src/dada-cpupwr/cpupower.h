@@ -82,6 +82,13 @@ typedef struct {
     PUCHAR Pcie0Gdsc;           /* 0x0016B000 (1 page RO) for PCIE_0_GDSC PWR_ON interlock */
     PUCHAR Gcc52;               /* 0x00152000 (1 page RW) for atomic QUP1/QUP2 SS3 clock gate */
     PUCHAR GccQup;              /* 0x00123000 (1 page RO) for QUP1/QUP2 M_AHB CLK_OFF poll */
+    PUCHAR TcsrUsb;             /* 0x0F206000 (2 pages RW) for tcsr_usb2/usb3_clkref_en */
+    PUCHAR UsbPrimGdsc;         /* 0x00139000 (1 page RO) for USB30_PRIM_GDSC PWR_ON check */
+    PUCHAR UsbPhyGdsc;          /* 0x00150000 (1 page RW) for USB3_PHY_GDSC screen-off collapse */
+    ULONG UsbPhyGated;
+    ULONG SavedTcsrUsb2;
+    ULONG SavedTcsrUsb3;
+    ULONG SavedUsbPhyGdsc;
     volatile LONG QupGateLock;
     volatile LONG QupGated;
     ULONG SavedGcc52008;
