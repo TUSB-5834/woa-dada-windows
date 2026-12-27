@@ -19,7 +19,7 @@
 #include "aaa_ctrl.h"
 #include "actuator_ois_flash.h"
 #include "../platform/lock.h"
-#include "../dada-touch/drv/smmu_broker.h"
+#include "smmu_legacy_compat.h"
 #include "../qcom-cam/mnoc-qos.h"
 
 #define CMD_DB_MAGIC                  0x0C0330DBu
