@@ -212,6 +212,7 @@ WcnCeReapSource (PWCN_DEVICE Dev, ULONG Pipe)
     if(!Ring->Source||!Dev->Ce.Rdp.Va||!Ring->Desc.Va||!Ring->Buffers.Va)return STATUS_DEVICE_NOT_READY;
     if(Dev->Ce.SourceFailed)return STATUS_DEVICE_HARDWARE_ERROR;
     if(!Ring->Entries||!Ring->EntrySize||Ring->EntrySize%4||Ring->Head>=Ring->Entries||Ring->Tail>=Ring->Entries)goto Bad;
+    if(Ring->Head==Ring->Tail)return STATUS_SUCCESS;
     Words=Ring->EntrySize/4;
     if(Ring->Entries>MAXULONG/Words||Ring->Buffers.Length<(SIZE_T)Ring->Entries*WCN_CE_RX_BUFFER_SIZE||Ring->Desc.Length<(SIZE_T)Ring->Entries*Ring->EntrySize)goto Bad;
     Raw=Ring->SourceMmio?WcnRead(Dev,WCN_CE_SRC_BASE+Pipe*WCN_CE_STRIDE+WCN_CE_RING_TP):((volatile ULONG*)Dev->Ce.Rdp.Va)[64+Pipe];

@@ -230,6 +230,7 @@ static struct {
     KEVENT WakeEvent;
     volatile LONG Busy;
     volatile LONG Stopping;
+    volatile LONG64 LastActivityTime;
     PKTHREAD PollThread;
 
     BOOLEAN Started;
@@ -872,7 +873,6 @@ static VOID IpaPollThreadFn(PVOID ctx) {
     UNREFERENCED_PARAMETER(ctx);
     KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
 
-    ULONGLONG last_active = 0ULL;
     ULONG burst_spins = 0u;
     ULONG stall_spins = 0u;
     while (!InterlockedCompareExchange(&gIpa.Stopping, 0, 0)) {
@@ -893,7 +893,7 @@ static VOID IpaPollThreadFn(PVOID ctx) {
         }
 
         if (work > 0u) {
-            last_active = KeQueryInterruptTime();
+            InterlockedExchange64(&gIpa.LastActivityTime, (LONG64)KeQueryInterruptTime());
             stall_spins = 0u;
             burst_spins++;
             if ((burst_spins & 31u) == 0u) {
@@ -904,26 +904,44 @@ static VOID IpaPollThreadFn(PVOID ctx) {
         }
 
         burst_spins = 0u;
-        if (gIpa.DataEnabled && last_active != 0ULL) {
-            ULONGLONG now = KeQueryInterruptTime();
+        ULONGLONG now = KeQueryInterruptTime();
+        ULONGLONG last_active = (ULONGLONG)InterlockedCompareExchange64(&gIpa.LastActivityTime, 0, 0);
+        ULONGLONG idle_100ns = (last_active != 0ULL && now >= last_active) ? (now - last_active) : MAXULONGLONG;
+
+        if (gIpa.DataEnabled && idle_100ns < 40000ULL) {
             /* Adaptive NAPI-like 4ms active window: 50us poll bypasses Windows 15.625ms timer tick */
-            if (now >= last_active && (now - last_active) < 40000ULL) {
-                KeStallExecutionProcessor(50);
-                stall_spins++;
-                if ((stall_spins & 7u) == 0u) {
-                    LARGE_INTEGER zero = { .QuadPart = 0 };
-                    KeDelayExecutionThread(KernelMode, FALSE, &zero);
-                }
-                continue;
+            KeStallExecutionProcessor(50);
+            stall_spins++;
+            if ((stall_spins & 7u) == 0u) {
+                LARGE_INTEGER zero = { .QuadPart = 0 };
+                KeDelayExecutionThread(KernelMode, FALSE, &zero);
             }
+            continue;
         }
         stall_spins = 0u;
 
         LARGE_INTEGER timeout;
-        timeout.QuadPart = gIpa.DataEnabled ? -10000LL : -200000LL; /* 1 ms active idle, 20 ms off */
+        BOOLEAN display_on = DadaModemIsDisplayOn();
+        if (gIpa.DataEnabled) {
+            if (idle_100ns < 20000000ULL) {
+                /* Active session (< 2 s since last TX/RX): 1 ms poll for low RTT */
+                timeout.QuadPart = -10000LL;
+            } else {
+                /* Quiet data plane: 20 ms screen-on (> Perf CL5 break-even), 100 ms screen-off */
+                timeout.QuadPart = display_on ? -200000LL : -1000000LL;
+            }
+        } else {
+            timeout.QuadPart = display_on ? -500000LL : -2500000LL;
+        }
         KeWaitForSingleObject(&gIpa.WakeEvent, Executive, KernelMode, FALSE, &timeout);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+VOID DadaIpaWake(VOID) {
+    if (gIpa.Started && gIpa.LockInit && !InterlockedCompareExchange(&gIpa.Stopping, 0, 0)) {
+        KeSetEvent(&gIpa.WakeEvent, IO_NO_INCREMENT, FALSE);
+    }
 }
 
 VOID DadaIpaSetDevice(WDFDEVICE device) {
@@ -1125,6 +1143,7 @@ NTSTATUS DadaIpaStart(DADA_MODEM_IPA_STATUS *status_out) {
     /* Step 15: Start background polling thread */
     gIpa.LastStep = 15u;
     InterlockedExchange(&gIpa.Stopping, 0);
+    InterlockedExchange64(&gIpa.LastActivityTime, 0);
     HANDLE th = NULL;
     st = PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL, NULL, NULL, IpaPollThreadFn, NULL);
     if (!NT_SUCCESS(st)) goto fail;
@@ -1180,6 +1199,7 @@ NTSTATUS DadaIpaEnableData(DADA_MODEM_IPA_STATUS *status_out) {
     gIpa.DataEnabled = TRUE;
     gIpa.LastStep = 200u;
     gIpa.LastStatus = STATUS_SUCCESS;
+    InterlockedExchange64(&gIpa.LastActivityTime, (LONG64)KeQueryInterruptTime());
     KeSetEvent(&gIpa.WakeEvent, IO_NO_INCREMENT, FALSE);
     DadaIpaGetStatus(status_out);
     return STATUS_SUCCESS;
@@ -1217,6 +1237,7 @@ NTSTATUS DadaIpaTx(const UCHAR *data, ULONG len) {
     GsiChDoorbell(c);
     KeReleaseSpinLock(&gIpa.TxLock, irql);
 
+    InterlockedExchange64(&gIpa.LastActivityTime, (LONG64)KeQueryInterruptTime());
     KeSetEvent(&gIpa.WakeEvent, IO_NO_INCREMENT, FALSE);
     return STATUS_SUCCESS;
 }
@@ -1242,7 +1263,6 @@ NTSTATUS DadaIpaRx(ULONG timeout_ms, DADA_MODEM_IPA_RX_REP *rep) {
         }
         KeReleaseSpinLock(&gIpa.RxLock, irql);
         if (pass == 0u && timeout_ms > 0u) {
-            KeSetEvent(&gIpa.WakeEvent, IO_NO_INCREMENT, FALSE);
             LARGE_INTEGER to;
             to.QuadPart = -(LONGLONG)timeout_ms * 10000LL;
             NTSTATUS wst = KeWaitForSingleObject(&gIpa.RxEvent, Executive, KernelMode, FALSE, &to);

@@ -80,6 +80,8 @@ static struct {
     PUCHAR Smp2pIn;
     ULONG Smp2pInSize;
     PUCHAR Smp2pOut;
+    volatile LONG Smp2pSleepDirty;
+    ULONG Smp2pSleepSent;
     PUCHAR Desc;
     PUCHAR TxFifo;
     ULONG TxLength;
@@ -166,7 +168,11 @@ static NTSTATUS DisplayPowerCallback(LPCGUID setting_guid, PVOID value, ULONG va
     if (setting_guid && value && value_len >= sizeof(ULONG) &&
         RtlCompareMemory(setting_guid, &kConsoleDisplayStateGuid, sizeof(GUID)) == sizeof(GUID)) {
         ULONG state = *(const ULONG *)value;
-        InterlockedExchange(&gBus.DisplayPowerOn, state != 0u ? 1 : 0);
+        LONG next = state != 0u ? 1 : 0;
+        if (InterlockedExchange(&gBus.DisplayPowerOn, next) != next) {
+            InterlockedExchange(&gBus.Smp2pSleepDirty, 1);
+            if (gBus.Running) KeSetEvent(&gBus.WakeEvent, IO_NO_INCREMENT, FALSE);
+        }
     }
     return STATUS_SUCCESS;
 }
@@ -1294,19 +1300,53 @@ static BOOLEAN EnsureSmemAndGlinkReady(VOID) {
             gBus.LinkStatus = STATUS_DEVICE_NOT_READY;
             return FALSE;
         }
-        if (Rd32(gBus.Smp2pOut, 0) != DADA_SMP2P_MAGIC) {
+        /* SM8750 ADSP SMP2P negotiates version 1 (matching upstream Linux drivers/soc/qcom/smp2p.c
+         * and live ADSP_IN/MPSS_IN ver=1, feat=1). Publish BOTH standard outbound entries:
+         *   entry[0] @ +20: "master-kernel" (state = 0)
+         *   entry[1] @ +40: "sleepstate"    (bit 12 = PROC_AWAKE_ID: 0x1000 awake, 0x0000 asleep)
+         * so ADSP qsh_process (sleepstate_see) cleanly pauses non-wakeup SEE threads on lock-screen
+         * instead of hitting sns_watchdog.c:84 timeout during Windows DRIPS. */
+        UCHAR ver = (gBus.Smp2pIn != NULL && READ_REGISTER_UCHAR(gBus.Smp2pIn + 4) != 0)
+                    ? READ_REGISTER_UCHAR(gBus.Smp2pIn + 4) : 1u;
+        if (ver > 1u) ver = 1u;
+        if (Rd32(gBus.Smp2pOut, 0) != DADA_SMP2P_MAGIC ||
+            (Rd32(gBus.Smp2pOut, 4) & 0xFFu) != ver ||
+            Rd16(gBus.Smp2pOut, 14) < 2u) {
             for (ULONG i = 0; i < DADA_SMP2P_ITEM_SIZE; i += 4) Wr32(gBus.Smp2pOut, i, 0);
             Wr32(gBus.Smp2pOut, 0, DADA_SMP2P_MAGIC);
             Wr16(gBus.Smp2pOut, 8, 0);
             Wr16(gBus.Smp2pOut, 10, 2);
             Wr16(gBus.Smp2pOut, 12, 16);
-            Wr16(gBus.Smp2pOut, 14, 0);
+            /* Entry 0 at offset 20: "master-kernel" */
+            Wr32(gBus.Smp2pOut, 20, 0x7473616Du); /* "mast" */
+            Wr32(gBus.Smp2pOut, 24, 0x6B2D7265u); /* "er-k" */
+            Wr32(gBus.Smp2pOut, 28, 0x656E7265u); /* "erne" */
+            Wr32(gBus.Smp2pOut, 32, 0x0000006Cu); /* "l\0\0\0" */
+            Wr32(gBus.Smp2pOut, 36, 0u);
+            /* Entry 1 at offset 40: "sleepstate" (bit 12 = PROC_AWAKE_ID) */
+            ULONG awake_val = InterlockedCompareExchange(&gBus.DisplayPowerOn, 0, 0) ? 0x00001000u : 0u;
+            Wr32(gBus.Smp2pOut, 40, 0x65656C73u); /* "slee" */
+            Wr32(gBus.Smp2pOut, 44, 0x61747370u); /* "psta" */
+            Wr32(gBus.Smp2pOut, 48, 0x00006574u); /* "te\0\0" */
+            Wr32(gBus.Smp2pOut, 52, 0u);
+            Wr32(gBus.Smp2pOut, 56, awake_val);
+            gBus.Smp2pSleepSent = awake_val;
+            InterlockedExchange(&gBus.Smp2pSleepDirty, 0);
             KeMemoryBarrier();
-            UCHAR ver = (gBus.Smp2pIn != NULL && READ_REGISTER_UCHAR(gBus.Smp2pIn + 4) != 0)
-                        ? READ_REGISTER_UCHAR(gBus.Smp2pIn + 4) : 2u;
+            Wr16(gBus.Smp2pOut, 14, 2);
+            KeMemoryBarrier();
             Wr32(gBus.Smp2pOut, 4, (1u << 8) | ver);
+            KeMemoryBarrier();
         }
         KickIpcc(DADA_IPCC_SIGNAL_SMP2P);
+    } else if (InterlockedExchange(&gBus.Smp2pSleepDirty, 0) != 0) {
+        ULONG awake_val = InterlockedCompareExchange(&gBus.DisplayPowerOn, 0, 0) ? 0x00001000u : 0u;
+        if (awake_val != gBus.Smp2pSleepSent && Rd16(gBus.Smp2pOut, 14) >= 2u) {
+            Wr32(gBus.Smp2pOut, 56, awake_val);
+            KeMemoryBarrier();
+            gBus.Smp2pSleepSent = awake_val;
+            KickIpcc(DADA_IPCC_SIGNAL_SMP2P);
+        }
     }
     if (!gBus.Desc || !gBus.TxFifo) {
         ULONG desc_len = 0;
@@ -1905,6 +1945,39 @@ VOID DadaTransportControlIo(WDFQUEUE queue, WDFREQUEST request, size_t out_len, 
         return;
     }
     WdfRequestComplete(request, STATUS_INVALID_DEVICE_REQUEST);
+}
+
+ULONG DadaTransportReadAdspSmp2pBits(VOID) {
+    PUCHAR smp2p = gBus.Smp2pIn;
+    ULONG sz = gBus.Smp2pInSize;
+    if (!smp2p && gBus.Smem && gBus.Partition) {
+        smp2p = SmemFind(DADA_SMP2P_IN_ITEM, &sz);
+    }
+    if (!smp2p || sz < 20u || Rd32(smp2p, 0) != DADA_SMP2P_MAGIC) return 0u;
+    USHORT valid_entries = Rd16(smp2p, 14u);
+    if (valid_entries > 16u) valid_entries = 16u;
+    for (USHORT i = 0; i < valid_entries; i++) {
+        ULONG off = 20u + (ULONG)i * 20u;
+        if (off + 20u > sz) break;
+        CHAR name[17];
+        for (ULONG c = 0; c < 16u; c += 4u) {
+            ULONG w = Rd32(smp2p, off + c);
+            RtlCopyMemory(name + c, &w, 4u);
+        }
+        name[16] = 0;
+        if (RtlEqualMemory(name, "slave-kernel", 13u)) {
+            return Rd32(smp2p, off + 16u);
+        }
+    }
+    return 0u;
+}
+
+BOOLEAN DadaTransportIsAdspReady(VOID) {
+    return gBus.VersionReady ? TRUE : FALSE;
+}
+
+BOOLEAN DadaTransportIsDisplayOn(VOID) {
+    return InterlockedCompareExchange(&gBus.DisplayPowerOn, 0, 0) != 0 ? TRUE : FALSE;
 }
 
 BOOLEAN DadaTransportIsAdspAlive(VOID) {

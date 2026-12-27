@@ -6,13 +6,55 @@
 
 typedef struct { ULONG Status,Address,Type,Size,MessageSize,Dropped,RxWatermark,TxWatermark,RxRequest,TxRequest,Read,Write; } HFI_QUEUE;
 typedef struct { ULONG Version,Size,Offset,Stride,Count,Active; HFI_QUEUE Queue[3]; } HFI_TABLE;
-#if defined(DADA_RENDER_ONLY) || defined(DADA_UNIFIED_GPU)
+#if defined(DADA_RENDER_ONLY) || defined(DADA_UNIFIED_GPU) || defined(QCDX_KM_8750)
 PDRIVER_OBJECT DadaGpuDriverObject;
 #endif
+typedef struct {
+    WCHAR Name[64];
+    PUCHAR Data;
+    ULONG Size;
+} GPU_FW_CACHE_ENTRY;
+static GPU_FW_CACHE_ENTRY g_GpuFwCache[4];
+static volatile LONG g_GpuFwCacheLock;
+
+VOID GpuFirmwareFreeCache(VOID) {
+    while (InterlockedCompareExchange(&g_GpuFwCacheLock, 1, 0) != 0) {}
+    for (ULONG i = 0; i < RTL_NUMBER_OF(g_GpuFwCache); i++) {
+        if (g_GpuFwCache[i].Data) {
+            ExFreePoolWithTag(g_GpuFwCache[i].Data, GPU_TAG);
+            g_GpuFwCache[i].Data = NULL;
+            g_GpuFwCache[i].Size = 0;
+            g_GpuFwCache[i].Name[0] = L'\0';
+        }
+    }
+    InterlockedExchange(&g_GpuFwCacheLock, 0);
+}
+
 NTSTATUS GpuFirmware(PCWSTR name,PUCHAR *data,PULONG size) {
+    if (!name || !data || !size) return STATUS_INVALID_PARAMETER;
+    /* Fast path: serve from NonPagedPool RAM cache so GpuStart() on standby wake
+     * NEVER calls ZwCreateFile/NTFS/UFS while storage or Power Manager is resuming. */
+    while (InterlockedCompareExchange(&g_GpuFwCacheLock, 1, 0) != 0) {}
+    for (ULONG i = 0; i < RTL_NUMBER_OF(g_GpuFwCache); i++) {
+        if (g_GpuFwCache[i].Data && _wcsicmp(g_GpuFwCache[i].Name, name) == 0) {
+            ULONG cachedSize = g_GpuFwCache[i].Size;
+            PUCHAR copy = ExAllocatePool2(POOL_FLAG_NON_PAGED, cachedSize, GPU_TAG);
+            if (copy) {
+                RtlCopyMemory(copy, g_GpuFwCache[i].Data, cachedSize);
+                *data = copy;
+                *size = cachedSize;
+                InterlockedExchange(&g_GpuFwCacheLock, 0);
+                return STATUS_SUCCESS;
+            }
+            InterlockedExchange(&g_GpuFwCacheLock, 0);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
+    InterlockedExchange(&g_GpuFwCacheLock, 0);
+
     UNICODE_STRING path;RtlInitUnicodeString(&path,name);
     HANDLE directory = NULL;
-#if defined(DADA_RENDER_ONLY) || defined(DADA_UNIFIED_GPU)
+#if defined(DADA_RENDER_ONLY) || defined(DADA_UNIFIED_GPU) || defined(QCDX_KM_8750)
     NTSTATUS openStatus = IoGetDriverDirectory(DadaGpuDriverObject, DriverDirectoryImage, 0, &directory);
     if (!NT_SUCCESS(openStatus)) return openStatus;
 #endif
@@ -33,7 +75,35 @@ NTSTATUS GpuFirmware(PCWSTR name,PUCHAR *data,PULONG size) {
             if(!NT_SUCCESS(status)){ExFreePoolWithTag(*data,GPU_TAG);*data=NULL;}
         }
     }
-    ZwClose(file);return status;
+    ZwClose(file);
+    if (NT_SUCCESS(status) && *data && *size) {
+        PUCHAR cached = ExAllocatePool2(POOL_FLAG_NON_PAGED, *size, GPU_TAG);
+        if (cached) {
+            RtlCopyMemory(cached, *data, *size);
+            while (InterlockedCompareExchange(&g_GpuFwCacheLock, 1, 0) != 0) {}
+            BOOLEAN stored = FALSE;
+            for (ULONG i = 0; i < RTL_NUMBER_OF(g_GpuFwCache); i++) {
+                if (g_GpuFwCache[i].Data && _wcsicmp(g_GpuFwCache[i].Name, name) == 0) {
+                    stored = TRUE;
+                    break;
+                }
+                if (!g_GpuFwCache[i].Data) {
+                    SIZE_T nlen = wcslen(name);
+                    if (nlen < RTL_NUMBER_OF(g_GpuFwCache[i].Name)) {
+                        RtlCopyMemory(g_GpuFwCache[i].Name, name, (nlen + 1) * sizeof(WCHAR));
+                        g_GpuFwCache[i].Data = cached;
+                        g_GpuFwCache[i].Size = *size;
+                        stored = TRUE;
+                        cached = NULL;
+                    }
+                    break;
+                }
+            }
+            InterlockedExchange(&g_GpuFwCacheLock, 0);
+            if (cached) ExFreePoolWithTag(cached, GPU_TAG);
+        }
+    }
+    return status;
 }
 static NTSTATUS Allocate(GPU *g,GPU_BO *bo,ULONG vm,ULONG size,ULONGLONG address) {
     NTSTATUS status=GpuAllocate(bo,size);
@@ -102,7 +172,43 @@ static NTSTATUS Send(GPU *g,ULONG id,PULONG data,ULONG words) {
 }
 static NTSTATUS Bandwidth(GPU *g,PULONG bw) {
     ULONG addr=0,aux=0,n=0;NTSTATUS status;
-    RtlZeroMemory(bw,160*sizeof(ULONG));bw[1]=g->PerfCount?g->PerfCount:2;bw[2]=1;bw[3]=3;bw[4]=1;
+    RtlZeroMemory(bw,160*sizeof(ULONG));
+#ifdef QCDX_KM_8750
+    /*
+     * Keep bw_index = 0 as UNVOTE (0x40000000) EXCLUSIVELY for true GMU Slumber
+     * (HFI_H2F_MSG_PREPARE_SLUMBER id=33 right before GMU_CM3_SYSRESET=1).
+     * NEVER place UNVOTE at bw_index = 1 while GMU Cortex-M3 is running out of DDR
+     * (g->Cache / g->Hfi live in LPDDR5X; dropping GPU DRV 9 DDR vote while GMU is
+     * awake causes an instant bus hang when APSS Mode 1 collapses LPDDR5X!).
+     */
+    ULONG uniqueBw[16];
+    ULONG bwCount=1u;
+    uniqueBw[0]=0u;
+    RtlZeroMemory(g->PerfBwIndex,sizeof(g->PerfBwIndex));
+    if(g->PerfCount>1u) {
+        for(ULONG p=1u;p<g->PerfCount;p++) {
+            ULONG b=g->PerfBw[p]?g->PerfBw[p]:2136718u;
+            ULONG idx=0u;
+            for(ULONG k=1u;k<bwCount;k++) {
+                if(uniqueBw[k]==b){idx=k;break;}
+            }
+            if(!idx) {
+                if(bwCount<16u){idx=bwCount++;uniqueBw[idx]=b;}
+                else idx=bwCount-1u;
+            }
+            g->PerfBwIndex[p]=idx;
+        }
+    } else {
+        uniqueBw[1]=2136718u;
+        bwCount=2u;
+        g->PerfBwIndex[1]=1u;
+    }
+    g->BwCount=bwCount;
+    bw[1]=bwCount;
+#else
+    bw[1]=g->PerfCount?g->PerfCount:2;
+#endif
+    bw[2]=1;bw[3]=3;bw[4]=1;
     status=GpuDb(g,"CN0",&addr,&aux,&n);
     if(!NT_SUCCESS(status))return status;
     bw[6]=addr;bw[12]=0x40000000;bw[18]=0x60000001;
@@ -117,11 +223,16 @@ static NTSTATUS Bandwidth(GPU *g,PULONG bw) {
     for(ULONG i=0;i<3;i++) {
         ULONG commit=i==2 || vcd[i]!=vcd[i+1]?0x40000000:0;
         bw[32+i]=commit;if(commit)bw[5]|=1u<<i;
+#ifdef QCDX_KM_8750
+        for(ULONG j=1;j<bw[1];j++) {
+            ULONG bandwidth=uniqueBw[j];
+#else
         for(ULONG j=1;j<bw[1];j++) {
             ULONG bandwidth=g->PerfCount?g->PerfBw[j]:2136718;
+#endif
             if(i==2) {
                 ULONG acvVote=bandwidth>=10687500u?4u:0u;
-                bw[32+j*8+i]=commit|0x20000000|acvVote;
+                bw[32+j*8+i]=acvVote?(commit|0x20000000u|acvVote):commit;
             } else {
                 ULONGLONG peak=(ULONGLONG)bandwidth*widths[i]*1000/((i?4:16)*units[i]);
                 ULONG vote=(ULONG)min(max(peak,1),0x3FFF);
@@ -190,32 +301,119 @@ static NTSTATUS Configure(GPU *g) {
         g->PerfKhz[index]=opp->Khz;g->PerfBw[index]=opp->Bandwidth;
         if(opp->Acd){acd[2]|=1u<<index;acd[5+acd[4]++]=opp->Acd;}
     }
+#ifdef QCDX_KM_8750
+    g->DownSamples=g->CoolingBand=0;
+    g->CoolingLast=0;
+    g->GpuUtilPct=0;
+    g->ClxStatus=0;
+    g->IfpcArmed=0;
+    g->IfpcActive=0;
+#else
     g->MaxKhz=g->FixedKhz=g->DownSamples=g->CoolingBand=0;
+#endif
     perf[3]=g->PerfCount;ULONG at=5+g->PerfCount*3;
     perf[at++]=2;perf[at++]=2;perf[at++]=0;perf[at++]=0;perf[at++]=cx;perf[at++]=500000;
     status=Send(g,15,perf,at);if(!NT_SUCCESS(status))return status;
     ULONG bw[160];status=Bandwidth(g,bw);if(!NT_SUCCESS(status))return status;
     status=Send(g,3,bw,RTL_NUMBER_OF(bw));if(!NT_SUCCESS(status))return status;
     if(acd[2]) {
-        status=AcdPower();if(!NT_SUCCESS(status))return status;
+        static volatile LONG sAcdQmpDone=0;
+        if(InterlockedCompareExchange(&sAcdQmpDone,0,0)==0) {
+            status=AcdPower();
+            if(!NT_SUCCESS(status))return status;
+            InterlockedExchange(&sAcdQmpDone,1);
+        }
         ULONG feature[]={0,12,1,0};status=Send(g,11,feature,RTL_NUMBER_OF(feature));if(!NT_SUCCESS(status))return status;
         status=Send(g,7,acd,RTL_NUMBER_OF(acd));if(!NT_SUCCESS(status))return status;
+#ifdef QCDX_KM_8750
+        /* Match Xiaomi 15 Android gen8_hfi_send_acd_feature_ctrl post-table SET_VALUE(0x70, 0x2C). */
+        ULONG acdVal[]={0,0x70u,0x2Cu,0};
+        if(NT_SUCCESS(Send(g,13,acdVal,RTL_NUMBER_OF(acdVal))))g->ClxStatus|=4u;
+#endif
     }
+#ifdef QCDX_KM_8750
+    /*
+     * Enable GMU CLX (Feature 21 + Gen8 14-word threshold table msg 8), matching
+     * Xiaomi 15 Android msm_kgsl.ko gen8_hfi_send_clx_feature_ctrl. Non-fatal if
+     * firmware declines so boot stays resilient.
+     */
+    {
+        ULONG clxFeat[]={0,21u,1u,0};
+        if(NT_SUCCESS(Send(g,11,clxFeat,RTL_NUMBER_OF(clxFeat)))) {
+            g->ClxStatus|=1u;
+            ULONG clxTbl[]={
+                0,0x00020001u,0x31370000u,0,0,1u,0,100u,
+                0x30770000u,0,0,1u,0,50u
+            };
+            if(NT_SUCCESS(Send(g,8,clxTbl,RTL_NUMBER_OF(clxTbl))))g->ClxStatus|=2u;
+        }
+    }
+    /*
+     * Enable GMU IFPC (Feature 9 + hysteresis in 19.2 MHz XO ticks, default 0x1680 = 300 us),
+     * matching Xiaomi 15 Android msm_kgsl.ko gen8_hfi_send_ifpc_feature_ctrl (0x5d048).
+     * When EnableIfpc == 2 (boot-safe armed mode), HFI feature 9 is armed here while
+     * OOB_BOOT_SLUMBER stays held until hot-flipped to 1.
+     */
+    if(g->EnableIfpc!=0u) {
+        ULONG hyst=g->IfpcHyst?g->IfpcHyst:0x1680u;
+        if(hyst<0x0F00u)hyst=0x0F00u;
+        if(hyst>0xFFFFu)hyst=0xFFFFu;
+        ULONG ifpcFeat[]={0,9u,1u,hyst};
+        if(NT_SUCCESS(Send(g,11,ifpcFeat,RTL_NUMBER_OF(ifpcFeat)))) {
+            g->IfpcArmed=1u;
+            g->ClxStatus|=8u;
+        }
+    }
+#endif
     ULONG start[]={0,0};status=Send(g,14,start,2);
+#ifdef QCDX_KM_8750
+    /* Match Xiaomi 15 gen8_hfi_start (0x5d538 -> 0x5d558) + gen8_gpu_boot (0x5a868 -> 0x5a888):
+     * set initial DCVS vote here; HFI_MSG_START (10) and GMU power counters run in
+     * GpuGmuNotifyGpuStart() right after OOB_BOOT_SLUMBER is acquired in Core(). */
+    if(NT_SUCCESS(status))status=GpuSetFrequency(g,1);
+#else
     if(NT_SUCCESS(status))status=Send(g,10,start,1);
     if(NT_SUCCESS(status))status=GpuSetFrequency(g,1);
     if(NT_SUCCESS(status)) {
         Gw(g,REG_A6XX_GPU_GMU_AO_GPU_CX_BUSY_MASK,0xff000000u);
-        Gw(g,0x1fc40,(Gr(g,0x1fc40)&~255u)|32);Gw(g,0x1fc10,1);
+        Gw(g,REG_A6XX_GMU_POWER_COUNTER_SELECT_0,(Gr(g,REG_A6XX_GMU_POWER_COUNTER_SELECT_0)&~255u)|32u);
+        Gw(g,REG_A6XX_GMU_POWER_COUNTER_ENABLE,1u);
+        g->PerfLast=KeQueryInterruptTime();g->BusyLast=((ULONGLONG)Gr(g,0x1fca1)<<32)|Gr(g,0x1fca0);
+    }
+#endif
+    return status;
+}
+#ifdef QCDX_KM_8750
+NTSTATUS GpuGmuNotifyGpuStart(GPU *g) {
+    ULONG start[]={0,0};
+    NTSTATUS status=Send(g,10,start,1);
+    if(NT_SUCCESS(status)) {
+        Gw(g,REG_A6XX_GPU_GMU_AO_GPU_CX_BUSY_MASK,0xff000000u);
+        Gw(g,REG_A6XX_GMU_POWER_COUNTER_SELECT_0,(Gr(g,REG_A6XX_GMU_POWER_COUNTER_SELECT_0)&~255u)|32u);
+        /* Match Xiaomi 15 Android gen8_start (0x51980): select XOCLK_4 = 4 (hardware IFPC collapse count). */
+        Gw(g,REG_A6XX_GMU_POWER_COUNTER_SELECT_1,4u);
+        Gw(g,REG_A6XX_GMU_POWER_COUNTER_ENABLE,1u);
         g->PerfLast=KeQueryInterruptTime();g->BusyLast=((ULONGLONG)Gr(g,0x1fca1)<<32)|Gr(g,0x1fca0);
     }
     return status;
 }
+#endif
 NTSTATUS GpuSetFrequency(GPU *g,ULONG index) {
     if(KeGetCurrentIrql()!=PASSIVE_LEVEL || !index || index>=g->PerfCount)return STATUS_INVALID_PARAMETER;
-    ULONG message[]={0,1,index,index};NTSTATUS status=Send(g,30,message,4);
+#ifdef QCDX_KM_8750
+    ULONG bwIdx=(g->PerfBwIndex[index]>=1u && g->PerfBwIndex[index]<g->BwCount)?g->PerfBwIndex[index]:1u;
+    ULONG message[]={0,1,index,bwIdx};
+#else
+    ULONG message[]={0,1,index,index};
+#endif
+    NTSTATUS status=Send(g,30,message,4);
 
-    if(NT_SUCCESS(status)){g->PerfIndex=index;}
+    if(NT_SUCCESS(status)){
+        g->PerfIndex=index;
+#ifdef QCDX_KM_8750
+        InterlockedExchange(&g->StandbyBwZero,0);
+#endif
+    }
     return status;
 }
 LONG GpuTemperature(GPU *g) {
@@ -226,6 +424,24 @@ LONG GpuTemperature(GPU *g) {
     }
     return temperature;
 }
+#ifdef QCDX_KM_8750
+LONG GpuCpuTemperature(GPU *g,LONG *perfMaxOut,LONG *primeMaxOut) {
+    LONG domainMax[2]={MINLONG,MINLONG};
+    static const ULONG kMaxSensor[2]={14u,6u};
+    for(ULONG d=0;d<2;d++) {
+        if(!g->CpuThermal[d])continue;
+        for(ULONG i=1;i<=kMaxSensor[d];i++) {
+            ULONG raw=GpuRead(g->CpuThermal[d],0xA0+i*4);
+            LONG value=((LONG)(raw<<20))>>20;
+            if(raw!=MAXULONG && (raw&(1u<<21)) && value>=-400 && value<=2000)
+                domainMax[d]=max(domainMax[d],value);
+        }
+    }
+    if(perfMaxOut)*perfMaxOut=domainMax[0];
+    if(primeMaxOut)*primeMaxOut=domainMax[1];
+    return max(domainMax[0],domainMax[1]);
+}
+#endif
 static VOID GovernLocked(GPU *g) {
     if(!g->Online || !g->PerfCount || g->Fault)return;
     ULONGLONG now=KeQueryInterruptTime(),elapsed=now-g->PerfLast;
@@ -234,28 +450,112 @@ static VOID GovernLocked(GPU *g) {
     ULONGLONG busy=((ULONGLONG)high<<32)|low,delta=busy>=g->BusyLast?busy-g->BusyLast:0,ticks=elapsed*192/100;
     g->PerfLast=now;g->BusyLast=busy;
     ULONG utilization=delta>=ticks?100:(ULONG)(delta*100/ticks);
+#ifdef QCDX_KM_8750
+    g->GpuUtilPct=utilization;
+    if(g->PerfIndex<GPU_PERF_LEVELS) {
+        InterlockedExchangeAdd64(&g->FreqResidency[g->PerfIndex],(LONG64)ticks);
+    }
+    ULONGLONG busyTicks=delta<ticks?delta:ticks;
+    InterlockedExchangeAdd64(&g->PowerActiveTicks,(LONG64)busyTicks);
+    InterlockedExchangeAdd64(&g->PowerIdleTicks,(LONG64)(ticks-busyTicks));
+    InterlockedExchange(&g->IfpcCount,(LONG)Gr(g,REG_A6XX_GMU_POWER_COUNTER_XOCLK_4_L));
+#endif
     LONG temperature=GpuTemperature(g);
-    if(temperature!=MINLONG)g->CoolingBand=GpuCoolingBand(g->CoolingBand,temperature);
     ULONG maximum=g->PerfCount-1;
     if(g->MaxKhz)while(maximum>1 && g->PerfKhz[maximum]>g->MaxKhz)maximum--;
-    ULONG limit=GpuCoolingKhz(g->CoolingBand);
-    if(limit)while(maximum>1 && g->PerfKhz[maximum]>limit)maximum--;
-    if(temperature==MINLONG)maximum=1;
     KIRQL old;KeAcquireSpinLock(&g->RingLock,&old);
     ULONGLONG completed=g->Memory.Cpu?*(volatile ULONGLONG *)g->Memory.Cpu:0;
+#ifdef QCDX_KM_8750
+    BOOLEAN pending=!GpuAllRingsIdle(g);
+#else
     BOOLEAN pending=g->Submitted>completed;
+#endif
     ULONGLONG lastSubmit=g->LastSubmitTime;
     KeReleaseSpinLock(&g->RingLock,old);
     if(!pending)g->PendingSince=0;
     else if(!g->PendingSince || completed!=g->PendingCompleted)g->PendingSince=now;
     g->PendingCompleted=completed;
     BOOLEAN slow=pending && g->PendingSince && now-g->PendingSince>=200000;
+#ifdef QCDX_KM_8750
+    BOOLEAN active=pending || (lastSubmit && now>=lastSubmit && (now-lastSubmit)<2500000ULL);
+    if(!active && utilization<=2u) {
+        g->SmoothUtilPct=utilization;
+    } else if(g->SmoothUtilPct==0u && utilization>2u) {
+        g->SmoothUtilPct=utilization;
+    } else {
+        g->SmoothUtilPct=(g->SmoothUtilPct*3u+utilization+2u)/4u;
+    }
+    ULONG maxBand=g->PerfCount>2?g->PerfCount-2:0;
+    if(temperature!=MINLONG) {
+        ULONG targetDeciC=g->ThermalTargetDeciC?g->ThermalTargetDeciC:1100u;
+        ULONG emergDeciC=g->ThermalEmergDeciC?g->ThermalEmergDeciC:1180u;
+        ULONG floorBand=maxBand;
+        if(g->ThermalFloorKhz) {
+            ULONG floorIdx=GpuChooseLevel(g->PerfKhz,g->PerfCount-1,g->ThermalFloorKhz);
+            floorBand=(g->PerfCount-1>floorIdx)?(g->PerfCount-1-floorIdx):0u;
+            if(floorBand>maxBand)floorBand=maxBand;
+        }
+        g->CoolingBand=GpuStepWiseCooling(g->CoolingBand,maxBand,floorBand,temperature,
+                                          (int)targetDeciC,(int)emergDeciC,now,&g->CoolingLast);
+    }
+    ULONG thermalMax=(g->PerfCount-1>g->CoolingBand)?(g->PerfCount-1-g->CoolingBand):1u;
+    if(maximum>thermalMax)maximum=thermalMax;
+    if(g->EnableSmartDvfs && g->CpuThermalTargetDeciC) {
+        LONG cpuT=GpuCpuTemperature(g,NULL,NULL);
+        ULONG cpuFloorKhz=g->CpuAssistFloorKhz?g->CpuAssistFloorKhz:660000u;
+        ULONG cpuFloorIdx=GpuChooseLevel(g->PerfKhz,g->PerfCount-1,cpuFloorKhz);
+        ULONG cpuFloorBand=(g->PerfCount-1>cpuFloorIdx)?(g->PerfCount-1-cpuFloorIdx):0u;
+        if(cpuFloorBand>maxBand)cpuFloorBand=maxBand;
+        g->CpuAssistBand=GpuCpuSharedCooling8750(g->CpuAssistBand,maxBand,cpuFloorBand,
+                                                 (int)cpuT,(int)g->CpuThermalTargetDeciC,
+                                                 g->SmoothUtilPct,now,&g->CpuAssistLast);
+        ULONG cpuMax=(g->PerfCount-1>g->CpuAssistBand)?(g->PerfCount-1-g->CpuAssistBand):1u;
+        if(maximum>cpuMax)maximum=cpuMax;
+    } else {
+        g->CpuAssistBand=0u;
+    }
+#else
+    if(temperature!=MINLONG)g->CoolingBand=GpuCoolingBand(g->CoolingBand,temperature);
+    ULONG limit=GpuCoolingKhz(g->CoolingBand);
+    if(limit)while(maximum>1 && g->PerfKhz[maximum]>limit)maximum--;
+#endif
+    if(temperature==MINLONG)maximum=1;
+#ifdef QCDX_KM_8750
+    BOOLEAN hold=g->RaisedAt && now>=g->RaisedAt && (now-g->RaisedAt)<1000000ULL && active;
+    ULONG target=g->FixedKhz?GpuChooseLevel(g->PerfKhz,maximum,g->FixedKhz):
+        (g->EnableSmartDvfs?
+            GpuSmartDemand8750(g->PerfKhz,g->PerfIndex,utilization,g->SmoothUtilPct,
+                               maximum,g->SmartDvfsTargetPct?g->SmartDvfsTargetPct:68u,slow,hold):
+            GpuResponsiveDemand(g->PerfKhz,g->PerfIndex,utilization,maximum,slow,hold));
+    target=g->FixedKhz?target:
+        GpuDelayDown8750(target,g->PerfIndex,utilization,maximum,active,&g->DownSamples);
+#else
     BOOLEAN hold=g->RaisedAt && now-g->RaisedAt<1000000 &&
         (pending || (lastSubmit && now-lastSubmit<=2000000));
     ULONG target=g->FixedKhz?GpuChooseLevel(g->PerfKhz,maximum,g->FixedKhz):
         GpuResponsiveDemand(g->PerfKhz,g->PerfIndex,utilization,maximum,slow,hold);
     target=GpuDelayDown(target,g->PerfIndex,utilization,maximum,&g->DownSamples);
+#endif
+#ifdef QCDX_KM_8750
+    BOOLEAN displayGated=(InterlockedCompareExchange(&g->DisplayGated,0,0)!=0);
+    BOOLEAN wasStandbyBw=(InterlockedCompareExchange(&g->StandbyBwZero,0,0)!=0);
+    if(displayGated && !pending) {
+        if(wasStandbyBw)return;
+        if(!active) {
+            /* bw_index = 1 maps to 0x40000000 UNVOTE and satisfies GMU min_bw = 1 clamp. */
+            ULONG msg[]={0u,1u,1u,1u};
+            if(NT_SUCCESS(Send(g,30,msg,4))) {
+                g->PerfIndex=1u;
+                InterlockedExchange(&g->StandbyBwZero,1);
+            }
+            return;
+        }
+    }
+    if(wasStandbyBw && !pending && !active)return;
+    if(target!=g->PerfIndex || wasStandbyBw) {
+#else
     if(target!=g->PerfIndex) {
+#endif
         ULONG previous=g->PerfIndex;
         NTSTATUS status=GpuSetFrequency(g,target);
         if(!NT_SUCCESS(status))g->Fault=(ULONG)status;
@@ -271,8 +571,8 @@ NTSTATUS GpuGmuStart(GPU *g) {
 
     if(GpuRead(g->Registers,0x50010)&(1u<<16)) {
         Gw(g,REG_A6XX_GMU_RSCC_CONTROL_REQ,2);
-        NTSTATUS status=GpuPoll(g->Registers,REG_A6XX_GMU_RSCC_CONTROL_ACK*4,2,2,10000);
-        if(NT_SUCCESS(status))status=GpuPoll(g->Registers,0x50404,MAXULONG,0,10000);
+        NTSTATUS status=GpuPoll(g->Registers,REG_A6XX_GMU_RSCC_CONTROL_ACK*4,2,2,100000);
+        if(NT_SUCCESS(status))status=GpuPoll(g->Registers,0x50404,MAXULONG,0,100000);
         Gw(g,REG_A6XX_GMU_RSCC_CONTROL_REQ,0);
         if(!NT_SUCCESS(status))return status;
     }
@@ -289,12 +589,26 @@ NTSTATUS GpuGmuStart(GPU *g) {
     status=GpuRscWrite(g,bw[6],bw[18]);
     for(ULONG i=0;i<2 && NT_SUCCESS(status);i++)status=GpuRscWrite(g,bw[24+i],bw[40+i]);
     if(!NT_SUCCESS(status))return status;
+#ifdef QCDX_KM_8750
+    /* Match Xiaomi 15 Android gen8_gmu_register_config (0x576fc): initialize GMU_PWR_COL_STATE = 0xF. */
+    Gw(g,REG_A8XX_GMU_PWR_COL_STATE,0xFu);
+#endif
     Gw(g,REG_A8XX_GPU_GMU_CX_GMU_CX_FALNEXT_INTF,1);
     Gw(g,REG_A8XX_GPU_GMU_CX_GMU_CX_FAL_INTF,1);
     Gw(g,REG_A6XX_GMU_CM3_SYSRESET,1);Gw(g,REG_A6XX_GMU_CM3_FW_INIT_RESULT,0);
     Gw(g,REG_A6XX_GMU_CM3_BOOT_CONFIG,2);
     Gw(g,REG_A6XX_GMU_HFI_QTBL_ADDR,(ULONG)g->Hfi.Address);Gw(g,REG_A6XX_GMU_HFI_QTBL_INFO,1);
-    Gw(g,REG_A6XX_GMU_AHB_FENCE_RANGE_0,0x80C808C0);Gw(g,REG_A6XX_GMU_CM3_CFG,0x4052);
+#ifdef QCDX_KM_8750
+    /* Match Linux mainline a6xx_gmu.c (A8xx) & qcdxkm8480.sys A8xx (0x14079252c):
+     * BIT(31) | (0x32 << 18) | 0x8C0 = 0x80C808C0 -> fence range [0x8C0..0x8CC] covering
+     * CP_CONTEXT_SWITCH_CNTL (0x8C0) through CP_CONTEXT_SWITCH_LEVEL_STATUS (0x8CB).
+     * Note: 0x80C808A0 (A7xx lower=0x8A0) only covered [0x8A0..0x8AC], leaving 0x8C3 outside
+     * FENCE_RANGE_0 and causing FENCE_ERR storms without waking GX on multi-ring preemption. */
+    Gw(g,REG_A6XX_GMU_AHB_FENCE_RANGE_0,0x80C808C0u);
+#else
+    Gw(g,REG_A6XX_GMU_AHB_FENCE_RANGE_0,0x80C808C0);
+#endif
+    Gw(g,REG_A6XX_GMU_CM3_CFG,0x4052);
     Gw(g,REG_A8XX_GMU_GENERAL_10,0x8000100);
     Gw(g,REG_A8XX_GMU_GENERAL_8,(ULONG)g->Log.Address|3);Gw(g,REG_A8XX_GMU_GENERAL_9,0);
     for(ULONG i=0;i<4;i++)Gw(g,REG_A6XX_GBIF_QSB_SIDE0+i,0x71E20);
@@ -313,7 +627,7 @@ NTSTATUS GpuGmuStart(GPU *g) {
     g->Stage=4;
     Gw(g,REG_A6XX_GMU_GMU2HOST_INTR_CLR,0xFFFFFFFF);Gw(g,REG_A6XX_GMU_GMU2HOST_INTR_MASK,0xFFFFFFFC);
     Gw(g,REG_A6XX_GMU_AO_HOST_INTERRUPT_CLR,0xFFFFFFFF);
-    Gw(g,REG_A6XX_GMU_AO_HOST_INTERRUPT_MASK,~GMU_AO_FAULT_BITS);
+    Gw(g,REG_A6XX_GMU_AO_HOST_INTERRUPT_MASK,~GMU_AO_IRQ_ENABLE_BITS);
     Gw(g,REG_A6XX_GMU_HFI_CTRL_INIT,1);
     status=GpuPoll(g->Registers,REG_A6XX_GMU_HFI_CTRL_STATUS*4,1,1,100000);
     if(NT_SUCCESS(status)){status=Configure(g);}
@@ -321,6 +635,61 @@ NTSTATUS GpuGmuStart(GPU *g) {
     return status;
 }
 VOID GpuGmuStop(GPU *g) {
+#ifdef QCDX_KM_8750
+    if(g->Stage>=4) {
+        if(!g->Fault) {
+            /* Match qualcomm-linux/kgsl adreno_gen8_gmu.c gen8_gmu_power_off():
+             * 1. Wait for lowest idle (IFPC: RPMH_POWER_STATE == 0xF && !GpuGxIsOn) */
+            if(g->IfpcActive) {
+                ULONGLONG endIfpc=KeQueryInterruptTime()+500000ULL; /* 50 ms */
+                while(KeQueryInterruptTime()<endIfpc) {
+                    if((Gr(g,REG_A8XX_GMU_PWR_COL_STATE)&0xFu)==0xFu && !GpuGxIsOn(g))break;
+                    KeStallExecutionProcessor(50);
+                }
+            }
+            /* 2. Complete any outstanding GPU RSCC TCS0..9 RPMh votes */
+            for(ULONG t=0u;t<10u;t++) {
+                (VOID)GpuPoll(g->Registers,0x50000u+(0x34Au+t*0xA8u)*4u,1u,1u,10000u);
+            }
+            /* 3. gen8_gmu_notify_slumber(): disable power counters, send PREPARE_SLUMBER
+             *    with {hdr, bw=1, freq=1}, allow AHB fence, assert FALNEXT_INTF Qactive */
+            Gw(g,REG_A6XX_GMU_POWER_COUNTER_ENABLE,0u);
+            {
+                ULONG slumber[]={0u,1u,1u};
+                (VOID)Send(g,33u,slumber,3u);
+            }
+            Gw(g,REG_A6XX_GMU_AHB_FENCE_STATUS_CLR,7u);
+            Gw(g,REG_A6XX_GMU_AO_AHB_FENCE_CTRL,0u);
+            Gw(g,REG_A8XX_GPU_GMU_CX_GMU_CX_FALNEXT_INTF,1u);
+            KeMemoryBarrier();
+            /* 4. gen8_gmu_wait_for_idle(): wait up to 100 ms for CXGXCPUBUSYIGNAHB (bit 30) == 0
+             *    so GMU CM3 finishes programming RSCC sleep TCS and unvoting GPU DDR/CX before reset! */
+            (VOID)GpuPoll(g->Registers,REG_A6XX_GMU_AO_GPU_CX_BUSY_STATUS*4u,1u<<30,0u,100000u);
+        } else {
+            Gw(g,REG_A6XX_GMU_POWER_COUNTER_ENABLE,0u);
+            Gw(g,REG_A6XX_GMU_AHB_FENCE_STATUS_CLR,7u);
+            Gw(g,REG_A6XX_GMU_AO_AHB_FENCE_CTRL,0u);
+            Gw(g,REG_A8XX_GPU_GMU_CX_GMU_CX_FALNEXT_INTF,1u);
+        }
+    }
+    if(g->GmuResetReleased) {
+        Gw(g,REG_A6XX_GMU_CM3_SYSRESET,1u);
+        KeMemoryBarrier();
+    }
+    if(g->Stage>=4) {
+        /* 5. gen8_rscc_sleep_sequence(): assert CM3_SYSRESET=1, trigger RSCC_CONTROL_REQ bit 0,
+         *    wait up to 100 ms for GEN8_GPU_RSCC_RSC_STATUS0_DRV0 (0x50010) bit 16 == 1. */
+        Gw(g,REG_A6XX_GMU_CM3_SYSRESET,1u);
+        KeMemoryBarrier();
+        Gw(g,REG_A6XX_GMU_RSCC_CONTROL_REQ,1u);
+        KeMemoryBarrier();
+        (VOID)GpuPoll(g->Registers,0x50010u,1u<<16,1u<<16,100000u);
+        Gw(g,REG_A6XX_GMU_RSCC_CONTROL_REQ,0u);
+        Gw(g,REG_A6XX_GMU_GMU2HOST_INTR_MASK,0xFFFFFFFFu);
+        Gw(g,REG_A6XX_GMU_AO_HOST_INTERRUPT_MASK,0xFFFFFFFFu);
+    }
+    g->GmuResetReleased=FALSE;
+#else
     if(g->Stage>=4) {
         ULONG slumber[]={0,0,0};Send(g,33,slumber,3);
         Gw(g,REG_A6XX_GMU_AHB_FENCE_STATUS_CLR,7);Gw(g,REG_A6XX_GMU_AO_AHB_FENCE_CTRL,0);
@@ -335,4 +704,138 @@ VOID GpuGmuStop(GPU *g) {
         Gw(g,REG_A6XX_GMU_RSCC_CONTROL_REQ,0);
     }
     g->GmuResetReleased=FALSE;
+#endif
 }
+#ifdef QCDX_KM_8750
+BOOLEAN GpuGxIsOn(GPU *g) {
+    if(!g || !g->Powered || !g->Registers || g->Stage<4)return FALSE;
+    return ((Gr(g,REG_A8XX_GMU_GX_PWR_STATUS) & 3u)==0u) ? TRUE : FALSE;
+}
+NTSTATUS GpuOobSet(GPU *g,ULONG oobType) {
+    if(!g || !g->Powered || !g->Registers || g->Stage<4 || oobType>=6u)return STATUS_INVALID_PARAMETER;
+    if(oobType==GPU_OOB_GPU_SET) {
+        if(g->IfpcGpuOobRef++ > 0u)return STATUS_SUCCESS;
+    }
+    ULONG setBit=1u<<(30u-2u*oobType);
+    ULONG ackBit=1u<<(31u-oobType);
+    Gw(g,REG_A6XX_GMU_HOST2GMU_INTR_SET,setBit);
+    NTSTATUS status=GpuPoll(g->Registers,REG_A6XX_GMU_GMU2HOST_INTR_INFO*4u,ackBit,ackBit,100000u);
+    Gw(g,REG_A6XX_GMU_GMU2HOST_INTR_CLR,ackBit);
+    if(!NT_SUCCESS(status) && oobType==GPU_OOB_GPU_SET) {
+        if(g->IfpcGpuOobRef>0u)g->IfpcGpuOobRef--;
+    }
+    return status;
+}
+VOID GpuOobClear(GPU *g,ULONG oobType) {
+    if(!g || !g->Powered || !g->Registers || g->Stage<4 || oobType>=6u)return;
+    if(oobType==GPU_OOB_GPU_SET) {
+        if(g->IfpcGpuOobRef==0u)return;
+        if(--g->IfpcGpuOobRef > 0u)return;
+    }
+    ULONG ackBit=1u<<(31u-oobType);
+    ULONG clrBit=1u<<(31u-2u*oobType);
+    Gw(g,REG_A6XX_GMU_GMU2HOST_INTR_CLR,ackBit);
+    Gw(g,REG_A6XX_GMU_HOST2GMU_INTR_SET,clrBit);
+    /* Match qcdxkm8480.sys A8xGmuSetGpuPower (0x140049bc0..0x140049c40): confirm clrBit
+     * drains from GMU_HOST2GMU_INTR_RAW_STATUS (0x1F996) so back-to-back Clear->Set cannot race. */
+    (VOID)GpuPoll(g->Registers,REG_A6XX_GMU_HOST2GMU_INTR_RAW_STATUS*4u,clrBit,0u,8000u);
+}
+NTSTATUS GpuFencedWrite(GPU *g,ULONG regWord,ULONG value,ULONG fenceMask) {
+    if(!g || !g->Registers)return STATUS_INVALID_PARAMETER;
+    Gw(g,regWord,value);
+    for(ULONG tries=0u;tries<200u;tries++) {
+#if defined(__clang__) && (defined(_M_ARM64) || defined(__aarch64__))
+        /* Match Xiaomi 15 gen8_fenced_write (0x510f8): full system DSB so posted MMIO write hits
+         * the AHB fence before reading GMU_AHB_FENCE_STATUS (0x23B13). */
+        __asm__ volatile("dsb sy" ::: "memory");
+#else
+        KeMemoryBarrier();
+#endif
+        if((Gr(g,REG_A6XX_GMU_AHB_FENCE_STATUS) & fenceMask)==0u)return STATUS_SUCCESS;
+        if(tries==0u)InterlockedIncrement(&g->IfpcFencedRetries);
+        KeStallExecutionProcessor(10);
+        Gw(g,regWord,value);
+    }
+    InterlockedIncrement(&g->IfpcFencedTimeouts);
+    return STATUS_IO_TIMEOUT;
+}
+NTSTATUS GpuWaitActiveTransitionEx(GPU *g,ULONG maxUs) {
+    if(!g || !g->Registers)return STATUS_INVALID_PARAMETER;
+    ULONG steps=(maxUs+4u)/5u;
+    if(steps==0u)steps=1u;
+    for(ULONG tries=0u;tries<steps;tries++) {
+        if((Gr(g,REG_A8XX_GMU_PWR_COL_STATE) & 0xFu)==0u)return STATUS_SUCCESS;
+        KeStallExecutionProcessor(5);
+    }
+    return STATUS_IO_TIMEOUT;
+}
+NTSTATUS GpuWaitActiveTransition(GPU *g) {
+    /* Match Xiaomi 15 gen8_gmu_wait_for_active_transition (0x5a620): wait up to 50 ms for
+     * GMU_PWR_COL_STATE (0x1F7E9) [3:0] == 0 (active). */
+    return GpuWaitActiveTransitionEx(g,50000u);
+}
+NTSTATUS GpuIfpcSetActive(GPU *g,BOOLEAN active) {
+    if(!g || KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
+    KeWaitForSingleObject(&g->PowerLock,Executive,KernelMode,FALSE,NULL);
+    NTSTATUS status=STATUS_SUCCESS;
+    if(g->Online && g->Powered && g->Stage>=6 && !g->Fault && g->IfpcArmed) {
+        if(active && g->IfpcBootOobHeld) {
+            GpuOobClear(g,GPU_OOB_BOOT_SLUMBER);
+            g->IfpcBootOobHeld=0u;
+            g->IfpcActive=1u;
+        } else if(!active && !g->IfpcBootOobHeld) {
+            status=GpuOobSet(g,GPU_OOB_BOOT_SLUMBER);
+            if(NT_SUCCESS(status)) {
+                g->IfpcBootOobHeld=1u;
+                g->IfpcActive=0u;
+            }
+        }
+    }
+    KeReleaseMutex(&g->PowerLock,FALSE);
+    return status;
+}
+NTSTATUS GpuSetStandbyBw(GPU *g,BOOLEAN standby) {
+    if(!g || KeGetCurrentIrql()!=PASSIVE_LEVEL)return STATUS_INVALID_PARAMETER;
+    KeWaitForSingleObject(&g->PowerLock,Executive,KernelMode,FALSE,NULL);
+    NTSTATUS status=STATUS_SUCCESS;
+    if(g->Online && g->Powered && g->Stage>=5 && !g->Fault) {
+        if(standby) {
+            if(InterlockedCompareExchange(&g->StandbyBwZero,0,0)==0) {
+                BOOLEAN idle=FALSE;
+                for(ULONG wait=0;wait<10u;wait++) {
+                    KIRQL old;
+                    KeAcquireSpinLock(&g->RingLock,&old);
+                    idle=GpuAllRingsIdle(g);
+                    KeReleaseSpinLock(&g->RingLock,old);
+                    if(idle)break;
+                    LARGE_INTEGER dt;dt.QuadPart=-20000LL;
+                    KeDelayExecutionThread(KernelMode,FALSE,&dt);
+                }
+                if(idle) {
+                    /* Drop GMU DDR/CNOC vote to bw_index = 1 (0x40000000 UNVOTE for SH0/MC0/ACV;
+                     * bw_index = 1 satisfies GMU's hardcoded min_bw = 1 clamp at 0x9722) so GPU
+                     * DRV 9 releases MC0/DDR_AUX completely for ddr/cxsd/aosd standby! */
+                    ULONG msg[]={0u,1u,1u,1u};
+                    status=Send(g,30,msg,4);
+                    if(NT_SUCCESS(status)) {
+                        g->PerfIndex=1u;
+                        InterlockedExchange(&g->StandbyBwZero,1);
+                    }
+                } else {
+                    status=STATUS_DEVICE_BUSY;
+                }
+            }
+        } else {
+            if(InterlockedCompareExchange(&g->StandbyBwZero,0,0)!=0) {
+                ULONG idx=(g->PerfIndex>=1u && g->PerfIndex<g->PerfCount)?g->PerfIndex:1u;
+                ULONG bwIdx=(g->PerfBwIndex[idx]>=1u && g->PerfBwIndex[idx]<g->BwCount)?g->PerfBwIndex[idx]:1u;
+                ULONG msg[]={0u,1u,idx,bwIdx};
+                status=Send(g,30,msg,4);
+                InterlockedExchange(&g->StandbyBwZero,0);
+            }
+        }
+    }
+    KeReleaseMutex(&g->PowerLock,FALSE);
+    return status;
+}
+#endif

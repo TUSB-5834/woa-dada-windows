@@ -46,4 +46,38 @@ _Static_assert(sizeof(DADA_WLAN_EXTENDED_SNAPSHOT) == 264, "Extended WLAN diagno
 _Static_assert(sizeof(DADA_WLAN_CONNECT_SNAPSHOT) == 1320, "Connect snapshot ABI changed");
 _Static_assert(sizeof(DADA_WLAN_GROUP_SNAPSHOT) == 1352, "Group key snapshot ABI changed");
 #endif
+#define DADA_WLAN_POWER_IOCTL 0x00222008u
+#define DADA_WLAN_POWER_VERSION 1u
+typedef struct {
+    uint32_t size, version;
+    uint32_t sta_ps_disabled, enable_aspm_l1;
+    uint32_t twt_state, twt_enable0, twt_enable1, ap_he_twt;
+    uint32_t ps_entries, ps_exits;
+    uint32_t tx_frames, rx_frames;
+    uint32_t ep_express_cap, ep_lnkcap, ep_lnkctl_saved, ep_lnkctl_now;
+    uint32_t rp_express_cap, rp_lnkcap, rp_lnkctl_saved, rp_lnkctl_now;
+    uint32_t aspm_restored, wake_asserted;
+} DADA_WLAN_POWER_STATUS;
+#ifdef __cplusplus
+static_assert(sizeof(DADA_WLAN_POWER_STATUS) == 88, "WLAN power diagnostic ABI changed");
+#else
+_Static_assert(sizeof(DADA_WLAN_POWER_STATUS) == 88, "WLAN power diagnostic ABI changed");
+#endif
+#define DADA_WLAN_LPM_IOCTL 0x0022200Cu
+#define DADA_WLAN_SET_LPM_IOCTL 0x0022A010u
+#define DADA_WLAN_LPM_VERSION 1u
+typedef struct {
+    uint32_t size, version;
+    uint32_t enable_mhi_lpm, enable_pcie_l1ss, mhi_lpm_active, pcie_l1ss_restored;
+    uint32_t mhi_state, wake_asserted, m1_count, m2_count, m0_wake_count, wake_deassert_count, wake_timeouts;
+    uint32_t ep_devcap2, ep_devctl2_now, rp_devcap2, rp_devctl2_now;
+    uint32_t ep_l1ss_off, ep_l1ss_cap, ep_l1ss_ctl1_now, ep_l1ss_ctl2_now;
+    uint32_t rp_l1ss_off, rp_l1ss_cap, rp_l1ss_ctl1_now, rp_l1ss_ctl2_now;
+    uint32_t ep_lnkctl_now, rp_lnkctl_now;
+} DADA_WLAN_LPM_STATUS;
+#ifdef __cplusplus
+static_assert(sizeof(DADA_WLAN_LPM_STATUS) == 108, "WLAN LPM diagnostic ABI changed");
+#else
+_Static_assert(sizeof(DADA_WLAN_LPM_STATUS) == 108, "WLAN LPM diagnostic ABI changed");
+#endif
 #endif

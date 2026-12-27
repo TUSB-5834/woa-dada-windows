@@ -42,6 +42,7 @@ NTSTATUS GpuArc(GPU *g,PCSTR primary,PCSTR secondary,ULONG level,PULONG vote) {
     *vote=((ULONG)Half(g,p+pi*2)<<16)|(si<<8)|pi;
     return STATUS_SUCCESS;
 }
+#ifndef QCDX_KM_8750
 static NTSTATUS Vote(GPU *g,PCSTR name,ULONG level) {
     ULONG address,aux,length,index=MAXULONG;
     NTSTATUS status=GpuDb(g,name,&address,&aux,&length);
@@ -54,6 +55,7 @@ static NTSTATUS Vote(GPU *g,PCSTR name,ULONG level) {
     if(index==MAXULONG || ((GpuRead(g->Rsc,0)>>16)&255)!=3)return STATUS_NOT_SUPPORTED;
     return GpuRscWrite(g,address,index);
 }
+#endif
 static NTSTATUS RscWriteLocked(GPU *g,ULONG address,ULONG value) {
     NTSTATUS status;
     ULONG irq=GpuRead(g->Rsc,0xD00),slot=MAXULONG,base=0;
@@ -122,9 +124,18 @@ NTSTATUS GpuPower(GPU *g,BOOLEAN enable) {
         g->ClockMask=0;
         return STATUS_SUCCESS;
     }
+#ifdef QCDX_KM_8750
+    /*
+     * On SM8750, lcx.lvl / lmx.lvl are LPASS (ADSP) rails, not GPU rails;
+     * GPU CX/MX/GFX/GMxC are managed by GMU RPMh ARC votes. Avoid pinning
+     * LPASS to MAXULONG for the entire GPU lifetime.
+     */
+    NTSTATUS status=STATUS_SUCCESS;
+#else
     NTSTATUS status=Vote(g,"lcx.lvl",MAXULONG);
     if(NT_SUCCESS(status))status=Vote(g,"lmx.lvl",MAXULONG);
     if(!NT_SUCCESS(status))return status;
+#endif
     if(!(GpuRead(g->Gcc,0x71150)&1))g->ClockMask|=1u<<17;
     if(!(GpuRead(g->Gcc,0x71010)&1))g->ClockMask|=1u<<18;
     GpuWrite(g->Gcc,0x71150,GpuRead(g->Gcc,0x71150)|1);

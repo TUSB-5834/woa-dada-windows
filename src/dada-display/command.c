@@ -149,6 +149,65 @@ NTSTATUS DadaPanelBrightness(ULONG dbv, PULONG response, PULONG irq, PULONG prev
     return DadaPanelBrightnessEx(dbv, FALSE, response, irq, previous);
 }
 
+static NTSTATUS TransferRetry(PUCHAR base, ULONG type, const UCHAR *data, ULONG length,
+                              BOOLEAN lp, PULONG irq) {
+    LARGE_INTEGER retryDelay;
+    retryDelay.QuadPart = -10000LL; /* 1 ms */
+    NTSTATUS status = STATUS_DEVICE_BUSY;
+    for (ULONG attempt = 0; attempt < 16u; attempt++) {
+        status = Transfer(base, type, data, length, lp, irq);
+        if (status != STATUS_DEVICE_BUSY) break;
+        KeDelayExecutionThread(KernelMode, FALSE, &retryDelay);
+    }
+    return status;
+}
+
+/*
+ * Extended panel power transition with optional MIPI DCS 0x10 (Sleep In) / 0x11 (Sleep Out).
+ * Matches stock Xiaomi 15 O3 DT (qcom,mdss_dsi_o3_42_0d_0a_dsc_cmd):
+ *   off-command-state = "dsi_hs_mode": 0x28 -> 20 ms -> 0x10 -> 120 ms (0x78)
+ *   on-command-state  = "dsi_lp_mode": 0x11 -> 120 ms (0x78) -> 0x29 -> 20 ms
+ */
+NTSTATUS DadaPanelPowerEx(BOOLEAN on, BOOLEAN sleepMode) {
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+    if (!sleepMode) return DadaPanelPower(on);
+    PHYSICAL_ADDRESS p; p.QuadPart = 0xae94000;
+    PUCHAR base = MmMapIoSpaceEx(p, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
+    if (!base) return STATUS_INSUFFICIENT_RESOURCES;
+    ULONG irq = 0;
+    NTSTATUS status;
+    LARGE_INTEGER delay;
+    if (!on) {
+        UCHAR dispOff = 0x28u;
+        UCHAR sleepIn = 0x10u;
+        status = TransferRetry(base, 5, &dispOff, 1, FALSE, &irq);
+        if (NT_SUCCESS(status)) {
+            delay.QuadPart = -200000LL; /* 20 ms */
+            KeDelayExecutionThread(KernelMode, FALSE, &delay);
+            status = TransferRetry(base, 5, &sleepIn, 1, FALSE, &irq);
+            if (NT_SUCCESS(status)) {
+                delay.QuadPart = -1200000LL; /* 120 ms (DT 0x78) */
+                KeDelayExecutionThread(KernelMode, FALSE, &delay);
+            }
+        }
+    } else {
+        UCHAR sleepOut = 0x11u;
+        UCHAR dispOn = 0x29u;
+        status = TransferRetry(base, 5, &sleepOut, 1, TRUE, &irq);
+        if (NT_SUCCESS(status)) {
+            delay.QuadPart = -1200000LL; /* 120 ms (DT 0x78) */
+            KeDelayExecutionThread(KernelMode, FALSE, &delay);
+            status = TransferRetry(base, 5, &dispOn, 1, TRUE, &irq);
+            if (NT_SUCCESS(status)) {
+                delay.QuadPart = -200000LL; /* 20 ms */
+                KeDelayExecutionThread(KernelMode, FALSE, &delay);
+            }
+        }
+    }
+    MmUnmapIoSpace(base, 0x1000);
+    return status;
+}
+
 NTSTATUS DadaPanelSetDcDimming(BOOLEAN enable, PULONG irq) {
     if (KeGetCurrentIrql() != PASSIVE_LEVEL || !irq) return STATUS_INVALID_PARAMETER;
     PHYSICAL_ADDRESS p;
@@ -162,13 +221,32 @@ NTSTATUS DadaPanelSetDcDimming(BOOLEAN enable, PULONG irq) {
     return status;
 }
 
+/*
+ * Rate-aware DC dimming control for Xiaomi 15 O3 DDIC (active-panel.dts):
+ *   120/60/40/30/24/10/1 Hz family: 0x6c = 0x02 (DC ON) / 0x00 (DC OFF)
+ *   90 Hz family:                   0x6c = 0x03 (DC ON) / 0x01 (DC OFF)
+ * Uses LP mode + busy retry matching DT mi,mdss-dsi-dc-{on,off}-command-state = "dsi_lp_mode".
+ */
+NTSTATUS DadaPanelSetDcDimmingForRate(BOOLEAN enable, ULONG hz, PULONG irq) {
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !irq) return STATUS_INVALID_PARAMETER;
+    PHYSICAL_ADDRESS p;
+    p.QuadPart = 0xae94000;
+    PUCHAR base = MmMapIoSpaceEx(p, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
+    if (!base) return STATUS_INSUFFICIENT_RESOURCES;
+    UCHAR val = ((hz == 90u) ? (UCHAR)0x01u : (UCHAR)0x00u) | (enable ? (UCHAR)0x02u : (UCHAR)0x00u);
+    UCHAR cmd[] = {0x6c, val};
+    NTSTATUS status = TransferRetry(base, 0x15, cmd, sizeof(cmd), TRUE, irq);
+    MmUnmapIoSpace(base, 0x1000);
+    return status;
+}
+
 static NTSTATUS Rate(PUCHAR base, ULONG hz, PULONG completed, PULONG irq) {
     DADA_MODE_COMMAND commands[7];
     ULONG count = DadaRateCommands(hz, commands);
     if (!count) return STATUS_INVALID_PARAMETER;
     *completed = 0;
     for (ULONG i = 0; i < count; i++) {
-        NTSTATUS status = Transfer(base, commands[i].Type, commands[i].Data, commands[i].Length, TRUE, irq);
+        NTSTATUS status = TransferRetry(base, commands[i].Type, commands[i].Data, commands[i].Length, TRUE, irq);
         if (!NT_SUCCESS(status)) return status;
         (*completed)++;
     }
@@ -183,6 +261,112 @@ NTSTATUS DadaPanelSetRateFast(ULONG hz, PULONG completed, PULONG irq) {
     PUCHAR base = MmMapIoSpaceEx(p, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
     if (!base) return STATUS_INSUFFICIENT_RESOURCES;
     NTSTATUS status = Rate(base, hz, completed, irq);
+    MmUnmapIoSpace(base, 0x1000);
+    return status;
+}
+
+/*
+ * Extended manual-skip rate switch for Xiaomi 15 O3 DDIC (mdss_dsi_o3_42_0d_0a_dsc_cmd):
+ * Supports standard DT fixed rates (24/30/40/60/90/120 Hz) plus LTPO idle skip floors
+ * 10 Hz (skip = 0x0b = 11 -> 120/12) and 1 Hz (skip = 0x77 = 119 -> 120/120), matching
+ * the skip encoding in active-panel.dts timing@auto_120_to_{10,1}hz, while preserving
+ * the active DC dimming state in register 0x6c bit 1 across every switch.
+ */
+NTSTATUS DadaPanelSetRateSkipEx(ULONG hz, BOOLEAN dcDimming, PULONG completed, PULONG irq) {
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !completed || !irq)
+        return STATUS_INVALID_PARAMETER;
+    UCHAR reg6c = ((hz == 90u) ? (UCHAR)0x01u : (UCHAR)0x00u) | (dcDimming ? (UCHAR)0x02u : (UCHAR)0x00u);
+    DADA_MODE_COMMAND commands[7];
+    ULONG count = 0;
+    if (DadaRateSupported(hz)) {
+        count = DadaRateCommands(hz, commands);
+        if (!count) return STATUS_INVALID_PARAMETER;
+        for (ULONG i = 0; i < count; i++) {
+            if (commands[i].Length >= 2u && commands[i].Data[0] == 0x6cu) {
+                commands[i].Data[1] = reg6c;
+            }
+        }
+    } else if (hz == 10u || hz == 1u) {
+        UCHAR skip = (hz == 10u) ? (UCHAR)0x0bu : (UCHAR)0x77u;
+        DADA_MODE_COMMAND ext[] = {
+            {0x39, 3, {0xf0, 0xaa, 0x1b, 0}},
+            {0x15, 2, {0xd0, 0x00, 0, 0}},
+            {0x15, 2, {0x75, 0x00, 0, 0}},
+            {0x15, 2, {0x6c, reg6c, 0, 0}},
+            {0x39, 4, {0x71, 0x01, skip, 0x00}},
+            {0x39, 3, {0xf0, 0xaa, 0x10, 0}},
+            {0x15, 2, {0xcf, 0x16, 0, 0}}
+        };
+        count = RTL_NUMBER_OF(ext);
+        for (ULONG i = 0; i < count; i++) commands[i] = ext[i];
+    } else {
+        return STATUS_INVALID_PARAMETER;
+    }
+    PHYSICAL_ADDRESS p;
+    p.QuadPart = 0xae94000;
+    PUCHAR base = MmMapIoSpaceEx(p, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
+    if (!base) return STATUS_INSUFFICIENT_RESOURCES;
+    *completed = 0;
+    NTSTATUS status = STATUS_SUCCESS;
+    for (ULONG i = 0; i < count; i++) {
+        status = TransferRetry(base, commands[i].Type, commands[i].Data, commands[i].Length, TRUE, irq);
+        if (!NT_SUCCESS(status)) break;
+        (*completed)++;
+    }
+    MmUnmapIoSpace(base, 0x1000);
+    return status;
+}
+
+NTSTATUS DadaPanelSetRateSkip(ULONG hz, PULONG completed, PULONG irq) {
+    return DadaPanelSetRateSkipEx(hz, TRUE, completed, irq);
+}
+
+/*
+ * Stock Xiaomi 15 DDIC hardware ADFR/auto-LTPO mode from active-panel.dts:
+ *   minHz == 10: timing@auto_120_to_10hz_index_09 (d5/d7=0b, d2=02 01 03 04 0b 07 09 0b..., d0=11)
+ *   minHz == 1:  timing@auto_120_to_1hz_index_05  (d5/d7=77, d2=04 01 03 04 0b 0b 0b 0b 0b 00 0e e0 00, d0=11)
+ */
+NTSTATUS DadaPanelSetAutoLtpo(ULONG minHz, PULONG completed, PULONG irq) {
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !completed || !irq || (minHz != 10u && minHz != 1u))
+        return STATUS_INVALID_PARAMETER;
+    static const UCHAR c71[] = {0x71, 0x00};
+    static const UCHAR c75[] = {0x75, 0x01};
+    static const UCHAR p1b[] = {0xf0, 0xaa, 0x1b};
+    static const UCHAR c65[] = {0x65, 0x0c};
+    static const UCHAR d5_10[] = {0xd5, 0x0b, 0x0b, 0x0b, 0x0b};
+    static const UCHAR d7_10[] = {0xd7, 0x0b, 0x0b, 0x0b, 0x0b};
+    static const UCHAR d2_10[] = {0xd2, 0x02, 0x01, 0x03, 0x04, 0x0b, 0x07, 0x09, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00};
+    static const UCHAR d5_1[] = {0xd5, 0x77, 0x77, 0x77, 0x77};
+    static const UCHAR d7_1[] = {0xd7, 0x77, 0x77, 0x77, 0x77};
+    static const UCHAR d2_1[] = {0xd2, 0x04, 0x01, 0x03, 0x04, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x00, 0x0e, 0xe0, 0x00};
+    static const UCHAR cd0[] = {0xd0, 0x11};
+    static const UCHAR p10[] = {0xf0, 0xaa, 0x10};
+    static const UCHAR ccf[] = {0xcf, 0x09};
+
+    const struct { ULONG Type; const UCHAR *Data; ULONG Length; } seq[] = {
+        {0x15, c71, sizeof(c71)},
+        {0x15, c75, sizeof(c75)},
+        {0x39, p1b, sizeof(p1b)},
+        {0x15, c65, sizeof(c65)},
+        {0x39, (minHz == 1u) ? d5_1 : d5_10, 5u},
+        {0x15, c65, sizeof(c65)},
+        {0x39, (minHz == 1u) ? d7_1 : d7_10, 5u},
+        {0x39, (minHz == 1u) ? d2_1 : d2_10, 14u},
+        {0x15, cd0, sizeof(cd0)},
+        {0x39, p10, sizeof(p10)},
+        {0x15, ccf, sizeof(ccf)},
+    };
+    PHYSICAL_ADDRESS p;
+    p.QuadPart = 0xae94000;
+    PUCHAR base = MmMapIoSpaceEx(p, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
+    if (!base) return STATUS_INSUFFICIENT_RESOURCES;
+    *completed = 0;
+    NTSTATUS status = STATUS_SUCCESS;
+    for (ULONG i = 0; i < RTL_NUMBER_OF(seq); i++) {
+        status = TransferRetry(base, seq[i].Type, seq[i].Data, seq[i].Length, TRUE, irq);
+        if (!NT_SUCCESS(status)) break;
+        (*completed)++;
+    }
     MmUnmapIoSpace(base, 0x1000);
     return status;
 }

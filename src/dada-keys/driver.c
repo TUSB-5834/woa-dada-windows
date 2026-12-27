@@ -11,9 +11,14 @@ static EVT_WDF_DEVICE_D0_ENTRY Start;
 static EVT_WDF_DEVICE_D0_EXIT Stop;
 static EVT_WDF_OBJECT_CONTEXT_CLEANUP Cleanup;
 static EVT_WDF_TIMER Poll;
+static EVT_WDF_WORKITEM PollWork;
 static EVT_WDF_WORKITEM Send;
 static EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL Control;
 static EVT_VHF_READY_FOR_NEXT_READ_REPORT Ready;
+static EVT_WDF_INTERRUPT_ISR DkIsr;
+static EVT_WDF_INTERRUPT_ENABLE DkIrqEnable;
+static EVT_WDF_INTERRUPT_DISABLE DkIrqDisable;
+static EXT_CALLBACK WakeTimerDpc;
 
 static VOID InitTrace(WDFDRIVER driver, ULONG stage, NTSTATUS status) {
     WDFKEY key;
@@ -44,8 +49,7 @@ static VOID Ready(PVOID context) {
     if (schedule)
         WdfWorkItemEnqueue(c->work);
 }
-static VOID Send(WDFWORKITEM item) {
-    DK_CONTEXT *c = DkContext(WdfWorkItemGetParentObject(item));
+static VOID FlushReportsPassive(DK_CONTEXT *c) {
     for (;;) {
         KIRQL irql;
         KeAcquireSpinLock(&c->queue_lock, &irql);
@@ -74,6 +78,9 @@ static VOID Send(WDFWORKITEM item) {
             return;
         }
     }
+}
+static VOID Send(WDFWORKITEM item) {
+    FlushReportsPassive(DkContext(WdfWorkItemGetParentObject(item)));
 }
 static VOID Neutral(DK_CONTEXT *c) {
     KIRQL irql;
@@ -157,21 +164,76 @@ static BOOLEAN SendKeyHaptics(DK_CONTEXT *c, ULONGLONG now_ms, ULONG amp, ULONG 
     WdfIoTargetClose(c->haptics_target);
     return NT_SUCCESS(st);
 }
-static VOID Poll(WDFTIMER timer) {
-    DK_CONTEXT *c = DkContext(WdfTimerGetParentObject(timer));
-    if (!c->online)
-        return;
-    UCHAR sample;
-    NTSTATUS status = DkHardwareRead(c, &sample);
+static VOID SchedulePoll(DK_CONTEXT *c, ULONG delay_ms) {
+    if (c->irq_mode && c->wake_timer) {
+        EXT_SET_PARAMETERS params;
+        ExInitializeSetTimerParameters(&params);
+        params.NoWakeTolerance = 0;
+        ExSetTimer(c->wake_timer, -(LONGLONG)delay_ms * 10000LL, 0, &params);
+    } else {
+        WdfTimerStart(c->timer, WDF_REL_TIMEOUT_IN_MS(delay_ms));
+    }
+}
+static VOID WakeTimerDpc(PEX_TIMER timer, PVOID context) {
+    UNREFERENCED_PARAMETER(timer);
+    DK_CONTEXT *c = (DK_CONTEXT *)context;
+    if (c && InterlockedCompareExchange(&c->online_flag, 0, 0) && c->poll_work)
+        WdfWorkItemEnqueue(c->poll_work);
+}
+static VOID ProcessSampleLocked(DK_CONTEXT *c, BOOLEAN from_irq, UCHAR pon_pending) {
+    UCHAR sample = 0u;
+    NTSTATUS status = STATUS_SUCCESS;
+    if (c->irq_mode && c->core.failures)
+        status = DkHardwareSetInterrupts(c, TRUE);
+    if (NT_SUCCESS(status))
+        status = DkHardwareRead(c, &sample);
     c->samples++;
     c->hardware.Status = (ULONG)status;
     ULONGLONG now_ms = KeQueryInterruptTime() / 10000ULL;
-    DK_ACTION action = NT_SUCCESS(status) ? dk_sample(&c->core, sample, now_ms)
-                                          : dk_failure(&c->core);
-    QueueAction(c, action);
+    uint8_t prev_stable = c->core.stable;
+    DK_ACTION action = {0};
     if (!NT_SUCCESS(status)) {
+        action = dk_failure(&c->core);
+        QueueAction(c, action);
         RtlZeroMemory(&c->feedback, sizeof(c->feedback));
     } else {
+        BOOLEAN screen_off = (InterlockedCompareExchange(&c->display_on, 0, 0) == 0);
+        BOOLEAN fast_power_wake = FALSE;
+        if (from_irq && c->irq_mode && screen_off) {
+            /* PMK8550 PON KPDPWR_N is already hardware-debounced in silicon (>=15.6 ms)
+             * before asserting GSIV 778. When the display is off (Modern Standby / DRIPS /
+             * apps-pc), confirm the power-button edge immediately instead of waiting on a
+             * 32 ms software debounce window that DRIPS can preempt before release. */
+            if ((sample & DK_POWER) != (c->core.stable & DK_POWER)) {
+                action = dk_sample(&c->core, sample, now_ms);
+                QueueAction(c, action);
+                DK_ACTION confirm = dk_sample(&c->core, sample, now_ms + DK_DEBOUNCE_MS);
+                QueueAction(c, confirm);
+                if (confirm.volume)
+                    action.volume = confirm.volume;
+                fast_power_wake = TRUE;
+            } else if ((pon_pending & 0x80u) && !(sample & DK_POWER) && !(c->core.stable & DK_POWER) &&
+                       (c->core.armed & DK_POWER) && (c->core.mask & DK_POWER) &&
+                       now_ms >= c->last_power_release_ms + 300ULL &&
+                       now_ms >= c->display_off_ms + 300ULL) {
+                /* Ultra-fast tap whose press+release completed while APSS was waking from
+                 * apps-pc: PON bit 7 hardware IRQ fired, so emit a clean press+release pulse. */
+                UCHAR pressed = (UCHAR)(sample | DK_POWER);
+                QueueAction(c, dk_sample(&c->core, pressed, now_ms));
+                QueueAction(c, dk_sample(&c->core, pressed, now_ms + DK_DEBOUNCE_MS));
+                QueueAction(c, dk_sample(&c->core, sample, now_ms + DK_DEBOUNCE_MS + 1ULL));
+                action = dk_sample(&c->core, sample, now_ms + 2ULL * DK_DEBOUNCE_MS + 1ULL);
+                QueueAction(c, action);
+                c->last_power_release_ms = now_ms;
+                fast_power_wake = TRUE;
+            }
+        }
+        if (!fast_power_wake) {
+            action = dk_sample(&c->core, sample, now_ms);
+            QueueAction(c, action);
+        }
+        if ((prev_stable & DK_POWER) && !(c->core.stable & DK_POWER))
+            c->last_power_release_ms = now_ms;
         uint8_t effective = (uint8_t)(c->core.stable & c->core.armed & c->core.mask);
         ULONG limits = 0u;
         if (c->feedback.volume && now_ms >= c->feedback.volume_at_ms &&
@@ -185,13 +247,74 @@ static VOID Poll(WDFTIMER timer) {
             (VOID)SendKeyHaptics(c, now_ms, 100u, 0u, DADA_HAPTICS_PLAY_SRC_KEYS);
         }
     }
-    if (c->online) {
+    if (!InterlockedCompareExchange(&c->online_flag, 0, 0))
+        return;
+    if (c->irq_mode) {
+        BOOLEAN active = c->core.raw || c->core.stable ||
+                         (c->core.candidate != c->core.stable) || c->core.failures ||
+                         c->feedback.volume;
+        if (active) {
+            ULONG next_ms = c->core.failures ? 100u : 10u;
+            SchedulePoll(c, next_ms);
+        }
+    } else {
         ULONG next_ms = (InterlockedCompareExchange(&c->display_on, 0, 0) ||
                          c->core.raw || c->core.stable || c->core.candidate || c->feedback.volume)
                             ? 10u
                             : 30u;
-        WdfTimerStart(timer, WDF_REL_TIMEOUT_IN_MS(next_ms));
+        SchedulePoll(c, next_ms);
     }
+}
+static VOID Poll(WDFTIMER timer) {
+    DK_CONTEXT *c = DkContext(WdfTimerGetParentObject(timer));
+    if (!InterlockedCompareExchange(&c->online_flag, 0, 0))
+        return;
+    ProcessSampleLocked(c, FALSE, 0u);
+}
+static VOID PollWork(WDFWORKITEM item) {
+    WDFDEVICE device = WdfWorkItemGetParentObject(item);
+    DK_CONTEXT *c = DkContext(device);
+    WdfObjectAcquireLock(device);
+    if (InterlockedCompareExchange(&c->online_flag, 0, 0))
+        ProcessSampleLocked(c, FALSE, 0u);
+    WdfObjectReleaseLock(device);
+    FlushReportsPassive(c);
+}
+static BOOLEAN DkIsr(WDFINTERRUPT interrupt, ULONG message_id) {
+    UNREFERENCED_PARAMETER(message_id);
+    WDFDEVICE device = WdfInterruptGetDevice(interrupt);
+    DK_CONTEXT *c = DkContext(device);
+    BOOLEAN handled = FALSE;
+    UCHAR pon_pending = 0u;
+    WdfObjectAcquireLock(device);
+    if (InterlockedCompareExchange(&c->online_flag, 0, 0)) {
+        handled = DkHardwareHandleIrq(c, &pon_pending);
+        if (handled)
+            ProcessSampleLocked(c, TRUE, pon_pending);
+    }
+    WdfObjectReleaseLock(device);
+    if (handled)
+        FlushReportsPassive(c);
+    return handled;
+}
+static NTSTATUS DkIrqEnable(WDFINTERRUPT interrupt, WDFDEVICE device) {
+    UNREFERENCED_PARAMETER(interrupt);
+    DK_CONTEXT *c = DkContext(device);
+    WdfObjectAcquireLock(device);
+    DkHardwareMaskUnexpectedApids(c, TRUE);
+    NTSTATUS status = DkHardwareSetInterrupts(c, TRUE);
+    DkRecordIrqDiag(c);
+    WdfObjectReleaseLock(device);
+    return status;
+}
+static NTSTATUS DkIrqDisable(WDFINTERRUPT interrupt, WDFDEVICE device) {
+    UNREFERENCED_PARAMETER(interrupt);
+    DK_CONTEXT *c = DkContext(device);
+    WdfObjectAcquireLock(device);
+    NTSTATUS status = DkHardwareSetInterrupts(c, FALSE);
+    DkRecordIrqDiag(c);
+    WdfObjectReleaseLock(device);
+    return status;
 }
 static VOID Snapshot(DK_CONTEXT *c, DK_SNAPSHOT *out) {
     *out = c->hardware;
@@ -231,6 +354,16 @@ static VOID Control(WDFQUEUE queue, WDFREQUEST request, size_t out_length, size_
             WdfRequestCompleteWithInformation(request, status, sizeof(*buffer));
             return;
         }
+    } else if (code == DK_GET_IRQ) {
+        DK_IRQ_SNAPSHOT *buffer;
+        status = WdfRequestRetrieveOutputBuffer(request, sizeof(*buffer), (PVOID *)&buffer, NULL);
+        if (NT_SUCCESS(status)) {
+            c->irq_diag.Size = sizeof(*buffer);
+            c->irq_diag.Version = 1u;
+            *buffer = c->irq_diag;
+            WdfRequestCompleteWithInformation(request, status, sizeof(*buffer));
+            return;
+        }
     } else if (code == DK_SET) {
         ULONG *mask;
         status = WdfRequestRetrieveInputBuffer(request, sizeof(*mask), (PVOID *)&mask, NULL);
@@ -256,9 +389,8 @@ static VOID Control(WDFQUEUE queue, WDFREQUEST request, size_t out_length, size_
     WdfRequestComplete(request, status);
 }
 static NTSTATUS Prepare(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST translated) {
-    UNREFERENCED_PARAMETER(raw);
     DK_CONTEXT *c = DkContext(device);
-    NTSTATUS status = DkHardwareMap(c, translated);
+    NTSTATUS status = DkHardwareMap(c, raw, translated, DkIsr, DkIrqEnable, DkIrqDisable);
     DkRecordInit(c, status);
     if (!NT_SUCCESS(status))
         DkHardwareUnmap(c);
@@ -277,8 +409,13 @@ static NTSTATUS NTAPI DkDisplayPowerCallback(LPCGUID guid, PVOID value, ULONG le
     if (c && guid && value && len >= sizeof(ULONG) &&
         RtlCompareMemory(guid, &kKeysDisplayStateGuid, sizeof(GUID)) == sizeof(GUID)) {
         LONG on = (*(const ULONG *)value != 0u) ? 1 : 0;
-        if (InterlockedExchange(&c->display_on, on) != on && on && c->online)
-            WdfTimerStart(c->timer, WDF_REL_TIMEOUT_IN_MS(10));
+        LONG prev = InterlockedExchange(&c->display_on, on);
+        if (prev != on) {
+            if (!on)
+                c->display_off_ms = KeQueryInterruptTime() / 10000ULL;
+            else if (!c->irq_mode && InterlockedCompareExchange(&c->online_flag, 0, 0))
+                SchedulePoll(c, 10u);
+        }
     }
     return STATUS_SUCCESS;
 }
@@ -286,6 +423,11 @@ static NTSTATUS NTAPI DkDisplayPowerCallback(LPCGUID guid, PVOID value, ULONG le
 static NTSTATUS Start(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
     UNREFERENCED_PARAMETER(previous);
     DK_CONTEXT *c = DkContext(device);
+    c->irq_diag.D0Entries++;
+    if (c->irq_mode) {
+        (VOID)DkHardwareSetInterrupts(c, FALSE);
+        DkHardwareMaskUnexpectedApids(c, TRUE);
+    }
     UCHAR sample;
     NTSTATUS status = DkHardwareRead(c, &sample);
     if (!NT_SUCCESS(status))
@@ -293,15 +435,19 @@ static NTSTATUS Start(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
     RtlZeroMemory(&c->core, sizeof(c->core));
     RtlZeroMemory(&c->feedback, sizeof(c->feedback));
     c->core.mask = (UCHAR)c->requested_mask;
-    dk_sample(&c->core, sample, KeQueryInterruptTime() / 10000);
+    dk_sample(&c->core, sample, KeQueryInterruptTime() / 10000ULL);
     KIRQL irql;
     KeAcquireSpinLock(&c->queue_lock, &irql);
     c->online = TRUE;
     KeReleaseSpinLock(&c->queue_lock, irql);
+    InterlockedExchange(&c->online_flag, 1);
     if (!c->hardware.Version) {
         status = VhfStart(c->vhf);
         if (!NT_SUCCESS(status)) {
+            InterlockedExchange(&c->online_flag, 0);
+            KeAcquireSpinLock(&c->queue_lock, &irql);
             c->online = FALSE;
+            KeReleaseSpinLock(&c->queue_lock, irql);
             DkRecordInit(c, status);
             return status;
         }
@@ -313,12 +459,16 @@ static NTSTATUS Start(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
         (VOID)PoRegisterPowerSettingCallback(NULL, &kKeysDisplayStateGuid, DkDisplayPowerCallback,
                                              c, &c->display_power);
     }
-    WdfTimerStart(c->timer, WDF_REL_TIMEOUT_IN_MS(10));
+    DkRecordIrqDiag(c);
+    if (!c->irq_mode || c->core.raw || c->core.stable)
+        SchedulePoll(c, 10u);
     return STATUS_SUCCESS;
 }
 static NTSTATUS Stop(WDFDEVICE device, WDF_POWER_DEVICE_STATE target) {
     UNREFERENCED_PARAMETER(target);
     DK_CONTEXT *c = DkContext(device);
+    c->irq_diag.D0Exits++;
+    InterlockedExchange(&c->online_flag, 0);
     KIRQL irql;
     KeAcquireSpinLock(&c->queue_lock, &irql);
     c->online = FALSE;
@@ -327,14 +477,25 @@ static NTSTATUS Stop(WDFDEVICE device, WDF_POWER_DEVICE_STATE target) {
         (VOID)PoUnregisterPowerSettingCallback(c->display_power);
         c->display_power = NULL;
     }
+    if (c->wake_timer)
+        (VOID)ExCancelTimer(c->wake_timer, NULL);
     WdfTimerStop(c->timer, TRUE);
+    if (c->poll_work)
+        WdfWorkItemFlush(c->poll_work);
+    WdfObjectAcquireLock(device);
     dk_enable(&c->core, 0);
     Neutral(c);
+    DkRecordIrqDiag(c);
+    WdfObjectReleaseLock(device);
     WdfWorkItemFlush(c->work);
     return STATUS_SUCCESS;
 }
 static VOID Cleanup(WDFOBJECT object) {
     DK_CONTEXT *c = DkContext(object);
+    if (c->wake_timer) {
+        ExDeleteTimer(c->wake_timer, TRUE, TRUE, NULL);
+        c->wake_timer = NULL;
+    }
     if (c->vhf) {
         VhfDelete(c->vhf, TRUE);
         c->vhf = NULL;
@@ -392,6 +553,7 @@ static NTSTATUS Add(WDFDRIVER driver, PWDFDEVICE_INIT init) {
         return status;
     WDF_TIMER_CONFIG timer;
     WDF_TIMER_CONFIG_INIT(&timer, Poll);
+    timer.UseHighResolutionTimer = TRUE;
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
     attrs.ParentObject = device;
     attrs.ExecutionLevel = WdfExecutionLevelPassive;
@@ -408,6 +570,15 @@ static NTSTATUS Add(WDFDRIVER driver, PWDFDEVICE_INIT init) {
     InitTrace(driver, 6, status);
     if (!NT_SUCCESS(status))
         return status;
+    WDF_WORKITEM_CONFIG poll_cfg;
+    WDF_WORKITEM_CONFIG_INIT(&poll_cfg, PollWork);
+    poll_cfg.AutomaticSerialization = FALSE;
+    WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
+    attrs.ParentObject = device;
+    status = WdfWorkItemCreate(&poll_cfg, &attrs, &c->poll_work);
+    if (!NT_SUCCESS(status))
+        return status;
+    c->wake_timer = ExAllocateTimer(WakeTimerDpc, c, EX_TIMER_HIGH_RESOLUTION);
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
     attrs.ParentObject = device;
     (VOID)WdfIoTargetCreate(device, &attrs, &c->haptics_target);
