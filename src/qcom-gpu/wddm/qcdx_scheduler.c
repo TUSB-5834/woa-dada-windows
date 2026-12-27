@@ -1103,7 +1103,6 @@ VOID QcdxWorker(PVOID context) {
                 QcdxReloadGpuThermalConfig(a);
             }
             GpuGovern(&a->Hardware);
-            if (a->TraceFaultCount == 0) QcdxUbwcGuardTick(a);
         }
 
         for (;;) {

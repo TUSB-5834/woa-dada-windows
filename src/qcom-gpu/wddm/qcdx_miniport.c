@@ -593,36 +593,9 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
         }
         a->ChipRevIdOverride = revOverride;
     }
-    ULONG native830Umd = 0;
-    (VOID)QcdxReadServiceDwordParam(L"EnableVerifiedNative830Ubwc", &native830Umd);
     ULONG idOverride = 0;
     if (QcdxReadServiceDwordParam(L"ChipIdOverride", &idOverride) && idOverride) {
-        if (idOverride == QCT_CHIP_ID_ADRENO_830 && native830Umd) {
-            /*
-             * UBWC boot guard: count consecutive starts with native 830 UBWC. The worker clears the
-             * counter after 120 s of healthy operation; if two starts in a row never reached that
-             * point (TDR/BSOD/hard hang), fall back to the safe 0x70D600 non-UBWC configuration.
-             */
-            ULONG attempts = 0;
-            (VOID)QcdxReadServiceDwordParam(L"UbwcBootAttempts", &attempts);
-            if (attempts >= 2u) {
-                QcdxWriteServiceDwordParam(L"EnableVerifiedNative830Ubwc", 0u);
-                QcdxWriteServiceDwordParam(L"EnableDpuUbwc", 0u);
-                QcdxWriteServiceDwordParam(L"UbwcBootAttempts", 0u);
-                QcdxWriteServiceDwordParam(L"UbwcAutoDisabled", 1u);
-                native830Umd = 0u;
-            } else {
-                QcdxWriteServiceDwordParam(L"UbwcBootAttempts", attempts + 1u);
-                InterlockedExchange(&a->UbwcGuardArmed, 1);
-            }
-        }
-        if (idOverride == QCT_CHIP_ID_ADRENO_830 && !native830Umd) {
-            /* Self-heal back to 0 so previous EnableNative830Umd=1 cannot trigger UBWC TDR on boot. */
-            QcdxWriteServiceDwordParam(L"ChipIdOverride", 0u);
-            QcdxWriteServiceDwordParam(L"EnableNative830Umd", 0u);
-            QcdxWriteServiceDwordParam(L"EnableDpuUbwc", 0u);
-            idOverride = 0u;
-        }
+        /* Honor explicit ChipIdOverride directly without UBWC boot-guard auto-rollback. */
         a->ChipIdOverride = idOverride;
     }
     ULONG enableDisplay = 1;
@@ -806,19 +779,6 @@ VOID QcdxReloadGpuThermalConfig(QCDX_ADAPTER *a) {
     ULONG enableFastCtxSwitch = 1u;
     (VOID)QcdxReadServiceDwordParam(L"EnableFastCtxSwitch", &enableFastCtxSwitch);
     a->Hardware.EnableFastCtxSwitch = enableFastCtxSwitch ? 1u : 0u;
-}
-
-VOID QcdxUbwcGuardTick(QCDX_ADAPTER *a) {
-    if (!a || !a->UbwcGuardArmed || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
-    ULONGLONG now = KeQueryInterruptTime();
-    if (!a->UbwcGuardStart) {
-        a->UbwcGuardStart = now;
-        return;
-    }
-    if (now - a->UbwcGuardStart < 1200000000ULL) return; /* 120 s in 100 ns units */
-    if (InterlockedExchange(&a->UbwcGuardArmed, 0)) {
-        QcdxWriteServiceDwordParam(L"UbwcBootAttempts", 0u);
-    }
 }
 
 static VOID QcdxSignalFenceMonotonicMiniport64(volatile LONG64 *ptr, ULONGLONG val) {

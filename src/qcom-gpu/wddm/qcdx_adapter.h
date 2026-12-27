@@ -464,8 +464,6 @@ struct QCDX_ADAPTER {
     volatile LONG64 Seg1PeakBytes;
     volatile LONG64 GopFallbackCount;
     volatile LONG UmdRegistrySynced;
-    volatile LONG UbwcGuardArmed;      /* boot attempt with native 830 UBWC pending stability proof */
-    ULONGLONG UbwcGuardStart;          /* KeQueryInterruptTime() when worker first saw GPU online */
     volatile LONG64 NextAllocHandle;
     CHAR RegistryPathAnsi[260];
 
@@ -821,7 +819,6 @@ static __forceinline VOID QcdxTraceRecord(QCDX_ADAPTER *a, uint32_t event, uint3
 }
 
 /* qcdx_miniport.c */
-VOID QcdxUbwcGuardTick(QCDX_ADAPTER *a);
 VOID QcdxReloadLtpoConfig(QCDX_ADAPTER *a);
 VOID QcdxReloadGpuThermalConfig(QCDX_ADAPTER *a);
 
