@@ -65,16 +65,16 @@ AddReg=RenderParameters
 HKR,Parameters,RecordStartup,0x00010001,0
 ; 0 = Report native Adreno 830 R1 rev_id (0xD5000014 / 0x44050001 / 12 MiB GMEM).
 HKR,Parameters,ChipRevIdOverride,0x00010001,0
-; 0 = Default 0x70D600 for 32.0.181.0 UMDs; set to 0x0070D500 when paired with complete 32.0.141.0 UMDs.
+; 0x0070D500 = Native Adreno 830 ID with global UBWC 5.0 (0 = 0x70D600 non-UBWC compat mode).
 ; Use NOCLOBBER (0x00010003) so driver upgrades preserve active UBWC/DPU settings.
-HKR,Parameters,ChipIdOverride,0x00010003,0
+HKR,Parameters,ChipIdOverride,0x00010003,0x0070D500
 ; 1 = Unified UEFI GOP Display (required on UEFI r62 where ACPI\QCOM0F36\0 owns 0xFC800000 as POST device).
 ; 0 = Render-Only WDDM 2.9 (only for non-POST ACPI devices without GOP framebuffer in _CRS).
 HKR,Parameters,EnableUnifiedDisplay,0x00010003,1
-; 1 = Native SM8750 DPU12 zero-copy 120 Hz TE linear direct scanout (apps_smmu CB2 verified bypass on Xiaomi 15; auto-falls back to UEFI GOP on any error).
+; 1 = Native SM8750 DPU12 zero-copy 120 Hz TE direct scanout (apps_smmu CB2 verified bypass on Xiaomi 15; auto-falls back to UEFI GOP on any error).
 ; 0 = Force UEFI GOP CPU-copy scanout; 2 = Read-only DPU/SMMU telemetry probe.
 HKR,Parameters,EnableDpuDirectScanout,0x00010003,1
-HKR,Parameters,EnableDpuUbwc,0x00010003,0
+HKR,Parameters,EnableDpuUbwc,0x00010003,1
 ; LTPO idle refresh auto-downclocking (default 10 Hz; supports 60/40/30/24/10/1 Hz idle floors).
 HKR,Parameters,EnableLtpoIdle,0x00010003,1
 HKR,Parameters,LtpoIdleHz,0x00010003,10
@@ -95,11 +95,13 @@ HKR,Parameters,EnableGgpmCounters,0x00010003,0
 ; EnableLtpoVrr: 0=idle/static LTPO, 1=VirtualModeSupport+VirtualRefreshRateSupport + dynamic 60/120Hz DRR/VRR
 HKR,Parameters,EnableLtpoVrr,0x00010003,1
 ; EnableIrisVpu: 0=off, 1=Stage 1 PAS 9 + HFI Gen2 bring-up, 2=full 8-node VPU35 decode/encode
-HKR,Parameters,EnableIrisVpu,0x00010003,0
+HKR,Parameters,EnableIrisVpu,0x00010003,2
 ; IrisIdleCollapseMs: Auto power-off Iris VPU35 (PAS + MVS0/MVS0C GDSCs + PLL0 standby) after idle ms (0=disable)
 HKR,Parameters,IrisIdleCollapseMs,0x00010003,5000
 ; EnableHwCursor: 1=DPU DMA4/DMA5 + LM Stage 6 hardware mouse cursor (up to 128x128 ARGB + HDR10 PQ + smooth rotation)
 HKR,Parameters,EnableHwCursor,0x00010003,1
+; EnableHdr10: 1=native 10-bit HDR10 + DSPP tone mapping
+HKR,Parameters,EnableHdr10,0x00010003,1
 ; EnableHdrFp16: 0=ARGB10 HDR10 only, 1=SM8750 SSPP_FP16 scRGB direct scanout + HDR multi-plane MPO, 2=one-shot test
 HKR,Parameters,EnableHdrFp16,0x00010003,1
 ; EnableVirtualDisplay: 0=single physical Target 0 only, 1=expose hotpluggable Target 1 virtual DisplayPort (default disconnected at boot)
