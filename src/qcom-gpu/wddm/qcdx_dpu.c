@@ -1942,12 +1942,17 @@ static VOID ProgramFlipPipes(QCDX_DPU *d, const QCDX_DPU_FLIP *flip) {
 
                 if (d->ActiveIsTiled) {
                     DpuWrite(d, p->Base + 0x04u, p->OrigImgSize);
-                    DpuWrite(d, p->Base + 0x08u, p->OrigSrcXy);
                     DpuWrite(d, p->Base + 0x1Cu, p->OrigAddr2);
                     DpuWrite(d, p->Base + 0x28u, p->OrigStride1);
                     DpuWrite(d, p->Base + 0x44u, p->OrigUbwcStatic44);
                     DpuWrite(d, p->Base + 0x48u, p->OrigFetchConfig48);
                 }
+                /*
+                 * Linear (PixelY, PixelX) is already folded into SSPP_SRC0_ADDR (+0x14);
+                 * clear SSPP_SRC_XY (+0x08) to 0 so UEFI's inherited OrigSrcXy (e.g. X=600
+                 * on Pipe[1]) is not added a second time by DPU hardware.
+                 */
+                DpuWrite(d, p->Base + 0x08u, 0u);
                 DpuWrite(d, p->Base + 0x14u, (ULONG)s0->Physical + pipeOff);
                 DpuWrite(d, p->Base + 0x24u, (p->OrigStride0 & 0xFFFF0000u) | (s0->Pitch & 0xFFFFu));
                 DpuWrite(d, p->Base + 0x30u, fmt);
