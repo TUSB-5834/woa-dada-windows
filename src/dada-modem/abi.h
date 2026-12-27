@@ -51,6 +51,7 @@ typedef int64_t dm_i64;
 #define DADA_MODEM_QTEE_CB_REPLY_IOCTL  0x80022054u
 #define DADA_MODEM_QTEE_SHM_READ_IOCTL  0x80022058u
 #define DADA_MODEM_QTEE_SHM_WRITE_IOCTL 0x8002205Cu
+#define DADA_MODEM_QTEE_DISPATCH_CBO_IOCTL 0x80022060u
 
 #define DADA_MODEM_MAX_IPA_TX           4096u
 #define DADA_MODEM_MAX_IPA_RX           8192u
@@ -312,5 +313,19 @@ typedef struct {
     dm_u32 Reserved;
     dm_u8 Data[1]; /* Followed by Length bytes total in input buffer. */
 } DADA_MODEM_QTEE_SHM_WRITE_REQ;
+
+typedef struct {
+    dm_u32 CboObjId;
+    dm_u32 Op;
+    dm_u32 Counts;
+    dm_u32 Reserved;
+} DADA_MODEM_QTEE_CBO_REQ;
+
+typedef struct {
+    dm_i32 NtStatus;
+    dm_i32 QteeResult;
+    dm_u32 ListenerId;
+    dm_u32 Reserved;
+} DADA_MODEM_QTEE_CBO_REP;
 
 #endif

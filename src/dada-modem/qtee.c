@@ -564,7 +564,7 @@ static NTSTATUS QteeInvokeInternal(const DADA_MODEM_QTEE_INVOKE_REQ *req, DADA_M
     ULONGLONG a0 = 0, a1 = 0, a2 = 0, a3 = 0;
     ULONG total_wq_sleeps = 0, total_wq_timeouts = 0, last_wq_ctx = 0;
 
-    for (ULONG cb_iter = 0; cb_iter < 256u; cb_iter++) {
+    for (ULONG cb_iter = 0; cb_iter < 16384u; cb_iter++) {
         ULONG wqs = 0, wqt = 0, wqc = 0;
         ULONG step_tag = is_cb_rsp ? 4u : 3u;
         if (!is_cb_rsp) {
@@ -984,6 +984,48 @@ NTSTATUS DadaQteeShmWrite(ULONG slot, ULONG offset, const UCHAR *src, ULONG len)
     }
     KeReleaseSpinLock(&gQtee.Lock, irql);
     return st;
+}
+
+NTSTATUS DadaQteeDispatchExternalCbo(const DADA_MODEM_QTEE_CBO_REQ *req, DADA_MODEM_QTEE_CBO_REP *rep) {
+    QteeEnsureLocks();
+    RtlZeroMemory(rep, sizeof(*rep));
+    if (!req) {
+        rep->NtStatus = (dm_i32)STATUS_INVALID_PARAMETER;
+        rep->QteeResult = (dm_i32)QTEE_MSG_ERROR_INVALID;
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    ULONG op = req->Op & QTEE_OBJ_OP_MASK;
+    if (op == QTEE_OBJ_OP_RETAIN || op == QTEE_OBJ_OP_RELEASE) {
+        rep->NtStatus = (dm_i32)STATUS_SUCCESS;
+        rep->QteeResult = (dm_i32)QTEE_MSG_OK;
+        return STATUS_SUCCESS;
+    }
+
+    ULONG slot = 0, lid = 0, shm_size = 0;
+    if (!QteeFindListenerByCbo(req->CboObjId, &slot, &lid, &shm_size)) {
+        rep->NtStatus = (dm_i32)STATUS_NOT_FOUND;
+        rep->QteeResult = (dm_i32)QTEE_MSG_ERROR_UNAVAIL;
+        return STATUS_NOT_FOUND;
+    }
+
+    rep->ListenerId = lid;
+    if (op == QTEE_LISTENER_OP_WAIT) {
+        QteeSleepMs(1);
+        rep->NtStatus = (dm_i32)STATUS_SUCCESS;
+        rep->QteeResult = (dm_i32)QTEE_MSG_OK;
+        return STATUS_SUCCESS;
+    }
+    if (op == QTEE_LISTENER_OP_REQUEST) {
+        LONG qres = QteeDispatchUserListenerCb(slot, lid, op, shm_size);
+        rep->NtStatus = (dm_i32)STATUS_SUCCESS;
+        rep->QteeResult = (dm_i32)qres;
+        return STATUS_SUCCESS;
+    }
+
+    rep->NtStatus = (dm_i32)STATUS_INVALID_DEVICE_REQUEST;
+    rep->QteeResult = (dm_i32)QTEE_MSG_ERROR_INVALID;
+    return STATUS_INVALID_DEVICE_REQUEST;
 }
 
 VOID DadaQteeCleanup(VOID) {
