@@ -246,6 +246,7 @@ typedef struct {
     volatile LONG Enabled;
     volatile LONG Vsync;
     volatile LONG Kick;
+    volatile LONG TimerActive;
     volatile LONG64 Queued;
     volatile LONG64 Applied;
     volatile LONG64 TiledFlipCount;
@@ -2475,10 +2476,22 @@ static VOID DpuTimerPoll(PEX_TIMER timer, PVOID context) {
         (!d->Adapter->PanelOn ||
          (ReadAcquire64(&d->Queued) <= ReadAcquire64(&d->Applied) &&
           (!d->CursorPipesValid || ReadAcquire64(&d->CursorQueued) <= ReadAcquire64(&d->CursorApplied))))) {
-        return;
+        InterlockedExchange(&d->TimerActive, 0);
+        if (!InterlockedCompareExchange(&d->Vsync, 0, 0) &&
+            !InterlockedCompareExchange(&d->Kick, 0, 0) &&
+            !d->TxState &&
+            (!d->Adapter->PanelOn ||
+             (ReadAcquire64(&d->Queued) <= ReadAcquire64(&d->Applied) &&
+              (!d->CursorPipesValid || ReadAcquire64(&d->CursorQueued) <= ReadAcquire64(&d->CursorApplied))))) {
+            return;
+        }
+        wait = 1500ULL;
     }
     if (!d->Stopping && d->Enabled) {
+        InterlockedExchange(&d->TimerActive, 1);
         ExSetTimer(d->Timer, -(LONGLONG)wait, 0, NULL);
+    } else {
+        InterlockedExchange(&d->TimerActive, 0);
     }
 }
 
@@ -2502,8 +2515,10 @@ VOID QcdxDpuWork(QCDX_ADAPTER *a) {
     QCDX_DPU *d = a->Dpu;
     if (d && d->Enabled && !d->Stopping && d->Timer &&
         (InterlockedExchange(&d->Kick, 0) ||
+         (InterlockedCompareExchange(&d->Vsync, 0, 0) && !InterlockedCompareExchange(&d->TimerActive, 0, 0)) ||
          ReadAcquire64(&d->Queued) > ReadAcquire64(&d->Applied) ||
          (d->CursorPipesValid && ReadAcquire64(&d->CursorQueued) > ReadAcquire64(&d->CursorApplied)))) {
+        InterlockedExchange(&d->TimerActive, 1);
         ExSetTimer(d->Timer, -1000LL, 0, NULL);
     }
     KeReleaseSpinLock(&a->QueueLock, old);
@@ -3001,7 +3016,10 @@ VOID QcdxDpuEnableVsync(QCDX_ADAPTER *a, BOOLEAN enabled) {
     if (!a) return;
     if (KeGetCurrentIrql() > DISPATCH_LEVEL) {
         QCDX_DPU *d = a->Dpu;
-        if (d && !d->Stopping) InterlockedExchange(&d->Vsync, enabled ? 1 : 0);
+        if (d && !d->Stopping) {
+            InterlockedExchange(&d->Vsync, enabled ? 1 : 0);
+            if (enabled) InterlockedExchange(&d->Kick, 1);
+        }
         if (enabled) QcdxWakeDisplay(a);
         return;
     }
@@ -3010,7 +3028,10 @@ VOID QcdxDpuEnableVsync(QCDX_ADAPTER *a, BOOLEAN enabled) {
     QCDX_DPU *d = a->Dpu;
     if (d && !d->Stopping) {
         InterlockedExchange(&d->Vsync, enabled ? 1 : 0);
-        if (enabled && d->Enabled && d->Timer) ExSetTimer(d->Timer, -2000LL, 0, NULL);
+        if (enabled && d->Enabled && d->Timer) {
+            InterlockedExchange(&d->TimerActive, 1);
+            ExSetTimer(d->Timer, -2000LL, 0, NULL);
+        }
     }
     KeReleaseSpinLock(&a->QueueLock, old);
 }
@@ -3497,6 +3518,7 @@ NTSTATUS QcdxDpuInitialize(QCDX_ADAPTER *a) {
     d->ClockAdded |= d->Platform.AddedAhb << 1;
     d->Platform.AddedAhb = 0u;
     InterlockedExchange(&d->Enabled, 1);
+    InterlockedExchange(&d->TimerActive, 1);
     ExSetTimer(d->Timer, -10000LL, 0, NULL);
 
     a->DpuInitStatus = STATUS_SUCCESS;
