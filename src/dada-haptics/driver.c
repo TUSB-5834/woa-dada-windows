@@ -26,7 +26,7 @@ static const HID_DEVICE_ATTRIBUTES kHidAttributes = {
     sizeof(HID_DEVICE_ATTRIBUTES),
     0x17cbu,
     0x8755u,
-    0x0102u,
+    0x0200u,
     { 0 }
 };
 
@@ -68,8 +68,12 @@ static VOID LoadRegistryConfig(DH_CONTEXT *c) {
                                                       WDF_NO_OBJECT_ATTRIBUTES, &key))) {
         DECLARE_CONST_UNICODE_STRING(mask_name, L"FeedbackMask");
         DECLARE_CONST_UNICODE_STRING(int_name, L"IntensityPercent");
+        DECLARE_CONST_UNICODE_STRING(tlra_name, L"CalibratedTlraUs");
+        DECLARE_CONST_UNICODE_STRING(rccal_name, L"RcClkCalCount");
         ULONG mask = c->core.feedback_mask;
         ULONG intensity = c->core.intensity_percent;
+        ULONG cal_tlra = 0u;
+        ULONG rc_cal = 0u;
         if (NT_SUCCESS(WdfRegistryQueryULong(key, &mask_name, &mask)))
             mask &= DADA_HAPTICS_FB_ALL;
         if (NT_SUCCESS(WdfRegistryQueryULong(key, &int_name, &intensity))) {
@@ -79,6 +83,11 @@ static VOID LoadRegistryConfig(DH_CONTEXT *c) {
                 intensity = 100u;
         }
         (void)dh_set_config(&c->core, mask, intensity);
+        if (NT_SUCCESS(WdfRegistryQueryULong(key, &tlra_name, &cal_tlra)) ||
+            NT_SUCCESS(WdfRegistryQueryULong(key, &rccal_name, &rc_cal))) {
+            (void)WdfRegistryQueryULong(key, &rccal_name, &rc_cal);
+            dh_seed_calibration(&c->core, cal_tlra, rc_cal);
+        }
         WdfRegistryClose(key);
     }
 }
@@ -91,6 +100,18 @@ static VOID SaveRegistryConfig(const DH_CONTEXT *c) {
         DECLARE_CONST_UNICODE_STRING(int_name, L"IntensityPercent");
         WdfRegistryAssignULong(key, &mask_name, c->core.feedback_mask);
         WdfRegistryAssignULong(key, &int_name, c->core.intensity_percent);
+        WdfRegistryClose(key);
+    }
+}
+
+static VOID SaveRegistryCalibration(const DH_CONTEXT *c) {
+    WDFKEY key;
+    if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_SET_VALUE,
+                                                      WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        DECLARE_CONST_UNICODE_STRING(tlra_name, L"CalibratedTlraUs");
+        DECLARE_CONST_UNICODE_STRING(rccal_name, L"RcClkCalCount");
+        WdfRegistryAssignULong(key, &tlra_name, c->core.lra_period_us);
+        WdfRegistryAssignULong(key, &rccal_name, c->core.rc_clk_cal_count);
         WdfRegistryClose(key);
     }
 }
@@ -126,10 +147,16 @@ static VOID DhTimerTick(WDFTIMER timer) {
 static VOID FillFullSnapshot(DH_CONTEXT *c, DADA_HAPTICS_SNAPSHOT *out) {
     dh_fill_snapshot(&c->core, out);
     out->spmi_version = c->spmi_version;
-    out->cfg_apid = c->apid[0];
-    out->ptn_apid = c->apid[1];
-    out->cfg_irq_owner = c->irq_owner[0];
-    out->ptn_irq_owner = c->irq_owner[1];
+    out->cfg_apid = c->apid[DH_MOD_CFG];
+    out->ptn_apid = c->apid[DH_MOD_PTN];
+    out->cfg_irq_owner = c->irq_owner[DH_MOD_CFG];
+    out->ptn_irq_owner = c->irq_owner[DH_MOD_PTN];
+}
+
+static VOID FillFullExtSnapshot(DH_CONTEXT *c, DADA_HAPTICS_EXT_SNAPSHOT *out) {
+    dh_fill_ext_snapshot(&c->core, out);
+    out->hboost_apid = c->apid[DH_MOD_HBOOST];
+    out->sdam_apid = c->apid[DH_MOD_SDAM];
 }
 
 static VOID DhControlIoctl(WDFQUEUE queue, WDFREQUEST request, size_t out_len, size_t in_len, ULONG code) {
@@ -149,6 +176,19 @@ static VOID DhControlIoctl(WDFQUEUE queue, WDFREQUEST request, size_t out_len, s
                 FillFullSnapshot(c, snap);
                 WdfWaitLockRelease(c->lock);
                 info = sizeof(*snap);
+            }
+        }
+    } else if (code == DADA_HAPTICS_EXT_SNAPSHOT_IOCTL) {
+        if (in_len != 0u || out_len < sizeof(DADA_HAPTICS_EXT_SNAPSHOT)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            DADA_HAPTICS_EXT_SNAPSHOT *ext = NULL;
+            status = WdfRequestRetrieveOutputBuffer(request, sizeof(*ext), (PVOID *)&ext, NULL);
+            if (NT_SUCCESS(status)) {
+                WdfWaitLockAcquire(c->lock, NULL);
+                FillFullExtSnapshot(c, ext);
+                WdfWaitLockRelease(c->lock);
+                info = sizeof(*ext);
             }
         }
     } else if (code == QH_PULSE) {
@@ -179,6 +219,51 @@ static VOID DhControlIoctl(WDFQUEUE queue, WDFREQUEST request, size_t out_len, s
                 ArmTimerIfNeeded(c, delay_ms);
                 WdfWaitLockRelease(c->lock);
                 status = MapCoreErr(rc);
+            }
+        }
+    } else if (code == DADA_HAPTICS_FIFO_IOCTL) {
+        if (in_len != sizeof(DADA_HAPTICS_FIFO_REQ) || out_len != 0u) {
+            status = STATUS_INVALID_PARAMETER;
+        } else {
+            DADA_HAPTICS_FIFO_REQ *req = NULL;
+            status = WdfRequestRetrieveInputBuffer(request, sizeof(*req), (PVOID *)&req, NULL);
+            if (NT_SUCCESS(status)) {
+                uint32_t delay_ms = 0u;
+                WdfWaitLockAcquire(c->lock, NULL);
+                int rc = dh_play_fifo(&c->core, req, NowMs(), &delay_ms);
+                ArmTimerIfNeeded(c, delay_ms);
+                WdfWaitLockRelease(c->lock);
+                status = MapCoreErr(rc);
+            }
+        }
+    } else if (code == DADA_HAPTICS_CALIBRATE_IOCTL) {
+        if ((in_len != 0u && in_len != sizeof(ULONG)) || out_len < sizeof(DADA_HAPTICS_CAL_RESULT)) {
+            status = STATUS_INVALID_PARAMETER;
+        } else {
+            ULONG cal_flags = 0u;
+            if (in_len == sizeof(ULONG)) {
+                ULONG *in_flags = NULL;
+                status = WdfRequestRetrieveInputBuffer(request, sizeof(*in_flags), (PVOID *)&in_flags, NULL);
+                if (NT_SUCCESS(status))
+                    cal_flags = *in_flags;
+            } else {
+                status = STATUS_SUCCESS;
+            }
+            if (NT_SUCCESS(status)) {
+                DADA_HAPTICS_CAL_RESULT *res = NULL;
+                status = WdfRequestRetrieveOutputBuffer(request, sizeof(*res), (PVOID *)&res, NULL);
+                if (NT_SUCCESS(status)) {
+                    WdfTimerStop(c->timer, TRUE);
+                    WdfWaitLockAcquire(c->lock, NULL);
+                    int rc = dh_calibrate_f0(&c->core, cal_flags, res);
+                    if (rc == DH_OK) {
+                        c->core.reg_tlra_us = c->core.lra_period_us;
+                        SaveRegistryCalibration(c);
+                    }
+                    WdfWaitLockRelease(c->lock);
+                    info = sizeof(*res);
+                    status = (rc == DH_OK || rc == DH_ERR_UNSUP) ? STATUS_SUCCESS : MapCoreErr(rc);
+                }
             }
         }
     } else if (code == DADA_HAPTICS_STOP_IOCTL) {
