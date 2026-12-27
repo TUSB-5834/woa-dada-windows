@@ -511,8 +511,8 @@ static VOID RegisterHardwareInfo(PDEVICE_OBJECT device) {
         PCWSTR Name;
         PCWSTR Value;
     } strings[] = {
-        {L"HardwareInformation.AdapterString", L"Qualcomm Adreno 830"},
-        {L"HardwareInformation.ChipType", L"Qualcomm Adreno 830"},
+        {L"HardwareInformation.AdapterString", L"Qualcomm\x00AE Adreno\x2122 830"},
+        {L"HardwareInformation.ChipType", L"Qualcomm\x00AE Adreno\x2122 830"},
         {L"HardwareInformation.DacType", L"Internal"},
         {L"HardwareInformation.BiosString", L"UEFI"}
     };
@@ -2430,7 +2430,7 @@ static NTSTATUS APIENTRY GetNodeMetadata(HANDLE adapter, UINT node, DXGKARG_GETN
         return RtlStringCchCopyW(p->FriendlyName, RTL_NUMBER_OF(p->FriendlyName), kMultiNames[node]);
     }
     return RtlStringCchCopyW(p->FriendlyName, RTL_NUMBER_OF(p->FriendlyName),
-                             (node == 0) ? L"Qualcomm Adreno 830" : L"Qualcomm Adreno 830 Paging");
+                             (node == 0) ? L"Qualcomm\x00AE Adreno\x2122 830" : L"Qualcomm\x00AE Adreno\x2122 830 Paging");
 }
 
 static NTSTATUS APIENTRY ResetFromTimeout(HANDLE adapter) {

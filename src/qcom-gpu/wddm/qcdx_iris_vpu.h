@@ -146,7 +146,7 @@ static __inline int QcdxIrisGetNodeMetaPure(uint32_t enableIrisVpu, uint32_t ena
 
     if (outEngineType) *outEngineType = (node == 0u) ? QCDX_ENGINE_TYPE_3D : QCDX_ENGINE_TYPE_OTHER;
     if (outSupportsCtxSched) *outSupportsCtxSched = (node == 0u) ? 1u : 0u;
-    if (outName) *outName = (node == 0u) ? "Qualcomm Adreno 830" : "Qualcomm Adreno 830 Paging";
+    if (outName) *outName = (node == 0u) ? "Qualcomm® Adreno™ 830" : "Qualcomm® Adreno™ 830 Paging";
     return 1;
 }
 
