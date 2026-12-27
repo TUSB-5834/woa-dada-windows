@@ -51,7 +51,7 @@ The fixed working kernel provides the secure-device export directly.
 
 ```sh
 clang-18 -std=c17 -Wall -Wextra -Werror -fsanitize=address,undefined \
-  sources/woa-oneplus-ace5-pro/src/dada-cpupwr/tests/policy_test.c \
+  sources/woa-dada/src/dada-cpupwr/tests/policy_test.c \
   -o /tmp/dada-cpupwr-policy-test
 /tmp/dada-cpupwr-policy-test
 ```

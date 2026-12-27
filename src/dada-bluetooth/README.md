@@ -67,7 +67,7 @@ From the parent repository:
 
 ```sh
 clang-18 -std=c17 -Wall -Wextra -Werror -fsanitize=address,undefined \
-  sources/woa-oneplus-ace5-pro/src/dada-bluetooth/tests/protocol_test.c \
+  sources/woa-dada/src/dada-bluetooth/tests/protocol_test.c \
   -o /tmp/dada-bt-protocol-test
 /tmp/dada-bt-protocol-test
 python3 tools/build-dada-bluetooth.py --kit '/mnt/d/Windows Kits/10' \
