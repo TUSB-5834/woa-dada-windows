@@ -2196,20 +2196,14 @@ NTSTATUS APIENTRY QcdxBuildPagingBuffer(HANDLE adapter, DXGKARG_BUILDPAGINGBUFFE
             (allocation && (offset > allocBytes || bytes > allocBytes - offset))) {
             return STATUS_INVALID_PARAMETER;
         }
-        if (bytes > QCDX_MAX_MDL_BYTES) {
-            dma->Operation = QcdxDmaChunkedFill;
-            dma->Bytes = (ULONG)bytes;
-            dma->ChunkFillValue = p->FillVirtual.FillPattern;
-            dma->ChunkDstKind = QCDX_PAGING_VIRTUAL;
-            dma->ChunkDstAddr = p->FillVirtual.DestinationVirtualAddress;
-        } else {
-            dma->Operation = QcdxDmaFill;
-            dma->Bytes = (ULONG)bytes;
-            dma->Value = p->FillVirtual.FillPattern;
-            NTSTATUS status = MapVirtualCpu(a, p->FillVirtual.DestinationVirtualAddress, (SIZE_T)bytes,
-                                            &dma->Destination, &dma->DestinationMdl);
-            if (!NT_SUCCESS(status)) return status;
-        }
+        /* Always defer virtual paging VA resolution to QcdxWorker execution time
+         * (after SetRootPageTable and all preceding paging ops) to avoid premature
+         * STATUS_INVALID_ADDRESS -> dxgmms2 0x10E (0x0B) BugChecks. */
+        dma->Operation = QcdxDmaChunkedFill;
+        dma->Bytes = (ULONG)bytes;
+        dma->ChunkFillValue = p->FillVirtual.FillPattern;
+        dma->ChunkDstKind = QCDX_PAGING_VIRTUAL;
+        dma->ChunkDstAddr = p->FillVirtual.DestinationVirtualAddress;
     } else if (p->Operation == DXGK_OPERATION_VIRTUAL_TRANSFER) {
         const DXGK_BUILDPAGINGBUFFER_TRANSFERVIRTUAL *v = &p->TransferVirtual;
         QCDX_ALLOCATION *allocation = v->hAllocation;
@@ -2218,25 +2212,15 @@ NTSTATUS APIENTRY QcdxBuildPagingBuffer(HANDLE adapter, DXGKARG_BUILDPAGINGBUFFE
             (allocation && (v->AllocationOffsetInBytes > allocBytes || v->TransferSizeInBytes > allocBytes - v->AllocationOffsetInBytes))) {
             return STATUS_INVALID_PARAMETER;
         }
-        if (v->TransferSizeInBytes > QCDX_MAX_MDL_BYTES) {
-            dma->Operation = QcdxDmaChunkedTransfer;
-            dma->Bytes = (ULONG)v->TransferSizeInBytes;
-            dma->ChunkSrcKind = QCDX_PAGING_VIRTUAL;
-            dma->ChunkSrcAddr = v->SourceVirtualAddress;
-            dma->ChunkDstKind = QCDX_PAGING_VIRTUAL;
-            dma->ChunkDstAddr = v->DestinationVirtualAddress;
-        } else {
-            dma->Operation = QcdxDmaTransfer;
-            dma->Bytes = (ULONG)v->TransferSizeInBytes;
-            NTSTATUS status = MapVirtualCpu(a, v->SourceVirtualAddress, dma->Bytes, &dma->Source, &dma->SourceMdl);
-            if (NT_SUCCESS(status)) {
-                status = MapVirtualCpu(a, v->DestinationVirtualAddress, dma->Bytes, &dma->Destination, &dma->DestinationMdl);
-            }
-            if (!NT_SUCCESS(status)) {
-                QcdxReleaseMappings(dma);
-                return status;
-            }
-        }
+        /* Always defer virtual paging VA resolution to QcdxWorker execution time
+         * (after SetRootPageTable and all preceding paging ops) to avoid premature
+         * STATUS_INVALID_ADDRESS -> dxgmms2 0x10E (0x0B) BugChecks. */
+        dma->Operation = QcdxDmaChunkedTransfer;
+        dma->Bytes = (ULONG)v->TransferSizeInBytes;
+        dma->ChunkSrcKind = QCDX_PAGING_VIRTUAL;
+        dma->ChunkSrcAddr = v->SourceVirtualAddress;
+        dma->ChunkDstKind = QCDX_PAGING_VIRTUAL;
+        dma->ChunkDstAddr = v->DestinationVirtualAddress;
     } else if (p->Operation == DXGK_OPERATION_SIGNAL_MONITORED_FENCE) {
         if (p->SignalMonitoredFence.MonitoredFenceGpuVa & 7ULL) return STATUS_INVALID_PARAMETER;
         dma->Operation = QcdxDmaSignalFence;

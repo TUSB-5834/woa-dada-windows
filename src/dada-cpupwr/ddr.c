@@ -1148,9 +1148,10 @@ VOID SmDdrUpdate(VOID) {
         Sm.Ddr.UsbPhyGated = 0u;
     }
 
-    /* Gate QUP1 (aggre1_noc -> VCD 3) & CE1/PRNG (aggre2_noc -> VCD 3) clocks at PASSIVE_LEVEL
-     * 500 ms after screen-off (after dada_touch has paused SPI) and restore immediately on screen-on! */
-    if (!display_on && !Sm.Ddr.QupGated && Sm.Ddr.Gcc52 && Sm.Ddr.GccQup &&
+    /* Gate QUP1 (aggre1_noc -> VCD 3) & CE1/PRNG (aggre2_noc -> VCD 3) clocks ONLY when
+     * RPMh sleep is explicitly enabled (desired_sleep > 0). When EnableRpmhSleep == 0,
+     * never touch QUP1 clocks/HWCG so dada_touch SPI resumes cleanly on lock-screen wake. */
+    if (!display_on && desired_sleep > 0u && !Sm.Ddr.QupGated && Sm.Ddr.Gcc52 && Sm.Ddr.GccQup &&
         Sm.Ddr.DisplayOffSince != 0ULL && (now - Sm.Ddr.DisplayOffSince) >= 5000000ULL) {
         ULONG g0 = DdrRd32(Sm.Ddr.Gcc52, 0x00u);
         ULONG g8 = DdrRd32(Sm.Ddr.Gcc52, 0x08u);
@@ -1167,7 +1168,11 @@ VOID SmDdrUpdate(VOID) {
         DdrWr32(Sm.Ddr.Gcc52, 0x10u, g10 & ~0x20010000u);
         __dsb(_ARM64_BARRIER_SY);
         InterlockedExchange(&Sm.Ddr.QupGated, 1);
-    } else if (display_on && Sm.Ddr.QupGated && Sm.Ddr.Gcc52) {
+    } else if ((display_on || desired_sleep == 0u) && Sm.Ddr.QupGated && Sm.Ddr.Gcc52) {
+        if (Sm.Ddr.GccQup) {
+            DdrWr32(Sm.Ddr.GccQup, 0x140u, DdrRd32(Sm.Ddr.GccQup, 0x140u) & ~2u);
+            DdrWr32(Sm.Ddr.GccQup, 0x144u, DdrRd32(Sm.Ddr.GccQup, 0x144u) & ~2u);
+        }
         ULONG mask0 = (1u << 3) | (1u << 4) | (1u << 5) | (1u << 13);
         DdrWr32(Sm.Ddr.Gcc52, 0x00u, (DdrRd32(Sm.Ddr.Gcc52, 0x00u) & ~mask0) | (Sm.Ddr.SavedGcc52000 & mask0));
         DdrWr32(Sm.Ddr.Gcc52, 0x08u, (DdrRd32(Sm.Ddr.Gcc52, 0x08u) & ~0x0BBC0000u) | (Sm.Ddr.SavedGcc52008 & 0x0BBC0000u));
