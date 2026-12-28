@@ -569,10 +569,25 @@ VOID GpuGovern(GPU *g) {
 }
 NTSTATUS GpuGmuStart(GPU *g) {
 
+    /* Assert FAL/FALNEXT before RSCC wake so a kexec-retained RSCC/GMU state wakes cleanly. */
+    Gw(g,REG_A8XX_GPU_GMU_CX_GMU_CX_FALNEXT_INTF,1);
+    Gw(g,REG_A8XX_GPU_GMU_CX_GMU_CX_FAL_INTF,1);
     if(GpuRead(g->Registers,0x50010)&(1u<<16)) {
         Gw(g,REG_A6XX_GMU_RSCC_CONTROL_REQ,2);
         NTSTATUS status=GpuPoll(g->Registers,REG_A6XX_GMU_RSCC_CONTROL_ACK*4,2,2,100000);
-        if(NT_SUCCESS(status))status=GpuPoll(g->Registers,0x50404,MAXULONG,0,100000);
+        if(!NT_SUCCESS(status)) {
+            g->StartFailSubStage=0x30u;
+            g->StartFailReg0=GpuRead(g->Registers,0x50010);
+            g->StartFailReg1=GpuRead(g->Registers,REG_A6XX_GMU_RSCC_CONTROL_ACK*4);
+        }
+        if(NT_SUCCESS(status)) {
+            status=GpuPoll(g->Registers,0x50404,MAXULONG,0,100000);
+            if(!NT_SUCCESS(status)) {
+                g->StartFailSubStage=0x31u;
+                g->StartFailReg0=GpuRead(g->Registers,0x50010);
+                g->StartFailReg1=GpuRead(g->Registers,0x50404);
+            }
+        }
         Gw(g,REG_A6XX_GMU_RSCC_CONTROL_REQ,0);
         if(!NT_SUCCESS(status))return status;
     }
@@ -583,12 +598,15 @@ NTSTATUS GpuGmuStart(GPU *g) {
     if(NT_SUCCESS(status))status=Allocate(g,&g->Debug,1,0x7000,0x60400000);
     if(NT_SUCCESS(status))status=Allocate(g,&g->Log,1,0x4000,0x60004000);
     if(NT_SUCCESS(status))status=Allocate(g,&g->Hfi,1,0x4000,0x60008000);
-    if(!NT_SUCCESS(status))return status;
-    Queues(g);status=Load(g);if(!NT_SUCCESS(status))return status;
-    ULONG bw[160];status=Bandwidth(g,bw);if(!NT_SUCCESS(status))return status;
+    if(!NT_SUCCESS(status)){g->StartFailSubStage=0x36u;return status;}
+    Queues(g);status=Load(g);if(!NT_SUCCESS(status)){g->StartFailSubStage=0x37u;return status;}
+    ULONG bw[160];status=Bandwidth(g,bw);if(!NT_SUCCESS(status)){g->StartFailSubStage=0x38u;return status;}
     status=GpuRscWrite(g,bw[6],bw[18]);
-    for(ULONG i=0;i<2 && NT_SUCCESS(status);i++)status=GpuRscWrite(g,bw[24+i],bw[40+i]);
-    if(!NT_SUCCESS(status))return status;
+    if(!NT_SUCCESS(status)){g->StartFailSubStage=0x32u;g->StartFailReg0=bw[6];g->StartFailReg1=bw[18];return status;}
+    for(ULONG i=0;i<2 && NT_SUCCESS(status);i++) {
+        status=GpuRscWrite(g,bw[24+i],bw[40+i]);
+        if(!NT_SUCCESS(status)){g->StartFailSubStage=0x32u+(i+1u);g->StartFailReg0=bw[24+i];g->StartFailReg1=bw[40+i];return status;}
+    }
 #ifdef QCDX_KM_8750
     /* Match Xiaomi 15 Android gen8_gmu_register_config (0x576fc): initialize GMU_PWR_COL_STATE = 0xF. */
     Gw(g,REG_A8XX_GMU_PWR_COL_STATE,0xFu);
@@ -611,9 +629,18 @@ NTSTATUS GpuGmuStart(GPU *g) {
     Gw(g,REG_A6XX_GMU_CM3_CFG,0x4052);
     Gw(g,REG_A8XX_GMU_GENERAL_10,0x8000100);
     Gw(g,REG_A8XX_GMU_GENERAL_8,(ULONG)g->Log.Address|3);Gw(g,REG_A8XX_GMU_GENERAL_9,0);
+    /* GMU_GENERAL_11 holds the Virtual Register Bank (VRB) IOVA and survives GMU reset & kexec.
+     * After hot-booting from Android (msm_kgsl.ko -> kexec -> AuxOS -> Windows), stale Android
+     * VRB IOVA causes GMU CM3 SMMU fault/timeout on HFI_H2F_MSG_CORE_FW_START (seq=9). Always zero it. */
+    Gw(g,REG_A8XX_GMU_GENERAL_11,0);
     for(ULONG i=0;i<4;i++)Gw(g,REG_A6XX_GBIF_QSB_SIDE0+i,0x71E20);
     Gw(g,REG_A8XX_GBIF_CX_CONFIG,0x20023000);Gw(g,REG_A6XX_GMU_MRC_GBIF_QOS_CTRL,0x33);
+    /* Clear any bus halt preserved across a retained CX GDSC / kexec. */
+    Gw(g,REG_A6XX_GBIF_HALT,0);
     Gw(g,REG_A6XX_GMU_SYS_BUS_CONFIG,1);Gw(g,REG_A6XX_GMU_ICACHE_CONFIG,1);Gw(g,REG_A6XX_GMU_DCACHE_CONFIG,1);
+    Gw(g,REG_A6XX_GMU_AO_HOST_INTERRUPT_CLR,0xFFFFFFFF);
+    Gw(g,REG_A6XX_GMU_GMU2HOST_INTR_CLR,0xFFFFFFFF);
+    KeMemoryBarrier();
     Gw(g,REG_A6XX_GMU_CM3_SYSRESET,0);
     g->GmuResetReleased=TRUE;
     ULONGLONG end=KeQueryInterruptTime()+1000000;
@@ -623,14 +650,32 @@ NTSTATUS GpuGmuStart(GPU *g) {
         LARGE_INTEGER delay;delay.QuadPart=-1000;KeDelayExecutionThread(KernelMode,FALSE,&delay);
     } while(KeQueryInterruptTime()<end);
     status=(Gr(g,REG_A6XX_GMU_CM3_FW_INIT_RESULT)&0x1FF)==0x100?STATUS_SUCCESS:STATUS_IO_TIMEOUT;
-    if(!NT_SUCCESS(status))return status;
+    if(!NT_SUCCESS(status)) {
+        g->StartFailSubStage=0x39u;
+        g->StartFailReg0=Gr(g,REG_A6XX_GMU_CM3_FW_INIT_RESULT);
+        g->StartFailReg1=Gr(g,REG_A6XX_GMU_AO_GPU_CX_BUSY_STATUS);
+        return status;
+    }
     g->Stage=4;
     Gw(g,REG_A6XX_GMU_GMU2HOST_INTR_CLR,0xFFFFFFFF);Gw(g,REG_A6XX_GMU_GMU2HOST_INTR_MASK,0xFFFFFFFC);
     Gw(g,REG_A6XX_GMU_AO_HOST_INTERRUPT_CLR,0xFFFFFFFF);
     Gw(g,REG_A6XX_GMU_AO_HOST_INTERRUPT_MASK,~GMU_AO_IRQ_ENABLE_BITS);
     Gw(g,REG_A6XX_GMU_HFI_CTRL_INIT,1);
     status=GpuPoll(g->Registers,REG_A6XX_GMU_HFI_CTRL_STATUS*4,1,1,100000);
-    if(NT_SUCCESS(status)){status=Configure(g);}
+    if(!NT_SUCCESS(status)) {
+        g->StartFailSubStage=0x3Au;
+        g->StartFailReg0=Gr(g,REG_A6XX_GMU_HFI_CTRL_STATUS);
+        g->StartFailReg1=Gr(g,REG_A6XX_GMU_GMU2HOST_INTR_INFO);
+    }
+    if(NT_SUCCESS(status)){
+        status=Configure(g);
+        if(!NT_SUCCESS(status)) {
+            g->StartFailSubStage=0x3Bu;
+            g->StartFailReg0=Gr(g,REG_A6XX_GMU_GMU2HOST_INTR_INFO);
+            g->StartFailReg1=g->Sequence;
+            g->StartFailReg2=GpuRead(g->Registers,0x68024u);
+        }
+    }
     if(NT_SUCCESS(status))g->Stage=5;
     return status;
 }
@@ -672,9 +717,22 @@ VOID GpuGmuStop(GPU *g) {
             Gw(g,REG_A8XX_GPU_GMU_CX_GMU_CX_FALNEXT_INTF,1u);
         }
     }
+    /* Clear keepalive votes before CM3 reset so GX collapse is never blocked. */
+    Gw(g,REG_A8XX_GMU_PWR_COL_KEEPALIVE,0u);
+    Gw(g,REG_A8XX_GMU_PWR_COL_PREEMPT_KEEPALIVE,0u);
     if(g->GmuResetReleased) {
         Gw(g,REG_A6XX_GMU_CM3_SYSRESET,1u);
         KeMemoryBarrier();
+    }
+    /* Match SM8750 sun-gx_clkctl (0x03D68024 = Registers + 0x68024) qcom_gxclkctl_force_off():
+     * on hard stop (or if GX is still powered after slumber), force GX GDSC SW_COLLAPSE=1
+     * and wait for PWR_ON (bit 31) == 0 BEFORE RSCC sleep and CX GDSC collapse.
+     * Without collapsing GX first, the next GMU boot hangs in HFI_H2F_MSG_CORE_FW_START (seq=9). */
+    if(g->Registers && (g->Fault || (GpuRead(g->Registers,0x68024u) & 0x80000000u))) {
+        ULONG gxGdsc=GpuRead(g->Registers,0x68024u);
+        GpuWrite(g->Registers,0x68024u,gxGdsc | 1u);
+        KeMemoryBarrier();
+        (VOID)GpuPoll(g->Registers,0x68024u,0x80000000u,0u,10000u);
     }
     if(g->Stage>=4) {
         /* 5. gen8_rscc_sleep_sequence(): assert CM3_SYSRESET=1, trigger RSCC_CONTROL_REQ bit 0,
@@ -687,6 +745,7 @@ VOID GpuGmuStop(GPU *g) {
         Gw(g,REG_A6XX_GMU_RSCC_CONTROL_REQ,0u);
         Gw(g,REG_A6XX_GMU_GMU2HOST_INTR_MASK,0xFFFFFFFFu);
         Gw(g,REG_A6XX_GMU_AO_HOST_INTERRUPT_MASK,0xFFFFFFFFu);
+        (VOID)GpuPoll(g->Registers,REG_A8XX_GMU_GX_PWR_STATUS*4u,3u,3u,10000u);
     }
     g->GmuResetReleased=FALSE;
 #else

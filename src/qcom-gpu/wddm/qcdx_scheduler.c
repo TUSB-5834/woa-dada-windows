@@ -990,7 +990,9 @@ static NTSTATUS QcdxEnsureGmuAwake(QCDX_ADAPTER *a) {
     for (ULONG attempt = 0; attempt < 3u; attempt++) {
         status = GpuStart(&a->Hardware);
         if (NT_SUCCESS(status) ||
-            (status != STATUS_INSUFFICIENT_RESOURCES && status != STATUS_IO_TIMEOUT)) {
+            (status != STATUS_INSUFFICIENT_RESOURCES &&
+             status != STATUS_IO_TIMEOUT &&
+             status != STATUS_DEVICE_BUSY)) {
             break;
         }
         LARGE_INTEGER delay;

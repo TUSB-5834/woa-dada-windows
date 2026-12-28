@@ -1314,7 +1314,12 @@ static NTSTATUS Core(GPU *g) {
     Gw(g,REG_A6XX_GMU_HOST2GMU_INTR_SET,1u<<30);
     NTSTATUS status=GpuPoll(g->Registers,REG_A6XX_GMU_GMU2HOST_INTR_INFO*4,0x80000000,0x80000000,100000);
     Gw(g,REG_A6XX_GMU_GMU2HOST_INTR_CLR,0x80000000);
-    if(!NT_SUCCESS(status))return status;
+    if(!NT_SUCCESS(status)) {
+        g->StartFailSubStage=0x40u;
+        g->StartFailReg0=Gr(g,REG_A6XX_GMU_GMU2HOST_INTR_INFO);
+        g->StartFailReg1=Gr(g,REG_A8XX_GMU_GX_PWR_STATUS);
+        return status;
+    }
 #ifdef QCDX_KM_8750
     g->IfpcBootOobHeld=1u;
     g->IfpcActive=0u;
@@ -1322,7 +1327,7 @@ static NTSTATUS Core(GPU *g) {
     /* Match Xiaomi 15 gen8_gpu_boot (0x5a868 -> 0x5a888): send HFI_MSG_START (10) and enable
      * GMU power counters (0x1FC40/0x1FC41/0x1FC10) right after OOB_BOOT_SLUMBER is held. */
     status=GpuGmuNotifyGpuStart(g);
-    if(!NT_SUCCESS(status))return status;
+    if(!NT_SUCCESS(status)){g->StartFailSubStage=0x41u;return status;}
 #endif
     g->Stage=6;
     Pipe(g,0);Gw(g,REG_A6XX_GBIF_HALT,0);Gw(g,REG_A8XX_RBBM_GBIF_HALT,0);
@@ -1466,10 +1471,10 @@ static NTSTATUS Core(GPU *g) {
     Emit(g,(ULONG)g->Memory.Address+256);Emit(g,(ULONG)(g->Memory.Address>>32));Emit(g,0x80000000);
 #endif
 
-    status=Idle(g);if(!NT_SUCCESS(status))return status;
+    status=Idle(g);if(!NT_SUCCESS(status)){g->StartFailSubStage=0x42u;g->StartFailReg0=Gr(g,REG_A6XX_CP_RB_RPTR);g->StartFailReg1=g->WriteIndex;return status;}
     Emit(g,Packet(CP_SET_SECURE_MODE,1));Emit(g,0);
 
-    status=Idle(g);if(!NT_SUCCESS(status))return status;
+    status=Idle(g);if(!NT_SUCCESS(status)){g->StartFailSubStage=0x43u;g->StartFailReg0=Gr(g,REG_A6XX_CP_RB_RPTR);g->StartFailReg1=g->WriteIndex;return status;}
     Pipe(g,1);Gw(g,REG_A8XX_RB_GC_GMEM_PROTECT,0x0C000000);Pipe(g,0);
 #ifdef QCDX_KM_8750
     /* Re-snapshot PwrupReglist after CP_ME_INIT + CP_SET_SECURE_MODE 0 + RB_GC_GMEM_PROTECT
@@ -1487,13 +1492,14 @@ static NTSTATUS Core(GPU *g) {
 #endif
     Gw(g,REG_A8XX_RBBM_CLOCK_CNTL_GLOBAL,1);Gw(g,REG_A8XX_RBBM_CGC_GLOBAL_LOAD_CMD,1);Gw(g,REG_A8XX_RBBM_CGC_P2S_TRIG_CMD,1);
     status=GpuPoll(g->Registers,REG_A8XX_RBBM_CGC_P2S_STATUS*4,1,1,100);
-    if(!NT_SUCCESS(status))return status;
+    if(!NT_SUCCESS(status)){g->StartFailSubStage=0x44u;g->StartFailReg0=Gr(g,REG_A8XX_RBBM_CGC_P2S_STATUS);return status;}
     Gw(g,REG_A8XX_RBBM_CLOCK_CNTL_GLOBAL,0);
     Gw(g,0x23b0e,0xff000000);
     g->Stage=6;
     Emit(g,Packet(CP_MEM_WRITE,3));Emit(g,(ULONG)g->Memory.Address+128);Emit(g,0);Emit(g,0x08308750);
     Fence(g);status=GpuWait(g,g->Submitted,10000000);
-    if(NT_SUCCESS(status) && *(volatile ULONG *)(g->Memory.Cpu+128)!=0x08308750)status=STATUS_DEVICE_DATA_ERROR;
+    if(!NT_SUCCESS(status)){g->StartFailSubStage=0x45u;g->StartFailReg0=Gr(g,REG_A6XX_CP_RB_RPTR);g->StartFailReg1=*(volatile ULONG *)g->Memory.Cpu;}
+    if(NT_SUCCESS(status) && *(volatile ULONG *)(g->Memory.Cpu+128)!=0x08308750){status=STATUS_DEVICE_DATA_ERROR;g->StartFailSubStage=0x46u;}
 #ifdef QCDX_KM_8750
     if(NT_SUCCESS(status) && g->NrRings>1u) {
         /* Linux a8xx_preempt_start (a8xx_gpu.c:473-491): program RB0 pseudo-regs + postamble & yield,
@@ -1547,6 +1553,7 @@ static NTSTATUS StartLocked(GPU *g) {
 #endif
     KeReleaseSpinLock(&g->RingLock,contextIrql);
     g->Fault=0;g->Submitted=0;g->Sequence=0;g->GmuResetReleased=FALSE;
+    g->StartFailSubStage=0;g->StartFailReg0=0;g->StartFailReg1=0;g->StartFailReg2=0;
     g->LastSubmitTime=g->PendingSince=g->RaisedAt=0;
     g->Stage=1;
     START_STAGE(DadaRenderPower);
@@ -1555,10 +1562,12 @@ static NTSTATUS StartLocked(GPU *g) {
         g->Powered=TRUE;g->Stage=2;
         START_STAGE(DadaRenderMmu);
         status=GpuMmuStart(g);
+        if(!NT_SUCCESS(status) && !g->StartFailSubStage)g->StartFailSubStage=0x20u;
     }
     if(NT_SUCCESS(status)){
         START_STAGE(DadaRenderBuffers);
         status=Buffers(g);
+        if(!NT_SUCCESS(status) && !g->StartFailSubStage)g->StartFailSubStage=0x21u;
     }
     if(NT_SUCCESS(status)){
         g->Stage=3;

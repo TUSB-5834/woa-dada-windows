@@ -71,6 +71,7 @@ typedef struct {
     GPU_SYNCHRONIZE Synchronize;
     PVOID Host;
     ULONG Stage,Fault,Sequence,WriteIndex,ClockMask,Gdscr;
+    ULONG StartFailSubStage,StartFailReg0,StartFailReg1,StartFailReg2;
     ULONGLONG Submitted;
     KSPIN_LOCK RingLock;
     KMUTEX MappingLock,PowerLock;

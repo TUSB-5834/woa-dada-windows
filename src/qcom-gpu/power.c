@@ -56,32 +56,77 @@ static NTSTATUS Vote(GPU *g,PCSTR name,ULONG level) {
     return GpuRscWrite(g,address,index);
 }
 #endif
+static BOOLEAN RscWriteSync(PUCHAR rsc,ULONG off,ULONG val) {
+    GpuWrite(rsc,off,val);
+    for(ULONG i=0;i<1000u;i++) {
+        if(GpuRead(rsc,off)==val)return TRUE;
+        KeStallExecutionProcessor(1);
+    }
+    return FALSE;
+}
 static NTSTATUS RscWriteLocked(GPU *g,ULONG address,ULONG value) {
-    NTSTATUS status;
-    ULONG irq=GpuRead(g->Rsc,0xD00),slot=MAXULONG,base=0;
-    for(ULONG i=0;i<3;i++) {
-        ULONG b=0xD00+i*0x2A0;
-        if(!GpuRead(g->Rsc,b+0x24) && !GpuRead(g->Rsc,b+0x2C) && !GpuRead(g->Rsc,b+0x20) && !(GpuRead(g->Rsc,0xD04)&(1u<<i))) {
-            slot=i;base=b;break;
+    NTSTATUS status=STATUS_DEVICE_BUSY;
+    ULONG commands=(GpuRead(g->Rsc,0x0Cu)>>27)&31u;
+    if(commands>16u)commands=16u;
+
+    /* Bounded retry if another active TCS currently has this resource or all 3 slots are momentarily busy. */
+    ULONG slot=MAXULONG,base=0;
+    for(ULONG wait=0;wait<50u;wait++) {
+        BOOLEAN conflict=FALSE;
+        for(ULONG i=0;i<3u;i++) {
+            ULONG b=0xD00u+i*0x2A0u;
+            ULONG en=GpuRead(g->Rsc,b+0x2Cu);
+            for(ULONG j=0;j<commands;j++) {
+                if(en&(1u<<j)) {
+                    ULONG pending=GpuRead(g->Rsc,b+0x38u+j*24u);
+                    if((pending&~0xFFu)==(address&~0xFFu)){conflict=TRUE;break;}
+                }
+            }
+            if(conflict)break;
         }
+        if(!conflict) {
+            for(ULONG i=0;i<3u;i++) {
+                ULONG b=0xD00u+i*0x2A0u;
+                ULONG st=GpuRead(g->Rsc,b+0x28u);
+                if(st!=0u && st!=MAXULONG &&
+                   !GpuRead(g->Rsc,b+0x24u) && !GpuRead(g->Rsc,b+0x2Cu) &&
+                   !GpuRead(g->Rsc,b+0x20u) && !(GpuRead(g->Rsc,0xD04u)&(1u<<i))) {
+                    slot=i;base=b;break;
+                }
+            }
+            if(slot!=MAXULONG)break;
+        }
+        KeStallExecutionProcessor(100);
     }
     if(slot==MAXULONG)return STATUS_DEVICE_BUSY;
+
     ULONG bit=1u<<slot;
-    GpuWrite(g->Rsc,0xD00,irq&~bit);
-    GpuWrite(g->Rsc,base+0x34,0x10108);
-    GpuWrite(g->Rsc,base+0x38,address);
-    GpuWrite(g->Rsc,base+0x3C,value);
-    GpuWrite(g->Rsc,base+0x20,1);
-    GpuWrite(g->Rsc,base+0x2C,1);
-    GpuWrite(g->Rsc,base+0x24,1u<<16);
-    GpuWrite(g->Rsc,base+0x24,(1u<<16)|(1u<<24));
-    status=GpuPoll(g->Rsc,base+0x40,0x10100,0x10100,100000);
-    GpuWrite(g->Rsc,base+0x24,1u<<16);
-    GpuWrite(g->Rsc,base+0x24,0);
-    if(NT_SUCCESS(status)) {
-        GpuWrite(g->Rsc,base+0x2C,0);GpuWrite(g->Rsc,base+0x20,0);
-        GpuWrite(g->Rsc,0xD08,bit);GpuWrite(g->Rsc,0xD00,irq);
+    ULONG irq=GpuRead(g->Rsc,0xD00u);
+    BOOLEAN ok=RscWriteSync(g->Rsc,0xD00u,irq&~bit);
+    GpuWrite(g->Rsc,0xD08u,bit);
+    GpuWrite(g->Rsc,base+0x24u,GpuRead(g->Rsc,base+0x24u)&~(1u<<24));
+    ok=ok && RscWriteSync(g->Rsc,base+0x24u,0u);
+    ok=ok && RscWriteSync(g->Rsc,base+0x2Cu,0u);
+    ok=ok && RscWriteSync(g->Rsc,base+0x34u,0x10108u);
+    ok=ok && RscWriteSync(g->Rsc,base+0x38u,address);
+    ok=ok && RscWriteSync(g->Rsc,base+0x3Cu,value);
+    ok=ok && RscWriteSync(g->Rsc,base+0x20u,1u);
+    ok=ok && RscWriteSync(g->Rsc,base+0x2Cu,1u);
+    ok=ok && RscWriteSync(g->Rsc,base+0x24u,1u<<16);
+    if(ok) {
+        GpuWrite(g->Rsc,base+0x24u,(1u<<16)|(1u<<24));
+        status=GpuPoll(g->Rsc,base+0x40u,0x10100u,0x10100u,100000u);
+    } else {
+        status=STATUS_IO_TIMEOUT;
     }
+
+    /* Always clean up the TCS slot unconditionally so a timeout never leaks active TCS slots. */
+    (VOID)RscWriteSync(g->Rsc,base+0x24u,1u<<16);
+    (VOID)RscWriteSync(g->Rsc,base+0x24u,0u);
+    (VOID)RscWriteSync(g->Rsc,base+0x2Cu,0u);
+    (VOID)RscWriteSync(g->Rsc,base+0x20u,0u);
+    GpuWrite(g->Rsc,0xD08u,bit);
+    (VOID)RscWriteSync(g->Rsc,0xD00u,irq);
     return status;
 }
 NTSTATUS GpuRscWrite(GPU *g,ULONG address,ULONG value) {
@@ -113,8 +158,11 @@ static NTSTATUS WaitBranchClock(PUCHAR base,ULONG offset,ULONG timeoutUs) {
 NTSTATUS GpuPower(GPU *g,BOOLEAN enable) {
     PUCHAR cc=g->Registers+0x90000;
     if(!enable) {
-        for(ULONG i=0;i<RTL_NUMBER_OF(Clocks);i++)if(g->ClockMask&(1u<<i))
+        /* Always gate all GPUCC branch clocks before collapsing CX GDSC so clocks left
+         * enabled across kexec/hot-boot from Android never wedge CX GDSC collapse/re-enable. */
+        for(ULONG i=0;i<RTL_NUMBER_OF(Clocks);i++)
             GpuWrite(cc,Clocks[i],GpuRead(cc,Clocks[i])&~1u);
+        KeMemoryBarrier();
         if(g->ClockMask&(1u<<16)) {
             GpuWrite(cc,0x9080,g->Gdscr|1);
             GpuPoll(cc,0x9094,0x80000000,0,10000);
@@ -142,12 +190,12 @@ NTSTATUS GpuPower(GPU *g,BOOLEAN enable) {
     GpuWrite(g->Gcc,0x71010,GpuRead(g->Gcc,0x71010)|1);
     KeMemoryBarrier();
     status=WaitBranchClock(g->Gcc,0x71010,10000);
-    if(!NT_SUCCESS(status))return status;
+    if(!NT_SUCCESS(status)){g->StartFailSubStage=0x10u;g->StartFailReg0=GpuRead(g->Gcc,0x71010);return status;}
     g->Gdscr=GpuRead(cc,0x9080);
     g->ClockMask|=1u<<16;
     GpuWrite(cc,0x9080,(g->Gdscr&~0xFFFFF001u)|0x228800);
     status=GpuPoll(cc,0x9094,0x80000000,0x80000000,10000);
-    if(!NT_SUCCESS(status))return status;
+    if(!NT_SUCCESS(status)){g->StartFailSubStage=0x11u;g->StartFailReg0=GpuRead(cc,0x9080);g->StartFailReg1=GpuRead(cc,0x9094);return status;}
     if(!(GpuRead(cc,0)&0x80000000)) {
         GpuWrite(cc,0x10,0x34);GpuWrite(cc,0x14,0x1555);
         GpuWrite(cc,0x20,0x19660387);GpuWrite(cc,0x24,0x098060A0);GpuWrite(cc,0x28,0xB416CB20);
@@ -155,13 +203,14 @@ NTSTATUS GpuPower(GPU *g,BOOLEAN enable) {
         GpuWrite(cc,4,0);GpuWrite(cc,0,GpuRead(cc,0)|4);
         GpuWrite(cc,4,1);
         status=GpuPoll(cc,0,0x80000000,0x80000000,10000);
-        if(!NT_SUCCESS(status))return status;
+        if(!NT_SUCCESS(status)){g->StartFailSubStage=0x12u;g->StartFailReg0=GpuRead(cc,0);return status;}
         GpuWrite(cc,0x18,GpuRead(cc,0x18)|3);
         GpuWrite(cc,0,GpuRead(cc,0)|1);
     }
     status=Rcg(cc,0x93EC,0x505);
-    if(NT_SUCCESS(status))status=Rcg(cc,0x9318,0x201);
-    if(!NT_SUCCESS(status))return status;
+    if(!NT_SUCCESS(status)){g->StartFailSubStage=0x13u;g->StartFailReg0=GpuRead(cc,0x93EC);return status;}
+    status=Rcg(cc,0x9318,0x201);
+    if(!NT_SUCCESS(status)){g->StartFailSubStage=0x14u;g->StartFailReg0=GpuRead(cc,0x9318);return status;}
     for(ULONG i=0;i<RTL_NUMBER_OF(Clocks);i++) {
         ULONG v=GpuRead(cc,Clocks[i]);if(!(v&1))g->ClockMask|=1u<<i;
         GpuWrite(cc,Clocks[i],v|1);
@@ -170,5 +219,6 @@ NTSTATUS GpuPower(GPU *g,BOOLEAN enable) {
     KeStallExecutionProcessor(100);
     ULONGLONG registers[8]={0xC2002801,1,9};
     GpuSmc(registers);
-    return registers[0] || registers[1]?STATUS_DEVICE_HARDWARE_ERROR:STATUS_SUCCESS;
+    if(registers[0] || registers[1]){g->StartFailSubStage=0x15u;g->StartFailReg0=(ULONG)registers[0];g->StartFailReg1=(ULONG)registers[1];return STATUS_DEVICE_HARDWARE_ERROR;}
+    return STATUS_SUCCESS;
 }
