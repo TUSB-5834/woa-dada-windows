@@ -1552,8 +1552,9 @@ static NTSTATUS StartLocked(GPU *g) {
     g->RingSwitchWaitStart=0ULL;
 #endif
     KeReleaseSpinLock(&g->RingLock,contextIrql);
-    g->Fault=0;g->Submitted=0;g->Sequence=0;g->GmuResetReleased=FALSE;
+    g->Fault=0;g->Submitted=0;g->Sequence=0;g->GmuResetReleased=FALSE;g->GmuStartNotified=FALSE;
     g->StartFailSubStage=0;g->StartFailReg0=0;g->StartFailReg1=0;g->StartFailReg2=0;
+    g->StartFailRscc=0;g->StartFailDbg0=0;g->StartFailDbg1=0;
     g->LastSubmitTime=g->PendingSince=g->RaisedAt=0;
     g->Stage=1;
     START_STAGE(DadaRenderPower);
@@ -1594,20 +1595,18 @@ static VOID StopLocked(GPU *g) {
             g->CurRing=0u;g->NextRing=GPU_MAX_RINGS;
         }
         if(g->Fault) {
-            if(!g->IfpcBootOobHeld) {
-                (VOID)GpuOobSet(g,GPU_OOB_BOOT_SLUMBER);
-                g->IfpcBootOobHeld=1u;
-                g->IfpcActive=0u;
+            /* Match AuxiliaryOS a8xx-gmu.c adreno_gen8_gmu_stop(force): do not send OOB
+             * requests to a potentially wedged GMU; only halt CP/RBBM if GX is already on
+             * and unfenced, then halt GBIF unconditionally after RSCC sleep. */
+            g->IfpcActive=0u;
+            if(GpuGxIsOn(g) && (Gr(g,REG_A6XX_GMU_AO_AHB_FENCE_CTRL) & 3u)==0u) {
+                g->RbbmIntMask=0u;
+                Gw(g,REG_A8XX_RBBM_INT_0_MASK,0u);
+                Gw(g,REG_A8XX_CP_SQE_CNTL,3u);
             }
-            (VOID)GpuWaitActiveTransitionEx(g,10000u);
-            Gw(g,REG_A8XX_CP_SQE_CNTL,3);
-            for(ULONG bit=1;bit<=2;bit++) {
-                Gw(g,REG_A6XX_GBIF_HALT,bit);GpuPoll(g->Registers,0x3C46*4,bit,bit,10000);
-            }
-            Gw(g,REG_A6XX_GBIF_HALT,0);
         }
         if(g->IfpcBootOobHeld) {
-            GpuOobClear(g,GPU_OOB_BOOT_SLUMBER);
+            if(!g->Fault)GpuOobClear(g,GPU_OOB_BOOT_SLUMBER);
             g->IfpcBootOobHeld=0u;
         }
 #else
@@ -1620,9 +1619,9 @@ static VOID StopLocked(GPU *g) {
     }
     if(g->Powered && g->Stage>=3)GpuGmuStop(g);
 #ifdef QCDX_KM_8750
-    if(g->Powered && g->Stage>=6 && !g->Fault) {
-        /* Match qualcomm-linux/kgsl adreno_gen8_gmu.c gen8_gmu_power_off():
-         * halt GBIF AFTER gen8_rscc_sleep_sequence() while CX GDSC is still on. */
+    if(g->Powered && g->Stage>=3) {
+        /* Match qualcomm-linux/kgsl & AuxiliaryOS adreno_gen8_gmu_stop():
+         * halt GBIF unconditionally AFTER gen8_rscc_sleep_sequence() while CX GDSC is still on. */
         for(ULONG bit=1;bit<=2;bit++) {
             Gw(g,REG_A6XX_GBIF_HALT,bit);GpuPoll(g->Registers,0x3C46*4,bit,bit,10000);
         }

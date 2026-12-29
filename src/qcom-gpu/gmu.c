@@ -140,9 +140,33 @@ static VOID Queues(GPU *g) {
         q->RxWatermark=q->TxWatermark=q->RxRequest=1;
     }
 }
+static VOID DrainDbgQueue(GPU *g) {
+    if(!g || !g->Hfi.Cpu)return;
+    volatile HFI_TABLE *t=(PVOID)g->Hfi.Cpu;
+    volatile HFI_QUEUE *dbg=t->Queue+2;
+    volatile ULONG *in=(PULONG)(g->Hfi.Cpu+12288);
+    BOOLEAN drained=FALSE;
+    for(ULONG iter=0u;iter<64u;iter++) {
+        ULONG r=dbg->Read,w=dbg->Write;
+        if(r>=1024u || w>=1024u || r==w)break;
+        KeMemoryBarrier();
+        ULONG header=in[r],n=(header>>8)&255u,available=(w-r)&1023u;
+        ULONG step=(n>=1u && n<=256u && ((n+3u)&~3u)<=available)?((n+3u)&~3u):available;
+        if(!step)break;
+        g->StartFailDbg0=header;
+        g->StartFailDbg1=(n>=2u)?in[(r+1u)&1023u]:0u;
+        KeMemoryBarrier();
+        dbg->Read=(r+step)&1023u;
+        drained=TRUE;
+    }
+    if(drained && g->Registers && g->Powered && g->Stage>=4) {
+        Gw(g,REG_A6XX_GMU_GMU2HOST_INTR_CLR,4u); /* HFI_IRQ_DBGQ_MASK = BIT(2) */
+    }
+}
 static NTSTATUS Send(GPU *g,ULONG id,PULONG data,ULONG words) {
 
     if(!words || words>255)return STATUS_INVALID_PARAMETER;
+    DrainDbgQueue(g);
     volatile HFI_TABLE *t=(PVOID)g->Hfi.Cpu;volatile HFI_QUEUE *tx=t->Queue,*rx=t->Queue+1;
     volatile ULONG *out=(PULONG)(g->Hfi.Cpu+4096),*in=(PULONG)(g->Hfi.Cpu+8192);
     ULONG at=tx->Write,space=(tx->Read-at-1)&1023,padded=(words+3)&~3u;
@@ -152,6 +176,7 @@ static NTSTATUS Send(GPU *g,ULONG id,PULONG data,ULONG words) {
     KeMemoryBarrier();tx->Write=(at+padded)&1023;Gw(g,REG_A6XX_GMU_HOST2GMU_INTR_SET,1);
     ULONGLONG end=KeQueryInterruptTime()+10000000;
     do {
+        DrainDbgQueue(g);
         ULONG r=rx->Read,w=rx->Write;
         if(r>=1024 || w>=1024)return STATUS_DEVICE_PROTOCOL_ERROR;
         if(r!=w) {
@@ -168,6 +193,7 @@ static NTSTATUS Send(GPU *g,ULONG id,PULONG data,ULONG words) {
         }
         KeStallExecutionProcessor(10);
     } while(KeQueryInterruptTime()<end && (!g->Fault || id==33));
+    DrainDbgQueue(g);
     return g->Fault?(NTSTATUS)g->Fault:STATUS_IO_TIMEOUT;
 }
 static NTSTATUS Bandwidth(GPU *g,PULONG bw) {
@@ -335,9 +361,9 @@ static NTSTATUS Configure(GPU *g) {
     /*
      * Enable GMU CLX (Feature 21 + Gen8 14-word threshold table msg 8), matching
      * Xiaomi 15 Android msm_kgsl.ko gen8_hfi_send_clx_feature_ctrl. Non-fatal if
-     * firmware declines so boot stays resilient.
+     * firmware declines so boot stays resilient. Skip on fallback TDR retries.
      */
-    {
+    if(g->ResetRetryAttempt==0u) {
         ULONG clxFeat[]={0,21u,1u,0};
         if(NT_SUCCESS(Send(g,11,clxFeat,RTL_NUMBER_OF(clxFeat)))) {
             g->ClxStatus|=1u;
@@ -351,10 +377,9 @@ static NTSTATUS Configure(GPU *g) {
     /*
      * Enable GMU IFPC (Feature 9 + hysteresis in 19.2 MHz XO ticks, default 0x1680 = 300 us),
      * matching Xiaomi 15 Android msm_kgsl.ko gen8_hfi_send_ifpc_feature_ctrl (0x5d048).
-     * When EnableIfpc == 2 (boot-safe armed mode), HFI feature 9 is armed here while
-     * OOB_BOOT_SLUMBER stays held until hot-flipped to 1.
+     * On fallback TDR retries, explicitly disable IFPC (Feature 9 = 0) so GMU boots safely.
      */
-    if(g->EnableIfpc!=0u) {
+    if(g->EnableIfpc!=0u && g->ResetRetryAttempt==0u) {
         ULONG hyst=g->IfpcHyst?g->IfpcHyst:0x1680u;
         if(hyst<0x0F00u)hyst=0x0F00u;
         if(hyst>0xFFFFu)hyst=0xFFFFu;
@@ -363,10 +388,19 @@ static NTSTATUS Configure(GPU *g) {
             g->IfpcArmed=1u;
             g->ClxStatus|=8u;
         }
+    } else if(g->ResetRetryAttempt>0u) {
+        ULONG ifpcOff[]={0,9u,0u,0u};
+        (VOID)Send(g,11,ifpcOff,RTL_NUMBER_OF(ifpcOff));
     }
 #endif
     ULONG start[]={0,0};status=Send(g,14,start,2);
 #ifdef QCDX_KM_8750
+    /* On fallback TDR retries, send HFI_MSG_START (10) before the initial DCVS vote
+     * (matching AuxiliaryOS a8xx-gmu.c hfi_start sequence). */
+    if(NT_SUCCESS(status) && g->ResetRetryAttempt>0u) {
+        status=Send(g,10,start,1);
+        if(NT_SUCCESS(status))g->GmuStartNotified=TRUE;
+    }
     /* Match Xiaomi 15 gen8_hfi_start (0x5d538 -> 0x5d558) + gen8_gpu_boot (0x5a868 -> 0x5a888):
      * set initial DCVS vote here; HFI_MSG_START (10) and GMU power counters run in
      * GpuGmuNotifyGpuStart() right after OOB_BOOT_SLUMBER is acquired in Core(). */
@@ -386,7 +420,11 @@ static NTSTATUS Configure(GPU *g) {
 #ifdef QCDX_KM_8750
 NTSTATUS GpuGmuNotifyGpuStart(GPU *g) {
     ULONG start[]={0,0};
-    NTSTATUS status=Send(g,10,start,1);
+    NTSTATUS status=STATUS_SUCCESS;
+    if(!g->GmuStartNotified) {
+        status=Send(g,10,start,1);
+        if(NT_SUCCESS(status))g->GmuStartNotified=TRUE;
+    }
     if(NT_SUCCESS(status)) {
         Gw(g,REG_A6XX_GPU_GMU_AO_GPU_CX_BUSY_MASK,0xff000000u);
         Gw(g,REG_A6XX_GMU_POWER_COUNTER_SELECT_0,(Gr(g,REG_A6XX_GMU_POWER_COUNTER_SELECT_0)&~255u)|32u);
@@ -444,6 +482,7 @@ LONG GpuCpuTemperature(GPU *g,LONG *perfMaxOut,LONG *primeMaxOut) {
 #endif
 static VOID GovernLocked(GPU *g) {
     if(!g->Online || !g->PerfCount || g->Fault)return;
+    DrainDbgQueue(g);
     ULONGLONG now=KeQueryInterruptTime(),elapsed=now-g->PerfLast;
     if(elapsed<200000)return;
     ULONG high,low;do{high=Gr(g,0x1fca1);low=Gr(g,0x1fca0);}while(high!=Gr(g,0x1fca1));
@@ -558,6 +597,13 @@ static VOID GovernLocked(GPU *g) {
 #endif
         ULONG previous=g->PerfIndex;
         NTSTATUS status=GpuSetFrequency(g,target);
+        if(status==STATUS_IO_TIMEOUT && !g->Fault) {
+            DrainDbgQueue(g);
+            LARGE_INTEGER retryDelay;
+            retryDelay.QuadPart=-50000LL; /* 5 ms */
+            KeDelayExecutionThread(KernelMode,FALSE,&retryDelay);
+            status=GpuSetFrequency(g,target);
+        }
         if(!NT_SUCCESS(status))g->Fault=(ULONG)status;
         else if(target>previous)g->RaisedAt=now;
     }
@@ -674,6 +720,18 @@ NTSTATUS GpuGmuStart(GPU *g) {
             g->StartFailReg0=Gr(g,REG_A6XX_GMU_GMU2HOST_INTR_INFO);
             g->StartFailReg1=g->Sequence;
             g->StartFailReg2=GpuRead(g->Registers,0x68024u);
+            g->StartFailRscc=GpuRead(g->Registers,0x50010u);
+            DrainDbgQueue(g);
+            if(g->StartFailDbg0==0u && g->Log.Cpu) {
+                const volatile ULONG *lw=(const volatile ULONG *)g->Log.Cpu;
+                for(ULONG i=0u;i<64u;i++) {
+                    if(lw[i]!=0u) {
+                        g->StartFailDbg0=lw[i];
+                        g->StartFailDbg1=(i+1u<64u)?lw[i+1u]:0u;
+                        break;
+                    }
+                }
+            }
         }
     }
     if(NT_SUCCESS(status))g->Stage=5;
@@ -711,6 +769,11 @@ VOID GpuGmuStop(GPU *g) {
              *    so GMU CM3 finishes programming RSCC sleep TCS and unvoting GPU DDR/CX before reset! */
             (VOID)GpuPoll(g->Registers,REG_A6XX_GMU_AO_GPU_CX_BUSY_STATUS*4u,1u<<30,0u,100000u);
         } else {
+            /* Drain any in-flight GPU RSCC TCS0..9 RPMh votes before resetting CM3/RSCC
+             * so a timed-out HFI DCVS vote cannot leave RSCC wedged across reset. */
+            for(ULONG t=0u;t<10u;t++) {
+                (VOID)GpuPoll(g->Registers,0x50000u+(0x34Au+t*0xA8u)*4u,1u,1u,2000u);
+            }
             Gw(g,REG_A6XX_GMU_POWER_COUNTER_ENABLE,0u);
             Gw(g,REG_A6XX_GMU_AHB_FENCE_STATUS_CLR,7u);
             Gw(g,REG_A6XX_GMU_AO_AHB_FENCE_CTRL,0u);
@@ -732,7 +795,7 @@ VOID GpuGmuStop(GPU *g) {
         ULONG gxGdsc=GpuRead(g->Registers,0x68024u);
         GpuWrite(g->Registers,0x68024u,gxGdsc | 1u);
         KeMemoryBarrier();
-        (VOID)GpuPoll(g->Registers,0x68024u,0x80000000u,0u,10000u);
+        (VOID)GpuPoll(g->Registers,0x68024u,0x80000000u,0u,20000u);
     }
     if(g->Stage>=4) {
         /* 5. gen8_rscc_sleep_sequence(): assert CM3_SYSRESET=1, trigger RSCC_CONTROL_REQ bit 0,

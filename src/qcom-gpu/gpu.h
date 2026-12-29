@@ -72,6 +72,9 @@ typedef struct {
     PVOID Host;
     ULONG Stage,Fault,Sequence,WriteIndex,ClockMask,Gdscr;
     ULONG StartFailSubStage,StartFailReg0,StartFailReg1,StartFailReg2;
+    ULONG StartFailRscc,StartFailDbg0,StartFailDbg1;
+    ULONG ResetRetryAttempt;
+    BOOLEAN GmuStartNotified;
     ULONGLONG Submitted;
     KSPIN_LOCK RingLock;
     KMUTEX MappingLock,PowerLock;

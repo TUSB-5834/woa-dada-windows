@@ -231,6 +231,7 @@ typedef struct {
     ULONG OrigAutoRefresh;
     ULONG PpMask;
     ULONG DscBpc;
+    ULONG OrigMdssUbwcStatic;
     ULONG OrigMdssUbwcCtrl2;
     ULONG OrigMdssUbwcPred;
     BOOLEAN MdssUbwcUpdated;
@@ -3150,6 +3151,7 @@ VOID QcdxDpuRestoreRegisters(QCDX_ADAPTER *a) {
         KeMemoryBarrier();
     }
     if (d->Mdss && d->MdssUbwcUpdated) {
+        WRITE_REGISTER_ULONG((PULONG)(d->Mdss + 0x144u), d->OrigMdssUbwcStatic);
         WRITE_REGISTER_ULONG((PULONG)(d->Mdss + 0x150u), d->OrigMdssUbwcCtrl2);
         WRITE_REGISTER_ULONG((PULONG)(d->Mdss + 0x154u), d->OrigMdssUbwcPred);
         KeMemoryBarrier();
@@ -3332,17 +3334,19 @@ NTSTATUS QcdxDpuInitialize(QCDX_ADAPTER *a) {
             d->LutDmaPa = (ULONGLONG)MmGetPhysicalAddress(d->LutDmaVa).QuadPart;
         }
     }
+    d->OrigMdssUbwcStatic = READ_REGISTER_ULONG((PULONG)(d->Mdss + 0x144u));
     d->OrigMdssUbwcCtrl2 = READ_REGISTER_ULONG((PULONG)(d->Mdss + 0x150u));
     d->OrigMdssUbwcPred = READ_REGISTER_ULONG((PULONG)(d->Mdss + 0x154u));
     if (a->EnableDpuUbwc && a->ChipIdOverride == QCT_CHIP_ID_ADRENO_830 &&
         d->Platform.HwVersion == 0xC0000000u) {
         /*
          * SM8750 DPU 12.0 (UBWC 5.0, upstream Linux msm_mdss_setup_ubwc_dec_50):
-         * Xiaomi 15 UEFI leaves REG_MDSS_UBWC_CTRL_2 (+0x150) at 3 (UBWC 4.3), which
-         * causes DPU12 to decode constant-color tiles cleanly while rejecting Adreno 830
-         * UBWC 5.0 compressed blocks. Program CTRL_2 = 4 (UBWC 5.0) and PREDICTION_MODE = 1
-         * while preserving UEFI's verified UBWC_STATIC (+0x144 = 0x0000103E).
+         * Program UBWC_STATIC (+0x144 = 0x0000103E), CTRL_2 (+0x150 = 4, UBWC 5.0),
+         * and PREDICTION_MODE (+0x154 = 1). Android keep-display handoff leaves
+         * +0x144 at 0x0000000E and UEFI leaves +0x150 at 3, either of which causes
+         * DPU12 UBWC tile decode errors (ubwcErr=0x00FF0001) on Adreno 830 buffers.
          */
+        WRITE_REGISTER_ULONG((PULONG)(d->Mdss + 0x144u), 0x0000103Eu);
         WRITE_REGISTER_ULONG((PULONG)(d->Mdss + 0x150u), 4u);
         WRITE_REGISTER_ULONG((PULONG)(d->Mdss + 0x154u), 1u);
         KeMemoryBarrier();
@@ -3932,6 +3936,7 @@ VOID QcdxDpuRestoreSnapshot(QCDX_ADAPTER *a) {
         }
     }
     if (d->MdssUbwcUpdated) {
+        WRITE_REGISTER_ULONG((PULONG)(d->Mdss + 0x144u), 0x0000103Eu);
         WRITE_REGISTER_ULONG((PULONG)(d->Mdss + 0x150u), 4u);
         WRITE_REGISTER_ULONG((PULONG)(d->Mdss + 0x154u), 1u);
     }

@@ -1436,6 +1436,7 @@ static NTSTATUS ResetToFence(QCDX_ADAPTER *a, ULONG aborted[QCDX_MAX_NODES], BOO
         GpuStop(&a->Hardware);
         status = STATUS_UNSUCCESSFUL;
         for (ULONG attempt = 0; attempt < 3u; attempt++) {
+            a->Hardware.ResetRetryAttempt = attempt;
             status = GpuStart(&a->Hardware);
             if (NT_SUCCESS(status) ||
                 (status != STATUS_INSUFFICIENT_RESOURCES &&
@@ -1447,6 +1448,7 @@ static NTSTATUS ResetToFence(QCDX_ADAPTER *a, ULONG aborted[QCDX_MAX_NODES], BOO
             delay.QuadPart = -500000LL; /* 50 ms for Mm/GMU/RSC recovery */
             KeDelayExecutionThread(KernelMode, FALSE, &delay);
         }
+        a->Hardware.ResetRetryAttempt = 0u;
         if (NT_SUCCESS(status)) status = GpuMap(&a->Hardware, 0, &a->Memory.Segment, QCDX_SEGMENT_ADDRESS);
         if (NT_SUCCESS(status)) status = GpuMap(&a->Hardware, 0, &a->Memory.Commands, QCDX_COMMAND_ADDRESS);
         if (NT_SUCCESS(status)) {
@@ -1456,12 +1458,18 @@ static NTSTATUS ResetToFence(QCDX_ADAPTER *a, ULONG aborted[QCDX_MAX_NODES], BOO
             QcdxTraceRecord(a, 0xF1u, 0xBAD00000u | (a->Hardware.Stage & 0xFFu) |
                             ((a->Hardware.StartFailSubStage & 0xFFu) << 8),
                             a->Hardware.StartFailReg0, a->Hardware.StartFailReg1, status);
+            if (prevFailed == 0) {
+                QcdxWriteServiceDwordParam(L"FirstResetTrigger", triggerMask);
+            }
             QcdxWriteServiceDwordParam(L"LastResetFailStage",
                                        (a->Hardware.Stage & 0xFFFFu) | ((a->Hardware.StartFailSubStage & 0xFFFFu) << 16));
             QcdxWriteServiceDwordParam(L"LastResetFailStatus", (ULONG)status);
             QcdxWriteServiceDwordParam(L"LastResetFailReg0", a->Hardware.StartFailReg0);
             QcdxWriteServiceDwordParam(L"LastResetFailReg1", a->Hardware.StartFailReg1);
             QcdxWriteServiceDwordParam(L"LastResetFailReg2", a->Hardware.StartFailReg2);
+            QcdxWriteServiceDwordParam(L"LastResetFailRscc", a->Hardware.StartFailRscc);
+            QcdxWriteServiceDwordParam(L"LastResetFailDbg0", a->Hardware.StartFailDbg0);
+            QcdxWriteServiceDwordParam(L"LastResetFailDbg1", a->Hardware.StartFailDbg1);
             QcdxWriteServiceDwordParam(L"LastResetTrigger", triggerMask);
             QcdxWriteServiceDwordParam(L"LastResetPrevFailed", (ULONG)prevFailed);
             QcdxWriteServiceDwordParam(L"LastResetPrevFault", prevHwFault);
