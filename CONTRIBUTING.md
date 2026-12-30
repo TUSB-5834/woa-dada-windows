@@ -1,22 +1,6 @@
-# Dada Driver Development
+# 驱动仓库开发规范
 
-Continue all Dada driver fixes on `night/dada-fix`. This branch starts from
-`fix/dada-display` and includes the previously committed touch, WLAN, battery,
-Bluetooth, buttons, CPU power and fixed-rate display adaptations. The parent
-repository and firmware source use the same branch name.
-
-The display baseline is `26.11.24.20`; LTPO experiments remain on
-`fix/dada-ltpo`. Existing component branches are retained for history.
-
-Build and verification tools live in the parent repository's `tools/` directory.
-Run the affected component's host tests, verify ARM64 packaging and signatures,
-then record hardware acceptance separately. Preserve existing wire widths,
-bounds checks and board-specific resource contracts.
-
-Commit driver changes here before updating the parent's submodule pointer and
-`sources.lock.json`. The driver's build receipt must identify the source commit
-that produced the binary. Keep device firmware, logs, private keys and build
-outputs local. Run `git diff --check` before committing.
-
-Every remote push requires the user's explicit consent. Follow the parent
-`CONTRIBUTING.md` for the shared workflow.
+1. **统一分支**：所有小米 15 (`dada`) 驱动开发与修复均在 `main` 分支进行，并与主仓库 `xiaomi15-woa` 及 UEFI 仓库 `uefi-dada-sm8750-woa` 保持一致。
+2. **构建与验证**：构建、签名与主机 ASan/UBSan 测试工具统一位于主仓库 `tools/`。提交驱动改动前，请运行对应模块的 `tools/test-dada-*.py`（GPU 改动请运行 `tools/check_qcdxkm8750.py`）并确认 `git diff --check` 无告警。
+3. **禁止提交私有文件**：原厂固件、单机校准 JSON、设备日志、构建产物与签名私钥仅保存在本地被忽略目录。
+4. **提交与推送顺序**：先在本仓库提交并推送，再到主仓库更新 `sources/woa-dada` 子模块指针。
