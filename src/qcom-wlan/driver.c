@@ -249,14 +249,32 @@ WcnThread (
         InterlockedIncrement((volatile LONG *)&Dev->DadaWorkerTicks);
         if (Dev->Ce.WmiReady && Dev->DadaStage < 10) WCN_RECORD(Dev, 10, STATUS_SUCCESS);
 #endif
+        if (Dev->Ce.WmiReady && Dev->EnablePcieAspmL1 && !Dev->PcieAspmRestored) {
+            WcnPcieAspmRestore (Dev);
+        }
+        if (Dev->Ce.WmiReady && InterlockedExchange (&Dev->PendingLpmReconfig, 0) != 0) {
+            WcnPcieAspmReconfigure (Dev);
+        }
+        if (Dev->Ce.WmiReady && Dev->EnablePcieCesta && !Dev->CestaReady) {
+            WcnPcieCestaEnsureInit (Dev);
+        }
+        if (!Dev->EnablePcieCesta && InterlockedCompareExchange (&Dev->CestaInDrv, 0, 0) != 0) {
+            WcnPcieCestaSetDrv (Dev, FALSE);
+        }
         ULONG WaitMs = 100u;
-        if (Dev->Runtime.Ready &&
-            (Dev->Runtime.TxInFlight != 0u || (WcnNowMs() - Dev->Runtime.LastActivityAt) < 25)) {
+        if (Dev->Mhi.InM3 || (Dev->Mhi.DeviceState == MHI_STATE_M2 && !Dev->Mhi.WakeAsserted)) {
+            WaitMs = 2000u;
+        } else if (Dev->Runtime.Ready &&
+                   (Dev->Runtime.TxInFlight != 0u || (WcnNowMs() - Dev->Runtime.LastActivityAt) < 25)) {
             WaitMs = 1u;
         }
         BOOLEAN Woke = WcnWait (Dev, WaitMs);
         if (Dev->Stop) {
             break;
+        }
+        if (Dev->Mhi.InM3) {
+            WcnMhiLpmTick (Dev);
+            continue;
         }
 #ifdef DADA_WLAN
         if (!Woke && InterlockedCompareExchange(&Dev->DadaMsiActive, 0, 0) && Dev->Dbi) {
@@ -290,6 +308,7 @@ WcnThread (
         }
         WcnStage7Service (Dev);
         WcnTdlsService (Dev);
+        WcnMhiLpmTick (Dev);
     }
 
     PsTerminateSystemThread (STATUS_SUCCESS);
@@ -309,6 +328,7 @@ WcnEvtIsr (
 
 #ifdef DADA_WLAN
     if (!InterlockedCompareExchange(&Dev->DadaMsiActive, 0, 0) || !Dev->Dbi) return FALSE;
+    if (Dev->CestaCrmCPage && ((READ_REGISTER_ULONG((volatile ULONG *)(Dev->CestaCrmCPage + 0x824u)) & 7u) < 2u)) return FALSE;
 #endif
     ULONG Any = 0u;
     for (ULONG Pass = 0u; Pass < 8u; Pass++) {
@@ -434,6 +454,7 @@ WcnEvtReleaseHardware (
 
     WcnStage7Cleanup (Dev);
     WcnDpCleanup (Dev);
+    WcnPcieCestaCleanup (Dev);
 #ifdef DADA_WLAN
     DadaWlanUnmap(Dev);
 #endif
@@ -456,6 +477,27 @@ WcnEvtReleaseHardware (
     return STATUS_SUCCESS;
 }
 
+static const GUID kWlanDisplayStateGuid = {
+    0x6fe69556, 0x704a, 0x47a0, {0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47}};
+
+static NTSTATUS NTAPI WcnDisplayPowerCallback (
+    _In_ LPCGUID SettingGuid,
+    _In_reads_bytes_(ValueLength) PVOID Value,
+    _In_ ULONG ValueLength,
+    _Inout_opt_ PVOID Context
+    )
+{
+    PWCN_DEVICE Dev = (PWCN_DEVICE)Context;
+    if (Dev && SettingGuid && Value && ValueLength >= sizeof(ULONG) &&
+        RtlCompareMemory(SettingGuid, &kWlanDisplayStateGuid, sizeof(GUID)) == sizeof(GUID)) {
+        LONG On = (*(const ULONG *)Value != 0u) ? 1 : 0;
+        if (InterlockedExchange(&Dev->DisplayOn, On) != On) {
+            KeSetEvent(&Dev->WorkEvent, IO_NO_INCREMENT, FALSE);
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS
 WcnEvtD0EntryPostInterruptsEnabled (
     _In_ WDFDEVICE Device,
@@ -472,6 +514,11 @@ WcnEvtD0EntryPostInterruptsEnabled (
     DadaTrace(800, STATUS_SUCCESS);
 #endif
     Dev->Stop = FALSE;
+    InterlockedExchange (&Dev->DisplayOn, 1);
+    if (!Dev->DisplayPowerHandle) {
+        (VOID)PoRegisterPowerSettingCallback (NULL, &kWlanDisplayStateGuid, WcnDisplayPowerCallback,
+                                              Dev, &Dev->DisplayPowerHandle);
+    }
     Status = PsCreateSystemThread (&Thread, THREAD_ALL_ACCESS, NULL, NULL, NULL, WcnThread, Dev);
 #ifdef DADA_WLAN
     DadaTrace(801, Status);
@@ -528,6 +575,10 @@ WcnEvtD0ExitPreInterruptsDisabled (
     PWCN_DEVICE Dev = WcnGetDevice (Device);
     UNREFERENCED_PARAMETER(TargetState);
 
+    if (Dev->DisplayPowerHandle) {
+        (VOID)PoUnregisterPowerSettingCallback (Dev->DisplayPowerHandle);
+        Dev->DisplayPowerHandle = NULL;
+    }
     if (Dev->Thread != NULL) {
         Dev->Stop = TRUE;
         KeSetEvent (&Dev->WorkEvent, IO_NO_INCREMENT, FALSE);
@@ -539,6 +590,8 @@ WcnEvtD0ExitPreInterruptsDisabled (
     WcnStage8Stop (Dev);
 
 #ifndef DADA_WLAN_AUDIT_ONLY
+    WcnMhiEnsureAwake (Dev);
+    WcnPcieAspmDisable (Dev);
     WcnMhiPowerDown (Dev);
     WcnTdlsPowerDown (Dev);
 #endif
@@ -595,6 +648,7 @@ WcnEvtDeviceAdd (
     if (!NT_SUCCESS(Status)) return Status;
 #endif
     KeInitializeSpinLock (&Dev->WindowLock);
+    KeInitializeSpinLock (&Dev->CestaLock);
     KeInitializeEvent (&Dev->WorkEvent, SynchronizationEvent, FALSE);
     Status = WcnStage8Create (Dev);
 #ifdef DADA_WLAN

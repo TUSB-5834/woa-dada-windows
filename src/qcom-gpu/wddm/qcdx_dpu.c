@@ -228,6 +228,7 @@ typedef struct {
     ULONG Intf;
     ULONG Frame;
     ULONG AutoRefresh;
+    ULONG OrigAutoRefresh;
     ULONG PpMask;
     ULONG DscBpc;
     ULONG OrigMdssUbwcCtrl2;
@@ -238,6 +239,7 @@ typedef struct {
     volatile LONG ColorDirty;
     QCDX_DPU_COLOR *PendingColor;
     QCDX_DPU_COLOR *RetiredColor;
+    PVOID RegSnap;
     BOOLEAN Restored;
     BOOLEAN ActiveIsGop;
     BOOLEAN ActiveIsTiled;
@@ -261,7 +263,12 @@ typedef struct {
     QCDX_DPU_FLIP LastCommittedFlip;
     LONG64 TxSequence;
     ULONGLONG TxDeadline;
+    ULONGLONG TxCommitTime;
     ULONG TxFrameStart;
+    ULONG TxTeStart;
+    ULONG TxDiagBudget;
+    ULONG LastFastMode;
+    BOOLEAN TxDiagLogged;
     ULONG TxState;
     ULONG TxSync;
     ULONG TxAuto;
@@ -299,6 +306,13 @@ static VOID DpuWrite(QCDX_DPU *d, ULONG offset, ULONG value) {
 
 static ULONG ReadTxFrame(QCDX_DPU *d) {
     return DpuRead(d, d->Intf + 0xACu);
+}
+
+static VOID DpuSetTimerExact(PEX_TIMER timer, LONGLONG dueTime) {
+    EXT_SET_PARAMETERS params;
+    ExInitializeSetTimerParameters(&params);
+    params.NoWakeTolerance = 0;
+    ExSetTimer(timer, dueTime, 0, &params);
 }
 
 static NTSTATUS WaitBranch(PUCHAR mapping, ULONG offset, PULONG observed) {
@@ -2155,6 +2169,12 @@ static VOID RecoverCursorTimeout(QCDX_DPU *d, ULONG failedState) {
         d->LastFlushMask[i] = cleanFlush;
         DpuWrite(d, d->Ctls[i].Base + 0x18u, cleanFlush);
     }
+    if (d->Adapter->EnableFastDpuFlip != 0u) {
+        KeMemoryBarrier();
+        for (ULONG i = 0; i < d->CtlCount; i++) {
+            DpuWrite(d, d->Ctls[i].Base + 0x1Cu, 1u);
+        }
+    }
     d->TxHasFlip = FALSE;
     d->TxHasCursor = FALSE;
     d->TxState = 0u;
@@ -2212,6 +2232,12 @@ static VOID RecoverOverlayTimeout(QCDX_DPU *d, ULONG failedState) {
         d->LastFlushMask[i] = cleanFlush;
         DpuWrite(d, d->Ctls[i].Base + 0x18u, cleanFlush);
     }
+    if (d->Adapter->EnableFastDpuFlip != 0u) {
+        KeMemoryBarrier();
+        for (ULONG i = 0; i < d->CtlCount; i++) {
+            DpuWrite(d, d->Ctls[i].Base + 0x1Cu, 1u);
+        }
+    }
     d->TxHasFlip = FALSE;
     d->TxHasCursor = FALSE;
     d->TxState = 0u;
@@ -2221,6 +2247,10 @@ static VOID FallbackToGopOnError(QCDX_DPU *d, NTSTATUS status) {
     ULONG origState = d->TxState;
     ULONG ctlFlush = d->CtlCount ? DpuRead(d, d->Ctls[0].Base + 0x18u) : 0u;
     RestoreTxGate(d);
+    if (d->Intf && d->OrigAutoRefresh) {
+        DpuWrite(d, d->Intf + 0x2B4u, d->OrigAutoRefresh);
+        KeMemoryBarrier();
+    }
     if (d->ActiveMpoStages > 1u) {
         UnstageAllMpoHardware(d, TRUE);
     }
@@ -2287,6 +2317,28 @@ static BOOLEAN AdvanceTransaction(PVOID context) {
         d->TxHasFlip = hasFlip;
         d->TxHasCursor = hasCursor;
 
+        ULONG fastMode = d->Adapter->EnableFastDpuFlip;
+        if (fastMode != d->LastFastMode || (d->Applied == 0 && d->TxDiagBudget == 0)) {
+            d->LastFastMode = fastMode;
+            d->TxDiagBudget = 4u;
+            if (d->Intf && d->OrigAutoRefresh) {
+                if (fastMode != 0u) {
+                    /*
+                     * Standard command-mode on-demand kickoff (Linux dpu_encoder_phys_cmd):
+                     * UEFI leaves INTF_TEAR_AUTOREFRESH_CONFIG = 0x80000001 (frame_count=1),
+                     * which skips every 2nd TE on SM8750 DPU 12 (capping flips to 60.8 Hz
+                     * on a 121.6 Hz TE panel). Clearing AUTOREFRESH_EN while keeping
+                     * TEAR_CHECK_EN (+0x284) and SYNC_CONFIG_VSYNC (+0x288) enabled lets
+                     * every CTL_FLUSH + CTL_START kick off 1:1 on the very next TE (121.6 FPS),
+                     * while the panel DDIC GRAM holds static frames with zero idle DSI traffic.
+                     */
+                    DpuWrite(d, d->Intf + 0x2B4u, d->OrigAutoRefresh & ~(1u << 31));
+                } else {
+                    DpuWrite(d, d->Intf + 0x2B4u, d->OrigAutoRefresh);
+                }
+                KeMemoryBarrier();
+            }
+        }
         d->TxSync = DpuRead(d, d->Intf + 0x288u);
         d->TxAuto = DpuRead(d, d->Intf + 0x2B4u);
         {
@@ -2301,15 +2353,19 @@ static BOOLEAN AdvanceTransaction(PVOID context) {
             if (budget > 35000000ULL) budget = 35000000ULL;
             d->TxDeadline = now + budget;
         }
-        d->TxGated = TRUE;
-        /* Prepare commit: gate automatic kickoff until atomic SSPP + CTL_FLUSH completes */
-        DpuWrite(d, d->Intf + 0x288u, d->TxSync & ~(1u << 20));
-        DpuWrite(d, d->Intf + 0x2B4u, d->TxAuto & ~(1u << 31));
-        KeMemoryBarrier();
-        if ((DpuRead(d, d->Intf + 0x288u) & (1u << 20)) ||
-            (DpuRead(d, d->Intf + 0x2B4u) & (1u << 31))) {
-            FallbackToGopOnError(d, STATUS_IO_DEVICE_ERROR);
-            return TRUE;
+        if (fastMode == 0u) {
+            d->TxGated = TRUE;
+            /* Legacy gated commit: disable TE counter + autorefresh until blanking flush */
+            DpuWrite(d, d->Intf + 0x288u, d->TxSync & ~(1u << 20));
+            DpuWrite(d, d->Intf + 0x2B4u, d->TxAuto & ~(1u << 31));
+            KeMemoryBarrier();
+            if ((DpuRead(d, d->Intf + 0x288u) & (1u << 20)) ||
+                (DpuRead(d, d->Intf + 0x2B4u) & (1u << 31))) {
+                FallbackToGopOnError(d, STATUS_IO_DEVICE_ERROR);
+                return TRUE;
+            }
+        } else {
+            d->TxGated = FALSE;
         }
         d->TxState = 1u;
     }
@@ -2322,6 +2378,10 @@ static BOOLEAN AdvanceTransaction(PVOID context) {
         DpuWrite(d, 0x18u, d->PpMask);
         KeMemoryBarrier();
         if ((DpuRead(d, d->Intf + 0x804u) & 1u) || (DpuRead(d, 0x14u) & d->PpMask)) {
+            if (!d->TxGated) {
+                /* TE arrived right as we checked blanking; retry cleanly on next poll */
+                return TRUE;
+            }
             FallbackToGopOnError(d, STATUS_IO_DEVICE_ERROR);
             return TRUE;
         }
@@ -2362,7 +2422,16 @@ static BOOLEAN AdvanceTransaction(PVOID context) {
             d->LastFlushMask[i] = mask;
             DpuWrite(d, d->Ctls[i].Base + 0x18u, mask);
         }
+        if (d->Adapter->EnableFastDpuFlip != 0u) {
+            KeMemoryBarrier();
+            for (ULONG i = 0; i < d->CtlCount; i++) {
+                DpuWrite(d, d->Ctls[i].Base + 0x1Cu, 1u); /* CTL_START on-demand kickoff */
+            }
+        }
         d->TxFrameStart = ReadTxFrame(d);
+        d->TxTeStart = d->TeCounter;
+        d->TxCommitTime = now;
+        d->TxDiagLogged = FALSE;
         RestoreTxGate(d);
         d->TxState = 2u;
         return TRUE;
@@ -2370,8 +2439,41 @@ static BOOLEAN AdvanceTransaction(PVOID context) {
 
     ULONG event = DpuRead(d, d->Intf + 0x804u);
     ULONG done = DpuRead(d, 0x14u) & d->PpMask;
-    if (d->TxState == 2u && A830DpuCommitComplete(d->TxFrameStart, ReadTxFrame(d),
-                                                   active, event, done, FlushComplete(d))) {
+    ULONG curTxFrame = ReadTxFrame(d);
+    BOOLEAN flushed = FlushComplete(d);
+    ULONG fastMode = d->Adapter->EnableFastDpuFlip;
+    ULONG teDelta = (d->TeCounter - d->TxTeStart) & 0xFFFFu;
+    ULONG frameDelta = (curTxFrame - d->TxFrameStart) & 0xFFFFu;
+    BOOLEAN latched = FALSE;
+    if (fastMode == 1u) {
+        /*
+         * Wait until CTL_FLUSH is consumed AND scanout has finished (!active, ~5.8 ms
+         * after TE, leaving ~2.4 ms blanking before the next TE). Guarantees zero UBWC
+         * buffer reuse overlap even on double-buffered mode switches while maintaining
+         * full 1:1 120 FPS (121.6 Hz).
+         */
+        latched = flushed && !active && (teDelta > 0u || frameDelta > 0u);
+    } else if (fastMode == 2u) {
+        latched = flushed && (teDelta > 0u || frameDelta > 0u);
+    }
+    if (d->TxState == 2u && !d->TxDiagLogged && latched && d->TxDiagBudget > 0u) {
+        d->TxDiagLogged = TRUE;
+        d->TxDiagBudget--;
+        ULONG waitUs = (now >= d->TxCommitTime) ? (ULONG)((now - d->TxCommitTime) / 10ULL) : 0u;
+        QcdxTraceRecord(d->Adapter, 0xF6u,
+                        ((fastMode & 0xFu) << 28) |
+                        ((teDelta & 0xFu) << 24) |
+                        ((frameDelta & 0xFu) << 20) |
+                        ((flushed ? 1u : 0u) << 19) |
+                        ((active ? 1u : 0u) << 18) |
+                        (line & 0xFFFFu),
+                        DpuRead(d, d->Intf + 0x2B4u),
+                        ((event & 0xFFFFu) << 16) | (done & 0xFFFFu),
+                        (NTSTATUS)waitUs);
+    }
+    if (d->TxState == 2u &&
+        (latched || A830DpuCommitComplete(d->TxFrameStart, curTxFrame,
+                                          active, event, done, flushed))) {
         if (d->TxHasFlip && d->ActiveIsUbwc) {
             for (ULONG i = 0; i < 8u; i++) {
                 if (!(d->ActiveMpoBits & PipeDescriptions[i].Active)) continue;
@@ -2403,7 +2505,19 @@ static BOOLEAN NotifyVsyncAtIrql(PVOID context) {
 static VOID DpuTimerPoll(PEX_TIMER timer, PVOID context) {
     UNREFERENCED_PARAMETER(timer);
     QCDX_DPU *d = context;
-    if (d->Stopping || !d->Enabled) return;
+    if (d->Stopping || !d->Enabled ||
+        InterlockedCompareExchange(&d->Adapter->MdssClocksGated, 0, 0) != 0) {
+        InterlockedExchange(&d->TimerActive, 0);
+        return;
+    }
+
+    /* Latch hardware TE edge BEFORE AdvanceTransaction so TxState==2 sees the new TE
+     * and completes MpoPresentId=N in time for this TE's VSync notification (1:1 = 120 FPS). */
+    if (DpuRead(d, d->Intf + 0x804u) & 8u) {
+        DpuWrite(d, d->Intf + 0x808u, 8u);
+        d->TeCounter++;
+        InterlockedIncrement64(&d->TeEdgeCount);
+    }
 
     LONG64 prevApplied = ReadAcquire64(&d->Applied);
     BOOLEAN advanced = FALSE;
@@ -2414,11 +2528,6 @@ static VOID DpuTimerPoll(PEX_TIMER timer, PVOID context) {
 
     ULONGLONG now = PreciseTime();
     d->CurTxFrame = ReadTxFrame(d);
-    if (DpuRead(d, d->Intf + 0x804u) & 8u) {
-        DpuWrite(d, d->Intf + 0x808u, 8u);
-        d->TeCounter++;
-        InterlockedIncrement64(&d->TeEdgeCount);
-    }
     ULONG frame = d->TeCounter;
     if (frame != d->Frame) {
         ULONG delta = (frame - d->Frame) & 0xFFFFu;
@@ -2448,7 +2557,10 @@ static VOID DpuTimerPoll(PEX_TIMER timer, PVOID context) {
             (VOID)d->Adapter->Dxgk.DxgkCbSynchronizeExecution(
                 d->Adapter->Dxgk.DeviceHandle, NotifyVsyncAtIrql, d, 0, &result);
         }
-    } else if (txCompleted && d->Vsync && d->Adapter->ScanoutPitch) {
+    } else if (txCompleted && d->Vsync &&
+               (d->Adapter->ScanoutPitch ||
+                InterlockedCompareExchange(&d->Adapter->VsyncInterruptType, 0, 0) ==
+                    (LONG)DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2)) {
         BOOLEAN result = FALSE;
         (VOID)d->Adapter->Dxgk.DxgkCbSynchronizeExecution(
             d->Adapter->Dxgk.DeviceHandle, NotifyVsyncAtIrql, d, 0, &result);
@@ -2489,7 +2601,7 @@ static VOID DpuTimerPoll(PEX_TIMER timer, PVOID context) {
     }
     if (!d->Stopping && d->Enabled) {
         InterlockedExchange(&d->TimerActive, 1);
-        ExSetTimer(d->Timer, -(LONGLONG)wait, 0, NULL);
+        DpuSetTimerExact(d->Timer, -(LONGLONG)wait);
     } else {
         InterlockedExchange(&d->TimerActive, 0);
     }
@@ -2514,12 +2626,13 @@ VOID QcdxDpuWork(QCDX_ADAPTER *a) {
     KeAcquireSpinLock(&a->QueueLock, &old);
     QCDX_DPU *d = a->Dpu;
     if (d && d->Enabled && !d->Stopping && d->Timer &&
+        InterlockedCompareExchange(&a->MdssClocksGated, 0, 0) == 0 &&
         (InterlockedExchange(&d->Kick, 0) ||
          (InterlockedCompareExchange(&d->Vsync, 0, 0) && !InterlockedCompareExchange(&d->TimerActive, 0, 0)) ||
          ReadAcquire64(&d->Queued) > ReadAcquire64(&d->Applied) ||
          (d->CursorPipesValid && ReadAcquire64(&d->CursorQueued) > ReadAcquire64(&d->CursorApplied)))) {
         InterlockedExchange(&d->TimerActive, 1);
-        ExSetTimer(d->Timer, -1000LL, 0, NULL);
+        DpuSetTimerExact(d->Timer, -1000LL);
     }
     KeReleaseSpinLock(&a->QueueLock, old);
     if (a->Dpu) {
@@ -2712,6 +2825,10 @@ static VOID TransformCursorLogicalPos(const QCDX_ADAPTER *a, LONG logX, LONG log
     LONG dispW = (a && a->DisplayInfo.Width) ? (LONG)a->DisplayInfo.Width : 1200;
     LONG dispH = (a && a->DisplayInfo.Height) ? (LONG)a->DisplayInfo.Height : 2670;
     ULONG rot = a ? a->VidPnRotation : (ULONG)D3DKMDT_VPPR_IDENTITY;
+    ULONG rotMode = a ? a->CursorRotMode : 0u;
+    if (rotMode == 2u || rotMode == 3u) {
+        rot = (ULONG)D3DKMDT_VPPR_IDENTITY;
+    }
     switch (rot) {
     case D3DKMDT_VPPR_ROTATE90:
         /* Windows DMDO_90 (Landscape, camera on RIGHT): 270 CW image -> physX = logY, physY = dispH - (logX + rawW) */
@@ -2760,6 +2877,10 @@ static VOID EncodeCursorBufferLocked(QCDX_ADAPTER *a, QCDX_DPU *d, ULONG *outSlo
     ULONG w = d->CursorRawWidth;
     ULONG h = d->CursorRawHeight;
     ULONG rot = a ? a->VidPnRotation : (ULONG)D3DKMDT_VPPR_IDENTITY;
+    ULONG rotMode = a ? a->CursorRotMode : 0u;
+    if (rotMode == 1u || rotMode == 2u) {
+        rot = (ULONG)D3DKMDT_VPPR_IDENTITY;
+    }
     BOOLEAN rot90 = (rot == (ULONG)D3DKMDT_VPPR_ROTATE90);
     BOOLEAN rot180 = (rot == (ULONG)D3DKMDT_VPPR_ROTATE180);
     BOOLEAN rot270 = (rot == (ULONG)D3DKMDT_VPPR_ROTATE270);
@@ -2921,13 +3042,15 @@ NTSTATUS QcdxDpuSetCursorShape(QCDX_ADAPTER *a, ULONG width, ULONG height, ULONG
     InterlockedIncrement64(&d->CursorQueued); /* Even: published */
     InterlockedExchange(&d->Kick, 1);
     if (d->Timer) {
-        ExSetTimer(d->Timer, -1000LL, 0, NULL);
+        DpuSetTimerExact(d->Timer, -1000LL);
     }
     ULONG curFlips = (ULONG)ReadAcquire64(&d->CursorFlipCount);
     ULONG rotDbg = a->VidPnRotation & 0xFu;
+    ULONG modeDbg = a->CursorRotMode & 0xFu;
     KeReleaseSpinLock(&a->QueueLock, old);
     QcdxTraceRecord(a, 0xFEu, (physW << 16) | (physH & 0xFFFFu),
-                    (hwPremult ? 1u : 0u) | (a->HdrActive ? 2u : 0u) | (premult ? 4u : 0u) | (rotDbg << 8),
+                    (hwPremult ? 1u : 0u) | (a->HdrActive ? 2u : 0u) | (premult ? 4u : 0u) |
+                    (rotDbg << 8) | (modeDbg << 12),
                     curFlips, STATUS_SUCCESS);
     return STATUS_SUCCESS;
 }
@@ -2945,7 +3068,8 @@ NTSTATUS QcdxDpuSetCursorPosition(QCDX_ADAPTER *a, LONG x, LONG y, BOOLEAN visib
     d->CursorLogX = x;
     d->CursorLogY = y;
     BOOLEAN needReencode = (d->CursorRawValid && d->CursorDmaVa && d->CursorRawBgra &&
-                            d->CursorEncodedRot != a->VidPnRotation) ? TRUE : FALSE;
+                            d->CursorEncodedRot != ((a->CursorRotMode == 1u || a->CursorRotMode == 2u)
+                                                    ? (ULONG)D3DKMDT_VPPR_IDENTITY : a->VidPnRotation)) ? TRUE : FALSE;
     ULONG slot = 0u, physW = d->PendingCursor.Width, physH = d->PendingCursor.Height;
     BOOLEAN hwPremult = d->PendingCursor.Premult;
     if (needReencode) {
@@ -2967,8 +3091,9 @@ NTSTATUS QcdxDpuSetCursorPosition(QCDX_ADAPTER *a, LONG x, LONG y, BOOLEAN visib
     KeMemoryBarrier();
     InterlockedIncrement64(&d->CursorQueued); /* Even: published */
     InterlockedExchange(&d->Kick, 1);
-    if (d->Timer && d->TxState == 0u) {
-        ExSetTimer(d->Timer, -1000LL, 0, NULL);
+    if (d->Timer && d->TxState == 0u &&
+        InterlockedCompareExchange(&a->MdssClocksGated, 0, 0) == 0) {
+        DpuSetTimerExact(d->Timer, -1000LL);
     }
     KeReleaseSpinLock(&a->QueueLock, old);
     return STATUS_SUCCESS;
@@ -3005,8 +3130,8 @@ VOID QcdxDpuRefreshCursorColor(QCDX_ADAPTER *a) {
         KeMemoryBarrier();
         InterlockedIncrement64(&d->CursorQueued);
         InterlockedExchange(&d->Kick, 1);
-        if (d->Timer) {
-            ExSetTimer(d->Timer, -1000LL, 0, NULL);
+        if (d->Timer && InterlockedCompareExchange(&a->MdssClocksGated, 0, 0) == 0) {
+            DpuSetTimerExact(d->Timer, -1000LL);
         }
     }
     KeReleaseSpinLock(&a->QueueLock, old);
@@ -3028,9 +3153,10 @@ VOID QcdxDpuEnableVsync(QCDX_ADAPTER *a, BOOLEAN enabled) {
     QCDX_DPU *d = a->Dpu;
     if (d && !d->Stopping) {
         InterlockedExchange(&d->Vsync, enabled ? 1 : 0);
-        if (enabled && d->Enabled && d->Timer) {
+        if (enabled && d->Enabled && d->Timer &&
+            InterlockedCompareExchange(&a->MdssClocksGated, 0, 0) == 0) {
             InterlockedExchange(&d->TimerActive, 1);
-            ExSetTimer(d->Timer, -2000LL, 0, NULL);
+            DpuSetTimerExact(d->Timer, -2000LL);
         }
     }
     KeReleaseSpinLock(&a->QueueLock, old);
@@ -3044,6 +3170,10 @@ VOID QcdxDpuRestoreRegisters(QCDX_ADAPTER *a) {
         QcdxDpuDpStop(a);
     }
     RestoreTxGate(d);
+    if (d->Intf && d->OrigAutoRefresh) {
+        DpuWrite(d, d->Intf + 0x2B4u, d->OrigAutoRefresh);
+        KeMemoryBarrier();
+    }
     if (d->Mdss && d->MdssUbwcUpdated) {
         WRITE_REGISTER_ULONG((PULONG)(d->Mdss + 0x150u), d->OrigMdssUbwcCtrl2);
         WRITE_REGISTER_ULONG((PULONG)(d->Mdss + 0x154u), d->OrigMdssUbwcPred);
@@ -3467,6 +3597,7 @@ NTSTATUS QcdxDpuInitialize(QCDX_ADAPTER *a) {
         status = STATUS_DEVICE_NOT_READY;
         goto failed;
     }
+    d->OrigAutoRefresh = DpuRead(d, d->Intf + 0x2B4u);
 
     /* Prove live hardware frame & TE edge counters before enabling DPU backend */
     ULONG initial = ReadTxFrame(d);
@@ -3519,7 +3650,7 @@ NTSTATUS QcdxDpuInitialize(QCDX_ADAPTER *a) {
     d->Platform.AddedAhb = 0u;
     InterlockedExchange(&d->Enabled, 1);
     InterlockedExchange(&d->TimerActive, 1);
-    ExSetTimer(d->Timer, -10000LL, 0, NULL);
+    DpuSetTimerExact(d->Timer, -10000LL);
 
     a->DpuInitStatus = STATUS_SUCCESS;
     QcdxTraceRecord(a, 0xF3u, d->PipeCount, d->Intf, (uint32_t)d->Period, STATUS_SUCCESS);
@@ -3572,6 +3703,10 @@ NTSTATUS QcdxDpuStop(QCDX_ADAPTER *a) {
         d->Timer = NULL;
     }
     RestoreTxGate(d);
+    if (d->Registers && d->Intf && d->OrigAutoRefresh) {
+        DpuWrite(d, d->Intf + 0x2B4u, d->OrigAutoRefresh);
+        KeMemoryBarrier();
+    }
     if (d->Registers && d->PipeCount && !d->Restored) {
         /* Copy last linear scanout image to GOP framebuffer before restoring GOP address */
         if (!d->ActiveIsGop && !d->ActiveIsTiled && a->Framebuffer && a->ScanoutCpu &&
@@ -3604,6 +3739,10 @@ NTSTATUS QcdxDpuStop(QCDX_ADAPTER *a) {
     if (d->RetiredColor) {
         ExFreePoolWithTag(d->RetiredColor, QCDX_TAG);
         d->RetiredColor = NULL;
+    }
+    if (d->RegSnap) {
+        ExFreePoolWithTag(d->RegSnap, QCDX_TAG);
+        d->RegSnap = NULL;
     }
     if (d->CursorRawBgra) {
         ExFreePoolWithTag(d->CursorRawBgra, QCDX_TAG);
@@ -3652,13 +3791,312 @@ VOID QcdxDpuPreparePanelOff(QCDX_ADAPTER *a) {
     }
 }
 
+static BOOLEAN DpuSyncBarrier(PVOID context) {
+    UNREFERENCED_PARAMETER(context);
+    return TRUE;
+}
+
+VOID QcdxDpuSuspendForClockGate(QCDX_ADAPTER *a) {
+    if (!a || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    InterlockedExchange(&a->MdssClocksGated, 1);
+    KeMemoryBarrier();
+    KIRQL old;
+    KeAcquireSpinLock(&a->QueueLock, &old);
+    QCDX_DPU *d = a->Dpu;
+    if (d && d->Timer) {
+        (VOID)ExCancelTimer(d->Timer, NULL);
+    }
+    KeReleaseSpinLock(&a->QueueLock, old);
+    if (a->Dxgk.DeviceHandle && a->Dxgk.DxgkCbSynchronizeExecution) {
+        BOOLEAN synced = FALSE;
+        (VOID)a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, DpuSyncBarrier, a, 0, &synced);
+    }
+    /* Wait 2 ms so any in-flight DpuTimerPoll callback has exited past all DPU MMIO reads. */
+    LARGE_INTEGER delay;
+    delay.QuadPart = -20000LL;
+    KeDelayExecutionThread(KernelMode, FALSE, &delay);
+}
+
+/*
+ * Exact whitelist of proven-safe SM8750 MDSS_TOP + DPU 12.0 registers for
+ * MDSS_CORE_GDSC collapse & cold restore (EnableMdssGating = 4/5).
+ * Avoids all continuous range scans across MDP_TOP / SSPP to guarantee zero
+ * hits on unmapped or XPU/TZ-protected sub-registers.
+ */
+static const ULONG kMdssTopSnapOffs[] = {
+    0x144u, 0x150u, 0x154u
+};
+
+static const ULONG kDpuExactOffs[] = {
+    /* MDP_TOP (exact Android msm_drm.ko offsets: INTF_SEL, INTR_EN, CLK_CTRL, VSYNC_SEL 0x410..0x42C) */
+    0x00004u, 0x00010u, 0x002BCu,
+    0x002F4u, 0x002F8u, 0x00330u, 0x00334u, 0x00338u, 0x0033Cu,
+    0x00348u, 0x0034Cu, 0x00370u, 0x00374u, 0x0037Cu, 0x003F0u,
+    0x00408u, 0x00410u, 0x00414u, 0x00418u, 0x00428u, 0x0042Cu,
+    /* INTF_1 (0x35000, command-mode + VSYNC/TE 0x200..0x2EC, len 0x4BC) */
+    0x35000u, 0x35004u, 0x35008u, 0x3500Cu, 0x35014u, 0x3501Cu, 0x35024u,
+    0x3502Cu, 0x35034u, 0x3503Cu, 0x35040u, 0x35044u, 0x35048u, 0x3504Cu,
+    0x35050u, 0x35060u, 0x35064u, 0x35068u, 0x35090u, 0x350A8u,
+    0x35200u, 0x35204u, 0x35208u, 0x3520Cu, 0x35210u, 0x35214u, 0x35218u, 0x3521Cu,
+    0x35220u, 0x35224u, 0x35228u, 0x3522Cu, 0x35230u, 0x35234u, 0x35238u, 0x3523Cu,
+    0x35240u, 0x35244u, 0x35248u, 0x3524Cu, 0x35250u, 0x35254u, 0x35258u, 0x3525Cu,
+    0x35260u, 0x35264u, 0x35268u, 0x3526Cu, 0x35270u, 0x35274u, 0x35278u, 0x3527Cu,
+    0x35280u, 0x35284u, 0x35288u, 0x3528Cu, 0x35290u, 0x35294u, 0x35298u,
+    0x3529Cu, 0x352A0u, 0x352A4u, 0x352A8u, 0x352ACu, 0x352B0u, 0x352B4u,
+    0x352B8u, 0x352BCu, 0x352C0u, 0x352C4u, 0x352C8u, 0x352CCu, 0x352D0u,
+    0x352D4u, 0x352D8u, 0x352DCu, 0x352E0u, 0x352E4u, 0x352E8u, 0x352ECu,
+    /* MERGE_3D_0 (0x4E000) */
+    0x4E000u, 0x4E004u,
+    /* PP_0 / PP_1 active width (+0x1C) + DSC enable (+0xA0) + DSC setup (+0xC8) + dither (+0xE0..+0xF8) */
+    0x6901Cu, 0x690A0u, 0x690C8u, 0x690E0u, 0x690E4u, 0x690E8u, 0x690ECu, 0x690F0u, 0x690F4u, 0x690F8u,
+    0x6A01Cu, 0x6A0A0u, 0x6A0C8u, 0x6A0E0u, 0x6A0E4u, 0x6A0E8u, 0x6A0ECu, 0x6A0F0u, 0x6A0F4u, 0x6A0F8u,
+    /* DCE_0 common (0x80000 = DSC_CMN_MAIN_CNF = 0x83: split + multiplex!) + ctl0/ctl1 */
+    0x80000u, 0x80004u,
+    0x80F00u, 0x80F04u, 0x80F08u, 0x80F0Cu,
+    0x80F80u, 0x80F84u, 0x80F88u, 0x80F8Cu,
+};
+
+static const ULONG kDpuSsppExactOffs[] = {
+    0x000u, 0x004u, 0x008u, 0x00Cu, 0x010u, 0x014u, 0x018u, 0x01Cu, 0x020u,
+    0x024u, 0x028u, 0x02Cu, 0x030u, 0x034u, 0x038u, 0x03Cu,
+    0x044u, 0x048u, 0x050u, 0x054u,
+    0x100u, 0x104u, 0x108u, 0x110u, 0x114u, 0x118u, 0x120u, 0x124u, 0x128u,
+    0x130u, 0x134u, 0x140u, 0x144u, 0x148u, 0x14Cu, 0x150u, 0x154u,
+    0x200u, 0x204u, 0x208u, 0x20Cu, 0x210u, 0x214u, 0x218u, 0x21Cu, 0x220u, 0x224u, 0x228u,
+};
+
+#define QCDX_DPU_SNAP_MAX_PIPES  10u
+#define QCDX_DPU_DSC_ENC_WORDS   (0x9Cu / 4u) /* 0x000..0x098 (incl. RC_MAX_QP_2 & RC_RANGE_BPG_OFFSETS_0..2) */
+#define QCDX_DPU_SPR_WORDS       (0x200u / 4u) /* SPR_0 0x69400..0x695FC, SPR_1 0x6A400..0x6A5FC (sun-sde-common.dtsi) */
+#define QCDX_DPU_CTL0_WORDS      (0x144u / 4u) /* CTL_0 0x15000..0x15140 (includes LAYER_0/1 + EXT + ACTIVE) */
+
+typedef struct {
+    BOOLEAN Valid;
+    ULONG MdssTop[RTL_NUMBER_OF(kMdssTopSnapOffs)];
+    ULONG Ctl0[QCDX_DPU_CTL0_WORDS];
+    ULONG ExactVals[RTL_NUMBER_OF(kDpuExactOffs)];
+    ULONG DscEnc0[QCDX_DPU_DSC_ENC_WORDS];
+    ULONG DscEnc1[QCDX_DPU_DSC_ENC_WORDS];
+    ULONG Spr0[QCDX_DPU_SPR_WORDS];
+    ULONG Spr1[QCDX_DPU_SPR_WORDS];
+    ULONG LmHdr[2][7];        /* LM_0/1: 0x00, 0x04, 0x08, 0x10, 0x14, 0x1C, 0x20 */
+    ULONG LmStages[2][11][3]; /* LM_0/1 stages 0..10: +0x00, +0x04, +0x08 */
+    ULONG PipeCount;
+    ULONG PipeBases[QCDX_DPU_SNAP_MAX_PIPES];
+    ULONG PipeRegs[QCDX_DPU_SNAP_MAX_PIPES][RTL_NUMBER_OF(kDpuSsppExactOffs)];
+} QCDX_DPU_REG_SNAP;
+
+BOOLEAN QcdxDpuSaveSnapshot(QCDX_ADAPTER *a) {
+    if (!a) return FALSE;
+    QCDX_DPU *d = a->Dpu;
+    if (!d || !d->Enabled || !d->Mdss || !d->Registers) return FALSE;
+
+    QCDX_DPU_REG_SNAP *snap = (QCDX_DPU_REG_SNAP *)d->RegSnap;
+    if (!snap) {
+        snap = (QCDX_DPU_REG_SNAP *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*snap), QCDX_TAG);
+        if (!snap) return FALSE;
+        d->RegSnap = snap;
+    }
+    RtlZeroMemory(snap, sizeof(*snap));
+
+    for (ULONG i = 0; i < RTL_NUMBER_OF(kMdssTopSnapOffs); i++) {
+        snap->MdssTop[i] = READ_REGISTER_ULONG((PULONG)(d->Mdss + kMdssTopSnapOffs[i]));
+    }
+    for (ULONG w = 0; w < QCDX_DPU_CTL0_WORDS; w++) {
+        snap->Ctl0[w] = DpuRead(d, 0x15000u + w * 4u);
+    }
+    for (ULONG i = 0; i < RTL_NUMBER_OF(kDpuExactOffs); i++) {
+        snap->ExactVals[i] = DpuRead(d, kDpuExactOffs[i]);
+    }
+    for (ULONG w = 0; w < QCDX_DPU_DSC_ENC_WORDS; w++) {
+        snap->DscEnc0[w] = DpuRead(d, 0x80100u + w * 4u);
+        snap->DscEnc1[w] = DpuRead(d, 0x80200u + w * 4u);
+    }
+    for (ULONG w = 0; w < QCDX_DPU_SPR_WORDS; w++) {
+        snap->Spr0[w] = DpuRead(d, 0x69400u + w * 4u);
+        snap->Spr1[w] = DpuRead(d, 0x6A400u + w * 4u);
+    }
+
+    static const ULONG lmBases[2] = { 0x44000u, 0x45000u };
+    static const ULONG lmHdrOffs[7] = { 0x00u, 0x04u, 0x08u, 0x10u, 0x14u, 0x1Cu, 0x20u };
+    for (ULONG m = 0; m < 2u; m++) {
+        for (ULONG k = 0; k < 7u; k++) {
+            snap->LmHdr[m][k] = DpuRead(d, lmBases[m] + lmHdrOffs[k]);
+        }
+        for (ULONG s = 0; s < 11u; s++) {
+            ULONG off = 0x40u + s * 0x30u;
+            snap->LmStages[m][s][0] = DpuRead(d, lmBases[m] + off + 0x00u);
+            snap->LmStages[m][s][1] = DpuRead(d, lmBases[m] + off + 0x04u);
+            snap->LmStages[m][s][2] = DpuRead(d, lmBases[m] + off + 0x08u);
+        }
+    }
+
+    ULONG pipeCount = min(d->PipeCount, QCDX_DPU_SNAP_MAX_PIPES);
+    snap->PipeCount = pipeCount;
+    for (ULONG p = 0; p < pipeCount; p++) {
+        ULONG base = d->Pipes[p].Base;
+        snap->PipeBases[p] = base;
+        for (ULONG k = 0; k < RTL_NUMBER_OF(kDpuSsppExactOffs); k++) {
+            snap->PipeRegs[p][k] = DpuRead(d, base + kDpuSsppExactOffs[k]);
+        }
+    }
+    snap->Valid = TRUE;
+    return TRUE;
+}
+
+VOID QcdxDpuRestoreSnapshot(QCDX_ADAPTER *a) {
+    if (!a) return;
+    QCDX_DPU *d = a->Dpu;
+    if (!d || !d->Enabled || !d->Mdss || !d->Registers) return;
+    QCDX_DPU_REG_SNAP *snap = (QCDX_DPU_REG_SNAP *)d->RegSnap;
+    if (!snap || !snap->Valid) return;
+
+    /* 1. Restore MDSS_TOP (UBWC static/ctrl/prediction) & VBIF_RT memtype/ashared BEFORE any DPU fetch */
+    for (ULONG i = 0; i < RTL_NUMBER_OF(kMdssTopSnapOffs); i++) {
+        if (snap->MdssTop[i] != MAXULONG) {
+            WRITE_REGISTER_ULONG((PULONG)(d->Mdss + kMdssTopSnapOffs[i]), snap->MdssTop[i]);
+        }
+    }
+    if (d->MdssUbwcUpdated) {
+        WRITE_REGISTER_ULONG((PULONG)(d->Mdss + 0x150u), 4u);
+        WRITE_REGISTER_ULONG((PULONG)(d->Mdss + 0x154u), 1u);
+    }
+    {
+        PHYSICAL_ADDRESS vbifPa;
+        vbifPa.QuadPart = 0x0AEB0000ULL;
+        PUCHAR vbif = (PUCHAR)MmMapIoSpaceEx(vbifPa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+        if (vbif) {
+            WRITE_REGISTER_ULONG((PULONG)(vbif + 0x160u), 0x33333333u); /* VBIF_OUT_AXI_AMEMTYPE_CONF0 */
+            WRITE_REGISTER_ULONG((PULONG)(vbif + 0x164u), 0x33333333u); /* VBIF_OUT_AXI_AMEMTYPE_CONF1 */
+            WRITE_REGISTER_ULONG((PULONG)(vbif + 0x170u), 0x00000000u); /* VBIF_OUT_AXI_ASHARED */
+            WRITE_REGISTER_ULONG((PULONG)(vbif + 0x174u), 0x00000000u); /* VBIF_OUT_AXI_AINNER */
+            WRITE_REGISTER_ULONG((PULONG)(vbif + 0x19Cu), 0xFFFFFFFFu); /* VBIF_ERR_CLR */
+            KeMemoryBarrier();
+            MmUnmapIoSpace(vbif, PAGE_SIZE);
+        }
+    }
+    KeMemoryBarrier();
+
+    /* 2. Restore full CTL_0 (0x15000..0x15140: LAYER_0/1, EXT, TOP, ACTIVE; skip triggers/reset/flush) */
+    for (ULONG w = 0; w < QCDX_DPU_CTL0_WORDS; w++) {
+        ULONG off = w * 4u;
+        if (off == 0x018u || off == 0x01Cu || off == 0x020u || off == 0x030u ||
+            off == 0x100u || off == 0x104u || off == 0x108u || off == 0x10Cu ||
+            off == 0x110u || off == 0x114u || off == 0x128u) {
+            continue;
+        }
+        if (snap->Ctl0[w] != MAXULONG) {
+            DpuWrite(d, 0x15000u + off, snap->Ctl0[w]);
+        }
+    }
+
+    /* 3. Restore exact DPU regs (deferring INTF_1 enable/TE-enable 0x210/0x280/0x284/0x288/0x290 until last) */
+    ULONG intf0Val = 0u, intfTe210Val = 0u, intfTeEnVal = 0u, intfTe284Val = 0u, intfTe288Val = 0u, intfTe290Val = 0u;
+    BOOLEAN hasIntf0 = FALSE, hasIntfTe210 = FALSE, hasIntfTeEn = FALSE, hasIntfTe284 = FALSE, hasIntfTe288 = FALSE, hasIntfTe290 = FALSE;
+    for (ULONG i = 0; i < RTL_NUMBER_OF(kDpuExactOffs); i++) {
+        ULONG addr = kDpuExactOffs[i];
+        ULONG val = snap->ExactVals[i];
+        if (addr == 0x35000u) { intf0Val = val; hasIntf0 = TRUE; continue; }
+        if (addr == 0x35210u) { intfTe210Val = val; hasIntfTe210 = TRUE; continue; }
+        if (addr == 0x35280u) { intfTeEnVal = val; hasIntfTeEn = TRUE; continue; }
+        if (addr == 0x35284u) { intfTe284Val = val; hasIntfTe284 = TRUE; continue; }
+        if (addr == 0x35288u) { intfTe288Val = val; hasIntfTe288 = TRUE; continue; }
+        if (addr == 0x35290u) { intfTe290Val = val; hasIntfTe290 = TRUE; continue; }
+        if (addr == 0x35298u || addr == 0x352ACu || addr == 0x352B0u) continue;
+        if (addr == 0x352B4u && val != MAXULONG) val &= ~0x80000000u; /* keep autorefresh disabled on wake */
+        if (val != MAXULONG) {
+            DpuWrite(d, addr, val);
+        }
+    }
+
+    /* 4. Restore DCE_0 enc0 & enc1 and DSPP_0/1 SPR (Pentile 4:2:2 packing for DSC Native 4:2:2) */
+    for (ULONG w = 0; w < QCDX_DPU_DSC_ENC_WORDS; w++) {
+        if (snap->DscEnc0[w] != MAXULONG) DpuWrite(d, 0x80100u + w * 4u, snap->DscEnc0[w]);
+        if (snap->DscEnc1[w] != MAXULONG) DpuWrite(d, 0x80200u + w * 4u, snap->DscEnc1[w]);
+    }
+    for (ULONG w = 1u; w < QCDX_DPU_SPR_WORDS; w++) {
+        if (snap->Spr0[w] != MAXULONG) DpuWrite(d, 0x69400u + w * 4u, snap->Spr0[w]);
+        if (snap->Spr1[w] != MAXULONG) DpuWrite(d, 0x6A400u + w * 4u, snap->Spr1[w]);
+    }
+
+    /* 5. Restore LM_0 & LM_1 */
+    static const ULONG lmBases[2] = { 0x44000u, 0x45000u };
+    static const ULONG lmHdrOffs[7] = { 0x00u, 0x04u, 0x08u, 0x10u, 0x14u, 0x1Cu, 0x20u };
+    for (ULONG m = 0; m < 2u; m++) {
+        for (ULONG k = 0; k < 7u; k++) {
+            if (snap->LmHdr[m][k] != MAXULONG) DpuWrite(d, lmBases[m] + lmHdrOffs[k], snap->LmHdr[m][k]);
+        }
+        for (ULONG s = 0; s < 11u; s++) {
+            ULONG off = 0x40u + s * 0x30u;
+            if (snap->LmStages[m][s][0] != MAXULONG) DpuWrite(d, lmBases[m] + off + 0x00u, snap->LmStages[m][s][0]);
+            if (snap->LmStages[m][s][1] != MAXULONG) DpuWrite(d, lmBases[m] + off + 0x04u, snap->LmStages[m][s][1]);
+            if (snap->LmStages[m][s][2] != MAXULONG) DpuWrite(d, lmBases[m] + off + 0x08u, snap->LmStages[m][s][2]);
+        }
+    }
+
+    /* 6. Restore active SSPP pipes & clear any latched UBWC error status */
+    for (ULONG p = 0; p < snap->PipeCount && p < QCDX_DPU_SNAP_MAX_PIPES; p++) {
+        ULONG base = snap->PipeBases[p];
+        for (ULONG k = 0; k < RTL_NUMBER_OF(kDpuSsppExactOffs); k++) {
+            ULONG val = snap->PipeRegs[p][k];
+            if (val != MAXULONG) {
+                DpuWrite(d, base + kDpuSsppExactOffs[k], val);
+            }
+        }
+        DpuWrite(d, base + 0x138u, 0x80000000u);
+    }
+    KeMemoryBarrier();
+
+    /* 7. Re-enable INTF_1 TE in exact Android sde_hw_intf_setup_te_config + enable_te order */
+    if (hasIntfTeEn && intfTeEnVal != MAXULONG) DpuWrite(d, 0x35280u, intfTeEnVal);
+    if (hasIntfTe288 && intfTe288Val != MAXULONG) DpuWrite(d, 0x35288u, intfTe288Val);
+    if (hasIntfTe290 && intfTe290Val != MAXULONG) DpuWrite(d, 0x35290u, intfTe290Val);
+    if (hasIntfTe284 && intfTe284Val != MAXULONG) DpuWrite(d, 0x35284u, intfTe284Val);
+    if (hasIntfTe210 && intfTe210Val != MAXULONG) DpuWrite(d, 0x35210u, intfTe210Val);
+    if (hasIntf0 && intf0Val != MAXULONG && intf0Val != 0u) DpuWrite(d, 0x35000u, intf0Val);
+    KeMemoryBarrier();
+
+    /* 8. Arm double-buffered CTL_0 / INTF_1 / PERIPH / MERGE_3D_0 / DSC_0,1 / LM_0,1 / SSPP flush.
+     *    Exact Xiaomi 15 dada-v-oss sde_hw_ctl.c offsets:
+     *      0x100 = CTL_MERGE_3D_FLUSH (bit 23)
+     *      0x104 = CTL_DSC_FLUSH      (bit 22)
+     *      0x110 = CTL_INTF_FLUSH     (bit 31)
+     *      0x128 = CTL_PERIPH_FLUSH   (bit 30) */
+    ULONG intfAct = DpuRead(d, 0x150F4u);
+    ULONG m3dAct  = DpuRead(d, 0x150E4u);
+    ULONG dscAct  = DpuRead(d, 0x150E8u);
+    if (m3dAct  != MAXULONG && m3dAct  != 0u) DpuWrite(d, 0x15100u, m3dAct);
+    if (dscAct  != MAXULONG && dscAct  != 0u) DpuWrite(d, 0x15104u, dscAct);
+    if (intfAct != MAXULONG && intfAct != 0u) {
+        DpuWrite(d, 0x15110u, intfAct);
+        DpuWrite(d, 0x15128u, intfAct);
+    }
+    /* Flush DSPP_0/1 SPR (sde_hw_ctl.c:221 [SDE_DSPP_SPR] = BIT(8), CTL_FLUSH DSPP_IDX = BIT(29)) */
+    DpuWrite(d, 0x1513Cu, (1u << 8));
+    DpuWrite(d, 0x15140u, (1u << 8));
+    ULONG flushMask = (1u << 0) | (1u << 1) | (1u << 6) | (1u << 7) |
+                      (1u << 8) | (1u << 9) | (1u << 17) | (1u << 22) |
+                      (1u << 23) | (1u << 29) | (1u << 30) | (1u << 31);
+    for (ULONG i = 0; i < d->CtlCount; i++) {
+        flushMask |= d->Ctls[i].Mask;
+    }
+    DpuWrite(d, 0x15018u, flushMask);
+    KeMemoryBarrier();
+
+    /* REG_DMA lives inside MDSS_CORE_GDSC: force re-init before next LUT DMA upload. */
+    d->RegDmaInited = FALSE;
+    if (d->ColorActive) {
+        InterlockedExchange(&d->ColorDirty, 1);
+    }
+}
+
 VOID QcdxDpuNotifyPanelOn(QCDX_ADAPTER *a) {
     if (!a) return;
     KIRQL old;
     KeAcquireSpinLock(&a->QueueLock, &old);
     QCDX_DPU *d = a->Dpu;
     if (d && d->Enabled && !d->Stopping && d->Timer) {
-        ExSetTimer(d->Timer, -1500LL, 0, NULL);
+        DpuSetTimerExact(d->Timer, -1500LL);
     }
     KeReleaseSpinLock(&a->QueueLock, old);
 }
@@ -3694,9 +4132,10 @@ VOID QcdxDpuSetPhysicalRate(QCDX_ADAPTER *a, ULONG hz) {
             if (ext > d->TxDeadline) d->TxDeadline = ext;
         }
         if (d->Enabled && d->Timer &&
+            InterlockedCompareExchange(&a->MdssClocksGated, 0, 0) == 0 &&
             (d->Vsync || d->TxState || ReadAcquire64(&d->Queued) > ReadAcquire64(&d->Applied) ||
              (d->CursorPipesValid && ReadAcquire64(&d->CursorQueued) > ReadAcquire64(&d->CursorApplied)))) {
-            ExSetTimer(d->Timer, -1500LL, 0, NULL);
+            DpuSetTimerExact(d->Timer, -1500LL);
         }
     }
     KeReleaseSpinLock(&a->QueueLock, old);
@@ -4036,6 +4475,7 @@ static BOOLEAN StageDpuColorAtIrql(PVOID context) {
 
 VOID QcdxDpuApplyColor(QCDX_ADAPTER *a, const DADA_COLOR_CONFIG *cfg) {
     if (!a || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    if (InterlockedCompareExchange(&a->MdssClocksGated, 0, 0) != 0) return;
     QCDX_DPU *d = a->Dpu;
     if (!d || !d->Enabled || d->Stopping || d->Platform.HwVersion != 0xC0000000u || !d->ActiveMixers) {
         return;
@@ -4079,7 +4519,7 @@ VOID QcdxDpuApplyColor(QCDX_ADAPTER *a, const DADA_COLOR_CONFIG *cfg) {
             InterlockedIncrement64(&d->Queued);
         }
         if (d->Timer) {
-            ExSetTimer(d->Timer, -1500LL, 0, NULL);
+            DpuSetTimerExact(d->Timer, -1500LL);
         }
     }
     KeReleaseSpinLock(&a->QueueLock, old);
@@ -4156,7 +4596,7 @@ static VOID QcdxDpuStageAndKickColor(QCDX_ADAPTER *a, QCDX_DPU *d, QCDX_DPU_COLO
             InterlockedIncrement64(&d->Queued);
         }
         if (d->Timer) {
-            ExSetTimer(d->Timer, -1500LL, 0, NULL);
+            DpuSetTimerExact(d->Timer, -1500LL);
         }
     }
     KeReleaseSpinLock(&a->QueueLock, old);
@@ -4176,6 +4616,7 @@ static LONGLONG EvalPqEotfCentiNits12(const ULONG pqTable[17], ULONG x12) {
 
 VOID QcdxDpuApplyHdr10Color(QCDX_ADAPTER *a, ULONG peakNits, BOOLEAN enableDither, const DADA_COLOR_CONFIG *cfg) {
     if (!a || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    if (InterlockedCompareExchange(&a->MdssClocksGated, 0, 0) != 0) return;
     QCDX_DPU *d = a->Dpu;
     if (!d || !d->Enabled || d->Stopping || d->Platform.HwVersion != 0xC0000000u || !d->ActiveMixers) {
         return;
@@ -4460,6 +4901,7 @@ VOID QcdxDpuApplyHdr10Color(QCDX_ADAPTER *a, ULONG peakNits, BOOLEAN enableDithe
 
 VOID QcdxDpuDisableColor(QCDX_ADAPTER *a, BOOLEAN enableDither) {
     if (!a || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    if (InterlockedCompareExchange(&a->MdssClocksGated, 0, 0) != 0) return;
     QCDX_DPU *d = a->Dpu;
     if (!d || !d->Enabled || d->Stopping || d->Platform.HwVersion != 0xC0000000u || !d->ActiveMixers) {
         return;
@@ -4503,9 +4945,10 @@ VOID QcdxDpuFillInfo(QCDX_ADAPTER *a, qct_escape_dada_dpu_info_t *out) {
                                a->ChipIdOverride == QCT_CHIP_ID_ADRENO_830) ? 1u : 0u;
         out->dpuProofMask = d->Platform.ProofMask;
         out->hwVersion = d->Platform.HwVersion;
-        out->mdssUbwcStatic = d->Mdss ? READ_REGISTER_ULONG((PULONG)(d->Mdss + 0x144u)) : d->Platform.MdssUbwcStatic;
-        out->mdssUbwcCtrl2 = d->Mdss ? READ_REGISTER_ULONG((PULONG)(d->Mdss + 0x150u)) : d->Platform.MdssUbwcCtrl2;
-        out->mdssBwc = d->Mdss ? READ_REGISTER_ULONG((PULONG)(d->Mdss + 0x154u)) : d->Platform.MdssBwc;
+        BOOLEAN mdssGated = (InterlockedCompareExchange(&a->MdssClocksGated, 0, 0) != 0) ? TRUE : FALSE;
+        out->mdssUbwcStatic = (d->Mdss && !mdssGated) ? READ_REGISTER_ULONG((PULONG)(d->Mdss + 0x144u)) : d->Platform.MdssUbwcStatic;
+        out->mdssUbwcCtrl2 = (d->Mdss && !mdssGated) ? READ_REGISTER_ULONG((PULONG)(d->Mdss + 0x150u)) : d->Platform.MdssUbwcCtrl2;
+        out->mdssBwc = (d->Mdss && !mdssGated) ? READ_REGISTER_ULONG((PULONG)(d->Mdss + 0x154u)) : d->Platform.MdssBwc;
         out->pipeCount = d->PipeCount;
         out->ctlCount = d->CtlCount;
         out->intfBase = d->Intf;
@@ -4523,7 +4966,7 @@ VOID QcdxDpuFillInfo(QCDX_ADAPTER *a, qct_escape_dada_dpu_info_t *out) {
         out->lastFlipMode = (uint32_t)InterlockedCompareExchange(&d->LastFlipMode, 0, 0);
         {
             uint32_t err = (uint32_t)InterlockedCompareExchange(&d->LatchedUbwcErr, 0, 0);
-            if (d->Registers && d->ActiveIsUbwc) {
+            if (d->Registers && d->ActiveIsUbwc && !mdssGated) {
                 for (ULONG ei = 0; ei < 8u; ei++) {
                     if (!(d->ActiveMpoBits & PipeDescriptions[ei].Active)) continue;
                     ULONG liveErr = DpuRead(d, PipeDescriptions[ei].Base + 0x138u);

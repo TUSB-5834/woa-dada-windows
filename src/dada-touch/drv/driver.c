@@ -63,6 +63,8 @@ typedef struct {
     HRPMH rpmh;
     DTC_CONTEXT tcm;
     volatile LONG stopping;
+    PVOID display_power_handle;
+    volatile LONG display_on;
     DADA_TOUCH_SNAPSHOT snapshot;
     DTC_HID_REPORT pending;
     BOOLEAN pending_valid;
@@ -79,9 +81,31 @@ VOID DadaDiagCleanup(WDFOBJECT object)
     WDFDEVICE target = DadaDiagContext(object)->target;
     if (target) WdfObjectDereference(target);
 }
+static const GUID kTouchDisplayStateGuid = {
+    0x6fe69556, 0x704a, 0x47a0, { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 }
+};
+
+static NTSTATUS NTAPI TouchDisplayPowerCallback(LPCGUID guid, PVOID value, ULONG len, PVOID ctx)
+{
+    DADA_CONTEXT *d = (DADA_CONTEXT *)ctx;
+    if (d && guid && value && len >= sizeof(ULONG) &&
+        RtlCompareMemory(guid, &kTouchDisplayStateGuid, sizeof(GUID)) == sizeof(GUID)) {
+        LONG on = (*(const ULONG *)value != 0u) ? 1 : 0;
+        if (InterlockedExchange(&d->display_on, on) != on && on &&
+            d->poll && !InterlockedCompareExchange(&d->stopping, 0, 0)) {
+            WdfTimerStart(d->poll, WDF_REL_TIMEOUT_IN_MS(1));
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
 VOID DadaCleanup(WDFOBJECT object)
 {
     DADA_CONTEXT *d = DadaContext(object);
+    if (d->display_power_handle) {
+        (VOID)PoUnregisterPowerSettingCallback(d->display_power_handle);
+        d->display_power_handle = NULL;
+    }
     if (d->diagnostic) { WdfObjectDelete(d->diagnostic); d->diagnostic = NULL; }
 }
 
@@ -276,7 +300,13 @@ NTSTATUS DadaStart(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
     attrs.ParentObject = device; attrs.ExecutionLevel = WdfExecutionLevelPassive;
     if (!d->poll) { status = WdfTimerCreate(&timer, &attrs, &d->poll); if (!NT_SUCCESS(status)) goto done; }
     DthReset(&d->tap);
+    InterlockedExchange(&d->display_on, 1);
     InterlockedExchange(&d->stopping, 0); d->snapshot.stage = 8;
+    if (!d->display_power_handle) {
+        (VOID)PoRegisterPowerSettingCallback(NULL, &kTouchDisplayStateGuid,
+                                             TouchDisplayPowerCallback, d,
+                                             &d->display_power_handle);
+    }
     WdfTimerStart(d->poll, WDF_REL_TIMEOUT_IN_MS(8));
 done:
     /* Persist owned protocol state before any failure-path hardware cleanup. */
@@ -362,6 +392,24 @@ VOID DadaPoll(WDFTIMER timer)
 {
     DADA_CONTEXT *d = DadaContext(WdfTimerGetParentObject(timer));
     if (InterlockedCompareExchange(&d->stopping, 0, 0)) return;
+    if (!InterlockedCompareExchange(&d->display_on, 0, 0)) {
+        WdfWaitLockAcquire(d->lock, NULL);
+        if (d->tcm.ready) {
+            if (d->tcm.active) {
+                DtcRelease(&d->tcm, &d->pending);
+                d->pending_valid = TRUE;
+                deliver(d);
+            }
+            DthReset(&d->tap);
+        }
+        BOOLEAN again = d->tcm.ready;
+        WdfWaitLockRelease(d->lock);
+        if (again && !InterlockedCompareExchange(&d->stopping, 0, 0)) {
+            ULONG next_ms = InterlockedCompareExchange(&d->display_on, 0, 0) ? 1u : 2000u;
+            WdfTimerStart(timer, WDF_REL_TIMEOUT_IN_MS(next_ms));
+        }
+        return;
+    }
     ULONGLONG now_ms = KeQueryInterruptTime() / 10000ULL;
     uint16_t pressed = 0u, held = 0u;
     WdfWaitLockAcquire(d->lock, NULL);
@@ -399,6 +447,10 @@ NTSTATUS DadaStop(WDFDEVICE device, WDF_POWER_DEVICE_STATE next)
 {
     UNREFERENCED_PARAMETER(next);
     DADA_CONTEXT *d = DadaContext(device); InterlockedExchange(&d->stopping, 1);
+    if (d->display_power_handle) {
+        (VOID)PoUnregisterPowerSettingCallback(d->display_power_handle);
+        d->display_power_handle = NULL;
+    }
     if (d->poll) WdfTimerStop(d->poll, TRUE);
     WdfWaitLockAcquire(d->lock, NULL);
     d->tcm.ready = 0; d->pending_valid = FALSE;

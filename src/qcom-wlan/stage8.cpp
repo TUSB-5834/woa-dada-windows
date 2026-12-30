@@ -976,7 +976,7 @@ static void S8Service(S8 *S)
         NTSTATUS St=S8Authorize(S);if(!NT_SUCCESS(St)&&St!=STATUS_DEVICE_BUSY)WcnStage7Fail(S->J);
     }
     if(S->LinkUp&&S->UnreachableMs){LONGLONG Last=S->J->PeerSeenAt>S->SignalAt?S->J->PeerSeenAt:S->SignalAt;
-        if(WcnPeerExpired(WcnNowMs(),Last,S->UnreachableMs,S->J->CsaState||(D->Scan.ScanSent&&!D->Scan.ScanCompleted&&!D->Scan.Failed),&S->ReachabilityAt))
+        if(WcnPeerExpired(WcnNowMs(),Last,S->UnreachableMs,S->J->CsaState||WcnStationPowerActive(S->J)||(D->Scan.ScanSent&&!D->Scan.ScanCompleted&&!D->Scan.Failed),&S->ReachabilityAt))
             WcnStage7Fail(S->J);}
     if(S->ConnectPending&&WcnNowMs()-S->ConnectAt>24000)WcnStage7Fail(S->J);
     if(S->J->Failed&&!S->FailureReported&&!S->Resetting&&!S->Fatal){S->FailureReported=TRUE;S8ResetSession(S);}

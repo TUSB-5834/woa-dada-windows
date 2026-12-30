@@ -46,7 +46,8 @@ static NTSTATUS FlushVaRangeLocked(GPU *g,ULONG vm,ULONGLONG startVa,ULONGLONG b
     PUCHAR cb=g->Registers+0xA0000+g->CbBase+g->Vm[vm].Bank*4096;
     KeMemoryBarrier();
 #ifdef QCDX_KM_8750
-    if(bytes && startVa<0x8000000000ULL && bytes<=0x8000000000ULL-startVa) {
+    ULONGLONG vaLimit = g->Va48Active ? 0x1000000000000ULL : 0x8000000000ULL;
+    if(bytes && startVa<vaLimit && bytes<=vaLimit-startVa) {
         ULONGLONG alignedStart=startVa&~4095ULL;
         ULONGLONG alignedEnd=(startVa+bytes+4095ULL)&~4095ULL;
         ULONGLONG pages=(alignedEnd-alignedStart)>>12;
@@ -83,10 +84,14 @@ static NTSTATUS MapRangeLocked(GPU *g,ULONG vm,ULONGLONG address,ULONGLONG size,
         PUCHAR cb=m+g->CbBase+g->Vm[vm].Bank*4096;
         ULONG actlr=GpuRead(cb,4);if(!(actlr&32))GpuWrite(cb,4,actlr|32);
     }
+    BOOLEAN use48 = FALSE;
+#ifdef QCDX_KM_8750
+    use48 = (g->Va48Active != 0u);
+#endif
     BOOLEAN present=bo || zero;
     for(ULONGLONG at=0;present && at<size;) {
         ULONGLONG current=address+at;
-        if(!Entry(g->Vm+vm,current,TRUE))return STATUS_INSUFFICIENT_RESOURCES;
+        if(!EntryEx(g->Vm+vm,current,TRUE,use48))return STATUS_INSUFFICIENT_RESOURCES;
         at+=min(size-at,0x200000-(current&0x1fffff));
     }
     PPFN_NUMBER pfn=bo?MmGetMdlPfnArray(bo->Mdl):NULL;
@@ -96,7 +101,7 @@ static NTSTATUS MapRangeLocked(GPU *g,ULONG vm,ULONGLONG address,ULONGLONG size,
     for(ULONGLONG at=0;at<size;) {
         ULONGLONG current=address+at;
         ULONG count=(ULONG)(min(size-at,0x200000-(current&0x1fffff))>>12);
-        PULONGLONG p=Entry(g->Vm+vm,current,FALSE);
+        PULONGLONG p=EntryEx(g->Vm+vm,current,FALSE,use48);
         if(p)for(ULONG i=0;i<count;i++)p[i]=bo?((ULONGLONG)pfn[((offset+at)>>12)+i]<<12)|attributes:zero?g->Prr.Physical|attributes:0;
         at+=(ULONGLONG)count<<12;
     }
@@ -111,10 +116,14 @@ static NTSTATUS MapLocked(GPU *g,ULONG vm,GPU_BO *bo,ULONGLONG address) {
 static VOID UnmapLocked(GPU *g,ULONG vm,GPU_BO *bo) {
     if(!bo->Address)return;
     if(vm>1 || !g->Vm[vm].Tables.Mdl || !g->Vm[vm].Tables.Cpu || !g->Registers){bo->Address=0;return;}
+    BOOLEAN use48 = FALSE;
+#ifdef QCDX_KM_8750
+    use48 = (g->Va48Active != 0u);
+#endif
     for(ULONG i=0;i<bo->Size/4096;) {
         ULONGLONG current=bo->Address+((ULONGLONG)i<<12);
         ULONG count=min(bo->Size/4096-i,512u-(ULONG)((current>>12)&511));
-        PULONGLONG p=Entry(g->Vm+vm,current,FALSE);
+        PULONGLONG p=EntryEx(g->Vm+vm,current,FALSE,use48);
         if(p)for(ULONG j=0;j<count;j++)p[j]=0;
         i+=count;
     }
@@ -124,6 +133,11 @@ static VOID UnmapLocked(GPU *g,ULONG vm,GPU_BO *bo) {
 static NTSTATUS MmuStartLocked(GPU *g) {
     PUCHAR m=g->Registers+0xA0000;
     ULONG id=GpuRead(m,0x20),id1=GpuRead(m,0x24),id2=GpuRead(m,0x28);
+#ifdef QCDX_KM_8750
+    g->SmmuIdr0=id;g->SmmuIdr1=id1;g->SmmuIdr2=id2;
+    g->CoherentHtwActive=0u;g->SmmuTcr=0u;
+    g->Va48Active=(g->Enable48BitVa && (((id2>>8)&0xFu)>=5u))?1u:0u;
+#endif
     g->CbBase=(1u<<(((id1>>28)&7)+1))*4096;
     if(g->CbBase+(id1&255)*4096>0x40000)return STATUS_DEVICE_CONFIGURATION_ERROR;
     if(!(id&(1u<<30)) || !(id2&0x1000) || (id1&255)<2 || (id1&0x80000000))return STATUS_NOT_SUPPORTED;
@@ -135,12 +149,19 @@ static NTSTATUS MmuStartLocked(GPU *g) {
         GpuWrite(m,0x1000+i*4,0x1F300);
         GpuWrite(m,0x1800+i*4,1);
         GpuWrite(cb,0x10,0x38000|((id2>>4)&15)|0x10);
-        /* AArch64 stage-1, 4K granule, 39-bit input (T0SZ=25). */
+        /* AArch64 stage-1, 4K granule: 48-bit 4-level (T0SZ=16) when Va48Active else 39-bit 3-level (T0SZ=25). */
 #ifdef QCDX_KM_8750
-        /* ORGN0=01 (Outer WB-RWA, 0x400) enables 512 KiB LLCC_GPUHTW page-table walks;
-         * IRGN0=00 preserves coherency with MmWriteCombined / dc-cvac page tables.
+        /* ORGN0=01 (Outer WB-RWA, 0x400) enables 512 KiB LLCC_GPUHTW page-table walks.
+         * When hardware SMMU_IDR0.CTTW (bit 14) is set and EnableCoherentHtw != 0, also enable
+         * IRGN0=01 (Inner WB-RWA, 0x100) so SMMU page-table walks snoop CPU L1/L2 caches.
          * MAIR0 Attr0=0x44 (NC/NC), Attr1=0xFF (IWB/OWB), Attr2=0xF4 (Outer WB-RWA / Inner NC -> 5.5 MiB LLCC_GPU). */
-        GpuWrite(cb,0x30,g->EnableHtwLlcc?0x00803419u:0x00803019u);
+        ULONG cohActive=0u;
+        ULONG tcr=GpuSelectTcrPure(g->EnableHtwLlcc,id,g->EnableCoherentHtw,g->Va48Active,&cohActive);
+        GpuWrite(cb,0x30,tcr);
+        if(i==0) {
+            g->SmmuTcr=tcr;
+            g->CoherentHtwActive=cohActive;
+        }
         GpuWrite(cb,0x20,(ULONG)vm->Tables.Physical);GpuWrite(cb,0x24,(ULONG)(vm->Tables.Physical>>32));
         GpuWrite(cb,0x28,0);GpuWrite(cb,0x2C,0);
         GpuWrite(cb,0x38,0x00F4FF44u);GpuWrite(cb,0x3C,0);
@@ -177,6 +198,11 @@ static NTSTATUS MmuStartLocked(GPU *g) {
 }
 static VOID MmuStopLocked(GPU *g) {
     if(!g->Vm[0].Tables.Mdl)return;
+#ifdef QCDX_KM_8750
+    if(g->Va48Active && g->Vm[0].Tables.Cpu) {
+        g->PrevKernelL0Entry=((PULONGLONG)g->Vm[0].Tables.Cpu)[0];
+    }
+#endif
     PUCHAR m=g->Registers+0xA0000;
     GpuWrite(m,0x800,0);GpuWrite(m,0x804,0);GpuWrite(m,0x814,0);
     GpuWrite(m,g->CbBase,0);GpuWrite(m,g->CbBase+4096,0);

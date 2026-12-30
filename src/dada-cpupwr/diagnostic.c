@@ -8,6 +8,11 @@
 #define GET_CPU_STANDBY CTL_CODE(FILE_DEVICE_UNKNOWN, 0x832, METHOD_BUFFERED, FILE_READ_ACCESS)
 #define GET_DDR_POWER CTL_CODE(FILE_DEVICE_UNKNOWN, 0x833, METHOD_BUFFERED, FILE_READ_ACCESS)
 #define SET_DDR_MODE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x834, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+#define SET_CLUSTER_IDLE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x835, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+#define SET_PLATFORM_IDLE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x836, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+#define GET_PLATFORM_IDLE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x837, METHOD_BUFFERED, FILE_READ_ACCESS)
+#define SET_RPMH_SLEEP CTL_CODE(FILE_DEVICE_UNKNOWN, 0x838, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+#define GET_RPMH_SLEEP CTL_CODE(FILE_DEVICE_UNKNOWN, 0x839, METHOD_BUFFERED, FILE_READ_ACCESS)
 static const GUID ControlGuid = {
     0xfca463e1, 0x4d56, 0x4a2c, {0xad, 0x6e, 0xa9, 0x43, 0x33, 0x08, 0x75, 0x01}};
 static UNICODE_STRING Parameters;
@@ -161,7 +166,8 @@ NTSTATUS SmControl(PDEVICE_OBJECT device, PIRP irp) {
             }
         }
     } else if (stack->Parameters.DeviceIoControl.IoControlCode == GET_CPU_STANDBY) {
-        if (stack->Parameters.DeviceIoControl.OutputBufferLength < 4 * sizeof(ULONG))
+        ULONG out_len = stack->Parameters.DeviceIoControl.OutputBufferLength;
+        if (out_len < 4 * sizeof(ULONG))
             status = STATUS_BUFFER_TOO_SMALL;
         else {
             ULONG *out = irp->AssociatedIrp.SystemBuffer;
@@ -169,8 +175,57 @@ NTSTATUS SmControl(PDEVICE_OBJECT device, PIRP irp) {
             out[1] = (ULONG)InterlockedCompareExchange(&Sm.DisplayOn, 0, 0);
             out[2] = (ULONG)InterlockedCompareExchange(&Sm.RetentionEntries, 0, 0);
             out[3] = (ULONG)InterlockedCompareExchange(&Sm.RetentionRejects, 0, 0);
-            bytes = 4 * sizeof(ULONG);
+            if (out_len >= 12 * sizeof(ULONG)) {
+                out[4] = (ULONG)InterlockedCompareExchange(&Sm.ClusterIdleMask, 0, 0);
+                out[5] = (ULONG)InterlockedCompareExchange(&Sm.ClusterIdleEntries[0], 0, 0);
+                out[6] = (ULONG)InterlockedCompareExchange(&Sm.ClusterIdleEntries[1], 0, 0);
+                out[7] = (ULONG)InterlockedCompareExchange(&Sm.ClusterIdleRejects, 0, 0);
+                out[8] = (ULONG)InterlockedCompareExchange(&Sm.ClusterIdleLastErr, 0, 0);
+                out[9] = Sm.PsciVersion;
+                out[10] = (ULONG)Sm.PsciSuspendFeatures;
+                out[11] = (ULONG)Sm.PsciSetModeFeatures;
+                if (out_len >= 16 * sizeof(ULONG)) {
+                    out[12] = (ULONG)InterlockedCompareExchange(&Sm.ClusterIdleTests[0], 0, 0);
+                    out[13] = (ULONG)InterlockedCompareExchange(&Sm.ClusterIdleTests[1], 0, 0);
+                    out[14] = (ULONG)(Sm.SystemLatency & 0xFFFFFFFFULL);
+                    out[15] = (ULONG)InterlockedCompareExchange(&Sm.ClusterIdleDenied, 0, 0);
+                    if (out_len >= 32 * sizeof(ULONG)) {
+                        for (ULONG c = 0; c < 8u; c++) {
+                            out[16u + c] = (ULONG)InterlockedCompareExchange(&Sm.PsciBounceCount[c], 0, 0);
+                            out[24u + c] = (ULONG)InterlockedCompareExchange(&Sm.PsciBounceSkipped[c], 0, 0);
+                        }
+                        bytes = 32 * sizeof(ULONG);
+                    } else {
+                        bytes = 16 * sizeof(ULONG);
+                    }
+                } else {
+                    bytes = 12 * sizeof(ULONG);
+                }
+            } else {
+                bytes = 4 * sizeof(ULONG);
+            }
             status = STATUS_SUCCESS;
+        }
+    } else if (stack->Parameters.DeviceIoControl.IoControlCode == SET_CLUSTER_IDLE) {
+        if (stack->Parameters.DeviceIoControl.InputBufferLength < sizeof(ULONG))
+            status = STATUS_BUFFER_TOO_SMALL;
+        else {
+            ULONG req = *(const ULONG *)irp->AssociatedIrp.SystemBuffer;
+            if (req > 7u) {
+                status = STATUS_INVALID_PARAMETER;
+            } else if (!req) {
+                InterlockedExchange(&Sm.ClusterIdleMask, 0);
+                status = STATUS_SUCCESS;
+            } else if (InterlockedCompareExchange(&Sm.Retention, 0, 0)) {
+                LONG mode_rc = 0;
+                if (req & 4u)
+                    mode_rc = SmPsci(SM_PSCI_SET_SUSPEND_MODE, 1u);
+                InterlockedExchange(&Sm.ClusterIdleLastErr, mode_rc);
+                InterlockedExchange(&Sm.ClusterIdleMask, (LONG)(req & 3u));
+                status = STATUS_SUCCESS;
+            } else {
+                status = STATUS_NOT_SUPPORTED;
+            }
         }
     } else if (stack->Parameters.DeviceIoControl.IoControlCode == GET_DDR_POWER) {
         if (stack->Parameters.DeviceIoControl.OutputBufferLength < DDR_SNAPSHOT_WORDS * sizeof(ULONG))
@@ -214,6 +269,94 @@ NTSTATUS SmControl(PDEVICE_OBJECT device, PIRP irp) {
                 SmDdrSetMode(req);
                 status = STATUS_SUCCESS;
             }
+        }
+    } else if (stack->Parameters.DeviceIoControl.IoControlCode == SET_PLATFORM_IDLE) {
+        if (stack->Parameters.DeviceIoControl.InputBufferLength < sizeof(ULONG))
+            status = STATUS_BUFFER_TOO_SMALL;
+        else {
+            ULONG req = *(const ULONG *)irp->AssociatedIrp.SystemBuffer;
+            if (req > 3u) {
+                status = STATUS_INVALID_PARAMETER;
+            } else {
+                InterlockedExchange(&Sm.PlatformIdleEnabled, (req & 1u) ? 1 : 0);
+                if (req & 2u) {
+                    InterlockedExchange(&Sm.AppsPcLastErr, 0);
+                    InterlockedExchange(&Sm.AppsPcEnabled, 1);
+                } else {
+                    InterlockedExchange(&Sm.AppsPcEnabled, 0);
+                }
+                status = STATUS_SUCCESS;
+            }
+        }
+    } else if (stack->Parameters.DeviceIoControl.IoControlCode == GET_PLATFORM_IDLE) {
+        if (stack->Parameters.DeviceIoControl.OutputBufferLength < 16u * sizeof(ULONG))
+            status = STATUS_BUFFER_TOO_SMALL;
+        else {
+            ULONG *out = irp->AssociatedIrp.SystemBuffer;
+            RtlZeroMemory(out, 16u * sizeof(ULONG));
+            out[0] = Sm.PlatformStateCount;
+            out[1] = (ULONG)InterlockedCompareExchange(&Sm.PlatformIdleEnabled, 0, 0);
+            out[2] = (ULONG)InterlockedCompareExchange(&Sm.AppsPcEnabled, 0, 0);
+            out[3] = (ULONG)InterlockedCompareExchange(&Sm.PlatformIdleTests, 0, 0);
+            out[4] = (ULONG)(InterlockedCompareExchange64(&Sm.PlatformIdleTransitions, 0, 0) & 0xFFFFFFFFULL);
+            out[5] = (ULONG)((InterlockedCompareExchange64(&Sm.PlatformIdleResidency100ns, 0, 0) / 10000LL) & 0xFFFFFFFFULL);
+            out[6] = (ULONG)InterlockedCompareExchange(&Sm.AppsPcAttempts, 0, 0);
+            out[7] = (ULONG)InterlockedCompareExchange(&Sm.AppsPcEntries, 0, 0);
+            out[8] = (ULONG)InterlockedCompareExchange(&Sm.AppsPcDenied, 0, 0);
+            out[9] = (ULONG)InterlockedCompareExchange(&Sm.AppsPcRejects, 0, 0);
+            out[10] = (ULONG)InterlockedCompareExchange(&Sm.AppsPcLastErr, 0, 0);
+            out[11] = Sm.PlatformIdleMode;
+            out[12] = (ULONG)InterlockedCompareExchange(&Sm.LastBounceState, 0, 0);
+            out[13] = (ULONG)InterlockedCompareExchange(&Sm.LastBounceDt, 0, 0);
+            out[14] = (ULONG)InterlockedCompareExchange(&Sm.LastBounceCpu, 0, 0);
+            out[15] = (ULONG)InterlockedCompareExchange(&Sm.ResidencyQueries, 0, 0);
+            bytes = 16u * sizeof(ULONG);
+            status = STATUS_SUCCESS;
+        }
+    } else if (stack->Parameters.DeviceIoControl.IoControlCode == SET_RPMH_SLEEP) {
+        if (stack->Parameters.DeviceIoControl.InputBufferLength < sizeof(ULONG))
+            status = STATUS_BUFFER_TOO_SMALL;
+        else {
+            ULONG req = *(const ULONG *)irp->AssociatedIrp.SystemBuffer;
+            if (req > 16u) {
+                status = STATUS_INVALID_PARAMETER;
+            } else {
+                SmDdrSetSleepMode(req);
+                status = STATUS_SUCCESS;
+            }
+        }
+    } else if (stack->Parameters.DeviceIoControl.IoControlCode == GET_RPMH_SLEEP) {
+        if (stack->Parameters.DeviceIoControl.OutputBufferLength < 16u * sizeof(ULONG))
+            status = STATUS_BUFFER_TOO_SMALL;
+        else {
+            ULONG *out = irp->AssociatedIrp.SystemBuffer;
+            RtlZeroMemory(out, 16u * sizeof(ULONG));
+            out[0] = (ULONG)InterlockedCompareExchange(&Sm.Ddr.SleepMode, 0, 0);
+            out[1] = Sm.Ddr.SleepApplied;
+            out[2] = Sm.Ddr.SleepBaselineReady ? 1u : 0u;
+            out[3] = Sm.Ddr.SleepTcsMask;
+            out[4] = Sm.Ddr.SleepEnters;
+            out[5] = Sm.Ddr.SleepExits;
+            out[6] = Sm.Ddr.SleepFails;
+            for (ULONG i = 0; i < 2u; i++)
+                out[7u + i] = Sm.Ddr.ArcOrig[i];
+            if (Sm.Ddr.RpmhStats) {
+                /* qcom,rpmh-stats (0x0C3F0000): offset 0x48, stride 0x20: aosd, cxsd, ddr counts at +4 */
+                out[9]  = READ_REGISTER_ULONG((PULONG)(Sm.Ddr.RpmhStats + 0x48u + 4u));
+                out[10] = READ_REGISTER_ULONG((PULONG)(Sm.Ddr.RpmhStats + 0x68u + 4u));
+                out[11] = READ_REGISTER_ULONG((PULONG)(Sm.Ddr.RpmhStats + 0x88u + 4u));
+            }
+            out[12] = Sm.Ddr.PdcVersion;
+            out[13] = Sm.Ddr.PdcPin1Cfg;
+            out[14] = Sm.Ddr.PdcPin1Armed;
+            out[15] = Sm.Ddr.Rsc ? ((READ_REGISTER_ULONG((PULONG)(Sm.Ddr.Rsc + 0x0Cu)) >> 27) & 31u) : 0u; /* ncpt */
+            if (stack->Parameters.DeviceIoControl.OutputBufferLength >= 17u * sizeof(ULONG)) {
+                out[16] = (ULONG)InterlockedCompareExchange(&Sm.GicrWakeFixes, 0, 0);
+                bytes = 17u * sizeof(ULONG);
+            } else {
+                bytes = 16u * sizeof(ULONG);
+            }
+            status = STATUS_SUCCESS;
         }
     }
     irp->IoStatus.Status = status;

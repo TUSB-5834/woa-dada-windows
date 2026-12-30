@@ -19,8 +19,8 @@ static VOID RegisterHardwareInfo(PDEVICE_OBJECT device) {
     HANDLE key;
     if(!NT_SUCCESS(IoOpenDeviceRegistryKey(device,PLUGPLAY_REGKEY_DRIVER,KEY_SET_VALUE,&key)))return;
     static const struct {PCWSTR Name,Value;} strings[]={
-        {L"HardwareInformation.AdapterString",L"Qualcomm Adreno 830"},
-        {L"HardwareInformation.ChipType",L"Qualcomm Adreno 830"},
+        {L"HardwareInformation.AdapterString",L"Qualcomm\x00AE Adreno\x2122 830"},
+        {L"HardwareInformation.ChipType",L"Qualcomm\x00AE Adreno\x2122 830"},
         {L"HardwareInformation.DacType",L"Internal"},
         {L"HardwareInformation.BiosString",L"UEFI"}
     };
@@ -572,7 +572,7 @@ static NTSTATUS APIENTRY Metadata(HANDLE adapter,UINT node,DXGKARG_GETNODEMETADA
     UNREFERENCED_PARAMETER(adapter);if(node>=A830_NODE_COUNT)return STATUS_INVALID_PARAMETER;
     RtlZeroMemory(p,sizeof(*p));p->EngineType=DXGK_ENGINE_TYPE_3D;
     p->GpuMmuSupported=node==1;
-    return RtlStringCchCopyW(p->FriendlyName,RTL_NUMBER_OF(p->FriendlyName),L"Qualcomm Adreno 830");
+    return RtlStringCchCopyW(p->FriendlyName,RTL_NUMBER_OF(p->FriendlyName),L"Qualcomm\x00AE Adreno\x2122 830");
 }
 static NTSTATUS ResetToFence(A830_ADAPTER *a,ULONG aborted[A830_NODE_COUNT]) {
     ULONG boundary[A830_NODE_COUNT];A830FreezeFences(a,boundary);StopWorker(a);

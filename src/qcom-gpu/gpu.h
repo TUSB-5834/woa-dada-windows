@@ -62,6 +62,7 @@ typedef struct {
     volatile LONG64 PreemptRecoveredCount;
     ULONG PreemptLastTimeoutCntl;
     ULONG PreemptLastTimeoutRbbm;
+    ULONG PreemptLastTimeoutLevelSt;
     volatile LONG64 PreemptTotal100ns;
     volatile LONG64 PreemptMax100ns;
     volatile LONG64 LastPreempt100ns;
@@ -100,6 +101,15 @@ typedef struct {
     ULONG SmmuActlrOrMask;    /* Opt-in CB0 ACTLR OR mask (default 0 = hardware reset) */
     ULONG SmmuActlrOrig;      /* Observed CB0 ACTLR reset value */
     ULONG SmmuActlrCur;       /* Active CB0 ACTLR value */
+    ULONG SmmuIdr0;           /* Observed SMMU_IDR0 (bit14=CTTW coherent table walk) */
+    ULONG SmmuIdr1;           /* Observed SMMU_IDR1 (numcb/pagesize) */
+    ULONG SmmuIdr2;           /* Observed SMMU_IDR2 (IAS[3:0], OAS[7:4], UBS[11:8], PTFS4K[12]) */
+    ULONG SmmuTcr;            /* Active CB0_TCR value */
+    ULONG EnableCoherentHtw;  /* 0=off (IRGN0=0), 1=ISH+IWB/OWB (0x00803519), 2=OSH+IWB/OWB (0x00802519) */
+    ULONG CoherentHtwActive;  /* 0=off, 1=ISH coherent HTW active, 2=OSH coherent HTW active (gated by IDR0.CTTW) */
+    ULONG Enable48BitVa;      /* 1 = enable 48-bit 4-level SMMU page tables (T0SZ=16) when IDR2.UBS >= 5 */
+    ULONG Va48Active;         /* 1 = 48-bit 4-level SMMU page tables active in hardware */
+    ULONGLONG PrevKernelL0Entry; /* Pre-TDR kernel L0[0] descriptor for safe refresh across GPU resets */
     volatile LONG64 FreqResidency[GPU_PERF_LEVELS]; /* 19.2 MHz ticks per OPP */
     volatile LONG64 PowerActiveTicks; /* 19.2 MHz busy ticks */
     volatile LONG64 PowerIdleTicks;   /* 19.2 MHz idle ticks */
@@ -108,6 +118,35 @@ typedef struct {
     volatile LONG   SubSwitchedSameProc;/* Submits switching context within same TTBR0 */
     volatile LONG   SubChangedProc;     /* Submits switching TTBR0 (cross-process) */
     ULONG           EnableFastCtxSwitch;/* 1 = skip CP_WAIT_TIMESTAMP on same-TTBR0 ctx switch & SYNC_THREADS on same-ctx */
+    ULONG           EnableIfpc;         /* 0=off, 1=active (HFI feat 9 + OOB_BOOT_SLUMBER cleared), 2=armed-safe (OOB held) */
+    ULONG           IfpcHyst;           /* IFPC hysteresis in 19.2 MHz XO ticks (default 0x1680 = 300 us) */
+    ULONG           IfpcArmed;          /* 1 = GMU HFI_FEATURE_IFPC (9) ACKed at boot */
+    ULONG           IfpcActive;         /* 1 = OOB_BOOT_SLUMBER cleared (GX free to IFPC-collapse when idle) */
+    ULONG           IfpcBootOobHeld;    /* 1 = OOB_BOOT_SLUMBER currently held by KMD */
+    ULONG           IfpcGpuOobRef;      /* Refcount for OOB_GPU_SET (protected by PowerLock) */
+    volatile LONG   IfpcCount;          /* Hardware XOCLK_4 IFPC collapse counter snapshot */
+    volatile LONG   IfpcFencedRetries;  /* Count of AHB fence dropped writes retried on IFPC wake */
+    volatile LONG   IfpcFencedTimeouts; /* Count of AHB fence write timeouts (must remain 0) */
+    volatile LONG   IfpcFenceErrCount;  /* Count of non-fatal GMU AO FENCE_ERR (bit 3) IRQs */
+    volatile LONG   IfpcAhbBusErrCount; /* Count of non-fatal GMU AO HOST_AHB_BUS_ERROR (bit 5) IRQs */
+    ULONG           LastRbbmInt;        /* Last RBBM_INT_0_STATUS captured safely under keepalive in ISR */
+    ULONG           RbbmIntMask;        /* Active REG_A8XX_RBBM_INT_0_MASK shadow (for storm-guard auto-masking) */
+    volatile LONG   RbbmErrMaskCount;   /* Count of non-normal RBBM error bits auto-masked in DIRQL */
+    ULONG           LastPreFsr;         /* CB0 FSR captured in GpuInterrupt(4) on fault */
+    ULONG           LastPreFarLo;       /* CB0 FAR low captured in GpuInterrupt(4) on fault */
+    ULONG           LastPreFarHi;       /* CB0 FAR high captured in GpuInterrupt(4) on fault */
+    ULONG           LastFenceStatus;    /* Last GMU_AHB_FENCE_STATUS (0x23B13) seen on FENCE_ERR */
+    ULONG           EnableSmartDvfs;    /* 1 = EWMA target-util DVFS + CPU/GPU shared thermal budget, 0 = legacy */
+    ULONG           SmartDvfsTargetPct; /* Target GPU busy % for proportional scaling (default 68, range 45..85) */
+    ULONG           CpuThermalTargetDeciC; /* CPU TSENS threshold to assist CPU thermal budget (default 900 = 90.0 C, 0 = off) */
+    ULONG           CpuAssistFloorKhz;  /* Soft GPU floor under CPU thermal assist (default 660000 kHz = 660 MHz / SVS_L0) */
+    ULONG           SmoothUtilPct;      /* EWMA smoothed GPU utilization (0..100%) */
+    ULONG           CpuAssistBand;      /* Current CPU-assist cooling band (0 = no cap) */
+    ULONGLONG       CpuAssistLast;      /* Timestamp (100ns) of last CPU-assist step */
+    volatile LONG   StandbyBwZero;      /* 1 = GMU DDR/CNOC BW voted to UNVOTE (bw_index=1) during display-off */
+    volatile LONG   DisplayGated;       /* 1 = display/MDSS is gated off (screen off standby) */
+    ULONG           PerfBwIndex[GPU_PERF_LEVELS]; /* Deduplicated GMU bw_table index (2..BwCount-1) per OPP */
+    ULONG           BwCount;            /* Total GMU bw_table entries (0=sleep UNVOTE, 1=standby UNVOTE, 2..=OPP) */
 #endif
 } GPU;
 VOID GpuInitialize(GPU *gpu,GPU_SYNCHRONIZE synchronize,PVOID host);
@@ -141,6 +180,7 @@ extern PDRIVER_OBJECT DadaGpuDriverObject;
 #define GPU_FIRMWARE_PATH(leaf) L"\\SystemRoot\\System32\\drivers\\qcom-gpu\\" leaf
 #endif
 NTSTATUS GpuFirmware(PCWSTR name,PUCHAR *data,PULONG size);
+VOID GpuFirmwareFreeCache(VOID);
 NTSTATUS GpuStart(GPU *gpu);
 VOID GpuStop(GPU *gpu);
 NTSTATUS GpuSubmit(GPU *gpu,GPU_BO *bo,ULONG offset,ULONG words);
@@ -176,7 +216,20 @@ NTSTATUS GpuWait(GPU *gpu,ULONGLONG fence,ULONGLONG timeout);
 VOID GpuSmc(ULONGLONG *registers);
 NTSTATUS GpuGmuStart(GPU *gpu);
 VOID GpuGmuStop(GPU *gpu);
+#ifdef QCDX_KM_8750
+NTSTATUS GpuGmuNotifyGpuStart(GPU *gpu);
+BOOLEAN GpuGxIsOn(GPU *gpu);
+NTSTATUS GpuOobSet(GPU *gpu,ULONG oobType);
+VOID GpuOobClear(GPU *gpu,ULONG oobType);
+NTSTATUS GpuFencedWrite(GPU *gpu,ULONG regWord,ULONG value,ULONG fenceMask);
+NTSTATUS GpuWaitActiveTransitionEx(GPU *gpu,ULONG maxUs);
+NTSTATUS GpuWaitActiveTransition(GPU *gpu);
+NTSTATUS GpuIfpcSetActive(GPU *gpu,BOOLEAN active);
+#endif
 NTSTATUS GpuSetFrequency(GPU *gpu,ULONG index);
+#ifdef QCDX_KM_8750
+NTSTATUS GpuSetStandbyBw(GPU *gpu,BOOLEAN standby);
+#endif
 VOID GpuGovern(GPU *gpu);
 LONG GpuTemperature(GPU *gpu);
 #ifdef QCDX_KM_8750

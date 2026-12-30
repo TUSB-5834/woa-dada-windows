@@ -527,6 +527,9 @@ QCT_STATIC_ASSERT(offsetof(qct_escape_header_t, status) == 0x14, "esc.status");
 #define QCT_ESCAPE_OPM_CONFIGURE_SIZE                   136u
 #define QCT_ESCAPE_OPM_GET_INFO_SIZE                    1224u
 #define QCT_ESCAPE_PRESENTINFO2_SIZE                    1252u
+#define QCT_ESCAPE_PRESENTINFO2_IN_SIZE                 0x4A0u
+#define QCT_ESCAPE_PRESENTINFO2_MAX_LAYERS              10u
+#define QCT_ESCAPE_DISPLIB_CHECKPRESENTDURATION_SIZE    0xA0u
 #define QCT_ESCAPE_GET_ENGINE_VA_RESERVATION_SIZE       528u
 #define QCT_ESCAPE_GET_SECUREMEM_IN_USE_SIZE            96u
 #define QCT_ESCAPE_READ_CALIBRATED_TIMESTAMPS_SIZE      224u
@@ -624,6 +627,148 @@ QCT_STATIC_ASSERT(offsetof(qct_escape_get_securemem_in_use_t, inStructSize) == 0
 QCT_STATIC_ASSERT(offsetof(qct_escape_get_securemem_in_use_t, outStructSize) == 0x4C, "sec.outStructSize");
 QCT_STATIC_ASSERT(offsetof(qct_escape_get_securemem_in_use_t, outStatus) == 0x50, "sec.outStatus");
 QCT_STATIC_ASSERT(offsetof(qct_escape_get_securemem_in_use_t, secureMemInUse) == 0x58, "sec.secureMemInUse");
+
+typedef struct qct_escape_present_info2 {
+    qct_escape_header_t header;     /* +0x000: escapeCode = 0x0000000C */
+    uint32_t inStructSize;          /* +0x040: must be 0x4A0 (1184) */
+    uint32_t vidPnSourceId;         /* +0x044 */
+    uint32_t numLayers;             /* +0x048: <= 10 */
+    uint8_t  layerPayload[1176];    /* +0x04C..+0x4E3 */
+} qct_escape_present_info2_t;
+
+QCT_STATIC_ASSERT(sizeof(qct_escape_present_info2_t) == QCT_ESCAPE_PRESENTINFO2_SIZE,
+                  "qct_escape_present_info2_t must be 1252 bytes");
+QCT_STATIC_ASSERT(offsetof(qct_escape_present_info2_t, inStructSize) == 0x40, "pi2.inStructSize");
+QCT_STATIC_ASSERT(offsetof(qct_escape_present_info2_t, vidPnSourceId) == 0x44, "pi2.vidPnSourceId");
+QCT_STATIC_ASSERT(offsetof(qct_escape_present_info2_t, numLayers) == 0x48, "pi2.numLayers");
+
+typedef struct qct_escape_display_check_present_duration {
+    qct_escape_header_t header;     /* +0x000: escapeCode = 0x20000002 */
+    uint8_t  dispSubHeader[72];     /* +0x040..+0x087 */
+    uint32_t inStructSize;          /* +0x088: must be 8 */
+    uint32_t vidPnSourceId;         /* +0x08C */
+    uint32_t desiredDuration100ns;  /* +0x090 */
+    uint32_t outStructSize;         /* +0x094: must be 8 */
+    uint32_t closestSmaller100ns;   /* +0x098 */
+    uint32_t closestLarger100ns;    /* +0x09C */
+} qct_escape_display_check_present_duration_t;
+
+QCT_STATIC_ASSERT(sizeof(qct_escape_display_check_present_duration_t) == QCT_ESCAPE_DISPLIB_CHECKPRESENTDURATION_SIZE,
+                  "qct_escape_display_check_present_duration_t must be 160 bytes");
+QCT_STATIC_ASSERT(offsetof(qct_escape_display_check_present_duration_t, inStructSize) == 0x88, "cpd.inStructSize");
+QCT_STATIC_ASSERT(offsetof(qct_escape_display_check_present_duration_t, vidPnSourceId) == 0x8C, "cpd.vidPnSourceId");
+QCT_STATIC_ASSERT(offsetof(qct_escape_display_check_present_duration_t, desiredDuration100ns) == 0x90, "cpd.desired");
+QCT_STATIC_ASSERT(offsetof(qct_escape_display_check_present_duration_t, outStructSize) == 0x94, "cpd.outStructSize");
+QCT_STATIC_ASSERT(offsetof(qct_escape_display_check_present_duration_t, closestSmaller100ns) == 0x98, "cpd.smaller");
+QCT_STATIC_ASSERT(offsetof(qct_escape_display_check_present_duration_t, closestLarger100ns) == 0x9C, "cpd.larger");
+
+/* Pure helper matching qcdxkm8480.sys 0x14073ab40..0x14073abe8:
+ * Given a list of supported refresh rates in Hz (any order, non-zero entries),
+ * compute closestSmaller (largest supported duration <= desired, 0 if none) and
+ * closestLarger (smallest supported duration >= desired, 0 if none), in 100ns units. */
+static __inline void QcdxComputePresentDurationPure(
+    const uint32_t *hzList,
+    uint32_t hzCount,
+    uint32_t desired100ns,
+    uint32_t *smallerOut,
+    uint32_t *largerOut
+) {
+    uint32_t smaller = 0u;
+    uint32_t larger = 0u;
+    if (hzList && hzCount > 0u) {
+        for (uint32_t i = 0u; i < hzCount; i++) {
+            uint32_t hz = hzList[i];
+            if (hz == 0u) continue;
+            uint32_t dur = 10000000u / hz;
+            if (dur == desired100ns) {
+                smaller = dur;
+                larger = dur;
+                break;
+            }
+            if (dur < desired100ns) {
+                if (smaller == 0u || dur > smaller) smaller = dur;
+            } else {
+                if (larger == 0u || dur < larger) larger = dur;
+            }
+        }
+    }
+    if (smallerOut) *smallerOut = smaller;
+    if (largerOut) *largerOut = larger;
+}
+
+/* Pure helper for WDDM DXGK_OPERATION_COPY_PAGE_TABLE_ENTRIES (CPU_VIRTUAL):
+ * - Validates slot bounds [0..512)
+ * - Detects whether any overwritten destination slot is currently valid
+ * - Detects whether destination [dstStart, dstStart+count) partially splits an active
+ *   ARMv8 64KB PTE_CONT (bit 52) 16-slot group
+ * - If commit!=0, copies safely via temporary buffer (handles srcTable==dstTable overlap),
+ *   clears bit 52 on all copied PTEs and on sibling slots of any broken PTE_CONT group. */
+static __inline int QcdxCopyPteRangePure(
+    const uint64_t *srcTable,
+    uint32_t srcStart,
+    uint64_t *dstTable,
+    uint32_t dstStart,
+    uint32_t count,
+    int commit,
+    int *replacedValidOut,
+    int *brokeContigOut
+) {
+    const uint64_t kContigBit = 0x0010000000000000ULL;
+    if (!srcTable || !dstTable || count == 0u ||
+        srcStart >= 512u || dstStart >= 512u ||
+        count > 512u - srcStart || count > 512u - dstStart) {
+        return 0;
+    }
+
+    int replaced = 0;
+    for (uint32_t i = 0u; i < count; i++) {
+        if ((dstTable[dstStart + i] & 3ULL) == 3ULL) {
+            replaced = 1;
+            break;
+        }
+    }
+
+    int brokeContig = 0;
+    uint32_t firstGroup = dstStart & ~15u;
+    uint32_t lastGroup = (dstStart + count - 1u) & ~15u;
+    for (uint32_t grp = firstGroup; grp <= lastGroup; grp += 16u) {
+        if (grp < dstStart || grp + 16u > dstStart + count) {
+            for (uint32_t g = grp; g < grp + 16u; g++) {
+                if (g < dstStart || g >= dstStart + count) {
+                    if (dstTable[g] & kContigBit) {
+                        brokeContig = 1;
+                        break;
+                    }
+                }
+            }
+            if (brokeContig) break;
+        }
+    }
+
+    if (replacedValidOut) *replacedValidOut = replaced;
+    if (brokeContigOut) *brokeContigOut = brokeContig;
+    if (!commit) return 1;
+
+    uint64_t tmp[512];
+    for (uint32_t i = 0u; i < count; i++) {
+        tmp[i] = srcTable[srcStart + i] & ~kContigBit;
+    }
+    if (brokeContig) {
+        for (uint32_t grp = firstGroup; grp <= lastGroup; grp += 16u) {
+            if (grp < dstStart || grp + 16u > dstStart + count) {
+                for (uint32_t g = grp; g < grp + 16u; g++) {
+                    if (g < dstStart || g >= dstStart + count) {
+                        dstTable[g] &= ~kContigBit;
+                    }
+                }
+            }
+        }
+    }
+    for (uint32_t i = 0u; i < count; i++) {
+        dstTable[dstStart + i] = tmp[i];
+    }
+    return 1;
+}
 
 typedef struct qct_escape_read_calibrated_timestamps {
     qct_escape_header_t header;     /* +0x00: subCommand = 8 */

@@ -91,6 +91,7 @@
 NTSTATUS DadaModemTransportStart(VOID);
 VOID DadaModemTransportStop(VOID);
 VOID DadaModemTransportWake(VOID);
+BOOLEAN DadaModemIsDisplayOn(VOID);
 BOOLEAN DadaModemTransportIsAlive(VOID);
 VOID DadaModemFillSnapshot(DADA_MODEM_SNAPSHOT *snap);
 VOID DadaModemDumpSmem(DADA_MODEM_SMEM_DUMP *dump);
@@ -155,6 +156,7 @@ NTSTATUS DadaIpaEnableData(DADA_MODEM_IPA_STATUS *status_out);
 VOID DadaIpaGetStatus(DADA_MODEM_IPA_STATUS *status_out);
 NTSTATUS DadaIpaTx(const UCHAR *data, ULONG len);
 NTSTATUS DadaIpaRx(ULONG timeout_ms, DADA_MODEM_IPA_RX_REP *rep);
+VOID DadaIpaWake(VOID);
 VOID DadaIpaStop(VOID);
 
 #endif

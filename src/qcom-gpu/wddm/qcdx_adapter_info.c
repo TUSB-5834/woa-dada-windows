@@ -216,10 +216,10 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
         c->SchedulingCaps.NativeGpuFence = a->NativeGpuFenceActive ? 1u : 0u;
         c->GpuEngineTopology.NbAsymetricProcessingNodes = QcdxActiveNodes(a);
         c->WDDMVersion = DXGKDDI_WDDMv3_2;
-        if (a->Hardware.EnableMultiRing && a->Hardware.PreemptLevel >= 2u) {
+        if (a->Hardware.EnableMultiRing && (a->Hardware.PreemptLevel == 1u || a->Hardware.PreemptLevel == 2u)) {
             c->PreemptionCaps.GraphicsPreemptionGranularity = D3DKMDT_GRAPHICS_PREEMPTION_PRIMITIVE_BOUNDARY;
             c->PreemptionCaps.ComputePreemptionGranularity = D3DKMDT_COMPUTE_PREEMPTION_DISPATCH_BOUNDARY;
-        } else if (a->Hardware.EnableMultiRing && a->Hardware.PreemptLevel >= 1u) {
+        } else if (a->Hardware.EnableMultiRing && a->Hardware.PreemptLevel == 3u) {
             c->PreemptionCaps.GraphicsPreemptionGranularity = D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
             c->PreemptionCaps.ComputePreemptionGranularity = D3DKMDT_COMPUTE_PREEMPTION_DISPATCH_BOUNDARY;
         } else {
@@ -258,14 +258,15 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
         RtlZeroMemory(c, sizeof(*c));
         c->ReadOnlyMemorySupported = 1;
         c->NoExecuteMemorySupported = 1;
+        c->ZeroInPteSupported = a->EnableZeroPte ? 1u : 0u;
         c->CacheCoherentMemorySupported = 1;
         /* Match official qcdxkm8750.sys (0x1400a141c -> 0x407): ARMv8 SMMUv2 supports atomic
            64-bit PTE updates without draining the address space and never caches invalid PTEs. */
         c->PageTableUpdateRequireAddressSpaceIdle = 0;
         c->InvalidTlbEntriesNotCached = 1;
         c->PageTableUpdateMode = DXGK_PAGETABLEUPDATE_CPU_VIRTUAL;
-        c->VirtualAddressBitCount = 39;
-        c->PageTableLevelCount = 3;
+        c->VirtualAddressBitCount = QcdxVaBits(a);
+        c->PageTableLevelCount = QcdxPtLevels(a);
         return STATUS_SUCCESS;
     }
 
@@ -275,7 +276,7 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
             return STATUS_INVALID_PARAMETER;
         }
         const DXGK_QUERYPAGETABLELEVELDESCIN *in = q->pInputData;
-        if (in->PhysicalAdapterIndex || in->LevelIndex > 2) return STATUS_INVALID_PARAMETER;
+        if (in->PhysicalAdapterIndex || in->LevelIndex >= QcdxPtLevels(a)) return STATUS_INVALID_PARAMETER;
         DXGK_PAGE_TABLE_LEVEL_DESC *c = q->pOutputData;
         RtlZeroMemory(c, sizeof(*c));
         c->PageTableIndexBitCount = 9;
@@ -300,7 +301,7 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
             c->MonitoredValueStride = 8u;
             c->MapToGpuSystemProcess = TRUE;
             c->MinimumAddress = QCDX_USER_VA_BASE;
-            c->MaximumAddress = QCDX_USER_VA_END - 1ULL;
+            c->MaximumAddress = QcdxUserVaEnd(a) - 1ULL;
         }
         return STATUS_SUCCESS;
     }
@@ -548,22 +549,31 @@ NTSTATUS APIENTRY QcdxQueryAdapterInfo(HANDLE adapter, const DXGKARG_QUERYADAPTE
         p->gpuVaRangeSize = QCDX_GMEM_VA_BASE;
 
         /*
-         * On Windows 11 ARM64, user CPU VA space is 47-bit while Adreno 830 SMMUv2 GPU VA
-         * space is 39-bit (512 GiB). If gpuVaMode <= 47 (e.g. 0), qcdx12arm64xum.dll
-         * (0x18002b3d0 / 0x180113184) enables 1:1 SVM and loops calling VirtualAlloc2()
-         * trying to map >39-bit CPU VAs via MapGpuVirtualAddressCb, leaking millions of VADs.
-         * Reporting QCT_GPUVA_MODE_NON_SVM_39BIT (49, >48) cleanly disables DX12 SVM and
-         * leaves [MinimumAddress, MaximumAddress] = [0, 0] so VidMm assigns valid 39-bit GPU VAs,
-         * while libgsluser.dll (0x1802b5cc4 / 0x1802b5e48) also skips unnecessary VirtualAlloc.
+         * When 48-bit 4-level SMMUv2 is active (VirtualAddressBitCount = 48) and
+         * EnableGpuSvm is enabled, report QCT_GPUVA_MODE_47BIT (47 = 48 - 1, matching
+         * official qcdxkm8480.sys 0x140736fb8) for 64-bit user processes so
+         * qcdx12arm64xum.dll (0x18002b3d0 / 0x180113184), qcdx11arm64xum.dll (0x180036ad0),
+         * and libgsluser.dll (0x180596cd8 / 0x18059c7c8) enable 1:1 47-bit SVM across
+         * [4 GiB .. 0x7FFEFFFFFFFF].
+         * Keep QCT_GPUVA_MODE_NON_SVM_39BIT (49, >48) for:
+         *   - 39-bit SMMUv2 fallback (Va48Active == 0, avoids VirtualAlloc2 VAD leak loop)
+         *   - EnableGpuSvm == 0 (safe fallback / hot-reloadable A/B switch)
+         *   - 32-bit WOW64 processes (IoIs32bitProcess(NULL) == TRUE), whose user VA space
+         *     lies entirely inside [0 .. 4 GiB), reserved by KMD for GMEM + kernel tables.
          */
-        p->gpuVaMode = QCT_GPUVA_MODE_NON_SVM_39BIT;
+        uint32_t gpuVaMode = QCT_GPUVA_MODE_NON_SVM_39BIT;
+        if (QcdxVa48Active(a) && a->EnableGpuSvm != 0u && !IoIs32bitProcess(NULL)) {
+            gpuVaMode = (a->EnableGpuSvm == 2u) ? QCT_GPUVA_MODE_48BIT : QCT_GPUVA_MODE_47BIT;
+        }
+        p->gpuVaMode = gpuVaMode;
         /*
-         * Adreno 830 SMMUv2 has 39-bit GPU virtual addressing (VirtualAddressBitCount = 39),
-         * whereas D3D12Core.dll enforces >= 40-bit GPU VA for Feature Level 12_2+.
-         * Keeping QCT_HW_FEATURE_BIT2 cleared instructs qcdx12arm64xum.dll (0x1800b7c6c)
-         * to advertise Feature Level 12_1 (3DPIPELINELEVEL_12_1), which is 100% valid on 39-bit SMMUv2.
+         * When 48-bit 4-level SMMUv2 is active (VirtualAddressBitCount = 48 >= 40), set
+         * QCT_HW_FEATURE_BIT2 (bit 2) so qcdx12arm64xum.dll (0x1800b7c6c) advertises full
+         * DirectX 12 Ultimate: Feature Level 12_2 (0xC200) + RaytracingTier 1.1 alongside
+         * MeshShaderTier 1, VRS Tier 2, SamplerFeedback Tier 1.0, and Shader Model 6.8.
+         * On 39-bit 3-level fallback, keep hwFeatureBits = 0 (Feature Level 12_1).
          */
-        p->hwFeatureBits = 0u;
+        p->hwFeatureBits = QcdxVa48Active(a) ? QCT_HW_FEATURE_BIT2 : 0u;
         p->smmuCaps = 1u;
         p->preemptionCaps = 1u;
 

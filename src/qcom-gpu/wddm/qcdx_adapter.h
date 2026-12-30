@@ -26,7 +26,8 @@
 #define QCDX_COMMAND_ADDRESS (QCDX_SEGMENT_ADDRESS + QCDX_SEGMENT_BYTES)
 #define QCDX_SHARED_ADDRESS  A830_SHARED_ADDRESS
 #define QCDX_USER_VA_BASE    0x100000000ULL
-#define QCDX_USER_VA_END     0x8000000000ULL /* 39-bit SMMUv2 VA */
+#define QCDX_USER_VA_END     0x8000000000ULL    /* 39-bit SMMUv2 VA */
+#define QCDX_USER_VA_END_48  0x1000000000000ULL /* 48-bit 4-level SMMUv2 VA (256 TiB) */
 #define QCDX_GMEM_VA_BASE    0x04000000ULL   /* Matches gpu.c REG_A8XX_UCHE_CCHE_GC_GMEM_RANGE_MIN */
 #define QCDX_UCHE_TRAP_BASE  0x1FFFFFFFFF000ULL /* Matches gpu.c REG_A8XX_UCHE_TRAP_BASE */
 
@@ -99,6 +100,7 @@ typedef struct {
 typedef struct {
     PEPROCESS Owner;
     ULONGLONG Root;
+    ULONGLONG UserLowL1Phys; /* 48-bit mode: physical addr of WDDM-owned L1 table attached at L0[0], or 0 */
     volatile ULONGLONG KernelMappedRoot;
     volatile LONG KernelMappedGen;
     KMUTEX Lock;
@@ -120,14 +122,16 @@ typedef struct {
     GPU_BO ZeroPage;
     GPU_BO ZeroL0Table;
     GPU_BO ZeroL1Table;
+    GPU_BO ZeroL2Table;
     ULONGLONG ZeroPagePhys;
     ULONGLONG ZeroL0Phys;
     ULONGLONG ZeroL1Phys;
+    ULONGLONG ZeroL2Phys;
     QCDX_SHARED_MEMORY Shared;
 } QCDX_MEMORY;
 
-#define QCDX_VIDEO_VA_BASE    0x0000008000100000ULL /* 256 GiB high synthetic VA window above 39-bit GPU VA */
-#define QCDX_VIDEO_VA_END     0x000000C000000000ULL
+#define QCDX_VIDEO_VA_BASE    0x0000FE0000100000ULL /* 256 GiB high synthetic VA window at 254 TiB (safe for 39-bit & 48-bit GPU VA) */
+#define QCDX_VIDEO_VA_END     0x0000FE4000000000ULL
 #define QCDX_MAX_MDL_BYTES    (15u * 1024u * 1024u) /* Keep IoAllocateMdl Mdl->Size <= 30768 < 32767 */
 
 #define QCDX_PAGING_SEG1      1u
@@ -475,6 +479,7 @@ struct QCDX_ADAPTER {
     BOOLEAN Visible;
     BOOLEAN PanelReady;
     BOOLEAN PanelOn;
+    BOOLEAN PanelSleeping;
     BOOLEAN AdapterOn;
     BOOLEAN MonitorOn;
     BOOLEAN Target0VidPnOff;
@@ -560,6 +565,34 @@ struct QCDX_ADAPTER {
     volatile LONG PanelSyncPending;
     PUCHAR PanelGcc;
     PUCHAR PanelClocks;
+    PUCHAR DispCcPll0;
+    PUCHAR DispCcMisc;
+    PUCHAR PanelDsi0;
+    PUCHAR PanelDsi0Phy;
+    volatile LONG MdssClocksGated;
+    ULONG MdssGatedMask;
+    ULONG MdssGatedGccMask;
+    ULONG MdssSavedMdpCfgRcgr;
+    ULONG MdssSavedDsiClkCtrl;
+    ULONG MdssSavedDsiPhyClkCfg1;
+    ULONG MdssSavedDsiPhyCtrl3;
+    ULONG MdssSavedDsiPllSysMux;
+    BOOLEAN MdssPll0Parked;
+    BOOLEAN MdssDsiClkGated;
+    BOOLEAN MdssDsiPllParked;
+    BOOLEAN MdssGdscCollapsed;
+    BOOLEAN MdssMmcxUnvoted;
+    ULONG MdssSavedMmcxIdx;
+    BOOLEAN MdssMiscCmdEnabled;
+    PVOID MdssDsiSnap;
+    ULONG MdssGateCount;
+    ULONG MdssUngateCount;
+    ULONG MdssLastGateLevel;
+    ULONG CachedEnableGmuSlumber;
+    volatile LONG GmuSlumbered;
+    volatile LONG GmuSlumberEnters;
+    volatile LONG GmuSlumberExits;
+    ULONGLONG DisplayGatedSince;
     KMUTEX DisplayPowerLock;
     volatile LONG FlipPending;
     volatile LONG VsyncEnabled;
@@ -695,6 +728,12 @@ struct QCDX_ADAPTER {
     ULONGLONG LastThermalCfgPoll;
     ULONG EnableGpuLlccPte;
     ULONG EnableContig64kPte;
+    ULONG EnableZeroPte;
+    ULONG SkipPtCacheFlush;   /* Hot-reloadable: 1 = skip dc cvac when CoherentHtwActive != 0 (uses dsb ishst) */
+    ULONG PtCacheLineBytes;   /* Detected ARM64 CTR_EL0 DminLine cache line size in bytes (64 on SM8750 Oryon) */
+    ULONG EnableFastDpuFlip;  /* Hot-reloadable: 1 = on-demand CTL_START command-mode kickoff (full 120 FPS) */
+    ULONG CursorRotMode;      /* Hot-reloadable: 0=rot pos+bmp, 1=rot pos only, 2=rot neither, 3=rot bmp only */
+    ULONG EnableGpuSvm;       /* Hot-reloadable: 0=non-SVM (gpuVaMode=49), 1=47-bit 1:1 SVM (47), 2=48-bit (48) */
     KMUTEX PerfCtrLock;
     struct {
         ULONG Group;
@@ -709,6 +748,14 @@ struct QCDX_ADAPTER {
     volatile LONG SchedCpuBarrierStallCnt;
     volatile LONG SchedFenceRegressCnt;
     volatile LONG SchedResetCnt;
+    volatile LONG SchedCopyPtCnt;
+    volatile LONG SchedCopyPtEntries;
+    volatile LONG SchedZeroPteCnt;
+    volatile LONG SchedValAllocPropCnt;
+    volatile LONG EscapePresentDurCnt;
+    volatile LONG EscapePresentInfo2Cnt;
+    volatile LONG SchedPtFlushSkipCnt;
+    volatile LONG SchedPtFlushLinesCnt;
     ULONG LastResetKindNode;
     ULONG LastResetRingMask;
     ULONG LastResetQueues;
@@ -783,15 +830,40 @@ static __forceinline VOID QcdxWakeVsync(QCDX_ADAPTER *a) {
     else KeInsertQueueDpc(&a->VsyncWakeDpc, NULL, NULL);
 }
 
-static __forceinline BOOLEAN QcdxValidUserGpuVaRange(ULONGLONG address, ULONGLONG bytes) {
-    if (!bytes || address < 0x10000ULL || address >= QCDX_USER_VA_END) return FALSE;
-    if (bytes > (QCDX_USER_VA_END - address)) return FALSE;
+static __forceinline BOOLEAN QcdxVa48Active(const QCDX_ADAPTER *a) {
+    return (a && a->Hardware.Va48Active != 0u) ? TRUE : FALSE;
+}
+
+static __forceinline ULONG QcdxVaBits(const QCDX_ADAPTER *a) {
+    return QcdxVa48Active(a) ? 48u : 39u;
+}
+
+static __forceinline ULONG QcdxPtLevels(const QCDX_ADAPTER *a) {
+    return QcdxVa48Active(a) ? 4u : 3u;
+}
+
+static __forceinline ULONG QcdxRootPtLevel(const QCDX_ADAPTER *a) {
+    return QcdxVa48Active(a) ? 3u : 2u;
+}
+
+static __forceinline ULONGLONG QcdxUserVaEnd(const QCDX_ADAPTER *a) {
+    return QcdxVa48Active(a) ? QCDX_USER_VA_END_48 : QCDX_USER_VA_END;
+}
+
+static __forceinline BOOLEAN QcdxValidUserGpuVaRangeEx(const QCDX_ADAPTER *a, ULONGLONG address, ULONGLONG bytes) {
+    ULONGLONG vaEnd = QcdxUserVaEnd(a);
+    if (!bytes || address < 0x10000ULL || address >= vaEnd) return FALSE;
+    if (bytes > (vaEnd - address)) return FALSE;
     ULONGLONG end = address + bytes;
     const ULONGLONG gmemEnd = QCDX_GMEM_VA_BASE + (ULONGLONG)QCT_GMEM_SIZE_ADRENO_830;
     if (address < gmemEnd && end > QCDX_GMEM_VA_BASE) return FALSE;
     const ULONGLONG rsvEnd = QCDX_MINIPORT_RESERVED_ADDR_BASE + QCDX_MINIPORT_RESERVED_ADDR_SIZE;
     if (address < rsvEnd && end > QCDX_MINIPORT_RESERVED_ADDR_BASE) return FALSE;
     return TRUE;
+}
+
+static __forceinline BOOLEAN QcdxValidUserGpuVaRange(ULONGLONG address, ULONGLONG bytes) {
+    return QcdxValidUserGpuVaRangeEx(NULL, address, bytes);
 }
 
 static __forceinline uint32_t QcdxCrc32Dwords(const void *data, size_t dwordCount, uint32_t seed) {
@@ -857,9 +929,12 @@ VOID QcdxReleaseMappings(QCDX_DMA *dma);
 NTSTATUS APIENTRY QcdxCreateAllocation(HANDLE adapter, DXGKARG_CREATEALLOCATION *args);
 NTSTATUS APIENTRY QcdxDestroyAllocation(HANDLE adapter, const DXGKARG_DESTROYALLOCATION *args);
 NTSTATUS APIENTRY QcdxBuildPagingBuffer(HANDLE adapter, DXGKARG_BUILDPAGINGBUFFER *args);
+NTSTATUS APIENTRY QcdxValidateUpdateAllocationProperty(HANDLE adapter,
+                                                       const DXGKARG_VALIDATEUPDATEALLOCPROPERTY *args);
 
 /* qcdx_miniport.c */
 BOOLEAN QcdxReadServiceDwordParam(PCWSTR valueName, PULONG outValue);
+VOID QcdxWriteServiceDwordParam(PCWSTR valueName, ULONG value);
 
 /* qcdx_escape.c */
 BOOLEAN QcdxIsEscapeSupported(const QCDX_ADAPTER *adapter, uint32_t escapeCode);
@@ -923,6 +998,9 @@ BOOLEAN QcdxDpuIsCursorVisible(const QCDX_ADAPTER *adapter);
 VOID QcdxDpuEnableVsync(QCDX_ADAPTER *adapter, BOOLEAN enabled);
 VOID QcdxDpuWork(QCDX_ADAPTER *adapter);
 VOID QcdxDpuPreparePanelOff(QCDX_ADAPTER *adapter);
+VOID QcdxDpuSuspendForClockGate(QCDX_ADAPTER *adapter);
+BOOLEAN QcdxDpuSaveSnapshot(QCDX_ADAPTER *adapter);
+VOID QcdxDpuRestoreSnapshot(QCDX_ADAPTER *adapter);
 VOID QcdxDpuNotifyPanelOn(QCDX_ADAPTER *adapter);
 VOID QcdxDpuSetPhysicalRate(QCDX_ADAPTER *adapter, ULONG hz);
 VOID QcdxDpuApplyColor(QCDX_ADAPTER *adapter, const DADA_COLOR_CONFIG *cfg);
@@ -939,6 +1017,7 @@ VOID QcdxDpuDpQueryStatus(QCDX_ADAPTER *adapter, QCDX_DPU_DP_STATUS *out);
 
 /* dada-display/command.c & te.c */
 NTSTATUS DadaPanelPower(BOOLEAN on);
+NTSTATUS DadaPanelPowerEx(BOOLEAN on, BOOLEAN sleepMode);
 NTSTATUS DadaPanelRead(UCHAR command, PULONG response, PULONG irq);
 NTSTATUS DadaPanelBrightness(ULONG dbv, PULONG response, PULONG irq, PULONG previous);
 NTSTATUS DadaPanelBrightnessEx(ULONG dbv, BOOLEAN allowHbm, PULONG response, PULONG irq, PULONG previous);
@@ -995,6 +1074,8 @@ NTSTATUS APIENTRY QcdxSubmitCommandToHwQueue(HANDLE adapter, const DXGKARG_SUBMI
 NTSTATUS APIENTRY QcdxSignalMonitoredFence(HANDLE context, DXGKARG_SIGNALMONITOREDFENCE *args);
 NTSTATUS APIENTRY QcdxSetupPriorityBands(HANDLE adapter, const DXGKARG_SETUPPRIORITYBANDS *args);
 NTSTATUS APIENTRY QcdxSetContextSchedulingProperties(HANDLE adapter, const DXGKARG_SETCONTEXTSCHEDULINGPROPERTIES *args);
+NTSTATUS APIENTRY QcdxNotifyContextPriorityChange(HANDLE adapter,
+                                                  const DXGKARG_NOTIFYCONTEXTPRIORITYCHANGE *args);
 NTSTATUS APIENTRY QcdxSuspendContext(HANDLE adapter, const DXGKARG_SUSPENDCONTEXT *args);
 NTSTATUS APIENTRY QcdxResumeContext(HANDLE adapter, const DXGKARG_RESUMECONTEXT *args);
 NTSTATUS APIENTRY QcdxSetSchedulingLogBuffer(HANDLE adapter, const DXGKARG_SETSCHEDULINGLOGBUFFER *args);
@@ -1013,3 +1094,7 @@ NTSTATUS APIENTRY QcdxUpdateNativeFenceLogs(const DXGKARG_UPDATENATIVEFENCELOGS 
 NTSTATUS QcdxNotifyNativeFenceResidency(QCDX_ADAPTER *adapter,
                                         const DXGK_BUILDPAGINGBUFFER_NOTIFY_FENCE_RESIDENCY *info);
 VOID QcdxNativeFenceDpcNotify(QCDX_ADAPTER *adapter);
+
+/* qcdx_iris_vpu.c: MDSS GDSC <-> mmcx.lvl RPMh rail coordination */
+BOOLEAN QcdxIrisTryUnvoteMmcxForMdss(QCDX_ADAPTER *adapter, PULONG savedIdxOut);
+VOID QcdxIrisRestoreMmcxForMdss(QCDX_ADAPTER *adapter, ULONG savedIdx);

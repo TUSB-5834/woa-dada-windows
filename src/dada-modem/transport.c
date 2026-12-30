@@ -66,6 +66,9 @@ static struct {
     KEVENT ClientQrtrRxEvent;
     KEVENT AtRxEvent;
     PKTHREAD Thread;
+    PVOID DisplayPowerHandle;
+    volatile LONG DisplayOn;
+    volatile LONG64 LastActivityTime;
 
     PUCHAR Smem;
     PUCHAR Mutex;
@@ -858,20 +861,44 @@ static BOOLEAN EnsureSmemAndGlinkReady(VOID) {
     return TRUE;
 }
 
-static VOID PollGlinkOnce(VOID) {
-    if (!EnsureSmemAndGlinkReady()) return;
+static const GUID kModemDisplayStateGuid = {
+    0x6fe69556, 0x704a, 0x47a0, { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 }
+};
+
+static NTSTATUS NTAPI ModemDisplayPowerCallback(LPCGUID guid, PVOID value, ULONG len, PVOID ctx) {
+    UNREFERENCED_PARAMETER(ctx);
+    if (guid && value && len >= sizeof(ULONG) &&
+        RtlCompareMemory(guid, &kModemDisplayStateGuid, sizeof(GUID)) == sizeof(GUID)) {
+        LONG on = (*(const ULONG *)value != 0u) ? 1 : 0;
+        if (InterlockedExchange(&gModem.DisplayOn, on) != on && on) {
+            DadaModemTransportWake();
+            DadaIpaWake();
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+BOOLEAN DadaModemIsDisplayOn(VOID) {
+    if (!gModem.Initialized) return TRUE;
+    return InterlockedCompareExchange(&gModem.DisplayOn, 0, 0) != 0;
+}
+
+static BOOLEAN PollGlinkOnce(VOID) {
+    if (!EnsureSmemAndGlinkReady()) return FALSE;
+    BOOLEAN activity = FALSE;
     if (!gModem.Stopping && gModem.VersionReady) {
         ChanPollOpen(&gModem.Ipcrtr);
         if (!gModem.QrtrHelloSent && gModem.Ipcrtr.Acked && gModem.Ipcrtr.Rcid && gModem.Ipcrtr.RemoteCount > 0) {
             SendQrtrHello(0xFFFFFFFFu);
+            activity = TRUE;
         }
     }
     for (ULONG msgs = 0; msgs < 128u; msgs++) {
         ULONG head = Rd32(gModem.Desc, 12u);
         ULONG tail = Rd32(gModem.Desc, 8u);
-        if (head >= gModem.RxLength || tail >= gModem.RxLength) return;
+        if (head >= gModem.RxLength || tail >= gModem.RxLength) return activity;
         ULONG avail = (head < tail) ? (gModem.RxLength - tail + head) : (head - tail);
-        if (avail < 8u) return;
+        if (avail < 8u) return activity;
 
         UCHAR msg[8];
         FifoRead(tail, msg, 8u);
@@ -884,15 +911,16 @@ static VOID PollGlinkOnce(VOID) {
         if (cmd == GLINK_CMD_OPEN) {
             size = 8u + (((p2 & 0xFFFFu) + 7u) & ~7u);
         } else if (cmd == GLINK_CMD_INTENT) {
-            if (p2 > (gModem.RxLength - 8u) / 8u) return;
+            if (p2 > (gModem.RxLength - 8u) / 8u) return activity;
             size = 8u + p2 * 8u;
         } else if (cmd == GLINK_CMD_TX_DATA || cmd == GLINK_CMD_TX_DATA_CONT) {
-            if (avail < 16u) return;
+            if (avail < 16u) return activity;
             FifoRead(tail + 8u, (UCHAR *)frame, sizeof(frame));
-            if (frame[0] > gModem.RxLength - 16u) return;
+            if (frame[0] > gModem.RxLength - 16u) return activity;
             size = (16u + frame[0] + 7u) & ~7u;
         }
-        if (avail < size) return;
+        if (avail < size) return activity;
+        activity = TRUE;
 
         ULONG handled_cid = 0;
         if (cmd == GLINK_CMD_VERSION) {
@@ -924,16 +952,34 @@ static VOID PollGlinkOnce(VOID) {
             GlinkCmd(GLINK_CMD_RX_DONE_REUSE, (USHORT)handled_cid, p2);
         }
     }
+    return activity;
 }
 
 static VOID TransportThread(PVOID ctx) {
     UNREFERENCED_PARAMETER(ctx);
     while (!InterlockedCompareExchange(&gModem.Stopping, 0, 0)) {
-        PollGlinkOnce();
+        if (PollGlinkOnce()) {
+            InterlockedExchange64(&gModem.LastActivityTime, (LONG64)KeQueryInterruptTime());
+        }
         LARGE_INTEGER timeout;
-        /* Poll quickly (2 ms) when active, slower (50 ms) while waiting for MPSS boot. */
-        timeout.QuadPart = gModem.VersionReady ? -20000LL : -500000LL;
-        KeWaitForSingleObject(&gModem.WakeEvent, Executive, KernelMode, FALSE, &timeout);
+        if (!gModem.VersionReady) {
+            /* Wait for MPSS boot / GLINK handshake without busy-polling. */
+            timeout.QuadPart = -500000LL; /* 50 ms */
+        } else {
+            ULONGLONG now = KeQueryInterruptTime();
+            ULONGLONG last = (ULONGLONG)InterlockedCompareExchange64(&gModem.LastActivityTime, 0, 0);
+            if (last != 0ULL && now >= last && (now - last) < 10000000ULL) {
+                /* Active control/QMI/RMTFS window (< 1 s since last GLINK TX/RX): 2 ms */
+                timeout.QuadPart = -20000LL;
+            } else {
+                /* Quiet control channel: 50 ms screen-on, 250 ms screen-off */
+                timeout.QuadPart = DadaModemIsDisplayOn() ? -500000LL : -2500000LL;
+            }
+        }
+        NTSTATUS wst = KeWaitForSingleObject(&gModem.WakeEvent, Executive, KernelMode, FALSE, &timeout);
+        if (wst == STATUS_SUCCESS) {
+            InterlockedExchange64(&gModem.LastActivityTime, (LONG64)KeQueryInterruptTime());
+        }
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -979,6 +1025,11 @@ NTSTATUS DadaModemTransportStart(VOID) {
     }
 
     gModem.LinkStatus = STATUS_DEVICE_NOT_READY;
+    InterlockedExchange(&gModem.DisplayOn, 1);
+    InterlockedExchange64(&gModem.LastActivityTime, (LONG64)KeQueryInterruptTime());
+    (VOID)PoRegisterPowerSettingCallback(NULL, &kModemDisplayStateGuid,
+                                         ModemDisplayPowerCallback, NULL,
+                                         &gModem.DisplayPowerHandle);
     HANDLE th = NULL;
     NTSTATUS st = PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL, NULL, NULL, TransportThread, NULL);
     if (!NT_SUCCESS(st)) {
@@ -993,10 +1044,15 @@ NTSTATUS DadaModemTransportStart(VOID) {
 }
 
 VOID DadaModemTransportStop(VOID) {
-    if (!gModem.Initialized && !gModem.Thread && !gModem.Smem && !gModem.Mutex && !gModem.Ipcc &&
+    if (!gModem.Initialized && !gModem.Thread && !gModem.DisplayPowerHandle &&
+        !gModem.Smem && !gModem.Mutex && !gModem.Ipcc &&
         !gModem.QrtrRxRing && !gModem.ClientQrtrRxRing && !gModem.AtRxRing &&
         !gModem.Ipcrtr.ReasmBuf && !gModem.Ds.ReasmBuf) {
         return;
+    }
+    if (gModem.DisplayPowerHandle) {
+        (VOID)PoUnregisterPowerSettingCallback(gModem.DisplayPowerHandle);
+        gModem.DisplayPowerHandle = NULL;
     }
     InterlockedExchange(&gModem.Stopping, 1);
     if (gModem.Initialized) {
@@ -1022,7 +1078,10 @@ VOID DadaModemTransportStop(VOID) {
 }
 
 VOID DadaModemTransportWake(VOID) {
-    if (gModem.Initialized) KeSetEvent(&gModem.WakeEvent, IO_NO_INCREMENT, FALSE);
+    if (gModem.Initialized) {
+        InterlockedExchange64(&gModem.LastActivityTime, (LONG64)KeQueryInterruptTime());
+        KeSetEvent(&gModem.WakeEvent, IO_NO_INCREMENT, FALSE);
+    }
 }
 
 BOOLEAN DadaModemTransportIsAlive(VOID) {

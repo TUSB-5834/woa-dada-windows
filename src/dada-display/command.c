@@ -162,6 +162,52 @@ static NTSTATUS TransferRetry(PUCHAR base, ULONG type, const UCHAR *data, ULONG 
     return status;
 }
 
+/*
+ * Extended panel power transition with optional MIPI DCS 0x10 (Sleep In) / 0x11 (Sleep Out).
+ * Matches stock Xiaomi 15 O3 DT (qcom,mdss_dsi_o3_42_0d_0a_dsc_cmd):
+ *   off-command-state = "dsi_hs_mode": 0x28 -> 20 ms -> 0x10 -> 120 ms (0x78)
+ *   on-command-state  = "dsi_lp_mode": 0x11 -> 120 ms (0x78) -> 0x29 -> 20 ms
+ */
+NTSTATUS DadaPanelPowerEx(BOOLEAN on, BOOLEAN sleepMode) {
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+    if (!sleepMode) return DadaPanelPower(on);
+    PHYSICAL_ADDRESS p; p.QuadPart = 0xae94000;
+    PUCHAR base = MmMapIoSpaceEx(p, 0x1000, PAGE_READWRITE | PAGE_NOCACHE);
+    if (!base) return STATUS_INSUFFICIENT_RESOURCES;
+    ULONG irq = 0;
+    NTSTATUS status;
+    LARGE_INTEGER delay;
+    if (!on) {
+        UCHAR dispOff = 0x28u;
+        UCHAR sleepIn = 0x10u;
+        status = TransferRetry(base, 5, &dispOff, 1, FALSE, &irq);
+        if (NT_SUCCESS(status)) {
+            delay.QuadPart = -200000LL; /* 20 ms */
+            KeDelayExecutionThread(KernelMode, FALSE, &delay);
+            status = TransferRetry(base, 5, &sleepIn, 1, FALSE, &irq);
+            if (NT_SUCCESS(status)) {
+                delay.QuadPart = -1200000LL; /* 120 ms (DT 0x78) */
+                KeDelayExecutionThread(KernelMode, FALSE, &delay);
+            }
+        }
+    } else {
+        UCHAR sleepOut = 0x11u;
+        UCHAR dispOn = 0x29u;
+        status = TransferRetry(base, 5, &sleepOut, 1, TRUE, &irq);
+        if (NT_SUCCESS(status)) {
+            delay.QuadPart = -1200000LL; /* 120 ms (DT 0x78) */
+            KeDelayExecutionThread(KernelMode, FALSE, &delay);
+            status = TransferRetry(base, 5, &dispOn, 1, TRUE, &irq);
+            if (NT_SUCCESS(status)) {
+                delay.QuadPart = -200000LL; /* 20 ms */
+                KeDelayExecutionThread(KernelMode, FALSE, &delay);
+            }
+        }
+    }
+    MmUnmapIoSpace(base, 0x1000);
+    return status;
+}
+
 NTSTATUS DadaPanelSetDcDimming(BOOLEAN enable, PULONG irq) {
     if (KeGetCurrentIrql() != PASSIVE_LEVEL || !irq) return STATUS_INVALID_PARAMETER;
     PHYSICAL_ADDRESS p;

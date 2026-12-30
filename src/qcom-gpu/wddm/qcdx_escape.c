@@ -1,5 +1,7 @@
 #include "qcdx_adapter.h"
 #include "qcdx_iris_vpu.h"
+#include "../regs.h"
+#include "../../platform/lock.h"
 
 BOOLEAN QcdxIsEscapeSupported(const QCDX_ADAPTER *a, uint32_t escapeCode) {
     switch (escapeCode) {
@@ -25,6 +27,9 @@ BOOLEAN QcdxIsEscapeSupported(const QCDX_ADAPTER *a, uint32_t escapeCode) {
     case QCT_ESCAPE_GET_GPU_POWER_INFO:
     case QCT_ESCAPE_GET_GPU_STATIC_INFO_V2:
         return TRUE;
+    case QCT_ESCAPE_PRESENTINFO2:
+    case QCT_ESCAPE_DISPLIB_2:
+        return (a && a->DisplayActive) ? TRUE : FALSE;
     case QCT_ESCAPE_PERFCOUNTER_MULTISELECT:
     case QCT_ESCAPE_PERFCOUNTER_MULTIDESELECT:
     case QCT_ESCAPE_POWERSTATE_GET_NUM_STATES:
@@ -126,7 +131,16 @@ static NTSTATUS QcdxHandleMiniportEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size,
                         (a->EnableGpuLlccPte ? 0x10u : 0u) |
                         (a->EnableContig64kPte ? 0x20u : 0u);
         t->llccHwInfo = (uint32_t)a->Hardware.LlccHwInfo;
-        t->clxStatus = (uint32_t)a->Hardware.ClxStatus;
+        BOOLEAN gmuAwake = (a->Hardware.Online &&
+                            InterlockedCompareExchange(&a->GmuSlumbered, 0, 0) == 0);
+        t->clxStatus = (uint32_t)a->Hardware.ClxStatus |
+                       (a->Hardware.IfpcArmed ? 0x08u : 0u) |
+                       (a->Hardware.IfpcActive ? 0x10u : 0u) |
+                       ((gmuAwake && GpuGxIsOn(&a->Hardware)) ? 0x20u : 0u) |
+                       (InterlockedCompareExchange(&a->GmuSlumbered, 0, 0) ? 0x40u : 0u) |
+                       (InterlockedCompareExchange(&a->Hardware.StandbyBwZero, 0, 0) ? 0x80u : 0u) |
+                       (((uint32_t)a->GmuSlumberEnters & 0xFFu) << 8) |
+                       (((uint32_t)a->GmuSlumberExits & 0xFFu) << 16);
         t->perfIndex = (uint32_t)a->Hardware.PerfIndex;
         t->perfCount = (uint32_t)a->Hardware.PerfCount;
         hdr->status = 0u;
@@ -152,6 +166,70 @@ static NTSTATUS QcdxHandleMiniportEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size,
             ext[3] = (uint32_t)a->LastResetQueues;
             ext[4] = (uint32_t)InterlockedCompareExchange(&a->SchedFenceRegressCnt, 0, 0);
             ext[5] = (uint32_t)a->LastResetFlags;
+            if (size >= sizeof(qct_escape_dada_sched_stats_t) + 48u) {
+                ext[6]  = (uint32_t)InterlockedCompareExchange(&a->SchedCopyPtCnt, 0, 0);
+                ext[7]  = (uint32_t)InterlockedCompareExchange(&a->SchedCopyPtEntries, 0, 0);
+                ext[8]  = (uint32_t)InterlockedCompareExchange(&a->SchedZeroPteCnt, 0, 0);
+                ext[9]  = (uint32_t)InterlockedCompareExchange(&a->SchedValAllocPropCnt, 0, 0);
+                ext[10] = (uint32_t)InterlockedCompareExchange(&a->EscapePresentDurCnt, 0, 0);
+                ext[11] = (uint32_t)InterlockedCompareExchange(&a->EscapePresentInfo2Cnt, 0, 0);
+                if (size >= sizeof(qct_escape_dada_sched_stats_t) + 80u) {
+                    ext[12] = (uint32_t)a->Hardware.SmmuIdr0;
+                    ext[13] = (uint32_t)a->Hardware.SmmuIdr1;
+                    ext[14] = (uint32_t)a->Hardware.SmmuIdr2;
+                    ext[15] = (uint32_t)a->Hardware.SmmuTcr;
+                    ext[16] = (uint32_t)a->Hardware.SmmuActlrOrig;
+                    ext[17] = (uint32_t)((a->Hardware.CoherentHtwActive & 0xFFu) |
+                                         ((a->SkipPtCacheFlush & 0xFFu) << 8) |
+                                         ((a->PtCacheLineBytes & 0xFFFFu) << 16));
+                    ext[18] = (uint32_t)InterlockedCompareExchange(&a->SchedPtFlushSkipCnt, 0, 0);
+                    ext[19] = (uint32_t)InterlockedCompareExchange(&a->SchedPtFlushLinesCnt, 0, 0);
+                    if (size >= sizeof(qct_escape_dada_sched_stats_t) + 96u) {
+                        BOOLEAN cxUp = (a->Hardware.Powered && a->Hardware.Registers && a->Hardware.Stage >= 4);
+                        ext[20] = cxUp ? (uint32_t)Gr(&a->Hardware, REG_A6XX_GMU_POWER_COUNTER_XOCLK_4_L)
+                                       : (uint32_t)InterlockedCompareExchange(&a->Hardware.IfpcCount, 0, 0);
+                        ext[21] = cxUp ? (uint32_t)Gr(&a->Hardware, REG_A8XX_GMU_GX_PWR_STATUS)
+                                       : 0xFFFFFFFFu;
+                        ext[22] = (uint32_t)InterlockedCompareExchange(&a->Hardware.IfpcFencedRetries, 0, 0);
+                        ext[23] = (uint32_t)InterlockedCompareExchange(&a->Hardware.IfpcFencedTimeouts, 0, 0);
+                        if (size >= sizeof(qct_escape_dada_sched_stats_t) + 112u) {
+                            ext[24] = (uint32_t)InterlockedCompareExchange(&a->Hardware.IfpcFenceErrCount, 0, 0);
+                            ext[25] = (uint32_t)InterlockedCompareExchange(&a->Hardware.IfpcAhbBusErrCount, 0, 0);
+                            ext[26] = cxUp ? (uint32_t)Gr(&a->Hardware, REG_A8XX_GMU_PWR_COL_STATE) : 0xFFFFFFFFu;
+                            ext[27] = cxUp ? (uint32_t)Gr(&a->Hardware, REG_A6XX_GMU_AO_AHB_FENCE_CTRL) : 0xFFFFFFFFu;
+                            if (size >= sizeof(qct_escape_dada_sched_stats_t) + 116u) {
+                                ext[28] = (uint32_t)((a->Hardware.EnableSmartDvfs & 0xFFu) |
+                                                     ((a->Hardware.CpuAssistBand & 0xFFu) << 8) |
+                                                     ((a->Hardware.SmoothUtilPct & 0xFFu) << 16) |
+                                                     ((a->Hardware.SmartDvfsTargetPct & 0xFFu) << 24));
+                                if (size >= sizeof(qct_escape_dada_sched_stats_t) + 148u) {
+                                    ext[29] = cxUp ? (uint32_t)Gr(&a->Hardware, REG_A8XX_GMU_PWR_COL_KEEPALIVE) : 0xFFFFFFFFu;
+                                    ext[30] = cxUp ? (uint32_t)Gr(&a->Hardware, REG_A8XX_GMU_PWR_COL_PREEMPT_KEEPALIVE) : 0xFFFFFFFFu;
+                                    ext[31] = cxUp ? (uint32_t)Gr(&a->Hardware, REG_A6XX_GMU_HOST2GMU_INTR_RAW_STATUS) : 0xFFFFFFFFu;
+                                    ext[32] = cxUp ? (uint32_t)Gr(&a->Hardware, REG_A6XX_GMU_GMU2HOST_INTR_INFO) : 0xFFFFFFFFu;
+                                    ext[33] = a->Hardware.PwrupReglist.Cpu
+                                              ? ((const uint32_t *)a->Hardware.PwrupReglist.Cpu)[3]
+                                              : 0u;
+                                    ext[34] = (uint32_t)((a->Hardware.IfpcGpuOobRef & 0xFFu) |
+                                                         ((a->Hardware.IfpcBootOobHeld & 0xFFu) << 8) |
+                                                         ((a->Hardware.EnableIfpc & 0xFFu) << 16) |
+                                                         ((a->Hardware.IfpcActive & 0xFFu) << 24));
+                                    ext[35] = cxUp ? (uint32_t)Gr(&a->Hardware, REG_A6XX_GMU_AO_RBBM_INT_UNMASKED_STATUS) : 0xFFFFFFFFu;
+                                    BOOLEAN gxSafe = cxUp && a->Hardware.Stage >= 6 &&
+                                                     !a->Hardware.IfpcActive &&
+                                                     GpuGxIsOn(&a->Hardware) &&
+                                                     ((Gr(&a->Hardware, REG_A6XX_GMU_AO_AHB_FENCE_CTRL) & 3u) == 0u);
+                                    ext[36] = gxSafe ? (uint32_t)Gr(&a->Hardware, 0x0012u) : 0xDEAD0000u;
+                                    if (size >= sizeof(qct_escape_dada_sched_stats_t) + 156u) {
+                                        ext[37] = (uint32_t)a->Hardware.LastFenceStatus;
+                                        ext[38] = cxUp ? (uint32_t)Gr(&a->Hardware, REG_A6XX_GMU_AHB_FENCE_RANGE_0) : 0xFFFFFFFFu;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         hdr->status = 0u;
         return STATUS_SUCCESS;
@@ -165,8 +243,11 @@ static NTSTATUS QcdxHandleMiniportEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size,
         p->preemptLevel = a->Hardware.PreemptLevel;
         p->curRing = a->Hardware.CurRing;
         p->preemptState = (uint32_t)InterlockedCompareExchange(&a->Hardware.PreemptState, 0, 0);
-        if (a->Hardware.EnableMultiRing && a->Hardware.PreemptLevel >= 1u) {
+        if (a->Hardware.EnableMultiRing && (a->Hardware.PreemptLevel == 1u || a->Hardware.PreemptLevel == 2u)) {
             p->gfxPreemptGranularity = (uint32_t)D3DKMDT_GRAPHICS_PREEMPTION_PRIMITIVE_BOUNDARY;
+            p->computePreemptGranularity = (uint32_t)D3DKMDT_COMPUTE_PREEMPTION_DISPATCH_BOUNDARY;
+        } else if (a->Hardware.EnableMultiRing && a->Hardware.PreemptLevel == 3u) {
+            p->gfxPreemptGranularity = (uint32_t)D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
             p->computePreemptGranularity = (uint32_t)D3DKMDT_COMPUTE_PREEMPTION_DISPATCH_BOUNDARY;
         } else {
             p->gfxPreemptGranularity = (uint32_t)D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
@@ -185,7 +266,8 @@ static NTSTATUS QcdxHandleMiniportEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size,
         p->preemptMaxUs = (uint64_t)InterlockedCompareExchange64(&a->Hardware.PreemptMax100ns, 0, 0) / 10ULL;
         p->lastPreemptUs = (uint64_t)InterlockedCompareExchange64(&a->Hardware.LastPreempt100ns, 0, 0) / 10ULL;
         p->reserved = ((uint64_t)a->Hardware.PreemptLastTimeoutRbbm << 32) |
-                      (uint64_t)a->Hardware.PreemptLastTimeoutCntl;
+                      ((uint64_t)(a->Hardware.PreemptLastTimeoutLevelSt & 0xFFFFu) << 16) |
+                      (uint64_t)(a->Hardware.PreemptLastTimeoutCntl & 0xFFFFu);
         hdr->status = 0u;
         return STATUS_SUCCESS;
     }
@@ -203,6 +285,66 @@ static NTSTATUS QcdxHandleMiniportEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size,
         qct_escape_dada_vdisp_ctl_t *ctl = (qct_escape_dada_vdisp_ctl_t *)buf;
         NTSTATUS vst = QcdxDisplayHandleVirtCtlEscape(a, ctl);
         hdr->status = NT_SUCCESS(vst) ? 0u : 1u;
+        return STATUS_SUCCESS;
+    }
+
+    case 0x0000DD99u: {
+        /* Diagnostic desktop GMU Slumber (GpuStop -> optional hold -> GpuStart) round-trip test.
+         * Payload after qct_escape_header_t: uint32_t w[16]
+         *   in:  w[0] = op (1 = GpuStop->GpuStart, 2 = GpuStop + hold w[1] ms + GpuStart)
+         *        w[1] = holdMs (capped at 5000 ms)
+         *   out: w[2] = stopStage, w[3] = cxGdscAfterStop, w[4] = startStatus,
+         *        w[5] = startStage, w[6] = gpuFault, w[7] = onlineAfter,
+         *        w[8] = nrRingsAfter, w[9] = mapStatus, w[10] = elapsedUs */
+        if (size < sizeof(qct_escape_header_t) + 64u) return STATUS_SUCCESS;
+        uint32_t *w = (uint32_t *)((uint8_t *)buf + sizeof(qct_escape_header_t));
+        uint32_t op = w[0];
+        uint32_t holdMs = (op == 2u) ? (w[1] > 5000u ? 5000u : w[1]) : 0u;
+        if (op != 1u && op != 2u) {
+            hdr->status = 1u;
+            return STATUS_SUCCESS;
+        }
+        ULONGLONG t0 = KeQueryInterruptTime();
+        InterlockedExchange(&a->Hardware.DisplayGated, 1);
+        InterlockedExchange(&a->GmuSlumbered, 1);
+        QcdxWaitGpuIdleForUnmap(a);
+        /* Wait briefly for QcdxWorker to become idle */
+        for (ULONG wt = 0u; wt < 50u && InterlockedCompareExchange(&a->WorkerBusy, 0, 0) != 0; wt++) {
+            LARGE_INTEGER d; d.QuadPart = -10000LL;
+            KeDelayExecutionThread(KernelMode, FALSE, &d);
+        }
+        PLATFORM_LOCK_GUARD gpuBootGuard = {0};
+        (VOID)PlatformGpuMpssBootLockAcquire(&gpuBootGuard);
+        GpuStop(&a->Hardware);
+        w[2] = (uint32_t)a->Hardware.Stage;
+        w[3] = (a->Hardware.Gcc && (READ_REGISTER_ULONG((PULONG)(a->Hardware.Gcc + 0x71010u)) & 1u) && a->Hardware.Registers)
+               ? (uint32_t)READ_REGISTER_ULONG((PULONG)(a->Hardware.Registers + 0x99094u))
+               : 0xDEAD0001u;
+        if (holdMs > 0u) {
+            LARGE_INTEGER hd; hd.QuadPart = -10000LL * (LONGLONG)holdMs;
+            KeDelayExecutionThread(KernelMode, FALSE, &hd);
+        }
+        NTSTATUS st = GpuStart(&a->Hardware);
+        w[4] = (uint32_t)st;
+        w[5] = (uint32_t)a->Hardware.Stage;
+        w[6] = (uint32_t)a->Hardware.Fault;
+        w[7] = (uint32_t)a->Hardware.Online;
+        w[8] = (uint32_t)a->Hardware.NrRings;
+        NTSTATUS mapSt = st;
+        if (NT_SUCCESS(mapSt)) mapSt = GpuMap(&a->Hardware, 0, &a->Memory.Segment, QCDX_SEGMENT_ADDRESS);
+        if (NT_SUCCESS(mapSt)) mapSt = GpuMap(&a->Hardware, 0, &a->Memory.Commands, QCDX_COMMAND_ADDRESS);
+        w[9] = (uint32_t)mapSt;
+        PlatformLockRelease(&gpuBootGuard);
+        if (NT_SUCCESS(mapSt)) {
+            InterlockedIncrement(&a->KernelMapGen);
+            InterlockedExchange(&a->PendingTlbFlush, 1);
+            InterlockedExchange(&a->GmuSlumbered, 0);
+        }
+        InterlockedExchange(&a->Hardware.DisplayGated, 0);
+        KeSetEvent(&a->Wake, IO_NO_INCREMENT, FALSE);
+        ULONGLONG t1 = KeQueryInterruptTime();
+        w[10] = (uint32_t)((t1 >= t0) ? ((t1 - t0) / 10ULL) : 0ULL);
+        hdr->status = NT_SUCCESS(mapSt) ? 0u : 1u;
         return STATUS_SUCCESS;
     }
 
@@ -270,6 +412,21 @@ static NTSTATUS QcdxHandleMiniportEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size,
         if (esc->inStructSize < minInSize || esc->outStructSize < minOutSize) return STATUS_SUCCESS;
         esc->outStatus = 0u;
         esc->secureMemInUse = 0ULL;
+        hdr->status = 0u;
+        return STATUS_SUCCESS;
+    }
+
+    case QCT_ESCAPE_PRESENTINFO2: {
+        /* Matches qcdxkm8480.sys 0x1407434c4..0x140743774: 1252B packet, inSize==0x4A0, numLayers<=10. */
+        if (!a->DisplayActive || size != QCT_ESCAPE_PRESENTINFO2_SIZE) return STATUS_SUCCESS;
+        const qct_escape_present_info2_t *esc = (const qct_escape_present_info2_t *)buf;
+        ULONG numSources = a->NumVidPnSources ? a->NumVidPnSources : 1u;
+        if (esc->inStructSize != QCT_ESCAPE_PRESENTINFO2_IN_SIZE ||
+            esc->vidPnSourceId >= numSources ||
+            esc->numLayers > QCT_ESCAPE_PRESENTINFO2_MAX_LAYERS) {
+            return STATUS_SUCCESS;
+        }
+        InterlockedIncrement(&a->EscapePresentInfo2Cnt);
         hdr->status = 0u;
         return STATUS_SUCCESS;
     }
@@ -850,6 +1007,48 @@ static NTSTATUS QcdxHandleEngineEscape(QCDX_ADAPTER *a, PVOID ownerDevice, PVOID
     }
 }
 
+static NTSTATUS QcdxHandleDispLibEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size, qct_escape_header_t *hdr) {
+    switch (hdr->escapeCode) {
+    case QCT_ESCAPE_DISPLIB_2: {
+        /* QCT_DISPLAYESCAPE_CHECKPRESENTDURATION (0x20000002, 160B): matches qcdxkm8480.sys 0x14073aab4..0x14073abf0. */
+        if (!a->DisplayActive || size != QCT_ESCAPE_DISPLIB_CHECKPRESENTDURATION_SIZE) {
+            return STATUS_SUCCESS;
+        }
+        qct_escape_display_check_present_duration_t *esc = (qct_escape_display_check_present_duration_t *)buf;
+        ULONG numSources = a->NumVidPnSources ? a->NumVidPnSources : 1u;
+        if (esc->inStructSize != 8u || esc->outStructSize != 8u || esc->vidPnSourceId >= numSources) {
+            return STATUS_SUCCESS;
+        }
+        uint32_t smaller = 0u, larger = 0u;
+        if (esc->vidPnSourceId == 0u) {
+            if (a->EnableLtpoVrr != 0u) {
+                static const uint32_t kLtpoRates[] = { 120u, 90u, 60u, 40u, 30u, 24u, 10u };
+                QcdxComputePresentDurationPure(kLtpoRates, RTL_NUMBER_OF(kLtpoRates),
+                                               esc->desiredDuration100ns, &smaller, &larger);
+            } else {
+                uint32_t rate = a->RefreshRate ? a->RefreshRate : 120u;
+                QcdxComputePresentDurationPure(&rate, 1u, esc->desiredDuration100ns, &smaller, &larger);
+            }
+        } else {
+            if (!a->VirtDisplay.Connected) {
+                return STATUS_SUCCESS;
+            }
+            uint32_t rate = a->VirtDisplay.RefreshRate ? a->VirtDisplay.RefreshRate : 60u;
+            QcdxComputePresentDurationPure(&rate, 1u, esc->desiredDuration100ns, &smaller, &larger);
+        }
+        esc->closestSmaller100ns = smaller;
+        esc->closestLarger100ns = larger;
+        InterlockedIncrement(&a->EscapePresentDurCnt);
+        hdr->status = 0u;
+        return STATUS_SUCCESS;
+    }
+
+    default:
+        hdr->status = 1u;
+        return STATUS_SUCCESS;
+    }
+}
+
 NTSTATUS APIENTRY QcdxEscape(HANDLE adapter, const DXGKARG_ESCAPE *args) {
     QCDX_ADAPTER *a = adapter;
     if (!a || !args || !args->pPrivateDriverData || args->PrivateDriverDataSize < sizeof(qct_escape_header_t)) {
@@ -872,6 +1071,8 @@ NTSTATUS APIENTRY QcdxEscape(HANDLE adapter, const DXGKARG_ESCAPE *args) {
         status = QcdxHandleEngineEscape(a, args->hDevice, args->pPrivateDriverData, args->PrivateDriverDataSize, hdr);
         break;
     case QCT_ESCAPE_TARGET_DISPLIB:
+        status = QcdxHandleDispLibEscape(a, args->pPrivateDriverData, args->PrivateDriverDataSize, hdr);
+        break;
     default:
         hdr->status = 1u;
         status = STATUS_SUCCESS;

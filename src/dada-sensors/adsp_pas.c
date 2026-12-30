@@ -29,7 +29,9 @@
 #define RSC_AMC_ENABLE        (1u << 16)
 #define RSC_AMC_TRIGGER       (1u << 24)
 #define RSC_MSGID_WRITE_ACK   (8u | (1u << 8) | (1u << 16))
+#define RSC_MSGID_READ_ACK    (8u | (1u << 8))
 #define RSC_CMD_DONE          ((1u << 8) | (1u << 16))
+#define BCM_TCS_UNVOTE        (1u << 30) /* commit=1, valid=0 */
 
 #define QMP_PHYS              0x0C300000ULL
 #define QMP_SIZE              0x00000400u
@@ -392,7 +394,7 @@ static BOOLEAN RscWriteSync(PUCHAR rsc, ULONG off, ULONG val) {
     return FALSE;
 }
 
-static NTSTATUS RpmhWriteSingle(ADSP_HW_MAP *hw, ULONG address, ULONG value) {
+static NTSTATUS RpmhXferSingle(ADSP_HW_MAP *hw, ULONG address, ULONG *value, BOOLEAN write) {
     PLATFORM_LOCK_GUARD guard = { 0 };
     NTSTATUS lock_st = PlatformLockAcquire(&guard, FALSE);
     if (!NT_SUCCESS(lock_st)) return lock_st;
@@ -427,9 +429,9 @@ static NTSTATUS RpmhWriteSingle(ADSP_HW_MAP *hw, ULONG address, ULONG value) {
     MmioWr32(hw->Rsc, base + layout->Control, MmioRd32(hw->Rsc, base + layout->Control) & ~RSC_AMC_TRIGGER);
     ok = ok && RscWriteSync(hw->Rsc, base + layout->Control, 0);
     ok = ok && RscWriteSync(hw->Rsc, base + layout->Enable, 0);
-    ok = ok && RscWriteSync(hw->Rsc, base + layout->MsgId, RSC_MSGID_WRITE_ACK);
+    ok = ok && RscWriteSync(hw->Rsc, base + layout->MsgId, write ? RSC_MSGID_WRITE_ACK : RSC_MSGID_READ_ACK);
     ok = ok && RscWriteSync(hw->Rsc, base + layout->MsgId + 4u, address);
-    ok = ok && RscWriteSync(hw->Rsc, base + layout->MsgId + 8u, value);
+    ok = ok && RscWriteSync(hw->Rsc, base + layout->MsgId + 8u, write ? *value : 0u);
     ok = ok && RscWriteSync(hw->Rsc, base + layout->Wait, 1u);
     ok = ok && RscWriteSync(hw->Rsc, base + layout->Enable, 1u);
     ok = ok && RscWriteSync(hw->Rsc, base + layout->Control, RSC_AMC_ENABLE);
@@ -442,6 +444,9 @@ static NTSTATUS RpmhWriteSingle(ADSP_HW_MAP *hw, ULONG address, ULONG value) {
             done = (MmioRd32(hw->Rsc, base + layout->Status) != 0) &&
                    ((MmioRd32(hw->Rsc, base + layout->MsgId + 12u) & RSC_CMD_DONE) == RSC_CMD_DONE);
         }
+        if (done && !write && value) {
+            *value = MmioRd32(hw->Rsc, base + layout->MsgId + 16u);
+        }
     }
 
     RscWriteSync(hw->Rsc, base + layout->Control, RSC_AMC_ENABLE);
@@ -453,6 +458,17 @@ static NTSTATUS RpmhWriteSingle(ADSP_HW_MAP *hw, ULONG address, ULONG value) {
 
     PlatformLockRelease(&guard);
     return (ok && done) ? STATUS_SUCCESS : STATUS_IO_TIMEOUT;
+}
+
+static NTSTATUS RpmhWriteSingle(ADSP_HW_MAP *hw, ULONG address, ULONG value) {
+    return RpmhXferSingle(hw, address, &value, TRUE);
+}
+
+static NTSTATUS RpmhReadSingle(ADSP_HW_MAP *hw, ULONG address, ULONG *value_out) {
+    ULONG v = 0;
+    NTSTATUS st = RpmhXferSingle(hw, address, &v, FALSE);
+    if (NT_SUCCESS(st) && value_out) *value_out = v;
+    return st;
 }
 
 static NTSTATUS VoteArcRail(ADSP_HW_MAP *hw, const CHAR *name) {
@@ -784,7 +800,8 @@ NTSTATUS DadaAdspBootFromWindows(DADA_ADSP_BOOT_REPLY *reply) {
         reply->NtStatus = (ds_i32)STATUS_INVALID_LEVEL;
         return STATUS_INVALID_LEVEL;
     }
-    if (DadaTransportIsAdspAlive()) {
+    BOOLEAN adsp_handover_done = FALSE;
+    if (DadaTransportIsAdspReady()) {
         reply->Step = 100u;
         reply->NtStatus = (ds_i32)STATUS_SUCCESS;
         return STATUS_SUCCESS;
@@ -819,6 +836,20 @@ NTSTATUS DadaAdspBootFromWindows(DADA_ADSP_BOOT_REPLY *reply) {
         return STATUS_OBJECT_NAME_NOT_FOUND;
     }
 
+    typedef struct {
+        const CHAR *Name;
+        ULONG Addr;
+        ULONG Orig;
+        BOOLEAN Saved;
+        BOOLEAN Voted;
+        BOOLEAN DropToZero;
+    } ADSP_PROXY_SLOT;
+    ADSP_PROXY_SLOT arc_slots[2] = {
+        { "lcx.lvl", 0, 0, FALSE, FALSE, TRUE }, /* Dedicated LPASS rail: unvote to 0 after handover */
+        { "lmx.lvl", 0, 0, FALSE, FALSE, TRUE }, /* Dedicated LPASS rail: unvote to 0 after handover */
+    };
+    ADSP_PROXY_SLOT bcm_slots[4];
+    RtlZeroMemory(bcm_slots, sizeof(bcm_slots));
     PUCHAR dtb_meta = NULL, adsp_meta = NULL;
     ULONG dtb_meta_sz = 0, adsp_meta_sz = 0;
 
@@ -848,23 +879,36 @@ NTSTATUS DadaAdspBootFromWindows(DADA_ADSP_BOOT_REPLY *reply) {
     if (!NT_SUCCESS(st)) goto cleanup;
 
     reply->Step = 11u;
+    arc_slots[0].Addr = CmdDbAddr(hw.CmdDb, "lcx.lvl");
     st = VoteArcRail(&hw, "lcx.lvl");
+    if (NT_SUCCESS(st)) arc_slots[0].Voted = TRUE;
     TraceStep("after_lcx", reply->Step, 0, 0, (LONG)st);
     if (!NT_SUCCESS(st)) goto cleanup;
 
     reply->Step = 12u;
+    arc_slots[1].Addr = CmdDbAddr(hw.CmdDb, "lmx.lvl");
     st = VoteArcRail(&hw, "lmx.lvl");
+    if (NT_SUCCESS(st)) arc_slots[1].Voted = TRUE;
     TraceStep("after_lmx", reply->Step, 0, 0, (LONG)st);
     if (!NT_SUCCESS(st)) goto cleanup;
 
-    static const struct { const CHAR *Name; ULONG Val; } kBcms[] = {
-        { "LP0", 0x80u }, { "CE0", 0x80u }, { "SN3", 0x80u }, { "SH1", 1u }
+    static const struct { const CHAR *Name; ULONG Val; BOOLEAN DropToZero; } kBcms[] = {
+        { "LP0", 0x80u, TRUE  }, { "CE0", 0x80u, TRUE  },
+        { "SN3", 0x80u, TRUE  }, { "SH1", 1u,    FALSE }
     };
+    _Static_assert(RTL_NUMBER_OF(kBcms) == RTL_NUMBER_OF(bcm_slots), "bcm_slots size");
     reply->Step = 13u;
     for (ULONG i = 0; i < RTL_NUMBER_OF(kBcms); i++) {
         ULONG addr = CmdDbAddr(hw.CmdDb, kBcms[i].Name);
+        bcm_slots[i].Name = kBcms[i].Name;
+        bcm_slots[i].Addr = addr;
+        bcm_slots[i].DropToZero = kBcms[i].DropToZero;
         if (!addr) { st = STATUS_NOT_FOUND; break; }
+        if (!kBcms[i].DropToZero && NT_SUCCESS(RpmhReadSingle(&hw, addr, &bcm_slots[i].Orig))) {
+            bcm_slots[i].Saved = TRUE;
+        }
         st = RpmhWriteSingle(&hw, addr, BCM_TCS_CMD(kBcms[i].Val, kBcms[i].Val));
+        if (NT_SUCCESS(st)) bcm_slots[i].Voted = TRUE;
         if (!NT_SUCCESS(st)) break;
     }
     TraceStep("after_BCMs", reply->Step, 0, 0, (LONG)st);
@@ -880,13 +924,60 @@ NTSTATUS DadaAdspBootFromWindows(DADA_ADSP_BOOT_REPLY *reply) {
 
     reply->Step = 40u;
     DadaTransportWake();
-    /* Wait up to 3 seconds for ADSP SMP2P/GLINK ready before releasing PAS metadata, matching qcom_q6v5_pas.c. */
-    for (ULONG w = 0; w < 150u && !DadaTransportIsAdspAlive(); w++) {
+    /* Wait up to 5 seconds for BOTH live GLINK VERSION_ACK (VersionReady) and SMP2P
+     * ready+handover (0x6) before releasing LPASS proxy votes (lcx/lmx/LP0).
+     * Never unvote on mere SMEM RX item creation, which occurs mid-boot before ADSP DRV takeover. */
+    ULONG smp2p_bits = 0u;
+    ULONG ready_ticks = 0u;
+    for (ULONG w = 0; w < 250u; w++) {
+        if ((w % 5u) == 0u) DadaTransportWake();
+        BOOLEAN ver_ready = DadaTransportIsAdspReady();
+        smp2p_bits = DadaTransportReadAdspSmp2pBits();
+        if (ver_ready) {
+            ready_ticks++;
+            if (((smp2p_bits & 0x6u) == 0x6u && ready_ticks >= 15u) || ready_ticks >= 50u) {
+                adsp_handover_done = TRUE;
+                break;
+            }
+        }
         PasSleepMs(20);
     }
-    TraceStep("ADSP_PAS_COMPLETE", reply->Step, reply->DtbCrc32, reply->AdspCrc32, DadaTransportIsAdspAlive() ? 1 : 0);
+    TraceStep("ADSP_PAS_COMPLETE", reply->Step, reply->DtbCrc32, reply->AdspCrc32,
+              (LONG)(((DadaTransportIsAdspReady() ? 1u : 0u) << 16) | (smp2p_bits & 0xFFFFu)));
 
 cleanup:
+    /* Release ADSP boot-time RPMh proxy votes ONLY after confirmed GLINK+handover
+     * (or on boot failure). If ADSP booted but handover timed out, keep LPASS rails/LP0
+     * voted and only drop PIL boot-only BCMs (CE0/SN3) + restore SH1. */
+    if (hw.CmdDb && hw.Rsc) {
+        BOOLEAN drop_lpass = (!NT_SUCCESS(st)) || adsp_handover_done;
+        ULONG unvoted_bcm = 0, unvoted_arc = 0;
+        for (ULONG i = 0; i < RTL_NUMBER_OF(bcm_slots); i++) {
+            if (!bcm_slots[i].Voted || !bcm_slots[i].Addr) continue;
+            if (!drop_lpass && bcm_slots[i].Name && bcm_slots[i].Name[0] == 'L' && bcm_slots[i].Name[1] == 'P') {
+                continue;
+            }
+            if (bcm_slots[i].DropToZero) {
+                if (NT_SUCCESS(RpmhWriteSingle(&hw, bcm_slots[i].Addr, BCM_TCS_UNVOTE))) unvoted_bcm++;
+            } else if (bcm_slots[i].Saved) {
+                ULONG restore = bcm_slots[i].Orig | BCM_TCS_UNVOTE;
+                if (NT_SUCCESS(RpmhWriteSingle(&hw, bcm_slots[i].Addr, restore))) unvoted_bcm++;
+            }
+        }
+        if (drop_lpass) {
+            for (LONG i = (LONG)RTL_NUMBER_OF(arc_slots) - 1; i >= 0; i--) {
+                if (!arc_slots[i].Voted || !arc_slots[i].Addr) continue;
+                if (arc_slots[i].DropToZero) {
+                    if (NT_SUCCESS(RpmhWriteSingle(&hw, arc_slots[i].Addr, 0u))) unvoted_arc++;
+                }
+            }
+        }
+        if (unvoted_arc || unvoted_bcm) {
+            ULONG post_smp2p = DadaTransportReadAdspSmp2pBits();
+            TraceStep("after_proxy_unvote", 41u, unvoted_arc, unvoted_bcm,
+                      (LONG)(((DadaTransportIsAdspReady() ? 1u : 0u) << 16) | (post_smp2p & 0xFFFFu)));
+        }
+    }
     if (adsp_meta) MmFreeContiguousMemorySpecifyCache(adsp_meta, adsp_meta_sz, MmNonCached);
     if (dtb_meta) MmFreeContiguousMemorySpecifyCache(dtb_meta, dtb_meta_sz, MmNonCached);
     if (hw.Ipcc) MmUnmapIoSpace(hw.Ipcc, PAGE_SIZE);

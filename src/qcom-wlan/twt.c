@@ -7,7 +7,7 @@
 #include "stage7-util.h"
 #include "hotspot.h"
 #include "twt-policy.h"
-enum {Tidle,Tps,Tadd,Tadding,Tactive,Tdel,Tdeleting,Tawake,Tcooldown};
+enum {Tidle,Tps,TpsOnly,TpsAwake,Tadd,Tadding,Tactive,Tdel,Tdeleting,Tawake,Tcooldown};
 
 static NTSTATUS Tdialog(PWCN_DEVICE D,PWCN_JOIN J,BOOLEAN Add)
 {
@@ -30,33 +30,53 @@ static VOID Tenable(PWCN_DEVICE D)
 VOID WcnTwtService(PWCN_DEVICE D,PWCN_JOIN J)
 {
     PWCN_JOIN Other=J->Vdev==0?&D->Secondary:&D->Join;const WCN_RADIO_CAP *C=WcnRadioCaps(D);
-    ULONG Traffic=J->TxFrames+J->RxFrames;LONGLONG Now=WcnNowMs();NTSTATUS St=STATUS_SUCCESS;BOOLEAN Allow,Busy;
+    ULONG Traffic=J->TxFrames+J->RxFrames;LONGLONG Now=WcnNowMs();NTSTATUS St=STATUS_SUCCESS;
+    BOOLEAN BaseAllow,PsAllow,TwtAllow,Busy;
     if(D->Mhi.SysErr||D->Mhi.RddmFailed||D->Dp.Failed||D->Ce.SourceFailed)return;
     if(J->Vdev==0)Tenable(D);
     if(!J->Started||J->Resetting||J->Failed||!J->Authorized||J->MacId>1)return;
     Busy=WcnTwtTrafficBusy(Traffic,&J->Traffic,Now,&J->TrafficAt,&J->TrafficBusyAt);
-    Allow=D->Ce.TwtEnable[J->MacId]==2&&C&&(C->HeMac[J->Ap.Frequency<2500?0:1][0]&2)&&J->Ap.He&&(J->Ap.HeCap[0]&4)&&
-        !D->Scan.RuntimeScan&&!J->CsaState&&!J->MgmtBusy&&!J->KeyHold&&!WcnHotspotActive(D)&&!WcnTdlsBusy(D,J)&&
+    BaseAllow=!D->Scan.RuntimeScan&&!J->CsaState&&!J->MgmtBusy&&!J->KeyHold&&!WcnHotspotActive(D)&&!WcnTdlsBusy(D,J)&&
         (!Other->Started||Other->Failed||Other->MacId!=J->MacId);
+    PsAllow=BaseAllow&&!D->StaPsDisabled;
+    TwtAllow=BaseAllow&&D->Ce.TwtEnable[J->MacId]==2&&C&&(C->HeMac[J->Ap.Frequency<2500?0:1][0]&2)&&J->Ap.He&&(J->Ap.HeCap[0]&4);
     switch(J->TwtState){
     case Tidle:
-        if(!Allow||Busy)return;J->TwtState=Tps;J->TwtAt=Now;return;
+        if((!PsAllow&&!TwtAllow)||Busy)return;J->TwtState=Tps;J->TwtAt=Now;return;
     case Tps:
-        if(!Allow||Busy){J->TwtState=Tidle;return;}
-        St=WcnStationPower(D,J,TRUE);if(NT_SUCCESS(St))J->TwtState=Tadd;break;
+        if((!PsAllow&&!TwtAllow)||Busy){J->TwtState=Tidle;return;}
+        St=WcnStationPower(D,J,TRUE);
+        if(NT_SUCCESS(St)){D->StaPsEntries++;J->TwtState=(UCHAR)(TwtAllow?Tadd:TpsOnly);J->TwtAt=Now;}
+        break;
+    case TpsOnly:
+        if(!PsAllow||Busy){
+            J->TwtState=TpsAwake;J->TwtAt=Now;
+            St=WcnStationPower(D,J,FALSE);
+            if(NT_SUCCESS(St)){D->StaPsExits++;J->TwtState=Tidle;J->TwtAt=Now;}
+            break;
+        }
+        if(TwtAllow){J->TwtState=Tadd;J->TwtAt=Now;}
+        return;
+    case TpsAwake:
+        St=WcnStationPower(D,J,FALSE);
+        if(NT_SUCCESS(St)){D->StaPsExits++;J->TwtState=Tidle;J->TwtAt=Now;}
+        break;
     case Tadd:
-        if(!Allow||Busy){J->TwtState=Tawake;break;}
+        if(!TwtAllow||Busy){
+            if(PsAllow&&!Busy){J->TwtState=TpsOnly;J->TwtAt=Now;return;}
+            J->TwtState=Tawake;J->TwtAt=Now;break;
+        }
         St=Tdialog(D,J,TRUE);if(NT_SUCCESS(St)){J->TwtState=Tadding;J->TwtAt=Now;}break;
     case Tadding:
         if(Now-J->TwtAt>5000){J->TwtState=Tdel;J->TwtAt=Now;}return;
     case Tactive:
-        if(!Allow||Busy){J->TwtState=Tdel;J->TwtAt=Now;}return;
+        if(!TwtAllow||Busy){J->TwtState=Tdel;J->TwtAt=Now;}return;
     case Tdel:
         St=Tdialog(D,J,FALSE);if(NT_SUCCESS(St)){J->TwtState=Tdeleting;}break;
     case Tdeleting:
         if(Now-J->TwtAt>3000)WcnStage7Fail(J);return;
     case Tawake:
-        St=WcnStationPower(D,J,FALSE);if(NT_SUCCESS(St)){J->TwtState=Tcooldown;J->TwtAt=Now;}break;
+        St=WcnStationPower(D,J,FALSE);if(NT_SUCCESS(St)){D->StaPsExits++;J->TwtState=Tcooldown;J->TwtAt=Now;}break;
     case Tcooldown:
         if(Now-J->TwtAt>60000)J->TwtState=Tidle;return;
     default:WcnStage7Fail(J);return;
@@ -64,15 +84,25 @@ VOID WcnTwtService(PWCN_DEVICE D,PWCN_JOIN J)
     if(St==STATUS_DEVICE_BUSY){if(Now-J->TwtAt>3000)WcnStage7Fail(J);}
     else if(!NT_SUCCESS(St))WcnStage7Fail(J);
 }
+BOOLEAN WcnStationPowerActive(const WCN_JOIN *J)
+{
+    return J&&(J->TwtState==TpsOnly||J->TwtState==Tadd||J->TwtState==Tadding||J->TwtState==Tactive);
+}
 NTSTATUS WcnTwtStop(PWCN_DEVICE D,PWCN_JOIN J)
 {
     NTSTATUS St;
     if(J->TwtState==Tidle||J->TwtState==Tcooldown)return STATUS_SUCCESS;
-    if(J->TwtState==Tps||J->TwtState==Tadd)J->TwtState=Tawake;
+    if(J->TwtState==Tps){J->TwtState=Tidle;J->TrafficBusyAt=WcnNowMs();return STATUS_SUCCESS;}
+    if(J->TwtState==TpsOnly||J->TwtState==TpsAwake){
+        St=WcnStationPower(D,J,FALSE);
+        if(NT_SUCCESS(St)){D->StaPsExits++;J->TwtState=Tidle;J->TwtAt=J->TrafficBusyAt=WcnNowMs();}
+        return St;
+    }
+    if(J->TwtState==Tadd)J->TwtState=Tawake;
     if(J->TwtState==Tadding||J->TwtState==Tactive){J->TwtState=Tdel;J->TwtAt=WcnNowMs();}
     if(J->TwtState==Tdel){St=Tdialog(D,J,FALSE);if(!NT_SUCCESS(St))return St;J->TwtState=Tdeleting;return STATUS_DEVICE_BUSY;}
     if(J->TwtState==Tdeleting)return WcnNowMs()-J->TwtAt>3000?STATUS_IO_TIMEOUT:STATUS_DEVICE_BUSY;
-    St=WcnStationPower(D,J,FALSE);if(NT_SUCCESS(St)){J->TwtState=Tcooldown;J->TwtAt=WcnNowMs();}return St;
+    St=WcnStationPower(D,J,FALSE);if(NT_SUCCESS(St)){D->StaPsExits++;J->TwtState=Tcooldown;J->TwtAt=WcnNowMs();}return St;
 }
 VOID WcnTwtEvent(PWCN_DEVICE D,ULONG Event,const UCHAR *P,ULONG N)
 {

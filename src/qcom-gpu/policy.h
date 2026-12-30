@@ -113,3 +113,82 @@ static inline ULONG GpuResponsiveDemand(const ULONG *khz,
     if(holdRaised && target<current)target=current;
     return target;
 }
+#ifdef QCDX_KM_8750
+/*
+ * CPU-GPU Shared Thermal Budget governor for SM8750 (Oryon CPU + Adreno 830 share silicon/VC).
+ * When CPU is hot (>= targetDeciC, default 90.0 C) AND GPU is NOT GPU-bound (smoothBusy < 80%),
+ * gently step down GPU ceiling toward floorBand (default 660 MHz SVS_L0) every 500 ms so GPU
+ * turbo voltage corners (448 @ 1100 MHz vs 144 @ 660 MHz) stop starving Oryon CPU cores.
+ * Under severe CPU throttling (>= targetDeciC + 8.0 C) with light GPU load (< 70%), allow
+ * 1 extra step below floorBand (607 MHz SVS).
+ * When workload becomes genuinely GPU-bound (smoothBusy >= 84%) OR CPU cools (<= target - 5.0 C),
+ * release the cap smoothly (or immediately if CPU <= 80.0 C) so GPU benchmarks run at full 1100 MHz.
+ */
+static inline ULONG GpuCpuSharedCooling8750(ULONG band,ULONG maxBand,ULONG floorBand,
+                                            int cpuTempDeciC,int targetDeciC,
+                                            ULONG smoothBusy,ULONGLONG now,ULONGLONG *lastStep) {
+    if(!maxBand || targetDeciC<=0 || cpuTempDeciC==MINLONG){*lastStep=now;return 0;}
+    if(floorBand>maxBand)floorBand=maxBand;
+    if(band>maxBand)band=maxBand;
+    if(cpuTempDeciC<=800){*lastStep=now;return 0;}
+    if(*lastStep && now>=*lastStep && (now-*lastStep)<5000000ULL)return band;
+    ULONG effFloor=floorBand;
+    if(cpuTempDeciC>=targetDeciC+80 && smoothBusy<70u && effFloor<maxBand) {
+        effFloor=floorBand+1u;
+    }
+    if(smoothBusy>=84u) {
+        *lastStep=now;
+        return (band>0u)?(band-1u):0u;
+    }
+    if(cpuTempDeciC>=targetDeciC && smoothBusy<80u) {
+        *lastStep=now;
+        if(band<effFloor)return band+1u;
+        if(band>effFloor)return band-1u;
+        return band;
+    }
+    if(cpuTempDeciC<=targetDeciC-50 && band>0u) {
+        *lastStep=now;
+        return band-1u;
+    }
+    return band;
+}
+
+/*
+ * Smart proportional utilization-tracking DVFS for Adreno 830 (SM8750).
+ * Avoids the legacy ratchet trap (busy>=55% doubling to 1100 MHz and holding there at 40% busy),
+ * instead tracking targetPct (~68%) with EWMA-smoothed load and an 82%..106% deadband so
+ * CPU-bound games settle smoothly at the 660 MHz (SVS_L0) efficiency cliff while GPU-bound
+ * workloads (busy >= 88% or smoothBusy >= 82% or slowPending) still jump straight to ceiling.
+ */
+static inline ULONG GpuSmartDemand8750(const ULONG *khz,
+                                       ULONG current,ULONG busy,ULONG smoothBusy,
+                                       ULONG ceiling,ULONG targetPct,
+                                       int slowPending,int holdRaised) {
+    if(current>ceiling)return ceiling;
+    if(targetPct<45u)targetPct=45u;
+    if(targetPct>85u)targetPct=85u;
+    ULONG target=GpuChooseLevel(khz,ceiling,160000);
+    if(busy>2u || smoothBusy>2u || slowPending) {
+        ULONG level;
+        if(slowPending || busy>=88u || smoothBusy>=82u) {
+            level=ceiling;
+        } else if(busy>=78u) {
+            ULONG demand=(khz[current]*5u)/4u;
+            level=GpuChooseLevel(khz,ceiling,demand);
+        } else {
+            ULONG halfSum=(smoothBusy+busy)/2u;
+            ULONG effBusy=(smoothBusy>halfSum)?smoothBusy:halfSum;
+            ULONG demand=(khz[current]*effBusy)/targetPct;
+            if(demand>=(khz[current]*82u)/100u &&
+               demand<=(khz[current]*104u)/100u) {
+                level=current;
+            } else {
+                level=GpuChooseLevel(khz,ceiling,demand);
+            }
+        }
+        if(target<level)target=level;
+    }
+    if(holdRaised && target<current)target=current;
+    return target;
+}
+#endif

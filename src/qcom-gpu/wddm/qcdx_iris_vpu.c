@@ -1345,6 +1345,74 @@ out:
     }
 }
 
+BOOLEAN QcdxIrisTryUnvoteMmcxForMdss(QCDX_ADAPTER *a, PULONG savedIdxOut) {
+    if (!a || !savedIdxOut || KeGetCurrentIrql() != PASSIVE_LEVEL) return FALSE;
+    *savedIdxOut = 0u;
+
+    /* Never drop mmcx.lvl while Iris VPU is powered on / active. */
+    if (ExAcquireRundownProtection(&a->IrisVpuRundown)) {
+        QCDX_IRIS_STATE *s = (QCDX_IRIS_STATE *)a->IrisVpu;
+        BOOLEAN irisBusy = (s && (s->State != 0u || s->PerfBoostActive)) ? TRUE : FALSE;
+        ExReleaseRundownProtection(&a->IrisVpuRundown);
+        if (irisBusy) return FALSE;
+    }
+
+    PHYSICAL_ADDRESS dbPa, rscPa;
+    dbPa.QuadPart = (LONGLONG)IRIS_CMDDB_PHYS;
+    rscPa.QuadPart = (LONGLONG)IRIS_RPMH_RSC_PHYS;
+    PUCHAR cmdDb = (PUCHAR)MmMapIoSpaceEx(dbPa, IRIS_CMDDB_SIZE, PAGE_READONLY | PAGE_NOCACHE);
+    PUCHAR rsc = (PUCHAR)MmMapIoSpaceEx(rscPa, IRIS_RPMH_RSC_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+    BOOLEAN unvoted = FALSE;
+    if (cmdDb && rsc) {
+        ULONG addr = 0u, aux = 0u, len = 0u;
+        if (NT_SUCCESS(IrisRpmhFind(cmdDb, "mmcx.lvl", &addr, &aux, &len)) &&
+            ((addr >> 16) & 7u) == 3u) {
+            ULONG cur = 0u;
+            if (NT_SUCCESS(IrisRpmhXfer1(rsc, addr, &cur, FALSE)) && cur > 0u) {
+                ULONG zero = 0u;
+                if (NT_SUCCESS(IrisRpmhXfer1(rsc, addr, &zero, TRUE))) {
+                    *savedIdxOut = cur;
+                    unvoted = TRUE;
+                }
+            }
+        }
+    }
+    if (rsc) MmUnmapIoSpace(rsc, IRIS_RPMH_RSC_SIZE);
+    if (cmdDb) MmUnmapIoSpace(cmdDb, IRIS_CMDDB_SIZE);
+    return unvoted;
+}
+
+VOID QcdxIrisRestoreMmcxForMdss(QCDX_ADAPTER *a, ULONG savedIdx) {
+    UNREFERENCED_PARAMETER(a);
+    if (!savedIdx || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+
+    PHYSICAL_ADDRESS dbPa, rscPa;
+    dbPa.QuadPart = (LONGLONG)IRIS_CMDDB_PHYS;
+    rscPa.QuadPart = (LONGLONG)IRIS_RPMH_RSC_PHYS;
+    PUCHAR cmdDb = (PUCHAR)MmMapIoSpaceEx(dbPa, IRIS_CMDDB_SIZE, PAGE_READONLY | PAGE_NOCACHE);
+    PUCHAR rsc = (PUCHAR)MmMapIoSpaceEx(rscPa, IRIS_RPMH_RSC_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+    if (cmdDb && rsc) {
+        ULONG addr = 0u, aux = 0u, len = 0u;
+        if (NT_SUCCESS(IrisRpmhFind(cmdDb, "mmcx.lvl", &addr, &aux, &len)) &&
+            ((addr >> 16) & 7u) == 3u) {
+            ULONG cur = 0u;
+            NTSTATUS rdSt = IrisRpmhXfer1(rsc, addr, &cur, FALSE);
+            if (!NT_SUCCESS(rdSt) || cur < savedIdx) {
+                for (ULONG attempt = 0u; attempt < 5u; attempt++) {
+                    ULONG target = savedIdx;
+                    NTSTATUS wrSt = IrisRpmhXfer1(rsc, addr, &target, TRUE);
+                    if (NT_SUCCESS(wrSt)) break;
+                    LARGE_INTEGER dt; dt.QuadPart = -20000LL; /* 2 ms retry on AppsRsc busy */
+                    KeDelayExecutionThread(KernelMode, FALSE, &dt);
+                }
+                KeStallExecutionProcessor(500);
+            }
+        }
+    }
+    if (rsc) MmUnmapIoSpace(rsc, IRIS_RPMH_RSC_SIZE);
+    if (cmdDb) MmUnmapIoSpace(cmdDb, IRIS_CMDDB_SIZE);
+}
+
 static NTSTATUS IrisRpmhVoteArc(QCDX_IRIS_STATE *s, const CHAR *name, ULONG cornerLevel) {
     ULONG addr = 0u, aux = 0u, len = 0u;
     NTSTATUS st = IrisRpmhFind(s->CmdDb, name, &addr, &aux, &len);
