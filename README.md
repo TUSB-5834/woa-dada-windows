@@ -42,7 +42,9 @@ python3 tools/build-dada-sensors.py --kit environment/windows-driver-kit --outpu
 python3 tools/sign-dada-sensors.py --build artifacts/sensors-build --output artifacts/sensors-signed
 ```
 
-## 源码来源与合规
+## 开源协议与合规
 
+- 本仓库采用 **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** 开源，详见 [LICENSE](LICENSE)；部分源自高通/上游项目的头文件保留其原有 BSD / MIT 协议声明。
 - 部分板级基础框架参考 [AnyLaySys/woa-dada](https://github.com/AnyLaySys/woa-dada) 与 [7Night-kqx/linux](https://github.com/7Night-kqx/linux)。
 - 本仓库**严禁提交**任何原厂专有固件二进制（`adsp*`、`modem*`、`CAMERA_ICP*`、`gen80000_zap.mbn`、`vpu35_4v.mbn` 等）、单机校准文件（`lightSensorCali.json`）、设备日志或签名私钥。
+- **免责声明**：内核驱动涉及底层硬件操作，使用与测试风险自担，请提前做好设备数据备份。
