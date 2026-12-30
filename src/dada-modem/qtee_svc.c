@@ -236,34 +236,66 @@ static int qs_load_pfm_dir(DADA_QTEE_SVC *svc, const WCHAR *pfm_dir) {
     return (svc->MemFs.FileCount > 0) ? 1 : 0;
 }
 
-static int qs_open_rpmb_disk(DADA_QTEE_SVC *svc) {
-    svc->DiskDev = CreateFileW(L"\\\\?\\ACPI#QCOM24A5#0#{27447c21-bcc3-4d07-a05b-a3395bb4eee7}",
-                               GENERIC_READ | GENERIC_WRITE,
-                               FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-    if (svc->DiskDev == INVALID_HANDLE_VALUE) {
-        svc->DiskDev = CreateFileW(L"\\\\.\\Scsi0:", GENERIC_READ | GENERIC_WRITE,
-                                   FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-    }
-    if (svc->DiskDev == INVALID_HANDLE_VALUE) {
+static int qs_try_rpmb_path(DADA_QTEE_SVC *svc, const WCHAR *path, const char *label) {
+    HANDLE h = CreateFileW(path,
+                           GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
         return 0;
     }
     QSVC_STORAGE_PROPERTY_QUERY q = { 16u /* StorageAdapterRpmbProperty */, 0u, { 0 } };
     QSVC_STORAGE_RPMB_DESC desc;
     memset(&desc, 0, sizeof(desc));
     DWORD got = 0;
-    if (!DeviceIoControl(svc->DiskDev, IOCTL_STORAGE_QUERY_PROPERTY,
+    if (!DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY,
                          &q, sizeof(q), &desc, sizeof(desc), &got, NULL) ||
         desc.SizeInBytes == 0) {
-        CloseHandle(svc->DiskDev);
-        svc->DiskDev = INVALID_HANDLE_VALUE;
+        CloseHandle(h);
         return 0;
     }
+    svc->DiskDev = h;
     svc->RpmbInfo.NumSectors = desc.SizeInBytes / DADA_RPMB_FRAME_SIZE;
     svc->RpmbInfo.RelWrCount = desc.MaxReliableWriteSizeInBytes / DADA_RPMB_FRAME_SIZE;
     if (svc->RpmbInfo.RelWrCount == 0) svc->RpmbInfo.RelWrCount = 1u;
     svc->RpmbInfo.DevType = DADA_RPMB_DEV_TYPE_UFS;
     svc->RpmbInfo.AllowAuthWrite = 1u;
+    {
+        char rline[160];
+        size_t rp = 0;
+        qs_append_str(rline, sizeof(rline), &rp, "QTEE_RPMB_OPEN dev=");
+        qs_append_str(rline, sizeof(rline), &rp, label);
+        qs_append_str(rline, sizeof(rline), &rp, " sectors=");
+        qs_append_u32(rline, sizeof(rline), &rp, svc->RpmbInfo.NumSectors);
+        qs_append_str(rline, sizeof(rline), &rp, " relWr=");
+        qs_append_u32(rline, sizeof(rline), &rp, svc->RpmbInfo.RelWrCount);
+        qs_log(svc, rline);
+    }
     return 1;
+}
+
+static int qs_open_rpmb_disk(DADA_QTEE_SVC *svc) {
+    static const struct {
+        const WCHAR *Path;
+        const char *Label;
+    } kCandidates[] = {
+        { L"\\\\?\\ACPI#QCOM24A5#0#{27447c21-bcc3-4d07-a05b-a3395bb4eee7}", "ACPI#QCOM24A5#0" },
+        { L"\\\\?\\ACPI#CLFN0011#0#{27447c21-bcc3-4d07-a05b-a3395bb4eee7}", "ACPI#CLFN0011#0" },
+        { L"\\\\?\\ACPI#VEN_CLFN&DEV_0011#0#{27447c21-bcc3-4d07-a05b-a3395bb4eee7}", "ACPI#VEN_CLFN&DEV_0011#0" },
+        { L"\\\\.\\Scsi0:", "Scsi0:" },
+        { L"\\\\.\\Scsi1:", "Scsi1:" },
+        { L"\\\\.\\Scsi2:", "Scsi2:" },
+        { L"\\\\.\\Scsi3:", "Scsi3:" },
+        { L"\\\\.\\Scsi4:", "Scsi4:" },
+        { L"\\\\.\\Scsi5:", "Scsi5:" },
+        { L"\\\\.\\Scsi6:", "Scsi6:" },
+        { L"\\\\.\\Scsi7:", "Scsi7:" },
+    };
+    for (size_t i = 0; i < sizeof(kCandidates) / sizeof(kCandidates[0]); ++i) {
+        if (qs_try_rpmb_path(svc, kCandidates[i].Path, kCandidates[i].Label)) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /* ==================== Win32 FP-Sandbox SecureFS(10) / GPFS(28672) / Time(11) ==================== */
