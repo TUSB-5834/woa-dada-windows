@@ -1308,6 +1308,9 @@ NTSTATUS DadaMpssBootFromWindows(DADA_MODEM_BOOT_REPLY *reply) {
     TraceStep("after_BCMs", reply->Step, RTL_NUMBER_OF(kBcmsBoost), 0u, (LONG)st);
     if (!NT_SUCCESS(st)) goto cleanup;
 
+    /* Reset stale SMEM GLINK FIFO pointers & SMP2P state (critical after AuxiliaryOS kexec from Android) */
+    DadaModemTransportResetForBoot();
+
     /* 6. Load & authenticate modem_dtb (PAS 0x26 -> 0x9B000000) */
     st = PilLoadAndAuth(chosen_dir, L"modem_dtb", MPSS_DTB_PAS_ID, MPSS_DTB_MEM_PHYS, MPSS_DTB_MEM_SIZE,
                         20u, &dtb_meta, &dtb_meta_sz, reply);
@@ -1322,8 +1325,11 @@ NTSTATUS DadaMpssBootFromWindows(DADA_MODEM_BOOT_REPLY *reply) {
     reply->Step = 40u;
     DadaModemTransportWake();
 
-    /* Wait up to 5 seconds for MPSS SMP2P ready or GLINK version handshake. */
-    for (ULONG w = 0; w < 250u && !DadaModemTransportIsAlive(); w++) {
+    /* Wait up to 5 seconds for MPSS GLINK version handshake (not stale SMP2P bits). */
+    for (ULONG w = 0; w < 250u; w++) {
+        DADA_MODEM_SNAPSHOT chk;
+        DadaModemFillSnapshot(&chk);
+        if (chk.GlinkVersionReady) break;
         PasSleepMs(20);
     }
 
@@ -1541,6 +1547,9 @@ NTSTATUS DadaPasVoteIpaPower(BOOLEAN enable, ULONG *ip0_vote_out) {
         ? "{class: bcm, res: ipa_pc, val: 0}"
         : "{class: bcm, res: ipa_pc, val: 1}");
     TraceStep("IPA_QMP_PC", 51u, enable ? 0u : 1u, 0u, (LONG)st);
+    if (enable) {
+        PasSleepMs(5);
+    }
 
 cleanup:
     if (hw.Ipcc) MmUnmapIoSpace(hw.Ipcc, PAGE_SIZE);
@@ -1580,6 +1589,8 @@ NTSTATUS DadaPasBootIpaFws(DADA_MODEM_BOOT_REPLY *reply) {
 
     PUCHAR meta = NULL;
     ULONG meta_sz = 0;
+    /* NEVER call PAS_SHUTDOWN(0x0F): stock ipam.ko never shuts down ipa_fws; calling
+     * PAS_SHUTDOWN(0x0F) on SM8750 triggers an immediate TZ/SoC hard reset. */
     NTSTATUS st = PilLoadAndAuth(chosen_dir, L"ipa_fws", DADA_IPA_PAS_ID,
                                  DADA_IPA_GSI_MEM_PHYS, DADA_IPA_GSI_MEM_SIZE,
                                  60u, &meta, &meta_sz, reply);

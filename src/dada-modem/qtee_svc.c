@@ -432,8 +432,14 @@ static int qs_append_rel_w(WCHAR *dst, size_t cap, const WCHAR *base, const char
     return (*rel == '\0') ? 1 : 0;
 }
 
+static int qs_dir_exists(const WCHAR *path) {
+    DWORD attr = GetFileAttributesW(path);
+    return (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) ? 1 : 0;
+}
+
 /*
- * Map an Android TZ path into the isolated Windows FP sandbox (C:\Dada\fp\...).
+ * Map an Android TZ path into the isolated Windows FP sandbox
+ * (prefer C:\ProgramData\Dada\Fp\..., fall back to legacy C:\Dada\fp\...).
  * Returns 0 if the path belongs to modem PFM MemFs or is unsafe.
  */
 static int qs_fp_map_path(const DADA_MEMFS *memfs, const char *raw_path, int allow_any_non_pfm,
@@ -449,37 +455,46 @@ static int qs_fp_map_path(const DADA_MEMFS *memfs, const char *raw_path, int all
         return 0;
     }
 
+    const int use_std_persist = qs_dir_exists(L"C:\\ProgramData\\Dada\\Fp\\persist\\fingerprint");
+    const int use_std_storage = use_std_persist || qs_dir_exists(L"C:\\ProgramData\\Dada\\Fp\\storage");
+    const WCHAR *persist_fp = use_std_persist ? L"C:\\ProgramData\\Dada\\Fp\\persist\\fingerprint"
+                                              : L"C:\\Dada\\fp\\persist\\fingerprint";
+    const WCHAR *persist_qti = use_std_persist ? L"C:\\ProgramData\\Dada\\Fp\\persist\\qti_fp"
+                                               : L"C:\\Dada\\fp\\persist\\qti_fp";
+    const WCHAR *storage_root = use_std_storage ? L"C:\\ProgramData\\Dada\\Fp\\storage"
+                                                : L"C:\\Dada\\fp\\storage";
+
     const char *p = raw_path;
     while (*p == '/' || *p == '\\') p++;
 
     if (qs_starts_with(p, "mnt/vendor/persist/fingerprint")) {
         const char *sub = p + 30;
         if (*sub == '\0' || *sub == '/') {
-            return qs_append_rel_w(out_w, out_cap, L"C:\\Dada\\fp\\persist\\fingerprint", sub);
+            return qs_append_rel_w(out_w, out_cap, persist_fp, sub);
         }
     }
     if (qs_starts_with(p, "persist/fingerprint")) {
         const char *sub = p + 19;
         if (*sub == '\0' || *sub == '/') {
-            return qs_append_rel_w(out_w, out_cap, L"C:\\Dada\\fp\\persist\\fingerprint", sub);
+            return qs_append_rel_w(out_w, out_cap, persist_fp, sub);
         }
     }
     if (qs_starts_with(p, "mnt/vendor/persist/qti_fp")) {
         const char *sub = p + 25;
         if (*sub == '\0' || *sub == '/') {
             if (fallback_w && fallback_cap > 0) {
-                qs_append_rel_w(fallback_w, fallback_cap, L"C:\\Dada\\fp\\persist\\fingerprint", sub);
+                qs_append_rel_w(fallback_w, fallback_cap, persist_fp, sub);
             }
-            return qs_append_rel_w(out_w, out_cap, L"C:\\Dada\\fp\\persist\\qti_fp", sub);
+            return qs_append_rel_w(out_w, out_cap, persist_qti, sub);
         }
     }
     if (qs_starts_with(p, "persist/qti_fp")) {
         const char *sub = p + 14;
         if (*sub == '\0' || *sub == '/') {
             if (fallback_w && fallback_cap > 0) {
-                qs_append_rel_w(fallback_w, fallback_cap, L"C:\\Dada\\fp\\persist\\fingerprint", sub);
+                qs_append_rel_w(fallback_w, fallback_cap, persist_fp, sub);
             }
-            return qs_append_rel_w(out_w, out_cap, L"C:\\Dada\\fp\\persist\\qti_fp", sub);
+            return qs_append_rel_w(out_w, out_cap, persist_qti, sub);
         }
     }
 
@@ -490,7 +505,7 @@ static int qs_fp_map_path(const DADA_MEMFS *memfs, const char *raw_path, int all
         qs_str_contains(p, "sfs") || qs_str_contains(p, "bge") ||
         qs_starts_with(p, "data/vendor") || qs_starts_with(p, "data/misc") ||
         qs_starts_with(p, "persist/data") || qs_starts_with(p, "mnt/vendor/persist/data")) {
-        return qs_append_rel_w(out_w, out_cap, L"C:\\Dada\\fp\\storage", p);
+        return qs_append_rel_w(out_w, out_cap, storage_root, p);
     }
     return 0;
 }

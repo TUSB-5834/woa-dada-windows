@@ -83,8 +83,10 @@ static size_t fp_vfmt(char *dst, size_t cap, const char *fmt, va_list ap) {
 }
 
 static const WCHAR kDiagPath[] = L"\\\\.\\DadaFpDiag";
-static const WCHAR kTaMdtPath[] = L"C:\\Dada\\fp\\firmware\\fingerpr_da.mdt";
-static const WCHAR kGkHandlePath[] = L"C:\\Dada\\fp\\storage\\gk_handle.bin";
+static const WCHAR kTaMdtPath[] = L"C:\\ProgramData\\Dada\\Fp\\firmware\\fingerpr_da.mdt";
+static const WCHAR kLegacyTaMdtPath[] = L"C:\\Dada\\fp\\firmware\\fingerpr_da.mdt";
+static const WCHAR kGkHandlePath[] = L"C:\\ProgramData\\Dada\\Fp\\gk_handle.bin";
+static const WCHAR kLegacyGkHandlePath[] = L"C:\\Dada\\fp\\storage\\gk_handle.bin";
 static const WCHAR kLogDir1[] = L"C:\\ProgramData\\Dada";
 static const WCHAR kLogDir2[] = L"C:\\ProgramData\\Dada\\Fp";
 static const WCHAR kLogPath[] = L"C:\\ProgramData\\Dada\\Fp\\adapter-log.txt";
@@ -420,7 +422,12 @@ int FpClientPowerOn(void) {
 
 static int load_fingerpr_da_ta(void) {
     size_t mdt_len = 0;
+    const WCHAR *used_mdt_path = kTaMdtPath;
     uint8_t *mdt = read_file_all(kTaMdtPath, &mdt_len);
+    if (!mdt) {
+        used_mdt_path = kLegacyTaMdtPath;
+        mdt = read_file_all(kLegacyTaMdtPath, &mdt_len);
+    }
     if (!mdt) {
         FpClientLog("client", "load_ta: failed to read fingerpr_da.mdt");
         return 0;
@@ -428,8 +435,8 @@ static int load_fingerpr_da_ta(void) {
 
     WCHAR base[260];
     size_t base_len = 0;
-    while (kTaMdtPath[base_len] && base_len < 250u) {
-        base[base_len] = kTaMdtPath[base_len];
+    while (used_mdt_path[base_len] && base_len < 250u) {
+        base[base_len] = used_mdt_path[base_len];
         base_len++;
     }
     base[base_len] = L'\0';
@@ -771,10 +778,25 @@ int FpClientAuthVerify(void) {
     /* 2. Load saved Windows Gatekeeper handle (or enroll once on Windows-only UID) */
     uint8_t gk_handle[256];
     size_t gk_handle_len = 0u;
+    int gk_migrated = 0;
     uint8_t *saved = read_file_all(kGkHandlePath, &gk_handle_len);
+    if (!saved) {
+        saved = read_file_all(kLegacyGkHandlePath, &gk_handle_len);
+        if (saved) gk_migrated = 1;
+    }
     if (saved && gk_handle_len > 0u && gk_handle_len <= sizeof(gk_handle)) {
         memcpy(gk_handle, saved, gk_handle_len);
         HeapFree(GetProcessHeap(), 0, saved);
+        if (gk_migrated) {
+            CreateDirectoryW(kLogDir1, NULL);
+            CreateDirectoryW(kLogDir2, NULL);
+            HANDLE hf = CreateFileW(kGkHandlePath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hf != INVALID_HANDLE_VALUE) {
+                DWORD wr = 0;
+                WriteFile(hf, gk_handle, (DWORD)gk_handle_len, &wr, NULL);
+                CloseHandle(hf);
+            }
+        }
     } else {
         if (saved) HeapFree(GetProcessHeap(), 0, saved);
         gk_handle_len = 0u;
@@ -792,9 +814,8 @@ int FpClientAuthVerify(void) {
             FpClientLog("client", "AuthVerify: gk-enroll failed gk_st=%d", gk_st);
             return 0;
         }
-        CreateDirectoryW(L"C:\\Dada", NULL);
-        CreateDirectoryW(L"C:\\Dada\\fp", NULL);
-        CreateDirectoryW(L"C:\\Dada\\fp\\storage", NULL);
+        CreateDirectoryW(kLogDir1, NULL);
+        CreateDirectoryW(kLogDir2, NULL);
         HANDLE hf = CreateFileW(kGkHandlePath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
         if (hf != INVALID_HANDLE_VALUE) {
             DWORD wr = 0;

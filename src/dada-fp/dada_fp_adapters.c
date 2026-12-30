@@ -949,7 +949,8 @@ HRESULT WINAPI WbioQueryEngineInterface(PWINBIO_ENGINE_INTERFACE *EngineInterfac
 #define DADA_DB_MAGIC            0x44424650u /* "FPBD" */
 #define DADA_DB_VERSION          1u
 
-static const WCHAR kDbPath[] = L"C:\\Dada\\fp\\storage\\winbio_db.bin";
+static const WCHAR kLegacyDbPath[] = L"C:\\Dada\\fp\\storage\\winbio_db.bin";
+static const WCHAR kDefaultDbRel[] = L"\\System32\\WinBioDatabase\\{7F2B4D10-8A54-4C9E-B1D3-90E1C2D4F5A0}.DAT";
 
 typedef struct {
     BOOL                     Used;
@@ -964,6 +965,7 @@ typedef struct {
 
 typedef struct _WINIBIO_STORAGE_CONTEXT {
     BOOL               Open;
+    WCHAR              DbPath[MAX_PATH];
     SIZE_T             ResultIndices[DADA_MAX_STORAGE_RECORDS];
     SIZE_T             ResultCount;
     SIZE_T             ResultPos;
@@ -1011,12 +1013,58 @@ static void ClearRecordsMem(DADA_STORAGE_CTX *ctx) {
     ctx->ResultPos = 0u;
 }
 
-static void SaveDbToDisk(const DADA_STORAGE_CTX *ctx) {
-    CreateDirectoryW(L"C:\\Dada", NULL);
-    CreateDirectoryW(L"C:\\Dada\\fp", NULL);
-    CreateDirectoryW(L"C:\\Dada\\fp\\storage", NULL);
+static void EnsureParentDirsW(const WCHAR *file_path) {
+    if (!file_path || !file_path[0]) return;
+    WCHAR tmp[MAX_PATH];
+    size_t len = 0u;
+    while (file_path[len] && len + 1u < MAX_PATH) {
+        tmp[len] = file_path[len];
+        len++;
+    }
+    tmp[len] = L'\0';
+    for (size_t i = 3u; i < len; i++) {
+        if (tmp[i] == L'\\' || tmp[i] == L'/') {
+            WCHAR saved = tmp[i];
+            tmp[i] = L'\0';
+            CreateDirectoryW(tmp, NULL);
+            tmp[i] = saved;
+        }
+    }
+}
 
-    HANDLE hf = CreateFileW(kDbPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+static void ResolveDbPath(DADA_STORAGE_CTX *ctx, LPCWSTR file_path) {
+    if (!ctx) return;
+    if (file_path && file_path[0]) {
+        size_t i = 0u;
+        while (file_path[i] && i + 1u < MAX_PATH) {
+            ctx->DbPath[i] = file_path[i];
+            i++;
+        }
+        ctx->DbPath[i] = L'\0';
+        return;
+    }
+    if (ctx->DbPath[0]) return;
+    WCHAR win_dir[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"SystemRoot", win_dir, MAX_PATH);
+    if (n == 0u || n >= MAX_PATH - 96u) {
+        const WCHAR *fb = L"C:\\Windows\\System32\\WinBioDatabase\\{7F2B4D10-8A54-4C9E-B1D3-90E1C2D4F5A0}.DAT";
+        size_t i = 0u;
+        while (fb[i] && i + 1u < MAX_PATH) { ctx->DbPath[i] = fb[i]; i++; }
+        ctx->DbPath[i] = L'\0';
+        return;
+    }
+    while (n > 0u && win_dir[n - 1u] == L'\\') n--;
+    size_t pos = 0u;
+    for (UINT i = 0u; i < n && pos + 1u < MAX_PATH; i++) ctx->DbPath[pos++] = win_dir[i];
+    for (size_t i = 0u; kDefaultDbRel[i] && pos + 1u < MAX_PATH; i++) ctx->DbPath[pos++] = kDefaultDbRel[i];
+    ctx->DbPath[pos] = L'\0';
+}
+
+static void SaveDbToDisk(const DADA_STORAGE_CTX *ctx) {
+    const WCHAR *path = (ctx && ctx->DbPath[0]) ? ctx->DbPath : kLegacyDbPath;
+    EnsureParentDirsW(path);
+
+    HANDLE hf = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (hf == INVALID_HANDLE_VALUE) {
         FpClientLog("storage", "SaveDbToDisk: open failed err=%lu", (unsigned long)GetLastError());
         return;
@@ -1056,8 +1104,14 @@ static void SaveDbToDisk(const DADA_STORAGE_CTX *ctx) {
 
 static void LoadDbFromDisk(DADA_STORAGE_CTX *ctx) {
     ClearRecordsMem(ctx);
-    HANDLE hf = CreateFileW(kDbPath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hf == INVALID_HANDLE_VALUE) return;
+    ResolveDbPath(ctx, NULL);
+    BOOL migrated_from_legacy = FALSE;
+    HANDLE hf = CreateFileW(ctx->DbPath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) {
+        hf = CreateFileW(kLegacyDbPath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf == INVALID_HANDLE_VALUE) return;
+        migrated_from_legacy = TRUE;
+    }
 
     DADA_DB_HDR hdr;
     DWORD rd = 0;
@@ -1102,7 +1156,11 @@ static void LoadDbFromDisk(DADA_STORAGE_CTX *ctx) {
         loaded++;
     }
     CloseHandle(hf);
-    FpClientLog("storage", "LoadDbFromDisk: loaded %u records", loaded);
+    FpClientLog("storage", "LoadDbFromDisk: loaded %u records%s", loaded,
+                migrated_from_legacy ? " (migrated from legacy)" : "");
+    if (migrated_from_legacy) {
+        SaveDbToDisk(ctx);
+    }
 }
 
 static HRESULT WINAPI StorageAttach(PWINBIO_PIPELINE Pipeline) {
@@ -1137,10 +1195,11 @@ static HRESULT WINAPI StorageCreateDatabase(
     PWINBIO_UUID Format, LPCWSTR FilePath, LPCWSTR ConnectString,
     SIZE_T IndexElementCount, SIZE_T InitialSize)
 {
-    (void)DatabaseId; (void)Factor; (void)Format; (void)FilePath;
+    (void)DatabaseId; (void)Factor; (void)Format;
     (void)ConnectString; (void)IndexElementCount; (void)InitialSize;
     if (!Pipeline || !Pipeline->StorageContext) return E_POINTER;
     DADA_STORAGE_CTX *ctx = (DADA_STORAGE_CTX *)Pipeline->StorageContext;
+    ResolveDbPath(ctx, FilePath);
     LoadDbFromDisk(ctx);
     ctx->Open = TRUE;
     return S_OK;
@@ -1149,9 +1208,10 @@ static HRESULT WINAPI StorageCreateDatabase(
 static HRESULT WINAPI StorageEraseDatabase(
     PWINBIO_PIPELINE Pipeline, PWINBIO_UUID DatabaseId, LPCWSTR FilePath, LPCWSTR ConnectString)
 {
-    (void)DatabaseId; (void)FilePath; (void)ConnectString;
+    (void)DatabaseId; (void)ConnectString;
     if (!Pipeline || !Pipeline->StorageContext) return E_POINTER;
     DADA_STORAGE_CTX *ctx = (DADA_STORAGE_CTX *)Pipeline->StorageContext;
+    ResolveDbPath(ctx, FilePath);
     if (FpClientEnsureReady()) {
         for (SIZE_T i = 0; i < DADA_MAX_STORAGE_RECORDS; i++) {
             if (ctx->Records[i].Used && ctx->Records[i].TemplateBlob && ctx->Records[i].TemplateBlobSize > 0u) {
@@ -1172,9 +1232,10 @@ static HRESULT WINAPI StorageEraseDatabase(
 static HRESULT WINAPI StorageOpenDatabase(
     PWINBIO_PIPELINE Pipeline, PWINBIO_UUID DatabaseId, LPCWSTR FilePath, LPCWSTR ConnectString)
 {
-    (void)DatabaseId; (void)FilePath; (void)ConnectString;
+    (void)DatabaseId; (void)ConnectString;
     if (!Pipeline || !Pipeline->StorageContext) return E_POINTER;
     DADA_STORAGE_CTX *ctx = (DADA_STORAGE_CTX *)Pipeline->StorageContext;
+    ResolveDbPath(ctx, FilePath);
     LoadDbFromDisk(ctx);
     ctx->Open = TRUE;
     return S_OK;

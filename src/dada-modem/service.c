@@ -683,10 +683,10 @@ static void maybe_finish_ipa_handshake(HANDLE dev, DADA_IPA_QMI_SERVER *ipaqmi, 
 }
 
 static void maybe_send_ipa_init_driver(HANDLE dev, DADA_IPA_QMI_SERVER *ipaqmi, dm_u32 mem_offset,
-                                       dm_u32 dst_node, dm_u32 dst_port) {
+                                       dm_u8 skip_uc_load, dm_u32 dst_node, dm_u32 dst_port) {
     if (ipaqmi->InitDriverSent) return;
     dm_u8 qmi_req[256], qrtr_pkt[320];
-    dm_u32 qmilen = DadaIpaBuildInitDriverReq(qmi_req, sizeof(qmi_req), ipaqmi->NextCliTxn++, mem_offset, 0u);
+    dm_u32 qmilen = DadaIpaBuildInitDriverReq(qmi_req, sizeof(qmi_req), ipaqmi->NextCliTxn++, mem_offset, skip_uc_load);
     dm_u32 qlen = DadaQrtrPackV1(qrtr_pkt, sizeof(qrtr_pkt), DADA_QRTR_TYPE_DATA,
                                  DADA_QRTR_LOCAL_NODE, DADA_MODEM_PORT_IPA_CLIENT,
                                  dst_node, dst_port, qmi_req, qmilen);
@@ -697,6 +697,7 @@ static void maybe_send_ipa_init_driver(HANDLE dev, DADA_IPA_QMI_SERVER *ipaqmi, 
         lb_str(&lb, "IPA_CLI sent INIT_DRIVER to "); lb_u32(&lb, dst_node);
         lb_str(&lb, ":"); lb_u32(&lb, dst_port);
         lb_str(&lb, " memOff="); lb_u32(&lb, mem_offset);
+        lb_str(&lb, " skipUc="); lb_u32(&lb, skip_uc_load);
         lb_str(&lb, " qmiLen="); lb_u32(&lb, qmilen);
         log_line(lb.Buf);
     }
@@ -765,6 +766,7 @@ static void run_modem_loop(int no_boot) {
 
         int ipa_started = 0;
         dm_u32 ipa_mem_off = 0;
+        dm_u8 ipa_skip_uc_load = 0u;
         if (!effective_no_boot) {
             /* Match Linux ipa_probe -> remoteproc_mpss order: bring up IPA/SMMU/SMEM497/GSI BEFORE booting MPSS. */
             DADA_MODEM_IPA_STATUS ipa_st;
@@ -773,12 +775,20 @@ static void run_modem_loop(int no_boot) {
             if (DeviceIoControl(gDev, DADA_MODEM_IPA_START_IOCTL, NULL, 0, &ipa_st, sizeof(ipa_st), &iret, NULL)) {
                 ipa_started = ipa_st.Started ? 1 : 0;
                 ipa_mem_off = ipa_st.MemOffset;
+                /* If IPA uC (HWP) is already booted (e.g. from Android before AuxiliaryOS kexec),
+                 * tell MPSS is_ssr_bootup=1 (TLV 0x18) and mark UcReady=1 so MPSS skips cold-booting HWP. */
+                ipa_skip_uc_load = (ipa_st.UcVerWord != 0u || ipa_st.UcRespWord != 0u) ? 1u : 0u;
+                if (ipa_skip_uc_load) {
+                    ipaqmi.UcReady = 1;
+                }
                 LOG_BUF lb = { { 0 }, 0 };
                 lb_str(&lb, "IPA_START started="); lb_u32(&lb, ipa_st.Started);
                 lb_str(&lb, " step="); lb_u32(&lb, ipa_st.Step);
                 lb_str(&lb, " smmu="); lb_u32(&lb, ipa_st.SmmuReady);
                 lb_str(&lb, " s2cr="); lb_u32(&lb, ipa_st.SmmuS2cr);
                 lb_str(&lb, " gsi="); lb_u32(&lb, ipa_st.GsiStatus);
+                lb_str(&lb, " ucVer="); lb_u32(&lb, ipa_st.UcVerWord);
+                lb_str(&lb, " skipUc="); lb_u32(&lb, ipa_skip_uc_load);
                 log_line(lb.Buf);
             }
 
@@ -794,6 +804,10 @@ static void run_modem_loop(int no_boot) {
             if (DeviceIoControl(gDev, DADA_MODEM_IPA_STATUS_IOCTL, NULL, 0, &ipa_st, sizeof(ipa_st), &iret, NULL)) {
                 ipa_started = ipa_st.Started ? 1 : 0;
                 ipa_mem_off = ipa_st.MemOffset;
+                ipa_skip_uc_load = (ipa_st.UcVerWord != 0u || ipa_st.UcRespWord != 0u) ? 1u : 0u;
+                if (ipa_skip_uc_load) {
+                    ipaqmi.UcReady = 1;
+                }
                 if (ipa_st.DataEnabled) {
                     ipaqmi.InitDriverSent = 1;
                     ipaqmi.InitCompleteSent = 1;
@@ -834,7 +848,7 @@ static void run_modem_loop(int no_boot) {
                         for (dm_u32 i = 0; i < snap.ServerCount; i++) {
                             if (snap.Servers[i].Service == DADA_QMI_SVC_IPA &&
                                 snap.Servers[i].Node != DADA_QRTR_LOCAL_NODE) {
-                                maybe_send_ipa_init_driver(gDev, &ipaqmi, ipa_mem_off,
+                                maybe_send_ipa_init_driver(gDev, &ipaqmi, ipa_mem_off, ipa_skip_uc_load,
                                                            snap.Servers[i].Node, snap.Servers[i].Port);
                                 break;
                             }
@@ -868,7 +882,7 @@ static void run_modem_loop(int no_boot) {
                 dm_u32 port = (dm_u32)pkt.Payload[16] | ((dm_u32)pkt.Payload[17] << 8) |
                               ((dm_u32)pkt.Payload[18] << 16) | ((dm_u32)pkt.Payload[19] << 24);
                 if (svc == DADA_QMI_SVC_IPA && ipa_started && !ipaqmi.InitDriverSent && node != DADA_QRTR_LOCAL_NODE) {
-                    maybe_send_ipa_init_driver(gDev, &ipaqmi, ipa_mem_off, node, port);
+                    maybe_send_ipa_init_driver(gDev, &ipaqmi, ipa_mem_off, ipa_skip_uc_load, node, port);
                 } else if (svc == DADA_QRTR_SVC_QWESC && node != DADA_QRTR_LOCAL_NODE) {
                     dm_u32 obj102 = 0;
                     dm_i32 res102 = -1;
