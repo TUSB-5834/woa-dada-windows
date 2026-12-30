@@ -20,6 +20,7 @@ typedef struct {
     HANDLE RxReadyEvent;
     HANDLE RxThread;
     volatile LONG Online;
+    BOOLEAN NfcCxInitialized;
     UCHAR RxBuffer[DADA_NFC_MAX_FRAME_BYTES];
 } DN_UM_CONTEXT;
 
@@ -27,6 +28,8 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DN_UM_CONTEXT, DnUmContext)
 
 DRIVER_INITIALIZE DriverEntry;
 static EVT_WDF_DRIVER_DEVICE_ADD DnUmAdd;
+static EVT_WDF_DEVICE_PREPARE_HARDWARE DnUmPrepareHardware;
+static EVT_WDF_DEVICE_RELEASE_HARDWARE DnUmReleaseHardware;
 static EVT_WDF_DEVICE_D0_ENTRY DnUmD0Entry;
 static EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED DnUmPostStart;
 static EVT_WDF_DEVICE_D0_EXIT_PRE_INTERRUPTS_DISABLED DnUmPreStop;
@@ -34,6 +37,41 @@ static EVT_WDF_DEVICE_D0_EXIT DnUmD0Exit;
 static EVT_WDF_OBJECT_CONTEXT_CLEANUP DnUmCleanup;
 static EVT_WDF_WORKITEM DnUmFaultWork;
 static EVT_NFC_CX_WRITE_NCI_PACKET DnUmWriteNciPacket;
+
+static NTSTATUS DnUmInitNfcCx(WDFDEVICE device, DN_UM_CONTEXT *c) {
+    if (c->NfcCxInitialized)
+        return STATUS_SUCCESS;
+
+    NTSTATUS st = NfcCxDeviceInitialize(device);
+    if (!NT_SUCCESS(st))
+        return st;
+    c->NfcCxInitialized = TRUE;
+
+    NFC_CX_LLCP_CONFIG llcp;
+    NFC_CX_LLCP_CONFIG_INIT(&llcp);
+    st = NfcCxSetLlcpConfig(device, &llcp);
+    if (!NT_SUCCESS(st)) {
+        c->NfcCxInitialized = FALSE;
+        (VOID)NfcCxDeviceDeinitialize(device);
+        return st;
+    }
+
+    NFC_CX_RF_DISCOVERY_CONFIG rf;
+    NFC_CX_RF_DISCOVERY_CONFIG_INIT(&rf);
+    rf.PollConfig = NFC_CX_POLL_NFC_A | NFC_CX_POLL_NFC_B |
+                    NFC_CX_POLL_NFC_F_212 | NFC_CX_POLL_NFC_F_424 |
+                    NFC_CX_POLL_NFC_15693;
+    rf.NfcIPMode = NFC_CX_NFCIP_DEFAULT;
+    rf.NfcIPTgtMode = NFC_CX_NFCIP_TGT_DEFAULT;
+    rf.NfcCEMode = NFC_CX_CE_DEFAULT;
+    st = NfcCxSetRfDiscoveryConfig(device, &rf);
+    if (!NT_SUCCESS(st)) {
+        c->NfcCxInitialized = FALSE;
+        (VOID)NfcCxDeviceDeinitialize(device);
+        return st;
+    }
+    return STATUS_SUCCESS;
+}
 
 static VOID SignalFault(DN_UM_CONTEXT *c) {
     if (InterlockedExchange(&c->Online, 0) != 0)
@@ -249,13 +287,37 @@ static NTSTATUS DnUmD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS DnUmPrepareHardware(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST translated) {
+    UNREFERENCED_PARAMETER(raw);
+    UNREFERENCED_PARAMETER(translated);
+    DN_UM_CONTEXT *c = DnUmContext(device);
+    return DnUmInitNfcCx(device, c);
+}
+
+static NTSTATUS DnUmReleaseHardware(WDFDEVICE device, WDFCMRESLIST resources) {
+    UNREFERENCED_PARAMETER(resources);
+    DN_UM_CONTEXT *c = DnUmContext(device);
+    CloseTransportHandles(c);
+    if (c->FaultWork)
+        WdfWorkItemFlush(c->FaultWork);
+    /* NfcCxDeviceDeinitialize calls WdfIoQueueStopAndPurgeSynchronously internally;
+     * it MUST run here in ReleaseHardware (never inside WDFDEVICE EvtCleanupCallback). */
+    if (c->NfcCxInitialized) {
+        c->NfcCxInitialized = FALSE;
+        (VOID)NfcCxDeviceDeinitialize(device);
+    }
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS DnUmPostStart(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
     NFC_CX_HARDWARE_EVENT ev = { STATUS_SUCCESS, HostActionStart };
     NTSTATUS st = NfcCxHardwareEvent(device, &ev);
     if (!NT_SUCCESS(st)) {
+        NFC_CX_HARDWARE_EVENT ev_stop = { STATUS_SUCCESS, HostActionStop };
+        (VOID)NfcCxHardwareEvent(device, &ev_stop);
         DN_UM_CONTEXT *c = DnUmContext(device);
         CloseTransportHandles(c);
-        Sleep(250u);
+        Sleep(400u);
         if (NT_SUCCESS(DnUmD0Entry(device, previous))) {
             NFC_CX_HARDWARE_EVENT ev2 = { STATUS_SUCCESS, HostActionStart };
             st = NfcCxHardwareEvent(device, &ev2);
@@ -281,7 +343,6 @@ static NTSTATUS DnUmD0Exit(WDFDEVICE device, WDF_POWER_DEVICE_STATE next) {
 static VOID DnUmCleanup(WDFOBJECT object) {
     DN_UM_CONTEXT *c = DnUmContext(object);
     CloseTransportHandles(c);
-    (VOID)NfcCxDeviceDeinitialize(c->Device);
 }
 
 static NTSTATUS DnUmAdd(WDFDRIVER driver, PWDFDEVICE_INIT init) {
@@ -301,6 +362,8 @@ static NTSTATUS DnUmAdd(WDFDRIVER driver, PWDFDEVICE_INIT init) {
 
     WDF_PNPPOWER_EVENT_CALLBACKS pnp;
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
+    pnp.EvtDevicePrepareHardware = DnUmPrepareHardware;
+    pnp.EvtDeviceReleaseHardware = DnUmReleaseHardware;
     pnp.EvtDeviceD0Entry = DnUmD0Entry;
     pnp.EvtDeviceD0EntryPostInterruptsEnabled = DnUmPostStart;
     pnp.EvtDeviceD0ExitPreInterruptsDisabled = DnUmPreStop;
@@ -338,25 +401,7 @@ static NTSTATUS DnUmAdd(WDFDRIVER driver, PWDFDEVICE_INIT init) {
     if (!NT_SUCCESS(st))
         return st;
 
-    st = NfcCxDeviceInitialize(device);
-    if (!NT_SUCCESS(st))
-        return st;
-
-    NFC_CX_LLCP_CONFIG llcp;
-    NFC_CX_LLCP_CONFIG_INIT(&llcp);
-    st = NfcCxSetLlcpConfig(device, &llcp);
-    if (!NT_SUCCESS(st))
-        return st;
-
-    NFC_CX_RF_DISCOVERY_CONFIG rf;
-    NFC_CX_RF_DISCOVERY_CONFIG_INIT(&rf);
-    rf.PollConfig = NFC_CX_POLL_NFC_A | NFC_CX_POLL_NFC_B |
-                    NFC_CX_POLL_NFC_F_212 | NFC_CX_POLL_NFC_F_424 |
-                    NFC_CX_POLL_NFC_15693;
-    rf.NfcIPMode = NFC_CX_NFCIP_DEFAULT;
-    rf.NfcIPTgtMode = NFC_CX_NFCIP_TGT_DEFAULT;
-    rf.NfcCEMode = NFC_CX_CE_DEFAULT;
-    return NfcCxSetRfDiscoveryConfig(device, &rf);
+    return DnUmInitNfcCx(device, c);
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path) {
