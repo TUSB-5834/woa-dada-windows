@@ -3,6 +3,8 @@
 NTSTATUS WcnStage8Init(PWDFDEVICE_INIT Init);
 NTSTATUS WcnStage8Create(PWCN_DEVICE Dev);
 NTSTATUS WcnStage8Ready(PWCN_DEVICE Dev);
+VOID WcnStage8ResetStart(PWCN_DEVICE Dev);
+VOID WcnStage8SignalAbort(PWCN_DEVICE Dev);
 BOOLEAN WcnStage8ConnectRequested(PWCN_DEVICE Dev,PWCN_JOIN J);
 VOID WcnStage8Service(PWCN_DEVICE Dev);
 VOID WcnStage8Stop(PWCN_DEVICE Dev);

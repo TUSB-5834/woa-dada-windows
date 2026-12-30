@@ -162,6 +162,20 @@ extern "C" NTSTATUS WcnStage8Create(PWCN_DEVICE D)
     St=WifiDeviceInitialize(D->Device,&C);if(!NT_SUCCESS(St))return St;
     S->Tlv.PeerVersion=WifiDeviceGetOsWdiVersion(D->Device);return STATUS_SUCCESS;
 }
+extern "C" VOID WcnStage8ResetStart(PWCN_DEVICE D)
+{
+    S8 *List[]={(S8*)D->Stage8,(S8*)D->SecondaryStage8,(S8*)D->RoleStage8};
+    for(auto S:List){
+        if(!S)continue;
+        KIRQL Irql;KeAcquireSpinLock(&S->Lock,&Irql);S->Stopped=FALSE;KeReleaseSpinLock(&S->Lock,Irql);
+        KeClearEvent(&S->ReadyEvent);
+    }
+}
+extern "C" VOID WcnStage8SignalAbort(PWCN_DEVICE D)
+{
+    auto S=(S8*)D->Stage8;
+    if(S)KeSetEvent(&S->ReadyEvent,IO_NO_INCREMENT,FALSE);
+}
 extern "C" NTSTATUS WcnStage8Ready(PWCN_DEVICE D)
 {
     auto S=(S8*)D->Stage8;LARGE_INTEGER Timeout;Timeout.QuadPart=-150000000LL;
@@ -169,6 +183,10 @@ extern "C" NTSTATUS WcnStage8Ready(PWCN_DEVICE D)
     // not DeviceAdd, only after the serialized firmware worker has real READY.
     NTSTATUS St=KeWaitForSingleObject(&S->ReadyEvent,Executive,KernelMode,FALSE,&Timeout);
     if(St==STATUS_TIMEOUT)return STATUS_IO_TIMEOUT;
+#ifdef DADA_WLAN
+    if(InterlockedCompareExchange(&D->DadaInitFailed,0,0)!=0)
+        return (NTSTATUS)InterlockedCompareExchange(&D->DadaInitFailStatus,0,0);
+#endif
     if(!NT_SUCCESS(St)||!D->Ce.WmiReady)return STATUS_DEVICE_NOT_READY;
     S->PmfAvailable=NT_SUCCESS(WcnPmfInit(D,S->J));
 

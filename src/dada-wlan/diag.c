@@ -103,6 +103,136 @@ VOID DadaWlanStage(PWCN_DEVICE d, ULONG stage, NTSTATUS status)
     DadaTrace(300 + stage, status);
 }
 
+static volatile LONG gDadaFailCount = 0;
+
+static VOID DadaWlanRegSetU32(WDFKEY key, PCWSTR name, ULONG value)
+{
+    UNICODE_STRING u;
+    RtlInitUnicodeString(&u, name);
+    (VOID)WdfRegistryAssignULong(key, &u, value);
+}
+
+VOID DadaWlanRecordFailure(PWCN_DEVICE d, ULONG stage, NTSTATUS status, ULONGLONG startMs)
+{
+    if (!d || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    WDFKEY key;
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_SET_VALUE,
+                                                       WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    ULONGLONG now = (ULONGLONG)WcnNowMs();
+    BOOLEAN cestaSleep = (InterlockedCompareExchange(&d->CestaInDrv, 0, 0) != 0);
+    ULONG wmiFlags = (d->Ce.Initialized ? 1u : 0u) |
+                     (d->Ce.WmiInitSent ? 2u : 0u) |
+                     (d->Dp.ReadyForWmi ? 4u : 0u) |
+                     (d->Ce.WmiReady ? 8u : 0u) |
+                     (d->Ce.WmiServiceReadyExt2 ? 16u : 0u) |
+                     (d->Qrtr.WlfwFound ? 32u : 0u);
+    ULONG pciId = 0xEEEEEEEEu, pcieCmd = 0xEEEEEEEEu;
+    ULONG mhiHwStatus = 0xEEEEEEEEu, mhiHwEe = 0xEEEEEEEEu, bhiStatus = 0xEEEEEEEEu;
+    ULONG mhiCtrl = 0xEEEEEEEEu, bhiTxDb = 0xEEEEEEEEu, bhiImgSize = 0xEEEEEEEEu;
+    ULONG msiStatus = 0xEEEEEEEEu, msiEnable = 0xEEEEEEEEu;
+    if (!cestaSleep) {
+        if (d->Config && d->ConfigLength >= 0x08u) {
+            pciId = READ_REGISTER_ULONG((volatile ULONG *)d->Config);
+            pcieCmd = READ_REGISTER_ULONG((volatile ULONG *)(d->Config + 0x04u));
+        }
+        if (d->Bar && d->BarLength >= (MHI_STATUS + 4u)) {
+            mhiCtrl = READ_REGISTER_ULONG((volatile ULONG *)(d->Bar + MHI_CTRL));
+            mhiHwStatus = READ_REGISTER_ULONG((volatile ULONG *)(d->Bar + MHI_STATUS));
+            if (d->Mhi.Bhi && d->Mhi.Bhi + BHI_EXECENV + 4u <= d->BarLength)
+                mhiHwEe = READ_REGISTER_ULONG((volatile ULONG *)(d->Bar + d->Mhi.Bhi + BHI_EXECENV));
+            if (d->Mhi.Bhi && d->Mhi.Bhi + BHI_STATUS + 4u <= d->BarLength)
+                bhiStatus = READ_REGISTER_ULONG((volatile ULONG *)(d->Bar + d->Mhi.Bhi + BHI_STATUS));
+            if (d->Mhi.Bhi && d->Mhi.Bhi + BHI_IMGTXDB + 4u <= d->BarLength)
+                bhiTxDb = READ_REGISTER_ULONG((volatile ULONG *)(d->Bar + d->Mhi.Bhi + BHI_IMGTXDB));
+            if (d->Mhi.Bhi && d->Mhi.Bhi + BHI_IMGSIZE + 4u <= d->BarLength)
+                bhiImgSize = READ_REGISTER_ULONG((volatile ULONG *)(d->Bar + d->Mhi.Bhi + BHI_IMGSIZE));
+        }
+        if (d->Dbi && d->DbiLength >= (DBI_MSI_INTR0_STATUS + 4u)) {
+            msiEnable = READ_REGISTER_ULONG((volatile ULONG *)(d->Dbi + DBI_MSI_INTR0_ENABLE));
+            msiStatus = READ_REGISTER_ULONG((volatile ULONG *)(d->Dbi + DBI_MSI_INTR0_STATUS));
+        }
+    }
+    DadaWlanRegSetU32(key, L"LastFailCount", (ULONG)InterlockedIncrement(&gDadaFailCount));
+    DadaWlanRegSetU32(key, L"LastFailStage", stage);
+    DadaWlanRegSetU32(key, L"LastFailStatus", (ULONG)status);
+    DadaWlanRegSetU32(key, L"LastFailWorkerStage", d->DadaStage);
+    DadaWlanRegSetU32(key, L"LastFailWorkerStatus", d->DadaStatus);
+    DadaWlanRegSetU32(key, L"LastFailAttempt", (ULONG)d->DadaInitAttempt);
+    DadaWlanRegSetU32(key, L"LastFailElapsedMs", (now >= startMs) ? (ULONG)(now - startMs) : 0u);
+    DadaWlanRegSetU32(key, L"LastFailMhiBhi", d->Mhi.Bhi);
+    DadaWlanRegSetU32(key, L"LastFailMhiReady", d->Mhi.Ready ? 1u : 0u);
+    DadaWlanRegSetU32(key, L"LastFailMhiMission", d->Mhi.MissionMode ? 1u : 0u);
+    DadaWlanRegSetU32(key, L"LastFailMhiEe", d->Mhi.Ee);
+    DadaWlanRegSetU32(key, L"LastFailMhiState", d->Mhi.DeviceState);
+    DadaWlanRegSetU32(key, L"LastFailMhiSysErr", d->Mhi.SysErr ? 1u : 0u);
+    DadaWlanRegSetU32(key, L"LastFailQmiStep", d->Qmi.Step);
+    DadaWlanRegSetU32(key, L"LastFailQmiMsg", d->DadaQmiMsg);
+    DadaWlanRegSetU32(key, L"LastFailQmiFailed", d->Qmi.Failed ? 1u : 0u);
+    DadaWlanRegSetU32(key, L"LastFailDmaGuard", d->DadaDmaGuardReason);
+    DadaWlanRegSetU32(key, L"LastFailIrqs", d->DadaInterrupts);
+    DadaWlanRegSetU32(key, L"LastFailWmiFlags", wmiFlags);
+    DadaWlanRegSetU32(key, L"LastFailPciId", pciId);
+    DadaWlanRegSetU32(key, L"LastFailPcieCmd", pcieCmd);
+    DadaWlanRegSetU32(key, L"LastFailMhiCtrl", mhiCtrl);
+    DadaWlanRegSetU32(key, L"LastFailMhiHwStatus", mhiHwStatus);
+    DadaWlanRegSetU32(key, L"LastFailMhiHwEe", mhiHwEe);
+    DadaWlanRegSetU32(key, L"LastFailBhiStatus", bhiStatus);
+    DadaWlanRegSetU32(key, L"LastFailBhiImgTxDb", bhiTxDb);
+    DadaWlanRegSetU32(key, L"LastFailBhiImgSize", bhiImgSize);
+    DadaWlanRegSetU32(key, L"LastFailSwResetCount", d->DadaSwResetCount);
+    DadaWlanRegSetU32(key, L"LastFailLtssmBefore", d->DadaLastLtssmBefore);
+    DadaWlanRegSetU32(key, L"LastFailHotRstBefore", d->DadaLastHotRstBefore);
+    DadaWlanRegSetU32(key, L"LastFailGlobalRstBefore", d->DadaLastGlobalRstBefore);
+    DadaWlanRegSetU32(key, L"LastFailGlobalRstAfter", d->DadaLastGlobalRstAfter);
+    DadaWlanRegSetU32(key, L"LastFailMhiCtrlPreRst", d->DadaLastMhiCtrlPreReset);
+    DadaWlanRegSetU32(key, L"LastFailMhiStatPreRst", d->DadaLastMhiStatusPreReset);
+    DadaWlanRegSetU32(key, L"LastFailMhiCtrlPostRst", d->DadaLastMhiCtrlPostReset);
+    DadaWlanRegSetU32(key, L"LastFailMhiStatPostRst", d->DadaLastMhiStatusPostReset);
+    DadaWlanRegSetU32(key, L"LastFailBhiSizeWritten", d->DadaLastBhiSizeWritten);
+    DadaWlanRegSetU32(key, L"LastFailBhiSeqWritten", d->DadaLastBhiSeqWritten);
+    DadaWlanRegSetU32(key, L"LastFailMhiRstClrMs", d->DadaMhiResetClearMs);
+    DadaWlanRegSetU32(key, L"LastFailMsiEnable", msiEnable);
+    DadaWlanRegSetU32(key, L"LastFailMsiStatus", msiStatus);
+    WdfRegistryClose(key);
+}
+
+VOID DadaWlanRecordOk(PWCN_DEVICE d, ULONGLONG startMs)
+{
+    if (!d || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    WDFKEY key;
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_SET_VALUE,
+                                                       WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    ULONGLONG now = (ULONGLONG)WcnNowMs();
+    BOOLEAN cestaSleep = (InterlockedCompareExchange(&d->CestaInDrv, 0, 0) != 0);
+    ULONG pcieCmd = 0xEEEEEEEEu, mhiHwStatus = 0xEEEEEEEEu, mhiHwEe = 0xEEEEEEEEu, bhiStatus = 0xEEEEEEEEu;
+    if (!cestaSleep) {
+        if (d->Config && d->ConfigLength >= 0x08u)
+            pcieCmd = READ_REGISTER_ULONG((volatile ULONG *)(d->Config + 0x04u));
+        if (d->Bar && d->BarLength >= (MHI_STATUS + 4u)) {
+            mhiHwStatus = READ_REGISTER_ULONG((volatile ULONG *)(d->Bar + MHI_STATUS));
+            if (d->Mhi.Bhi && d->Mhi.Bhi + BHI_EXECENV + 4u <= d->BarLength)
+                mhiHwEe = READ_REGISTER_ULONG((volatile ULONG *)(d->Bar + d->Mhi.Bhi + BHI_EXECENV));
+            if (d->Mhi.Bhi && d->Mhi.Bhi + BHI_STATUS + 4u <= d->BarLength)
+                bhiStatus = READ_REGISTER_ULONG((volatile ULONG *)(d->Bar + d->Mhi.Bhi + BHI_STATUS));
+        }
+    }
+    DadaWlanRegSetU32(key, L"LastOkAttempt", (ULONG)d->DadaInitAttempt);
+    DadaWlanRegSetU32(key, L"LastOkElapsedMs", (now >= startMs) ? (ULONG)(now - startMs) : 0u);
+    DadaWlanRegSetU32(key, L"LastOkPcieCmd", pcieCmd);
+    DadaWlanRegSetU32(key, L"LastOkMhiHwStatus", mhiHwStatus);
+    DadaWlanRegSetU32(key, L"LastOkMhiHwEe", mhiHwEe);
+    DadaWlanRegSetU32(key, L"LastOkBhiStatus", bhiStatus);
+    DadaWlanRegSetU32(key, L"LastOkSwResetCount", d->DadaSwResetCount);
+    DadaWlanRegSetU32(key, L"LastOkMhiCtrlPreRst", d->DadaLastMhiCtrlPreReset);
+    DadaWlanRegSetU32(key, L"LastOkMhiStatPreRst", d->DadaLastMhiStatusPreReset);
+    DadaWlanRegSetU32(key, L"LastOkMhiCtrlPostRst", d->DadaLastMhiCtrlPostReset);
+    DadaWlanRegSetU32(key, L"LastOkMhiStatPostRst", d->DadaLastMhiStatusPostReset);
+    DadaWlanRegSetU32(key, L"LastOkMhiRstClrMs", d->DadaMhiResetClearMs);
+    WdfRegistryClose(key);
+}
+
 VOID DadaWlanDeviceCleanup(WDFOBJECT object)
 {
     PWCN_DEVICE d = WcnGetDevice(object);

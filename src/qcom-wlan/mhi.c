@@ -9,7 +9,7 @@
 #include "wcn7861.h"
 #include "hotspot.h"
 
-#define MHI_BHI_TIMEOUT_MS      10000
+#define MHI_BHI_TIMEOUT_MS      3000
 #define MHI_BHIE_TIMEOUT_MS     20000
 #define MHI_READY_TIMEOUT_MS    30000
 #define MHI_MISSION_TIMEOUT_MS  60000
@@ -559,12 +559,25 @@ MhiLoadBhi (
     RtlCopyMemory (Dma.Va, Image, Size);
     KeMemoryBarrier ();
 
+    /* Ensure MHI_CTRL_RESET has cleared before submitting SBL to PBL. */
+    if (!MhiPoll (Dev, MHI_CTRL, MHI_CTRL_RESET, 0, 300)) {
+        WdfObjectDelete (Dma.Buffer);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    Start = MhiNowMs ();
+
     Sequence = MhiSequence ();
+#ifdef DADA_WLAN
+    Dev->DadaLastBhiSizeWritten = (ULONG)Size;
+    Dev->DadaLastBhiSeqWritten = Sequence;
+#endif
     WcnBarWrite (Dev, Bhi + BHI_STATUS, 0);
     WcnBarWrite (Dev, Bhi + BHI_IMGADDR_HIGH, (ULONG)(Dma.La >> 32));
     WcnBarWrite (Dev, Bhi + BHI_IMGADDR_LOW, (ULONG)Dma.La);
     WcnBarWrite (Dev, Bhi + BHI_IMGSIZE, (ULONG)Size);
+    KeMemoryBarrier ();
     WcnBarWrite (Dev, Bhi + BHI_IMGTXDB, Sequence);
+    (VOID)WcnBarRead (Dev, Bhi + BHI_IMGTXDB);
 
     while (!Dev->Stop && MhiNowMs () - Start < MHI_BHI_TIMEOUT_MS) {
         TxStatus = WcnBarRead (Dev, Bhi + BHI_STATUS) >> 30;
@@ -1020,11 +1033,24 @@ WcnMhiPowerUp (
     State = MhiState (Dev);
 
     if (State == MHI_STATE_SYS_ERR) {
+#ifdef DADA_WLAN
+        LONGLONG rstStart = MhiNowMs ();
+        /* Do not re-assert MHI_CTRL_RESET while WcnPcieSwReset's reset is still in flight. */
+        if ((WcnBarRead (Dev, MHI_CTRL) & MHI_CTRL_RESET) == 0u) {
+            WcnBarWrite (Dev, MHI_CTRL, WcnBarRead (Dev, MHI_CTRL) | MHI_CTRL_RESET);
+        }
+        if (!MhiPoll (Dev, MHI_CTRL, MHI_CTRL_RESET, 0, 1500)) {
+            Dev->DadaMhiResetClearMs = (ULONG)(MhiNowMs () - rstStart);
+            return STATUS_IO_TIMEOUT;
+        }
+        Dev->DadaMhiResetClearMs = (ULONG)(MhiNowMs () - rstStart);
+#else
         WcnBarWrite (Dev, MHI_CTRL, WcnBarRead (Dev, MHI_CTRL) | MHI_CTRL_RESET);
         if (!MhiPoll (Dev, MHI_CTRL, MHI_CTRL_RESET, 0, 10000)) {
 
             return STATUS_IO_TIMEOUT;
         }
+#endif
         WcnBarWrite (Dev, Mhi->Bhi + BHI_INTVEC, 0);
     }
 
@@ -1114,6 +1140,38 @@ WcnMhiPowerDown (
     Dev->Mhi.WakeAsserted = FALSE;
     Dev->Mhi.LpmActive = FALSE;
     Dev->Mhi.DeviceState = MHI_STATE_RESET;
+}
+
+/* Free all MHI DMA allocations and reset software state (only after thread stop + WcnMhiPowerDown). */
+VOID
+WcnMhiReset (
+    _In_ PWCN_DEVICE Dev
+    )
+{
+    PWCN_MHI Mhi = &Dev->Mhi;
+    ULONG Index;
+#define MHI_FREE(Dma) do { if ((Dma).Buffer) WdfObjectDelete ((Dma).Buffer); } while (0)
+    for (Index = 0; Index < Mhi->Amss.Segments && Index < MHI_MAX_SEGMENTS; Index++) {
+        MHI_FREE (Mhi->Amss.Segment[Index]);
+    }
+    MHI_FREE (Mhi->Amss.Vector);
+    for (Index = 0; Index < Mhi->Rddm.Segments && Index < MHI_MAX_SEGMENTS; Index++) {
+        MHI_FREE (Mhi->Rddm.Segment[Index]);
+    }
+    MHI_FREE (Mhi->Rddm.Vector);
+    for (Index = 0; Index < 2; Index++) {
+        MHI_FREE (Mhi->Chan[Index].Buffers);
+        MHI_FREE (Mhi->Chan[Index].Ring.Mem);
+    }
+    MHI_FREE (Mhi->Cmd.Mem);
+    for (Index = 0; Index < MHI_EVENT_RINGS; Index++) {
+        MHI_FREE (Mhi->Event[Index].Mem);
+    }
+    MHI_FREE (Mhi->CmdCtxt);
+    MHI_FREE (Mhi->EventCtxt);
+    MHI_FREE (Mhi->ChanCtxt);
+    RtlZeroMemory (Mhi, sizeof (*Mhi));
+#undef MHI_FREE
 }
 
 /* main.c mhi_prepare_channel: init.c mhi_init_chan_ctxt, then START and wait */

@@ -619,6 +619,12 @@ WcnPcieSwReset (
 
     if (PowerOn) {
         Value = WcnRead (Dev, WCN_PARF_LTSSM);
+#ifdef DADA_WLAN
+        Dev->DadaSwResetCount++;
+        Dev->DadaLastLtssmBefore = Value;
+        Dev->DadaLastHotRstBefore = WcnRead (Dev, WCN_GCC_PCIE_HOT_RST);
+        Dev->DadaLastGlobalRstBefore = WcnRead (Dev, WCN_SOC_GLOBAL_RESET);
+#endif
         for (Index = 0; Value != WCN_PARF_LTSSM_VALUE && Index < 5; Index++) {
             if (Value == MAXULONG) {
                 WcnSleep (5);
@@ -650,19 +656,44 @@ WcnPcieSwReset (
     Value = WcnRead (Dev, WCN_SOC_GLOBAL_RESET) | 1;
     WcnWrite (Dev, WCN_SOC_GLOBAL_RESET, Value);
     (VOID)WcnRead (Dev, WCN_SOC_GLOBAL_RESET);
+#ifdef DADA_WLAN
+    WcnSleep ((PowerOn && Dev->DadaSwResetCount > 1u) ? 50u : 10u);
+#else
     WcnSleep (10);
+#endif
     Value &= ~1UL;
     WcnWrite (Dev, WCN_SOC_GLOBAL_RESET, Value);
     (VOID)WcnRead (Dev, WCN_SOC_GLOBAL_RESET);
+#ifdef DADA_WLAN
+    WcnSleep ((PowerOn && Dev->DadaSwResetCount > 1u) ? 50u : 10u);
+#else
     WcnSleep (10);
+#endif
     Value = WcnRead (Dev, WCN_SOC_GLOBAL_RESET);
+#ifdef DADA_WLAN
+    if (PowerOn) {
+        Dev->DadaLastGlobalRstAfter = Value;
+    }
+#endif
 
     /* the window register is cleared by the global reset */
     WcnBarWrite (Dev, WCN_WINDOW_REG, WCN_WINDOW_ENABLE | Dev->Window);
     (VOID)WcnBarRead (Dev, WCN_WINDOW_REG);
 
+#ifdef DADA_WLAN
+    if (PowerOn) {
+        Dev->DadaLastMhiCtrlPreReset = WcnBarRead (Dev, MHI_CTRL);
+        Dev->DadaLastMhiStatusPreReset = WcnBarRead (Dev, MHI_STATUS);
+    }
+#endif
     WcnBarWrite (Dev, MHI_CTRL, MHI_CTRL_RESET);
     WcnSleep (10);
+#ifdef DADA_WLAN
+    if (PowerOn) {
+        Dev->DadaLastMhiCtrlPostReset = WcnBarRead (Dev, MHI_CTRL);
+        Dev->DadaLastMhiStatusPostReset = WcnBarRead (Dev, MHI_STATUS);
+    }
+#endif
 }
 
 static

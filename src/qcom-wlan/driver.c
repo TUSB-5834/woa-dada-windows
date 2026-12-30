@@ -179,16 +179,21 @@ WcnThread (
 {
     PWCN_DEVICE Dev = Context;
     NTSTATUS Status;
-
 #ifdef DADA_WLAN
+    ULONGLONG StartMs = (ULONGLONG)WcnNowMs();
+    ULONG FailStage = 2;
     DadaTrace(810, STATUS_SUCCESS);
 #endif
     Status = WcnPcieSetup (Dev); WCN_RECORD(Dev, 2, Status);
     if (NT_SUCCESS (Status)) {
+#ifdef DADA_WLAN
+        FailStage = 3;
+#endif
         Status = WcnPcieConfigSid (Dev); WCN_RECORD(Dev, 3, Status);
     }
     if (NT_SUCCESS (Status)) {
 #ifdef DADA_WLAN
+        FailStage = 4;
         Status = WcnSmmuSetup (Dev);
 #else
         Status = WcnSmmuSetup ();
@@ -202,18 +207,34 @@ WcnThread (
     return;
 #else
     if (NT_SUCCESS (Status)) {
+#ifdef DADA_WLAN
+        FailStage = 5;
+#endif
         Status = WcnReadFile (WCN_FIRMWARE_PATH, &Dev->Firmware, &Dev->FirmwareSize); WCN_RECORD(Dev, 5, Status);
     }
     if (NT_SUCCESS (Status)) {
 #ifdef DADA_WLAN
         PLATFORM_LOCK_GUARD wcnGuard = {0};
         (VOID)PlatformWcnRadioLockAcquire(&wcnGuard);
+        FailStage = 6;
 #endif
-        WcnPcieSwReset (Dev, TRUE);
-        WcnPcieMsiEnable (Dev, TRUE);
-        Status = WcnMhiPrepare (Dev); WCN_RECORD(Dev, 6, Status);
-        if (NT_SUCCESS (Status)) {
 #ifdef DADA_WLAN
+        for (ULONG bootTry = 0u; bootTry < 3u && !Dev->Stop; bootTry++) {
+            if (bootTry > 0u) {
+                DadaWlanRecordFailure(Dev, FailStage, Status, StartMs);
+                WcnMhiPowerDown(Dev);
+                WcnMhiReset(Dev);
+                WcnSleep(50u * bootTry);
+                WcnCfgWrite(Dev, 0x04, (WcnCfgRead(Dev, 0x04) & 0xffff & ~4u) | 0x0402);
+            }
+            FailStage = 6;
+            WcnPcieSwReset(Dev, TRUE);
+            WcnPcieMsiEnable(Dev, TRUE);
+            Status = WcnMhiPrepare(Dev); WCN_RECORD(Dev, 6, Status);
+            if (!NT_SUCCESS(Status)) {
+                break;
+            }
+            FailStage = 7;
             for (ULONG ctrl = 1u; ctrl < 8u; ctrl++) {
                 WcnDbiWrite(Dev, DBI_MSI_INTR0_MASK + ctrl * 0x0Cu, MAXULONG);
                 WcnDbiWrite(Dev, DBI_MSI_INTR0_ENABLE + ctrl * 0x0Cu, 0);
@@ -225,13 +246,36 @@ WcnThread (
             WcnDbiWrite(Dev, DBI_MSI_INTR0_ENABLE, MAXULONG);
             (VOID)WcnDbiRead(Dev, DBI_MSI_INTR0_STATUS);
             WcnCfgWrite(Dev, 0x04, (WcnCfgRead(Dev, 0x04) & 0xffff) | 4u);
-            if (!(WcnCfgRead(Dev, 0x04) & 4u)) Status = STATUS_DEVICE_HARDWARE_ERROR;
-            else
-#endif
+            if (!(WcnCfgRead(Dev, 0x04) & 4u)) {
+                Status = STATUS_DEVICE_HARDWARE_ERROR;
+            } else {
+                Status = WcnMhiPowerUp(Dev);
+            }
+            WCN_RECORD(Dev, 7, Status);
+            if (NT_SUCCESS(Status)) {
+                break;
+            }
+            BOOLEAN retryable = (Status == STATUS_DEVICE_NOT_READY) ||
+                                (Status == STATUS_IO_TIMEOUT && Dev->Mhi.Bhi != 0 &&
+                                 (WcnBarRead(Dev, Dev->Mhi.Bhi + BHI_STATUS) >> 30) == 0 &&
+                                 WcnBarRead(Dev, Dev->Mhi.Bhi + BHI_EXECENV) == MHI_EE_PBL);
+            if (!retryable) {
+                break;
+            }
+        }
+#else
+        WcnPcieSwReset (Dev, TRUE);
+        WcnPcieMsiEnable (Dev, TRUE);
+        Status = WcnMhiPrepare (Dev); WCN_RECORD(Dev, 6, Status);
+        if (NT_SUCCESS (Status)) {
             Status = WcnMhiPowerUp (Dev);
             WCN_RECORD(Dev, 7, Status);
         }
+#endif
         if (NT_SUCCESS (Status)) {
+#ifdef DADA_WLAN
+            FailStage = 8;
+#endif
             Status = WcnMhiStartChannels (Dev); WCN_RECORD(Dev, 8, Status);
         }
 #ifdef DADA_WLAN
@@ -243,6 +287,19 @@ WcnThread (
         ExFreePoolWithTag (Dev->Firmware, WCN_TAG);
         Dev->Firmware = NULL;
     }
+
+#ifdef DADA_WLAN
+    if (!NT_SUCCESS (Status)) {
+        if (!Dev->Stop) {
+            DadaWlanRecordFailure(Dev, FailStage, Status, StartMs);
+            InterlockedExchange(&Dev->DadaInitFailStatus, Status);
+            InterlockedExchange(&Dev->DadaInitFailed, 1);
+            WcnStage8SignalAbort(Dev);
+        }
+        PsTerminateSystemThread (Status);
+        return;
+    }
+#endif
 
     while (!Dev->Stop) {
 #ifdef DADA_WLAN
@@ -511,8 +568,13 @@ WcnEvtD0EntryPostInterruptsEnabled (
     UNREFERENCED_PARAMETER (PreviousState);
 
 #ifdef DADA_WLAN
+    ULONGLONG StartMs = (ULONGLONG)WcnNowMs();
+    InterlockedIncrement(&Dev->DadaInitAttempt);
+    InterlockedExchange(&Dev->DadaInitFailed, 0);
+    InterlockedExchange(&Dev->DadaInitFailStatus, STATUS_SUCCESS);
     DadaTrace(800, STATUS_SUCCESS);
 #endif
+    WcnStage8ResetStart (Dev);
     Dev->Stop = FALSE;
     InterlockedExchange (&Dev->DisplayOn, 1);
     if (!Dev->DisplayPowerHandle) {
@@ -552,6 +614,13 @@ WcnEvtD0EntryPostInterruptsEnabled (
     DadaTrace(803, STATUS_SUCCESS);
 #endif
     Status = WcnStage8Ready (Dev); WCN_RECORD(Dev, 20, Status);
+#ifdef DADA_WLAN
+    if (NT_SUCCESS (Status)) {
+        DadaWlanRecordOk(Dev, StartMs);
+    } else if (Status == STATUS_IO_TIMEOUT && !InterlockedCompareExchange(&Dev->DadaInitFailed, 0, 0)) {
+        DadaWlanRecordFailure(Dev, 20, Status, StartMs);
+    }
+#endif
     if (!NT_SUCCESS (Status)) {
         Dev->Stop = TRUE;
         KeSetEvent (&Dev->WorkEvent, IO_NO_INCREMENT, FALSE);
@@ -560,7 +629,13 @@ WcnEvtD0EntryPostInterruptsEnabled (
         Dev->Thread = NULL;
         WcnStage8Stop (Dev);
         WcnMhiPowerDown (Dev);
-    WcnTdlsPowerDown (Dev);
+        WcnDpCleanup (Dev);
+        WcnCeCleanup (Dev);
+        WcnQmiCleanup (Dev);
+        WcnMhiReset (Dev);
+        RtlZeroMemory (&Dev->Qrtr, sizeof (Dev->Qrtr));
+        RtlZeroMemory (&Dev->Scan, sizeof (Dev->Scan));
+        WcnTdlsPowerDown (Dev);
     }
     return Status;
 #endif
