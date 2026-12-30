@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=Biometric
 ClassGuid={53D29EF7-377C-4D14-864B-EB3A85769359}
 Provider=%Provider%
-DriverVer=12/30/2026,26.12.30.2
+DriverVer=12/30/2026,26.12.30.3
 CatalogFile=dada_fp.cat
 
 [DestinationDirs]
@@ -90,9 +90,9 @@ KmdfService=dada_fp,DadaFpWdf
 KmdfLibraryVersion=1.33
 
 [Strings]
-Provider="Dada WoA"
+Provider="Xiaomi 15 WoA Project"
 Manufacturer="Xiaomi"
-DeviceName="Xiaomi 15 QFS4008 Fingerprint Sensor"
-ServiceName="Dada QFS4008 Biometric WBDI Driver"
-OverlayServiceName="Dada QFS4008 Under-Display Fingerprint Overlay Service"
-DiskName="Dada ARM64 Fingerprint Driver Package"
+DeviceName="Qualcomm 3D Sonic Fingerprint Sensor (QFS4008)"
+ServiceName="Qualcomm 3D Sonic Fingerprint WBDI Driver"
+OverlayServiceName="Qualcomm 3D Sonic Fingerprint Overlay Service"
+DiskName="Qualcomm 3D Sonic Fingerprint Driver Package"

@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=12/27/2026,26.12.27.1
+DriverVer=12/30/2026,26.12.30.1
 CatalogFile=dada_cpupwr.cat
 PnpLockdown=1
 
@@ -30,6 +30,6 @@ LoadOrderGroup="Boot Bus Extender"
 ServiceBinary=%13%\dada_cpupwr.sys
 
 [Strings]
-Provider="Dada WoA"
-Disk="Qualcomm SM8750 CPU Power Driver"
-Service="Qualcomm SM8750 CPU Power Management"
+Provider="Xiaomi 15 WoA Project"
+Disk="Qualcomm SM8750 Power Engine Plugin Package"
+Service="Qualcomm SM8750 Power Engine Plugin"

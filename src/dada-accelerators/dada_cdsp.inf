@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider=%Provider%
-DriverVer=12/18/2026,26.12.18.1
+DriverVer=12/30/2026,26.12.30.1
 CatalogFile=dada_cdsp.cat
 PnpLockdown=1
 
@@ -46,6 +46,6 @@ dada_cdsp.sys
 dada_cdsp.sys=1
 
 [Strings]
-Provider="Dada WoA"
-Device="Xiaomi 15 Qualcomm CDSP FastRPC transport"
-Disk="Xiaomi 15 ARM64 CDSP driver"
+Provider="Xiaomi 15 WoA Project"
+Device="Qualcomm Compute DSP FastRPC"
+Disk="Qualcomm Compute DSP FastRPC Driver"

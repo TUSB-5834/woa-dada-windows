@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider=%Provider%
-DriverVer=12/14/2026,26.12.14.57
+DriverVer=12/30/2026,26.12.30.1
 CatalogFile=dada_power.cat
 PnpLockdown=1
 
@@ -45,8 +45,8 @@ KmdfLibraryVersion=1.33
 dada_power.sys
 
 [Strings]
-Provider="Dada WoA"
+Provider="Xiaomi 15 WoA Project"
 Manufacturer="Xiaomi"
-DeviceName="Xiaomi 15 Type-C and Power Controller"
-ServiceName="Dada Type-C and Power Driver"
-DiskName="Dada ARM64 Power Driver Package"
+DeviceName="USB Type-C & Power Controller (SC8585/NU1652)"
+ServiceName="USB Type-C & Power Controller Driver"
+DiskName="USB Type-C & Power Controller Package"

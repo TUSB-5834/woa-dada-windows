@@ -39,5 +39,5 @@ ErrorControl=1
 ServiceBinary=%13%\dada_npu_mcdm.sys
 Dependencies=dada_cdsp
 [Strings]
-Provider="Dada WoA"
-Description="Qualcomm Hexagon NPU (Xiaomi 15)"
+Provider="Xiaomi 15 WoA Project"
+Description="Qualcomm Hexagon NPU"

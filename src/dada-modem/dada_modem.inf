@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=12/30/2026,26.12.30.7
+DriverVer=12/30/2026,26.12.30.8
 CatalogFile=dada_modem.cat
 PnpLockdown=1
 
@@ -55,9 +55,9 @@ dada_modem.sys
 dada_modem_service.exe
 
 [Strings]
-Provider="Dada WoA"
+Provider="Xiaomi 15 WoA Project"
 Manufacturer="Xiaomi"
-DeviceName="Xiaomi 15 MPSS Modem Control Transport"
-DriverServiceName="Dada MPSS Modem Transport Driver"
-DaemonServiceName="Dada Modem RMTFS / PD-Mapper / TQFTP Service"
-DiskName="Dada ARM64 Modem Control Package"
+DeviceName="Snapdragon X80 5G Modem Control"
+DriverServiceName="Snapdragon X80 5G Modem Transport Driver"
+DaemonServiceName="Snapdragon X80 5G Modem Service"
+DiskName="Snapdragon X80 5G Modem Control Package"
