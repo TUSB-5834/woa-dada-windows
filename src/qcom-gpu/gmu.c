@@ -380,7 +380,9 @@ static NTSTATUS Configure(GPU *g) {
      * On fallback TDR retries, explicitly disable IFPC (Feature 9 = 0) so GMU boots safely.
      */
     if(g->EnableIfpc!=0u && g->ResetRetryAttempt==0u) {
-        ULONG hyst=g->IfpcHyst?g->IfpcHyst:0x1680u;
+        /* 0xEA60 = 60,000 XO ticks @ 19.2 MHz = 3.125 ms: keeps 100% idle IFPC power savings
+         * while eliminating mid-frame GX collapse/wake thrashing during 120 Hz desktop/3D bursts. */
+        ULONG hyst=g->IfpcHyst?g->IfpcHyst:0xEA60u;
         if(hyst<0x0F00u)hyst=0x0F00u;
         if(hyst>0xFFFFu)hyst=0xFFFFu;
         ULONG ifpcFeat[]={0,9u,1u,hyst};
@@ -503,10 +505,11 @@ static VOID GovernLocked(GPU *g) {
     ULONG maximum=g->PerfCount-1;
     if(g->MaxKhz)while(maximum>1 && g->PerfKhz[maximum]>g->MaxKhz)maximum--;
     KIRQL old;KeAcquireSpinLock(&g->RingLock,&old);
-    ULONGLONG completed=g->Memory.Cpu?*(volatile ULONGLONG *)g->Memory.Cpu:0;
 #ifdef QCDX_KM_8750
+    ULONGLONG completed=GpuTotalCompletedFences(g);
     BOOLEAN pending=!GpuAllRingsIdle(g);
 #else
+    ULONGLONG completed=g->Memory.Cpu?*(volatile ULONGLONG *)g->Memory.Cpu:0;
     BOOLEAN pending=g->Submitted>completed;
 #endif
     ULONGLONG lastSubmit=g->LastSubmitTime;
@@ -514,7 +517,11 @@ static VOID GovernLocked(GPU *g) {
     if(!pending)g->PendingSince=0;
     else if(!g->PendingSince || completed!=g->PendingCompleted)g->PendingSince=now;
     g->PendingCompleted=completed;
+#ifdef QCDX_KM_8750
+    BOOLEAN slow=pending && g->PendingSince && now-g->PendingSince>=400000;
+#else
     BOOLEAN slow=pending && g->PendingSince && now-g->PendingSince>=200000;
+#endif
 #ifdef QCDX_KM_8750
     BOOLEAN active=pending || (lastSubmit && now>=lastSubmit && (now-lastSubmit)<2500000ULL);
     if(!active && utilization<=2u) {
@@ -560,14 +567,15 @@ static VOID GovernLocked(GPU *g) {
 #endif
     if(temperature==MINLONG)maximum=1;
 #ifdef QCDX_KM_8750
-    BOOLEAN hold=g->RaisedAt && now>=g->RaisedAt && (now-g->RaisedAt)<1000000ULL && active;
+    BOOLEAN hold=g->RaisedAt && now>=g->RaisedAt && (now-g->RaisedAt)<1000000ULL && active &&
+                 (g->SmoothUtilPct>=25u || utilization>=25u);
     ULONG target=g->FixedKhz?GpuChooseLevel(g->PerfKhz,maximum,g->FixedKhz):
         (g->EnableSmartDvfs?
             GpuSmartDemand8750(g->PerfKhz,g->PerfIndex,utilization,g->SmoothUtilPct,
                                maximum,g->SmartDvfsTargetPct?g->SmartDvfsTargetPct:68u,slow,hold):
             GpuResponsiveDemand(g->PerfKhz,g->PerfIndex,utilization,maximum,slow,hold));
     target=g->FixedKhz?target:
-        GpuDelayDown8750(target,g->PerfIndex,utilization,maximum,active,&g->DownSamples);
+        GpuDelayDown8750(target,g->PerfIndex,utilization,g->SmoothUtilPct,maximum,active,&g->DownSamples);
 #else
     BOOLEAN hold=g->RaisedAt && now-g->RaisedAt<1000000 &&
         (pending || (lastSubmit && now-lastSubmit<=2000000));
@@ -908,6 +916,11 @@ NTSTATUS GpuIfpcSetActive(GPU *g,BOOLEAN active) {
         } else if(!active && !g->IfpcBootOobHeld) {
             status=GpuOobSet(g,GPU_OOB_BOOT_SLUMBER);
             if(NT_SUCCESS(status)) {
+                (VOID)GpuWaitActiveTransitionEx(g,10000u);
+                for(ULONG fw=0u;fw<100u && (Gr(g,REG_A6XX_GMU_AO_AHB_FENCE_CTRL) & 3u)!=0u;fw++)KeStallExecutionProcessor(5);
+                if(g->RbbmIntMask && GpuGxIsOn(g) && (Gr(g,REG_A6XX_GMU_AO_AHB_FENCE_CTRL) & 3u)==0u) {
+                    Gw(g,REG_A8XX_RBBM_INT_0_MASK,g->RbbmIntMask);
+                }
                 g->IfpcBootOobHeld=1u;
                 g->IfpcActive=0u;
             }

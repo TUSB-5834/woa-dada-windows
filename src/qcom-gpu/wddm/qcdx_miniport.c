@@ -684,14 +684,14 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     ULONG enable48BitGpuVa = 1u;
     (VOID)QcdxReadServiceDwordParam(L"Enable48BitGpuVa", &enable48BitGpuVa);
     a->Hardware.Enable48BitVa = enable48BitGpuVa ? 1u : 0u;
-    ULONG enableGmuIfpc = 2u; /* 0=off, 1=active at boot, 2=armed-safe, 3=one-shot live test (auto-disarms to 2) */
+    ULONG enableGmuIfpc = 0u; /* Default OFF (0) until IFPC+IRQ race is resolved; 1=active, 2=armed-safe, 3=one-shot */
     (VOID)QcdxReadServiceDwordParam(L"EnableGmuIfpc", &enableGmuIfpc);
     if (enableGmuIfpc >= 3u) {
         QcdxWriteServiceDwordParam(L"EnableGmuIfpc", 2u);
         enableGmuIfpc = 2u;
     }
     a->Hardware.EnableIfpc = enableGmuIfpc;
-    ULONG ifpcHyst = 0x1680u; /* 5760 XO ticks = 300 us (matches stock Xiaomi 15 kgsl) */
+    ULONG ifpcHyst = 0xEA60u; /* 60000 XO ticks = 3.125 ms: keeps idle IFPC savings without mid-frame thrash */
     (VOID)QcdxReadServiceDwordParam(L"IfpcHyst", &ifpcHyst);
     a->Hardware.IfpcHyst = ifpcHyst;
 #if defined(__clang__) && (defined(_M_ARM64) || defined(__aarch64__))
@@ -954,6 +954,12 @@ static VOID StopWorkerInternal(QCDX_ADAPTER *a, BOOLEAN stopHardware) {
     InterlockedExchange(&a->Failed, STATUS_DEVICE_NOT_READY);
     InterlockedExchange(&a->Stopping, 1);
 
+    if (a->FenceWatchdogTimer) {
+        ExDeleteTimer(a->FenceWatchdogTimer, TRUE, TRUE, NULL);
+        a->FenceWatchdogTimer = NULL;
+        InterlockedExchange(&a->FenceWatchdogArmed, 0);
+    }
+
     KeSetEvent(&a->Wake, IO_NO_INCREMENT, FALSE);
     KeSetEvent(&a->DisplayWake, IO_NO_INCREMENT, FALSE);
     KeSetEvent(&a->VsyncWake, IO_NO_INCREMENT, FALSE);
@@ -1039,6 +1045,10 @@ static NTSTATUS StartWorker(QCDX_ADAPTER *a) {
     InitializeObjectAttributes(&attributes, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
     InterlockedIncrement(&a->KernelMapGen);
     InterlockedExchange(&a->Stopping, 0);
+    InterlockedExchange(&a->FenceWatchdogArmed, 0);
+    if (!a->FenceWatchdogTimer) {
+        a->FenceWatchdogTimer = ExAllocateTimer(QcdxFenceWatchdogCallback, a, EX_TIMER_HIGH_RESOLUTION);
+    }
     NTSTATUS status = PsCreateSystemThread(&a->Thread, SYNCHRONIZE, &attributes, NULL, NULL, QcdxWorker, a);
     if (NT_SUCCESS(status) && a->EnableIrisVpu >= 2u) {
         NTSTATUS vst = PsCreateSystemThread(&a->VideoThread, SYNCHRONIZE, &attributes, NULL, NULL, QcdxVideoWorker, a);
@@ -1296,6 +1306,7 @@ static BOOLEAN InterruptRoutine(PVOID context, ULONG message) {
     QCDX_ADAPTER *a = context;
     BOOLEAN handled = FALSE;
 
+    InterlockedIncrement(&a->Hardware.IsrEntryCount);
     a->Hardware.LastRbbmInt = 0u;
     a->Hardware.LastPreFsr = 0u;
     a->Hardware.LastPreFarLo = 0u;
@@ -1338,6 +1349,18 @@ static BOOLEAN InterruptRoutine(PVOID context, ULONG message) {
     if (handled) {
         QcdxInterruptComplete(a);
         a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
+    } else {
+        if (!a->Hardware.IfpcActive && a->Hardware.Online && a->Hardware.NrRings > 1u &&
+            InterlockedCompareExchange(&a->Hardware.PreemptState, 0, 0) == GPU_PREEMPT_TRIGGERED) {
+            GpuPreemptHandleRbbmIntDirql(&a->Hardware, A8XX_RBBM_INT_0_CP_SW);
+        }
+        if (QcdxHasReadyRingIrq(a)) {
+            QcdxInterruptComplete(a);
+            if (!a->Hardware.IfpcActive && a->Hardware.Online && a->Hardware.NrRings > 1u) {
+                GpuPreemptHandleRbbmIntDirql(&a->Hardware, A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS);
+            }
+            handled = TRUE;
+        }
     }
     return handled;
 }

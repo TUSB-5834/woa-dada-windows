@@ -1119,6 +1119,7 @@ static VOID PatchPwrupReglist(GPU *g) {
      * Any register reading the Qualcomm unimplemented-register poison sentinel (0xDEAFBEAD)
      * is skipped so Gen8 silicon differences can never inject garbage on IFPC wakeup. */
     static const ULONG kIfpcPipe0Regs[]={
+        REG_A8XX_RBBM_INT_0_MASK,          /* 0x0062: must survive GX IFPC collapse so CP_CACHE_FLUSH_TS/CP_SW IRQs never go silent */
         REG_A8XX_RBBM_NC_MODE_CNTL,        /* 0x0440 */
         0x058Fu,                           /* RBBM_SLICE (qcdxkm8480 0x140577620[1]) */
         REG_A8XX_RBBM_SLICE_NC_MODE_CNTL,  /* 0x05EC */
@@ -1222,7 +1223,8 @@ static VOID PatchPwrupReglist(GPU *g) {
     Pipe(g,0);
     for(ULONG i=0u;i<RTL_NUMBER_OF(kIfpcPipe0Regs) && w+2u<=maxWords && ifpcCnt<255u;i++) {
         ULONG reg=kIfpcPipe0Regs[i];
-        ULONG val=(reg==REG_A8XX_CP_SQE_CNTL)?1u:Gr(g,reg);
+        ULONG val=(reg==REG_A8XX_CP_SQE_CNTL)?1u:
+                  (reg==REG_A8XX_RBBM_INT_0_MASK && g->RbbmIntMask)?g->RbbmIntMask:Gr(g,reg);
         if(val==0xDEAFBEADu)continue;
         out[w++]=reg;
         out[w++]=val;
@@ -1285,6 +1287,20 @@ static VOID PatchPwrupReglist(GPU *g) {
     hdr->PreemptionListLen=(unsigned char)preemptCnt;
     hdr->DynamicListLen=(unsigned short)dynCnt;
     KeMemoryBarrier();
+}
+VOID GpuUpdateIfpcPwrupReg(GPU *g,ULONG reg,ULONG value) {
+    if(!g || !g->PwrupReglist.Cpu)return;
+    GPU_PWRUP_REGLIST_HDR *hdr=(GPU_PWRUP_REGLIST_HDR *)g->PwrupReglist.Cpu;
+    GPU_U32 *out=(GPU_U32 *)(g->PwrupReglist.Cpu+sizeof(GPU_PWRUP_REGLIST_HDR));
+    ULONG ifpcCnt=(ULONG)hdr->IfpcListLen;
+    ULONG maxWords=(GPU_PWRUP_REGLIST_SIZE-sizeof(GPU_PWRUP_REGLIST_HDR))/4u;
+    for(ULONG i=0u;i<ifpcCnt && i*2u+2u<=maxWords;i++) {
+        if(out[i*2u]==reg) {
+            out[i*2u+1u]=value;
+            KeMemoryBarrier();
+            return;
+        }
+    }
 }
 static VOID UpdateDynamicPwrupReglist(GPU *g,ULONG aperture,ULONG reg,ULONG value) {
     if(!g || !g->PwrupReglist.Cpu)return;
@@ -1402,6 +1418,7 @@ static NTSTATUS Core(GPU *g) {
 #endif
     Pipe(g,0);Gw(g,REG_A8XX_CP_INTERRUPT_STATUS_MASK_GLOBAL,0xFFFFFFFF);
 #ifdef QCDX_KM_8750
+    Gw(g,REG_A8XX_RBBM_INT_CLEAR_CMD,0xFFFFFFFFu);
     g->RbbmIntMask=A8XX_RBBM_INT_0_MASK_DEFAULT;
     Gw(g,REG_A8XX_RBBM_INT_0_MASK,g->RbbmIntMask);
 #else

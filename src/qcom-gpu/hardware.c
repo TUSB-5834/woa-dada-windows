@@ -66,16 +66,16 @@ BOOLEAN GpuInterrupt(GPU *g,ULONG index) {
     if(index==0) {
         if(g->Stage<6)return FALSE;
 #ifdef QCDX_KM_8750
-        /* Match official A8xHwlDeviceHandleInterrupts (qcdxkm8480 0x140040ef4): check the
-         * always-on shadow REG_A6XX_GMU_AO_RBBM_INT_UNMASKED_STATUS (0x23B15) BEFORE asserting
-         * KEEPALIVE or touching GX so non-RBBM IRQs (GMU HFI/AO, SMMU) never stall or wake GX. */
         ULONG rbbmMask=g->RbbmIntMask;
         if(rbbmMask==0u)return FALSE;
-        ULONG aoRbbm=Gr(g,REG_A6XX_GMU_AO_RBBM_INT_UNMASKED_STATUS);
-        if(aoRbbm!=0xFFFFFFFFu && (aoRbbm & rbbmMask)==0u)return FALSE;
 
         BOOLEAN heldKeepalive=FALSE;
         if(g->IfpcActive) {
+            /* Match official A8xHwlDeviceHandleInterrupts (qcdxkm8480 0x140040ef4): check the
+             * always-on shadow REG_A6XX_GMU_AO_RBBM_INT_UNMASKED_STATUS (0x23B15) BEFORE asserting
+             * KEEPALIVE or touching GX so non-RBBM IRQs (GMU HFI/AO, SMMU) never stall or wake GX. */
+            ULONG aoRbbm=Gr(g,REG_A6XX_GMU_AO_RBBM_INT_UNMASKED_STATUS);
+            if(aoRbbm!=0xFFFFFFFFu && (aoRbbm & rbbmMask)==0u)return FALSE;
             /* GX already collapsed -> RBBM (inside GX) cannot have an active interrupt. */
             if(!GpuGxIsOn(g))return FALSE;
             /* Assert GMU_PWR_COL_KEEPALIVE (0x1F7E4, owned exclusively by DIRQL ISR)
@@ -112,6 +112,7 @@ BOOLEAN GpuInterrupt(GPU *g,ULONG index) {
         value &= rbbmMask;
         if(value) {
             g->LastRbbmInt=value;
+            InterlockedIncrement(&g->RbbmIrqCount);
             Gw(g,REG_A8XX_RBBM_INT_CLEAR_CMD,value);
             KeMemoryBarrier();
             /* Storm guard: level-wired sub-block error bits outside CP_CACHE_FLUSH_TS|CP_SW
@@ -123,6 +124,7 @@ BOOLEAN GpuInterrupt(GPU *g,ULONG index) {
                 g->RbbmIntMask=nextMask;
                 Gw(g,REG_A8XX_RBBM_INT_0_MASK,nextMask);
                 (VOID)Gr(g,REG_A8XX_RBBM_INT_0_MASK);
+                GpuUpdateIfpcPwrupReg(g,REG_A8XX_RBBM_INT_0_MASK,nextMask);
                 InterlockedIncrement(&g->RbbmErrMaskCount);
             }
             if(g->NrRings>1u)GpuPreemptHandleRbbmIntDirql(g,value);

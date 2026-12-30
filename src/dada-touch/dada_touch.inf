@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=HIDClass
 ClassGuid={745A17A0-74D3-11D0-B6FE-00A0C90F57DA}
 Provider=%Provider%
-DriverVer=12/18/2026,26.12.18.1
+DriverVer=12/30/2026,26.12.30.1
 CatalogFile=dada_touch.cat
 PnpLockdown=1
 

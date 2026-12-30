@@ -224,6 +224,19 @@ static NTSTATUS QcdxHandleMiniportEscape(QCDX_ADAPTER *a, PVOID buf, ULONG size,
                                         ext[37] = (uint32_t)a->Hardware.LastFenceStatus;
                                         ext[38] = cxUp ? (uint32_t)Gr(&a->Hardware, REG_A6XX_GMU_AHB_FENCE_RANGE_0) : 0xFFFFFFFFu;
                                     }
+                                    if (size >= sizeof(qct_escape_dada_sched_stats_t) + 172u) {
+                                        ext[39] = (uint32_t)InterlockedCompareExchange(&a->Hardware.RbbmIrqCount, 0, 0);
+                                        ext[40] = (uint32_t)a->Hardware.RbbmIntMask;
+                                        ext[41] = (uint32_t)InterlockedCompareExchange(&a->Hardware.RbbmErrMaskCount, 0, 0);
+                                        ext[42] = gxSafe ? (uint32_t)Gr(&a->Hardware, REG_A8XX_RBBM_INT_0_MASK) : 0xDEAD0000u;
+                                    }
+                                    if (size >= sizeof(qct_escape_dada_sched_stats_t) + 180u) {
+                                        ext[43] = (uint32_t)InterlockedCompareExchange(&a->Hardware.IsrEntryCount, 0, 0);
+                                        ext[44] = gxSafe ? (uint32_t)Gr(&a->Hardware, REG_A8XX_RBBM_INT_0_STATUS) : 0xDEAD0000u;
+                                    }
+                                    if (size >= sizeof(qct_escape_dada_sched_stats_t) + 184u) {
+                                        ext[45] = (uint32_t)InterlockedCompareExchange(&a->FenceWatchdogHits, 0, 0);
+                                    }
                                 }
                             }
                         }
