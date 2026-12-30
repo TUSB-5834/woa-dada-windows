@@ -684,7 +684,7 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     ULONG enable48BitGpuVa = 1u;
     (VOID)QcdxReadServiceDwordParam(L"Enable48BitGpuVa", &enable48BitGpuVa);
     a->Hardware.Enable48BitVa = enable48BitGpuVa ? 1u : 0u;
-    ULONG enableGmuIfpc = 0u; /* Default OFF (0) until IFPC+IRQ race is resolved; 1=active, 2=armed-safe, 3=one-shot */
+    ULONG enableGmuIfpc = 1u; /* Default ON (1) verified with IfpcHyst=0xEA60 + 300 us watchdog; 0=off, 2=armed-safe, 3=one-shot */
     (VOID)QcdxReadServiceDwordParam(L"EnableGmuIfpc", &enableGmuIfpc);
     if (enableGmuIfpc >= 3u) {
         QcdxWriteServiceDwordParam(L"EnableGmuIfpc", 2u);
