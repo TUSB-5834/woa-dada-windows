@@ -1959,13 +1959,19 @@ static VOID ProgramFlipPipes(QCDX_DPU *d, const QCDX_DPU_FLIP *flip) {
                 ULONG pipeOff = p->PixelY * s0->Pitch + p->PixelX * bpp;
 
                 if (d->ActiveIsTiled) {
-                    DpuWrite(d, p->Base + 0x04u, p->OrigImgSize);
-                    DpuWrite(d, p->Base + 0x08u, p->OrigSrcXy);
                     DpuWrite(d, p->Base + 0x1Cu, p->OrigAddr2);
                     DpuWrite(d, p->Base + 0x28u, p->OrigStride1);
                     DpuWrite(d, p->Base + 0x44u, p->OrigUbwcStatic44);
                     DpuWrite(d, p->Base + 0x48u, p->OrigFetchConfig48);
                 }
+                /*
+                 * Fold (PixelX, PixelY) solely into SSPP_SRC0_ADDR and clear SSPP_SRC_XY.
+                 * AuxiliaryOS handoff sets VIG1 SRC0_ADDR=fb, SRC_XY=600 (while XBL UEFI
+                 * sets SRC0_ADDR=fb+2400, SRC_XY=0); keeping OrigSrcXy double-applies the
+                 * X offset and makes VIG1 wrap into row y+1 left half (mirroring L -> R).
+                 */
+                DpuWrite(d, p->Base + 0x04u, p->OrigSrcSize);
+                DpuWrite(d, p->Base + 0x08u, 0u);
                 DpuWrite(d, p->Base + 0x14u, (ULONG)s0->Physical + pipeOff);
                 DpuWrite(d, p->Base + 0x24u, (p->OrigStride0 & 0xFFFF0000u) | (s0->Pitch & 0xFFFFu));
                 DpuWrite(d, p->Base + 0x30u, fmt);

@@ -603,7 +603,7 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     ULONG enableDpu = 1;
     (VOID)QcdxReadServiceDwordParam(L"EnableDpuDirectScanout", &enableDpu);
     a->EnableDpuDirectScanout = enableDpu;
-    ULONG enableDpuUbwc = 0;
+    ULONG enableDpuUbwc = 1;
     (VOID)QcdxReadServiceDwordParam(L"EnableDpuUbwc", &enableDpuUbwc);
     a->EnableDpuUbwc = (enableDpuUbwc != 0) && (a->ChipIdOverride == QCT_CHIP_ID_ADRENO_830);
     ULONG enableDirectFlipMpo = 0;
