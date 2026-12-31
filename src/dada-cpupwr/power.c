@@ -198,6 +198,107 @@ static NTSTATUS Shutdown(PDEVICE_OBJECT device, PIRP irp) {
         KeWaitForSingleObject(Sm.Thread, Executive, KernelMode, FALSE, NULL);
     return Finish(irp, STATUS_SUCCESS);
 }
+#define SM_FDO_MAGIC 0x57504344u /* 'DCPW' */
+typedef struct {
+    ULONG Magic;
+    PDEVICE_OBJECT Lower;
+} SM_FDO_EXT;
+
+static BOOLEAN IsFdo(PDEVICE_OBJECT device) {
+    return device && device->DeviceExtension &&
+           ((const SM_FDO_EXT *)device->DeviceExtension)->Magic == SM_FDO_MAGIC;
+}
+
+static NTSTATUS NTAPI SmSyncComplete(PDEVICE_OBJECT device, PIRP irp, PVOID ctx) {
+    UNREFERENCED_PARAMETER(device);
+    if (irp->PendingReturned)
+        KeSetEvent((PKEVENT)ctx, IO_NO_INCREMENT, FALSE);
+    return STATUS_MORE_PROCESSING_REQUIRED;
+}
+
+static NTSTATUS NTAPI SmAddDevice(PDRIVER_OBJECT driver, PDEVICE_OBJECT pdo) {
+    PDEVICE_OBJECT fdo = NULL;
+    NTSTATUS status = IoCreateDevice(driver, sizeof(SM_FDO_EXT), NULL, FILE_DEVICE_UNKNOWN,
+                                     FILE_DEVICE_SECURE_OPEN, FALSE, &fdo);
+    if (!NT_SUCCESS(status))
+        return status;
+    SM_FDO_EXT *ext = (SM_FDO_EXT *)fdo->DeviceExtension;
+    ext->Magic = SM_FDO_MAGIC;
+    ext->Lower = IoAttachDeviceToDeviceStack(fdo, pdo);
+    if (!ext->Lower) {
+        IoDeleteDevice(fdo);
+        return STATUS_NO_SUCH_DEVICE;
+    }
+    fdo->Flags |= DO_POWER_PAGABLE;
+    fdo->Flags &= ~DO_DEVICE_INITIALIZING;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS NTAPI SmPnp(PDEVICE_OBJECT device, PIRP irp) {
+    if (!IsFdo(device))
+        return Finish(irp, STATUS_INVALID_DEVICE_REQUEST);
+    SM_FDO_EXT *ext = (SM_FDO_EXT *)device->DeviceExtension;
+    PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(irp);
+    switch (sp->MinorFunction) {
+    case IRP_MN_START_DEVICE: {
+        KEVENT done;
+        KeInitializeEvent(&done, NotificationEvent, FALSE);
+        IoCopyCurrentIrpStackLocationToNext(irp);
+        IoSetCompletionRoutine(irp, SmSyncComplete, &done, TRUE, TRUE, TRUE);
+        NTSTATUS status = IoCallDriver(ext->Lower, irp);
+        if (status == STATUS_PENDING) {
+            KeWaitForSingleObject(&done, Executive, KernelMode, FALSE, NULL);
+            status = irp->IoStatus.Status;
+        }
+        return Finish(irp, status);
+    }
+    case IRP_MN_QUERY_STOP_DEVICE:
+    case IRP_MN_QUERY_REMOVE_DEVICE:
+        if (Sm.PluginRegistered)
+            return Finish(irp, STATUS_UNSUCCESSFUL);
+        irp->IoStatus.Status = STATUS_SUCCESS;
+        IoSkipCurrentIrpStackLocation(irp);
+        return IoCallDriver(ext->Lower, irp);
+    case IRP_MN_CANCEL_STOP_DEVICE:
+    case IRP_MN_CANCEL_REMOVE_DEVICE:
+    case IRP_MN_SURPRISE_REMOVAL:
+        irp->IoStatus.Status = STATUS_SUCCESS;
+        IoSkipCurrentIrpStackLocation(irp);
+        return IoCallDriver(ext->Lower, irp);
+    case IRP_MN_REMOVE_DEVICE: {
+        PDEVICE_OBJECT lower = ext->Lower;
+        irp->IoStatus.Status = STATUS_SUCCESS;
+        IoSkipCurrentIrpStackLocation(irp);
+        NTSTATUS status = IoCallDriver(lower, irp);
+        IoDetachDevice(lower);
+        IoDeleteDevice(device);
+        return status;
+    }
+    default:
+        IoSkipCurrentIrpStackLocation(irp);
+        return IoCallDriver(ext->Lower, irp);
+    }
+}
+
+static NTSTATUS NTAPI SmPower(PDEVICE_OBJECT device, PIRP irp) {
+    PoStartNextPowerIrp(irp);
+    if (IsFdo(device)) {
+        SM_FDO_EXT *ext = (SM_FDO_EXT *)device->DeviceExtension;
+        IoSkipCurrentIrpStackLocation(irp);
+        return PoCallDriver(ext->Lower, irp);
+    }
+    return Finish(irp, STATUS_SUCCESS);
+}
+
+static NTSTATUS NTAPI SmSystemControl(PDEVICE_OBJECT device, PIRP irp) {
+    if (IsFdo(device)) {
+        SM_FDO_EXT *ext = (SM_FDO_EXT *)device->DeviceExtension;
+        IoSkipCurrentIrpStackLocation(irp);
+        return IoCallDriver(ext->Lower, irp);
+    }
+    return Finish(irp, irp->IoStatus.Status);
+}
+
 static VOID Unload(PDRIVER_OBJECT driver) {
     if (Sm.DisplayPowerHandle) {
         (VOID)PoUnregisterPowerSettingCallback(Sm.DisplayPowerHandle);
@@ -209,8 +310,10 @@ static VOID Unload(PDRIVER_OBJECT driver) {
         KeWaitForSingleObject(Sm.Thread, Executive, KernelMode, FALSE, NULL);
         ObDereferenceObject(Sm.Thread);
     }
-    if (Sm.ShutdownRegistered)
-        IoUnregisterShutdownNotification(driver->DeviceObject);
+    if (Sm.ShutdownRegistered && Sm.ControlDevice) {
+        IoUnregisterShutdownNotification(Sm.ControlDevice);
+        Sm.ShutdownRegistered = FALSE;
+    }
     SmDeleteControlDevice(driver);
     SmScmiClose();
     SmThermalClose();
@@ -234,6 +337,10 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path) {
         Sm.Core[c].Number = c;
     for (ULONG i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++)
         driver->MajorFunction[i] = Reject;
+    driver->DriverExtension->AddDevice = SmAddDevice;
+    driver->MajorFunction[IRP_MJ_PNP] = SmPnp;
+    driver->MajorFunction[IRP_MJ_POWER] = SmPower;
+    driver->MajorFunction[IRP_MJ_SYSTEM_CONTROL] = SmSystemControl;
     driver->MajorFunction[IRP_MJ_SHUTDOWN] = Shutdown;
     driver->MajorFunction[IRP_MJ_CREATE] = SmCreateClose;
     driver->MajorFunction[IRP_MJ_CLOSE] = SmCreateClose;
@@ -280,7 +387,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path) {
     PDEVICE_OBJECT device;
     HANDLE thread;
     status = SmCreateControlDevice(driver);
-    device = driver->DeviceObject;
+    device = Sm.ControlDevice;
     if (!NT_SUCCESS(status))
         goto fail;
     status = IoRegisterShutdownNotification(device);

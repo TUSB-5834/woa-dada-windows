@@ -931,11 +931,11 @@ static NTSTATUS IrisMapSmmuStreams(QCDX_IRIS_STATE *s) {
     return NT_SUCCESS(st) ? STATUS_DEVICE_CONFIGURATION_ERROR : st;
 }
 
-static NTSTATUS IrisReadFirmwareFile(const WCHAR *pathStr, PUCHAR *outBuf, ULONG *outBytes) {
+static NTSTATUS IrisReadFirmwareFileInDir(HANDLE rootDir, const WCHAR *pathStr, PUCHAR *outBuf, ULONG *outBytes) {
     UNICODE_STRING path;
     RtlInitUnicodeString(&path, pathStr);
     OBJECT_ATTRIBUTES oa;
-    InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, rootDir, NULL);
 
     HANDLE h = NULL;
     IO_STATUS_BLOCK iosb;
@@ -975,12 +975,26 @@ static NTSTATUS IrisReadFirmwareFile(const WCHAR *pathStr, PUCHAR *outBuf, ULONG
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS IrisReadFirmwareFile(const WCHAR *pathStr, PUCHAR *outBuf, ULONG *outBytes) {
+    return IrisReadFirmwareFileInDir(NULL, pathStr, outBuf, outBytes);
+}
+
 static NTSTATUS IrisLoadAndAuthFirmware(QCDX_IRIS_STATE *s) {
     if (s->PasBooted) return STATUS_SUCCESS;
 
     PUCHAR fw = NULL;
     ULONG fwLen = 0;
-    NTSTATUS st = IrisReadFirmwareFile(L"\\??\\C:\\Dada\\M3\\firmware\\vpu35_4v.mbn", &fw, &fwLen);
+    NTSTATUS st = STATUS_OBJECT_NAME_NOT_FOUND;
+    if (DadaGpuDriverObject) {
+        HANDLE drvDir = NULL;
+        if (NT_SUCCESS(IoGetDriverDirectory(DadaGpuDriverObject, DriverDirectoryImage, 0, &drvDir)) && drvDir) {
+            st = IrisReadFirmwareFileInDir(drvDir, L"vpu35_4v.mbn", &fw, &fwLen);
+            ZwClose(drvDir);
+        }
+    }
+    if (!NT_SUCCESS(st)) {
+        st = IrisReadFirmwareFile(L"\\??\\C:\\Dada\\M3\\firmware\\vpu35_4v.mbn", &fw, &fwLen);
+    }
     if (!NT_SUCCESS(st)) {
         st = IrisReadFirmwareFile(L"\\SystemRoot\\System32\\drivers\\vpu35_4v.mbn", &fw, &fwLen);
     }

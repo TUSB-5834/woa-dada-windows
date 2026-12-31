@@ -137,6 +137,7 @@ typedef struct {
     ULONGLONG LastSample;
     KEVENT Wake;
     PETHREAD Thread;
+    PDEVICE_OBJECT ControlDevice;
     BOOLEAN ShutdownRegistered;
     PUCHAR Thermal[2];
     volatile LONG CoolingBand[2];

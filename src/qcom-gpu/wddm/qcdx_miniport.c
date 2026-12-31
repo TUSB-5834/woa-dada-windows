@@ -647,7 +647,7 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     ULONG hdrToneMapMode = 1u;
     (VOID)QcdxReadServiceDwordParam(L"HdrToneMapMode", &hdrToneMapMode);
     a->HdrToneMapMode = (hdrToneMapMode <= 1u) ? hdrToneMapMode : 1u;
-    ULONG enableMultiNode = 0;
+    ULONG enableMultiNode = 1u;
     (VOID)QcdxReadServiceDwordParam(L"EnableMultiNode", &enableMultiNode);
     a->EnableMultiNode = (enableMultiNode != 0u) ? 1u : 0u;
     ULONG enableHwSchedInit = 1u;
@@ -657,10 +657,10 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     (VOID)QcdxReadServiceDwordParam(L"EnableNativeGpuFence", &enableNativeGpuFence);
     a->EnableNativeGpuFence = (enableNativeGpuFence != 0u) ? 1u : 0u;
     a->NativeGpuFenceActive = FALSE;
-    ULONG enableGgpmCounters = 0;
+    ULONG enableGgpmCounters = 1u;
     (VOID)QcdxReadServiceDwordParam(L"EnableGgpmCounters", &enableGgpmCounters);
     a->EnableGgpmCounters = (enableGgpmCounters != 0u) ? 1u : 0u;
-    ULONG enableIrisVpu = 0;
+    ULONG enableIrisVpu = 2u;
     (VOID)QcdxReadServiceDwordParam(L"EnableIrisVpu", &enableIrisVpu);
     a->EnableIrisVpu = (enableIrisVpu > 2u) ? 2u : enableIrisVpu;
     ExInitializeRundownProtection(&a->IrisVpuRundown);
@@ -1544,7 +1544,7 @@ static NTSTATUS SetPowerState(PVOID context, ULONG uid, DEVICE_POWER_STATE state
     if (state != PowerDeviceD0) {
         if (a->Thread) StopWorkerInternal(a, FALSE);
         {
-            ULONG enableSlumber = 0u;
+            ULONG enableSlumber = 2u;
             (VOID)QcdxReadServiceDwordParam(L"EnableGmuSlumber", &enableSlumber);
             if (a->Hardware.Online) {
                 if (enableSlumber != 0u) InterlockedExchange(&a->GmuSlumbered, 1);
