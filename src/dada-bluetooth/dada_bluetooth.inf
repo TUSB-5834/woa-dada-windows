@@ -38,6 +38,10 @@ ServiceType=1
 StartType=3
 ErrorControl=1
 ServiceBinary=%13%\dada_bluetooth.sys
+AddReg=Qbt.Params
+
+[Qbt.Params]
+HKR,Parameters,EnableBluetooth,0x00010003,1
 
 [Qbt.NT.Wdf]
 KmdfService=dada_bluetooth,Qbt.Wdf

@@ -21,6 +21,7 @@ dada_cam_avstream.sys=1
 
 [Dada.NTarm64.10.0...26100]
 %DeviceDesc%=DadaCamAvstream,ROOT\DADACAM_AVSTREAM
+%DeviceDesc%=DadaCamAvstream,ACPI\DADA000D
 
 [DadaCamAvstream.NT]
 Include=ks.inf,KSCAPTUR.inf

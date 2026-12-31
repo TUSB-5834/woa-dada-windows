@@ -22,6 +22,7 @@ dada_sensors_service.exe=1
 
 [Dada.NTarm64.10.0...26100]
 %DeviceName%=DadaSensors,ROOT\DADASENSORS
+%DeviceName%=DadaSensors,ACPI\DADA0006
 
 [DadaSensors.NT]
 CopyFiles=DriverCopy

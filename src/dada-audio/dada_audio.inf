@@ -21,6 +21,7 @@ dada_audio.sys=1
 
 [Xiaomi.NTARM64.10.0...22000]
 %DeviceDesc%=DadaAudio_Install,ROOT\DADAAUDIO
+%DeviceDesc%=DadaAudio_Install,ACPI\DADA0007
 
 [DadaAudio_Install.NT]
 Include=ks.inf,wdmaudio.inf

@@ -10,6 +10,7 @@ PnpLockdown=1
 %Provider%=Models,NTarm64.10.0...22000
 [Models.NTarm64.10.0...22000]
 %Description%=Install,ROOT\DADABATTERY
+%Description%=Install,ACPI\DADA0008
 [Install.NT]
 CopyFiles=CopyDriver
 [DestinationDirs]

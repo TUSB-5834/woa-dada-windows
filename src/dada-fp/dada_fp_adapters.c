@@ -346,20 +346,42 @@ static DWORD WINAPI SensorCaptureWorker(LPVOID Param) {
         FpClientLog("sensor", "CaptureWorker: IDENTIFY/VERIFY start (purpose=%u)", (unsigned)ctx->CapturePurpose);
         ctx->LastEnrollProgress = 0u;
         int overlay_shown = 0;
-        int non_match_streak = 0;
+        int non_match_count = 0;
+        ULONGLONG last_non_match_tick = 0ULL;
+        static volatile LONG gWaitFodLift = 0;
         while (WaitForSingleObject(ctx->CancelEvent, 0) != WAIT_OBJECT_0) {
             if (IsSensorPaused(ctx)) {
                 overlay_shown = 0;
-                non_match_streak = 0;
+                non_match_count = 0;
+                last_non_match_tick = 0ULL;
+                InterlockedExchange(&gWaitFodLift, 0);
                 if (!WaitWhilePaused(ctx)) break;
             }
             if (!overlay_shown) {
                 FpClientSetOverlay(DADA_FP_OVERLAY_IDENTIFY, 0u);
                 overlay_shown = 1;
             }
+            /* Gate ultrasonic identify on physical touch inside the FOD area when
+             * dada_touch exposes live contacts (eliminates empty-glass false rejections). */
+            int in_fod = 0;
+            int touch_gated = FpClientTouchInFod(&in_fod);
+            if (touch_gated) {
+                if (!in_fod) {
+                    InterlockedExchange(&gWaitFodLift, 0);
+                    non_match_count = 0;
+                    last_non_match_tick = 0ULL;
+                    if (WaitForSingleObject(ctx->CancelEvent, 30) == WAIT_OBJECT_0) break;
+                    continue;
+                }
+                if (InterlockedCompareExchange(&gWaitFodLift, 0, 0) != 0) {
+                    if (WaitForSingleObject(ctx->CancelEvent, 40) == WAIT_OBJECT_0) break;
+                    continue;
+                }
+            }
             DADA_FP_SAMPLE_PAYLOAD sample;
             if (!FpClientIdentifyOnce("0", &sample)) {
-                non_match_streak = 0;
+                non_match_count = 0;
+                last_non_match_tick = 0ULL;
                 FpClientLog("sensor", "CaptureWorker: identify IOCTL fail");
                 (void)FpClientEnsureReady();
                 if (WaitForSingleObject(ctx->CancelEvent, 300) == WAIT_OBJECT_0) break;
@@ -368,18 +390,22 @@ static DWORD WINAPI SensorCaptureWorker(LPVOID Param) {
             /* If screen turned off / standby started mid-capture, discard sample and pause */
             if (IsSensorPaused(ctx)) {
                 overlay_shown = 0;
-                non_match_streak = 0;
+                non_match_count = 0;
+                last_non_match_tick = 0ULL;
                 continue;
             }
             if (sample.QfpStatus != 0) {
-                non_match_streak = 0;
+                non_match_count = 0;
+                last_non_match_tick = 0ULL;
                 FpClientLog("sensor", "CaptureWorker: identify qfp st=%d", sample.QfpStatus);
                 (void)FpClientEnsureReady();
                 if (WaitForSingleObject(ctx->CancelEvent, 300) == WAIT_OBJECT_0) break;
                 continue;
             }
             if (sample.Matched == 1) {
-                non_match_streak = 0;
+                non_match_count = 0;
+                last_non_match_tick = 0ULL;
+                InterlockedExchange(&gWaitFodLift, 0);
                 FpClientLog("sensor", "CaptureWorker: identify MATCH fid=%s", sample.FingerId);
                 FpClientSetOverlay(DADA_FP_OVERLAY_MATCHED, 100u);
                 if (PackSampleToCaptureBuf(ctx, &sample)) {
@@ -390,19 +416,34 @@ static DWORD WINAPI SensorCaptureWorker(LPVOID Param) {
                 }
                 break;
             }
-            /* Real non-matching finger touched sensor: Qualcomm QFP returns -1 (NO_MATCH),
-             * -12 (anti-spoof/mismatch), or 0. Require 2 consecutive non-match frames (~80ms
-             * apart) so single-frame empty-glass ultrasonic glitches never trigger a phantom
-             * "Couldn't recognize your fingerprint" popup or wake standby. */
             if (sample.Matched == 0 || sample.Matched == -1 || sample.Matched == -12) {
-                non_match_streak++;
-                if (non_match_streak < 2) {
-                    FpClientLog("sensor", "CaptureWorker: transient non-match matched=%d (streak=%d), rechecking",
-                                sample.Matched, non_match_streak);
-                    if (WaitForSingleObject(ctx->CancelEvent, 80) == WAIT_OBJECT_0) break;
-                    continue;
+                if (touch_gated) {
+                    /* Finger is physically on FOD: give 1 quick retry (30ms) in case finger
+                     * was still settling, then confirm non-match immediately. */
+                    if (non_match_count == 0) {
+                        non_match_count = 1;
+                        if (WaitForSingleObject(ctx->CancelEvent, 30) == WAIT_OBJECT_0) break;
+                        continue;
+                    }
+                    InterlockedExchange(&gWaitFodLift, 1);
+                } else {
+                    /* Fallback when touch gating is unavailable: 2.0s sliding window */
+                    ULONGLONG now = GetTickCount64();
+                    if (last_non_match_tick != 0ULL && (now - last_non_match_tick) <= 2000ULL) {
+                        non_match_count++;
+                    } else {
+                        non_match_count = 1;
+                    }
+                    last_non_match_tick = now;
+                    if (non_match_count < 2) {
+                        FpClientLog("sensor", "CaptureWorker: transient non-match matched=%d (count=%d), rechecking",
+                                    sample.Matched, non_match_count);
+                        if (WaitForSingleObject(ctx->CancelEvent, 80) == WAIT_OBJECT_0) break;
+                        continue;
+                    }
                 }
-                FpClientLog("sensor", "CaptureWorker: identify NON-MATCH matched=%d (confirmed)", sample.Matched);
+                FpClientLog("sensor", "CaptureWorker: identify NON-MATCH matched=%d (confirmed, touchGated=%d)",
+                            sample.Matched, touch_gated);
                 FpClientSetOverlay(DADA_FP_OVERLAY_REJECTED, 0u);
                 sample.Matched = 0;
                 sample.FingerId[0] = '\0';
@@ -415,9 +456,15 @@ static DWORD WINAPI SensorCaptureWorker(LPVOID Param) {
                 (void)WaitForSingleObject(ctx->CancelEvent, 400);
                 break;
             }
-            /* Empty glass (-16), low coverage (-3), idle (-2/-100) -> keep waiting */
-            non_match_streak = 0;
-            if (WaitForSingleObject(ctx->CancelEvent, 180) == WAIT_OBJECT_0) break;
+            if (touch_gated) {
+                if (WaitForSingleObject(ctx->CancelEvent, 40) == WAIT_OBJECT_0) break;
+            } else {
+                if (last_non_match_tick != 0ULL && (GetTickCount64() - last_non_match_tick) > 2000ULL) {
+                    non_match_count = 0;
+                    last_non_match_tick = 0ULL;
+                }
+                if (WaitForSingleObject(ctx->CancelEvent, 180) == WAIT_OBJECT_0) break;
+            }
             continue;
         }
         if (ctx->CaptureHr != S_OK) {
@@ -971,8 +1018,8 @@ static HRESULT WINAPI EngineCreateEnrollment(PWINBIO_PIPELINE Pipeline) {
         ctx->EnrollmentOpen = FALSE;
     }
 
-    if (!FpClientEnsureReady()) {
-        FpClientLog("engine", "CreateEnrollment: EnsureReady failed");
+    if (!FpClientPrepareEnrollSession()) {
+        FpClientLog("engine", "CreateEnrollment: PrepareEnrollSession failed");
         return WINBIO_E_INVALID_DEVICE_STATE;
     }
 

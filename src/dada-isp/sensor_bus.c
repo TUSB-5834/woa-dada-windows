@@ -13,6 +13,7 @@
 #include "sensor_bus.h"
 #include "isp.h"
 #include "../platform/lock.h"
+#include "../platform/pkg_dir.h"
 #include "../qcom-cam/csiphy-regs.h"
 #include "../qcom-cam/cphy-lanes.h"
 
@@ -2448,18 +2449,34 @@ static NTSTATUS SbTryLoadRegBlobFile(const DADA_LENS_DESC *lens, const CHAR *blo
                                      PUCHAR *out_pool, DADA_PARSED_REG_BLOB *out_parsed) {
     if (!lens || !blob_name || !blob_name[0]) return STATUS_OBJECT_NAME_NOT_FOUND;
 
-    static const WCHAR kPrefix[] = L"\\??\\C:\\ProgramData\\Dada\\Isp\\";
-    WCHAR path[260];
-    ULONG pos = 0u;
-    for (ULONG i = 0; kPrefix[i] && pos + 2u < RTL_NUMBER_OF(path); i++) path[pos++] = kPrefix[i];
-    for (ULONG i = 0; blob_name[i] && pos + 1u < RTL_NUMBER_OF(path); i++) {
-        path[pos++] = (WCHAR)(UCHAR)blob_name[i];
-    }
-    path[pos] = L'\0';
-
+    WCHAR path[DADA_PKG_DIR_MAX_CHARS];
     PUCHAR raw = NULL;
     ULONG raw_sz = 0u;
-    NTSTATUS st = SbReadKernelFile(path, &raw, &raw_sz, DADA_SENSOR_MAX_REG_BLOB_BYTES);
+    NTSTATUS st = STATUS_OBJECT_NAME_NOT_FOUND;
+
+    /* Prefer sensor register blobs packaged in DriverStore (%13%\isp\). */
+    WCHAR rel[128];
+    ULONG rpos = 0u;
+    static const WCHAR kRelPrefix[] = L"isp\\";
+    for (ULONG i = 0; kRelPrefix[i] && rpos + 2u < RTL_NUMBER_OF(rel); i++) rel[rpos++] = kRelPrefix[i];
+    for (ULONG i = 0; blob_name[i] && rpos + 1u < RTL_NUMBER_OF(rel); i++) rel[rpos++] = (WCHAR)(UCHAR)blob_name[i];
+    rel[rpos] = L'\0';
+    if (DadaPkgDirBuildPath(rel, path, RTL_NUMBER_OF(path))) {
+        st = SbReadKernelFile(path, &raw, &raw_sz, DADA_SENSOR_MAX_REG_BLOB_BYTES);
+    }
+
+    /* Fallback to legacy C:\ProgramData\Dada\Isp\. */
+    if (!NT_SUCCESS(st) || !raw) {
+        static const WCHAR kPrefix[] = L"\\??\\C:\\ProgramData\\Dada\\Isp\\";
+        ULONG pos = 0u;
+        for (ULONG i = 0; kPrefix[i] && pos + 2u < RTL_NUMBER_OF(path); i++) path[pos++] = kPrefix[i];
+        for (ULONG i = 0; blob_name[i] && pos + 1u < RTL_NUMBER_OF(path); i++) {
+            path[pos++] = (WCHAR)(UCHAR)blob_name[i];
+        }
+        path[pos] = L'\0';
+        st = SbReadKernelFile(path, &raw, &raw_sz, DADA_SENSOR_MAX_REG_BLOB_BYTES);
+    }
+
     if (NT_SUCCESS(st) && raw) {
         if (DadaSensorParseRegBlob(raw, raw_sz, lens, out_parsed) == 0) {
             *out_pool = raw;

@@ -17,6 +17,7 @@ dada_npu_mcdm.sys=1
 [Devices.NTarm64.10.0...26100]
 %Description%=Install,ACPI\DADANPU
 %Description%=Install,ROOT\DADANPU
+%Description%=Install,ACPI\DADA000A
 [Install.NT]
 CopyFiles=DriverCopy
 AddReg=AdapterReg

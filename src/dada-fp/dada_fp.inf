@@ -25,6 +25,7 @@ dada_fp_storage.dll=1
 
 [Dada.NTarm64.10.0...26100]
 %DeviceName%=DadaFp,ROOT\DADAFP
+%DeviceName%=DadaFp,ACPI\DADA0003
 
 [DadaFp.NT]
 CopyFiles=DriverCopy,PlugInsCopy

@@ -5,6 +5,8 @@
 #ifdef DADA_WLAN
 #include "../dada-touch/drv/entry_trace.h"
 #include "../platform/lock.h"
+#define DADA_PKG_DIR_DEFINE
+#include "../platform/pkg_dir.h"
 #define WCN_FIRMWARE_PATH L"\\SystemRoot\\System32\\drivers\\dada-wlan\\amss.bin"
 DRIVER_INITIALIZE DadaWlanImageEntry;
 DRIVER_INITIALIZE FxDriverEntry;
@@ -71,17 +73,42 @@ WcnReadFile (
     UNICODE_STRING Name;
     IO_STATUS_BLOCK Iosb;
     FILE_STANDARD_INFORMATION Info;
-    HANDLE File;
+    HANDLE File = NULL;
     PUCHAR Buffer;
-    NTSTATUS Status;
+    NTSTATUS Status = STATUS_OBJECT_NAME_NOT_FOUND;
 
     *Data = NULL;
     *Size = 0;
 
-    RtlInitUnicodeString (&Name, Path);
-    InitializeObjectAttributes (&Attributes, &Name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
-    Status = ZwCreateFile (&File, GENERIC_READ | SYNCHRONIZE, &Attributes, &Iosb, NULL, FILE_ATTRIBUTE_NORMAL,
-                           FILE_SHARE_READ, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+#ifdef DADA_WLAN
+    /* Prefer firmware packaged in DriverStore (%13%\dada-wlan\). */
+    {
+        const WCHAR *leaf = Path;
+        for (const WCHAR *p = Path; *p; p++) {
+            if (*p == L'\\' || *p == L'/') leaf = p + 1;
+        }
+        WCHAR rel[96];
+        WCHAR pkgPath[DADA_PKG_DIR_MAX_CHARS];
+        UNICODE_STRING relU;
+        RtlInitEmptyUnicodeString(&relU, rel, sizeof(rel));
+        if (*leaf &&
+            NT_SUCCESS(RtlAppendUnicodeToString(&relU, L"dada-wlan\\")) &&
+            NT_SUCCESS(RtlAppendUnicodeToString(&relU, leaf)) &&
+            DadaPkgDirBuildPath(rel, pkgPath, RTL_NUMBER_OF(pkgPath))) {
+            RtlInitUnicodeString(&Name, pkgPath);
+            InitializeObjectAttributes(&Attributes, &Name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+            Status = ZwCreateFile(&File, GENERIC_READ | SYNCHRONIZE, &Attributes, &Iosb, NULL, FILE_ATTRIBUTE_NORMAL,
+                                  FILE_SHARE_READ, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+        }
+    }
+    if (!NT_SUCCESS(Status))
+#endif
+    {
+        RtlInitUnicodeString (&Name, Path);
+        InitializeObjectAttributes (&Attributes, &Name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+        Status = ZwCreateFile (&File, GENERIC_READ | SYNCHRONIZE, &Attributes, &Iosb, NULL, FILE_ATTRIBUTE_NORMAL,
+                               FILE_SHARE_READ, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+    }
     if (!NT_SUCCESS (Status)) {
         return Status;
     }
@@ -758,6 +785,9 @@ DriverEntry (
     )
 {
     WDF_DRIVER_CONFIG Config;
+#ifdef DADA_WLAN
+    DadaPkgDirSave(RegistryPath);
+#endif
 
     WDF_DRIVER_CONFIG_INIT (&Config, WcnEvtDeviceAdd);
     return WdfDriverCreate (DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &Config, WDF_NO_HANDLE);

@@ -507,8 +507,11 @@ static void seed_persist_tree_recursive(const WCHAR *src_dir, const WCHAR *dst_d
     if (h == INVALID_HANDLE_VALUE) return;
     do {
         if (w_equals(fd.cFileName, L".") || w_equals(fd.cFileName, L"..")) continue;
-        size_t nlen = w_strlen(fd.cFileName), dlen = w_strlen(dst_dir);
-        if (slen + 1 + nlen >= MAX_PATH || dlen + 1 + nlen >= MAX_PATH) continue;
+        const WCHAR *dst_name = w_equals(fd.cFileName, L"reg_sns_reg_config")
+                                    ? L"sns_reg_config"
+                                    : fd.cFileName;
+        size_t nlen = w_strlen(fd.cFileName), dnlen = w_strlen(dst_name), dlen = w_strlen(dst_dir);
+        if (slen + 1 + nlen >= MAX_PATH || dlen + 1 + dnlen >= MAX_PATH) continue;
         WCHAR ssub[MAX_PATH], dsub[MAX_PATH];
         for (size_t i = 0; i < slen; i++) ssub[i] = src_dir[i];
         ssub[slen] = L'\\';
@@ -516,7 +519,7 @@ static void seed_persist_tree_recursive(const WCHAR *src_dir, const WCHAR *dst_d
 
         for (size_t i = 0; i < dlen; i++) dsub[i] = dst_dir[i];
         dsub[dlen] = L'\\';
-        for (size_t i = 0; i <= nlen; i++) dsub[dlen + 1 + i] = fd.cFileName[i];
+        for (size_t i = 0; i <= dnlen; i++) dsub[dlen + 1 + i] = dst_name[i];
 
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             seed_persist_tree_recursive(ssub, dsub);
@@ -834,7 +837,23 @@ static void RunDaemonLoop(void) {
 
     WCHAR prog_data[MAX_PATH] = L"C:\\ProgramData";
     GetEnvironmentVariableW(L"ProgramData", prog_data, MAX_PATH);
-    build_win_path(prog_data, "Dada/Sensors/ro", vfs.RoRoot, MAX_PATH);
+    /* Prefer read-only assets packaged alongside the service in DriverStore (%13%\ro). */
+    WCHAR exe_path[MAX_PATH] = {0}, pkg_ro[MAX_PATH] = {0}, probe[MAX_PATH] = {0};
+    DWORD en = GetModuleFileNameW(NULL, exe_path, MAX_PATH);
+    if (en > 0 && en < MAX_PATH) {
+        while (en > 0 && exe_path[en - 1] != L'\\' && exe_path[en - 1] != L'/') en--;
+        if (en > 0) {
+            exe_path[en] = L'\0';
+            build_win_path(exe_path, "ro", pkg_ro, MAX_PATH);
+            build_win_path(pkg_ro, "odm/etc/sensors/config/sm8750_tcs3720_fb.json", probe, MAX_PATH);
+            if (GetFileAttributesW(probe) != INVALID_FILE_ATTRIBUTES) {
+                memcpy(vfs.RoRoot, pkg_ro, MAX_PATH * sizeof(WCHAR));
+            }
+        }
+    }
+    if (!vfs.RoRoot[0]) {
+        build_win_path(prog_data, "Dada/Sensors/ro", vfs.RoRoot, MAX_PATH);
+    }
     build_win_path(prog_data, "Dada/Sensors/rw", vfs.RwRoot, MAX_PATH);
 
     WCHAR rw_reg[MAX_PATH], ro_seed[MAX_PATH], rw_persist[MAX_PATH];

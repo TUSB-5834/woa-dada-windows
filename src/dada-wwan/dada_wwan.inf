@@ -25,6 +25,7 @@ dada_wwan.sys = 1
 
 [DadaWwan.NTarm64.10.0...22000]
 %DeviceDesc% = dada_wwan_Device, ROOT\DADAWWAN
+%DeviceDesc% = dada_wwan_Device, ACPI\DADA0005
 
 [dada_wwan_Device.NT]
 CopyFiles = dada_wwan_CopyFiles

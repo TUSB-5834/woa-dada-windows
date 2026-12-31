@@ -441,7 +441,11 @@ static NTSTATUS HubDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init) {
     return CreateRpcControlDevice(hub);
 }
 
+#define DADA_PKG_DIR_DEFINE
+#include "../platform/pkg_dir.h"
+
 NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path) {
+    DadaPkgDirSave(path);
     WDF_DRIVER_CONFIG config;
     WDF_DRIVER_CONFIG_INIT(&config, HubDeviceAdd);
     config.DriverPoolTag = 'SdaD';

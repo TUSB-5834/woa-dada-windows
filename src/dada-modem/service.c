@@ -340,13 +340,78 @@ static int rmtfs_write_shmem(void *cookie, dm_u32 shmem_off, const dm_u8 *src, d
     return DeviceIoControl(ctx->Dev, DADA_MODEM_RMTFS_WRITE_IOCTL, io_buf, 8u + len, NULL, 0, &ret, NULL) != 0;
 }
 
-static int tqftp_build_win_path_root(const WCHAR *root, const DADA_TQFTP_PATH *tp, WCHAR *out, size_t cap) {
-    char rel[160];
+static dm_u32 tqftp_fnv1a32_rel(const char *rel_path) {
+    dm_u32 h = 2166136261u;
+    for (const char *p = rel_path; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '\\') c = '/';
+        else if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+        h ^= (dm_u32)c;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static int tqftp_build_win_path_root_ex(const WCHAR *root, const char *rel_path, WCHAR *out, size_t cap) {
+    char rel[220];
     memcpy(rel, "rfs\\", 4);
-    size_t rl = strlen(tp->RelPath);
+    size_t rl = strlen(rel_path);
     if (rl + 5 >= sizeof(rel)) return 0;
-    memcpy(rel + 4, tp->RelPath, rl + 1);
+    memcpy(rel + 4, rel_path, rl + 1);
     return join_path_ascii(root, rel, out, cap);
+}
+
+/* Duplicate basenames in INF [SourceDisksFiles] (e.g. mcfg_sw.mbn, mcfg_hw.mbn,
+ * qdsp6m.qdb, modemuo.jsn) are packaged in-place as <stem>_<fnv1a32><ext> so both
+ * pnputil and offline libwintool.so installs share the exact same layout. */
+static int tqftp_build_hashed_win_path_root_ex(const WCHAR *root, const char *rel_path, WCHAR *out, size_t cap) {
+    static const char kHex[] = "0123456789abcdef";
+    size_t rl = strlen(rel_path);
+    if (rl == 0 || rl + 16 >= 220) return 0;
+
+    size_t last_sep = 0;
+    int has_sep = 0;
+    size_t last_dot = rl;
+    for (size_t i = 0; i < rl; i++) {
+        if (rel_path[i] == '/' || rel_path[i] == '\\') {
+            last_sep = i;
+            has_sep = 1;
+            last_dot = rl;
+        } else if (rel_path[i] == '.') {
+            last_dot = i;
+        }
+    }
+    (void)has_sep;
+    (void)last_sep;
+
+    dm_u32 h = tqftp_fnv1a32_rel(rel_path);
+    char alt[220];
+    size_t pos = 0;
+    memcpy(alt, rel_path, last_dot);
+    pos = last_dot;
+    alt[pos++] = '_';
+    for (int shift = 28; shift >= 0; shift -= 4) {
+        alt[pos++] = kHex[(h >> shift) & 0xFu];
+    }
+    size_t ext_len = rl - last_dot;
+    memcpy(alt + pos, rel_path + last_dot, ext_len + 1u);
+    return tqftp_build_win_path_root_ex(root, alt, out, cap);
+}
+
+static int tqftp_build_win_path_root(const WCHAR *root, const DADA_TQFTP_PATH *tp, WCHAR *out, size_t cap) {
+    return tqftp_build_win_path_root_ex(root, tp->RelPath, out, cap);
+}
+
+/* rfs\mbnconfig\image\modem_pr\mcfg is byte-identical to rfs\firmware\image\modem_pr\mcfg;
+ * alias mbnconfig\... -> firmware\... so packages do not duplicate 35 MB of MBNs. */
+static int tqftp_make_mbnconfig_alias_rel(const DADA_TQFTP_PATH *tp, char *alt, size_t alt_cap) {
+    const char *rp = tp->RelPath;
+    if (strncmp(rp, "mbnconfig\\", 10) != 0 && strncmp(rp, "mbnconfig/", 10) != 0) return 0;
+    size_t tail_len = strlen(rp + 9);
+    if (8u + tail_len + 1u >= alt_cap) return 0;
+    memcpy(alt, "firmware", 8);
+    memcpy(alt + 8, rp + 9, tail_len + 1u);
+    return 1;
 }
 
 static int tqftp_build_win_path(MODEM_SVC_CTX *ctx, const DADA_TQFTP_PATH *tp, WCHAR *out, size_t cap) {
@@ -354,19 +419,9 @@ static int tqftp_build_win_path(MODEM_SVC_CTX *ctx, const DADA_TQFTP_PATH *tp, W
     return tqftp_build_win_path_root(root, tp, out, cap);
 }
 
-static int tqftp_stat(void *cookie, const DADA_TQFTP_PATH *tp, dm_u32 *size_out) {
-    MODEM_SVC_CTX *ctx = (MODEM_SVC_CTX *)cookie;
-    WCHAR path[MAX_PATH];
+static int tqftp_try_stat_path(const WCHAR *path, dm_u32 *size_out) {
     WIN32_FILE_ATTRIBUTE_DATA fad;
-    if (tqftp_build_win_path(ctx, tp, path, MAX_PATH) &&
-        GetFileAttributesExW(path, GetFileExInfoStandard, &fad) &&
-        !(fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-        *size_out = fad.nFileSizeLow;
-        return 1;
-    }
-    if ((tp->Domain == DADA_TQFTP_DOMAIN_RW || tp->Domain == DADA_TQFTP_DOMAIN_SHARED) &&
-        tqftp_build_win_path_root(ctx->RoRoot, tp, path, MAX_PATH) &&
-        GetFileAttributesExW(path, GetFileExInfoStandard, &fad) &&
+    if (GetFileAttributesExW(path, GetFileExInfoStandard, &fad) &&
         !(fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
         *size_out = fad.nFileSizeLow;
         return 1;
@@ -374,20 +429,69 @@ static int tqftp_stat(void *cookie, const DADA_TQFTP_PATH *tp, dm_u32 *size_out)
     return 0;
 }
 
+static int tqftp_stat(void *cookie, const DADA_TQFTP_PATH *tp, dm_u32 *size_out) {
+    MODEM_SVC_CTX *ctx = (MODEM_SVC_CTX *)cookie;
+    WCHAR path[320];
+    if (tqftp_build_win_path(ctx, tp, path, RTL_NUMBER_OF(path)) &&
+        tqftp_try_stat_path(path, size_out)) {
+        return 1;
+    }
+    if ((tp->Domain == DADA_TQFTP_DOMAIN_RW || tp->Domain == DADA_TQFTP_DOMAIN_SHARED) &&
+        tqftp_build_win_path_root(ctx->RoRoot, tp, path, RTL_NUMBER_OF(path)) &&
+        tqftp_try_stat_path(path, size_out)) {
+        return 1;
+    }
+    if (tqftp_build_hashed_win_path_root_ex(ctx->RoRoot, tp->RelPath, path, RTL_NUMBER_OF(path)) &&
+        tqftp_try_stat_path(path, size_out)) {
+        return 1;
+    }
+    char alias_rel[220];
+    if (tqftp_make_mbnconfig_alias_rel(tp, alias_rel, sizeof(alias_rel))) {
+        if (tqftp_build_win_path_root_ex(ctx->RoRoot, alias_rel, path, RTL_NUMBER_OF(path)) &&
+            tqftp_try_stat_path(path, size_out)) {
+            return 1;
+        }
+        if (tqftp_build_hashed_win_path_root_ex(ctx->RoRoot, alias_rel, path, RTL_NUMBER_OF(path)) &&
+            tqftp_try_stat_path(path, size_out)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static HANDLE tqftp_try_open_ro(const WCHAR *path) {
+    return CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                       NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+}
+
 static int tqftp_read_at(void *cookie, const DADA_TQFTP_PATH *tp, dm_u32 offset,
                          dm_u8 *dst, dm_u32 len, dm_u32 *got_out) {
     MODEM_SVC_CTX *ctx = (MODEM_SVC_CTX *)cookie;
-    WCHAR path[MAX_PATH];
+    WCHAR path[320];
     HANDLE h = INVALID_HANDLE_VALUE;
-    if (tqftp_build_win_path(ctx, tp, path, MAX_PATH)) {
-        h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (tqftp_build_win_path(ctx, tp, path, RTL_NUMBER_OF(path))) {
+        h = tqftp_try_open_ro(path);
     }
     if (h == INVALID_HANDLE_VALUE &&
         (tp->Domain == DADA_TQFTP_DOMAIN_RW || tp->Domain == DADA_TQFTP_DOMAIN_SHARED) &&
-        tqftp_build_win_path_root(ctx->RoRoot, tp, path, MAX_PATH)) {
-        h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        tqftp_build_win_path_root(ctx->RoRoot, tp, path, RTL_NUMBER_OF(path))) {
+        h = tqftp_try_open_ro(path);
+    }
+    if (h == INVALID_HANDLE_VALUE &&
+        tqftp_build_hashed_win_path_root_ex(ctx->RoRoot, tp->RelPath, path, RTL_NUMBER_OF(path))) {
+        h = tqftp_try_open_ro(path);
+    }
+    if (h == INVALID_HANDLE_VALUE) {
+        char alias_rel[220];
+        if (tqftp_make_mbnconfig_alias_rel(tp, alias_rel, sizeof(alias_rel))) {
+            if (tqftp_build_win_path_root_ex(ctx->RoRoot, alias_rel, path, RTL_NUMBER_OF(path))) {
+                h = tqftp_try_open_ro(path);
+            }
+            if (h == INVALID_HANDLE_VALUE &&
+                tqftp_build_hashed_win_path_root_ex(ctx->RoRoot, alias_rel, path, RTL_NUMBER_OF(path))) {
+                h = tqftp_try_open_ro(path);
+            }
+        }
     }
     if (h == INVALID_HANDLE_VALUE) return 0;
     LARGE_INTEGER li;
@@ -722,11 +826,39 @@ static void run_modem_loop(int no_boot) {
     memset(&mink_bridge, 0, sizeof(mink_bridge));
     const WCHAR *ro = L"C:\\ProgramData\\Dada\\Modem\\ro";
     const WCHAR *rw = L"C:\\ProgramData\\Dada\\Modem\\rw";
+    WCHAR pkg_ro[MAX_PATH] = {0}, pkg_probe[MAX_PATH] = {0}, pkg_pfm[MAX_PATH] = {0};
+    {
+        WCHAR exe_path[MAX_PATH] = {0};
+        DWORD en = GetModuleFileNameW(NULL, exe_path, MAX_PATH);
+        if (en > 0 && en < MAX_PATH) {
+            while (en > 0 && exe_path[en - 1] != L'\\' && exe_path[en - 1] != L'/') en--;
+            if (en > 0 && en + 16 < MAX_PATH) {
+                exe_path[en] = L'\0';
+                const WCHAR *sro = L"ro";
+                const WCHAR *spd = L"ro\\pd";
+                const WCHAR *spfm = L"ro\\pfm\\licenses";
+                size_t p = 0;
+                while (p < en) { pkg_ro[p] = exe_path[p]; pkg_probe[p] = exe_path[p]; pkg_pfm[p] = exe_path[p]; p++; }
+                size_t q = 0;
+                while (sro[q] && p + q + 1 < MAX_PATH) { pkg_ro[p + q] = sro[q]; q++; }
+                pkg_ro[p + q] = L'\0';
+                q = 0;
+                while (spd[q] && p + q + 1 < MAX_PATH) { pkg_probe[p + q] = spd[q]; q++; }
+                pkg_probe[p + q] = L'\0';
+                q = 0;
+                while (spfm[q] && p + q + 1 < MAX_PATH) { pkg_pfm[p + q] = spfm[q]; q++; }
+                pkg_pfm[p + q] = L'\0';
+                if (GetFileAttributesW(pkg_probe) != INVALID_FILE_ATTRIBUTES) {
+                    ro = pkg_ro;
+                }
+            }
+        }
+    }
     memcpy(ctx.RoRoot, ro, (w_len(ro) + 1) * sizeof(WCHAR));
     memcpy(ctx.RwRoot, rw, (w_len(rw) + 1) * sizeof(WCHAR));
     CreateDirectoryW(L"C:\\ProgramData\\Dada", NULL);
     CreateDirectoryW(L"C:\\ProgramData\\Dada\\Modem", NULL);
-    CreateDirectoryW(ctx.RoRoot, NULL);
+    if (ro != pkg_ro) CreateDirectoryW(ctx.RoRoot, NULL);
     CreateDirectoryW(ctx.RwRoot, NULL);
 
     seed_cow_efs(&ctx);
@@ -761,7 +893,8 @@ static void run_modem_loop(int no_boot) {
 
         /* Start QTEE read-only listeners (8192 RPMB, 10 FS, 28672 GPFS) + IPFM warm-up BEFORE MPSS boot */
         if (!qtee_svc.Started) {
-            (void)DadaQteeSvcStart(&qtee_svc, L"C:\\ProgramData\\Dada\\Modem\\ro\\pfm\\licenses", gStopEvent, log_line);
+            const WCHAR *pfm_dir = (ro == pkg_ro && pkg_pfm[0]) ? pkg_pfm : L"C:\\ProgramData\\Dada\\Modem\\ro\\pfm\\licenses";
+            (void)DadaQteeSvcStart(&qtee_svc, pfm_dir, gStopEvent, log_line);
         }
 
         int ipa_started = 0;

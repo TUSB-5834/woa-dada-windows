@@ -417,7 +417,11 @@ static NTSTATUS ModemDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init) {
     return WdfIoQueueCreate(device, &qcfg, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
 }
 
+#define DADA_PKG_DIR_DEFINE
+#include "../platform/pkg_dir.h"
+
 NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path) {
+    DadaPkgDirSave(path);
     WDF_DRIVER_CONFIG config;
     WDF_DRIVER_CONFIG_INIT(&config, ModemDeviceAdd);
     config.DriverPoolTag = 'MdaD';

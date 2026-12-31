@@ -530,6 +530,27 @@ VOID DadaHid(WDFQUEUE queue, WDFREQUEST request, size_t output, size_t input, UL
 VOID DadaSnapshot(WDFQUEUE queue, WDFREQUEST request, size_t output, size_t input, ULONG code)
 {
     UNREFERENCED_PARAMETER(output);
+    if (code == DADA_TOUCH_CONTACTS_IOCTL && !input) {
+        DADA_TOUCH_CONTACTS *res;
+        NTSTATUS status = WdfRequestRetrieveOutputBuffer(request, sizeof(*res), (PVOID *)&res, NULL);
+        if (NT_SUCCESS(status)) {
+            DADA_CONTEXT *d = DadaContext(DadaDiagContext(WdfIoQueueGetDevice(queue))->target);
+            WdfWaitLockAcquire(d->lock, NULL);
+            RtlZeroMemory(res, sizeof(*res));
+            res->size = sizeof(*res);
+            res->version = DADA_TOUCH_CONTACTS_VERSION;
+            res->active_mask = d->tcm.ready ? d->tcm.active : 0u;
+            res->max_contacts = d->tcm.max_contacts;
+            for (unsigned i = 0; i < 10u && i < DTC_CONTACTS; i++) {
+                res->x[i] = d->tcm.previous_x[i];
+                res->y[i] = d->tcm.previous_y[i];
+            }
+            WdfWaitLockRelease(d->lock);
+            WdfRequestSetInformation(request, sizeof(*res));
+        }
+        WdfRequestComplete(request, status);
+        return;
+    }
     if (code != DADA_TOUCH_SNAPSHOT_IOCTL || input) { WdfRequestComplete(request, STATUS_INVALID_DEVICE_REQUEST); return; }
     DADA_TOUCH_SNAPSHOT *result;
     NTSTATUS status = WdfRequestRetrieveOutputBuffer(request, sizeof(*result), (PVOID *)&result, NULL);

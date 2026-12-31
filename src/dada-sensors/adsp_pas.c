@@ -13,6 +13,7 @@
  */
 #include "sensors.h"
 #include "../platform/lock.h"
+#include "../platform/pkg_dir.h"
 
 #define CMD_DB_PHYS           0x81C60000ULL
 #define CMD_DB_SIZE           0x00020000u
@@ -812,12 +813,16 @@ NTSTATUS DadaAdspBootFromWindows(DADA_ADSP_BOOT_REPLY *reply) {
         return STATUS_DEVICE_BUSY;
     }
 
-    static const WCHAR *const kDirs[] = {
-        L"\\??\\C:\\ProgramData\\Dada\\Sensors\\adsp",
-        L"\\??\\C:\\Dada\\SensorsDeploy\\esp-adsp"
-    };
+    WCHAR pkg_adsp_dir[DADA_PKG_DIR_MAX_CHARS];
+    const WCHAR *kDirs[3];
+    ULONG kDirCount = 0u;
+    if (DadaPkgDirBuildPath(L"adsp", pkg_adsp_dir, RTL_NUMBER_OF(pkg_adsp_dir))) {
+        kDirs[kDirCount++] = pkg_adsp_dir;
+    }
+    kDirs[kDirCount++] = L"\\??\\C:\\ProgramData\\Dada\\Sensors\\adsp";
+    kDirs[kDirCount++] = L"\\??\\C:\\Dada\\SensorsDeploy\\esp-adsp";
     const WCHAR *chosen_dir = NULL;
-    for (ULONG i = 0; i < RTL_NUMBER_OF(kDirs); i++) {
+    for (ULONG i = 0; i < kDirCount; i++) {
         HANDLE h = NULL;
         ULONGLONG sz = 0;
         if (NT_SUCCESS(OpenFirmwareFile(kDirs[i], L"adsp.mdt", &h, &sz))) {

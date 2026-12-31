@@ -12,6 +12,7 @@
  */
 #include "modem.h"
 #include "../platform/lock.h"
+#include "../platform/pkg_dir.h"
 
 #define CMD_DB_PHYS             0x81C60000ULL
 #define CMD_DB_SIZE             0x00020000u
@@ -1125,12 +1126,16 @@ NTSTATUS DadaMpssBootFromWindows(DADA_MODEM_BOOT_REPLY *reply) {
         return STATUS_DEVICE_BUSY;
     }
 
-    static const WCHAR *const kDirs[] = {
-        L"\\??\\C:\\ProgramData\\Dada\\Modem\\ro\\firmware",
-        L"\\??\\C:\\ProgramData\\Dada\\Modem\\firmware"
-    };
+    WCHAR pkg_fw_dir[DADA_PKG_DIR_MAX_CHARS];
+    const WCHAR *kDirs[3];
+    ULONG kDirCount = 0u;
+    if (DadaPkgDirBuildPath(L"ro\\firmware", pkg_fw_dir, RTL_NUMBER_OF(pkg_fw_dir))) {
+        kDirs[kDirCount++] = pkg_fw_dir;
+    }
+    kDirs[kDirCount++] = L"\\??\\C:\\ProgramData\\Dada\\Modem\\ro\\firmware";
+    kDirs[kDirCount++] = L"\\??\\C:\\ProgramData\\Dada\\Modem\\firmware";
     const WCHAR *chosen_dir = NULL;
-    for (ULONG i = 0; i < RTL_NUMBER_OF(kDirs); i++) {
+    for (ULONG i = 0; i < kDirCount; i++) {
         HANDLE h = NULL;
         ULONGLONG sz = 0;
         if (NT_SUCCESS(OpenFirmwareFile(kDirs[i], L"modem.mdt", &h, &sz))) {
@@ -1567,12 +1572,16 @@ NTSTATUS DadaPasBootIpaFws(DADA_MODEM_BOOT_REPLY *reply) {
         return STATUS_INVALID_LEVEL;
     }
 
-    static const WCHAR *const kDirs[] = {
-        L"\\??\\C:\\ProgramData\\Dada\\Modem\\ro\\firmware",
-        L"\\??\\C:\\ProgramData\\Dada\\Modem\\firmware"
-    };
+    WCHAR pkg_fw_dir[DADA_PKG_DIR_MAX_CHARS];
+    const WCHAR *kDirs[3];
+    ULONG kDirCount = 0u;
+    if (DadaPkgDirBuildPath(L"ro\\firmware", pkg_fw_dir, RTL_NUMBER_OF(pkg_fw_dir))) {
+        kDirs[kDirCount++] = pkg_fw_dir;
+    }
+    kDirs[kDirCount++] = L"\\??\\C:\\ProgramData\\Dada\\Modem\\ro\\firmware";
+    kDirs[kDirCount++] = L"\\??\\C:\\ProgramData\\Dada\\Modem\\firmware";
     const WCHAR *chosen_dir = NULL;
-    for (ULONG i = 0; i < RTL_NUMBER_OF(kDirs); i++) {
+    for (ULONG i = 0; i < kDirCount; i++) {
         HANDLE h = NULL;
         ULONGLONG sz = 0;
         if (NT_SUCCESS(OpenFirmwareFile(kDirs[i], L"ipa_fws.mdt", &h, &sz))) {

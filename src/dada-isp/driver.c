@@ -398,7 +398,11 @@ static NTSTATUS IspDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init) {
     return st;
 }
 
+#define DADA_PKG_DIR_DEFINE
+#include "../platform/pkg_dir.h"
+
 NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path) {
+    DadaPkgDirSave(path);
     WDF_DRIVER_CONFIG config;
     WDF_DRIVER_CONFIG_INIT(&config, IspDeviceAdd);
     config.DriverPoolTag = 'IsdD';
