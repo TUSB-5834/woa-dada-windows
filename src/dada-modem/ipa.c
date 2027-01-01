@@ -1055,16 +1055,12 @@ NTSTATUS DadaIpaStart(DADA_MODEM_IPA_STATUS *status_out) {
     IpaWr32(gIpa.Reg, IPA_REG_IRQ_EN, 0u);
     IpaWr32(gIpa.Reg, IPA_REG_IRQ_CLR, 0xFFFFFFFFu);
 
-    /* Step 7: Load & authenticate GSI firmware ipa_fws.mdt (PAS 0x0F -> 0x9B090000).
-     * Mirrors stock ipam.ko ipa3_load_ipa_fw: if GSI_STATUS.ENABLED is already 1
-     * (e.g. already authenticated by Android before AuxiliaryOS kexec), skip PAS. */
+    /* Step 7: Load & authenticate GSI firmware ipa_fws.mdt (PAS 0x0F -> 0x9B090000) */
     gIpa.LastStep = 7u;
-    if ((IpaRd32(gIpa.Gsi, GSI_REG_STATUS) & 1u) == 0u) {
-        DADA_MODEM_BOOT_REPLY pas_rep;
-        st = DadaPasBootIpaFws(&pas_rep);
-        gIpa.LastScmRet = pas_rep.ScmRet;
-        if (!NT_SUCCESS(st)) goto fail;
-    }
+    DADA_MODEM_BOOT_REPLY pas_rep;
+    st = DadaPasBootIpaFws(&pas_rep);
+    gIpa.LastScmRet = pas_rep.ScmRet;
+    if (!NT_SUCCESS(st)) goto fail;
 
     /* Step 8: Allocate DMA scratch buffers (zero, table, cmd payload, RX/TX pools, RX queue) */
     gIpa.LastStep = 8u;

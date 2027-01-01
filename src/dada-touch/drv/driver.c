@@ -71,7 +71,6 @@ typedef struct {
     DTH_STATE tap;
     WDFIOTARGET haptics;
     ULONGLONG haptics_retry_after_ms;
-    ULONGLONG last_touch_ms;
 } DADA_CONTEXT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DADA_CONTEXT, DadaContext);
 typedef struct { WDFDEVICE target; } DADA_DIAG_CONTEXT;
@@ -296,22 +295,11 @@ NTSTATUS DadaStart(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
     int result = DtcInitialize(&d->tcm, &io);
     DadaTrace(79, (ULONG)result);
     if (result != DTC_OK) { status = STATUS_DEVICE_PROTOCOL_ERROR; goto done; }
-    WDF_TIMER_CONFIG timer; WDF_TIMER_CONFIG_INIT(&timer, DadaPoll);
-    timer.AutomaticSerialization = FALSE;
-    timer.TolerableDelay = 0;
-    timer.UseHighResolutionTimer = TRUE;
+    WDF_TIMER_CONFIG timer; WDF_TIMER_CONFIG_INIT(&timer, DadaPoll); timer.AutomaticSerialization = FALSE;
     WDF_OBJECT_ATTRIBUTES attrs; WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
     attrs.ParentObject = device; attrs.ExecutionLevel = WdfExecutionLevelPassive;
-    if (!d->poll) {
-        status = WdfTimerCreate(&timer, &attrs, &d->poll);
-        if (!NT_SUCCESS(status)) {
-            timer.UseHighResolutionTimer = FALSE;
-            status = WdfTimerCreate(&timer, &attrs, &d->poll);
-            if (!NT_SUCCESS(status)) goto done;
-        }
-    }
+    if (!d->poll) { status = WdfTimerCreate(&timer, &attrs, &d->poll); if (!NT_SUCCESS(status)) goto done; }
     DthReset(&d->tap);
-    d->last_touch_ms = 0ULL;
     InterlockedExchange(&d->display_on, 1);
     InterlockedExchange(&d->stopping, 0); d->snapshot.stage = 8;
     if (!d->display_power_handle) {
@@ -426,17 +414,14 @@ VOID DadaPoll(WDFTIMER timer)
     uint16_t pressed = 0u, held = 0u;
     WdfWaitLockAcquire(d->lock, NULL);
     deliver(d);
-    /* Keep undelivered lift events; do not advance controller state over them.
-     * Drain up to 4 queued touch reports per high-res tick so 240Hz+ swipes stay crisp. */
-    for (ULONG burst = 0u; burst < 4u && d->tcm.ready && !d->pending_valid && attention(d); burst++) {
+    /* Keep undelivered lift events; do not advance controller state over them. */
+    if (d->tcm.ready && !d->pending_valid && attention(d)) {
         int result = DtcRead(&d->tcm);
         if (result == DTC_OK && d->tcm.code == 0x11) {
             result = DtcDecode(&d->tcm, d->tcm.payload, d->tcm.length, &d->pending);
             if (result == DTC_OK) {
                 d->pending_valid = TRUE;
-                if (d->tcm.active) d->last_touch_ms = now_ms;
-                uint16_t tap_pressed = DthUpdate(&d->tap, now_ms, d->tcm.active, d->tcm.previous_x, d->tcm.previous_y);
-                if (tap_pressed) pressed = tap_pressed;
+                pressed = DthUpdate(&d->tap, now_ms, d->tcm.active, d->tcm.previous_x, d->tcm.previous_y);
             }
         }
         if (result < 0) {
@@ -444,25 +429,18 @@ VOID DadaPoll(WDFTIMER timer)
             DtcRelease(&d->tcm, &d->pending); d->pending_valid = TRUE;
             DthReset(&d->tap);
             if (result == DTC_IO_ERROR) d->tcm.ready = 0;
-            deliver(d);
-            break;
         }
         deliver(d);
     }
     if (d->tcm.ready)
         held = DthHold(&d->tap, now_ms);
     BOOLEAN again = d->tcm.ready;
-    BOOLEAN fast_poll = d->tcm.active ||
-        (d->last_touch_ms != 0ULL && now_ms >= d->last_touch_ms && (now_ms - d->last_touch_ms) < 250ULL);
     WdfWaitLockRelease(d->lock);
     if (held)
         send_touch_haptics(d, now_ms, 149u, DADA_HAPTICS_PLAY_SRC_TOUCH_HOLD);
     else if (pressed)
         send_touch_haptics(d, now_ms, 100u, DADA_HAPTICS_PLAY_SRC_TOUCH_TAP);
-    if (again && !InterlockedCompareExchange(&d->stopping, 0, 0)) {
-        ULONG next_ms = fast_poll ? 4u : 8u;
-        WdfTimerStart(timer, WDF_REL_TIMEOUT_IN_MS(next_ms));
-    }
+    if (again && !InterlockedCompareExchange(&d->stopping, 0, 0)) WdfTimerStart(timer, WDF_REL_TIMEOUT_IN_MS(8));
 }
 
 NTSTATUS DadaStop(WDFDEVICE device, WDF_POWER_DEVICE_STATE next)
@@ -530,27 +508,6 @@ VOID DadaHid(WDFQUEUE queue, WDFREQUEST request, size_t output, size_t input, UL
 VOID DadaSnapshot(WDFQUEUE queue, WDFREQUEST request, size_t output, size_t input, ULONG code)
 {
     UNREFERENCED_PARAMETER(output);
-    if (code == DADA_TOUCH_CONTACTS_IOCTL && !input) {
-        DADA_TOUCH_CONTACTS *res;
-        NTSTATUS status = WdfRequestRetrieveOutputBuffer(request, sizeof(*res), (PVOID *)&res, NULL);
-        if (NT_SUCCESS(status)) {
-            DADA_CONTEXT *d = DadaContext(DadaDiagContext(WdfIoQueueGetDevice(queue))->target);
-            WdfWaitLockAcquire(d->lock, NULL);
-            RtlZeroMemory(res, sizeof(*res));
-            res->size = sizeof(*res);
-            res->version = DADA_TOUCH_CONTACTS_VERSION;
-            res->active_mask = d->tcm.ready ? d->tcm.active : 0u;
-            res->max_contacts = d->tcm.max_contacts;
-            for (unsigned i = 0; i < 10u && i < DTC_CONTACTS; i++) {
-                res->x[i] = d->tcm.previous_x[i];
-                res->y[i] = d->tcm.previous_y[i];
-            }
-            WdfWaitLockRelease(d->lock);
-            WdfRequestSetInformation(request, sizeof(*res));
-        }
-        WdfRequestComplete(request, status);
-        return;
-    }
     if (code != DADA_TOUCH_SNAPSHOT_IOCTL || input) { WdfRequestComplete(request, STATUS_INVALID_DEVICE_REQUEST); return; }
     DADA_TOUCH_SNAPSHOT *result;
     NTSTATUS status = WdfRequestRetrieveOutputBuffer(request, sizeof(*result), (PVOID *)&result, NULL);

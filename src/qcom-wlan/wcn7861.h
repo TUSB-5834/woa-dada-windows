@@ -520,13 +520,7 @@ typedef struct _WCN_DEVICE {
     UCHAR DadaFactoryMac[6];
     BOOLEAN DadaFactoryMacValid;
     volatile ULONG DadaStage, DadaStatus, DadaInterrupts, DadaWorkerTicks, DadaDmaGuardReason, DadaQmiMsg, DadaQmiResult, DadaQmiError;
-    volatile LONG DadaMsiActive, DadaInitAttempt, DadaInitFailed, DadaInitFailStatus;
-    volatile ULONG DadaSwResetCount, DadaLastLtssmBefore, DadaLastHotRstBefore;
-    volatile ULONG DadaLastGlobalRstBefore, DadaLastGlobalRstAfter;
-    volatile ULONG DadaLastMhiCtrlPreReset, DadaLastMhiStatusPreReset;
-    volatile ULONG DadaLastMhiCtrlPostReset, DadaLastMhiStatusPostReset;
-    volatile ULONG DadaLastBhiSizeWritten, DadaLastBhiSeqWritten;
-    volatile ULONG DadaMhiResetClearMs;
+    volatile LONG DadaMsiActive;
 #endif
     PVOID Stage8,SecondaryStage8,RoleStage8,Hotspot,Tdls,P2p;
     BOOLEAN P2pClient;
@@ -698,8 +692,6 @@ VOID WcnPcieCestaCleanup (_In_ PWCN_DEVICE Dev);
 #ifdef DADA_WLAN
 NTSTATUS WcnSmmuSetup (PWCN_DEVICE Dev);
 VOID DadaWlanStage(PWCN_DEVICE Dev, ULONG Stage, NTSTATUS Status);
-VOID DadaWlanRecordFailure(PWCN_DEVICE Dev, ULONG Stage, NTSTATUS Status, ULONGLONG StartMs);
-VOID DadaWlanRecordOk(PWCN_DEVICE Dev, ULONGLONG StartMs);
 NTSTATUS DadaWlanDiagCreate(WDFDRIVER Driver, WDFDEVICE Target);
 VOID DadaWlanDeviceCleanup(WDFOBJECT Object);
 NTSTATUS DadaWlanPrepare(PWCN_DEVICE Dev, WDFCMRESLIST Resources);
@@ -719,7 +711,6 @@ VOID WcnPcieSetD3Hot (_In_ PWCN_DEVICE Dev, _In_ BOOLEAN Enable);
 NTSTATUS WcnMhiPrepare (_In_ PWCN_DEVICE Dev);
 NTSTATUS WcnMhiPowerUp (_In_ PWCN_DEVICE Dev);
 VOID WcnMhiPowerDown (_In_ PWCN_DEVICE Dev);
-VOID WcnMhiReset (_In_ PWCN_DEVICE Dev);
 VOID WcnMhiService (_In_ PWCN_DEVICE Dev);
 VOID WcnMhiEnsureAwake (_In_ PWCN_DEVICE Dev);
 VOID WcnMhiLpmTick (_In_ PWCN_DEVICE Dev);
@@ -736,11 +727,9 @@ NTSTATUS WcnQrtrSendToService (_In_ PWCN_DEVICE Dev, _In_reads_bytes_ (Size) con
 /* qmi.c */
 VOID WcnQmiServiceArrive (_In_ PWCN_DEVICE Dev);
 VOID WcnQmiReceive (_In_ PWCN_DEVICE Dev, _In_reads_bytes_ (Size) const UCHAR *Data, _In_ ULONG Size);
-VOID WcnQmiCleanup (_In_ PWCN_DEVICE Dev);
 
 /* ce.c */
 NTSTATUS WcnCeInitialize (_In_ PWCN_DEVICE Dev);
-VOID WcnCeCleanup (_In_ PWCN_DEVICE Dev);
 VOID WcnCeService (_In_ PWCN_DEVICE Dev);
 NTSTATUS WcnCeSendHtc (_In_ PWCN_DEVICE Dev, _In_reads_bytes_ (Length) const UCHAR *Data, _In_ ULONG Length);
 VOID WcnWmiReceive (_In_ PWCN_DEVICE Dev, _In_reads_bytes_ (Length) const UCHAR *Data, _In_ ULONG Length);

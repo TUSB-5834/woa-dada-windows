@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider=%Provider%
-DriverVer=12/30/2026,26.12.30.1
+DriverVer=12/02/2026,26.12.02.3
 CatalogFile=dada_ir.cat
 PnpLockdown=1
 
@@ -21,7 +21,6 @@ dada_ir.sys=1
 
 [Dada.NTarm64.10.0...26100]
 %Device%=DadaIrInstall,ROOT\DADAIR
-%Device%=DadaIrInstall,ACPI\DADA000B
 
 [DadaIrInstall.NT]
 CopyFiles=Files
@@ -46,7 +45,7 @@ KmdfService=dada_ir,Wdf
 KmdfLibraryVersion=1.33
 
 [Strings]
-Provider="Xiaomi 15 WoA Project"
+Provider="Dada WoA"
 Manufacturer="Xiaomi"
-Device="QUPv3 IR Blaster"
-Disk="QUPv3 IR Blaster Driver"
+Device="Xiaomi 15 QUPv3 IR Blaster (ir-spi)"
+Disk="Xiaomi 15 IR Blaster Driver"

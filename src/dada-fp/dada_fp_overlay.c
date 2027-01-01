@@ -553,20 +553,16 @@ static int w_contains(const WCHAR *s, const WCHAR *sub) {
 
 void WinMainCRTStartup(void) {
     const WCHAR *cmd = GetCommandLineW();
-    if (w_contains(cmd, L"--ui")) {
-        ExitProcess((UINT)RunOverlayUi(0));
-    } else if (w_contains(cmd, L"--preview")) {
-        ExitProcess((UINT)RunOverlayUi(1));
-    } else {
-        /* Default to Windows SCM service mode (supports both INF "%13%\dada_fp_overlay.exe"
-         * and explicit "--service"), falling back to interactive UI if not launched by SCM. */
+    if (w_contains(cmd, L"--service")) {
         SERVICE_TABLE_ENTRYW tbl[2];
         memset(tbl, 0, sizeof(tbl));
         tbl[0].lpServiceName = (LPWSTR)OVERLAY_SVC_NAME;
         tbl[0].lpServiceProc = SvcMain;
-        if (!StartServiceCtrlDispatcherW(tbl) && !w_contains(cmd, L"--service")) {
-            ExitProcess((UINT)RunOverlayUi(0));
-        }
+        StartServiceCtrlDispatcherW(tbl);
         ExitProcess(0);
+    } else if (w_contains(cmd, L"--preview")) {
+        ExitProcess((UINT)RunOverlayUi(1));
+    } else {
+        ExitProcess((UINT)RunOverlayUi(0));
     }
 }

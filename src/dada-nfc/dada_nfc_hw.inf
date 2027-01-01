@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=12/30/2026,26.12.30.1
+DriverVer=12/02/2026,26.12.02.1
 CatalogFile=dada_nfc_hw.cat
 PnpLockdown=1
 
@@ -21,7 +21,6 @@ dada_nfc_hw.sys=1
 
 [Dada.NTarm64.10.0...26100]
 %Device%=NfcHw,ROOT\DADANFCHW
-%Device%=NfcHw,ACPI\DADA000E
 
 [NfcHw.NT]
 CopyFiles=Files
@@ -46,7 +45,7 @@ KmdfService=dada_nfc_hw,Wdf
 KmdfLibraryVersion=1.33
 
 [Strings]
-Provider="Xiaomi 15 WoA Project"
+Provider="Dada WoA"
 Manufacturer="Xiaomi"
-Device="STMicroelectronics ST54L NFC Transport"
-Disk="STMicroelectronics ST54L NFC Transport Driver"
+Device="Xiaomi 15 ST54L NFC Transport Controller"
+Disk="Dada ST54L NFC Hardware Transport Driver"

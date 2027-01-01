@@ -48,43 +48,10 @@ BOOL WINAPI _DllMainCRTStartup(HINSTANCE Inst, DWORD Reason, LPVOID Reserved) {
 /* =========================================================================
  * Sensor Adapter (dada_fp_sensor.dll)
  * ========================================================================= */
-/* Power notification types (dynamically loaded from powrprof.dll) */
-#ifndef DEVICE_NOTIFY_CALLBACK
-#define DEVICE_NOTIFY_CALLBACK 2u
-#endif
-#ifndef PBT_APMSUSPEND
-#define PBT_APMSUSPEND 0x0004u
-#endif
-#ifndef PBT_APMRESUMESUSPEND
-#define PBT_APMRESUMESUSPEND 0x0007u
-#endif
-#ifndef PBT_APMRESUMEAUTOMATIC
-#define PBT_APMRESUMEAUTOMATIC 0x0012u
-#endif
-#ifndef PBT_POWERSETTINGCHANGE
-#define PBT_POWERSETTINGCHANGE 0x8013u
-#endif
-
-typedef ULONG (CALLBACK *PFN_DADA_POWER_NOTIFY_CB)(PVOID Context, ULONG Type, PVOID Setting);
-typedef struct {
-    PFN_DADA_POWER_NOTIFY_CB Callback;
-    PVOID                    Context;
-} DADA_DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS;
-typedef DWORD (WINAPI *PFN_POWER_SETTING_REG)(LPCGUID, DWORD, HANDLE, PVOID *);
-typedef DWORD (WINAPI *PFN_POWER_SETTING_UNREG)(PVOID);
-typedef DWORD (WINAPI *PFN_POWER_SR_REG)(DWORD, HANDLE, PVOID *);
-typedef DWORD (WINAPI *PFN_POWER_SR_UNREG)(PVOID);
-
-/* GUID_CONSOLE_DISPLAY_STATE {6FE69556-704A-47A0-8F24-C28D936FDA47} */
-static const GUID kGuidConsoleDisplayState = {
-    0x6FE69556u, 0x704Au, 0x47A0u, { 0x8Fu, 0x24u, 0xC2u, 0x8Du, 0x93u, 0x6Fu, 0xDAu, 0x47u }
-};
-
 typedef struct _WINIBIO_SENSOR_CONTEXT {
     WINBIO_SENSOR_MODE  Mode;
     OVERLAPPED          CaptureOvl;
     HANDLE              CancelEvent;
-    HANDLE              PowerResumeEvent;
     HANDLE              WorkerThread;
     PBYTE               CaptureBuf;
     SIZE_T              CaptureBufSize;
@@ -93,141 +60,7 @@ typedef struct _WINIBIO_SENSOR_CONTEXT {
     HRESULT             CaptureHr;
     WINBIO_REJECT_DETAIL CaptureReject;
     uint32_t            LastEnrollProgress;
-    volatile LONG       DisplayOff;
-    volatile LONG       Suspended;
-    HMODULE             PowrProfMod;
-    PFN_POWER_SETTING_UNREG PfnSettingUnreg;
-    PFN_POWER_SR_UNREG  PfnSrUnreg;
-    PVOID               DisplayNotifyHandle;
-    PVOID               SrNotifyHandle;
-    DADA_DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS DisplaySubParams;
-    DADA_DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS SrSubParams;
 } DADA_SENSOR_CTX;
-
-static BOOL IsSensorPaused(DADA_SENSOR_CTX *ctx) {
-    if (!ctx) return FALSE;
-    if (ctx->Mode == WINBIO_SENSOR_SLEEP_MODE) return TRUE;
-    if (InterlockedCompareExchange(&ctx->DisplayOff, 0, 0) != 0) return TRUE;
-    if (InterlockedCompareExchange(&ctx->Suspended, 0, 0) != 0) return TRUE;
-    return FALSE;
-}
-
-static void SensorUpdatePowerEvent(DADA_SENSOR_CTX *ctx) {
-    if (!ctx || !ctx->PowerResumeEvent) return;
-    if (IsSensorPaused(ctx)) {
-        ResetEvent(ctx->PowerResumeEvent);
-        FpClientSetOverlay(DADA_FP_OVERLAY_HIDDEN, 0u);
-    } else {
-        SetEvent(ctx->PowerResumeEvent);
-    }
-}
-
-static ULONG CALLBACK SensorDisplayPowerCb(PVOID Context, ULONG Type, PVOID Setting) {
-    DADA_SENSOR_CTX *ctx = (DADA_SENSOR_CTX *)Context;
-    if (!ctx || Type != PBT_POWERSETTINGCHANGE || !Setting) return ERROR_SUCCESS;
-    const POWERBROADCAST_SETTING *pbs = (const POWERBROADCAST_SETTING *)Setting;
-    if (pbs->DataLength >= sizeof(DWORD) &&
-        memcmp(&pbs->PowerSetting, &kGuidConsoleDisplayState, sizeof(GUID)) == 0) {
-        DWORD state = 1u;
-        memcpy(&state, pbs->Data, sizeof(DWORD));
-        LONG off = (state == 0u) ? 1 : 0;
-        LONG prev = InterlockedExchange(&ctx->DisplayOff, off);
-        if (prev != off) {
-            FpClientLog("sensor", "Power: ConsoleDisplayState=%u -> %s",
-                        (unsigned)state, off ? "PAUSED" : "ACTIVE");
-        }
-        SensorUpdatePowerEvent(ctx);
-    }
-    return ERROR_SUCCESS;
-}
-
-static ULONG CALLBACK SensorSuspendResumeCb(PVOID Context, ULONG Type, PVOID Setting) {
-    (void)Setting;
-    DADA_SENSOR_CTX *ctx = (DADA_SENSOR_CTX *)Context;
-    if (!ctx) return ERROR_SUCCESS;
-    if (Type == PBT_APMSUSPEND) {
-        LONG prev = InterlockedExchange(&ctx->Suspended, 1);
-        if (prev == 0) {
-            FpClientLog("sensor", "Power: PBT_APMSUSPEND -> PAUSED");
-        }
-        SensorUpdatePowerEvent(ctx);
-    } else if (Type == PBT_APMRESUMEAUTOMATIC || Type == PBT_APMRESUMESUSPEND) {
-        LONG prev = InterlockedExchange(&ctx->Suspended, 0);
-        if (prev != 0) {
-            FpClientLog("sensor", "Power: PBT_APMRESUME(%u) -> dispOff=%ld",
-                        (unsigned)Type, (long)InterlockedCompareExchange(&ctx->DisplayOff, 0, 0));
-        }
-        SensorUpdatePowerEvent(ctx);
-    }
-    return ERROR_SUCCESS;
-}
-
-static void SensorRegisterPowerNotifications(DADA_SENSOR_CTX *ctx) {
-    HMODULE mod = LoadLibraryW(L"powrprof.dll");
-    if (!mod) return;
-    ctx->PowrProfMod = mod;
-    PFN_POWER_SETTING_REG pSetReg = (PFN_POWER_SETTING_REG)GetProcAddress(mod, "PowerSettingRegisterNotification");
-    ctx->PfnSettingUnreg = (PFN_POWER_SETTING_UNREG)GetProcAddress(mod, "PowerSettingUnregisterNotification");
-    PFN_POWER_SR_REG pSrReg = (PFN_POWER_SR_REG)GetProcAddress(mod, "PowerRegisterSuspendResumeNotification");
-    ctx->PfnSrUnreg = (PFN_POWER_SR_UNREG)GetProcAddress(mod, "PowerUnregisterSuspendResumeNotification");
-
-    if (pSetReg && ctx->PfnSettingUnreg) {
-        ctx->DisplaySubParams.Callback = SensorDisplayPowerCb;
-        ctx->DisplaySubParams.Context = ctx;
-        DWORD rc = pSetReg(&kGuidConsoleDisplayState, DEVICE_NOTIFY_CALLBACK,
-                           (HANDLE)&ctx->DisplaySubParams, &ctx->DisplayNotifyHandle);
-        FpClientLog("sensor", "Power: DisplayState notify reg rc=%u dispOff=%ld",
-                    (unsigned)rc, (long)InterlockedCompareExchange(&ctx->DisplayOff, 0, 0));
-    }
-    if (pSrReg && ctx->PfnSrUnreg) {
-        ctx->SrSubParams.Callback = SensorSuspendResumeCb;
-        ctx->SrSubParams.Context = ctx;
-        DWORD rc = pSrReg(DEVICE_NOTIFY_CALLBACK, (HANDLE)&ctx->SrSubParams, &ctx->SrNotifyHandle);
-        FpClientLog("sensor", "Power: SuspendResume notify reg rc=%u", (unsigned)rc);
-    }
-}
-
-static void SensorUnregisterPowerNotifications(DADA_SENSOR_CTX *ctx) {
-    if (!ctx) return;
-    if (ctx->DisplayNotifyHandle && ctx->PfnSettingUnreg) {
-        ctx->PfnSettingUnreg(ctx->DisplayNotifyHandle);
-        ctx->DisplayNotifyHandle = NULL;
-    }
-    if (ctx->SrNotifyHandle && ctx->PfnSrUnreg) {
-        ctx->PfnSrUnreg(ctx->SrNotifyHandle);
-        ctx->SrNotifyHandle = NULL;
-    }
-    if (ctx->PowrProfMod) {
-        FreeLibrary(ctx->PowrProfMod);
-        ctx->PowrProfMod = NULL;
-    }
-}
-
-static BOOL WaitWhilePaused(DADA_SENSOR_CTX *ctx) {
-    if (!IsSensorPaused(ctx)) return TRUE;
-    FpClientSetIntr2(0);
-    FpClientSetOverlay(DADA_FP_OVERLAY_HIDDEN, 0u);
-    FpClientLog("sensor", "CaptureWorker: paused (dispOff=%ld susp=%ld mode=%u)",
-                (long)InterlockedCompareExchange(&ctx->DisplayOff, 0, 0),
-                (long)InterlockedCompareExchange(&ctx->Suspended, 0, 0),
-                (unsigned)ctx->Mode);
-    HANDLE waits[2] = { ctx->CancelEvent, ctx->PowerResumeEvent };
-    while (IsSensorPaused(ctx)) {
-        DWORD wr = WaitForMultipleObjects(2u, waits, FALSE, INFINITE);
-        if (wr == WAIT_OBJECT_0 || wr == WAIT_FAILED) {
-            return FALSE;
-        }
-        /* Brief settle after display turns back on so OLED transition doesn't skew QFS4008 */
-        if (WaitForSingleObject(ctx->CancelEvent, 120u) == WAIT_OBJECT_0) {
-            return FALSE;
-        }
-    }
-    FpClientLog("sensor", "CaptureWorker: resumed (dispOff=%ld susp=%ld mode=%u)",
-                (long)InterlockedCompareExchange(&ctx->DisplayOff, 0, 0),
-                (long)InterlockedCompareExchange(&ctx->Suspended, 0, 0),
-                (unsigned)ctx->Mode);
-    return TRUE;
-}
 
 static BOOL IsEnrollPurpose(WINBIO_BIR_PURPOSE p) {
     return (p == WINBIO_PURPOSE_ENROLL ||
@@ -288,19 +121,10 @@ static DWORD WINAPI SensorCaptureWorker(LPVOID Param) {
         }
 
         while (WaitForSingleObject(ctx->CancelEvent, 0) != WAIT_OBJECT_0) {
-            if (IsSensorPaused(ctx)) {
-                if (!WaitWhilePaused(ctx)) break;
-                FpClientSetOverlay(DADA_FP_OVERLAY_ENROLL, ctx->LastEnrollProgress);
-                FpClientSetIntr2(1);
-                if (WaitForSingleObject(ctx->CancelEvent, 15) == WAIT_OBJECT_0) break;
-            }
             DADA_FP_SAMPLE_PAYLOAD sample;
             if (!FpClientEnrollCaptureOnce(&sample)) {
                 FpClientLog("sensor", "CaptureWorker: enroll-cap IOCTL fail");
                 if (WaitForSingleObject(ctx->CancelEvent, 200) == WAIT_OBJECT_0) break;
-                continue;
-            }
-            if (IsSensorPaused(ctx)) {
                 continue;
             }
             if (sample.QfpStatus != 0) {
@@ -345,67 +169,22 @@ static DWORD WINAPI SensorCaptureWorker(LPVOID Param) {
     } else {
         FpClientLog("sensor", "CaptureWorker: IDENTIFY/VERIFY start (purpose=%u)", (unsigned)ctx->CapturePurpose);
         ctx->LastEnrollProgress = 0u;
-        int overlay_shown = 0;
-        int non_match_count = 0;
-        ULONGLONG last_non_match_tick = 0ULL;
-        static volatile LONG gWaitFodLift = 0;
+        FpClientSetOverlay(DADA_FP_OVERLAY_IDENTIFY, 0u);
         while (WaitForSingleObject(ctx->CancelEvent, 0) != WAIT_OBJECT_0) {
-            if (IsSensorPaused(ctx)) {
-                overlay_shown = 0;
-                non_match_count = 0;
-                last_non_match_tick = 0ULL;
-                InterlockedExchange(&gWaitFodLift, 0);
-                if (!WaitWhilePaused(ctx)) break;
-            }
-            if (!overlay_shown) {
-                FpClientSetOverlay(DADA_FP_OVERLAY_IDENTIFY, 0u);
-                overlay_shown = 1;
-            }
-            /* Gate ultrasonic identify on physical touch inside the FOD area when
-             * dada_touch exposes live contacts (eliminates empty-glass false rejections). */
-            int in_fod = 0;
-            int touch_gated = FpClientTouchInFod(&in_fod);
-            if (touch_gated) {
-                if (!in_fod) {
-                    InterlockedExchange(&gWaitFodLift, 0);
-                    non_match_count = 0;
-                    last_non_match_tick = 0ULL;
-                    if (WaitForSingleObject(ctx->CancelEvent, 30) == WAIT_OBJECT_0) break;
-                    continue;
-                }
-                if (InterlockedCompareExchange(&gWaitFodLift, 0, 0) != 0) {
-                    if (WaitForSingleObject(ctx->CancelEvent, 40) == WAIT_OBJECT_0) break;
-                    continue;
-                }
-            }
             DADA_FP_SAMPLE_PAYLOAD sample;
             if (!FpClientIdentifyOnce("0", &sample)) {
-                non_match_count = 0;
-                last_non_match_tick = 0ULL;
                 FpClientLog("sensor", "CaptureWorker: identify IOCTL fail");
                 (void)FpClientEnsureReady();
                 if (WaitForSingleObject(ctx->CancelEvent, 300) == WAIT_OBJECT_0) break;
                 continue;
             }
-            /* If screen turned off / standby started mid-capture, discard sample and pause */
-            if (IsSensorPaused(ctx)) {
-                overlay_shown = 0;
-                non_match_count = 0;
-                last_non_match_tick = 0ULL;
-                continue;
-            }
             if (sample.QfpStatus != 0) {
-                non_match_count = 0;
-                last_non_match_tick = 0ULL;
                 FpClientLog("sensor", "CaptureWorker: identify qfp st=%d", sample.QfpStatus);
                 (void)FpClientEnsureReady();
                 if (WaitForSingleObject(ctx->CancelEvent, 300) == WAIT_OBJECT_0) break;
                 continue;
             }
             if (sample.Matched == 1) {
-                non_match_count = 0;
-                last_non_match_tick = 0ULL;
-                InterlockedExchange(&gWaitFodLift, 0);
                 FpClientLog("sensor", "CaptureWorker: identify MATCH fid=%s", sample.FingerId);
                 FpClientSetOverlay(DADA_FP_OVERLAY_MATCHED, 100u);
                 if (PackSampleToCaptureBuf(ctx, &sample)) {
@@ -416,34 +195,11 @@ static DWORD WINAPI SensorCaptureWorker(LPVOID Param) {
                 }
                 break;
             }
+            /* Real non-matching finger touched sensor: Qualcomm QFP returns -1 (NO_MATCH),
+             * -12 (anti-spoof/mismatch), or 0. Empty glass (-16), low coverage (-3), and
+             * idle (-2/-100) keep waiting. */
             if (sample.Matched == 0 || sample.Matched == -1 || sample.Matched == -12) {
-                if (touch_gated) {
-                    /* Finger is physically on FOD: give 1 quick retry (30ms) in case finger
-                     * was still settling, then confirm non-match immediately. */
-                    if (non_match_count == 0) {
-                        non_match_count = 1;
-                        if (WaitForSingleObject(ctx->CancelEvent, 30) == WAIT_OBJECT_0) break;
-                        continue;
-                    }
-                    InterlockedExchange(&gWaitFodLift, 1);
-                } else {
-                    /* Fallback when touch gating is unavailable: 2.0s sliding window */
-                    ULONGLONG now = GetTickCount64();
-                    if (last_non_match_tick != 0ULL && (now - last_non_match_tick) <= 2000ULL) {
-                        non_match_count++;
-                    } else {
-                        non_match_count = 1;
-                    }
-                    last_non_match_tick = now;
-                    if (non_match_count < 2) {
-                        FpClientLog("sensor", "CaptureWorker: transient non-match matched=%d (count=%d), rechecking",
-                                    sample.Matched, non_match_count);
-                        if (WaitForSingleObject(ctx->CancelEvent, 80) == WAIT_OBJECT_0) break;
-                        continue;
-                    }
-                }
-                FpClientLog("sensor", "CaptureWorker: identify NON-MATCH matched=%d (confirmed, touchGated=%d)",
-                            sample.Matched, touch_gated);
+                FpClientLog("sensor", "CaptureWorker: identify NON-MATCH matched=%d", sample.Matched);
                 FpClientSetOverlay(DADA_FP_OVERLAY_REJECTED, 0u);
                 sample.Matched = 0;
                 sample.FingerId[0] = '\0';
@@ -456,15 +212,8 @@ static DWORD WINAPI SensorCaptureWorker(LPVOID Param) {
                 (void)WaitForSingleObject(ctx->CancelEvent, 400);
                 break;
             }
-            if (touch_gated) {
-                if (WaitForSingleObject(ctx->CancelEvent, 40) == WAIT_OBJECT_0) break;
-            } else {
-                if (last_non_match_tick != 0ULL && (GetTickCount64() - last_non_match_tick) > 2000ULL) {
-                    non_match_count = 0;
-                    last_non_match_tick = 0ULL;
-                }
-                if (WaitForSingleObject(ctx->CancelEvent, 180) == WAIT_OBJECT_0) break;
-            }
+            /* Empty glass (-16), low coverage (-3), idle (-2/-100) -> keep waiting */
+            if (WaitForSingleObject(ctx->CancelEvent, 180) == WAIT_OBJECT_0) break;
             continue;
         }
         if (ctx->CaptureHr != S_OK) {
@@ -495,16 +244,13 @@ static HRESULT WINAPI SensorAttach(PWINBIO_PIPELINE Pipeline) {
     if (!ctx) return E_OUTOFMEMORY;
     ctx->Mode = WINBIO_SENSOR_ADVANCED_MODE;
     ctx->CancelEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
-    ctx->PowerResumeEvent = CreateEventW(NULL, TRUE, TRUE, NULL);
     ctx->CaptureOvl.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (!ctx->CancelEvent || !ctx->PowerResumeEvent || !ctx->CaptureOvl.hEvent) {
+    if (!ctx->CancelEvent || !ctx->CaptureOvl.hEvent) {
         if (ctx->CancelEvent) CloseHandle(ctx->CancelEvent);
-        if (ctx->PowerResumeEvent) CloseHandle(ctx->PowerResumeEvent);
         if (ctx->CaptureOvl.hEvent) CloseHandle(ctx->CaptureOvl.hEvent);
         AdapterFree(ctx);
         return E_OUTOFMEMORY;
     }
-    SensorRegisterPowerNotifications(ctx);
     Pipeline->SensorContext = (PWINIBIO_SENSOR_CONTEXT)ctx;
     FpClientLog("sensor", "SensorAttach: ready=%d", FpClientEnsureReady());
     return S_OK;
@@ -515,9 +261,7 @@ static HRESULT WINAPI SensorDetach(PWINBIO_PIPELINE Pipeline) {
     DADA_SENSOR_CTX *ctx = (DADA_SENSOR_CTX *)Pipeline->SensorContext;
     if (ctx) {
         StopWorkerLocked(ctx);
-        SensorUnregisterPowerNotifications(ctx);
         if (ctx->CancelEvent) CloseHandle(ctx->CancelEvent);
-        if (ctx->PowerResumeEvent) CloseHandle(ctx->PowerResumeEvent);
         if (ctx->CaptureOvl.hEvent) CloseHandle(ctx->CaptureOvl.hEvent);
         AdapterFree(ctx->CaptureBuf);
         AdapterFree(ctx);
@@ -570,7 +314,6 @@ static HRESULT WINAPI SensorSetMode(PWINBIO_PIPELINE Pipeline, WINBIO_SENSOR_MOD
         return WINBIO_E_INVALID_SENSOR_MODE;
     }
     ctx->Mode = Mode;
-    SensorUpdatePowerEvent(ctx);
     return S_OK;
 }
 
@@ -1018,8 +761,8 @@ static HRESULT WINAPI EngineCreateEnrollment(PWINBIO_PIPELINE Pipeline) {
         ctx->EnrollmentOpen = FALSE;
     }
 
-    if (!FpClientPrepareEnrollSession()) {
-        FpClientLog("engine", "CreateEnrollment: PrepareEnrollSession failed");
+    if (!FpClientEnsureReady()) {
+        FpClientLog("engine", "CreateEnrollment: EnsureReady failed");
         return WINBIO_E_INVALID_DEVICE_STATE;
     }
 
@@ -1206,8 +949,7 @@ HRESULT WINAPI WbioQueryEngineInterface(PWINBIO_ENGINE_INTERFACE *EngineInterfac
 #define DADA_DB_MAGIC            0x44424650u /* "FPBD" */
 #define DADA_DB_VERSION          1u
 
-static const WCHAR kLegacyDbPath[] = L"C:\\Dada\\fp\\storage\\winbio_db.bin";
-static const WCHAR kDefaultDbRel[] = L"\\System32\\WinBioDatabase\\{7F2B4D10-8A54-4C9E-B1D3-90E1C2D4F5A0}.DAT";
+static const WCHAR kDbPath[] = L"C:\\Dada\\fp\\storage\\winbio_db.bin";
 
 typedef struct {
     BOOL                     Used;
@@ -1222,7 +964,6 @@ typedef struct {
 
 typedef struct _WINIBIO_STORAGE_CONTEXT {
     BOOL               Open;
-    WCHAR              DbPath[MAX_PATH];
     SIZE_T             ResultIndices[DADA_MAX_STORAGE_RECORDS];
     SIZE_T             ResultCount;
     SIZE_T             ResultPos;
@@ -1270,58 +1011,12 @@ static void ClearRecordsMem(DADA_STORAGE_CTX *ctx) {
     ctx->ResultPos = 0u;
 }
 
-static void EnsureParentDirsW(const WCHAR *file_path) {
-    if (!file_path || !file_path[0]) return;
-    WCHAR tmp[MAX_PATH];
-    size_t len = 0u;
-    while (file_path[len] && len + 1u < MAX_PATH) {
-        tmp[len] = file_path[len];
-        len++;
-    }
-    tmp[len] = L'\0';
-    for (size_t i = 3u; i < len; i++) {
-        if (tmp[i] == L'\\' || tmp[i] == L'/') {
-            WCHAR saved = tmp[i];
-            tmp[i] = L'\0';
-            CreateDirectoryW(tmp, NULL);
-            tmp[i] = saved;
-        }
-    }
-}
-
-static void ResolveDbPath(DADA_STORAGE_CTX *ctx, LPCWSTR file_path) {
-    if (!ctx) return;
-    if (file_path && file_path[0]) {
-        size_t i = 0u;
-        while (file_path[i] && i + 1u < MAX_PATH) {
-            ctx->DbPath[i] = file_path[i];
-            i++;
-        }
-        ctx->DbPath[i] = L'\0';
-        return;
-    }
-    if (ctx->DbPath[0]) return;
-    WCHAR win_dir[MAX_PATH];
-    DWORD n = GetEnvironmentVariableW(L"SystemRoot", win_dir, MAX_PATH);
-    if (n == 0u || n >= MAX_PATH - 96u) {
-        const WCHAR *fb = L"C:\\Windows\\System32\\WinBioDatabase\\{7F2B4D10-8A54-4C9E-B1D3-90E1C2D4F5A0}.DAT";
-        size_t i = 0u;
-        while (fb[i] && i + 1u < MAX_PATH) { ctx->DbPath[i] = fb[i]; i++; }
-        ctx->DbPath[i] = L'\0';
-        return;
-    }
-    while (n > 0u && win_dir[n - 1u] == L'\\') n--;
-    size_t pos = 0u;
-    for (UINT i = 0u; i < n && pos + 1u < MAX_PATH; i++) ctx->DbPath[pos++] = win_dir[i];
-    for (size_t i = 0u; kDefaultDbRel[i] && pos + 1u < MAX_PATH; i++) ctx->DbPath[pos++] = kDefaultDbRel[i];
-    ctx->DbPath[pos] = L'\0';
-}
-
 static void SaveDbToDisk(const DADA_STORAGE_CTX *ctx) {
-    const WCHAR *path = (ctx && ctx->DbPath[0]) ? ctx->DbPath : kLegacyDbPath;
-    EnsureParentDirsW(path);
+    CreateDirectoryW(L"C:\\Dada", NULL);
+    CreateDirectoryW(L"C:\\Dada\\fp", NULL);
+    CreateDirectoryW(L"C:\\Dada\\fp\\storage", NULL);
 
-    HANDLE hf = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE hf = CreateFileW(kDbPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (hf == INVALID_HANDLE_VALUE) {
         FpClientLog("storage", "SaveDbToDisk: open failed err=%lu", (unsigned long)GetLastError());
         return;
@@ -1361,14 +1056,8 @@ static void SaveDbToDisk(const DADA_STORAGE_CTX *ctx) {
 
 static void LoadDbFromDisk(DADA_STORAGE_CTX *ctx) {
     ClearRecordsMem(ctx);
-    ResolveDbPath(ctx, NULL);
-    BOOL migrated_from_legacy = FALSE;
-    HANDLE hf = CreateFileW(ctx->DbPath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hf == INVALID_HANDLE_VALUE) {
-        hf = CreateFileW(kLegacyDbPath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (hf == INVALID_HANDLE_VALUE) return;
-        migrated_from_legacy = TRUE;
-    }
+    HANDLE hf = CreateFileW(kDbPath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return;
 
     DADA_DB_HDR hdr;
     DWORD rd = 0;
@@ -1413,11 +1102,7 @@ static void LoadDbFromDisk(DADA_STORAGE_CTX *ctx) {
         loaded++;
     }
     CloseHandle(hf);
-    FpClientLog("storage", "LoadDbFromDisk: loaded %u records%s", loaded,
-                migrated_from_legacy ? " (migrated from legacy)" : "");
-    if (migrated_from_legacy) {
-        SaveDbToDisk(ctx);
-    }
+    FpClientLog("storage", "LoadDbFromDisk: loaded %u records", loaded);
 }
 
 static HRESULT WINAPI StorageAttach(PWINBIO_PIPELINE Pipeline) {
@@ -1452,11 +1137,10 @@ static HRESULT WINAPI StorageCreateDatabase(
     PWINBIO_UUID Format, LPCWSTR FilePath, LPCWSTR ConnectString,
     SIZE_T IndexElementCount, SIZE_T InitialSize)
 {
-    (void)DatabaseId; (void)Factor; (void)Format;
+    (void)DatabaseId; (void)Factor; (void)Format; (void)FilePath;
     (void)ConnectString; (void)IndexElementCount; (void)InitialSize;
     if (!Pipeline || !Pipeline->StorageContext) return E_POINTER;
     DADA_STORAGE_CTX *ctx = (DADA_STORAGE_CTX *)Pipeline->StorageContext;
-    ResolveDbPath(ctx, FilePath);
     LoadDbFromDisk(ctx);
     ctx->Open = TRUE;
     return S_OK;
@@ -1465,10 +1149,9 @@ static HRESULT WINAPI StorageCreateDatabase(
 static HRESULT WINAPI StorageEraseDatabase(
     PWINBIO_PIPELINE Pipeline, PWINBIO_UUID DatabaseId, LPCWSTR FilePath, LPCWSTR ConnectString)
 {
-    (void)DatabaseId; (void)ConnectString;
+    (void)DatabaseId; (void)FilePath; (void)ConnectString;
     if (!Pipeline || !Pipeline->StorageContext) return E_POINTER;
     DADA_STORAGE_CTX *ctx = (DADA_STORAGE_CTX *)Pipeline->StorageContext;
-    ResolveDbPath(ctx, FilePath);
     if (FpClientEnsureReady()) {
         for (SIZE_T i = 0; i < DADA_MAX_STORAGE_RECORDS; i++) {
             if (ctx->Records[i].Used && ctx->Records[i].TemplateBlob && ctx->Records[i].TemplateBlobSize > 0u) {
@@ -1489,10 +1172,9 @@ static HRESULT WINAPI StorageEraseDatabase(
 static HRESULT WINAPI StorageOpenDatabase(
     PWINBIO_PIPELINE Pipeline, PWINBIO_UUID DatabaseId, LPCWSTR FilePath, LPCWSTR ConnectString)
 {
-    (void)DatabaseId; (void)ConnectString;
+    (void)DatabaseId; (void)FilePath; (void)ConnectString;
     if (!Pipeline || !Pipeline->StorageContext) return E_POINTER;
     DADA_STORAGE_CTX *ctx = (DADA_STORAGE_CTX *)Pipeline->StorageContext;
-    ResolveDbPath(ctx, FilePath);
     LoadDbFromDisk(ctx);
     ctx->Open = TRUE;
     return S_OK;

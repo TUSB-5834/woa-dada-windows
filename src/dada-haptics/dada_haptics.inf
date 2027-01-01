@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=HIDClass
 ClassGuid={745a17a0-74d3-11d0-b6fe-00a0c90f57da}
 Provider=%Provider%
-DriverVer=12/30/2026,26.12.30.1
+DriverVer=12/26/2026,26.12.26.6
 CatalogFile=dada_haptics.cat
 PnpLockdown=1
 
@@ -21,19 +21,14 @@ dada_haptics.sys=1
 
 [Dada.NTarm64.10.0...26100]
 %Device%=Haptics,ROOT\DADAHAPTICS
-%Device%=Haptics,ACPI\DADA0009
 
 [Haptics.NT]
 CopyFiles=Files
-Include=MsHidKmdf.inf
-Needs=MsHidKmdf.NT
 
 [Files]
 dada_haptics.sys
 
 [Haptics.NT.HW]
-Include=MsHidKmdf.inf
-Needs=MsHidKmdf.NT.HW
 AddReg=HapticsHwAddReg
 
 [HapticsHwAddReg]
@@ -47,8 +42,14 @@ FilterPosition=Lower
 
 [Haptics.NT.Services]
 AddService=dada_haptics,0,HapticsService
-Include=MsHidKmdf.inf
-Needs=MsHidKmdf.NT.Services
+AddService=mshidkmdf,0x00000002,HidPassThroughService
+
+[HidPassThroughService]
+DisplayName=%HidService%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\mshidkmdf.sys
 
 [HapticsService]
 DisplayName=%Device%
@@ -64,7 +65,8 @@ KmdfService=dada_haptics,Wdf
 KmdfLibraryVersion=1.33
 
 [Strings]
-Provider="Xiaomi 15 WoA Project"
+Provider="Dada WoA"
 Manufacturer="Xiaomi"
-Device="Qualcomm PMIH0108 Haptics Controller"
-Disk="Qualcomm PMIH0108 Haptics Driver"
+Device="Xiaomi 15 PMIH0108 Haptics Controller"
+HidService="Pass-through HID to KMDF Filter Driver"
+Disk="Dada PMIH0108 Haptics Driver"

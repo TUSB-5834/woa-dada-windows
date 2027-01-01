@@ -63,6 +63,13 @@ static dm_u32 align4(dm_u32 v) {
     return (v + 3u) & ~3u;
 }
 
+static dm_u32 str_len(const char *s) {
+    dm_u32 n = 0;
+    if (!s) return 0;
+    while (s[n]) n++;
+    return n;
+}
+
 static void str_copy(char *dst, dm_u32 cap, const char *src) {
     if (!dst || cap == 0u) return;
     dm_u32 i = 0;
@@ -84,34 +91,9 @@ static int str_eq(const char *a, const char *b) {
     return *a == *b;
 }
 
-static int mbim_append_utf16_max(dm_u8 *buf, dm_u32 cap, dm_u32 *pos, const char *utf8, dm_u32 max_chars, dm_u32 *out_off, dm_u32 *out_sz) {
-    if (!utf8 || !utf8[0]) {
-        *out_off = 0u;
-        *out_sz = 0u;
-        return 1;
-    }
-    /* Decode UTF-8 (ASCII + BMP up to U+FFFF) into UTF-16LE code units. */
-    dm_u16 units[128];
-    dm_u32 n = 0u;
-    const dm_u8 *s = (const dm_u8 *)utf8;
-    while (*s && n < 128u && (max_chars == 0u || n < max_chars)) {
-        dm_u8 c = *s;
-        if (c < 0x80u) {
-            units[n++] = (dm_u16)c;
-            s += 1u;
-        } else if ((c & 0xE0u) == 0xC0u && (s[1] & 0xC0u) == 0x80u) {
-            units[n++] = (dm_u16)(((dm_u16)(c & 0x1Fu) << 6) | (dm_u16)(s[1] & 0x3Fu));
-            s += 2u;
-        } else if ((c & 0xF0u) == 0xE0u && (s[1] & 0xC0u) == 0x80u && (s[2] & 0xC0u) == 0x80u) {
-            units[n++] = (dm_u16)(((dm_u16)(c & 0x0Fu) << 12) |
-                                  ((dm_u16)(s[1] & 0x3Fu) << 6) |
-                                  (dm_u16)(s[2] & 0x3Fu));
-            s += 3u;
-        } else {
-            units[n++] = (dm_u16)'?';
-            s += 1u;
-        }
-    }
+static int mbim_append_utf16_max(dm_u8 *buf, dm_u32 cap, dm_u32 *pos, const char *ascii, dm_u32 max_chars, dm_u32 *out_off, dm_u32 *out_sz) {
+    dm_u32 n = str_len(ascii);
+    if (max_chars > 0u && n > max_chars) n = max_chars;
     if (n == 0u) {
         *out_off = 0u;
         *out_sz = 0u;
@@ -126,7 +108,8 @@ static int mbim_append_utf16_max(dm_u8 *buf, dm_u32 cap, dm_u32 *pos, const char
     }
     if (p > *pos) memset(buf + *pos, 0, p - *pos);
     for (dm_u32 i = 0; i < n; i++) {
-        wr16_le(buf + p + i * 2u, units[i]);
+        buf[p + i * 2u] = (dm_u8)(ascii[i] & 0x7Fu);
+        buf[p + i * 2u + 1u] = 0u;
     }
     dm_u32 end = align4(p + bytes);
     if (end > p + bytes) memset(buf + p + bytes, 0, end - (p + bytes));
@@ -267,11 +250,11 @@ const char *DadaMbimDefaultApnForPlmn(const char *plmn) {
 
 const char *DadaMbimProviderNameForPlmn(const char *plmn) {
     if (!plmn || !plmn[0]) return "";
-    if (str_eq(plmn, "46003") || str_eq(plmn, "46005") || str_eq(plmn, "46011")) return "\xE4\xB8\xAD\xE5\x9B\xBD\xE7\x94\xB5\xE4\xBF\xA1"; /* 中国电信 */
+    if (str_eq(plmn, "46003") || str_eq(plmn, "46005") || str_eq(plmn, "46011")) return "China Telecom";
     if (str_eq(plmn, "46000") || str_eq(plmn, "46002") || str_eq(plmn, "46004") ||
-        str_eq(plmn, "46007") || str_eq(plmn, "46008")) return "\xE4\xB8\xAD\xE5\x9B\xBD\xE7\xA7\xBB\xE5\x8A\xA8"; /* 中国移动 */
-    if (str_eq(plmn, "46001") || str_eq(plmn, "46006") || str_eq(plmn, "46009")) return "\xE4\xB8\xAD\xE5\x9B\xBD\xE8\x81\x94\xE9\x80\x9A"; /* 中国联通 */
-    if (str_eq(plmn, "46015")) return "\xE4\xB8\xAD\xE5\x9B\xBD\xE5\xB9\xBF\xE7\x94\xB5"; /* 中国广电 */
+        str_eq(plmn, "46007") || str_eq(plmn, "46008")) return "China Mobile";
+    if (str_eq(plmn, "46001") || str_eq(plmn, "46006") || str_eq(plmn, "46009")) return "China Unicom";
+    if (str_eq(plmn, "46015")) return "China Broadnet";
     return plmn;
 }
 

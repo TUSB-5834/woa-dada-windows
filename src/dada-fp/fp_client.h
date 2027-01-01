@@ -45,7 +45,6 @@ int FpClientSnapshot(DADA_FP_SNAPSHOT *snap);
 int FpClientSetIntr2(int high);
 int FpClientPowerOn(void);
 int FpClientEnsureReady(void);
-int FpClientPrepareEnrollSession(void);
 int FpClientSetStoragePath(const char *enrollee_id, const char *path);
 int FpClientAuthVerify(void);
 uint64_t FpClientGetLastHatUserId(void);
@@ -61,9 +60,6 @@ int FpClientIdentifyOnce(const char *enrollee_id, DADA_FP_SAMPLE_PAYLOAD *out);
 int FpClientDeleteFinger(const char *enrollee_id, const char *finger_id);
 int FpClientSetOverlay(uint32_t mode, uint32_t progress);
 int FpClientGetOverlay(DADA_FP_OVERLAY_STATE *out);
-/* Returns 1 if dada_touch live contacts IOCTL is supported (sets *in_fod_out = 0/1),
- * or 0 if unavailable so caller can fall back to ultrasonic polling. */
-int FpClientTouchInFod(int *in_fod_out);
 
 #ifdef __cplusplus
 }

@@ -23,12 +23,4 @@ typedef struct {
     uint8_t raw_prefix[64];
 } DADA_TOUCH_SNAPSHOT;
 _Static_assert(sizeof(DADA_TOUCH_SNAPSHOT) == 416, "Status ABI changed");
-
-#define DADA_TOUCH_CONTACTS_IOCTL 0x00222004u
-#define DADA_TOUCH_CONTACTS_VERSION 1u
-typedef struct {
-    uint32_t size, version, active_mask, max_contacts;
-    uint16_t x[10], y[10]; /* 0..32767 normalized native portrait coordinates */
-} DADA_TOUCH_CONTACTS;
-_Static_assert(sizeof(DADA_TOUCH_CONTACTS) == 56, "Contacts ABI changed");
 #endif

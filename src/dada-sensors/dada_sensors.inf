@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=HIDClass
 ClassGuid={745A17A0-74D3-11D0-B6FE-00A0C90F57DA}
 Provider=%Provider%
-DriverVer=12/30/2026,26.12.30.1
+DriverVer=12/20/2026,26.12.20.4
 CatalogFile=dada_sensors.cat
 PnpLockdown=1
 
@@ -22,16 +22,9 @@ dada_sensors_service.exe=1
 
 [Dada.NTarm64.10.0...26100]
 %DeviceName%=DadaSensors,ROOT\DADASENSORS
-%DeviceName%=DadaSensors,ACPI\DADA0006
 
 [DadaSensors.NT]
 CopyFiles=DriverCopy
-Include=MsHidKmdf.inf
-Needs=MsHidKmdf.NT
-
-[DadaSensors.NT.HW]
-Include=MsHidKmdf.inf
-Needs=MsHidKmdf.NT.HW
 
 [DadaSensors.NT.Filters]
 AddFilter=dada_sensors,,SensorsFilter
@@ -41,9 +34,15 @@ FilterPosition=Lower
 
 [DadaSensors.NT.Services]
 AddService=dada_sensors,0,SensorsDriverService
-Include=MsHidKmdf.inf
-Needs=MsHidKmdf.NT.Services
+AddService=mshidkmdf,0x00000002,HidPassThroughService
 AddService=dada_sensors_service,0,SensorsDaemonService
+
+[HidPassThroughService]
+DisplayName=%HidServiceName%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\mshidkmdf.sys
 
 [SensorsDriverService]
 DisplayName=%DriverServiceName%
@@ -70,9 +69,10 @@ dada_sensors.sys
 dada_sensors_service.exe
 
 [Strings]
-Provider="Xiaomi 15 WoA Project"
+Provider="Dada WoA"
 Manufacturer="Xiaomi"
-DeviceName="Qualcomm Sensing Hub"
-DriverServiceName="Qualcomm Sensing Hub Driver"
-DaemonServiceName="Qualcomm Sensing Hub Registry Service"
-DiskName="Qualcomm Sensing Hub Driver Package"
+DeviceName="Xiaomi 15 Sensor Hub"
+DriverServiceName="Dada ADSP Sensor Hub Driver"
+DaemonServiceName="Dada FastRPC Sensor Registry Service"
+HidServiceName="Pass-through HID to KMDF Filter Driver"
+DiskName="Dada ARM64 Sensor Driver Package"

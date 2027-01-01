@@ -185,43 +185,6 @@ static void print_probe(HANDLE hp, uint32_t flags) {
     ps(" tune: "); pbytes(rep.Eusb2Tune50_5B, 12u); ps("\n");
 }
 
-static void print_usbdiag(HANDLE hp) {
-    DADA_POWER_USB_DIAG_REP r;
-    DWORD got = 0;
-    memset(&r, 0, sizeof(r));
-    if (!DeviceIoControl(hp, DADA_POWER_USB_DIAG_IOCTL, NULL, 0, &r, sizeof(r), &got, NULL)) {
-        ps("ERROR: DADA_POWER_USB_DIAG_IOCTL failed, err="); pu32(GetLastError()); ps("\n");
-        return;
-    }
-    ps("\n=== USB DIAG (u30="); pu32(r.Usb30PwrOn); ps(" phy="); pu32(r.Usb3PhyPwrOn); ps(") ===\n");
-    ps("  GCC: u30Gdsc="); px32(r.GccUsb30Gdscr); ps(" phyGdsc="); px32(r.GccUsb3PhyGdscr);
-    ps(" master="); px32(r.GccMasterCbcr); ps(" sleep="); px32(r.GccSleepCbcr);
-    ps(" mock="); px32(r.GccMockUtmiCbcr); ps("\n");
-    ps("  GCC_PHY: aux="); px32(r.GccPhyAuxCbcr); ps(" comAux="); px32(r.GccPhyComAuxCbcr);
-    ps(" pipe="); px32(r.GccPhyPipeCbcr); ps(" pipeSrc="); px32(r.GccPhyPipeSrc);
-    ps(" cfgNoc="); px32(r.GccCfgNocCbcr); ps(" aggre="); px32(r.GccAggreCbcr); ps("\n");
-    ps("  GCC_BCR: qusb2="); px32(r.GccQusb2Bcr); ps(" u30="); px32(r.GccUsb30Bcr);
-    ps(" u3dpPhy="); px32(r.GccUsb3DpPhyBcr); ps(" u3Phy="); px32(r.GccUsb3PhyBcr); ps("\n");
-    ps("  QSCRATCH: genCfg="); px32(r.QscratchGeneralCfg);
-    ps(" hsPhy="); px32(r.QscratchHsPhyCtrl); ps(" ssPhy="); px32(r.QscratchSsPhyCtrl); ps("\n");
-    ps("  DWC3: cap="); px32(r.Dwc3CapLen); ps(" hcs1="); px32(r.Dwc3HcsParams1);
-    ps(" off20="); px32(r.Dwc3Off20); ps(" off24="); px32(r.Dwc3Off24);
-    ps(" off30="); px32(r.Dwc3Off30); ps(" off34="); px32(r.Dwc3Off34); ps("\n");
-    ps("  DWC3_P: p420="); px32(r.Dwc3Port420); ps(" p430="); px32(r.Dwc3Port430);
-    ps(" p440="); px32(r.Dwc3Port440); ps(" gctl="); px32(r.Dwc3Gctl);
-    ps(" u2cfg="); px32(r.Dwc3Gusb2PhyCfg); ps(" u3pipe="); px32(r.Dwc3Gusb3PipeCtl); ps("\n");
-    ps("  M31(ok="); pu32(r.M31Valid); ps("): ctrl0="); px32(r.M31UtmiCtrl0);
-    ps(" ctrl5="); px32(r.M31UtmiCtrl5); ps(" com0="); px32(r.M31HsPhyCtrlCommon0);
-    ps(" ctrl2="); px32(r.M31HsPhyCtrl2); ps(" cfg0="); px32(r.M31Cfg0);
-    ps(" fsel="); px32(r.M31FselSel); ps(" cfg1="); px32(r.M31Cfg1);
-    ps(" eud="); px32(r.EudEnable); ps("\n");
-    ps("  QMP: mode="); px32(r.QmpComMode); ps(" pd="); px32(r.QmpComPd);
-    ps(" typec="); px32(r.QmpComTypec); ps(" rst="); px32(r.QmpComRstOvrd);
-    ps(" swRst="); px32(r.QmpPcsSwReset); ps(" st1="); px32(r.QmpPcsStatus1);
-    ps(" pcsPd="); px32(r.QmpPcsPdCtrl); ps(" start="); px32(r.QmpPcsStartCtrl);
-    ps(" aon="); px32(r.QmpPcsAon); ps("\n");
-}
-
 static void mca_read_print(HANDLE hp, uint32_t prop) {
     DADA_POWER_MCA_REQ req;
     DADA_POWER_MCA_REP rep;
@@ -476,8 +439,6 @@ void mainCRTStartup(void) {
         run_dp_op(hp, DADA_DP_OP_DUMP_DPCD, cmd_contains("cc2") ? 2u : (cmd_contains("cc1") ? 1u : 0u), 2u);
     } else if (cmd_contains("dpoff")) {
         run_dp_op(hp, DADA_DP_OP_DISABLE, 0u, 2u);
-    } else if (cmd_contains("usbdiag")) {
-        print_usbdiag(hp);
     } else if (cmd_contains("probe")) {
         print_probe(hp, cmd_contains("wake") ? DADA_PROBE_FLAG_WAKE_SC8585 : 0u);
     }

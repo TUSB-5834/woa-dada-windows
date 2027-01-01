@@ -12,7 +12,6 @@
  */
 #include "modem.h"
 #include "../platform/lock.h"
-#include "../platform/pkg_dir.h"
 
 #define CMD_DB_PHYS             0x81C60000ULL
 #define CMD_DB_SIZE             0x00020000u
@@ -1126,21 +1125,12 @@ NTSTATUS DadaMpssBootFromWindows(DADA_MODEM_BOOT_REPLY *reply) {
         return STATUS_DEVICE_BUSY;
     }
 
-    /* Search order: external (C:\ProgramData\Dada\Modem\ro\firmware) -> DadaFirmware (%13%\modem\ro\firmware) -> own %13%\ro\firmware. */
-    WCHAR fw_dir[DADA_PKG_DIR_MAX_CHARS];
-    WCHAR pkg_fw_dir[DADA_PKG_DIR_MAX_CHARS];
-    const WCHAR *kDirs[4];
-    ULONG kDirCount = 0u;
-    kDirs[kDirCount++] = L"\\??\\C:\\ProgramData\\Dada\\Modem\\ro\\firmware";
-    kDirs[kDirCount++] = L"\\??\\C:\\ProgramData\\Dada\\Modem\\firmware";
-    if (DadaFwDirBuildPath(L"modem\\ro\\firmware", fw_dir, RTL_NUMBER_OF(fw_dir))) {
-        kDirs[kDirCount++] = fw_dir;
-    }
-    if (DadaPkgDirBuildPath(L"ro\\firmware", pkg_fw_dir, RTL_NUMBER_OF(pkg_fw_dir))) {
-        kDirs[kDirCount++] = pkg_fw_dir;
-    }
+    static const WCHAR *const kDirs[] = {
+        L"\\??\\C:\\ProgramData\\Dada\\Modem\\ro\\firmware",
+        L"\\??\\C:\\ProgramData\\Dada\\Modem\\firmware"
+    };
     const WCHAR *chosen_dir = NULL;
-    for (ULONG i = 0; i < kDirCount; i++) {
+    for (ULONG i = 0; i < RTL_NUMBER_OF(kDirs); i++) {
         HANDLE h = NULL;
         ULONGLONG sz = 0;
         if (NT_SUCCESS(OpenFirmwareFile(kDirs[i], L"modem.mdt", &h, &sz))) {
@@ -1318,9 +1308,6 @@ NTSTATUS DadaMpssBootFromWindows(DADA_MODEM_BOOT_REPLY *reply) {
     TraceStep("after_BCMs", reply->Step, RTL_NUMBER_OF(kBcmsBoost), 0u, (LONG)st);
     if (!NT_SUCCESS(st)) goto cleanup;
 
-    /* Reset stale SMEM GLINK FIFO pointers & SMP2P state (critical after AuxiliaryOS kexec from Android) */
-    DadaModemTransportResetForBoot();
-
     /* 6. Load & authenticate modem_dtb (PAS 0x26 -> 0x9B000000) */
     st = PilLoadAndAuth(chosen_dir, L"modem_dtb", MPSS_DTB_PAS_ID, MPSS_DTB_MEM_PHYS, MPSS_DTB_MEM_SIZE,
                         20u, &dtb_meta, &dtb_meta_sz, reply);
@@ -1335,11 +1322,8 @@ NTSTATUS DadaMpssBootFromWindows(DADA_MODEM_BOOT_REPLY *reply) {
     reply->Step = 40u;
     DadaModemTransportWake();
 
-    /* Wait up to 5 seconds for MPSS GLINK version handshake (not stale SMP2P bits). */
-    for (ULONG w = 0; w < 250u; w++) {
-        DADA_MODEM_SNAPSHOT chk;
-        DadaModemFillSnapshot(&chk);
-        if (chk.GlinkVersionReady) break;
+    /* Wait up to 5 seconds for MPSS SMP2P ready or GLINK version handshake. */
+    for (ULONG w = 0; w < 250u && !DadaModemTransportIsAlive(); w++) {
         PasSleepMs(20);
     }
 
@@ -1557,9 +1541,6 @@ NTSTATUS DadaPasVoteIpaPower(BOOLEAN enable, ULONG *ip0_vote_out) {
         ? "{class: bcm, res: ipa_pc, val: 0}"
         : "{class: bcm, res: ipa_pc, val: 1}");
     TraceStep("IPA_QMP_PC", 51u, enable ? 0u : 1u, 0u, (LONG)st);
-    if (enable) {
-        PasSleepMs(5);
-    }
 
 cleanup:
     if (hw.Ipcc) MmUnmapIoSpace(hw.Ipcc, PAGE_SIZE);
@@ -1577,21 +1558,12 @@ NTSTATUS DadaPasBootIpaFws(DADA_MODEM_BOOT_REPLY *reply) {
         return STATUS_INVALID_LEVEL;
     }
 
-    /* Search order: external (C:\ProgramData\Dada\Modem\ro\firmware) -> DadaFirmware (%13%\modem\ro\firmware) -> own %13%\ro\firmware. */
-    WCHAR fw_dir[DADA_PKG_DIR_MAX_CHARS];
-    WCHAR pkg_fw_dir[DADA_PKG_DIR_MAX_CHARS];
-    const WCHAR *kDirs[4];
-    ULONG kDirCount = 0u;
-    kDirs[kDirCount++] = L"\\??\\C:\\ProgramData\\Dada\\Modem\\ro\\firmware";
-    kDirs[kDirCount++] = L"\\??\\C:\\ProgramData\\Dada\\Modem\\firmware";
-    if (DadaFwDirBuildPath(L"modem\\ro\\firmware", fw_dir, RTL_NUMBER_OF(fw_dir))) {
-        kDirs[kDirCount++] = fw_dir;
-    }
-    if (DadaPkgDirBuildPath(L"ro\\firmware", pkg_fw_dir, RTL_NUMBER_OF(pkg_fw_dir))) {
-        kDirs[kDirCount++] = pkg_fw_dir;
-    }
+    static const WCHAR *const kDirs[] = {
+        L"\\??\\C:\\ProgramData\\Dada\\Modem\\ro\\firmware",
+        L"\\??\\C:\\ProgramData\\Dada\\Modem\\firmware"
+    };
     const WCHAR *chosen_dir = NULL;
-    for (ULONG i = 0; i < kDirCount; i++) {
+    for (ULONG i = 0; i < RTL_NUMBER_OF(kDirs); i++) {
         HANDLE h = NULL;
         ULONGLONG sz = 0;
         if (NT_SUCCESS(OpenFirmwareFile(kDirs[i], L"ipa_fws.mdt", &h, &sz))) {
@@ -1608,8 +1580,6 @@ NTSTATUS DadaPasBootIpaFws(DADA_MODEM_BOOT_REPLY *reply) {
 
     PUCHAR meta = NULL;
     ULONG meta_sz = 0;
-    /* NEVER call PAS_SHUTDOWN(0x0F): stock ipam.ko never shuts down ipa_fws; calling
-     * PAS_SHUTDOWN(0x0F) on SM8750 triggers an immediate TZ/SoC hard reset. */
     NTSTATUS st = PilLoadAndAuth(chosen_dir, L"ipa_fws", DADA_IPA_PAS_ID,
                                  DADA_IPA_GSI_MEM_PHYS, DADA_IPA_GSI_MEM_SIZE,
                                  60u, &meta, &meta_sz, reply);

@@ -8,7 +8,7 @@ Signature="$WINDOWS NT$"
 Class=Net
 ClassGuid={4d36e972-e325-11ce-bfc1-08002be10318}
 Provider=%ProviderString%
-DriverVer=12/30/2026,26.12.30.5
+DriverVer=12/26/2026,26.12.26.1
 CatalogFile=dada_wlan.cat
 PnpLockdown=1
 
@@ -49,14 +49,6 @@ ServiceType   = 1
 StartType     = 3
 ErrorControl  = 1
 ServiceBinary = %13%\dada_wlan.sys
-AddReg        = dada_wlan_Params
-
-[dada_wlan_Params]
-HKR, Parameters, EnableMhiLpm,     0x00010003, 1
-HKR, Parameters, EnableMhiM3,      0x00010003, 0
-HKR, Parameters, EnablePcieAspmL1, 0x00010003, 1
-HKR, Parameters, EnablePcieCesta,  0x00010003, 1
-HKR, Parameters, EnablePcieL1ss,   0x00010003, 1
 
 [dada_wlan_Device.NT.Wdf]
 KmdfService = dada_wlan, dada_wlan_wdfsect
@@ -78,8 +70,8 @@ HKR, NetworkInterface, *HardwareLoopback, 0x00010001, 0
 HKLM, SYSTEM\CurrentControlSet\Services\WlanSvc\Parameters\SecondarySta, SecondaryStaConfig, 0x00010001, 5
 
 [Strings]
-ProviderString     = "Xiaomi 15 WoA Project"
+ProviderString     = "AnyLaySys"
 ManufacturerString = "Qualcomm"
-DiskDesc           = "Qualcomm FastConnect 7900 Wi-Fi 7 Driver"
-DeviceDesc         = "Qualcomm FastConnect 7900 Wi-Fi 7 Network Adapter"
-ServiceDesc        = "Qualcomm FastConnect 7900 Wi-Fi 7 Driver"
+DiskDesc           = "AnyLaySys WCN7861 Wi-Fi Driver"
+DeviceDesc         = "Qualcomm WCN7861 Wi-Fi Adapter"
+ServiceDesc        = "Qualcomm WCN7861 Wi-Fi Driver"

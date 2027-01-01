@@ -932,11 +932,11 @@ static NTSTATUS IrisMapSmmuStreams(QCDX_IRIS_STATE *s) {
     return NT_SUCCESS(st) ? STATUS_DEVICE_CONFIGURATION_ERROR : st;
 }
 
-static NTSTATUS IrisReadFirmwareFileInDir(HANDLE rootDir, const WCHAR *pathStr, PUCHAR *outBuf, ULONG *outBytes) {
+static NTSTATUS IrisReadFirmwareFile(const WCHAR *pathStr, PUCHAR *outBuf, ULONG *outBytes) {
     UNICODE_STRING path;
     RtlInitUnicodeString(&path, pathStr);
     OBJECT_ATTRIBUTES oa;
-    InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, rootDir, NULL);
+    InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
 
     HANDLE h = NULL;
     IO_STATUS_BLOCK iosb;
@@ -976,38 +976,14 @@ static NTSTATUS IrisReadFirmwareFileInDir(HANDLE rootDir, const WCHAR *pathStr, 
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS IrisReadFirmwareFile(const WCHAR *pathStr, PUCHAR *outBuf, ULONG *outBytes) {
-    return IrisReadFirmwareFileInDir(NULL, pathStr, outBuf, outBytes);
-}
-
 static NTSTATUS IrisLoadAndAuthFirmware(QCDX_IRIS_STATE *s) {
     if (s->PasBooted) return STATUS_SUCCESS;
 
     PUCHAR fw = NULL;
     ULONG fwLen = 0;
-    /* Search order:
-     *   1. External override (\SystemRoot\System32\drivers\dada-gpu\vpu35_4v.mbn)
-     *   2. Adreno UMD extension DriverStore directory (qcadreno181_umd.inf %13%)
-     *   3. Legacy paths and own KMD DriverStore (%13%) fallback */
-    NTSTATUS st = IrisReadFirmwareFile(L"\\SystemRoot\\System32\\drivers\\dada-gpu\\vpu35_4v.mbn", &fw, &fwLen);
-    if (!NT_SUCCESS(st)) {
-        WCHAR umdVpuPath[300];
-        if (GpuBuildUmdFirmwarePath(L"vpu35_4v.mbn", umdVpuPath, RTL_NUMBER_OF(umdVpuPath))) {
-            st = IrisReadFirmwareFile(umdVpuPath, &fw, &fwLen);
-        }
-    }
-    if (!NT_SUCCESS(st)) {
-        st = IrisReadFirmwareFile(L"\\??\\C:\\Dada\\M3\\firmware\\vpu35_4v.mbn", &fw, &fwLen);
-    }
+    NTSTATUS st = IrisReadFirmwareFile(L"\\??\\C:\\Dada\\M3\\firmware\\vpu35_4v.mbn", &fw, &fwLen);
     if (!NT_SUCCESS(st)) {
         st = IrisReadFirmwareFile(L"\\SystemRoot\\System32\\drivers\\vpu35_4v.mbn", &fw, &fwLen);
-    }
-    if (!NT_SUCCESS(st) && DadaGpuDriverObject) {
-        HANDLE drvDir = NULL;
-        if (NT_SUCCESS(IoGetDriverDirectory(DadaGpuDriverObject, DriverDirectoryImage, 0, &drvDir)) && drvDir) {
-            st = IrisReadFirmwareFileInDir(drvDir, L"vpu35_4v.mbn", &fw, &fwLen);
-            ZwClose(drvDir);
-        }
     }
     if (!NT_SUCCESS(st)) return st;
 

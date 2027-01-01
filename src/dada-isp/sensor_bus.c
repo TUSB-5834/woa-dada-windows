@@ -13,7 +13,6 @@
 #include "sensor_bus.h"
 #include "isp.h"
 #include "../platform/lock.h"
-#include "../platform/pkg_dir.h"
 #include "../qcom-cam/csiphy-regs.h"
 #include "../qcom-cam/cphy-lanes.h"
 
@@ -763,14 +762,6 @@ static NTSTATUS SbRpmhVoteRail(PUCHAR db, PUCHAR rsc, const CHAR *name, ULONG mv
         (*vote_cnt)++;
     }
     st = SbRpmhXfer(rsc, addr, vals, cnt, TRUE);
-    if (NT_SUCCESS(st) && !is_arc && req_val > orig[0]) {
-        ULONG rb[3] = { 0u, 0u, 0u };
-        if (NT_SUCCESS(SbRpmhXfer(rsc, addr, rb, cnt, FALSE)) && rb[0] < req_val) {
-            /* Some VRM rails (e.g. bobb2 2704->3296mV on 0->1 enable) latch the old voltage on the first write. */
-            vals[0] = req_val;
-            st = SbRpmhXfer(rsc, addr, vals, cnt, TRUE);
-        }
-    }
     SbSleepUs(1000u);
     return st;
 }
@@ -1527,17 +1518,6 @@ static NTSTATUS SbQupSeAcquire(SB_QUP_SE_STATE *q, const DADA_LENS_DESC *lens, P
         if (set_bits != 0u) {
             SbWr32(gcc, qd->gcc_vote_reg, cur | set_bits);
         }
-        {
-            /* AuxiliaryOS/XBL can leave QUP2 M/S AHB CBCR BIT1 (HW_CTL) set, breaking QUPv3_2 GPI DMA (cf. UEFI r71 5eee959). */
-            ULONG mahb0 = SbRd32(gcc, qd->gcc_halt_m_ahb);
-            ULONG sahb0 = SbRd32(gcc, qd->gcc_halt_s_ahb);
-            if ((mahb0 & 2u) != 0u) {
-                SbWr32(gcc, qd->gcc_halt_m_ahb, mahb0 & ~2u);
-            }
-            if ((sahb0 & 2u) != 0u) {
-                SbWr32(gcc, qd->gcc_halt_s_ahb, sahb0 & ~2u);
-            }
-        }
         q->ClocksVoted = TRUE;
         NTSTATUS rel_st = PlatformLockRelease(&gcc_guard);
         if (!NT_SUCCESS(rel_st)) { st = rel_st; goto fail; }
@@ -2289,25 +2269,7 @@ static NTSTATUS SbPowerUpLensSensor(const DADA_LENS_DESC *lens, const SB_BUS_POW
         SbPowerDownTeleSensor(lens, bp, tlmm, mclkcc, TRUE);
     }
 
-    /* 1. Select MainCamera over AON Camera in CPAS_TOP (0x0AC04000) for AON-capable sensors.
-     * Verified against Xiaomi 15 camera.ko (cam_csiphy_util_update_aon_ops & aon_cam_select_params_2_3_0):
-     *   aon-camera-id 0 (Front OV32B40, CSIPHY4) -> CPAS_TOP + 0x01E0, clear 0x101 (BIT0|BIT8)
-     *   aon-camera-id 1 (Ultra S5KJN1,  CSIPHY2) -> CPAS_TOP + 0x01E4, clear 0x101 (BIT0|BIT8)
-     * Android releases both to AON FW (|= 0x101) after close, which persists across kexec-into-auxos
-     * and gates cam_asc_mclk2 (gpio91) / cam_asc_mclk4 (gpio93). */
-    if (lens->lens_id == DADA_LENS_FRONT || lens->lens_id == DADA_LENS_ULTRA) {
-        PUCHAR cpas = SbMapMmio(DADA_CPAS_PHYS, DADA_CPAS_SIZE, FALSE);
-        if (cpas) {
-            ULONG aon_off = (lens->lens_id == DADA_LENS_FRONT) ? 0x01E0u : 0x01E4u;
-            ULONG cur = SbRd32(cpas, aon_off);
-            if ((cur & 0x101u) != 0u) {
-                SbWr32(cpas, aon_off, cur & ~0x101u);
-            }
-            SbUnmapMmio(&cpas, DADA_CPAS_SIZE);
-        }
-    }
-
-    /* 2. Hold sensor RESET LOW first so clean rising edge occurs after rails (& MCLK on siblings) */
+    /* 1. Hold sensor RESET LOW first so clean rising edge occurs after rails (& MCLK on siblings) */
     SbTlmmClaimPin(saves, save_cnt, save_cap, tlmm, lens->reset_gpio, 0x201u);
     SbSaveWr32(saves, save_cnt, save_cap, tlmm, lens->reset_gpio * 0x1000u + 4u, 0u);
 
@@ -2449,38 +2411,18 @@ static NTSTATUS SbTryLoadRegBlobFile(const DADA_LENS_DESC *lens, const CHAR *blo
                                      PUCHAR *out_pool, DADA_PARSED_REG_BLOB *out_parsed) {
     if (!lens || !blob_name || !blob_name[0]) return STATUS_OBJECT_NAME_NOT_FOUND;
 
-    WCHAR path[DADA_PKG_DIR_MAX_CHARS];
+    static const WCHAR kPrefix[] = L"\\??\\C:\\ProgramData\\Dada\\Isp\\";
+    WCHAR path[260];
+    ULONG pos = 0u;
+    for (ULONG i = 0; kPrefix[i] && pos + 2u < RTL_NUMBER_OF(path); i++) path[pos++] = kPrefix[i];
+    for (ULONG i = 0; blob_name[i] && pos + 1u < RTL_NUMBER_OF(path); i++) {
+        path[pos++] = (WCHAR)(UCHAR)blob_name[i];
+    }
+    path[pos] = L'\0';
+
     PUCHAR raw = NULL;
     ULONG raw_sz = 0u;
-    NTSTATUS st = STATUS_OBJECT_NAME_NOT_FOUND;
-
-    /* Prefer external C:\ProgramData\Dada\Isp\, falling back to DriverStore (%13%\isp\). */
-    {
-        static const WCHAR kPrefix[] = L"\\??\\C:\\ProgramData\\Dada\\Isp\\";
-        ULONG pos = 0u;
-        for (ULONG i = 0; kPrefix[i] && pos + 2u < RTL_NUMBER_OF(path); i++) path[pos++] = kPrefix[i];
-        for (ULONG i = 0; blob_name[i] && pos + 1u < RTL_NUMBER_OF(path); i++) {
-            path[pos++] = (WCHAR)(UCHAR)blob_name[i];
-        }
-        path[pos] = L'\0';
-        st = SbReadKernelFile(path, &raw, &raw_sz, DADA_SENSOR_MAX_REG_BLOB_BYTES);
-    }
-
-    if (!NT_SUCCESS(st) || !raw) {
-        WCHAR rel[128];
-        ULONG rpos = 0u;
-        static const WCHAR kRelPrefix[] = L"isp\\";
-        for (ULONG i = 0; kRelPrefix[i] && rpos + 2u < RTL_NUMBER_OF(rel); i++) rel[rpos++] = kRelPrefix[i];
-        for (ULONG i = 0; blob_name[i] && rpos + 1u < RTL_NUMBER_OF(rel); i++) rel[rpos++] = (WCHAR)(UCHAR)blob_name[i];
-        rel[rpos] = L'\0';
-        if (DadaFwDirBuildPath(rel, path, RTL_NUMBER_OF(path))) {
-            st = SbReadKernelFile(path, &raw, &raw_sz, DADA_SENSOR_MAX_REG_BLOB_BYTES);
-        }
-        if ((!NT_SUCCESS(st) || !raw) && DadaPkgDirBuildPath(rel, path, RTL_NUMBER_OF(path))) {
-            st = SbReadKernelFile(path, &raw, &raw_sz, DADA_SENSOR_MAX_REG_BLOB_BYTES);
-        }
-    }
-
+    NTSTATUS st = SbReadKernelFile(path, &raw, &raw_sz, DADA_SENSOR_MAX_REG_BLOB_BYTES);
     if (NT_SUCCESS(st) && raw) {
         if (DadaSensorParseRegBlob(raw, raw_sz, lens, out_parsed) == 0) {
             *out_pool = raw;
@@ -2557,8 +2499,9 @@ static NTSTATUS SbConfigureCsiphy(PUCHAR phy, const DADA_LENS_DESC *lens,
     SbWriteCphyTable(phy, PhyReset, RTL_NUMBER_OF(PhyReset), 0u);
     SbWr32(phy, 0x1014u, lanes_mask);
 
-    /* AON CAM mux select bits (0x01E0/0x01E4) live in CPAS_TOP (0x0AC04000), not CSIPHY;
-     * SbPowerUpLensSensor() already clears them per aon-camera-id before MCLK/probe. */
+    /* Clear AON CAM mux select bits (important on AON-capable CSIPHY2/4) */
+    SbWr32(phy, 0x01E0u, SbRd32(phy, 0x01E0u) & ~0x101u);
+    SbWr32(phy, 0x01E4u, SbRd32(phy, 0x01E4u) & ~0x101u);
 
     if (mode->phy_type == DADA_PHY_CPHY) {
         ULONG base_rate = explicit_rate_mbps ? explicit_rate_mbps

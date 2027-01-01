@@ -231,7 +231,6 @@ typedef struct {
     ULONG OrigAutoRefresh;
     ULONG PpMask;
     ULONG DscBpc;
-    ULONG OrigMdssUbwcStatic;
     ULONG OrigMdssUbwcCtrl2;
     ULONG OrigMdssUbwcPred;
     BOOLEAN MdssUbwcUpdated;
@@ -265,14 +264,11 @@ typedef struct {
     LONG64 TxSequence;
     ULONGLONG TxDeadline;
     ULONGLONG TxCommitTime;
-    ULONGLONG TxLatchTime;
-    ULONGLONG LastTeEdgeTime;
     ULONG TxFrameStart;
     ULONG TxTeStart;
     ULONG TxDiagBudget;
     ULONG LastFastMode;
     BOOLEAN TxDiagLogged;
-    BOOLEAN TxSeenActive;
     ULONG TxState;
     ULONG TxSync;
     ULONG TxAuto;
@@ -1960,18 +1956,17 @@ static VOID ProgramFlipPipes(QCDX_DPU *d, const QCDX_DPU_FLIP *flip) {
                 ULONG pipeOff = p->PixelY * s0->Pitch + p->PixelX * bpp;
 
                 if (d->ActiveIsTiled) {
+                    DpuWrite(d, p->Base + 0x04u, p->OrigImgSize);
                     DpuWrite(d, p->Base + 0x1Cu, p->OrigAddr2);
                     DpuWrite(d, p->Base + 0x28u, p->OrigStride1);
                     DpuWrite(d, p->Base + 0x44u, p->OrigUbwcStatic44);
                     DpuWrite(d, p->Base + 0x48u, p->OrigFetchConfig48);
                 }
                 /*
-                 * Fold (PixelX, PixelY) solely into SSPP_SRC0_ADDR and clear SSPP_SRC_XY.
-                 * AuxiliaryOS handoff sets VIG1 SRC0_ADDR=fb, SRC_XY=600 (while XBL UEFI
-                 * sets SRC0_ADDR=fb+2400, SRC_XY=0); keeping OrigSrcXy double-applies the
-                 * X offset and makes VIG1 wrap into row y+1 left half (mirroring L -> R).
+                 * Linear (PixelY, PixelX) is already folded into SSPP_SRC0_ADDR (+0x14);
+                 * clear SSPP_SRC_XY (+0x08) to 0 so UEFI's inherited OrigSrcXy (e.g. X=600
+                 * on Pipe[1]) is not added a second time by DPU hardware.
                  */
-                DpuWrite(d, p->Base + 0x04u, p->OrigSrcSize);
                 DpuWrite(d, p->Base + 0x08u, 0u);
                 DpuWrite(d, p->Base + 0x14u, (ULONG)s0->Physical + pipeOff);
                 DpuWrite(d, p->Base + 0x24u, (p->OrigStride0 & 0xFFFF0000u) | (s0->Pitch & 0xFFFFu));
@@ -2293,29 +2288,6 @@ static BOOLEAN AdvanceTransaction(PVOID context) {
         }
         return TRUE;
     }
-    if (d->TxState == 3u) {
-        ULONG guardLine = DpuRead(d, d->Intf + 0x2B0u) & 0xFFFFu;
-        BOOLEAN guardActive = (guardLine > 0u) && (guardLine < d->Adapter->DisplayInfo.Height);
-        if (guardActive) {
-            d->TxSeenActive = TRUE;
-        }
-        if ((d->TxSeenActive && !guardActive) ||
-            (now >= d->TxLatchTime + 62000ULL) ||
-            (now >= d->TxDeadline)) {
-            if (d->ActiveIsUbwc) {
-                for (ULONG i = 0; i < 8u; i++) {
-                    if (!(d->ActiveMpoBits & PipeDescriptions[i].Active)) continue;
-                    ULONG err = DpuRead(d, PipeDescriptions[i].Base + 0x138u);
-                    if (err && err != MAXULONG) {
-                        InterlockedOr(&d->LatchedUbwcErr, (LONG)err);
-                    }
-                }
-            }
-            d->TxState = 0u;
-        } else {
-            return TRUE;
-        }
-    }
     if (!d->TxState) {
         if (!d->Adapter->PanelOn) return TRUE;
         LONG64 seq = ReadAcquire64(&d->Queued);
@@ -2473,14 +2445,15 @@ static BOOLEAN AdvanceTransaction(PVOID context) {
     ULONG teDelta = (d->TeCounter - d->TxTeStart) & 0xFFFFu;
     ULONG frameDelta = (curTxFrame - d->TxFrameStart) & 0xFFFFu;
     BOOLEAN latched = FALSE;
-    if (fastMode == 1u || fastMode == 2u) {
+    if (fastMode == 1u) {
         /*
-         * Confirm MpoPresentId as soon as CTL_FLUSH is consumed by hardware on the TE
-         * edge (releasing the PREVIOUS buffer N-1 to double-buffered apps like Edge DComp
-         * on TE #1 for true 1:1 120 FPS). In fastMode==1, transition to TxState=3u so
-         * SSPP/LM writes remain gated until current scanout finishes (!active, ~5.8 ms),
-         * preserving zero UBWC overlap errors across fullscreen/MPO transitions.
+         * Wait until CTL_FLUSH is consumed AND scanout has finished (!active, ~5.8 ms
+         * after TE, leaving ~2.4 ms blanking before the next TE). Guarantees zero UBWC
+         * buffer reuse overlap even on double-buffered mode switches while maintaining
+         * full 1:1 120 FPS (121.6 Hz).
          */
+        latched = flushed && !active && (teDelta > 0u || frameDelta > 0u);
+    } else if (fastMode == 2u) {
         latched = flushed && (teDelta > 0u || frameDelta > 0u);
     }
     if (d->TxState == 2u && !d->TxDiagLogged && latched && d->TxDiagBudget > 0u) {
@@ -2501,8 +2474,7 @@ static BOOLEAN AdvanceTransaction(PVOID context) {
     if (d->TxState == 2u &&
         (latched || A830DpuCommitComplete(d->TxFrameStart, curTxFrame,
                                           active, event, done, flushed))) {
-        BOOLEAN enterScanoutGuard = (latched && fastMode == 1u);
-        if (!enterScanoutGuard && d->TxHasFlip && d->ActiveIsUbwc) {
+        if (d->TxHasFlip && d->ActiveIsUbwc) {
             for (ULONG i = 0; i < 8u; i++) {
                 if (!(d->ActiveMpoBits & PipeDescriptions[i].Active)) continue;
                 ULONG err = DpuRead(d, PipeDescriptions[i].Base + 0x138u);
@@ -2512,11 +2484,6 @@ static BOOLEAN AdvanceTransaction(PVOID context) {
             }
         }
         CompleteTx(d);
-        if (enterScanoutGuard) {
-            d->TxLatchTime = now;
-            d->TxSeenActive = active;
-            d->TxState = 3u;
-        }
     } else if (d->TxState == 2u && now >= d->TxDeadline) {
         if (d->TxHasCursor || d->ActiveHasCursor) {
             RecoverCursorTimeout(d, 2u);
@@ -2549,7 +2516,6 @@ static VOID DpuTimerPoll(PEX_TIMER timer, PVOID context) {
     if (DpuRead(d, d->Intf + 0x804u) & 8u) {
         DpuWrite(d, d->Intf + 0x808u, 8u);
         d->TeCounter++;
-        d->LastTeEdgeTime = PreciseTime();
         InterlockedIncrement64(&d->TeEdgeCount);
     }
 
@@ -2563,19 +2529,7 @@ static VOID DpuTimerPoll(PEX_TIMER timer, PVOID context) {
     ULONGLONG now = PreciseTime();
     d->CurTxFrame = ReadTxFrame(d);
     ULONG frame = d->TeCounter;
-    /*
-     * On SM8750 DPU12, CTL_FLUSH clears ~50-250 us after the TE edge latches.
-     * Defer this TE's VSync notification by up to 1.5 ms while TxState==2 so
-     * AdvanceTransaction latches MpoPresentId=N BEFORE NotifyVsyncAtIrql fires,
-     * giving double-buffered apps (Edge DirectComposition) exact 1-TE confirmation.
-     */
-    BOOLEAN deferVsyncForLatch = (frame != d->Frame) &&
-                                 (d->TxState == 2u) &&
-                                 (d->Adapter->EnableFastDpuFlip != 0u) &&
-                                 (d->LastTeEdgeTime != 0ULL) &&
-                                 (now >= d->LastTeEdgeTime) &&
-                                 ((now - d->LastTeEdgeTime) < 15000ULL);
-    if (frame != d->Frame && !deferVsyncForLatch) {
+    if (frame != d->Frame) {
         ULONG delta = (frame - d->Frame) & 0xFFFFu;
         ULONG edgeDelta = (delta < 0x8000u) ? delta : 0u;
         if (d->LastEdge && delta && delta < 8u) {
@@ -2603,7 +2557,7 @@ static VOID DpuTimerPoll(PEX_TIMER timer, PVOID context) {
             (VOID)d->Adapter->Dxgk.DxgkCbSynchronizeExecution(
                 d->Adapter->Dxgk.DeviceHandle, NotifyVsyncAtIrql, d, 0, &result);
         }
-    } else if (txCompleted && d->Adapter->EnableFastDpuFlip == 0u && d->Vsync &&
+    } else if (txCompleted && d->Vsync &&
                (d->Adapter->ScanoutPitch ||
                 InterlockedCompareExchange(&d->Adapter->VsyncInterruptType, 0, 0) ==
                     (LONG)DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2)) {
@@ -3221,7 +3175,6 @@ VOID QcdxDpuRestoreRegisters(QCDX_ADAPTER *a) {
         KeMemoryBarrier();
     }
     if (d->Mdss && d->MdssUbwcUpdated) {
-        WRITE_REGISTER_ULONG((PULONG)(d->Mdss + 0x144u), d->OrigMdssUbwcStatic);
         WRITE_REGISTER_ULONG((PULONG)(d->Mdss + 0x150u), d->OrigMdssUbwcCtrl2);
         WRITE_REGISTER_ULONG((PULONG)(d->Mdss + 0x154u), d->OrigMdssUbwcPred);
         KeMemoryBarrier();
@@ -3404,19 +3357,17 @@ NTSTATUS QcdxDpuInitialize(QCDX_ADAPTER *a) {
             d->LutDmaPa = (ULONGLONG)MmGetPhysicalAddress(d->LutDmaVa).QuadPart;
         }
     }
-    d->OrigMdssUbwcStatic = READ_REGISTER_ULONG((PULONG)(d->Mdss + 0x144u));
     d->OrigMdssUbwcCtrl2 = READ_REGISTER_ULONG((PULONG)(d->Mdss + 0x150u));
     d->OrigMdssUbwcPred = READ_REGISTER_ULONG((PULONG)(d->Mdss + 0x154u));
     if (a->EnableDpuUbwc && a->ChipIdOverride == QCT_CHIP_ID_ADRENO_830 &&
         d->Platform.HwVersion == 0xC0000000u) {
         /*
          * SM8750 DPU 12.0 (UBWC 5.0, upstream Linux msm_mdss_setup_ubwc_dec_50):
-         * Program UBWC_STATIC (+0x144 = 0x0000103E), CTRL_2 (+0x150 = 4, UBWC 5.0),
-         * and PREDICTION_MODE (+0x154 = 1). Android keep-display handoff leaves
-         * +0x144 at 0x0000000E and UEFI leaves +0x150 at 3, either of which causes
-         * DPU12 UBWC tile decode errors (ubwcErr=0x00FF0001) on Adreno 830 buffers.
+         * Xiaomi 15 UEFI leaves REG_MDSS_UBWC_CTRL_2 (+0x150) at 3 (UBWC 4.3), which
+         * causes DPU12 to decode constant-color tiles cleanly while rejecting Adreno 830
+         * UBWC 5.0 compressed blocks. Program CTRL_2 = 4 (UBWC 5.0) and PREDICTION_MODE = 1
+         * while preserving UEFI's verified UBWC_STATIC (+0x144 = 0x0000103E).
          */
-        WRITE_REGISTER_ULONG((PULONG)(d->Mdss + 0x144u), 0x0000103Eu);
         WRITE_REGISTER_ULONG((PULONG)(d->Mdss + 0x150u), 4u);
         WRITE_REGISTER_ULONG((PULONG)(d->Mdss + 0x154u), 1u);
         KeMemoryBarrier();
@@ -4007,7 +3958,6 @@ VOID QcdxDpuRestoreSnapshot(QCDX_ADAPTER *a) {
         }
     }
     if (d->MdssUbwcUpdated) {
-        WRITE_REGISTER_ULONG((PULONG)(d->Mdss + 0x144u), 0x0000103Eu);
         WRITE_REGISTER_ULONG((PULONG)(d->Mdss + 0x150u), 4u);
         WRITE_REGISTER_ULONG((PULONG)(d->Mdss + 0x154u), 1u);
     }

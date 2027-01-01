@@ -71,10 +71,6 @@ typedef struct {
     GPU_SYNCHRONIZE Synchronize;
     PVOID Host;
     ULONG Stage,Fault,Sequence,WriteIndex,ClockMask,Gdscr;
-    ULONG StartFailSubStage,StartFailReg0,StartFailReg1,StartFailReg2;
-    ULONG StartFailRscc,StartFailDbg0,StartFailDbg1;
-    ULONG ResetRetryAttempt;
-    BOOLEAN GmuStartNotified;
     ULONGLONG Submitted;
     KSPIN_LOCK RingLock;
     KMUTEX MappingLock,PowerLock;
@@ -136,8 +132,6 @@ typedef struct {
     ULONG           LastRbbmInt;        /* Last RBBM_INT_0_STATUS captured safely under keepalive in ISR */
     ULONG           RbbmIntMask;        /* Active REG_A8XX_RBBM_INT_0_MASK shadow (for storm-guard auto-masking) */
     volatile LONG   RbbmErrMaskCount;   /* Count of non-normal RBBM error bits auto-masked in DIRQL */
-    volatile LONG   RbbmIrqCount;       /* Count of RBBM interrupts serviced in GpuInterrupt(0) */
-    volatile LONG   IsrEntryCount;      /* Count of InterruptRoutine entries from dxgkrnl */
     ULONG           LastPreFsr;         /* CB0 FSR captured in GpuInterrupt(4) on fault */
     ULONG           LastPreFarLo;       /* CB0 FAR low captured in GpuInterrupt(4) on fault */
     ULONG           LastPreFarHi;       /* CB0 FAR high captured in GpuInterrupt(4) on fault */
@@ -187,8 +181,6 @@ extern PDRIVER_OBJECT DadaGpuDriverObject;
 #endif
 NTSTATUS GpuFirmware(PCWSTR name,PUCHAR *data,PULONG size);
 VOID GpuFirmwareFreeCache(VOID);
-VOID GpuSetUmdFirmwareDir(PCWSTR rawDir);
-BOOLEAN GpuBuildUmdFirmwarePath(PCWSTR name, WCHAR *outBuf, SIZE_T outChars);
 NTSTATUS GpuStart(GPU *gpu);
 VOID GpuStop(GPU *gpu);
 NTSTATUS GpuSubmit(GPU *gpu,GPU_BO *bo,ULONG offset,ULONG words);
@@ -199,7 +191,6 @@ NTSTATUS GpuSubmitRootBatch(GPU *gpu,const GPU_IB *entries,ULONG count,ULONGLONG
 NTSTATUS GpuSubmitRootBatchRing(GPU *gpu,ULONG ring,const GPU_IB *entries,ULONG count,ULONGLONG root,ULONGLONG cookie,PULONGLONG outFence);
 NTSTATUS GpuRestoreDefaultRoot(GPU *gpu,ULONGLONG targetRoot);
 VOID GpuPreemptHandleRbbmIntDirql(GPU *gpu,ULONG rbbmIntStatus);
-VOID GpuUpdateIfpcPwrupReg(GPU *gpu,ULONG reg,ULONG value);
 VOID GpuPreemptRequestSync(GPU *gpu);
 VOID GpuPreemptCheckTimeout(GPU *gpu);
 static __forceinline ULONGLONG GpuRingCompletedFence(const GPU *g,ULONG ring) {
@@ -210,13 +201,6 @@ static __forceinline ULONGLONG GpuRingSubmittedFence(const GPU *g,ULONG ring) {
     if(!g || ring>=GPU_MAX_RINGS)return 0ULL;
     if(g->NrRings<=1u)return (ring==0u)?g->Submitted:0ULL;
     return (ULONGLONG)InterlockedCompareExchange64((volatile LONG64 *)&g->Rings[ring].Submitted,0,0);
-}
-static __forceinline ULONGLONG GpuTotalCompletedFences(const GPU *g) {
-    if(!g || !g->Memory.Cpu)return 0ULL;
-    ULONG n=(g->NrRings>1u && g->NrRings<=GPU_MAX_RINGS)?g->NrRings:1u;
-    ULONGLONG total=0ULL;
-    for(ULONG r=0u;r<n;r++)total+=GpuRingCompletedFence(g,r);
-    return total;
 }
 static __forceinline BOOLEAN GpuAllRingsIdle(const GPU *g) {
     if(!g || !g->Memory.Cpu)return TRUE;

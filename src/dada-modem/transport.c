@@ -740,7 +740,7 @@ static BOOLEAN ChanHandleGlink(GLINK_CHAN *ch, USHORT cmd, USHORT p1, ULONG p2, 
     return FALSE;
 }
 
-static BOOLEAN EnsureSmemPartition(VOID) {
+static BOOLEAN EnsureSmemAndGlinkReady(VOID) {
     if (!gModem.Smem || !gModem.Mutex || !gModem.Ipcc) {
         gModem.LinkStatus = STATUS_INSUFFICIENT_RESOURCES;
         return FALSE;
@@ -779,11 +779,6 @@ static BOOLEAN EnsureSmemPartition(VOID) {
             return FALSE;
         }
     }
-    return TRUE;
-}
-
-static BOOLEAN EnsureSmemAndGlinkReady(VOID) {
-    if (!EnsureSmemPartition()) return FALSE;
 
     UpdateSmp2pAndCrashReason();
 
@@ -1089,87 +1084,6 @@ VOID DadaModemTransportWake(VOID) {
     }
 }
 
-static VOID ResetGlinkChan(GLINK_CHAN *ch) {
-    ch->Opening = FALSE;
-    ch->Acked = FALSE;
-    ch->IntentsAdvertised = FALSE;
-    ch->Requested = FALSE;
-    ch->Rcid = 0;
-    ch->RemoteCount = 0;
-    ch->LocalIid = 0;
-    ch->ReasmLiid = 0;
-    ch->ReasmLen = 0;
-    ch->ReasmExpected = 0;
-}
-
-/*
- * Reset SMEM GLINK descriptors, TX FIFO, and SMP2P state right before cold-booting MPSS.
- * Essential after AuxiliaryOS kexec from Android (where Android's Linux GLINK left stale
- * non-zero tx_head/rx_tail pointers and old QRTR packets in SMEM) and after MPSS recovery.
- */
-VOID DadaModemTransportResetForBoot(VOID) {
-    if (!gModem.Initialized) return;
-    if (!EnsureSmemPartition()) return;
-
-    KIRQL irql;
-    KeAcquireSpinLock(&gModem.TxLock, &irql);
-    KeAcquireSpinLockAtDpcLevel(&gModem.StateLock);
-
-    gModem.VersionSent = FALSE;
-    gModem.VersionReady = FALSE;
-    gModem.QrtrHelloSent = FALSE;
-    gModem.LinkStatus = STATUS_DEVICE_NOT_READY;
-    gModem.Smp2pSlaveBits = 0;
-    gModem.Smp2pIpaBits = 0;
-    gModem.Smp2pOutBits = 0;
-    gModem.CrashReason[0] = '\0';
-    gModem.ServerCount = 0;
-    ResetGlinkChan(&gModem.Ipcrtr);
-    ResetGlinkChan(&gModem.Ds);
-
-    ULONG desc_len = 0;
-    PUCHAR desc = SmemFind(DADA_GLINK_DESC_ITEM, &desc_len);
-    if (desc && desc_len >= 16u) {
-        Wr32(desc, 0u, 0u);
-        Wr32(desc, 4u, 0u);
-        Wr32(desc, 8u, 0u);
-        Wr32(desc, 12u, 0u);
-    }
-    ULONG tx_len = 0;
-    PUCHAR tx = SmemFind(DADA_GLINK_TX_ITEM, &tx_len);
-    if (tx && tx_len >= 32u) {
-        for (ULONG i = 0; i + 4u <= tx_len; i += 4u) Wr32(tx, i, 0u);
-    }
-    ULONG out_len = 0;
-    PUCHAR s_out = SmemFind(DADA_MPSS_SMP2P_OUT_ITEM, &out_len);
-    if (s_out && out_len >= 60u) {
-        /* Force fresh SMP2P header & zeroed outbound bits on next EnsureSmemAndGlinkReady */
-        Wr32(s_out, 0u, 0u);
-        gModem.Smp2pOut = NULL;
-    }
-    /* Clear stale crash reason string in SMEM item 421 if present */
-    ULONG cr_len = 0;
-    PUCHAR cr = SmemFind(DADA_MPSS_CRASH_SMEM_ITEM, &cr_len);
-    if (!cr && gModem.GlobalPartition) {
-        cr = SmemFindIn(gModem.GlobalPartition, gModem.GlobalPartitionSize,
-                        gModem.GlobalCacheline, DADA_MPSS_CRASH_SMEM_ITEM, &cr_len);
-    }
-    if (cr && cr_len >= 4u) {
-        Wr32(cr, 0u, 0u);
-    }
-    gModem.Desc = NULL;
-    gModem.TxFifo = NULL;
-    gModem.TxLength = 0;
-    gModem.RxFifo = NULL;
-    gModem.RxLength = 0;
-    gModem.Smp2pIn = NULL;
-    gModem.Smp2pInSize = 0;
-    KeMemoryBarrier();
-
-    KeReleaseSpinLockFromDpcLevel(&gModem.StateLock);
-    KeReleaseSpinLock(&gModem.TxLock, irql);
-}
-
 BOOLEAN DadaModemTransportIsAlive(VOID) {
     return gModem.VersionReady || ((gModem.Smp2pSlaveBits & 0x2u) != 0);
 }
@@ -1177,7 +1091,7 @@ BOOLEAN DadaModemTransportIsAlive(VOID) {
 NTSTATUS DadaModemSmemAllocItem(ULONG item, ULONG size, ULONGLONG *phys_out) {
     if (phys_out) *phys_out = 0ULL;
     if (!gModem.Initialized || !gModem.Smem) return STATUS_DEVICE_NOT_READY;
-    if (!EnsureSmemPartition()) return STATUS_DEVICE_NOT_READY;
+    if (!gModem.Partition && !EnsureSmemAndGlinkReady()) return STATUS_DEVICE_NOT_READY;
     ULONG actual = 0;
     PUCHAR ptr = SmemAlloc(item, size, &actual);
     if (!ptr) return STATUS_INSUFFICIENT_RESOURCES;

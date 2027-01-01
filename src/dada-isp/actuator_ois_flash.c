@@ -28,7 +28,6 @@
  *      for D0Exit / CleanupAll / error paths.
  */
 #include "actuator_ois_flash.h"
-#include "../platform/pkg_dir.h"
 #include "isp.h"
 #include "../platform/lock.h"
 #include <ntstrsafe.h>
@@ -1792,37 +1791,13 @@ static VOID Bu24619ReadFwBlobs(PUCHAR *out_prog, ULONG *out_prog_sz,
     *out_mem = NULL;   *out_mem_sz = 0u;
     *out_found_mask = 0u;
 
-    /* Prefer external extracted OIS blobs (C:\ProgramData\Dada\Isp\), then DadaFirmware (%13%\isp\), then own %13%. */
-    WCHAR pkg_buf[3][DADA_PKG_DIR_MAX_CHARS];
-    const WCHAR *pkg_list[3];
-    ULONG pkg_n = 0u;
     (VOID)ReadFirstAvailableBlob(kProgPaths, RTL_NUMBER_OF(kProgPaths), out_prog, out_prog_sz, BU24619_MAX_BLOB_BYTES);
-    if (!*out_prog) {
-        if (DadaFwDirBuildPath(L"isp\\dada_sunny_s5kjn5_bu24619_tele3x_i_ois_lsm6dsv.prog", pkg_buf[0], DADA_PKG_DIR_MAX_CHARS)) pkg_list[pkg_n++] = pkg_buf[0];
-        if (DadaPkgDirBuildPath(L"isp\\dada_sunny_s5kjn5_bu24619_tele3x_i_ois_lsm6dsv.prog", pkg_buf[1], DADA_PKG_DIR_MAX_CHARS)) pkg_list[pkg_n++] = pkg_buf[1];
-        if (DadaPkgDirBuildPath(L"firmware\\dada_sunny_s5kjn5_bu24619_tele3x_i_ois_lsm6dsv.prog", pkg_buf[2], DADA_PKG_DIR_MAX_CHARS)) pkg_list[pkg_n++] = pkg_buf[2];
-        if (pkg_n) (VOID)ReadFirstAvailableBlob(pkg_list, pkg_n, out_prog, out_prog_sz, BU24619_MAX_BLOB_BYTES);
-    }
     if (*out_prog) *out_found_mask |= DADA_OIS_FW_BIT_PROG;
 
-    pkg_n = 0u;
     (VOID)ReadFirstAvailableBlob(kCoeffPaths, RTL_NUMBER_OF(kCoeffPaths), out_coeff, out_coeff_sz, BU24619_MAX_BLOB_BYTES);
-    if (!*out_coeff) {
-        if (DadaFwDirBuildPath(L"isp\\dada_sunny_s5kjn5_bu24619_tele3x_i_ois_lsm6dsv.coeff", pkg_buf[0], DADA_PKG_DIR_MAX_CHARS)) pkg_list[pkg_n++] = pkg_buf[0];
-        if (DadaPkgDirBuildPath(L"isp\\dada_sunny_s5kjn5_bu24619_tele3x_i_ois_lsm6dsv.coeff", pkg_buf[1], DADA_PKG_DIR_MAX_CHARS)) pkg_list[pkg_n++] = pkg_buf[1];
-        if (DadaPkgDirBuildPath(L"firmware\\dada_sunny_s5kjn5_bu24619_tele3x_i_ois_lsm6dsv.coeff", pkg_buf[2], DADA_PKG_DIR_MAX_CHARS)) pkg_list[pkg_n++] = pkg_buf[2];
-        if (pkg_n) (VOID)ReadFirstAvailableBlob(pkg_list, pkg_n, out_coeff, out_coeff_sz, BU24619_MAX_BLOB_BYTES);
-    }
     if (*out_coeff) *out_found_mask |= DADA_OIS_FW_BIT_COEFF;
 
-    pkg_n = 0u;
     (VOID)ReadFirstAvailableBlob(kMemPaths, RTL_NUMBER_OF(kMemPaths), out_mem, out_mem_sz, BU24619_MAX_BLOB_BYTES);
-    if (!*out_mem) {
-        if (DadaFwDirBuildPath(L"isp\\dada_sunny_s5kjn5_bu24619_tele3x_i_ois_lsm6dsv.mem", pkg_buf[0], DADA_PKG_DIR_MAX_CHARS)) pkg_list[pkg_n++] = pkg_buf[0];
-        if (DadaPkgDirBuildPath(L"isp\\dada_sunny_s5kjn5_bu24619_tele3x_i_ois_lsm6dsv.mem", pkg_buf[1], DADA_PKG_DIR_MAX_CHARS)) pkg_list[pkg_n++] = pkg_buf[1];
-        if (DadaPkgDirBuildPath(L"firmware\\dada_sunny_s5kjn5_bu24619_tele3x_i_ois_lsm6dsv.mem", pkg_buf[2], DADA_PKG_DIR_MAX_CHARS)) pkg_list[pkg_n++] = pkg_buf[2];
-        if (pkg_n) (VOID)ReadFirstAvailableBlob(pkg_list, pkg_n, out_mem, out_mem_sz, BU24619_MAX_BLOB_BYTES);
-    }
     if (*out_mem) *out_found_mask |= DADA_OIS_FW_BIT_MEM;
 }
 

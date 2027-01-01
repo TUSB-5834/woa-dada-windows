@@ -338,63 +338,6 @@ static __forceinline BOOLEAN AnyRingIrqPending(const QCDX_ADAPTER *a) {
     return FALSE;
 }
 
-BOOLEAN QcdxHasReadyRingIrq(const QCDX_ADAPTER *a) {
-    if (!a || !a->Hardware.Online || !a->Hardware.Memory.Cpu || a->Stopping || a->Failed) return FALSE;
-    KeMemoryBarrier();
-    ULONG nr = ActiveRingCount(a);
-    for (ULONG r = 0u; r < nr; r++) {
-        if (a->RingIrq[r].Read == a->RingIrq[r].Write) continue;
-        ULONG headSlot = a->RingIrq[r].Read % RTL_NUMBER_OF(a->RingIrq[r].Records);
-        if (GpuRingCompletedFence(&a->Hardware, r) >= a->RingIrq[r].Records[headSlot].HardwareFence) {
-            return TRUE;
-        }
-    }
-    return FALSE;
-}
-
-/*
- * High-resolution 300 us safety net for DirectSubmit when Adreno 830's edge-pulse
- * GSI 332 completion IRQ is missed or coalesced (prevents 8.2 / 24.2 / 98.4 ms stalls
- * waiting for DpuTimerPoll TE DPC while staying 0 Hz when idle).
- */
-VOID QcdxArmFenceWatchdog(QCDX_ADAPTER *a) {
-    if (!a || !a->FenceWatchdogTimer || a->Stopping || a->Failed) return;
-    if (InterlockedCompareExchange(&a->FenceWatchdogArmed, 1, 0) == 0) {
-        EXT_SET_PARAMETERS params;
-        ExInitializeSetTimerParameters(&params);
-        params.NoWakeTolerance = 0;
-        ExSetTimer(a->FenceWatchdogTimer, -3000LL, 0LL, &params);
-    }
-}
-
-VOID QcdxFenceWatchdogCallback(PEX_TIMER timer, PVOID context) {
-    QCDX_ADAPTER *a = (QCDX_ADAPTER *)context;
-    if (!a || a->Stopping || a->Failed || !a->Hardware.Online || !a->Hardware.Memory.Cpu) {
-        if (a) InterlockedExchange(&a->FenceWatchdogArmed, 0);
-        return;
-    }
-    if (QcdxHasReadyRingIrq(a)) {
-        InterlockedIncrement(&a->FenceWatchdogHits);
-        if (a->Dxgk.DxgkCbSynchronizeExecution && a->Dxgk.DeviceHandle) {
-            BOOLEAN result = FALSE;
-            (VOID)a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, QcdxInterruptComplete, a, 0, &result);
-        }
-    }
-    KeMemoryBarrier();
-    if (!a->Stopping && !a->Failed && AnyRingIrqPending(a)) {
-        EXT_SET_PARAMETERS params;
-        ExInitializeSetTimerParameters(&params);
-        params.NoWakeTolerance = 0;
-        ExSetTimer(timer, -3000LL, 0LL, &params);
-    } else {
-        InterlockedExchange(&a->FenceWatchdogArmed, 0);
-        KeMemoryBarrier();
-        if (!a->Stopping && !a->Failed && AnyRingIrqPending(a)) {
-            QcdxArmFenceWatchdog(a);
-        }
-    }
-}
-
 BOOLEAN QcdxInterruptComplete(PVOID context) {
     QCDX_ADAPTER *a = context;
     if (!a->Hardware.Online || !a->Hardware.Memory.Cpu || a->Stopping || a->Failed) return TRUE;
@@ -901,9 +844,6 @@ static NTSTATUS IssueHardwareJob(QCDX_ADAPTER *a, QCDX_JOB *job) {
         BOOLEAN result = FALSE;
         a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, QcdxInterruptComplete, a, 0, &result);
     }
-    if (AnyRingIrqPending(a)) {
-        QcdxArmFenceWatchdog(a);
-    }
     return STATUS_SUCCESS;
 }
 
@@ -957,9 +897,6 @@ static NTSTATUS IssueDeferredFenceOrNop(QCDX_ADAPTER *a, QCDX_JOB *job) {
     if (GpuRingCompletedFence(&a->Hardware, ring) >= a->RingIrq[ring].Records[headSlot].HardwareFence) {
         BOOLEAN result = FALSE;
         a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, QcdxInterruptComplete, a, 0, &result);
-    }
-    if (AnyRingIrqPending(a)) {
-        QcdxArmFenceWatchdog(a);
     }
     return STATUS_SUCCESS;
 }
@@ -1053,9 +990,7 @@ static NTSTATUS QcdxEnsureGmuAwake(QCDX_ADAPTER *a) {
     for (ULONG attempt = 0; attempt < 3u; attempt++) {
         status = GpuStart(&a->Hardware);
         if (NT_SUCCESS(status) ||
-            (status != STATUS_INSUFFICIENT_RESOURCES &&
-             status != STATUS_IO_TIMEOUT &&
-             status != STATUS_DEVICE_BUSY)) {
+            (status != STATUS_INSUFFICIENT_RESOURCES && status != STATUS_IO_TIMEOUT)) {
             break;
         }
         LARGE_INTEGER delay;
@@ -1131,7 +1066,7 @@ static PLARGE_INTEGER WorkerTimeout(QCDX_ADAPTER *a, PLARGE_INTEGER timeout) {
     }
     ULONGLONG wait100ns = 0;
     if (preemptActive) wait100ns = 5000ULL; /* 500 us tight watchdog for in-flight hardware preemption */
-    else if (pending) wait100ns = 20000ULL; /* 2 ms high-res fallback watchdog (avoids 8/15.6 ms tick stall) */
+    else if (pending) wait100ns = 100000ULL; /* 10 ms fallback poll */
     if (!a->Stopping && !a->Failed &&
         InterlockedCompareExchange(&a->GmuSlumbered, 0, 0) != 0 &&
         InterlockedCompareExchange(&a->Hardware.DisplayGated, 0, 0) == 0) {
@@ -1158,10 +1093,10 @@ VOID QcdxWorker(PVOID context) {
     for (;;) {
         LARGE_INTEGER timeout;
         PLARGE_INTEGER waitTo = WorkerTimeout(a, &timeout);
-        if (preemptTimer && waitTo && (waitTo->QuadPart == -5000LL || waitTo->QuadPart == -20000LL)) {
-            /* True high-res wakeup (500 us preempt / 2 ms pending safety net) avoiding 8/15.6 ms
-             * Windows timer tick quantization if a GPU IRQ is ever coalesced across IFPC edges. */
-            ExSetTimer(preemptTimer, waitTo->QuadPart, 0LL, NULL);
+        if (preemptTimer && waitTo && waitTo->QuadPart == -5000LL) {
+            /* True 500 us high-res wakeup for in-flight hardware preemption (avoids 15.6 ms
+             * Windows timer tick quantization on idle desktop when CP_SW IRQ is silent). */
+            ExSetTimer(preemptTimer, -5000LL, 0LL, NULL);
             PVOID waitObjs[2] = { &a->Wake, preemptTimer };
             (VOID)KeWaitForMultipleObjects(2u, waitObjs, WaitAny, Executive, KernelMode, FALSE, NULL, NULL);
             (VOID)ExCancelTimer(preemptTimer, NULL);
@@ -1261,7 +1196,6 @@ VOID QcdxWorker(PVOID context) {
                 QcdxReloadGpuThermalConfig(a);
             }
             GpuGovern(&a->Hardware);
-            if (a->TraceFaultCount == 0) QcdxUbwcGuardTick(a);
         }
 
         for (;;) {

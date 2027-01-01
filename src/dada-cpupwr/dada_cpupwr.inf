@@ -3,34 +3,24 @@ Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=12/31/2026,26.12.31.1
+DriverVer=12/27/2026,26.12.27.1
 CatalogFile=dada_cpupwr.cat
 PnpLockdown=1
 
 [DestinationDirs]
 DefaultDestDir=13
-
 [SourceDisksNames]
 1=%Disk%,,,
-
 [SourceDisksFiles]
 dada_cpupwr.sys=1
 
-[Manufacturer]
-%Manufacturer%=Dada,NTarm64.10.0...26100
-
-[Dada.NTarm64.10.0...26100]
-%Service%=DadaCpuPwr,ACPI\DADA0010
-
-[DadaCpuPwr.NT]
+; A primitive boot driver: no fabricated ACPI node or processor replacement.
+[DefaultInstall.NTarm64]
 CopyFiles=CopyDriver
-
 [CopyDriver]
 dada_cpupwr.sys
-
-[DadaCpuPwr.NT.Services]
+[DefaultInstall.NTarm64.Services]
 AddService=dada_cpupwr,0x00000002,CpuPowerService
-
 [CpuPowerService]
 DisplayName=%Service%
 ServiceType=1
@@ -38,13 +28,8 @@ StartType=0
 ErrorControl=1
 LoadOrderGroup="Boot Bus Extender"
 ServiceBinary=%13%\dada_cpupwr.sys
-AddReg=CpuPowerServiceAddReg
-
-[CpuPowerServiceAddReg]
-HKR,Parameters,EnableRuntime,0x00010003,1
 
 [Strings]
-Provider="Xiaomi 15 WoA Project"
-Manufacturer="Qualcomm"
-Disk="Qualcomm SM8750 Power Engine Plugin Package"
-Service="Qualcomm SM8750 Power Engine Plugin"
+Provider="Dada WoA"
+Disk="Qualcomm SM8750 CPU Power Driver"
+Service="Qualcomm SM8750 CPU Power Management"

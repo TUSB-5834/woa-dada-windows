@@ -91,7 +91,6 @@
 NTSTATUS DadaModemTransportStart(VOID);
 VOID DadaModemTransportStop(VOID);
 VOID DadaModemTransportWake(VOID);
-VOID DadaModemTransportResetForBoot(VOID);
 BOOLEAN DadaModemIsDisplayOn(VOID);
 BOOLEAN DadaModemTransportIsAlive(VOID);
 VOID DadaModemFillSnapshot(DADA_MODEM_SNAPSHOT *snap);

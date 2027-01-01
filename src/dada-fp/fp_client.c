@@ -6,7 +6,6 @@
 #include "fp_client.h"
 #include <stdarg.h>
 #include <string.h>
-#include "../platform/fw_dir_um.h"
 
 static void fmt_append_ch(char *dst, size_t cap, size_t *pos, char c) {
     if (*pos + 1u < cap) dst[(*pos)++] = c;
@@ -84,10 +83,8 @@ static size_t fp_vfmt(char *dst, size_t cap, const char *fmt, va_list ap) {
 }
 
 static const WCHAR kDiagPath[] = L"\\\\.\\DadaFpDiag";
-static const WCHAR kTaMdtPath[] = L"C:\\ProgramData\\Dada\\Fp\\firmware\\fingerpr_da.mdt";
-static const WCHAR kLegacyTaMdtPath[] = L"C:\\Dada\\fp\\firmware\\fingerpr_da.mdt";
-static const WCHAR kGkHandlePath[] = L"C:\\ProgramData\\Dada\\Fp\\gk_handle.bin";
-static const WCHAR kLegacyGkHandlePath[] = L"C:\\Dada\\fp\\storage\\gk_handle.bin";
+static const WCHAR kTaMdtPath[] = L"C:\\Dada\\fp\\firmware\\fingerpr_da.mdt";
+static const WCHAR kGkHandlePath[] = L"C:\\Dada\\fp\\storage\\gk_handle.bin";
 static const WCHAR kLogDir1[] = L"C:\\ProgramData\\Dada";
 static const WCHAR kLogDir2[] = L"C:\\ProgramData\\Dada\\Fp";
 static const WCHAR kLogPath[] = L"C:\\ProgramData\\Dada\\Fp\\adapter-log.txt";
@@ -421,133 +418,9 @@ int FpClientPowerOn(void) {
     return (ok && rep.NtStatus == 0) ? 1 : 0;
 }
 
-static int build_service_pkg_ta_mdt_path(const WCHAR *svc_subkey, WCHAR *out, size_t cap) {
-    HKEY hkey = NULL;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, svc_subkey, 0u, KEY_READ, &hkey) != ERROR_SUCCESS) {
-        return 0;
-    }
-    WCHAR raw[260];
-    DWORD cb = sizeof(raw) - sizeof(WCHAR);
-    DWORD type = 0u;
-    LONG rc = RegQueryValueExW(hkey, L"ImagePath", NULL, &type, (LPBYTE)raw, &cb);
-    RegCloseKey(hkey);
-    if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) || cb < sizeof(WCHAR)) {
-        return 0;
-    }
-    size_t n = cb / sizeof(WCHAR);
-    raw[n] = L'\0';
-    while (n > 0u && raw[n - 1u] == L'\0') n--;
-
-    /* Strip optional surrounding quotes */
-    const WCHAR *src = raw;
-    if (n > 0u && src[0] == L'"') {
-        src++;
-        n--;
-        for (size_t i = 0u; i < n; i++) {
-            if (src[i] == L'"') { n = i; break; }
-        }
-    }
-
-    WCHAR norm[260];
-    size_t pos = 0u;
-    static const WCHAR kSysRoot[] = L"\\SystemRoot\\";
-    static const WCHAR kSys32[] = L"System32\\";
-    static const WCHAR kWinPrefix[] = L"C:\\Windows\\";
-    int starts_sysroot = 1;
-    for (size_t i = 0u; kSysRoot[i]; i++) {
-        WCHAR a = (i < n) ? src[i] : 0;
-        WCHAR b = kSysRoot[i];
-        if (a >= L'A' && a <= L'Z') a = (WCHAR)(a - L'A' + L'a');
-        if (b >= L'A' && b <= L'Z') b = (WCHAR)(b - L'A' + L'a');
-        if (a != b) { starts_sysroot = 0; break; }
-    }
-    int starts_sys32 = 1;
-    for (size_t i = 0u; kSys32[i]; i++) {
-        WCHAR a = (i < n) ? src[i] : 0;
-        WCHAR b = kSys32[i];
-        if (a >= L'A' && a <= L'Z') a = (WCHAR)(a - L'A' + L'a');
-        if (b >= L'A' && b <= L'Z') b = (WCHAR)(b - L'A' + L'a');
-        if (a != b) { starts_sys32 = 0; break; }
-    }
-    if (starts_sysroot) {
-        size_t pfx_len = 11u; /* "C:\Windows\" */
-        size_t skip = 12u;    /* "\SystemRoot\" */
-        if (pfx_len + (n - skip) >= 256u) return 0;
-        memcpy(norm, kWinPrefix, pfx_len * sizeof(WCHAR));
-        memcpy(norm + pfx_len, src + skip, (n - skip) * sizeof(WCHAR));
-        pos = pfx_len + (n - skip);
-    } else if (starts_sys32) {
-        size_t pfx_len = 11u;
-        if (pfx_len + n >= 256u) return 0;
-        memcpy(norm, kWinPrefix, pfx_len * sizeof(WCHAR));
-        memcpy(norm + pfx_len, src, n * sizeof(WCHAR));
-        pos = pfx_len + n;
-    } else {
-        if (n >= 256u) return 0;
-        memcpy(norm, src, n * sizeof(WCHAR));
-        pos = n;
-    }
-    norm[pos] = L'\0';
-
-    while (pos > 0u && norm[pos - 1u] != L'\\' && norm[pos - 1u] != L'/') pos--;
-    if (pos == 0u) return 0;
-    const WCHAR *suffix = L"firmware\\fingerpr_da.mdt";
-    size_t slen = 0u;
-    while (suffix[slen]) slen++;
-    if (pos + slen + 1u > cap) return 0;
-    memcpy(out, norm, pos * sizeof(WCHAR));
-    memcpy(out + pos, suffix, (slen + 1u) * sizeof(WCHAR));
-    return 1;
-}
-
-static int build_pkg_ta_mdt_path(WCHAR *out, size_t cap) {
-    HMODULE self = NULL;
-    if (!GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            (LPCWSTR)(uintptr_t)&build_pkg_ta_mdt_path, &self)) {
-        return 0;
-    }
-    WCHAR mod[260];
-    DWORD n = GetModuleFileNameW(self, mod, 255u);
-    if (n == 0u || n >= 255u) return 0;
-    while (n > 0u && mod[n - 1u] != L'\\' && mod[n - 1u] != L'/') n--;
-    if (n == 0u) return 0;
-    const WCHAR *suffix = L"firmware\\fingerpr_da.mdt";
-    size_t slen = 0u;
-    while (suffix[slen]) slen++;
-    if ((size_t)n + slen + 1u > cap) return 0;
-    memcpy(out, mod, (size_t)n * sizeof(WCHAR));
-    memcpy(out + n, suffix, (slen + 1u) * sizeof(WCHAR));
-    return 1;
-}
-
 static int load_fingerpr_da_ta(void) {
     size_t mdt_len = 0;
-    WCHAR pkg_mdt_path[260];
-    const WCHAR *used_mdt_path = kTaMdtPath;
-    uint8_t *mdt = NULL;
-    /* Search order: external -> legacy -> DadaFirmware (%13%\fp\firmware\) -> own %13%\firmware\. */
-    mdt = read_file_all(kTaMdtPath, &mdt_len);
-    if (!mdt) {
-        used_mdt_path = kLegacyTaMdtPath;
-        mdt = read_file_all(kLegacyTaMdtPath, &mdt_len);
-    }
-    if (!mdt && DadaFwUmBuildPath(L"fp\\firmware\\fingerpr_da.mdt", pkg_mdt_path, 260u)) {
-        mdt = read_file_all(pkg_mdt_path, &mdt_len);
-        if (mdt) used_mdt_path = pkg_mdt_path;
-    }
-    if (!mdt && build_service_pkg_ta_mdt_path(L"SYSTEM\\CurrentControlSet\\Services\\DadaFpOverlay", pkg_mdt_path, 260u)) {
-        mdt = read_file_all(pkg_mdt_path, &mdt_len);
-        if (mdt) used_mdt_path = pkg_mdt_path;
-    }
-    if (!mdt && build_service_pkg_ta_mdt_path(L"SYSTEM\\CurrentControlSet\\Services\\dada_fp", pkg_mdt_path, 260u)) {
-        mdt = read_file_all(pkg_mdt_path, &mdt_len);
-        if (mdt) used_mdt_path = pkg_mdt_path;
-    }
-    if (!mdt && build_pkg_ta_mdt_path(pkg_mdt_path, 260u)) {
-        mdt = read_file_all(pkg_mdt_path, &mdt_len);
-        if (mdt) used_mdt_path = pkg_mdt_path;
-    }
+    uint8_t *mdt = read_file_all(kTaMdtPath, &mdt_len);
     if (!mdt) {
         FpClientLog("client", "load_ta: failed to read fingerpr_da.mdt");
         return 0;
@@ -555,8 +428,8 @@ static int load_fingerpr_da_ta(void) {
 
     WCHAR base[260];
     size_t base_len = 0;
-    while (used_mdt_path[base_len] && base_len < 250u) {
-        base[base_len] = used_mdt_path[base_len];
+    while (kTaMdtPath[base_len] && base_len < 250u) {
+        base[base_len] = kTaMdtPath[base_len];
         base_len++;
     }
     base[base_len] = L'\0';
@@ -879,15 +752,6 @@ int FpClientEnsureReady(void) {
     return 1;
 }
 
-int FpClientPrepareEnrollSession(void) {
-    /* Refresh open_fw / air-capture / SetStoragePath / set-encap-key before every
-     * enrollment so back-to-back multi-finger enrollments in the same WbioSrvc process
-     * never leave fingerpr_da in a stale post-commit state (EnrollBegin -160 / EnrollCommit st=4). */
-    InterlockedExchange(&gOpenFwDone, 0);
-    InterlockedExchange(&gAuthInited, 0);
-    return FpClientEnsureReady();
-}
-
 int FpClientAuthVerify(void) {
     /* 1. pre-enroll (336) */
     uint8_t pre_req[FP_QFP_PRE_ENROLL_REQ_SIZE];
@@ -907,25 +771,10 @@ int FpClientAuthVerify(void) {
     /* 2. Load saved Windows Gatekeeper handle (or enroll once on Windows-only UID) */
     uint8_t gk_handle[256];
     size_t gk_handle_len = 0u;
-    int gk_migrated = 0;
     uint8_t *saved = read_file_all(kGkHandlePath, &gk_handle_len);
-    if (!saved) {
-        saved = read_file_all(kLegacyGkHandlePath, &gk_handle_len);
-        if (saved) gk_migrated = 1;
-    }
     if (saved && gk_handle_len > 0u && gk_handle_len <= sizeof(gk_handle)) {
         memcpy(gk_handle, saved, gk_handle_len);
         HeapFree(GetProcessHeap(), 0, saved);
-        if (gk_migrated) {
-            CreateDirectoryW(kLogDir1, NULL);
-            CreateDirectoryW(kLogDir2, NULL);
-            HANDLE hf = CreateFileW(kGkHandlePath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-            if (hf != INVALID_HANDLE_VALUE) {
-                DWORD wr = 0;
-                WriteFile(hf, gk_handle, (DWORD)gk_handle_len, &wr, NULL);
-                CloseHandle(hf);
-            }
-        }
     } else {
         if (saved) HeapFree(GetProcessHeap(), 0, saved);
         gk_handle_len = 0u;
@@ -943,8 +792,9 @@ int FpClientAuthVerify(void) {
             FpClientLog("client", "AuthVerify: gk-enroll failed gk_st=%d", gk_st);
             return 0;
         }
-        CreateDirectoryW(kLogDir1, NULL);
-        CreateDirectoryW(kLogDir2, NULL);
+        CreateDirectoryW(L"C:\\Dada", NULL);
+        CreateDirectoryW(L"C:\\Dada\\fp", NULL);
+        CreateDirectoryW(L"C:\\Dada\\fp\\storage", NULL);
         HANDLE hf = CreateFileW(kGkHandlePath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
         if (hf != INVALID_HANDLE_VALUE) {
             DWORD wr = 0;
@@ -1172,40 +1022,4 @@ int FpClientGetOverlay(DADA_FP_OVERLAY_STATE *out) {
                               NULL, 0, out, sizeof(*out), &got, NULL);
     CloseHandle(h);
     return (ok && got >= sizeof(*out)) ? 1 : 0;
-}
-
-typedef struct {
-    uint32_t size, version, active_mask, max_contacts;
-    uint16_t x[10], y[10];
-} DADA_FP_TOUCH_CONTACTS;
-
-int FpClientTouchInFod(int *in_fod_out) {
-    if (!in_fod_out) return 0;
-    *in_fod_out = 0;
-    HANDLE h = CreateFileW(L"\\\\.\\DadaTouchDiag", GENERIC_READ,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE,
-                           NULL, OPEN_EXISTING, 0, NULL);
-    if (h == INVALID_HANDLE_VALUE) return 0;
-    DADA_FP_TOUCH_CONTACTS c;
-    memset(&c, 0, sizeof(c));
-    DWORD got = 0;
-    BOOL ok = DeviceIoControl(h, 0x00222004u /* DADA_TOUCH_CONTACTS_IOCTL */,
-                              NULL, 0, &c, sizeof(c), &got, NULL);
-    CloseHandle(h);
-    if (!ok || got < sizeof(c) || c.size != sizeof(c) || c.version != 1u) {
-        return 0;
-    }
-    /* Xiaomi 15 native portrait 1200x2670, QFS4008 center (600, 2036), generous 190px radius */
-    for (uint32_t i = 0; i < 10u; i++) {
-        if (!(c.active_mask & (1u << i))) continue;
-        int32_t px = (int32_t)(((uint32_t)c.x[i] * 1200u) / 32767u);
-        int32_t py = (int32_t)(((uint32_t)c.y[i] * 2670u) / 32767u);
-        int32_t dx = px - 600;
-        int32_t dy = py - 2036;
-        if (dx * dx + dy * dy <= 190 * 190) {
-            *in_fod_out = 1;
-            break;
-        }
-    }
-    return 1;
 }

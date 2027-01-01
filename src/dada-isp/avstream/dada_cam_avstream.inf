@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=Camera
 ClassGuid={CA3E7AB9-B4C3-4AE6-8251-579EF933890F}
 Provider=%ProviderString%
-DriverVer=12/30/2026,26.12.30.1
+DriverVer=12/27/2026,26.12.27.1
 CatalogFile=dada_cam_avstream.cat
 PnpLockdown=1
 
@@ -21,7 +21,6 @@ dada_cam_avstream.sys=1
 
 [Dada.NTarm64.10.0...26100]
 %DeviceDesc%=DadaCamAvstream,ROOT\DADACAM_AVSTREAM
-%DeviceDesc%=DadaCamAvstream,ACPI\DADA000D
 
 [DadaCamAvstream.NT]
 Include=ks.inf,KSCAPTUR.inf
@@ -111,11 +110,11 @@ HKR,Parameters,EnableDiagnosticSensorCamera,0x00010001,0
 dada_cam_avstream.sys
 
 [Strings]
-ProviderString="Xiaomi 15 WoA Project"
+ProviderString="Dada WoA"
 ManufacturerString="Xiaomi"
-DeviceDesc="Spectra Quad-Camera AVStream Device"
-ServiceDesc="Spectra Quad-Camera AVStream Driver"
-DiskDesc="Spectra Quad-Camera AVStream Package"
+DeviceDesc="Xiaomi 15 Quad-Camera AVStream Driver"
+ServiceDesc="Dada Camera AVStream Driver"
+DiskDesc="Dada ARM64 Camera AVStream Package"
 
 FriendlyWide="Xiaomi 15 Wide Camera (OVX9100)"
 FriendlyTele3x="Xiaomi 15 Tele 3x Camera (S5KJN5)"

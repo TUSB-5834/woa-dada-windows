@@ -974,25 +974,3 @@ WcnQmiReceive (
     }
     QmiAdvance (Dev);
 }
-
-VOID
-WcnQmiCleanup (
-    _In_ PWCN_DEVICE Dev
-    )
-{
-    PWCN_QMI Qmi = &Dev->Qmi;
-    ULONG Index;
-#define QMI_FREE(Dma) do { if ((Dma).Buffer) WdfObjectDelete ((Dma).Buffer); } while (0)
-    if (Qmi->DownloadData != NULL) {
-        ExFreePoolWithTag (Qmi->DownloadData, WCN_TAG);
-        Qmi->DownloadData = NULL;
-    }
-    for (Index = 0; Index < WCN_QMI_MAX_MEM_SEG; Index++) {
-        QMI_FREE (Qmi->Mem[Index].Dma);
-    }
-    QMI_FREE (Qmi->M3);
-    QMI_FREE (Qmi->TmeLite);
-    QMI_FREE (Qmi->AuxUc);
-    RtlZeroMemory (Qmi, sizeof (*Qmi));
-#undef QMI_FREE
-}

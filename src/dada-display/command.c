@@ -34,21 +34,14 @@ static NTSTATUS Packet(PUCHAR base, const DADA_PACKET *packet, BOOLEAN receive, 
     KeMemoryBarrier();
     Write(base, 0x90, 1);
     NTSTATUS status = STATUS_IO_TIMEOUT;
-    for (ULONG spin = 0; spin < 200u; spin++) {
+    ULONGLONG deadline = KeQueryInterruptTime() + 1000000;
+    LARGE_INTEGER pause;
+    pause.QuadPart = -10000;
+    do {
         *irq = Read(base, 0x110);
         if (*irq & 1) { status = STATUS_SUCCESS; break; }
-        KeStallExecutionProcessor(5);
-    }
-    if (!NT_SUCCESS(status)) {
-        ULONGLONG deadline = KeQueryInterruptTime() + 1000000;
-        LARGE_INTEGER pause;
-        pause.QuadPart = -10000;
-        do {
-            *irq = Read(base, 0x110);
-            if (*irq & 1) { status = STATUS_SUCCESS; break; }
-            KeDelayExecutionThread(KernelMode, FALSE, &pause);
-        } while (KeQueryInterruptTime() < deadline);
-    }
+        KeDelayExecutionThread(KernelMode, FALSE, &pause);
+    } while (KeQueryInterruptTime() < deadline);
     // An unfinished DMA owns its configuration. Leave it untouched and block
     // subsequent packets on the busy/TPG checks rather than reset the link.
     if (Read(base, 8) & 2) return STATUS_IO_TIMEOUT;
@@ -109,29 +102,16 @@ NTSTATUS DadaPanelRead(UCHAR command, PULONG response, PULONG irq) {
     return status;
 }
 
-static BOOLEAN sO3ModeSynced = FALSE;
-
-static NTSTATUS SyncO3NormalMode(PUCHAR base, PULONG irq) {
-    /*
-     * Xiaomi 15 O3 retail driver (mi_dsi_panel.c) keeps page 0x10 reg 0xd0 = 0x05
-     * across the full SDR+HBM DBV range (d0 04 is CONFIG_FACTORY_BUILD-only and
-     * lifts low-DBV OLED black floor into a brownish-yellow glow) and sets
-     * page 0x11 c1 = 03 ff (mi_dsi_panel_auto_limit_by_dbv) before locking pages.
-     */
-    static const UCHAR page11[] = {0xf0, 0xaa, 0x11};
-    static const UCHAR aclNorm[] = {0xc1, 0x03, 0xff};
-    static const UCHAR page10[] = {0xf0, 0xaa, 0x10};
+static NTSTATUS ApplyHbmMode(PUCHAR base, BOOLEAN enable, PULONG irq) {
+    /* Xiaomi 15 DT (mdss_dsi_o3_42_0d_0a_dsc_cmd):
+       HBM ON:  39 f0 aa 10 -> 15 65 01 -> 15 d0 05
+       HBM OFF: 39 f0 aa 10 -> 15 65 01 -> 15 d0 04 */
+    static const UCHAR page[] = {0xf0, 0xaa, 0x10};
     static const UCHAR step1[] = {0x65, 0x01};
-    static const UCHAR modeRetail[] = {0xd0, 0x05};
-    static const UCHAR lockFf[] = {0xff, 0x5a, 0x00};
-    static const UCHAR lockF0[] = {0xf0, 0xaa, 0x00};
-    NTSTATUS status = Transfer(base, 0x39, page11, sizeof(page11), TRUE, irq);
-    if (NT_SUCCESS(status)) status = Transfer(base, 0x39, aclNorm, sizeof(aclNorm), TRUE, irq);
-    if (NT_SUCCESS(status)) status = Transfer(base, 0x39, page10, sizeof(page10), FALSE, irq);
+    UCHAR step2[] = {0xd0, enable ? (UCHAR)0x05 : (UCHAR)0x04};
+    NTSTATUS status = Transfer(base, 0x39, page, sizeof(page), FALSE, irq);
     if (NT_SUCCESS(status)) status = Transfer(base, 0x15, step1, sizeof(step1), FALSE, irq);
-    if (NT_SUCCESS(status)) status = Transfer(base, 0x15, modeRetail, sizeof(modeRetail), FALSE, irq);
-    if (NT_SUCCESS(status)) status = Transfer(base, 0x39, lockFf, sizeof(lockFf), TRUE, irq);
-    if (NT_SUCCESS(status)) status = Transfer(base, 0x39, lockF0, sizeof(lockF0), TRUE, irq);
+    if (NT_SUCCESS(status)) status = Transfer(base, 0x15, step2, sizeof(step2), FALSE, irq);
     return status;
 }
 
@@ -147,15 +127,16 @@ NTSTATUS DadaPanelBrightnessEx(ULONG dbv, BOOLEAN allowHbm, PULONG response, PUL
     if (NT_SUCCESS(status) && (response[0] >> 24) != 0x22) status = STATUS_IO_DEVICE_ERROR;
     if (NT_SUCCESS(status)) {
         *previous = (response[0] >> 8) & 0xffffu; // DCS 16-bit big-endian DBV.
-        if (!sO3ModeSynced) status = SyncO3NormalMode(base, irq);
+        BOOLEAN wasHbm = (*previous > 2731u);
+        BOOLEAN wantHbm = (dbv > 2731u);
+        if (wantHbm != wasHbm) status = ApplyHbmMode(base, wantHbm, irq);
         UCHAR data[] = {0x51, (UCHAR)(dbv >> 8), (UCHAR)dbv};
         if (NT_SUCCESS(status)) status = Transfer(base, 0x39, data, sizeof(data), FALSE, irq); // DT bl-dsc-cmd-state=HS.
         if (NT_SUCCESS(status)) status = ReadPanel(base, 0x52, response, irq);
         if (NT_SUCCESS(status) && ((response[0] >> 24) != 0x22 || ((response[0] >> 8) & 0xffffu) != dbv))
             status = STATUS_IO_DEVICE_ERROR;
-        if (NT_SUCCESS(status)) {
-            sO3ModeSynced = TRUE;
-        } else if (*previous >= 25 && *previous <= 6143u) {
+        if (!NT_SUCCESS(status) && *previous >= 25 && *previous <= 6143u) {
+            if (wantHbm != wasHbm) (void)ApplyHbmMode(base, wasHbm, irq);
             data[1] = (UCHAR)(*previous >> 8); data[2] = (UCHAR)*previous;
             (void)Transfer(base, 0x39, data, sizeof(data), FALSE, irq);
         }
@@ -220,7 +201,6 @@ NTSTATUS DadaPanelPowerEx(BOOLEAN on, BOOLEAN sleepMode) {
             if (NT_SUCCESS(status)) {
                 delay.QuadPart = -200000LL; /* 20 ms */
                 KeDelayExecutionThread(KernelMode, FALSE, &delay);
-                sO3ModeSynced = FALSE;
             }
         }
     }

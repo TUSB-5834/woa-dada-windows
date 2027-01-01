@@ -2,7 +2,6 @@
 #include "voice_audio.h"
 #include <mmsystem.h>
 #include <string.h>
-#include "../platform/fw_dir_um.h"
 
 #define DADA_VOICE_GRAPH_ROOT_W  L"C:\\ProgramData\\Dada\\Modem\\ro\\voice-graph"
 #define DADA_AUDIO_DIAG_PATH_W   L"\\\\.\\DadaAudioDiag"
@@ -95,71 +94,17 @@ static dm_u32 load_and_pack_voice_graph(
     dm_u32 tx_spf_n = 0, tx_conn_n = 0, tx_cal_n = 0, tx_per_n = 0;
     dm_u32 packed_len = 0u;
 
-    /* Search order: external -> DadaFirmware (%13%\modem\ro\voice-graph) -> own %13%\ro\voice-graph. */
-    WCHAR vg_root[MAX_PATH] = {0};
-    if (GetFileAttributesW(L"C:\\ProgramData\\Dada\\Modem\\ro\\voice-graph\\voice-rx\\spf.bin") != INVALID_FILE_ATTRIBUTES) {
-        const WCHAR *fb = DADA_VOICE_GRAPH_ROOT_W;
-        size_t fl = 0u;
-        while (fb[fl]) fl++;
-        memcpy(vg_root, fb, (fl + 1u) * sizeof(WCHAR));
-    }
-    if (!vg_root[0]) {
-        WCHAR fw_probe[MAX_PATH] = {0};
-        if (DadaFwUmBuildPath(L"modem\\ro\\voice-graph\\voice-rx\\spf.bin", fw_probe, MAX_PATH) &&
-            GetFileAttributesW(fw_probe) != INVALID_FILE_ATTRIBUTES) {
-            (void)DadaFwUmBuildPath(L"modem\\ro\\voice-graph", vg_root, MAX_PATH);
-        }
-    }
-    if (!vg_root[0]) {
-        WCHAR exe_path[MAX_PATH] = {0}, probe[MAX_PATH] = {0};
-        DWORD en = GetModuleFileNameW(NULL, exe_path, MAX_PATH);
-        if (en > 0u && en < MAX_PATH) {
-            while (en > 0u && exe_path[en - 1u] != L'\\' && exe_path[en - 1u] != L'/') en--;
-            const WCHAR *sfx = L"ro\\voice-graph";
-            const WCHAR *prb = L"ro\\voice-graph\\voice-rx\\spf.bin";
-            size_t sl = 14u, pl = 31u;
-            if (en > 0u && (size_t)en + pl + 1u < MAX_PATH) {
-                memcpy(vg_root, exe_path, (size_t)en * sizeof(WCHAR));
-                memcpy(vg_root + en, sfx, (sl + 1u) * sizeof(WCHAR));
-                memcpy(probe, exe_path, (size_t)en * sizeof(WCHAR));
-                memcpy(probe + en, prb, (pl + 1u) * sizeof(WCHAR));
-                if (GetFileAttributesW(probe) == INVALID_FILE_ATTRIBUTES) vg_root[0] = L'\0';
-            }
-        }
-    }
-    if (!vg_root[0]) {
-        const WCHAR *fb = DADA_VOICE_GRAPH_ROOT_W;
-        size_t fl = 0u;
-        while (fb[fl]) fl++;
-        memcpy(vg_root, fb, (fl + 1u) * sizeof(WCHAR));
-    }
-    size_t vrl = 0u;
-    while (vg_root[vrl]) vrl++;
-    WCHAR pbuf[MAX_PATH];
-    #define LOAD_VG(rel_lit, max_sz, dst, dst_n) do { \
-        const WCHAR *_r = (rel_lit); size_t _rl = 0u; while (_r[_rl]) _rl++; \
-        if (vrl + _rl + 1u < MAX_PATH) { \
-            memcpy(pbuf, vg_root, vrl * sizeof(WCHAR)); \
-            memcpy(pbuf + vrl, _r, (_rl + 1u) * sizeof(WCHAR)); \
-            (dst) = read_file_alloc(pbuf, (max_sz), (dst_n)); \
-        } \
-    } while (0)
-    LOAD_VG(L"\\voice-rx\\spf.bin", 16384u, rx_spf, &rx_spf_n);
-    LOAD_VG(L"\\voice-rx\\connections.bin", 8192u, rx_conn, &rx_conn_n);
-    LOAD_VG(L"\\voice-rx\\calibration.bin", 16384u, rx_cal, &rx_cal_n);
-    LOAD_VG(L"\\voice-rx\\persist-calibration.bin", 114688u, rx_per, &rx_per_n);
-    LOAD_VG(L"\\voice-tx\\spf.bin", 16384u, tx_spf, &tx_spf_n);
-    if (!tx_spf) LOAD_VG(L"\\voice-tx\\tx_spf.bin", 16384u, tx_spf, &tx_spf_n);
-    LOAD_VG(L"\\voice-tx\\connections.bin", 8192u, tx_conn, &tx_conn_n);
-    if (!tx_conn) LOAD_VG(L"\\voice-tx\\tx_connections.bin", 8192u, tx_conn, &tx_conn_n);
-    LOAD_VG(L"\\voice-tx\\calibration.bin", 16384u, tx_cal, &tx_cal_n);
-    if (!tx_cal) LOAD_VG(L"\\voice-tx\\tx_calibration.bin", 16384u, tx_cal, &tx_cal_n);
-    LOAD_VG(L"\\voice-tx\\persist-calibration.bin", 114688u, tx_per, &tx_per_n);
-    if (!tx_per) LOAD_VG(L"\\voice-tx\\tx_persist-calibration.bin", 114688u, tx_per, &tx_per_n);
-    #undef LOAD_VG
+    rx_spf  = read_file_alloc(DADA_VOICE_GRAPH_ROOT_W L"\\voice-rx\\spf.bin", 16384u, &rx_spf_n);
+    rx_conn = read_file_alloc(DADA_VOICE_GRAPH_ROOT_W L"\\voice-rx\\connections.bin", 8192u, &rx_conn_n);
+    rx_cal  = read_file_alloc(DADA_VOICE_GRAPH_ROOT_W L"\\voice-rx\\calibration.bin", 16384u, &rx_cal_n);
+    rx_per  = read_file_alloc(DADA_VOICE_GRAPH_ROOT_W L"\\voice-rx\\persist-calibration.bin", 114688u, &rx_per_n);
+    tx_spf  = read_file_alloc(DADA_VOICE_GRAPH_ROOT_W L"\\voice-tx\\spf.bin", 16384u, &tx_spf_n);
+    tx_conn = read_file_alloc(DADA_VOICE_GRAPH_ROOT_W L"\\voice-tx\\connections.bin", 8192u, &tx_conn_n);
+    tx_cal  = read_file_alloc(DADA_VOICE_GRAPH_ROOT_W L"\\voice-tx\\calibration.bin", 16384u, &tx_cal_n);
+    tx_per  = read_file_alloc(DADA_VOICE_GRAPH_ROOT_W L"\\voice-tx\\persist-calibration.bin", 114688u, &tx_per_n);
 
     if (!rx_spf || !rx_conn || !rx_cal || !rx_per || !tx_spf || !tx_conn || !tx_cal || !tx_per) {
-        va_log(log_fn, "VOICE_AUDIO missing voice-graph asset under DriverStore\\ro\\voice-graph or C:\\ProgramData\\Dada\\Modem\\ro\\voice-graph");
+        va_log(log_fn, "VOICE_AUDIO missing voice-graph asset under C:\\ProgramData\\Dada\\Modem\\ro\\voice-graph");
         goto done;
     }
 

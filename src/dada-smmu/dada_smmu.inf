@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider=%Provider%
-DriverVer=12/30/2026,26.12.30.1
+DriverVer=12/19/2026,26.12.19.4
 CatalogFile=dada_smmu.cat
 PnpLockdown=1
 
@@ -21,7 +21,6 @@ dada_smmu.sys=1
 
 [Dada.NTarm64.10.0...26100]
 %Device%=DadaSmmuInstall,ROOT\DADASMMU
-%Device%=DadaSmmuInstall,ACPI\DADA0001
 
 [DadaSmmuInstall.NT]
 CopyFiles=Files
@@ -46,7 +45,7 @@ KmdfService=dada_smmu,Wdf
 KmdfLibraryVersion=1.33
 
 [Strings]
-Provider="Xiaomi 15 WoA Project"
+Provider="Dada WoA"
 Manufacturer="Xiaomi"
-Device="Qualcomm SM8750 System MMU"
-Disk="Qualcomm SM8750 System MMU Driver"
+Device="Xiaomi 15 Apps SMMU Routing Service"
+Disk="Xiaomi 15 Apps SMMU Driver"

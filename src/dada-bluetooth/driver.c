@@ -1172,11 +1172,7 @@ __declspec(safebuffers) NTSTATUS DadaBluetoothEntry(PDRIVER_OBJECT object, PUNIC
     __security_init_cookie();
     return FxDriverEntry(object, registry);
 }
-#define DADA_PKG_DIR_DEFINE
-#include "../platform/pkg_dir.h"
-
 NTSTATUS DriverEntry(PDRIVER_OBJECT object, PUNICODE_STRING registry) {
-    DadaPkgDirSave(registry);
     KeInitializeSpinLock(&gScoGlobalLock);
     KeInitializeMutex(&gProbeHfpMutex, 0);
     WDF_DRIVER_CONFIG config;

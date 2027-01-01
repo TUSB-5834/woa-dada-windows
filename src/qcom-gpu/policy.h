@@ -73,18 +73,10 @@ static inline ULONG GpuDelayDown(ULONG target,ULONG current,ULONG busy,ULONG cei
  * samples (~160 ms) and step down smoothly by 1 OPP; when truly idle (`!active`), drop cleanly
  * to 160 MHz to preserve desktop idle power. Thermal ceilings (`current > ceiling`) apply at once.
  */
-static inline ULONG GpuDelayDown8750(ULONG target,ULONG current,ULONG busy,ULONG smoothBusy,
-                                     ULONG ceiling,int active,ULONG *samples) {
+static inline ULONG GpuDelayDown8750(ULONG target,ULONG current,ULONG busy,ULONG ceiling,
+                                     int active,ULONG *samples) {
     if(target<current && current<=ceiling) {
         if(active) {
-            /* Light desktop/UI load (<25%): return quickly to 160 MHz like Android KGSL
-             * instead of crawling down 1 OPP per 160 ms (~1.5 s). Heavy 3D workloads
-             * keep full 8-sample inter-frame hysteresis to avoid cliff-drops. */
-            if(smoothBusy<25u && busy<25u) {
-                if(++*samples<2u)return current;
-                *samples=0;
-                return target;
-            }
             if(++*samples<8u)return current;
             *samples=0;
             return (current>1u && target<current-1u)?(current-1u):target;
@@ -178,13 +170,8 @@ static inline ULONG GpuSmartDemand8750(const ULONG *khz,
     ULONG target=GpuChooseLevel(khz,ceiling,160000);
     if(busy>2u || smoothBusy>2u || slowPending) {
         ULONG level;
-        if(slowPending || smoothBusy>=82u) {
+        if(slowPending || busy>=88u || smoothBusy>=82u) {
             level=ceiling;
-        } else if(busy>=88u) {
-            /* Single 20 ms burst (e.g. desktop swipe/scroll at 160 MHz): double proportionally
-             * (160 -> 342 -> 660 -> 1100 MHz in 60 ms) instead of slamming 1100 MHz turbo. */
-            ULONG demand=khz[current]*2u;
-            level=GpuChooseLevel(khz,ceiling,demand);
         } else if(busy>=78u) {
             ULONG demand=(khz[current]*5u)/4u;
             level=GpuChooseLevel(khz,ceiling,demand);

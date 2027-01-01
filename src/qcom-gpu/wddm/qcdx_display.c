@@ -1164,7 +1164,7 @@ static VOID QcdxPanelGateMdssLocked(QCDX_ADAPTER *a, ULONG level) {
     a->MdssMmcxUnvoted = FALSE;
     a->MdssSavedMmcxIdx = 0u;
     if (gdscOffOk && level >= 5u) {
-        ULONG unvoteMmcx = 1u;
+        ULONG unvoteMmcx = 0u;
         (VOID)QcdxReadServiceDwordParam(L"EnableMdssMmcxUnvote", &unvoteMmcx);
         if (unvoteMmcx != 0u && QcdxIrisTryUnvoteMmcxForMdss(a, &a->MdssSavedMmcxIdx)) {
             a->MdssMmcxUnvoted = TRUE;
@@ -1175,7 +1175,7 @@ static VOID QcdxPanelGateMdssLocked(QCDX_ADAPTER *a, ULONG level) {
      * and record DisplayGatedSince so QcdxWorker can enter true GMU Slumber (GpuStop,
      * halting GMU Cortex-M3 out of DDR) when EnableGmuSlumber >= 2. */
     {
-        ULONG enableSlumber = 2u;
+        ULONG enableSlumber = 0u;
         (VOID)QcdxReadServiceDwordParam(L"EnableGmuSlumber", &enableSlumber);
         a->CachedEnableGmuSlumber = enableSlumber;
     }
@@ -1968,7 +1968,7 @@ static VOID QcdxDisplaySyncPanelPowerLocked(QCDX_ADAPTER *a) {
                 a->RefreshSynced = FALSE;
                 a->LtpoActive = FALSE;
                 a->PhysicalRefreshRate = a->RefreshRate ? a->RefreshRate : 120u;
-                ULONG mdssGateLevel = 5u;
+                ULONG mdssGateLevel = 0u;
                 (VOID)QcdxReadServiceDwordParam(L"EnableMdssGating", &mdssGateLevel);
                 if (mdssGateLevel != 0u) {
                     QcdxPanelGateMdssLocked(a, mdssGateLevel);

@@ -468,8 +468,6 @@ struct QCDX_ADAPTER {
     volatile LONG64 Seg1PeakBytes;
     volatile LONG64 GopFallbackCount;
     volatile LONG UmdRegistrySynced;
-    volatile LONG UbwcGuardArmed;      /* boot attempt with native 830 UBWC pending stability proof */
-    ULONGLONG UbwcGuardStart;          /* KeQueryInterruptTime() when worker first saw GPU online */
     volatile LONG64 NextAllocHandle;
     CHAR RegistryPathAnsi[260];
 
@@ -664,9 +662,6 @@ struct QCDX_ADAPTER {
     KDPC WakeDpc;
     KDPC DisplayWakeDpc;
     KDPC VsyncWakeDpc;
-    PEX_TIMER FenceWatchdogTimer;
-    volatile LONG FenceWatchdogArmed;
-    volatile LONG FenceWatchdogHits;
     KSPIN_LOCK QueueLock;
     KSPIN_LOCK ContextLock;
     KSPIN_LOCK SchedLogLock;
@@ -896,7 +891,6 @@ static __forceinline VOID QcdxTraceRecord(QCDX_ADAPTER *a, uint32_t event, uint3
 }
 
 /* qcdx_miniport.c */
-VOID QcdxUbwcGuardTick(QCDX_ADAPTER *a);
 VOID QcdxReloadLtpoConfig(QCDX_ADAPTER *a);
 VOID QcdxReloadGpuThermalConfig(QCDX_ADAPTER *a);
 
@@ -1063,9 +1057,6 @@ VOID QcdxFinishJob(QCDX_JOB *job, BOOLEAN signal);
 VOID QcdxRecycleJob(QCDX_ADAPTER *adapter, QCDX_JOB *job);
 VOID QcdxRetire(QCDX_ADAPTER *adapter);
 BOOLEAN QcdxRetireFastDpc(QCDX_ADAPTER *adapter);
-BOOLEAN QcdxHasReadyRingIrq(const QCDX_ADAPTER *adapter);
-VOID QcdxFenceWatchdogCallback(PEX_TIMER timer, PVOID context);
-VOID QcdxArmFenceWatchdog(QCDX_ADAPTER *adapter);
 BOOLEAN QcdxInterruptComplete(PVOID context);
 VOID QcdxFreezeFences(QCDX_ADAPTER *adapter, ULONG boundaries[QCDX_MAX_NODES]);
 QCDX_JOB *QcdxTakePending(QCDX_ADAPTER *adapter);

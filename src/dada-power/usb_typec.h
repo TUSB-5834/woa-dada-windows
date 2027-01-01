@@ -26,8 +26,6 @@ typedef struct {
 
     dp_u32 ActiveOrient;        /* 0=unknown, 1=CC1(normal), 2=CC2(reverse) */
     dp_u32 OrientSwitchCount;
-    BOOLEAN M31HostResynced;
-    BOOLEAN QmpUsb3BootInited;
 } DP_TYPEC_HW;
 
 NTSTATUS DpTypecInit(DP_TYPEC_HW *hw, DP_SPMI_CTX *spmi, BOOLEAN spmi_ok);
@@ -43,12 +41,6 @@ VOID DpTypecSyncAndSample(
     BOOLEAN enable_eusb2_host,
     BOOLEAN touch_usb_mmio, /* TRUE only when an actual OTG/UFP/Hub host device is active */
     DADA_POWER_STATUS_REP *rep
-);
-
-VOID DpTypecReadDiag(
-    DP_TYPEC_HW *hw,
-    PUCHAR dwc3,
-    DADA_POWER_USB_DIAG_REP *out
 );
 
 #endif

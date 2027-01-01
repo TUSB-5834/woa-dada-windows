@@ -72,7 +72,6 @@ NTSTATUS SmCreateControlDevice(PDRIVER_OBJECT driver) {
     if (!NT_SUCCESS(status))
         return status;
     device->Flags |= DO_BUFFERED_IO;
-    Sm.ControlDevice = device;
     UNICODE_STRING link;
     RtlInitUnicodeString(&link, L"\\DosDevices\\DadaCpuPower");
     status = IoCreateSymbolicLink(&link, &name);
@@ -80,17 +79,12 @@ NTSTATUS SmCreateControlDevice(PDRIVER_OBJECT driver) {
     return status;
 }
 VOID SmDeleteControlDevice(PDRIVER_OBJECT driver) {
-    UNREFERENCED_PARAMETER(driver);
     UNICODE_STRING link;
     RtlInitUnicodeString(&link, L"\\DosDevices\\DadaCpuPower");
-    if (Sm.LinkCreated) {
+    if (Sm.LinkCreated)
         IoDeleteSymbolicLink(&link);
-        Sm.LinkCreated = FALSE;
-    }
-    if (Sm.ControlDevice) {
-        IoDeleteDevice(Sm.ControlDevice);
-        Sm.ControlDevice = NULL;
-    }
+    if (driver->DeviceObject)
+        IoDeleteDevice(driver->DeviceObject);
 }
 NTSTATUS SmCreateClose(PDEVICE_OBJECT device, PIRP irp) {
     UNREFERENCED_PARAMETER(device);

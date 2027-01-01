@@ -1119,7 +1119,6 @@ static VOID PatchPwrupReglist(GPU *g) {
      * Any register reading the Qualcomm unimplemented-register poison sentinel (0xDEAFBEAD)
      * is skipped so Gen8 silicon differences can never inject garbage on IFPC wakeup. */
     static const ULONG kIfpcPipe0Regs[]={
-        REG_A8XX_RBBM_INT_0_MASK,          /* 0x0062: must survive GX IFPC collapse so CP_CACHE_FLUSH_TS/CP_SW IRQs never go silent */
         REG_A8XX_RBBM_NC_MODE_CNTL,        /* 0x0440 */
         0x058Fu,                           /* RBBM_SLICE (qcdxkm8480 0x140577620[1]) */
         REG_A8XX_RBBM_SLICE_NC_MODE_CNTL,  /* 0x05EC */
@@ -1223,8 +1222,7 @@ static VOID PatchPwrupReglist(GPU *g) {
     Pipe(g,0);
     for(ULONG i=0u;i<RTL_NUMBER_OF(kIfpcPipe0Regs) && w+2u<=maxWords && ifpcCnt<255u;i++) {
         ULONG reg=kIfpcPipe0Regs[i];
-        ULONG val=(reg==REG_A8XX_CP_SQE_CNTL)?1u:
-                  (reg==REG_A8XX_RBBM_INT_0_MASK && g->RbbmIntMask)?g->RbbmIntMask:Gr(g,reg);
+        ULONG val=(reg==REG_A8XX_CP_SQE_CNTL)?1u:Gr(g,reg);
         if(val==0xDEAFBEADu)continue;
         out[w++]=reg;
         out[w++]=val;
@@ -1288,20 +1286,6 @@ static VOID PatchPwrupReglist(GPU *g) {
     hdr->DynamicListLen=(unsigned short)dynCnt;
     KeMemoryBarrier();
 }
-VOID GpuUpdateIfpcPwrupReg(GPU *g,ULONG reg,ULONG value) {
-    if(!g || !g->PwrupReglist.Cpu)return;
-    GPU_PWRUP_REGLIST_HDR *hdr=(GPU_PWRUP_REGLIST_HDR *)g->PwrupReglist.Cpu;
-    GPU_U32 *out=(GPU_U32 *)(g->PwrupReglist.Cpu+sizeof(GPU_PWRUP_REGLIST_HDR));
-    ULONG ifpcCnt=(ULONG)hdr->IfpcListLen;
-    ULONG maxWords=(GPU_PWRUP_REGLIST_SIZE-sizeof(GPU_PWRUP_REGLIST_HDR))/4u;
-    for(ULONG i=0u;i<ifpcCnt && i*2u+2u<=maxWords;i++) {
-        if(out[i*2u]==reg) {
-            out[i*2u+1u]=value;
-            KeMemoryBarrier();
-            return;
-        }
-    }
-}
 static VOID UpdateDynamicPwrupReglist(GPU *g,ULONG aperture,ULONG reg,ULONG value) {
     if(!g || !g->PwrupReglist.Cpu)return;
     GPU_PWRUP_REGLIST_HDR *hdr=(GPU_PWRUP_REGLIST_HDR *)g->PwrupReglist.Cpu;
@@ -1330,12 +1314,7 @@ static NTSTATUS Core(GPU *g) {
     Gw(g,REG_A6XX_GMU_HOST2GMU_INTR_SET,1u<<30);
     NTSTATUS status=GpuPoll(g->Registers,REG_A6XX_GMU_GMU2HOST_INTR_INFO*4,0x80000000,0x80000000,100000);
     Gw(g,REG_A6XX_GMU_GMU2HOST_INTR_CLR,0x80000000);
-    if(!NT_SUCCESS(status)) {
-        g->StartFailSubStage=0x40u;
-        g->StartFailReg0=Gr(g,REG_A6XX_GMU_GMU2HOST_INTR_INFO);
-        g->StartFailReg1=Gr(g,REG_A8XX_GMU_GX_PWR_STATUS);
-        return status;
-    }
+    if(!NT_SUCCESS(status))return status;
 #ifdef QCDX_KM_8750
     g->IfpcBootOobHeld=1u;
     g->IfpcActive=0u;
@@ -1343,7 +1322,7 @@ static NTSTATUS Core(GPU *g) {
     /* Match Xiaomi 15 gen8_gpu_boot (0x5a868 -> 0x5a888): send HFI_MSG_START (10) and enable
      * GMU power counters (0x1FC40/0x1FC41/0x1FC10) right after OOB_BOOT_SLUMBER is held. */
     status=GpuGmuNotifyGpuStart(g);
-    if(!NT_SUCCESS(status)){g->StartFailSubStage=0x41u;return status;}
+    if(!NT_SUCCESS(status))return status;
 #endif
     g->Stage=6;
     Pipe(g,0);Gw(g,REG_A6XX_GBIF_HALT,0);Gw(g,REG_A8XX_RBBM_GBIF_HALT,0);
@@ -1418,7 +1397,6 @@ static NTSTATUS Core(GPU *g) {
 #endif
     Pipe(g,0);Gw(g,REG_A8XX_CP_INTERRUPT_STATUS_MASK_GLOBAL,0xFFFFFFFF);
 #ifdef QCDX_KM_8750
-    Gw(g,REG_A8XX_RBBM_INT_CLEAR_CMD,0xFFFFFFFFu);
     g->RbbmIntMask=A8XX_RBBM_INT_0_MASK_DEFAULT;
     Gw(g,REG_A8XX_RBBM_INT_0_MASK,g->RbbmIntMask);
 #else
@@ -1488,10 +1466,10 @@ static NTSTATUS Core(GPU *g) {
     Emit(g,(ULONG)g->Memory.Address+256);Emit(g,(ULONG)(g->Memory.Address>>32));Emit(g,0x80000000);
 #endif
 
-    status=Idle(g);if(!NT_SUCCESS(status)){g->StartFailSubStage=0x42u;g->StartFailReg0=Gr(g,REG_A6XX_CP_RB_RPTR);g->StartFailReg1=g->WriteIndex;return status;}
+    status=Idle(g);if(!NT_SUCCESS(status))return status;
     Emit(g,Packet(CP_SET_SECURE_MODE,1));Emit(g,0);
 
-    status=Idle(g);if(!NT_SUCCESS(status)){g->StartFailSubStage=0x43u;g->StartFailReg0=Gr(g,REG_A6XX_CP_RB_RPTR);g->StartFailReg1=g->WriteIndex;return status;}
+    status=Idle(g);if(!NT_SUCCESS(status))return status;
     Pipe(g,1);Gw(g,REG_A8XX_RB_GC_GMEM_PROTECT,0x0C000000);Pipe(g,0);
 #ifdef QCDX_KM_8750
     /* Re-snapshot PwrupReglist after CP_ME_INIT + CP_SET_SECURE_MODE 0 + RB_GC_GMEM_PROTECT
@@ -1509,14 +1487,13 @@ static NTSTATUS Core(GPU *g) {
 #endif
     Gw(g,REG_A8XX_RBBM_CLOCK_CNTL_GLOBAL,1);Gw(g,REG_A8XX_RBBM_CGC_GLOBAL_LOAD_CMD,1);Gw(g,REG_A8XX_RBBM_CGC_P2S_TRIG_CMD,1);
     status=GpuPoll(g->Registers,REG_A8XX_RBBM_CGC_P2S_STATUS*4,1,1,100);
-    if(!NT_SUCCESS(status)){g->StartFailSubStage=0x44u;g->StartFailReg0=Gr(g,REG_A8XX_RBBM_CGC_P2S_STATUS);return status;}
+    if(!NT_SUCCESS(status))return status;
     Gw(g,REG_A8XX_RBBM_CLOCK_CNTL_GLOBAL,0);
     Gw(g,0x23b0e,0xff000000);
     g->Stage=6;
     Emit(g,Packet(CP_MEM_WRITE,3));Emit(g,(ULONG)g->Memory.Address+128);Emit(g,0);Emit(g,0x08308750);
     Fence(g);status=GpuWait(g,g->Submitted,10000000);
-    if(!NT_SUCCESS(status)){g->StartFailSubStage=0x45u;g->StartFailReg0=Gr(g,REG_A6XX_CP_RB_RPTR);g->StartFailReg1=*(volatile ULONG *)g->Memory.Cpu;}
-    if(NT_SUCCESS(status) && *(volatile ULONG *)(g->Memory.Cpu+128)!=0x08308750){status=STATUS_DEVICE_DATA_ERROR;g->StartFailSubStage=0x46u;}
+    if(NT_SUCCESS(status) && *(volatile ULONG *)(g->Memory.Cpu+128)!=0x08308750)status=STATUS_DEVICE_DATA_ERROR;
 #ifdef QCDX_KM_8750
     if(NT_SUCCESS(status) && g->NrRings>1u) {
         /* Linux a8xx_preempt_start (a8xx_gpu.c:473-491): program RB0 pseudo-regs + postamble & yield,
@@ -1569,9 +1546,7 @@ static NTSTATUS StartLocked(GPU *g) {
     g->RingSwitchWaitStart=0ULL;
 #endif
     KeReleaseSpinLock(&g->RingLock,contextIrql);
-    g->Fault=0;g->Submitted=0;g->Sequence=0;g->GmuResetReleased=FALSE;g->GmuStartNotified=FALSE;
-    g->StartFailSubStage=0;g->StartFailReg0=0;g->StartFailReg1=0;g->StartFailReg2=0;
-    g->StartFailRscc=0;g->StartFailDbg0=0;g->StartFailDbg1=0;
+    g->Fault=0;g->Submitted=0;g->Sequence=0;g->GmuResetReleased=FALSE;
     g->LastSubmitTime=g->PendingSince=g->RaisedAt=0;
     g->Stage=1;
     START_STAGE(DadaRenderPower);
@@ -1580,12 +1555,10 @@ static NTSTATUS StartLocked(GPU *g) {
         g->Powered=TRUE;g->Stage=2;
         START_STAGE(DadaRenderMmu);
         status=GpuMmuStart(g);
-        if(!NT_SUCCESS(status) && !g->StartFailSubStage)g->StartFailSubStage=0x20u;
     }
     if(NT_SUCCESS(status)){
         START_STAGE(DadaRenderBuffers);
         status=Buffers(g);
-        if(!NT_SUCCESS(status) && !g->StartFailSubStage)g->StartFailSubStage=0x21u;
     }
     if(NT_SUCCESS(status)){
         g->Stage=3;
@@ -1612,18 +1585,20 @@ static VOID StopLocked(GPU *g) {
             g->CurRing=0u;g->NextRing=GPU_MAX_RINGS;
         }
         if(g->Fault) {
-            /* Match AuxiliaryOS a8xx-gmu.c adreno_gen8_gmu_stop(force): do not send OOB
-             * requests to a potentially wedged GMU; only halt CP/RBBM if GX is already on
-             * and unfenced, then halt GBIF unconditionally after RSCC sleep. */
-            g->IfpcActive=0u;
-            if(GpuGxIsOn(g) && (Gr(g,REG_A6XX_GMU_AO_AHB_FENCE_CTRL) & 3u)==0u) {
-                g->RbbmIntMask=0u;
-                Gw(g,REG_A8XX_RBBM_INT_0_MASK,0u);
-                Gw(g,REG_A8XX_CP_SQE_CNTL,3u);
+            if(!g->IfpcBootOobHeld) {
+                (VOID)GpuOobSet(g,GPU_OOB_BOOT_SLUMBER);
+                g->IfpcBootOobHeld=1u;
+                g->IfpcActive=0u;
             }
+            (VOID)GpuWaitActiveTransitionEx(g,10000u);
+            Gw(g,REG_A8XX_CP_SQE_CNTL,3);
+            for(ULONG bit=1;bit<=2;bit++) {
+                Gw(g,REG_A6XX_GBIF_HALT,bit);GpuPoll(g->Registers,0x3C46*4,bit,bit,10000);
+            }
+            Gw(g,REG_A6XX_GBIF_HALT,0);
         }
         if(g->IfpcBootOobHeld) {
-            if(!g->Fault)GpuOobClear(g,GPU_OOB_BOOT_SLUMBER);
+            GpuOobClear(g,GPU_OOB_BOOT_SLUMBER);
             g->IfpcBootOobHeld=0u;
         }
 #else
@@ -1636,9 +1611,9 @@ static VOID StopLocked(GPU *g) {
     }
     if(g->Powered && g->Stage>=3)GpuGmuStop(g);
 #ifdef QCDX_KM_8750
-    if(g->Powered && g->Stage>=3) {
-        /* Match qualcomm-linux/kgsl & AuxiliaryOS adreno_gen8_gmu_stop():
-         * halt GBIF unconditionally AFTER gen8_rscc_sleep_sequence() while CX GDSC is still on. */
+    if(g->Powered && g->Stage>=6 && !g->Fault) {
+        /* Match qualcomm-linux/kgsl adreno_gen8_gmu.c gen8_gmu_power_off():
+         * halt GBIF AFTER gen8_rscc_sleep_sequence() while CX GDSC is still on. */
         for(ULONG bit=1;bit<=2;bit++) {
             Gw(g,REG_A6XX_GBIF_HALT,bit);GpuPoll(g->Registers,0x3C46*4,bit,bit,10000);
         }
