@@ -7,6 +7,7 @@
 #include "qtee_svc.h"
 #include <winioctl.h>
 #include <string.h>
+#include "../platform/fw_dir_um.h"
 
 #ifndef IOCTL_STORAGE_RPMB_COMMAND
 #define IOCTL_STORAGE_RPMB_COMMAND 0x002D1C98u
@@ -236,34 +237,66 @@ static int qs_load_pfm_dir(DADA_QTEE_SVC *svc, const WCHAR *pfm_dir) {
     return (svc->MemFs.FileCount > 0) ? 1 : 0;
 }
 
-static int qs_open_rpmb_disk(DADA_QTEE_SVC *svc) {
-    svc->DiskDev = CreateFileW(L"\\\\?\\ACPI#QCOM24A5#0#{27447c21-bcc3-4d07-a05b-a3395bb4eee7}",
-                               GENERIC_READ | GENERIC_WRITE,
-                               FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-    if (svc->DiskDev == INVALID_HANDLE_VALUE) {
-        svc->DiskDev = CreateFileW(L"\\\\.\\Scsi0:", GENERIC_READ | GENERIC_WRITE,
-                                   FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-    }
-    if (svc->DiskDev == INVALID_HANDLE_VALUE) {
+static int qs_try_rpmb_path(DADA_QTEE_SVC *svc, const WCHAR *path, const char *label) {
+    HANDLE h = CreateFileW(path,
+                           GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
         return 0;
     }
     QSVC_STORAGE_PROPERTY_QUERY q = { 16u /* StorageAdapterRpmbProperty */, 0u, { 0 } };
     QSVC_STORAGE_RPMB_DESC desc;
     memset(&desc, 0, sizeof(desc));
     DWORD got = 0;
-    if (!DeviceIoControl(svc->DiskDev, IOCTL_STORAGE_QUERY_PROPERTY,
+    if (!DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY,
                          &q, sizeof(q), &desc, sizeof(desc), &got, NULL) ||
         desc.SizeInBytes == 0) {
-        CloseHandle(svc->DiskDev);
-        svc->DiskDev = INVALID_HANDLE_VALUE;
+        CloseHandle(h);
         return 0;
     }
+    svc->DiskDev = h;
     svc->RpmbInfo.NumSectors = desc.SizeInBytes / DADA_RPMB_FRAME_SIZE;
     svc->RpmbInfo.RelWrCount = desc.MaxReliableWriteSizeInBytes / DADA_RPMB_FRAME_SIZE;
     if (svc->RpmbInfo.RelWrCount == 0) svc->RpmbInfo.RelWrCount = 1u;
     svc->RpmbInfo.DevType = DADA_RPMB_DEV_TYPE_UFS;
     svc->RpmbInfo.AllowAuthWrite = 1u;
+    {
+        char rline[160];
+        size_t rp = 0;
+        qs_append_str(rline, sizeof(rline), &rp, "QTEE_RPMB_OPEN dev=");
+        qs_append_str(rline, sizeof(rline), &rp, label);
+        qs_append_str(rline, sizeof(rline), &rp, " sectors=");
+        qs_append_u32(rline, sizeof(rline), &rp, svc->RpmbInfo.NumSectors);
+        qs_append_str(rline, sizeof(rline), &rp, " relWr=");
+        qs_append_u32(rline, sizeof(rline), &rp, svc->RpmbInfo.RelWrCount);
+        qs_log(svc, rline);
+    }
     return 1;
+}
+
+static int qs_open_rpmb_disk(DADA_QTEE_SVC *svc) {
+    static const struct {
+        const WCHAR *Path;
+        const char *Label;
+    } kCandidates[] = {
+        { L"\\\\?\\ACPI#QCOM24A5#0#{27447c21-bcc3-4d07-a05b-a3395bb4eee7}", "ACPI#QCOM24A5#0" },
+        { L"\\\\?\\ACPI#CLFN0011#0#{27447c21-bcc3-4d07-a05b-a3395bb4eee7}", "ACPI#CLFN0011#0" },
+        { L"\\\\?\\ACPI#VEN_CLFN&DEV_0011#0#{27447c21-bcc3-4d07-a05b-a3395bb4eee7}", "ACPI#VEN_CLFN&DEV_0011#0" },
+        { L"\\\\.\\Scsi0:", "Scsi0:" },
+        { L"\\\\.\\Scsi1:", "Scsi1:" },
+        { L"\\\\.\\Scsi2:", "Scsi2:" },
+        { L"\\\\.\\Scsi3:", "Scsi3:" },
+        { L"\\\\.\\Scsi4:", "Scsi4:" },
+        { L"\\\\.\\Scsi5:", "Scsi5:" },
+        { L"\\\\.\\Scsi6:", "Scsi6:" },
+        { L"\\\\.\\Scsi7:", "Scsi7:" },
+    };
+    for (size_t i = 0; i < sizeof(kCandidates) / sizeof(kCandidates[0]); ++i) {
+        if (qs_try_rpmb_path(svc, kCandidates[i].Path, kCandidates[i].Label)) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /* ==================== Win32 FP-Sandbox SecureFS(10) / GPFS(28672) / Time(11) ==================== */
@@ -400,8 +433,135 @@ static int qs_append_rel_w(WCHAR *dst, size_t cap, const WCHAR *base, const char
     return (*rel == '\0') ? 1 : 0;
 }
 
+static int qs_dir_exists(const WCHAR *path) {
+    DWORD attr = GetFileAttributesW(path);
+    return (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) ? 1 : 0;
+}
+
+static int qs_query_service_dir(const WCHAR *subkey, WCHAR *out_dir, size_t cap) {
+    HKEY hk = NULL;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey, 0, KEY_READ, &hk) != ERROR_SUCCESS) {
+        return 0;
+    }
+    WCHAR raw[260];
+    DWORD type = 0;
+    DWORD cb = sizeof(raw) - sizeof(WCHAR);
+    memset(raw, 0, sizeof(raw));
+    LONG rc = RegQueryValueExW(hk, L"ImagePath", NULL, &type, (LPBYTE)raw, &cb);
+    RegCloseKey(hk);
+    if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) return 0;
+
+    const WCHAR *src = raw;
+    if (src[0] == L'"') src++;
+    size_t n = qs_wlen(src);
+    while (n > 0 && (src[n - 1] == L'"' || src[n - 1] == L' ')) n--;
+
+    WCHAR norm[260];
+    size_t pos = 0;
+    if (n >= 4 && src[0] == L'\\' && src[1] == L'?' && src[2] == L'?' && src[3] == L'\\') {
+        src += 4;
+        n -= 4;
+    }
+    if (n >= 12 &&
+        (src[0] == L'\\') &&
+        (src[1] == L'S' || src[1] == L's') && (src[2] == L'y' || src[2] == L'Y') &&
+        (src[3] == L's' || src[3] == L'S') && (src[4] == L't' || src[4] == L'T') &&
+        (src[5] == L'e' || src[5] == L'E') && (src[6] == L'm' || src[6] == L'M') &&
+        (src[7] == L'R' || src[7] == L'r') && (src[8] == L'o' || src[8] == L'O') &&
+        (src[9] == L'o' || src[9] == L'O') && (src[10] == L't' || src[10] == L'T') &&
+        (src[11] == L'\\' || src[11] == L'/')) {
+        const WCHAR pfx[] = L"C:\\Windows\\";
+        size_t plen = 11u;
+        src += 12;
+        n -= 12;
+        if (plen + n >= 260u) return 0;
+        memcpy(norm, pfx, plen * sizeof(WCHAR));
+        memcpy(norm + plen, src, n * sizeof(WCHAR));
+        pos = plen + n;
+    } else {
+        if (n >= 260u) return 0;
+        memcpy(norm, src, n * sizeof(WCHAR));
+        pos = n;
+    }
+    norm[pos] = 0;
+    while (pos > 0 && norm[pos - 1] != L'\\' && norm[pos - 1] != L'/') pos--;
+    while (pos > 3 && (norm[pos - 1] == L'\\' || norm[pos - 1] == L'/')) pos--;
+    if (pos == 0 || pos + 1 > cap) return 0;
+    memcpy(out_dir, norm, pos * sizeof(WCHAR));
+    out_dir[pos] = 0;
+    return 1;
+}
+
+static dm_u32 qs_seed_tree_if_missing(const WCHAR *src_dir, const WCHAR *dst_dir, int depth) {
+    if (depth > 4 || !qs_dir_exists(src_dir)) return 0;
+    qs_ensure_dir_tree(dst_dir);
+    WCHAR pat[MAX_PATH];
+    size_t sl = qs_wlen(src_dir);
+    if (sl + 3 >= MAX_PATH) return 0;
+    memcpy(pat, src_dir, sl * sizeof(WCHAR));
+    pat[sl] = L'\\'; pat[sl + 1] = L'*'; pat[sl + 2] = 0;
+
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    dm_u32 copied = 0;
+    do {
+        if ((fd.cFileName[0] == L'.' && fd.cFileName[1] == 0) ||
+            (fd.cFileName[0] == L'.' && fd.cFileName[1] == L'.' && fd.cFileName[2] == 0)) {
+            continue;
+        }
+        size_t fl = qs_wlen(fd.cFileName);
+        size_t dl = qs_wlen(dst_dir);
+        if (sl + 1 + fl + 1 >= MAX_PATH || dl + 1 + fl + 1 >= MAX_PATH) continue;
+        WCHAR sp[MAX_PATH], dp[MAX_PATH];
+        memcpy(sp, src_dir, sl * sizeof(WCHAR)); sp[sl] = L'\\';
+        memcpy(sp + sl + 1, fd.cFileName, (fl + 1) * sizeof(WCHAR));
+        memcpy(dp, dst_dir, dl * sizeof(WCHAR)); dp[dl] = L'\\';
+        memcpy(dp + dl + 1, fd.cFileName, (fl + 1) * sizeof(WCHAR));
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            copied += qs_seed_tree_if_missing(sp, dp, depth + 1);
+        } else {
+            if (CopyFileW(sp, dp, TRUE)) copied++;
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return copied;
+}
+
+static void qs_seed_fp_persist_from_pkg(DADA_QTEE_SVC *svc) {
+    WCHAR src_dir[MAX_PATH];
+    src_dir[0] = 0;
+    /* 1. Prefer DadaFirmware extension INF (%13%\fp\persist\fingerprint) */
+    if (!DadaFwUmBuildPath(L"fp\\persist\\fingerprint", src_dir, MAX_PATH) || !qs_dir_exists(src_dir)) {
+        src_dir[0] = 0;
+        /* 2. Fallback to dada_fp DriverStore (%13%\persist\fingerprint) */
+        WCHAR pkg_dir[260];
+        if ((qs_query_service_dir(L"SYSTEM\\CurrentControlSet\\Services\\DadaFpOverlay", pkg_dir, 260u) ||
+             qs_query_service_dir(L"SYSTEM\\CurrentControlSet\\Services\\dada_fp", pkg_dir, 260u)) &&
+            qs_append_rel_w(src_dir, MAX_PATH, pkg_dir, "persist/fingerprint") &&
+            !qs_dir_exists(src_dir)) {
+            src_dir[0] = 0;
+        }
+    }
+    if (!src_dir[0]) return;
+
+    const WCHAR *dst_dir = L"C:\\ProgramData\\Dada\\Fp\\persist\\fingerprint";
+    if (!qs_dir_exists(dst_dir) && qs_dir_exists(L"C:\\Dada\\fp\\persist\\fingerprint")) {
+        dst_dir = L"C:\\Dada\\fp\\persist\\fingerprint";
+    }
+    dm_u32 copied = qs_seed_tree_if_missing(src_dir, dst_dir, 0);
+    if (copied > 0) {
+        char line[96];
+        size_t p = 0;
+        qs_append_str(line, sizeof(line), &p, "FP_PERSIST_SEED copied=");
+        qs_append_u32(line, sizeof(line), &p, copied);
+        qs_log(svc, line);
+    }
+}
+
 /*
- * Map an Android TZ path into the isolated Windows FP sandbox (C:\Dada\fp\...).
+ * Map an Android TZ path into the isolated Windows FP sandbox
+ * (prefer C:\ProgramData\Dada\Fp\..., fall back to legacy C:\Dada\fp\...).
  * Returns 0 if the path belongs to modem PFM MemFs or is unsafe.
  */
 static int qs_fp_map_path(const DADA_MEMFS *memfs, const char *raw_path, int allow_any_non_pfm,
@@ -417,37 +577,46 @@ static int qs_fp_map_path(const DADA_MEMFS *memfs, const char *raw_path, int all
         return 0;
     }
 
+    const int use_std_persist = qs_dir_exists(L"C:\\ProgramData\\Dada\\Fp\\persist\\fingerprint");
+    const int use_std_storage = use_std_persist || qs_dir_exists(L"C:\\ProgramData\\Dada\\Fp\\storage");
+    const WCHAR *persist_fp = use_std_persist ? L"C:\\ProgramData\\Dada\\Fp\\persist\\fingerprint"
+                                              : L"C:\\Dada\\fp\\persist\\fingerprint";
+    const WCHAR *persist_qti = use_std_persist ? L"C:\\ProgramData\\Dada\\Fp\\persist\\qti_fp"
+                                               : L"C:\\Dada\\fp\\persist\\qti_fp";
+    const WCHAR *storage_root = use_std_storage ? L"C:\\ProgramData\\Dada\\Fp\\storage"
+                                                : L"C:\\Dada\\fp\\storage";
+
     const char *p = raw_path;
     while (*p == '/' || *p == '\\') p++;
 
     if (qs_starts_with(p, "mnt/vendor/persist/fingerprint")) {
         const char *sub = p + 30;
         if (*sub == '\0' || *sub == '/') {
-            return qs_append_rel_w(out_w, out_cap, L"C:\\Dada\\fp\\persist\\fingerprint", sub);
+            return qs_append_rel_w(out_w, out_cap, persist_fp, sub);
         }
     }
     if (qs_starts_with(p, "persist/fingerprint")) {
         const char *sub = p + 19;
         if (*sub == '\0' || *sub == '/') {
-            return qs_append_rel_w(out_w, out_cap, L"C:\\Dada\\fp\\persist\\fingerprint", sub);
+            return qs_append_rel_w(out_w, out_cap, persist_fp, sub);
         }
     }
     if (qs_starts_with(p, "mnt/vendor/persist/qti_fp")) {
         const char *sub = p + 25;
         if (*sub == '\0' || *sub == '/') {
             if (fallback_w && fallback_cap > 0) {
-                qs_append_rel_w(fallback_w, fallback_cap, L"C:\\Dada\\fp\\persist\\fingerprint", sub);
+                qs_append_rel_w(fallback_w, fallback_cap, persist_fp, sub);
             }
-            return qs_append_rel_w(out_w, out_cap, L"C:\\Dada\\fp\\persist\\qti_fp", sub);
+            return qs_append_rel_w(out_w, out_cap, persist_qti, sub);
         }
     }
     if (qs_starts_with(p, "persist/qti_fp")) {
         const char *sub = p + 14;
         if (*sub == '\0' || *sub == '/') {
             if (fallback_w && fallback_cap > 0) {
-                qs_append_rel_w(fallback_w, fallback_cap, L"C:\\Dada\\fp\\persist\\fingerprint", sub);
+                qs_append_rel_w(fallback_w, fallback_cap, persist_fp, sub);
             }
-            return qs_append_rel_w(out_w, out_cap, L"C:\\Dada\\fp\\persist\\qti_fp", sub);
+            return qs_append_rel_w(out_w, out_cap, persist_qti, sub);
         }
     }
 
@@ -458,7 +627,7 @@ static int qs_fp_map_path(const DADA_MEMFS *memfs, const char *raw_path, int all
         qs_str_contains(p, "sfs") || qs_str_contains(p, "bge") ||
         qs_starts_with(p, "data/vendor") || qs_starts_with(p, "data/misc") ||
         qs_starts_with(p, "persist/data") || qs_starts_with(p, "mnt/vendor/persist/data")) {
-        return qs_append_rel_w(out_w, out_cap, L"C:\\Dada\\fp\\storage", p);
+        return qs_append_rel_w(out_w, out_cap, storage_root, p);
     }
     return 0;
 }
@@ -1448,6 +1617,7 @@ int DadaQteeSvcStart(DADA_QTEE_SVC *svc, const WCHAR *pfm_dir, HANDLE stop_event
 
     int disk_ok = qs_open_rpmb_disk(svc);
     int pfm_ok = qs_load_pfm_dir(svc, pfm_dir);
+    qs_seed_fp_persist_from_pkg(svc);
 
     DADA_MODEM_QTEE_INFO qi;
     memset(&qi, 0, sizeof(qi));

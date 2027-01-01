@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=HIDClass
 ClassGuid={745A17A0-74D3-11D0-B6FE-00A0C90F57DA}
 Provider=%Provider%
-DriverVer=12/18/2026,26.12.18.1
+DriverVer=12/31/2026,26.12.31.1
 CatalogFile=dada_touch.cat
 PnpLockdown=1
 
@@ -19,25 +19,25 @@ dada_touch.sys=1
 %DeviceName%=DadaTouch,ACPI\DAD3910
 [DadaTouch.NT]
 CopyFiles=DriverCopy
+Include=MsHidKmdf.inf
+Needs=MsHidKmdf.NT
+[DadaTouch.NT.HW]
+Include=MsHidKmdf.inf
+Needs=MsHidKmdf.NT.HW
 [DadaTouch.NT.Filters]
 AddFilter=dada_touch,,TouchFilter
 [TouchFilter]
 FilterPosition=Lower
 [DadaTouch.NT.Services]
 AddService=dada_touch,0,TouchService
-AddService=mshidkmdf,0x2,HidService
+Include=MsHidKmdf.inf
+Needs=MsHidKmdf.NT.Services
 [TouchService]
 DisplayName=%ServiceName%
 ServiceType=1
 StartType=3
 ErrorControl=1
 ServiceBinary=%13%\dada_touch.sys
-[HidService]
-DisplayName=%HidServiceName%
-ServiceType=1
-StartType=3
-ErrorControl=1
-ServiceBinary=%12%\mshidkmdf.sys
 [DadaTouch.NT.Wdf]
 KmdfService=dada_touch,WdfSection
 [WdfSection]
@@ -45,9 +45,8 @@ KmdfLibraryVersion=1.33
 [DriverCopy]
 dada_touch.sys
 [Strings]
-Provider="Dada WoA"
+Provider="Xiaomi 15 WoA Project"
 Manufacturer="Synaptics"
-DeviceName="Xiaomi 15 Synaptics S3910 Touchscreen"
-ServiceName="Dada Synaptics Touch Driver"
-HidServiceName="Pass-through HID to KMDF Filter Driver"
-DiskName="Dada ARM64 Touchscreen Package"
+DeviceName="Synaptics S3910 Touchscreen"
+ServiceName="Synaptics S3910 Touchscreen Driver"
+DiskName="Synaptics S3910 Touchscreen Package"

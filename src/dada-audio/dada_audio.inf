@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=MEDIA
 ClassGuid={4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider=%ProviderName%
-DriverVer=12/02/2026,26.12.02.1
+DriverVer=12/30/2026,26.12.30.1
 CatalogFile=dada_audio.cat
 PnpLockdown=1
 
@@ -21,6 +21,7 @@ dada_audio.sys=1
 
 [Xiaomi.NTARM64.10.0...22000]
 %DeviceDesc%=DadaAudio_Install,ROOT\DADAAUDIO
+%DeviceDesc%=DadaAudio_Install,ACPI\DADA0007
 
 [DadaAudio_Install.NT]
 Include=ks.inf,wdmaudio.inf
@@ -105,9 +106,9 @@ HKR,EP\0,%PKEY_AudioEngine_OEMFormat%,0x00000001,fe,ff,02,00,80,bb,00,00,00,ee,0
 [Strings]
 ProviderName="Xiaomi 15 WoA Project"
 ManufacturerName="Xiaomi"
-DiskName="Xiaomi 15 AudioReach Driver Disk"
-DeviceDesc="Xiaomi 15 AudioReach Stereo Speakers & Microphone"
-ServiceDesc="Xiaomi 15 AudioReach PortCls Driver"
+DiskName="AudioReach Audio Driver Package"
+DeviceDesc="AudioReach Audio (WCD9395 + CS35L42/43)"
+ServiceDesc="AudioReach Audio PortCls Driver"
 SpeakerName="Xiaomi 15 Stereo Speakers (CS35L43)"
 MicName="Xiaomi 15 Internal Microphone (WCD9395)"
 

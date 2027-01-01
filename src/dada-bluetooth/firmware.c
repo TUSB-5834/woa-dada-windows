@@ -1,6 +1,7 @@
 #include "bluetooth.h"
 #include "board.h"
 #include "nvm.h"
+#include "../platform/pkg_dir.h"
 typedef struct {
     PUCHAR Data;
     ULONG Size;
@@ -15,23 +16,44 @@ static ULONG Le32(const UCHAR *p) {
     return (ULONG)p[0] | ((ULONG)p[1] << 8) | ((ULONG)p[2] << 16) | ((ULONG)p[3] << 24);
 }
 static NTSTATUS Load(PCWSTR name, BLOB *b) {
-    WCHAR path[128];
+    WCHAR path[320];
     UNICODE_STRING u;
-    RtlInitEmptyUnicodeString(&u, path, sizeof(path));
-    NTSTATUS status = RtlAppendUnicodeToString(&u, QBT_FW_ROOT);
-    if (!NT_SUCCESS(status))
-        return status;
-    status = RtlAppendUnicodeToString(&u, name);
-    if (!NT_SUCCESS(status))
-        return status;
     OBJECT_ATTRIBUTES oa;
-    InitializeObjectAttributes(&oa, &u, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
     IO_STATUS_BLOCK io;
-    HANDLE f;
-    status = ZwCreateFile(&f, FILE_READ_DATA | SYNCHRONIZE, &oa, &io, NULL, 0, FILE_SHARE_READ, FILE_OPEN,
-                          FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
-    if (!NT_SUCCESS(status))
-        return status;
+    HANDLE f = NULL;
+    NTSTATUS status = STATUS_OBJECT_NAME_NOT_FOUND;
+    /* Prefer external extracted firmware (\SystemRoot\System32\drivers\dada-bt\),
+     * falling back to DriverStore (%13%\dada-bt\). */
+    RtlInitEmptyUnicodeString(&u, path, sizeof(path));
+    if (NT_SUCCESS(RtlAppendUnicodeToString(&u, QBT_FW_ROOT)) &&
+        NT_SUCCESS(RtlAppendUnicodeToString(&u, name))) {
+        InitializeObjectAttributes(&oa, &u, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+        status = ZwCreateFile(&f, FILE_READ_DATA | SYNCHRONIZE, &oa, &io, NULL, 0, FILE_SHARE_READ, FILE_OPEN,
+                              FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+    }
+    if (!NT_SUCCESS(status)) {
+        WCHAR rel[96];
+        RtlInitEmptyUnicodeString(&u, rel, sizeof(rel));
+        if (NT_SUCCESS(RtlAppendUnicodeToString(&u, L"dada-bt\\")) &&
+            NT_SUCCESS(RtlAppendUnicodeToString(&u, name))) {
+            /* 2. DadaFirmware extension INF DriverStore (%13%\dada-bt\) */
+            if (DadaFwDirBuildPath(rel, path, RTL_NUMBER_OF(path))) {
+                RtlInitUnicodeString(&u, path);
+                InitializeObjectAttributes(&oa, &u, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+                status = ZwCreateFile(&f, FILE_READ_DATA | SYNCHRONIZE, &oa, &io, NULL, 0, FILE_SHARE_READ, FILE_OPEN,
+                                      FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+            }
+            /* 3. Own DriverStore (%13%\dada-bt\) fallback */
+            if (!NT_SUCCESS(status) && DadaPkgDirBuildPath(rel, path, RTL_NUMBER_OF(path))) {
+                RtlInitUnicodeString(&u, path);
+                InitializeObjectAttributes(&oa, &u, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+                status = ZwCreateFile(&f, FILE_READ_DATA | SYNCHRONIZE, &oa, &io, NULL, 0, FILE_SHARE_READ, FILE_OPEN,
+                                      FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+            }
+        }
+        if (!NT_SUCCESS(status))
+            return status;
+    }
     FILE_STANDARD_INFORMATION info;
     status = ZwQueryInformationFile(f, &io, &info, sizeof(info), FileStandardInformation);
     if (NT_SUCCESS(status)) {

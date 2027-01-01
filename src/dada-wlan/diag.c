@@ -10,6 +10,75 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DADA_WLAN_DIAG_CONTEXT, DadaWlanDiagContext);
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL DadaWlanSnapshot;
 EVT_WDF_OBJECT_CONTEXT_CLEANUP DadaWlanDiagCleanup;
 
+#include "../platform/pkg_dir.h"
+
+static int DadaHexNibble(UCHAR ch)
+{
+    if (ch >= '0' && ch <= '9') return (int)(ch - '0');
+    if (ch >= 'a' && ch <= 'f') return (int)(ch - 'a' + 10);
+    if (ch >= 'A' && ch <= 'F') return (int)(ch - 'A' + 10);
+    return -1;
+}
+
+static BOOLEAN DadaParseWlanMacFile(const UCHAR *buf, ULONG len, UCHAR outMac[6])
+{
+    if (!buf || !len) return FALSE;
+    /* Support raw 6-byte binary MAC */
+    if (len == 6u && DwrMacValid(buf, 6u)) {
+        RtlCopyMemory(outMac, buf, 6u);
+        return TRUE;
+    }
+    /* Support Android /mnt/vendor/persist/wlan/wlan_mac.bin ("wlan0=7438229779e4" or "74:38:22:97:79:e4") */
+    ULONG pos = 0u;
+    for (ULONG i = 0; i < len; i++) {
+        if (buf[i] == '=') {
+            pos = i + 1u;
+            break;
+        }
+    }
+    UCHAR mac[6];
+    ULONG count = 0u;
+    int hi = -1;
+    for (ULONG i = pos; i < len && count < 6u; i++) {
+        UCHAR ch = buf[i];
+        if (ch == '\r' || ch == '\n') break;
+        if (ch == ':' || ch == '-' || ch == ' ' || ch == '\t') continue;
+        int nib = DadaHexNibble(ch);
+        if (nib < 0) return FALSE;
+        if (hi < 0) {
+            hi = nib;
+        } else {
+            mac[count++] = (UCHAR)((hi << 4) | nib);
+            hi = -1;
+        }
+    }
+    if (count == 6u && DwrMacValid(mac, 6u)) {
+        RtlCopyMemory(outMac, mac, 6u);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOLEAN DadaReadWlanMacFromPath(PCWSTR filePath, UCHAR outMac[6])
+{
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK io;
+    HANDLE f = NULL;
+    RtlInitUnicodeString(&name, filePath);
+    InitializeObjectAttributes(&oa, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    NTSTATUS st = ZwCreateFile(&f, FILE_READ_DATA | SYNCHRONIZE, &oa, &io, NULL, 0,
+                               FILE_SHARE_READ, FILE_OPEN,
+                               FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+    if (!NT_SUCCESS(st)) return FALSE;
+    UCHAR buf[128];
+    RtlZeroMemory(buf, sizeof(buf));
+    st = ZwReadFile(f, NULL, NULL, NULL, &io, buf, sizeof(buf) - 1u, NULL, NULL);
+    ZwClose(f);
+    if (!NT_SUCCESS(st) || io.Information == 0) return FALSE;
+    return DadaParseWlanMacFile(buf, (ULONG)io.Information, outMac);
+}
+
 static VOID DadaWlanReadFactoryMac(WDFDRIVER driver, PWCN_DEVICE d)
 {
     DECLARE_CONST_UNICODE_STRING(value, L"FactoryMacAddress");
@@ -19,7 +88,7 @@ static VOID DadaWlanReadFactoryMac(WDFDRIVER driver, PWCN_DEVICE d)
     DECLARE_CONST_UNICODE_STRING(mhiLpmValue, L"EnableMhiLpm");
     DECLARE_CONST_UNICODE_STRING(mhiM3Value, L"EnableMhiM3");
     DECLARE_CONST_UNICODE_STRING(cestaValue, L"EnablePcieCesta");
-    WDFKEY key;
+    WDFKEY key = NULL;
     ULONG bytes = 0, type = 0, dword = 0;
     d->DadaFactoryMacValid = FALSE;
     d->StaPsDisabled = FALSE;
@@ -29,8 +98,28 @@ static VOID DadaWlanReadFactoryMac(WDFDRIVER driver, PWCN_DEVICE d)
     d->EnableMhiM3 = 0u;
     d->EnablePcieCesta = 0u;
     RtlZeroMemory(d->DadaFactoryMac, sizeof(d->DadaFactoryMac));
-    NTSTATUS status = WdfDriverOpenParametersRegistryKey(driver, KEY_READ,
+
+    /* 1. Prefer external extracted wlan_mac.bin (\SystemRoot\System32\drivers\dada-wlan\wlan_mac.bin),
+     *    then DadaFirmware extension INF (%13%\dada-wlan\wlan_mac.bin). */
+    BOOLEAN fromExternalFile = DadaReadWlanMacFromPath(L"\\SystemRoot\\System32\\drivers\\dada-wlan\\wlan_mac.bin",
+                                                       d->DadaFactoryMac);
+    if (!fromExternalFile) {
+        WCHAR fwMacPath[DADA_PKG_DIR_MAX_CHARS];
+        if (DadaFwDirBuildPath(L"dada-wlan\\wlan_mac.bin", fwMacPath, RTL_NUMBER_OF(fwMacPath)) &&
+            DadaReadWlanMacFromPath(fwMacPath, d->DadaFactoryMac)) {
+            fromExternalFile = TRUE;
+        }
+    }
+    if (fromExternalFile) {
+        d->DadaFactoryMacValid = TRUE;
+    }
+
+    NTSTATUS status = WdfDriverOpenParametersRegistryKey(driver, KEY_READ | KEY_SET_VALUE,
                                                         WDF_NO_OBJECT_ATTRIBUTES, &key);
+    if (!NT_SUCCESS(status)) {
+        status = WdfDriverOpenParametersRegistryKey(driver, KEY_READ,
+                                                    WDF_NO_OBJECT_ATTRIBUTES, &key);
+    }
     if (NT_SUCCESS(status)) {
         if (NT_SUCCESS(WdfRegistryQueryULong(key, &psValue, &dword)))
             d->StaPsDisabled = (dword == 0);
@@ -44,13 +133,27 @@ static VOID DadaWlanReadFactoryMac(WDFDRIVER driver, PWCN_DEVICE d)
             d->EnableMhiM3 = (dword <= 2u) ? dword : 2u;
         if (NT_SUCCESS(WdfRegistryQueryULong(key, &cestaValue, &dword)))
             d->EnablePcieCesta = (dword <= 2u) ? dword : 2u;
-        status = WdfRegistryQueryValue(key, &value, sizeof(d->DadaFactoryMac),
-                                      d->DadaFactoryMac, &bytes, &type);
+        if (fromExternalFile) {
+            /* Persist external wlan_mac.bin into Parameters\FactoryMacAddress for diagnostics/tools. */
+            (VOID)WdfRegistryAssignValue(key, &value, REG_BINARY, sizeof(d->DadaFactoryMac), d->DadaFactoryMac);
+        } else {
+            status = WdfRegistryQueryValue(key, &value, sizeof(d->DadaFactoryMac),
+                                          d->DadaFactoryMac, &bytes, &type);
+            if (NT_SUCCESS(status)) {
+                if (type == REG_BINARY && DwrMacValid(d->DadaFactoryMac, bytes))
+                    d->DadaFactoryMacValid = TRUE;
+                else status = STATUS_INVALID_PARAMETER;
+            }
+        }
         WdfRegistryClose(key);
-        if (NT_SUCCESS(status)) {
-            if (type == REG_BINARY && DwrMacValid(d->DadaFactoryMac, bytes))
-                d->DadaFactoryMacValid = TRUE;
-            else status = STATUS_INVALID_PARAMETER;
+    }
+    /* 3. Fallback to wlan_mac.bin packaged inside DriverStore (%13%\dada-wlan\wlan_mac.bin). */
+    if (!d->DadaFactoryMacValid) {
+        WCHAR pkgMacPath[DADA_PKG_DIR_MAX_CHARS];
+        if (DadaPkgDirBuildPath(L"dada-wlan\\wlan_mac.bin", pkgMacPath, RTL_NUMBER_OF(pkgMacPath)) &&
+            DadaReadWlanMacFromPath(pkgMacPath, d->DadaFactoryMac)) {
+            d->DadaFactoryMacValid = TRUE;
+            status = STATUS_SUCCESS;
         }
     }
     if (!d->DadaFactoryMacValid) RtlZeroMemory(d->DadaFactoryMac, sizeof(d->DadaFactoryMac));
@@ -101,6 +204,136 @@ VOID DadaWlanStage(PWCN_DEVICE d, ULONG stage, NTSTATUS status)
     InterlockedExchange((volatile LONG *)&d->DadaStatus, status);
     InterlockedExchange((volatile LONG *)&d->DadaStage, stage);
     DadaTrace(300 + stage, status);
+}
+
+static volatile LONG gDadaFailCount = 0;
+
+static VOID DadaWlanRegSetU32(WDFKEY key, PCWSTR name, ULONG value)
+{
+    UNICODE_STRING u;
+    RtlInitUnicodeString(&u, name);
+    (VOID)WdfRegistryAssignULong(key, &u, value);
+}
+
+VOID DadaWlanRecordFailure(PWCN_DEVICE d, ULONG stage, NTSTATUS status, ULONGLONG startMs)
+{
+    if (!d || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    WDFKEY key;
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_SET_VALUE,
+                                                       WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    ULONGLONG now = (ULONGLONG)WcnNowMs();
+    BOOLEAN cestaSleep = (InterlockedCompareExchange(&d->CestaInDrv, 0, 0) != 0);
+    ULONG wmiFlags = (d->Ce.Initialized ? 1u : 0u) |
+                     (d->Ce.WmiInitSent ? 2u : 0u) |
+                     (d->Dp.ReadyForWmi ? 4u : 0u) |
+                     (d->Ce.WmiReady ? 8u : 0u) |
+                     (d->Ce.WmiServiceReadyExt2 ? 16u : 0u) |
+                     (d->Qrtr.WlfwFound ? 32u : 0u);
+    ULONG pciId = 0xEEEEEEEEu, pcieCmd = 0xEEEEEEEEu;
+    ULONG mhiHwStatus = 0xEEEEEEEEu, mhiHwEe = 0xEEEEEEEEu, bhiStatus = 0xEEEEEEEEu;
+    ULONG mhiCtrl = 0xEEEEEEEEu, bhiTxDb = 0xEEEEEEEEu, bhiImgSize = 0xEEEEEEEEu;
+    ULONG msiStatus = 0xEEEEEEEEu, msiEnable = 0xEEEEEEEEu;
+    if (!cestaSleep) {
+        if (d->Config && d->ConfigLength >= 0x08u) {
+            pciId = READ_REGISTER_ULONG((volatile ULONG *)d->Config);
+            pcieCmd = READ_REGISTER_ULONG((volatile ULONG *)(d->Config + 0x04u));
+        }
+        if (d->Bar && d->BarLength >= (MHI_STATUS + 4u)) {
+            mhiCtrl = READ_REGISTER_ULONG((volatile ULONG *)(d->Bar + MHI_CTRL));
+            mhiHwStatus = READ_REGISTER_ULONG((volatile ULONG *)(d->Bar + MHI_STATUS));
+            if (d->Mhi.Bhi && d->Mhi.Bhi + BHI_EXECENV + 4u <= d->BarLength)
+                mhiHwEe = READ_REGISTER_ULONG((volatile ULONG *)(d->Bar + d->Mhi.Bhi + BHI_EXECENV));
+            if (d->Mhi.Bhi && d->Mhi.Bhi + BHI_STATUS + 4u <= d->BarLength)
+                bhiStatus = READ_REGISTER_ULONG((volatile ULONG *)(d->Bar + d->Mhi.Bhi + BHI_STATUS));
+            if (d->Mhi.Bhi && d->Mhi.Bhi + BHI_IMGTXDB + 4u <= d->BarLength)
+                bhiTxDb = READ_REGISTER_ULONG((volatile ULONG *)(d->Bar + d->Mhi.Bhi + BHI_IMGTXDB));
+            if (d->Mhi.Bhi && d->Mhi.Bhi + BHI_IMGSIZE + 4u <= d->BarLength)
+                bhiImgSize = READ_REGISTER_ULONG((volatile ULONG *)(d->Bar + d->Mhi.Bhi + BHI_IMGSIZE));
+        }
+        if (d->Dbi && d->DbiLength >= (DBI_MSI_INTR0_STATUS + 4u)) {
+            msiEnable = READ_REGISTER_ULONG((volatile ULONG *)(d->Dbi + DBI_MSI_INTR0_ENABLE));
+            msiStatus = READ_REGISTER_ULONG((volatile ULONG *)(d->Dbi + DBI_MSI_INTR0_STATUS));
+        }
+    }
+    DadaWlanRegSetU32(key, L"LastFailCount", (ULONG)InterlockedIncrement(&gDadaFailCount));
+    DadaWlanRegSetU32(key, L"LastFailStage", stage);
+    DadaWlanRegSetU32(key, L"LastFailStatus", (ULONG)status);
+    DadaWlanRegSetU32(key, L"LastFailWorkerStage", d->DadaStage);
+    DadaWlanRegSetU32(key, L"LastFailWorkerStatus", d->DadaStatus);
+    DadaWlanRegSetU32(key, L"LastFailAttempt", (ULONG)d->DadaInitAttempt);
+    DadaWlanRegSetU32(key, L"LastFailElapsedMs", (now >= startMs) ? (ULONG)(now - startMs) : 0u);
+    DadaWlanRegSetU32(key, L"LastFailMhiBhi", d->Mhi.Bhi);
+    DadaWlanRegSetU32(key, L"LastFailMhiReady", d->Mhi.Ready ? 1u : 0u);
+    DadaWlanRegSetU32(key, L"LastFailMhiMission", d->Mhi.MissionMode ? 1u : 0u);
+    DadaWlanRegSetU32(key, L"LastFailMhiEe", d->Mhi.Ee);
+    DadaWlanRegSetU32(key, L"LastFailMhiState", d->Mhi.DeviceState);
+    DadaWlanRegSetU32(key, L"LastFailMhiSysErr", d->Mhi.SysErr ? 1u : 0u);
+    DadaWlanRegSetU32(key, L"LastFailQmiStep", d->Qmi.Step);
+    DadaWlanRegSetU32(key, L"LastFailQmiMsg", d->DadaQmiMsg);
+    DadaWlanRegSetU32(key, L"LastFailQmiFailed", d->Qmi.Failed ? 1u : 0u);
+    DadaWlanRegSetU32(key, L"LastFailDmaGuard", d->DadaDmaGuardReason);
+    DadaWlanRegSetU32(key, L"LastFailIrqs", d->DadaInterrupts);
+    DadaWlanRegSetU32(key, L"LastFailWmiFlags", wmiFlags);
+    DadaWlanRegSetU32(key, L"LastFailPciId", pciId);
+    DadaWlanRegSetU32(key, L"LastFailPcieCmd", pcieCmd);
+    DadaWlanRegSetU32(key, L"LastFailMhiCtrl", mhiCtrl);
+    DadaWlanRegSetU32(key, L"LastFailMhiHwStatus", mhiHwStatus);
+    DadaWlanRegSetU32(key, L"LastFailMhiHwEe", mhiHwEe);
+    DadaWlanRegSetU32(key, L"LastFailBhiStatus", bhiStatus);
+    DadaWlanRegSetU32(key, L"LastFailBhiImgTxDb", bhiTxDb);
+    DadaWlanRegSetU32(key, L"LastFailBhiImgSize", bhiImgSize);
+    DadaWlanRegSetU32(key, L"LastFailSwResetCount", d->DadaSwResetCount);
+    DadaWlanRegSetU32(key, L"LastFailLtssmBefore", d->DadaLastLtssmBefore);
+    DadaWlanRegSetU32(key, L"LastFailHotRstBefore", d->DadaLastHotRstBefore);
+    DadaWlanRegSetU32(key, L"LastFailGlobalRstBefore", d->DadaLastGlobalRstBefore);
+    DadaWlanRegSetU32(key, L"LastFailGlobalRstAfter", d->DadaLastGlobalRstAfter);
+    DadaWlanRegSetU32(key, L"LastFailMhiCtrlPreRst", d->DadaLastMhiCtrlPreReset);
+    DadaWlanRegSetU32(key, L"LastFailMhiStatPreRst", d->DadaLastMhiStatusPreReset);
+    DadaWlanRegSetU32(key, L"LastFailMhiCtrlPostRst", d->DadaLastMhiCtrlPostReset);
+    DadaWlanRegSetU32(key, L"LastFailMhiStatPostRst", d->DadaLastMhiStatusPostReset);
+    DadaWlanRegSetU32(key, L"LastFailBhiSizeWritten", d->DadaLastBhiSizeWritten);
+    DadaWlanRegSetU32(key, L"LastFailBhiSeqWritten", d->DadaLastBhiSeqWritten);
+    DadaWlanRegSetU32(key, L"LastFailMhiRstClrMs", d->DadaMhiResetClearMs);
+    DadaWlanRegSetU32(key, L"LastFailMsiEnable", msiEnable);
+    DadaWlanRegSetU32(key, L"LastFailMsiStatus", msiStatus);
+    WdfRegistryClose(key);
+}
+
+VOID DadaWlanRecordOk(PWCN_DEVICE d, ULONGLONG startMs)
+{
+    if (!d || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    WDFKEY key;
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_SET_VALUE,
+                                                       WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    ULONGLONG now = (ULONGLONG)WcnNowMs();
+    BOOLEAN cestaSleep = (InterlockedCompareExchange(&d->CestaInDrv, 0, 0) != 0);
+    ULONG pcieCmd = 0xEEEEEEEEu, mhiHwStatus = 0xEEEEEEEEu, mhiHwEe = 0xEEEEEEEEu, bhiStatus = 0xEEEEEEEEu;
+    if (!cestaSleep) {
+        if (d->Config && d->ConfigLength >= 0x08u)
+            pcieCmd = READ_REGISTER_ULONG((volatile ULONG *)(d->Config + 0x04u));
+        if (d->Bar && d->BarLength >= (MHI_STATUS + 4u)) {
+            mhiHwStatus = READ_REGISTER_ULONG((volatile ULONG *)(d->Bar + MHI_STATUS));
+            if (d->Mhi.Bhi && d->Mhi.Bhi + BHI_EXECENV + 4u <= d->BarLength)
+                mhiHwEe = READ_REGISTER_ULONG((volatile ULONG *)(d->Bar + d->Mhi.Bhi + BHI_EXECENV));
+            if (d->Mhi.Bhi && d->Mhi.Bhi + BHI_STATUS + 4u <= d->BarLength)
+                bhiStatus = READ_REGISTER_ULONG((volatile ULONG *)(d->Bar + d->Mhi.Bhi + BHI_STATUS));
+        }
+    }
+    DadaWlanRegSetU32(key, L"LastOkAttempt", (ULONG)d->DadaInitAttempt);
+    DadaWlanRegSetU32(key, L"LastOkElapsedMs", (now >= startMs) ? (ULONG)(now - startMs) : 0u);
+    DadaWlanRegSetU32(key, L"LastOkPcieCmd", pcieCmd);
+    DadaWlanRegSetU32(key, L"LastOkMhiHwStatus", mhiHwStatus);
+    DadaWlanRegSetU32(key, L"LastOkMhiHwEe", mhiHwEe);
+    DadaWlanRegSetU32(key, L"LastOkBhiStatus", bhiStatus);
+    DadaWlanRegSetU32(key, L"LastOkSwResetCount", d->DadaSwResetCount);
+    DadaWlanRegSetU32(key, L"LastOkMhiCtrlPreRst", d->DadaLastMhiCtrlPreReset);
+    DadaWlanRegSetU32(key, L"LastOkMhiStatPreRst", d->DadaLastMhiStatusPreReset);
+    DadaWlanRegSetU32(key, L"LastOkMhiCtrlPostRst", d->DadaLastMhiCtrlPostReset);
+    DadaWlanRegSetU32(key, L"LastOkMhiStatPostRst", d->DadaLastMhiStatusPostReset);
+    DadaWlanRegSetU32(key, L"LastOkMhiRstClrMs", d->DadaMhiResetClearMs);
+    WdfRegistryClose(key);
 }
 
 VOID DadaWlanDeviceCleanup(WDFOBJECT object)

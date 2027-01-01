@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=12/02/2026,26.12.02.3
+DriverVer=12/30/2026,26.12.30.1
 CatalogFile=dada_bluetooth.cat
 PnpLockdown=1
 
@@ -38,6 +38,10 @@ ServiceType=1
 StartType=3
 ErrorControl=1
 ServiceBinary=%13%\dada_bluetooth.sys
+AddReg=Qbt.Params
+
+[Qbt.Params]
+HKR,Parameters,EnableBluetooth,0x00010003,1
 
 [Qbt.NT.Wdf]
 KmdfService=dada_bluetooth,Qbt.Wdf
@@ -46,7 +50,7 @@ KmdfService=dada_bluetooth,Qbt.Wdf
 KmdfLibraryVersion=1.33
 
 [Strings]
-Provider="Dada WoA"
+Provider="Xiaomi 15 WoA Project"
 Manufacturer="Qualcomm"
-Device="Xiaomi 15 WCN7861 Bluetooth UART Controller"
-Disk="Dada WoA Bluetooth Driver"
+Device="Qualcomm FastConnect 7900 Dual Bluetooth Adapter"
+Disk="Qualcomm FastConnect 7900 Bluetooth Driver"

@@ -7,7 +7,7 @@ Signature="$WINDOWS NT$"
 Class=Net
 ClassGuid={4d36e972-e325-11ce-bfc1-08002be10318}
 Provider=%ProviderString%
-DriverVer=11/29/2026,26.11.29.6
+DriverVer=12/30/2026,26.12.30.1
 CatalogFile=dada_wwan.cat
 PnpLockdown=1
 
@@ -25,6 +25,7 @@ dada_wwan.sys = 1
 
 [DadaWwan.NTarm64.10.0...22000]
 %DeviceDesc% = dada_wwan_Device, ROOT\DADAWWAN
+%DeviceDesc% = dada_wwan_Device, ACPI\DADA0005
 
 [dada_wwan_Device.NT]
 CopyFiles = dada_wwan_CopyFiles
@@ -69,8 +70,8 @@ HKR, NetworkInterface, *HardwareLoopback, 0x00010001, 0
 HKR, , NumberOfNetworkInterfaces, 0x00010001, 4
 
 [Strings]
-ProviderString     = "DadaWOA"
+ProviderString     = "Xiaomi 15 WoA Project"
 ManufacturerString = "Xiaomi 15 WOA"
-DiskDesc           = "Xiaomi 15 5G Cellular MBBCx Adapter Driver"
-DeviceDesc         = "Xiaomi 15 5G Cellular Adapter"
-ServiceDesc        = "Xiaomi 15 5G Cellular MBBCx Adapter Driver"
+DiskDesc           = "Snapdragon X80 5G Mobile Broadband Package"
+DeviceDesc         = "Snapdragon X80 5G Mobile Broadband Adapter"
+ServiceDesc        = "Snapdragon X80 5G Mobile Broadband Driver"

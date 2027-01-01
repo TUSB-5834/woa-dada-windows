@@ -506,6 +506,26 @@ static void refresh_modem_identity(DADA_MBIM_BRIDGE *b) {
             }
         }
     }
+
+    /* Seed Home Provider from IMSI prefix immediately on SIM ready so Windows WwanSvc's
+       initial MBIM_CID_HOME_PROVIDER query succeeds instead of caching NOT_INIT (14). */
+    if (!b->State.ProviderId[0] && b->State.SubscriberId[0]) {
+        int digits_ok = 1;
+        for (int i = 0; i < 5; i++) {
+            char c = b->State.SubscriberId[i];
+            if (c < '0' || c > '9') { digits_ok = 0; break; }
+        }
+        if (digits_ok) {
+            memcpy(b->State.ProviderId, b->State.SubscriberId, 5u);
+            b->State.ProviderId[5] = '\0';
+            mb_strcpy(b->State.ProviderName, sizeof(b->State.ProviderName),
+                      DadaMbimProviderNameForPlmn(b->State.ProviderId));
+            if (!b->State.Apn[0]) {
+                mb_strcpy(b->State.Apn, sizeof(b->State.Apn),
+                          DadaMbimDefaultApnForPlmn(b->State.ProviderId));
+            }
+        }
+    }
 }
 
 static void refresh_dynamic_state(DADA_MBIM_BRIDGE *b, int push_ind) {

@@ -28,6 +28,7 @@ typedef uint64_t dp_u64;
 #define DADA_POWER_MCA_IOCTL            0x80022010u
 #define DADA_POWER_DP_IOCTL             0x80022014u
 #define DADA_POWER_DP_VIDEO_IOCTL       0x80022018u
+#define DADA_POWER_USB_DIAG_IOCTL       0x8002201Cu
 
 enum {
     DADA_DP_VID_OP_PROBE_EDID   = 0,
@@ -421,5 +422,65 @@ typedef struct {
     dp_u32 XhciPortSc1;             /* 0x0420 (USB2) */
     dp_u32 XhciPortSc2;             /* 0x0430 (USB3) */
 } DADA_POWER_PROBE_REP;
+
+typedef struct {
+    dp_u32 Size;
+    dp_u32 Version;
+    dp_u32 Usb30PwrOn;
+    dp_u32 Usb3PhyPwrOn;
+    /* GCC USB3/PHY clocks & resets */
+    dp_u32 GccUsb30Gdscr;           /* 0x39004 */
+    dp_u32 GccMasterCbcr;           /* 0x39018 */
+    dp_u32 GccSleepCbcr;            /* 0x39028 */
+    dp_u32 GccMockUtmiCbcr;         /* 0x3902C */
+    dp_u32 GccPhyAuxCbcr;           /* 0x39064 */
+    dp_u32 GccPhyComAuxCbcr;        /* 0x39068 */
+    dp_u32 GccPhyPipeCbcr;          /* 0x3906C */
+    dp_u32 GccPhyPipeSrc;           /* 0x39070 */
+    dp_u32 GccCfgNocCbcr;           /* 0x3908C */
+    dp_u32 GccAggreCbcr;            /* 0x39090 */
+    dp_u32 GccUsb3PhyGdscr;         /* 0x50018 */
+    dp_u32 GccQusb2Bcr;             /* 0x12000 */
+    dp_u32 GccUsb30Bcr;             /* 0x39000 */
+    dp_u32 GccUsb3DpPhyBcr;         /* 0x50008 */
+    dp_u32 GccUsb3PhyBcr;           /* 0x50014 */
+    /* QSCRATCH @ 0x0A6F8800 */
+    dp_u32 QscratchGeneralCfg;      /* 0x0008 */
+    dp_u32 QscratchHsPhyCtrl;       /* 0x0010 */
+    dp_u32 QscratchSsPhyCtrl;       /* 0x0030 */
+    /* DWC3 @ 0x0A600000 */
+    dp_u32 Dwc3CapLen;              /* 0x0000 */
+    dp_u32 Dwc3HcsParams1;          /* 0x0004 */
+    dp_u32 Dwc3Off20;               /* 0x0020 */
+    dp_u32 Dwc3Off24;               /* 0x0024 */
+    dp_u32 Dwc3Off30;               /* 0x0030 */
+    dp_u32 Dwc3Off34;               /* 0x0034 */
+    dp_u32 Dwc3Port420;             /* 0x0420 */
+    dp_u32 Dwc3Port430;             /* 0x0430 */
+    dp_u32 Dwc3Port440;             /* 0x0440 */
+    dp_u32 Dwc3Gctl;                /* 0xC110 */
+    dp_u32 Dwc3Gusb2PhyCfg;         /* 0xC200 */
+    dp_u32 Dwc3Gusb3PipeCtl;        /* 0xC2C0 */
+    /* M31 eUSB2 PHY @ 0x088E3000 & EUD */
+    dp_u32 M31Valid;
+    dp_u32 M31UtmiCtrl0;            /* 0x03C */
+    dp_u32 M31UtmiCtrl5;            /* 0x050 */
+    dp_u32 M31HsPhyCtrlCommon0;     /* 0x054 */
+    dp_u32 M31HsPhyCtrl2;           /* 0x064 */
+    dp_u32 M31Cfg0;                 /* 0x094 */
+    dp_u32 M31FselSel;              /* 0x0B8 */
+    dp_u32 M31Cfg1;                 /* 0x154 */
+    dp_u32 EudEnable;               /* 0x088E2000 */
+    /* QMP v8 USB3 PCS @ 0x088E8000 */
+    dp_u32 QmpComMode;              /* 0x0000 */
+    dp_u32 QmpComPd;                /* 0x0008 */
+    dp_u32 QmpComTypec;             /* 0x0010 */
+    dp_u32 QmpComRstOvrd;           /* 0x001C */
+    dp_u32 QmpPcsSwReset;           /* 0x1E00 */
+    dp_u32 QmpPcsStatus1;           /* 0x1E14 */
+    dp_u32 QmpPcsPdCtrl;            /* 0x1E40 */
+    dp_u32 QmpPcsStartCtrl;         /* 0x1E44 */
+    dp_u32 QmpPcsAon;               /* 0x2000 */
+} DADA_POWER_USB_DIAG_REP;
 
 #endif

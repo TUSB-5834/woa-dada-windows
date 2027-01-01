@@ -4,6 +4,7 @@
  */
 #include "npu.h"
 #include <bcrypt.h>
+#include "../platform/pkg_dir.h"
 
 #define CDSP_POOL_TAG 'fCsD'
 #define CDSP_HASH_BYTES 32
@@ -165,7 +166,67 @@ VOID DadaPrepareCdspImages(WDFDEVICE device, DADA_CDSP_STAGE_RESULT *result)
     NTSTATUS status = STATUS_INVALID_DEVICE_STATE;
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) goto done;
     PDRIVER_OBJECT driver = WdfDriverWdmGetDriverObject(WdfDeviceGetDriver(device));
-    status = IoGetDriverDirectory(driver, DriverDirectoryImage, 0, &directory);
+    /* Prefer external extracted firmware directory (\SystemRoot\System32\drivers\dada-cdsp),
+     * falling back to DriverStore (%13%). */
+    status = STATUS_OBJECT_NAME_NOT_FOUND;
+    {
+        UNICODE_STRING extDirName;
+        OBJECT_ATTRIBUTES extOa;
+        IO_STATUS_BLOCK extIo;
+        RtlInitUnicodeString(&extDirName, L"\\SystemRoot\\System32\\drivers\\dada-cdsp");
+        InitializeObjectAttributes(&extOa, &extDirName, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+        HANDLE extDir = NULL;
+        if (NT_SUCCESS(ZwCreateFile(&extDir, FILE_LIST_DIRECTORY | SYNCHRONIZE, &extOa, &extIo, NULL, 0,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN,
+                                    FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0))) {
+            UNICODE_STRING probeName;
+            OBJECT_ATTRIBUTES probeOa;
+            HANDLE probeFile = NULL;
+            RtlInitUnicodeString(&probeName, L"CDSP\\cdsp.mdt");
+            InitializeObjectAttributes(&probeOa, &probeName, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, extDir, NULL);
+            if (NT_SUCCESS(ZwCreateFile(&probeFile, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &probeOa, &extIo, NULL, 0,
+                                        FILE_SHARE_READ, FILE_OPEN,
+                                        FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0))) {
+                ZwClose(probeFile);
+                directory = extDir;
+                status = STATUS_SUCCESS;
+            } else {
+                ZwClose(extDir);
+            }
+        }
+    }
+    if (!NT_SUCCESS(status)) {
+        WCHAR fwDirBuf[DADA_PKG_DIR_MAX_CHARS];
+        if (DadaFwDirBuildPath(L"", fwDirBuf, RTL_NUMBER_OF(fwDirBuf))) {
+            UNICODE_STRING fwDirName;
+            OBJECT_ATTRIBUTES fwOa;
+            IO_STATUS_BLOCK fwIo;
+            RtlInitUnicodeString(&fwDirName, fwDirBuf);
+            InitializeObjectAttributes(&fwOa, &fwDirName, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+            HANDLE fwDir = NULL;
+            if (NT_SUCCESS(ZwCreateFile(&fwDir, FILE_LIST_DIRECTORY | SYNCHRONIZE, &fwOa, &fwIo, NULL, 0,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN,
+                                        FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0))) {
+                UNICODE_STRING probeName;
+                OBJECT_ATTRIBUTES probeOa;
+                HANDLE probeFile = NULL;
+                RtlInitUnicodeString(&probeName, L"CDSP\\cdsp.mdt");
+                InitializeObjectAttributes(&probeOa, &probeName, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, fwDir, NULL);
+                if (NT_SUCCESS(ZwCreateFile(&probeFile, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &probeOa, &fwIo, NULL, 0,
+                                            FILE_SHARE_READ, FILE_OPEN,
+                                            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0))) {
+                    ZwClose(probeFile);
+                    directory = fwDir;
+                    status = STATUS_SUCCESS;
+                } else {
+                    ZwClose(fwDir);
+                }
+            }
+        }
+    }
+    if (!NT_SUCCESS(status)) {
+        status = IoGetDriverDirectory(driver, DriverDirectoryImage, 0, &directory);
+    }
     if (!NT_SUCCESS(status)) goto done;
     result->Stage = DADA_CDSP_STAGE_HASH_PROVIDER;
     status = BCryptOpenAlgorithmProvider(&sha, BCRYPT_SHA256_ALGORITHM, NULL, 0);

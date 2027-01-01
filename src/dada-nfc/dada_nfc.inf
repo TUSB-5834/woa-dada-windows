@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=Proximity
 ClassGuid={5630831C-06C9-4856-B327-F5D32586E060}
 Provider=%Provider%
-DriverVer=12/02/2026,26.12.02.4
+DriverVer=12/30/2026,26.12.30.2
 CatalogFile=dada_nfc.cat
 PnpLockdown=1
 
@@ -21,6 +21,7 @@ dada_nfc.dll=1
 
 [Dada.NTarm64.10.0...26100]
 %Device%=Nfc,ROOT\DADANFC
+%Device%=Nfc,ACPI\DADA000F
 
 [Nfc.NT]
 Include=WUDFRD.inf
@@ -49,7 +50,7 @@ UmdfExtensions=NfcCx0102
 dada_nfc.dll
 
 [Strings]
-Provider="Dada WoA"
+Provider="Xiaomi 15 WoA Project"
 Manufacturer="Xiaomi"
-Device="Xiaomi 15 ST54L NFC Proximity & SmartCard Controller"
-Disk="Dada ST54L UMDF NfcCx Driver"
+Device="STMicroelectronics ST54L NFC Controller"
+Disk="STMicroelectronics ST54L NFC Driver"

@@ -698,3 +698,20 @@ WcnWmiReceive (
 #endif
     }
 }
+
+VOID
+WcnCeCleanup (
+    _In_ PWCN_DEVICE Dev
+    )
+{
+    ULONG Pipe;
+#define CE_FREE(Dma) do { if ((Dma).Buffer) WdfObjectDelete ((Dma).Buffer); } while (0)
+    for (Pipe = 0; Pipe < WCN_CE_RING_COUNT; Pipe++) {
+        CE_FREE (Dev->Ce.Ring[Pipe].Desc);
+        CE_FREE (Dev->Ce.Ring[Pipe].Status);
+        CE_FREE (Dev->Ce.Ring[Pipe].Buffers);
+    }
+    CE_FREE (Dev->Ce.Rdp);
+    RtlZeroMemory (&Dev->Ce, sizeof (Dev->Ce));
+#undef CE_FREE
+}

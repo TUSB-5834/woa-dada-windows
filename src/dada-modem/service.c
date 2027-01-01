@@ -17,6 +17,7 @@
 #include "qtee_svc.h"
 #include "mbim_bridge.h"
 #include "ims_dcm_svc.h"
+#include "../platform/fw_dir_um.h"
 
 static HANDLE gStopEvent = NULL;
 static HANDLE gDev = INVALID_HANDLE_VALUE;
@@ -256,9 +257,20 @@ static void seed_cow_efs(MODEM_SVC_CTX *ctx) {
             continue;
         }
         ensure_dirs_for_file(rw_p);
-        if (GetFileAttributesW(rw_p) == INVALID_FILE_ATTRIBUTES &&
-            GetFileAttributesW(ro_p) != INVALID_FILE_ATTRIBUTES) {
-            CopyFileW(ro_p, rw_p, TRUE);
+        WIN32_FILE_ATTRIBUTE_DATA ro_ad, rw_ad;
+        if (GetFileAttributesExW(ro_p, GetFileExInfoStandard, &ro_ad) &&
+            !(ro_ad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            int need_copy = 0;
+            if (!GetFileAttributesExW(rw_p, GetFileExInfoStandard, &rw_ad)) {
+                need_copy = 1;
+            } else if (rw_ad.nFileSizeHigh < ro_ad.nFileSizeHigh ||
+                       (rw_ad.nFileSizeHigh == ro_ad.nFileSizeHigh && rw_ad.nFileSizeLow < ro_ad.nFileSizeLow)) {
+                /* Re-seed if an earlier boot left a truncated/corrupt EFS file (e.g. 4 MiB vs 8 MiB). */
+                need_copy = 1;
+            }
+            if (need_copy) {
+                CopyFileW(ro_p, rw_p, FALSE);
+            }
         }
     }
 }
@@ -340,13 +352,78 @@ static int rmtfs_write_shmem(void *cookie, dm_u32 shmem_off, const dm_u8 *src, d
     return DeviceIoControl(ctx->Dev, DADA_MODEM_RMTFS_WRITE_IOCTL, io_buf, 8u + len, NULL, 0, &ret, NULL) != 0;
 }
 
-static int tqftp_build_win_path_root(const WCHAR *root, const DADA_TQFTP_PATH *tp, WCHAR *out, size_t cap) {
-    char rel[160];
+static dm_u32 tqftp_fnv1a32_rel(const char *rel_path) {
+    dm_u32 h = 2166136261u;
+    for (const char *p = rel_path; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '\\') c = '/';
+        else if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+        h ^= (dm_u32)c;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static int tqftp_build_win_path_root_ex(const WCHAR *root, const char *rel_path, WCHAR *out, size_t cap) {
+    char rel[220];
     memcpy(rel, "rfs\\", 4);
-    size_t rl = strlen(tp->RelPath);
+    size_t rl = strlen(rel_path);
     if (rl + 5 >= sizeof(rel)) return 0;
-    memcpy(rel + 4, tp->RelPath, rl + 1);
+    memcpy(rel + 4, rel_path, rl + 1);
     return join_path_ascii(root, rel, out, cap);
+}
+
+/* Duplicate basenames in INF [SourceDisksFiles] (e.g. mcfg_sw.mbn, mcfg_hw.mbn,
+ * qdsp6m.qdb, modemuo.jsn) are packaged in-place as <stem>_<fnv1a32><ext> so both
+ * pnputil and offline libwintool.so installs share the exact same layout. */
+static int tqftp_build_hashed_win_path_root_ex(const WCHAR *root, const char *rel_path, WCHAR *out, size_t cap) {
+    static const char kHex[] = "0123456789abcdef";
+    size_t rl = strlen(rel_path);
+    if (rl == 0 || rl + 16 >= 220) return 0;
+
+    size_t last_sep = 0;
+    int has_sep = 0;
+    size_t last_dot = rl;
+    for (size_t i = 0; i < rl; i++) {
+        if (rel_path[i] == '/' || rel_path[i] == '\\') {
+            last_sep = i;
+            has_sep = 1;
+            last_dot = rl;
+        } else if (rel_path[i] == '.') {
+            last_dot = i;
+        }
+    }
+    (void)has_sep;
+    (void)last_sep;
+
+    dm_u32 h = tqftp_fnv1a32_rel(rel_path);
+    char alt[220];
+    size_t pos = 0;
+    memcpy(alt, rel_path, last_dot);
+    pos = last_dot;
+    alt[pos++] = '_';
+    for (int shift = 28; shift >= 0; shift -= 4) {
+        alt[pos++] = kHex[(h >> shift) & 0xFu];
+    }
+    size_t ext_len = rl - last_dot;
+    memcpy(alt + pos, rel_path + last_dot, ext_len + 1u);
+    return tqftp_build_win_path_root_ex(root, alt, out, cap);
+}
+
+static int tqftp_build_win_path_root(const WCHAR *root, const DADA_TQFTP_PATH *tp, WCHAR *out, size_t cap) {
+    return tqftp_build_win_path_root_ex(root, tp->RelPath, out, cap);
+}
+
+/* rfs\mbnconfig\image\modem_pr\mcfg is byte-identical to rfs\firmware\image\modem_pr\mcfg;
+ * alias mbnconfig\... -> firmware\... so packages do not duplicate 35 MB of MBNs. */
+static int tqftp_make_mbnconfig_alias_rel(const DADA_TQFTP_PATH *tp, char *alt, size_t alt_cap) {
+    const char *rp = tp->RelPath;
+    if (strncmp(rp, "mbnconfig\\", 10) != 0 && strncmp(rp, "mbnconfig/", 10) != 0) return 0;
+    size_t tail_len = strlen(rp + 9);
+    if (8u + tail_len + 1u >= alt_cap) return 0;
+    memcpy(alt, "firmware", 8);
+    memcpy(alt + 8, rp + 9, tail_len + 1u);
+    return 1;
 }
 
 static int tqftp_build_win_path(MODEM_SVC_CTX *ctx, const DADA_TQFTP_PATH *tp, WCHAR *out, size_t cap) {
@@ -354,19 +431,9 @@ static int tqftp_build_win_path(MODEM_SVC_CTX *ctx, const DADA_TQFTP_PATH *tp, W
     return tqftp_build_win_path_root(root, tp, out, cap);
 }
 
-static int tqftp_stat(void *cookie, const DADA_TQFTP_PATH *tp, dm_u32 *size_out) {
-    MODEM_SVC_CTX *ctx = (MODEM_SVC_CTX *)cookie;
-    WCHAR path[MAX_PATH];
+static int tqftp_try_stat_path(const WCHAR *path, dm_u32 *size_out) {
     WIN32_FILE_ATTRIBUTE_DATA fad;
-    if (tqftp_build_win_path(ctx, tp, path, MAX_PATH) &&
-        GetFileAttributesExW(path, GetFileExInfoStandard, &fad) &&
-        !(fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-        *size_out = fad.nFileSizeLow;
-        return 1;
-    }
-    if ((tp->Domain == DADA_TQFTP_DOMAIN_RW || tp->Domain == DADA_TQFTP_DOMAIN_SHARED) &&
-        tqftp_build_win_path_root(ctx->RoRoot, tp, path, MAX_PATH) &&
-        GetFileAttributesExW(path, GetFileExInfoStandard, &fad) &&
+    if (GetFileAttributesExW(path, GetFileExInfoStandard, &fad) &&
         !(fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
         *size_out = fad.nFileSizeLow;
         return 1;
@@ -374,20 +441,69 @@ static int tqftp_stat(void *cookie, const DADA_TQFTP_PATH *tp, dm_u32 *size_out)
     return 0;
 }
 
+static int tqftp_stat(void *cookie, const DADA_TQFTP_PATH *tp, dm_u32 *size_out) {
+    MODEM_SVC_CTX *ctx = (MODEM_SVC_CTX *)cookie;
+    WCHAR path[320];
+    if (tqftp_build_win_path(ctx, tp, path, RTL_NUMBER_OF(path)) &&
+        tqftp_try_stat_path(path, size_out)) {
+        return 1;
+    }
+    if ((tp->Domain == DADA_TQFTP_DOMAIN_RW || tp->Domain == DADA_TQFTP_DOMAIN_SHARED) &&
+        tqftp_build_win_path_root(ctx->RoRoot, tp, path, RTL_NUMBER_OF(path)) &&
+        tqftp_try_stat_path(path, size_out)) {
+        return 1;
+    }
+    if (tqftp_build_hashed_win_path_root_ex(ctx->RoRoot, tp->RelPath, path, RTL_NUMBER_OF(path)) &&
+        tqftp_try_stat_path(path, size_out)) {
+        return 1;
+    }
+    char alias_rel[220];
+    if (tqftp_make_mbnconfig_alias_rel(tp, alias_rel, sizeof(alias_rel))) {
+        if (tqftp_build_win_path_root_ex(ctx->RoRoot, alias_rel, path, RTL_NUMBER_OF(path)) &&
+            tqftp_try_stat_path(path, size_out)) {
+            return 1;
+        }
+        if (tqftp_build_hashed_win_path_root_ex(ctx->RoRoot, alias_rel, path, RTL_NUMBER_OF(path)) &&
+            tqftp_try_stat_path(path, size_out)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static HANDLE tqftp_try_open_ro(const WCHAR *path) {
+    return CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                       NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+}
+
 static int tqftp_read_at(void *cookie, const DADA_TQFTP_PATH *tp, dm_u32 offset,
                          dm_u8 *dst, dm_u32 len, dm_u32 *got_out) {
     MODEM_SVC_CTX *ctx = (MODEM_SVC_CTX *)cookie;
-    WCHAR path[MAX_PATH];
+    WCHAR path[320];
     HANDLE h = INVALID_HANDLE_VALUE;
-    if (tqftp_build_win_path(ctx, tp, path, MAX_PATH)) {
-        h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (tqftp_build_win_path(ctx, tp, path, RTL_NUMBER_OF(path))) {
+        h = tqftp_try_open_ro(path);
     }
     if (h == INVALID_HANDLE_VALUE &&
         (tp->Domain == DADA_TQFTP_DOMAIN_RW || tp->Domain == DADA_TQFTP_DOMAIN_SHARED) &&
-        tqftp_build_win_path_root(ctx->RoRoot, tp, path, MAX_PATH)) {
-        h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        tqftp_build_win_path_root(ctx->RoRoot, tp, path, RTL_NUMBER_OF(path))) {
+        h = tqftp_try_open_ro(path);
+    }
+    if (h == INVALID_HANDLE_VALUE &&
+        tqftp_build_hashed_win_path_root_ex(ctx->RoRoot, tp->RelPath, path, RTL_NUMBER_OF(path))) {
+        h = tqftp_try_open_ro(path);
+    }
+    if (h == INVALID_HANDLE_VALUE) {
+        char alias_rel[220];
+        if (tqftp_make_mbnconfig_alias_rel(tp, alias_rel, sizeof(alias_rel))) {
+            if (tqftp_build_win_path_root_ex(ctx->RoRoot, alias_rel, path, RTL_NUMBER_OF(path))) {
+                h = tqftp_try_open_ro(path);
+            }
+            if (h == INVALID_HANDLE_VALUE &&
+                tqftp_build_hashed_win_path_root_ex(ctx->RoRoot, alias_rel, path, RTL_NUMBER_OF(path))) {
+                h = tqftp_try_open_ro(path);
+            }
+        }
     }
     if (h == INVALID_HANDLE_VALUE) return 0;
     LARGE_INTEGER li;
@@ -683,10 +799,10 @@ static void maybe_finish_ipa_handshake(HANDLE dev, DADA_IPA_QMI_SERVER *ipaqmi, 
 }
 
 static void maybe_send_ipa_init_driver(HANDLE dev, DADA_IPA_QMI_SERVER *ipaqmi, dm_u32 mem_offset,
-                                       dm_u32 dst_node, dm_u32 dst_port) {
+                                       dm_u8 skip_uc_load, dm_u32 dst_node, dm_u32 dst_port) {
     if (ipaqmi->InitDriverSent) return;
     dm_u8 qmi_req[256], qrtr_pkt[320];
-    dm_u32 qmilen = DadaIpaBuildInitDriverReq(qmi_req, sizeof(qmi_req), ipaqmi->NextCliTxn++, mem_offset, 0u);
+    dm_u32 qmilen = DadaIpaBuildInitDriverReq(qmi_req, sizeof(qmi_req), ipaqmi->NextCliTxn++, mem_offset, skip_uc_load);
     dm_u32 qlen = DadaQrtrPackV1(qrtr_pkt, sizeof(qrtr_pkt), DADA_QRTR_TYPE_DATA,
                                  DADA_QRTR_LOCAL_NODE, DADA_MODEM_PORT_IPA_CLIENT,
                                  dst_node, dst_port, qmi_req, qmilen);
@@ -697,6 +813,7 @@ static void maybe_send_ipa_init_driver(HANDLE dev, DADA_IPA_QMI_SERVER *ipaqmi, 
         lb_str(&lb, "IPA_CLI sent INIT_DRIVER to "); lb_u32(&lb, dst_node);
         lb_str(&lb, ":"); lb_u32(&lb, dst_port);
         lb_str(&lb, " memOff="); lb_u32(&lb, mem_offset);
+        lb_str(&lb, " skipUc="); lb_u32(&lb, skip_uc_load);
         lb_str(&lb, " qmiLen="); lb_u32(&lb, qmilen);
         log_line(lb.Buf);
     }
@@ -719,13 +836,58 @@ static void run_modem_loop(int no_boot) {
     memset(&ctx, 0, sizeof(ctx));
     memset(&qtee_svc, 0, sizeof(qtee_svc));
     memset(&mink_bridge, 0, sizeof(mink_bridge));
+    /* Search order: external (C:\ProgramData\Dada\Modem\ro) -> DadaFirmware (%13%\modem\ro) -> own %13%\ro.
+     * On first boot (OOBE), PnP may finish applying dada_firmware.inf a couple seconds after SCM starts
+     * dada_modem_service. Wait up to 60s so we NEVER boot MPSS or create empty EFS before firmware is ready. */
     const WCHAR *ro = L"C:\\ProgramData\\Dada\\Modem\\ro";
     const WCHAR *rw = L"C:\\ProgramData\\Dada\\Modem\\rw";
+    WCHAR pkg_ro[MAX_PATH] = {0}, pkg_probe[MAX_PATH] = {0}, pkg_pfm[MAX_PATH] = {0};
+    for (int wait_i = 0; wait_i < 240; wait_i++) {
+        if (GetFileAttributesW(L"C:\\ProgramData\\Dada\\Modem\\ro\\pd") != INVALID_FILE_ATTRIBUTES) {
+            ro = L"C:\\ProgramData\\Dada\\Modem\\ro";
+            break;
+        }
+        if (DadaFwUmBuildPath(L"modem\\ro\\pd", pkg_probe, MAX_PATH) &&
+            GetFileAttributesW(pkg_probe) != INVALID_FILE_ATTRIBUTES &&
+            DadaFwUmBuildPath(L"modem\\ro", pkg_ro, MAX_PATH)) {
+            (void)DadaFwUmBuildPath(L"modem\\ro\\pfm\\licenses", pkg_pfm, MAX_PATH);
+            ro = pkg_ro;
+            break;
+        }
+        WCHAR exe_path[MAX_PATH] = {0};
+        DWORD en = GetModuleFileNameW(NULL, exe_path, MAX_PATH);
+        if (en > 0 && en < MAX_PATH) {
+            while (en > 0 && exe_path[en - 1] != L'\\' && exe_path[en - 1] != L'/') en--;
+            if (en > 0 && en + 16 < MAX_PATH) {
+                exe_path[en] = L'\0';
+                const WCHAR *sro = L"ro";
+                const WCHAR *spd = L"ro\\pd";
+                const WCHAR *spfm = L"ro\\pfm\\licenses";
+                size_t p = 0;
+                while (p < en) { pkg_ro[p] = exe_path[p]; pkg_probe[p] = exe_path[p]; pkg_pfm[p] = exe_path[p]; p++; }
+                size_t q = 0;
+                while (sro[q] && p + q + 1 < MAX_PATH) { pkg_ro[p + q] = sro[q]; q++; }
+                pkg_ro[p + q] = L'\0';
+                q = 0;
+                while (spd[q] && p + q + 1 < MAX_PATH) { pkg_probe[p + q] = spd[q]; q++; }
+                pkg_probe[p + q] = L'\0';
+                q = 0;
+                while (spfm[q] && p + q + 1 < MAX_PATH) { pkg_pfm[p + q] = spfm[q]; q++; }
+                pkg_pfm[p + q] = L'\0';
+                if (GetFileAttributesW(pkg_probe) != INVALID_FILE_ATTRIBUTES) {
+                    ro = pkg_ro;
+                    break;
+                }
+            }
+        }
+        if (gStopEvent && WaitForSingleObject(gStopEvent, 250) == WAIT_OBJECT_0) break;
+        if (!gStopEvent) Sleep(250);
+    }
     memcpy(ctx.RoRoot, ro, (w_len(ro) + 1) * sizeof(WCHAR));
     memcpy(ctx.RwRoot, rw, (w_len(rw) + 1) * sizeof(WCHAR));
     CreateDirectoryW(L"C:\\ProgramData\\Dada", NULL);
     CreateDirectoryW(L"C:\\ProgramData\\Dada\\Modem", NULL);
-    CreateDirectoryW(ctx.RoRoot, NULL);
+    if (ro != pkg_ro) CreateDirectoryW(ctx.RoRoot, NULL);
     CreateDirectoryW(ctx.RwRoot, NULL);
 
     seed_cow_efs(&ctx);
@@ -760,11 +922,13 @@ static void run_modem_loop(int no_boot) {
 
         /* Start QTEE read-only listeners (8192 RPMB, 10 FS, 28672 GPFS) + IPFM warm-up BEFORE MPSS boot */
         if (!qtee_svc.Started) {
-            (void)DadaQteeSvcStart(&qtee_svc, L"C:\\ProgramData\\Dada\\Modem\\ro\\pfm\\licenses", gStopEvent, log_line);
+            const WCHAR *pfm_dir = (ro == pkg_ro && pkg_pfm[0]) ? pkg_pfm : L"C:\\ProgramData\\Dada\\Modem\\ro\\pfm\\licenses";
+            (void)DadaQteeSvcStart(&qtee_svc, pfm_dir, gStopEvent, log_line);
         }
 
         int ipa_started = 0;
         dm_u32 ipa_mem_off = 0;
+        dm_u8 ipa_skip_uc_load = 0u;
         if (!effective_no_boot) {
             /* Match Linux ipa_probe -> remoteproc_mpss order: bring up IPA/SMMU/SMEM497/GSI BEFORE booting MPSS. */
             DADA_MODEM_IPA_STATUS ipa_st;
@@ -773,12 +937,20 @@ static void run_modem_loop(int no_boot) {
             if (DeviceIoControl(gDev, DADA_MODEM_IPA_START_IOCTL, NULL, 0, &ipa_st, sizeof(ipa_st), &iret, NULL)) {
                 ipa_started = ipa_st.Started ? 1 : 0;
                 ipa_mem_off = ipa_st.MemOffset;
+                /* If IPA uC (HWP) is already booted (e.g. from Android before AuxiliaryOS kexec),
+                 * tell MPSS is_ssr_bootup=1 (TLV 0x18) and mark UcReady=1 so MPSS skips cold-booting HWP. */
+                ipa_skip_uc_load = (ipa_st.UcVerWord != 0u || ipa_st.UcRespWord != 0u) ? 1u : 0u;
+                if (ipa_skip_uc_load) {
+                    ipaqmi.UcReady = 1;
+                }
                 LOG_BUF lb = { { 0 }, 0 };
                 lb_str(&lb, "IPA_START started="); lb_u32(&lb, ipa_st.Started);
                 lb_str(&lb, " step="); lb_u32(&lb, ipa_st.Step);
                 lb_str(&lb, " smmu="); lb_u32(&lb, ipa_st.SmmuReady);
                 lb_str(&lb, " s2cr="); lb_u32(&lb, ipa_st.SmmuS2cr);
                 lb_str(&lb, " gsi="); lb_u32(&lb, ipa_st.GsiStatus);
+                lb_str(&lb, " ucVer="); lb_u32(&lb, ipa_st.UcVerWord);
+                lb_str(&lb, " skipUc="); lb_u32(&lb, ipa_skip_uc_load);
                 log_line(lb.Buf);
             }
 
@@ -794,6 +966,10 @@ static void run_modem_loop(int no_boot) {
             if (DeviceIoControl(gDev, DADA_MODEM_IPA_STATUS_IOCTL, NULL, 0, &ipa_st, sizeof(ipa_st), &iret, NULL)) {
                 ipa_started = ipa_st.Started ? 1 : 0;
                 ipa_mem_off = ipa_st.MemOffset;
+                ipa_skip_uc_load = (ipa_st.UcVerWord != 0u || ipa_st.UcRespWord != 0u) ? 1u : 0u;
+                if (ipa_skip_uc_load) {
+                    ipaqmi.UcReady = 1;
+                }
                 if (ipa_st.DataEnabled) {
                     ipaqmi.InitDriverSent = 1;
                     ipaqmi.InitCompleteSent = 1;
@@ -834,7 +1010,7 @@ static void run_modem_loop(int no_boot) {
                         for (dm_u32 i = 0; i < snap.ServerCount; i++) {
                             if (snap.Servers[i].Service == DADA_QMI_SVC_IPA &&
                                 snap.Servers[i].Node != DADA_QRTR_LOCAL_NODE) {
-                                maybe_send_ipa_init_driver(gDev, &ipaqmi, ipa_mem_off,
+                                maybe_send_ipa_init_driver(gDev, &ipaqmi, ipa_mem_off, ipa_skip_uc_load,
                                                            snap.Servers[i].Node, snap.Servers[i].Port);
                                 break;
                             }
@@ -868,7 +1044,7 @@ static void run_modem_loop(int no_boot) {
                 dm_u32 port = (dm_u32)pkt.Payload[16] | ((dm_u32)pkt.Payload[17] << 8) |
                               ((dm_u32)pkt.Payload[18] << 16) | ((dm_u32)pkt.Payload[19] << 24);
                 if (svc == DADA_QMI_SVC_IPA && ipa_started && !ipaqmi.InitDriverSent && node != DADA_QRTR_LOCAL_NODE) {
-                    maybe_send_ipa_init_driver(gDev, &ipaqmi, ipa_mem_off, node, port);
+                    maybe_send_ipa_init_driver(gDev, &ipaqmi, ipa_mem_off, ipa_skip_uc_load, node, port);
                 } else if (svc == DADA_QRTR_SVC_QWESC && node != DADA_QRTR_LOCAL_NODE) {
                     dm_u32 obj102 = 0;
                     dm_i32 res102 = -1;

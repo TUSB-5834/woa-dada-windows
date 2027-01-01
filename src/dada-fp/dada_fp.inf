@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=Biometric
 ClassGuid={53D29EF7-377C-4D14-864B-EB3A85769359}
 Provider=%Provider%
-DriverVer=12/15/2026,26.12.15.13
+DriverVer=12/30/2026,26.12.30.3
 CatalogFile=dada_fp.cat
 
 [DestinationDirs]
@@ -15,6 +15,7 @@ PlugInsCopy=11,WinBioPlugIns
 
 [SourceDisksFiles]
 dada_fp.sys=1
+dada_fp_overlay.exe=1
 dada_fp_sensor.dll=1
 dada_fp_engine.dll=1
 dada_fp_storage.dll=1
@@ -24,12 +25,14 @@ dada_fp_storage.dll=1
 
 [Dada.NTarm64.10.0...26100]
 %DeviceName%=DadaFp,ROOT\DADAFP
+%DeviceName%=DadaFp,ACPI\DADA0003
 
 [DadaFp.NT]
 CopyFiles=DriverCopy,PlugInsCopy
 
 [DriverCopy]
 dada_fp.sys
+dada_fp_overlay.exe
 
 [PlugInsCopy]
 dada_fp_sensor.dll
@@ -65,6 +68,7 @@ HKLM,"SYSTEM\CurrentControlSet\Services\WbioSrvc\Databases\{7F2B4D10-8A54-4C9E-B
 
 [DadaFp.NT.Services]
 AddService=dada_fp,0x00000002,DadaFpService
+AddService=DadaFpOverlay,0,DadaFpOverlayService
 
 [DadaFpService]
 DisplayName=%ServiceName%
@@ -73,6 +77,13 @@ StartType=3
 ErrorControl=1
 ServiceBinary=%13%\dada_fp.sys
 
+[DadaFpOverlayService]
+DisplayName=%OverlayServiceName%
+ServiceType=16
+StartType=2
+ErrorControl=1
+ServiceBinary=%13%\dada_fp_overlay.exe
+
 [DadaFp.NT.Wdf]
 KmdfService=dada_fp,DadaFpWdf
 
@@ -80,8 +91,9 @@ KmdfService=dada_fp,DadaFpWdf
 KmdfLibraryVersion=1.33
 
 [Strings]
-Provider="Dada WoA"
+Provider="Xiaomi 15 WoA Project"
 Manufacturer="Xiaomi"
-DeviceName="Xiaomi 15 QFS4008 Fingerprint Sensor"
-ServiceName="Dada QFS4008 Biometric WBDI Driver"
-DiskName="Dada ARM64 Fingerprint Driver Package"
+DeviceName="Qualcomm 3D Sonic Fingerprint Sensor (QFS4008)"
+ServiceName="Qualcomm 3D Sonic Fingerprint WBDI Driver"
+OverlayServiceName="Qualcomm 3D Sonic Fingerprint Overlay Service"
+DiskName="Qualcomm 3D Sonic Fingerprint Driver Package"

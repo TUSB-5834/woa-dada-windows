@@ -1082,7 +1082,7 @@ static int cmd_auth_verify(void) {
     /* 2. Reuse saved Windows-only Gatekeeper handle if present, else enroll once (dedicated Windows UID) */
     static const uint32_t kWinGkUid = 0x57494E00u;
     static const uint8_t pw[] = "dada-winhello-gk-v1";
-    static const WCHAR kGkHandlePath[] = L"C:\\Dada\\fp\\storage\\gk_handle.bin";
+    static const WCHAR kGkHandlePath[] = L"C:\\ProgramData\\Dada\\Fp\\gk_handle.bin";
     uint8_t km_req[512], km_rsp[1024];
     size_t km_req_len = 0u;
     uint32_t actual = 0u;

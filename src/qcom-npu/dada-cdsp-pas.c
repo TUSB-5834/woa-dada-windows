@@ -13,6 +13,7 @@
  */
 #include "npu.h"
 #include "../platform/lock.h"
+#include "../platform/pkg_dir.h"
 
 #define CMD_DB_PHYS             0x81C60000ULL
 #define CMD_DB_SIZE             0x00020000u
@@ -995,7 +996,67 @@ NTSTATUS DadaBootCdsp(WDFDEVICE device, NPU *n, DADA_CDSP_BOOT_RESULT *reply) {
 
     PDRIVER_OBJECT driverObj = WdfDriverWdmGetDriverObject(WdfDeviceGetDriver(device));
     reply->Step = 3u;
-    NTSTATUS st = IoGetDriverDirectory(driverObj, DriverDirectoryImage, 0, &driverDir);
+    /* Prefer external extracted firmware directory (\SystemRoot\System32\drivers\dada-cdsp),
+     * falling back to DriverStore (%13%). */
+    NTSTATUS st = STATUS_OBJECT_NAME_NOT_FOUND;
+    {
+        UNICODE_STRING extDirName;
+        OBJECT_ATTRIBUTES extOa;
+        IO_STATUS_BLOCK extIo;
+        RtlInitUnicodeString(&extDirName, L"\\SystemRoot\\System32\\drivers\\dada-cdsp");
+        InitializeObjectAttributes(&extOa, &extDirName, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+        HANDLE extDir = NULL;
+        if (NT_SUCCESS(ZwCreateFile(&extDir, FILE_LIST_DIRECTORY | SYNCHRONIZE, &extOa, &extIo, NULL, 0,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN,
+                                    FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0))) {
+            UNICODE_STRING probeName;
+            OBJECT_ATTRIBUTES probeOa;
+            HANDLE probeFile = NULL;
+            RtlInitUnicodeString(&probeName, L"CDSP\\cdsp.mdt");
+            InitializeObjectAttributes(&probeOa, &probeName, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, extDir, NULL);
+            if (NT_SUCCESS(ZwCreateFile(&probeFile, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &probeOa, &extIo, NULL, 0,
+                                        FILE_SHARE_READ, FILE_OPEN,
+                                        FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0))) {
+                ZwClose(probeFile);
+                driverDir = extDir;
+                st = STATUS_SUCCESS;
+            } else {
+                ZwClose(extDir);
+            }
+        }
+    }
+    if (!NT_SUCCESS(st)) {
+        WCHAR fwDirBuf[DADA_PKG_DIR_MAX_CHARS];
+        if (DadaFwDirBuildPath(L"", fwDirBuf, RTL_NUMBER_OF(fwDirBuf))) {
+            UNICODE_STRING fwDirName;
+            OBJECT_ATTRIBUTES fwOa;
+            IO_STATUS_BLOCK fwIo;
+            RtlInitUnicodeString(&fwDirName, fwDirBuf);
+            InitializeObjectAttributes(&fwOa, &fwDirName, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+            HANDLE fwDir = NULL;
+            if (NT_SUCCESS(ZwCreateFile(&fwDir, FILE_LIST_DIRECTORY | SYNCHRONIZE, &fwOa, &fwIo, NULL, 0,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN,
+                                        FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0))) {
+                UNICODE_STRING probeName;
+                OBJECT_ATTRIBUTES probeOa;
+                HANDLE probeFile = NULL;
+                RtlInitUnicodeString(&probeName, L"CDSP\\cdsp.mdt");
+                InitializeObjectAttributes(&probeOa, &probeName, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, fwDir, NULL);
+                if (NT_SUCCESS(ZwCreateFile(&probeFile, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &probeOa, &fwIo, NULL, 0,
+                                            FILE_SHARE_READ, FILE_OPEN,
+                                            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0))) {
+                    ZwClose(probeFile);
+                    driverDir = fwDir;
+                    st = STATUS_SUCCESS;
+                } else {
+                    ZwClose(fwDir);
+                }
+            }
+        }
+    }
+    if (!NT_SUCCESS(st)) {
+        st = IoGetDriverDirectory(driverObj, DriverDirectoryImage, 0, &driverDir);
+    }
     TraceStep("driver_dir", reply->Step, 0, 0, (LONG)st);
     if (!NT_SUCCESS(st)) goto cleanup;
 

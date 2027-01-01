@@ -542,12 +542,52 @@ static BOOLEAN SyncExecDirql(PVOID host, GPU_DIRQL_ROUTINE routine, PVOID contex
     return routine(context);
 }
 
+static BOOLEAN QueryRegStringValue(HANDLE key, PCWSTR valName, WCHAR *outBuf, SIZE_T outChars) {
+    UCHAR raw[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + 520 * sizeof(WCHAR)];
+    PKEY_VALUE_PARTIAL_INFORMATION info = (PKEY_VALUE_PARTIAL_INFORMATION)raw;
+    UNICODE_STRING uname;
+    ULONG needed = 0;
+    RtlInitUnicodeString(&uname, valName);
+    NTSTATUS st = ZwQueryValueKey(key, &uname, KeyValuePartialInformation, info, sizeof(raw), &needed);
+    if (!NT_SUCCESS(st) || (info->Type != REG_SZ && info->Type != REG_EXPAND_SZ) || info->DataLength < sizeof(WCHAR)) {
+        return FALSE;
+    }
+    SIZE_T chars = info->DataLength / sizeof(WCHAR);
+    const WCHAR *src = (const WCHAR *)info->Data;
+    while (chars > 0 && src[chars - 1] == L'\0') chars--;
+    if (chars == 0 || chars >= outChars) return FALSE;
+    RtlCopyMemory(outBuf, src, chars * sizeof(WCHAR));
+    outBuf[chars] = L'\0';
+    return TRUE;
+}
+
+static VOID ReadUmdFirmwareDirFromRegistry(PDEVICE_OBJECT device) {
+    HANDLE key = NULL;
+    if (!NT_SUCCESS(IoOpenDeviceRegistryKey(device, PLUGPLAY_REGKEY_DRIVER, KEY_QUERY_VALUE, &key))) return;
+    WCHAR dirBuf[260];
+    if (QueryRegStringValue(key, L"FirmwareDir", dirBuf, RTL_NUMBER_OF(dirBuf))) {
+        GpuSetUmdFirmwareDir(dirBuf);
+    } else if (QueryRegStringValue(key, L"UserModeDriverCompiler", dirBuf, RTL_NUMBER_OF(dirBuf))) {
+        /* Fallback: strip filename from "%13%\qcdx12arm64xum.dll" -> "%13%" */
+        WCHAR *lastSlash = NULL;
+        for (WCHAR *p = dirBuf; *p; p++) {
+            if (*p == L'\\' || *p == L'/') lastSlash = p;
+        }
+        if (lastSlash && lastSlash > dirBuf) {
+            *lastSlash = L'\0';
+            GpuSetUmdFirmwareDir(dirBuf);
+        }
+    }
+    ZwClose(key);
+}
+
 static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     DadaRenderRecord(DadaRenderAddDevice, STATUS_PENDING);
     QCDX_ADAPTER *a = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*a), QCDX_TAG);
     if (!a) return STATUS_INSUFFICIENT_RESOURCES;
 
     RegisterHardwareInfo(device);
+    ReadUmdFirmwareDirFromRegistry(device);
 
     GpuInitialize(&a->Hardware, Synchronize, a);
     a->Hardware.SyncExec = SyncExecDirql;
@@ -595,7 +635,6 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     }
     ULONG idOverride = 0;
     if (QcdxReadServiceDwordParam(L"ChipIdOverride", &idOverride) && idOverride) {
-        /* Honor explicit ChipIdOverride directly without UBWC boot-guard auto-rollback. */
         a->ChipIdOverride = idOverride;
     }
     ULONG enableDisplay = 1;
@@ -604,7 +643,7 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     ULONG enableDpu = 1;
     (VOID)QcdxReadServiceDwordParam(L"EnableDpuDirectScanout", &enableDpu);
     a->EnableDpuDirectScanout = enableDpu;
-    ULONG enableDpuUbwc = 0;
+    ULONG enableDpuUbwc = 1;
     (VOID)QcdxReadServiceDwordParam(L"EnableDpuUbwc", &enableDpuUbwc);
     a->EnableDpuUbwc = (enableDpuUbwc != 0) && (a->ChipIdOverride == QCT_CHIP_ID_ADRENO_830);
     ULONG enableDirectFlipMpo = 0;
@@ -648,7 +687,7 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     ULONG hdrToneMapMode = 1u;
     (VOID)QcdxReadServiceDwordParam(L"HdrToneMapMode", &hdrToneMapMode);
     a->HdrToneMapMode = (hdrToneMapMode <= 1u) ? hdrToneMapMode : 1u;
-    ULONG enableMultiNode = 0;
+    ULONG enableMultiNode = 1u;
     (VOID)QcdxReadServiceDwordParam(L"EnableMultiNode", &enableMultiNode);
     a->EnableMultiNode = (enableMultiNode != 0u) ? 1u : 0u;
     ULONG enableHwSchedInit = 1u;
@@ -658,10 +697,10 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     (VOID)QcdxReadServiceDwordParam(L"EnableNativeGpuFence", &enableNativeGpuFence);
     a->EnableNativeGpuFence = (enableNativeGpuFence != 0u) ? 1u : 0u;
     a->NativeGpuFenceActive = FALSE;
-    ULONG enableGgpmCounters = 0;
+    ULONG enableGgpmCounters = 1u;
     (VOID)QcdxReadServiceDwordParam(L"EnableGgpmCounters", &enableGgpmCounters);
     a->EnableGgpmCounters = (enableGgpmCounters != 0u) ? 1u : 0u;
-    ULONG enableIrisVpu = 0;
+    ULONG enableIrisVpu = 2u;
     (VOID)QcdxReadServiceDwordParam(L"EnableIrisVpu", &enableIrisVpu);
     a->EnableIrisVpu = (enableIrisVpu > 2u) ? 2u : enableIrisVpu;
     ExInitializeRundownProtection(&a->IrisVpuRundown);
@@ -685,14 +724,14 @@ static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     ULONG enable48BitGpuVa = 1u;
     (VOID)QcdxReadServiceDwordParam(L"Enable48BitGpuVa", &enable48BitGpuVa);
     a->Hardware.Enable48BitVa = enable48BitGpuVa ? 1u : 0u;
-    ULONG enableGmuIfpc = 2u; /* 0=off, 1=active at boot, 2=armed-safe, 3=one-shot live test (auto-disarms to 2) */
+    ULONG enableGmuIfpc = 1u; /* Default ON (1) verified with IfpcHyst=0xEA60 + 300 us watchdog; 0=off, 2=armed-safe, 3=one-shot */
     (VOID)QcdxReadServiceDwordParam(L"EnableGmuIfpc", &enableGmuIfpc);
     if (enableGmuIfpc >= 3u) {
         QcdxWriteServiceDwordParam(L"EnableGmuIfpc", 2u);
         enableGmuIfpc = 2u;
     }
     a->Hardware.EnableIfpc = enableGmuIfpc;
-    ULONG ifpcHyst = 0x1680u; /* 5760 XO ticks = 300 us (matches stock Xiaomi 15 kgsl) */
+    ULONG ifpcHyst = 0xEA60u; /* 60000 XO ticks = 3.125 ms: keeps idle IFPC savings without mid-frame thrash */
     (VOID)QcdxReadServiceDwordParam(L"IfpcHyst", &ifpcHyst);
     a->Hardware.IfpcHyst = ifpcHyst;
 #if defined(__clang__) && (defined(_M_ARM64) || defined(__aarch64__))
@@ -950,10 +989,16 @@ static VOID QcdxRecordResetDiag(QCDX_ADAPTER *a, ULONG kind, ULONG node) {
                     a->LastResetQueues, (NTSTATUS)a->Failed);
 }
 
-static VOID StopWorker(QCDX_ADAPTER *a) {
+static VOID StopWorkerInternal(QCDX_ADAPTER *a, BOOLEAN stopHardware) {
     InterlockedIncrement(&a->Generation);
     InterlockedExchange(&a->Failed, STATUS_DEVICE_NOT_READY);
     InterlockedExchange(&a->Stopping, 1);
+
+    if (a->FenceWatchdogTimer) {
+        ExDeleteTimer(a->FenceWatchdogTimer, TRUE, TRUE, NULL);
+        a->FenceWatchdogTimer = NULL;
+        InterlockedExchange(&a->FenceWatchdogArmed, 0);
+    }
 
     KeSetEvent(&a->Wake, IO_NO_INCREMENT, FALSE);
     KeSetEvent(&a->DisplayWake, IO_NO_INCREMENT, FALSE);
@@ -980,7 +1025,12 @@ static VOID StopWorker(QCDX_ADAPTER *a) {
         a->Thread = NULL;
     }
     QcdxSchedLogResetAll(a);
-    if (a->Hardware.Online) GpuStop(&a->Hardware);
+    if (stopHardware && a->Hardware.Online) {
+        PLATFORM_LOCK_GUARD gpuBootGuard = {0};
+        (VOID)PlatformGpuMpssBootLockAcquire(&gpuBootGuard);
+        GpuStop(&a->Hardware);
+        PlatformLockRelease(&gpuBootGuard);
+    }
 
     QcdxRetire(a);
     for (ULONG r = 0u; r < GPU_MAX_RINGS; r++) {
@@ -1026,11 +1076,19 @@ static VOID StopWorker(QCDX_ADAPTER *a) {
     KeMemoryBarrier();
 }
 
+static VOID StopWorker(QCDX_ADAPTER *a) {
+    StopWorkerInternal(a, TRUE);
+}
+
 static NTSTATUS StartWorker(QCDX_ADAPTER *a) {
     OBJECT_ATTRIBUTES attributes;
     InitializeObjectAttributes(&attributes, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
     InterlockedIncrement(&a->KernelMapGen);
     InterlockedExchange(&a->Stopping, 0);
+    InterlockedExchange(&a->FenceWatchdogArmed, 0);
+    if (!a->FenceWatchdogTimer) {
+        a->FenceWatchdogTimer = ExAllocateTimer(QcdxFenceWatchdogCallback, a, EX_TIMER_HIGH_RESOLUTION);
+    }
     NTSTATUS status = PsCreateSystemThread(&a->Thread, SYNCHRONIZE, &attributes, NULL, NULL, QcdxWorker, a);
     if (NT_SUCCESS(status) && a->EnableIrisVpu >= 2u) {
         NTSTATUS vst = PsCreateSystemThread(&a->VideoThread, SYNCHRONIZE, &attributes, NULL, NULL, QcdxVideoWorker, a);
@@ -1288,6 +1346,7 @@ static BOOLEAN InterruptRoutine(PVOID context, ULONG message) {
     QCDX_ADAPTER *a = context;
     BOOLEAN handled = FALSE;
 
+    InterlockedIncrement(&a->Hardware.IsrEntryCount);
     a->Hardware.LastRbbmInt = 0u;
     a->Hardware.LastPreFsr = 0u;
     a->Hardware.LastPreFarLo = 0u;
@@ -1330,6 +1389,18 @@ static BOOLEAN InterruptRoutine(PVOID context, ULONG message) {
     if (handled) {
         QcdxInterruptComplete(a);
         a->Dxgk.DxgkCbQueueDpc(a->Dxgk.DeviceHandle);
+    } else {
+        if (!a->Hardware.IfpcActive && a->Hardware.Online && a->Hardware.NrRings > 1u &&
+            InterlockedCompareExchange(&a->Hardware.PreemptState, 0, 0) == GPU_PREEMPT_TRIGGERED) {
+            GpuPreemptHandleRbbmIntDirql(&a->Hardware, A8XX_RBBM_INT_0_CP_SW);
+        }
+        if (QcdxHasReadyRingIrq(a)) {
+            QcdxInterruptComplete(a);
+            if (!a->Hardware.IfpcActive && a->Hardware.Online && a->Hardware.NrRings > 1u) {
+                GpuPreemptHandleRbbmIntDirql(&a->Hardware, A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS);
+            }
+            handled = TRUE;
+        }
     }
     return handled;
 }
@@ -1382,28 +1453,36 @@ static NTSTATUS QueryDeviceDescriptor(PVOID context, ULONG child, PDXGK_DEVICE_D
 
 static NTSTATUS ResetToFence(QCDX_ADAPTER *a, ULONG aborted[QCDX_MAX_NODES], BOOLEAN allowIdleSkip) {
     ULONG boundary[QCDX_MAX_NODES] = {0};
+    LONG prevFailed = InterlockedCompareExchange(&a->Failed, 0, 0);
+    ULONG prevHwFault = a->Hardware.Fault;
+    LONG prevSlumbered = InterlockedCompareExchange(&a->GmuSlumbered, 0, 0);
+    LONG prevPreempt = InterlockedCompareExchange(&a->Hardware.PreemptState, 0, 0);
     QcdxFreezeFences(a, boundary);
-    StopWorker(a);
+    /* Stop workers WITHOUT tearing down GPU hardware first so allowIdleSkip can inspect live
+     * hardware ring state cleanly and so hardware stop/start is serialized under GpuMpssBootLock. */
+    StopWorkerInternal(a, FALSE);
     InterlockedExchange64(&a->FaultFence, 0);
     InterlockedExchange64(&a->FaultHwFence, 0);
     a->FaultHwQueue = NULL;
 
+    BOOLEAN ringsIdle = (a->Hardware.Memory.Cpu != NULL) ? GpuAllRingsIdle(&a->Hardware) : FALSE;
+    ULONG triggerMask = (allowIdleSkip ? 0x01u : 0u) |
+                        (prevFailed != 0 ? 0x02u : 0u) |
+                        (prevHwFault != 0 ? 0x04u : 0u) |
+                        (!a->Hardware.Online ? 0x08u : 0u) |
+                        (prevSlumbered != 0 ? 0x10u : 0u) |
+                        (prevPreempt != GPU_PREEMPT_NONE ? 0x20u : 0u) |
+                        (!ringsIdle ? 0x40u : 0u) |
+                        ((a->LastResetKindNode & 0xFFFF0000u));
+
     BOOLEAN gpuHealthyIdle = FALSE;
-    if (allowIdleSkip && !a->Failed && a->Hardware.Online && a->Hardware.Powered &&
+    if (allowIdleSkip && prevFailed == 0 && prevHwFault == 0 &&
+        a->Hardware.Online && a->Hardware.Powered &&
         a->Hardware.Stage >= 6 && a->Hardware.Memory.Cpu &&
-        IsListEmpty(&a->Pending) && IsListEmpty(&a->Inflight) &&
-        GpuAllRingsIdle(&a->Hardware)) {
-        ULONG nr = (a->Hardware.NrRings > 1u && a->Hardware.NrRings <= GPU_MAX_RINGS) ? a->Hardware.NrRings : 1u;
-        BOOLEAN anyIrqPending = FALSE;
-        for (ULONG r = 0u; r < nr; r++) {
-            if (a->RingIrq[r].Read != a->RingIrq[r].Write) {
-                anyIrqPending = TRUE;
-                break;
-            }
-        }
-        if (!anyIrqPending) {
-            gpuHealthyIdle = TRUE;
-        }
+        prevSlumbered == 0 &&
+        prevPreempt == GPU_PREEMPT_NONE &&
+        ringsIdle) {
+        gpuHealthyIdle = TRUE;
     }
 
     NTSTATUS status = STATUS_SUCCESS;
@@ -1411,22 +1490,52 @@ static NTSTATUS ResetToFence(QCDX_ADAPTER *a, ULONG aborted[QCDX_MAX_NODES], BOO
         PLATFORM_LOCK_GUARD gpuBootGuard = {0};
         (VOID)PlatformGpuMpssBootLockAcquire(&gpuBootGuard);
 
+        /* During a TDR/hang recovery where no hardware fault ISR fired (Fault == 0), force the
+         * hard-stop path (halt CP + halt GBIF + GX GDSC force_off, skip HFI PREPARE_SLUMBER). */
+        if (a->Hardware.Online && a->Hardware.Fault == 0 &&
+            (allowIdleSkip || prevFailed != 0 || !ringsIdle)) {
+            a->Hardware.Fault = (ULONG)STATUS_IO_TIMEOUT;
+        }
         GpuStop(&a->Hardware);
         status = STATUS_UNSUCCESSFUL;
         for (ULONG attempt = 0; attempt < 3u; attempt++) {
+            a->Hardware.ResetRetryAttempt = attempt;
             status = GpuStart(&a->Hardware);
             if (NT_SUCCESS(status) ||
-                (status != STATUS_INSUFFICIENT_RESOURCES && status != STATUS_IO_TIMEOUT)) {
+                (status != STATUS_INSUFFICIENT_RESOURCES &&
+                 status != STATUS_IO_TIMEOUT &&
+                 status != STATUS_DEVICE_BUSY)) {
                 break;
             }
             LARGE_INTEGER delay;
-            delay.QuadPart = -500000LL; /* 50 ms for Mm/GMU recovery */
+            delay.QuadPart = -500000LL; /* 50 ms for Mm/GMU/RSC recovery */
             KeDelayExecutionThread(KernelMode, FALSE, &delay);
         }
+        a->Hardware.ResetRetryAttempt = 0u;
         if (NT_SUCCESS(status)) status = GpuMap(&a->Hardware, 0, &a->Memory.Segment, QCDX_SEGMENT_ADDRESS);
         if (NT_SUCCESS(status)) status = GpuMap(&a->Hardware, 0, &a->Memory.Commands, QCDX_COMMAND_ADDRESS);
         if (NT_SUCCESS(status)) {
             InterlockedIncrement(&a->KernelMapGen);
+            InterlockedExchange(&a->GmuSlumbered, 0);
+        } else {
+            QcdxTraceRecord(a, 0xF1u, 0xBAD00000u | (a->Hardware.Stage & 0xFFu) |
+                            ((a->Hardware.StartFailSubStage & 0xFFu) << 8),
+                            a->Hardware.StartFailReg0, a->Hardware.StartFailReg1, status);
+            if (prevFailed == 0) {
+                QcdxWriteServiceDwordParam(L"FirstResetTrigger", triggerMask);
+            }
+            QcdxWriteServiceDwordParam(L"LastResetFailStage",
+                                       (a->Hardware.Stage & 0xFFFFu) | ((a->Hardware.StartFailSubStage & 0xFFFFu) << 16));
+            QcdxWriteServiceDwordParam(L"LastResetFailStatus", (ULONG)status);
+            QcdxWriteServiceDwordParam(L"LastResetFailReg0", a->Hardware.StartFailReg0);
+            QcdxWriteServiceDwordParam(L"LastResetFailReg1", a->Hardware.StartFailReg1);
+            QcdxWriteServiceDwordParam(L"LastResetFailReg2", a->Hardware.StartFailReg2);
+            QcdxWriteServiceDwordParam(L"LastResetFailRscc", a->Hardware.StartFailRscc);
+            QcdxWriteServiceDwordParam(L"LastResetFailDbg0", a->Hardware.StartFailDbg0);
+            QcdxWriteServiceDwordParam(L"LastResetFailDbg1", a->Hardware.StartFailDbg1);
+            QcdxWriteServiceDwordParam(L"LastResetTrigger", triggerMask);
+            QcdxWriteServiceDwordParam(L"LastResetPrevFailed", (ULONG)prevFailed);
+            QcdxWriteServiceDwordParam(L"LastResetPrevFault", prevHwFault);
         }
         PlatformLockRelease(&gpuBootGuard);
     }
@@ -1473,18 +1582,20 @@ static NTSTATUS SetPowerState(PVOID context, ULONG uid, DEVICE_POWER_STATE state
         return STATUS_SUCCESS;
     }
     if (state != PowerDeviceD0) {
-        if (a->Thread) StopWorker(a);
+        if (a->Thread) StopWorkerInternal(a, FALSE);
         {
-            ULONG enableSlumber = 0u;
+            ULONG enableSlumber = 2u;
             (VOID)QcdxReadServiceDwordParam(L"EnableGmuSlumber", &enableSlumber);
-            if (enableSlumber != 0u && a->Hardware.Online) {
-                InterlockedExchange(&a->GmuSlumbered, 1);
+            if (a->Hardware.Online) {
+                if (enableSlumber != 0u) InterlockedExchange(&a->GmuSlumbered, 1);
                 PLATFORM_LOCK_GUARD gpuBootGuard = {0};
                 (VOID)PlatformGpuMpssBootLockAcquire(&gpuBootGuard);
                 GpuStop(&a->Hardware);
                 PlatformLockRelease(&gpuBootGuard);
-                InterlockedIncrement(&a->GmuSlumberEnters);
-                QcdxTraceRecord(a, 0xFCu, 0x20000001u, (ULONG)a->GmuSlumberEnters, 0u, STATUS_SUCCESS);
+                if (enableSlumber != 0u) {
+                    InterlockedIncrement(&a->GmuSlumberEnters);
+                    QcdxTraceRecord(a, 0xFCu, 0x20000001u, (ULONG)a->GmuSlumberEnters, 0u, STATUS_SUCCESS);
+                }
             }
         }
         return STATUS_SUCCESS;
