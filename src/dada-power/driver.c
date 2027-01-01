@@ -697,6 +697,10 @@ static VOID worker_tick(DP_CONTEXT *c, ULONG tick_no) {
                               (c->UcsiValid && c->UcsiSt.Connected != 0));
     BOOLEAN dp_hpd_attached = cable_attached && (!c->PanHpdKnown || c->PanHpdState != 0u);
     WdfWaitLockAcquire(c->Lock, NULL);
+    /* Ensure WCD939x USB-C analog switch connects D+/D- when USB host/cable is attached (kexec leaves 0x403=0x80) */
+    if (host_dev_active && !c->DpHw.DpActive) {
+        (void)DpWcd939xSetAuxMode(&c->I2c3, FALSE, FALSE, TRUE);
+    }
     /* Do not let usb_typec.c overwrite QMP_COM_TYPEC_CTRL (0x00 required by SM8750 DP PHY) while DP is active */
     DpTypecSyncAndSample(&c->Typec, c->Dwc3, c->DpHw.DpActive ? 0u : desired_orient, enable_eusb2_host, host_dev_active, &s);
     DpHwPollHotplug(&c->DpHw, &c->I2c3, dp_hpd_attached);
@@ -1242,6 +1246,21 @@ static VOID EvtIoDeviceControl(WDFQUEUE queue, WDFREQUEST request, size_t out_le
         }
         WdfWaitLockAcquire(c->Lock, NULL);
         DpHwVideoControl(&c->DpHw, &c->I2c3, det_orient, &req_copy, rep);
+        WdfWaitLockRelease(c->Lock);
+        WdfRequestCompleteWithInformation(request, STATUS_SUCCESS, sizeof(*rep));
+        return;
+    }
+
+    if (code == DADA_POWER_USB_DIAG_IOCTL) {
+        if (out_len < sizeof(DADA_POWER_USB_DIAG_REP)) {
+            WdfRequestComplete(request, STATUS_BUFFER_TOO_SMALL);
+            return;
+        }
+        DADA_POWER_USB_DIAG_REP *rep = NULL;
+        NTSTATUS st = WdfRequestRetrieveOutputBuffer(request, sizeof(*rep), (PVOID *)&rep, NULL);
+        if (!NT_SUCCESS(st)) { WdfRequestComplete(request, st); return; }
+        WdfWaitLockAcquire(c->Lock, NULL);
+        DpTypecReadDiag(&c->Typec, c->Dwc3, rep);
         WdfWaitLockRelease(c->Lock);
         WdfRequestCompleteWithInformation(request, STATUS_SUCCESS, sizeof(*rep));
         return;

@@ -41,6 +41,8 @@
 #define WCD_EQ1_EN                      0x80u
 
 #define WCD_USBSS_USB_SS_CNTL           0x419u
+#define WCD_CNTL_STANDBY_MASK           0x10u
+#define WCD_CNTL_RCO_EN_MASK            0x08u
 #define WCD_CNTL_MODE_MASK              0x07u
 #define WCD_CNTL_MODE_USB               0x05u
 
@@ -99,9 +101,10 @@ BOOLEAN DpWcd939xProbe(DP_I2C_BUS *bus, PUCHAR reset_gpio_base, DP_WCD939X_STATE
 }
 
 BOOLEAN DpWcd939xSetAuxMode(DP_I2C_BUS *bus, BOOLEAN enable_dp, BOOLEAN reverse_cc2, BOOLEAN keep_usb) {
-    /* Fast no-op path: if the switch matrix is already in the exact requested state,
+    /* Fast no-op path: if the switch matrix is already in the exact requested state AND
+     * out of hardware standby (reg 0x419 bit 4 == 0, RCO_EN == 1, mode == USB),
      * avoid pulsing WCD_USBSS_AUDIO_FSM_START (keeps USB 2.0 D+/D- 100% glitch-free). */
-    dp_u8 cur403 = 0u, cur404 = 0u;
+    dp_u8 cur403 = 0u, cur404 = 0u, cur419 = 0u;
     dp_u8 want403 = WCD_SW_EN_DEVICE |
                     (keep_usb ? (WCD_SW_EN_DNL | WCD_SW_EN_DPR) : 0u) |
                     (enable_dp ? (WCD_SW_EN_DP_AUXP | WCD_SW_EN_DP_AUXM) : 0u);
@@ -109,8 +112,21 @@ BOOLEAN DpWcd939xSetAuxMode(DP_I2C_BUS *bus, BOOLEAN enable_dp, BOOLEAN reverse_
                     (enable_dp ? (reverse_cc2 ? WCD_SW_SEL0_DP_AUXP_MG2 : WCD_SW_SEL0_DP_AUXM_MG2) : 0u);
     if (DpWcd939xReadReg(bus, WCD_USBSS_SWITCH_ENABLE, &cur403) &&
         DpWcd939xReadReg(bus, WCD_USBSS_SWITCH_SELECT0, &cur404) &&
-        cur403 == want403 && cur404 == want404) {
+        DpWcd939xReadReg(bus, WCD_USBSS_USB_SS_CNTL, &cur419) &&
+        cur403 == want403 && cur404 == want404 &&
+        (cur419 & WCD_CNTL_STANDBY_MASK) == 0u &&
+        (cur419 & WCD_CNTL_RCO_EN_MASK) != 0u &&
+        (cur419 & WCD_CNTL_MODE_MASK) == WCD_CNTL_MODE_USB) {
         return TRUE;
+    }
+
+    /* Exit WCD939x hardware standby (reg 0x419 bit 4 = 0) if Android kexec left it in standby (0x1d).
+     * Per wcd939x-i2c.c, wait 10ms after clearing STANDBY_STATE before configuring switches. */
+    if ((cur419 & WCD_CNTL_STANDBY_MASK) != 0u) {
+        (void)DpWcd939xUpdateBits(bus, WCD_USBSS_USB_SS_CNTL,
+                                  WCD_CNTL_STANDBY_MASK | WCD_CNTL_RCO_EN_MASK | WCD_CNTL_MODE_MASK,
+                                  WCD_CNTL_RCO_EN_MASK | WCD_CNTL_MODE_USB);
+        for (unsigned ms = 0; ms < 10u; ms++) KeStallExecutionProcessor(1000u);
     }
 
     if (!DpWcd939xUpdateBits(bus, WCD_USBSS_SWITCH_ENABLE,
