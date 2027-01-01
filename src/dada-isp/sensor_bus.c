@@ -2454,19 +2454,8 @@ static NTSTATUS SbTryLoadRegBlobFile(const DADA_LENS_DESC *lens, const CHAR *blo
     ULONG raw_sz = 0u;
     NTSTATUS st = STATUS_OBJECT_NAME_NOT_FOUND;
 
-    /* Prefer sensor register blobs packaged in DriverStore (%13%\isp\). */
-    WCHAR rel[128];
-    ULONG rpos = 0u;
-    static const WCHAR kRelPrefix[] = L"isp\\";
-    for (ULONG i = 0; kRelPrefix[i] && rpos + 2u < RTL_NUMBER_OF(rel); i++) rel[rpos++] = kRelPrefix[i];
-    for (ULONG i = 0; blob_name[i] && rpos + 1u < RTL_NUMBER_OF(rel); i++) rel[rpos++] = (WCHAR)(UCHAR)blob_name[i];
-    rel[rpos] = L'\0';
-    if (DadaPkgDirBuildPath(rel, path, RTL_NUMBER_OF(path))) {
-        st = SbReadKernelFile(path, &raw, &raw_sz, DADA_SENSOR_MAX_REG_BLOB_BYTES);
-    }
-
-    /* Fallback to legacy C:\ProgramData\Dada\Isp\. */
-    if (!NT_SUCCESS(st) || !raw) {
+    /* Prefer external C:\ProgramData\Dada\Isp\, falling back to DriverStore (%13%\isp\). */
+    {
         static const WCHAR kPrefix[] = L"\\??\\C:\\ProgramData\\Dada\\Isp\\";
         ULONG pos = 0u;
         for (ULONG i = 0; kPrefix[i] && pos + 2u < RTL_NUMBER_OF(path); i++) path[pos++] = kPrefix[i];
@@ -2475,6 +2464,21 @@ static NTSTATUS SbTryLoadRegBlobFile(const DADA_LENS_DESC *lens, const CHAR *blo
         }
         path[pos] = L'\0';
         st = SbReadKernelFile(path, &raw, &raw_sz, DADA_SENSOR_MAX_REG_BLOB_BYTES);
+    }
+
+    if (!NT_SUCCESS(st) || !raw) {
+        WCHAR rel[128];
+        ULONG rpos = 0u;
+        static const WCHAR kRelPrefix[] = L"isp\\";
+        for (ULONG i = 0; kRelPrefix[i] && rpos + 2u < RTL_NUMBER_OF(rel); i++) rel[rpos++] = kRelPrefix[i];
+        for (ULONG i = 0; blob_name[i] && rpos + 1u < RTL_NUMBER_OF(rel); i++) rel[rpos++] = (WCHAR)(UCHAR)blob_name[i];
+        rel[rpos] = L'\0';
+        if (DadaFwDirBuildPath(rel, path, RTL_NUMBER_OF(path))) {
+            st = SbReadKernelFile(path, &raw, &raw_sz, DADA_SENSOR_MAX_REG_BLOB_BYTES);
+        }
+        if ((!NT_SUCCESS(st) || !raw) && DadaPkgDirBuildPath(rel, path, RTL_NUMBER_OF(path))) {
+            st = SbReadKernelFile(path, &raw, &raw_sz, DADA_SENSOR_MAX_REG_BLOB_BYTES);
+        }
     }
 
     if (NT_SUCCESS(st) && raw) {

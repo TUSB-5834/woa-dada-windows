@@ -10,6 +10,75 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DADA_WLAN_DIAG_CONTEXT, DadaWlanDiagContext);
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL DadaWlanSnapshot;
 EVT_WDF_OBJECT_CONTEXT_CLEANUP DadaWlanDiagCleanup;
 
+#include "../platform/pkg_dir.h"
+
+static int DadaHexNibble(UCHAR ch)
+{
+    if (ch >= '0' && ch <= '9') return (int)(ch - '0');
+    if (ch >= 'a' && ch <= 'f') return (int)(ch - 'a' + 10);
+    if (ch >= 'A' && ch <= 'F') return (int)(ch - 'A' + 10);
+    return -1;
+}
+
+static BOOLEAN DadaParseWlanMacFile(const UCHAR *buf, ULONG len, UCHAR outMac[6])
+{
+    if (!buf || !len) return FALSE;
+    /* Support raw 6-byte binary MAC */
+    if (len == 6u && DwrMacValid(buf, 6u)) {
+        RtlCopyMemory(outMac, buf, 6u);
+        return TRUE;
+    }
+    /* Support Android /mnt/vendor/persist/wlan/wlan_mac.bin ("wlan0=7438229779e4" or "74:38:22:97:79:e4") */
+    ULONG pos = 0u;
+    for (ULONG i = 0; i < len; i++) {
+        if (buf[i] == '=') {
+            pos = i + 1u;
+            break;
+        }
+    }
+    UCHAR mac[6];
+    ULONG count = 0u;
+    int hi = -1;
+    for (ULONG i = pos; i < len && count < 6u; i++) {
+        UCHAR ch = buf[i];
+        if (ch == '\r' || ch == '\n') break;
+        if (ch == ':' || ch == '-' || ch == ' ' || ch == '\t') continue;
+        int nib = DadaHexNibble(ch);
+        if (nib < 0) return FALSE;
+        if (hi < 0) {
+            hi = nib;
+        } else {
+            mac[count++] = (UCHAR)((hi << 4) | nib);
+            hi = -1;
+        }
+    }
+    if (count == 6u && DwrMacValid(mac, 6u)) {
+        RtlCopyMemory(outMac, mac, 6u);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOLEAN DadaReadWlanMacFromPath(PCWSTR filePath, UCHAR outMac[6])
+{
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK io;
+    HANDLE f = NULL;
+    RtlInitUnicodeString(&name, filePath);
+    InitializeObjectAttributes(&oa, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    NTSTATUS st = ZwCreateFile(&f, FILE_READ_DATA | SYNCHRONIZE, &oa, &io, NULL, 0,
+                               FILE_SHARE_READ, FILE_OPEN,
+                               FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+    if (!NT_SUCCESS(st)) return FALSE;
+    UCHAR buf[128];
+    RtlZeroMemory(buf, sizeof(buf));
+    st = ZwReadFile(f, NULL, NULL, NULL, &io, buf, sizeof(buf) - 1u, NULL, NULL);
+    ZwClose(f);
+    if (!NT_SUCCESS(st) || io.Information == 0) return FALSE;
+    return DadaParseWlanMacFile(buf, (ULONG)io.Information, outMac);
+}
+
 static VOID DadaWlanReadFactoryMac(WDFDRIVER driver, PWCN_DEVICE d)
 {
     DECLARE_CONST_UNICODE_STRING(value, L"FactoryMacAddress");
@@ -19,7 +88,7 @@ static VOID DadaWlanReadFactoryMac(WDFDRIVER driver, PWCN_DEVICE d)
     DECLARE_CONST_UNICODE_STRING(mhiLpmValue, L"EnableMhiLpm");
     DECLARE_CONST_UNICODE_STRING(mhiM3Value, L"EnableMhiM3");
     DECLARE_CONST_UNICODE_STRING(cestaValue, L"EnablePcieCesta");
-    WDFKEY key;
+    WDFKEY key = NULL;
     ULONG bytes = 0, type = 0, dword = 0;
     d->DadaFactoryMacValid = FALSE;
     d->StaPsDisabled = FALSE;
@@ -29,8 +98,28 @@ static VOID DadaWlanReadFactoryMac(WDFDRIVER driver, PWCN_DEVICE d)
     d->EnableMhiM3 = 0u;
     d->EnablePcieCesta = 0u;
     RtlZeroMemory(d->DadaFactoryMac, sizeof(d->DadaFactoryMac));
-    NTSTATUS status = WdfDriverOpenParametersRegistryKey(driver, KEY_READ,
+
+    /* 1. Prefer external extracted wlan_mac.bin (\SystemRoot\System32\drivers\dada-wlan\wlan_mac.bin),
+     *    then DadaFirmware extension INF (%13%\dada-wlan\wlan_mac.bin). */
+    BOOLEAN fromExternalFile = DadaReadWlanMacFromPath(L"\\SystemRoot\\System32\\drivers\\dada-wlan\\wlan_mac.bin",
+                                                       d->DadaFactoryMac);
+    if (!fromExternalFile) {
+        WCHAR fwMacPath[DADA_PKG_DIR_MAX_CHARS];
+        if (DadaFwDirBuildPath(L"dada-wlan\\wlan_mac.bin", fwMacPath, RTL_NUMBER_OF(fwMacPath)) &&
+            DadaReadWlanMacFromPath(fwMacPath, d->DadaFactoryMac)) {
+            fromExternalFile = TRUE;
+        }
+    }
+    if (fromExternalFile) {
+        d->DadaFactoryMacValid = TRUE;
+    }
+
+    NTSTATUS status = WdfDriverOpenParametersRegistryKey(driver, KEY_READ | KEY_SET_VALUE,
                                                         WDF_NO_OBJECT_ATTRIBUTES, &key);
+    if (!NT_SUCCESS(status)) {
+        status = WdfDriverOpenParametersRegistryKey(driver, KEY_READ,
+                                                    WDF_NO_OBJECT_ATTRIBUTES, &key);
+    }
     if (NT_SUCCESS(status)) {
         if (NT_SUCCESS(WdfRegistryQueryULong(key, &psValue, &dword)))
             d->StaPsDisabled = (dword == 0);
@@ -44,13 +133,27 @@ static VOID DadaWlanReadFactoryMac(WDFDRIVER driver, PWCN_DEVICE d)
             d->EnableMhiM3 = (dword <= 2u) ? dword : 2u;
         if (NT_SUCCESS(WdfRegistryQueryULong(key, &cestaValue, &dword)))
             d->EnablePcieCesta = (dword <= 2u) ? dword : 2u;
-        status = WdfRegistryQueryValue(key, &value, sizeof(d->DadaFactoryMac),
-                                      d->DadaFactoryMac, &bytes, &type);
+        if (fromExternalFile) {
+            /* Persist external wlan_mac.bin into Parameters\FactoryMacAddress for diagnostics/tools. */
+            (VOID)WdfRegistryAssignValue(key, &value, REG_BINARY, sizeof(d->DadaFactoryMac), d->DadaFactoryMac);
+        } else {
+            status = WdfRegistryQueryValue(key, &value, sizeof(d->DadaFactoryMac),
+                                          d->DadaFactoryMac, &bytes, &type);
+            if (NT_SUCCESS(status)) {
+                if (type == REG_BINARY && DwrMacValid(d->DadaFactoryMac, bytes))
+                    d->DadaFactoryMacValid = TRUE;
+                else status = STATUS_INVALID_PARAMETER;
+            }
+        }
         WdfRegistryClose(key);
-        if (NT_SUCCESS(status)) {
-            if (type == REG_BINARY && DwrMacValid(d->DadaFactoryMac, bytes))
-                d->DadaFactoryMacValid = TRUE;
-            else status = STATUS_INVALID_PARAMETER;
+    }
+    /* 3. Fallback to wlan_mac.bin packaged inside DriverStore (%13%\dada-wlan\wlan_mac.bin). */
+    if (!d->DadaFactoryMacValid) {
+        WCHAR pkgMacPath[DADA_PKG_DIR_MAX_CHARS];
+        if (DadaPkgDirBuildPath(L"dada-wlan\\wlan_mac.bin", pkgMacPath, RTL_NUMBER_OF(pkgMacPath)) &&
+            DadaReadWlanMacFromPath(pkgMacPath, d->DadaFactoryMac)) {
+            d->DadaFactoryMacValid = TRUE;
+            status = STATUS_SUCCESS;
         }
     }
     if (!d->DadaFactoryMacValid) RtlZeroMemory(d->DadaFactoryMac, sizeof(d->DadaFactoryMac));

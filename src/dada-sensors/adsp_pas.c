@@ -813,13 +813,18 @@ NTSTATUS DadaAdspBootFromWindows(DADA_ADSP_BOOT_REPLY *reply) {
         return STATUS_DEVICE_BUSY;
     }
 
+    /* Search order: external (C:\ProgramData\Dada\Sensors\adsp) -> DadaFirmware (%13%\sensors\adsp) -> own %13%\adsp. */
+    WCHAR fw_adsp_dir[DADA_PKG_DIR_MAX_CHARS];
     WCHAR pkg_adsp_dir[DADA_PKG_DIR_MAX_CHARS];
-    const WCHAR *kDirs[3];
+    const WCHAR *kDirs[4];
     ULONG kDirCount = 0u;
+    kDirs[kDirCount++] = L"\\??\\C:\\ProgramData\\Dada\\Sensors\\adsp";
+    if (DadaFwDirBuildPath(L"sensors\\adsp", fw_adsp_dir, RTL_NUMBER_OF(fw_adsp_dir))) {
+        kDirs[kDirCount++] = fw_adsp_dir;
+    }
     if (DadaPkgDirBuildPath(L"adsp", pkg_adsp_dir, RTL_NUMBER_OF(pkg_adsp_dir))) {
         kDirs[kDirCount++] = pkg_adsp_dir;
     }
-    kDirs[kDirCount++] = L"\\??\\C:\\ProgramData\\Dada\\Sensors\\adsp";
     kDirs[kDirCount++] = L"\\??\\C:\\Dada\\SensorsDeploy\\esp-adsp";
     const WCHAR *chosen_dir = NULL;
     for (ULONG i = 0; i < kDirCount; i++) {

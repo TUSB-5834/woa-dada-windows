@@ -187,6 +187,8 @@ extern PDRIVER_OBJECT DadaGpuDriverObject;
 #endif
 NTSTATUS GpuFirmware(PCWSTR name,PUCHAR *data,PULONG size);
 VOID GpuFirmwareFreeCache(VOID);
+VOID GpuSetUmdFirmwareDir(PCWSTR rawDir);
+BOOLEAN GpuBuildUmdFirmwarePath(PCWSTR name, WCHAR *outBuf, SIZE_T outChars);
 NTSTATUS GpuStart(GPU *gpu);
 VOID GpuStop(GPU *gpu);
 NTSTATUS GpuSubmit(GPU *gpu,GPU_BO *bo,ULONG offset,ULONG words);

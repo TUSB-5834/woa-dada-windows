@@ -16,6 +16,80 @@ typedef struct {
 } GPU_FW_CACHE_ENTRY;
 static GPU_FW_CACHE_ENTRY g_GpuFwCache[4];
 static volatile LONG g_GpuFwCacheLock;
+static WCHAR g_GpuUmdFwDir[260];
+
+static BOOLEAN GpuCharEqI(WCHAR a, WCHAR b) {
+    if (a >= L'A' && a <= L'Z') a = (WCHAR)(a - L'A' + L'a');
+    if (b >= L'A' && b <= L'Z') b = (WCHAR)(b - L'A' + L'a');
+    return a == b;
+}
+
+static PCWSTR GpuFindSubstrI(PCWSTR haystack, PCWSTR needle) {
+    if (!haystack || !needle || !*needle) return NULL;
+    for (PCWSTR p = haystack; *p; p++) {
+        PCWSTR a = p, b = needle;
+        while (*a && *b && GpuCharEqI(*a, *b)) { a++; b++; }
+        if (!*b) return p;
+    }
+    return NULL;
+}
+
+VOID GpuSetUmdFirmwareDir(PCWSTR rawDir) {
+    g_GpuUmdFwDir[0] = L'\0';
+    if (!rawDir || !rawDir[0]) return;
+    /* Trim trailing backslashes/whitespace from rawDir */
+    SIZE_T len = wcslen(rawDir);
+    while (len > 0 && (rawDir[len - 1] == L'\\' || rawDir[len - 1] == L'/' || rawDir[len - 1] == L' ')) {
+        len--;
+    }
+    if (len == 0) return;
+
+    WCHAR tmp[260];
+    if (len >= RTL_NUMBER_OF(tmp)) return;
+    RtlCopyMemory(tmp, rawDir, len * sizeof(WCHAR));
+    tmp[len] = L'\0';
+
+    UNICODE_STRING dst;
+    RtlInitEmptyUnicodeString(&dst, g_GpuUmdFwDir, sizeof(g_GpuUmdFwDir));
+
+    /* Normalize X:\Windows\System32\... -> \SystemRoot\System32\...\ so it works on any
+     * system drive letter and at earliest boot before DOS drive links. */
+    PCWSTR sys32 = GpuFindSubstrI(tmp, L"\\System32\\");
+    if (sys32 && tmp[0] != L'\\' && tmp[1] == L':') {
+        if (!NT_SUCCESS(RtlAppendUnicodeToString(&dst, L"\\SystemRoot")) ||
+            !NT_SUCCESS(RtlAppendUnicodeToString(&dst, sys32)) ||
+            !NT_SUCCESS(RtlAppendUnicodeToString(&dst, L"\\"))) {
+            g_GpuUmdFwDir[0] = L'\0';
+        }
+        return;
+    }
+    if (tmp[0] != L'\\' && tmp[1] == L':') {
+        if (!NT_SUCCESS(RtlAppendUnicodeToString(&dst, L"\\??\\")) ||
+            !NT_SUCCESS(RtlAppendUnicodeToString(&dst, tmp)) ||
+            !NT_SUCCESS(RtlAppendUnicodeToString(&dst, L"\\"))) {
+            g_GpuUmdFwDir[0] = L'\0';
+        }
+        return;
+    }
+    if (tmp[0] == L'\\') {
+        if (!NT_SUCCESS(RtlAppendUnicodeToString(&dst, tmp)) ||
+            !NT_SUCCESS(RtlAppendUnicodeToString(&dst, L"\\"))) {
+            g_GpuUmdFwDir[0] = L'\0';
+        }
+    }
+}
+
+BOOLEAN GpuBuildUmdFirmwarePath(PCWSTR name, WCHAR *outBuf, SIZE_T outChars) {
+    if (!name || !name[0] || !outBuf || outChars < 8 || !g_GpuUmdFwDir[0]) return FALSE;
+    UNICODE_STRING dst;
+    RtlInitEmptyUnicodeString(&dst, outBuf, (USHORT)(outChars * sizeof(WCHAR)));
+    if (!NT_SUCCESS(RtlAppendUnicodeToString(&dst, g_GpuUmdFwDir)) ||
+        !NT_SUCCESS(RtlAppendUnicodeToString(&dst, name))) {
+        outBuf[0] = L'\0';
+        return FALSE;
+    }
+    return TRUE;
+}
 
 VOID GpuFirmwareFreeCache(VOID) {
     while (InterlockedCompareExchange(&g_GpuFwCacheLock, 1, 0) != 0) {}
@@ -54,14 +128,46 @@ NTSTATUS GpuFirmware(PCWSTR name,PUCHAR *data,PULONG size) {
 
     UNICODE_STRING path;RtlInitUnicodeString(&path,name);
     HANDLE directory = NULL;
+    OBJECT_ATTRIBUTES attr;
+    IO_STATUS_BLOCK io;HANDLE file = NULL;
+    NTSTATUS status = STATUS_OBJECT_NAME_NOT_FOUND;
 #if defined(DADA_RENDER_ONLY) || defined(DADA_UNIFIED_GPU) || defined(QCDX_KM_8750)
-    NTSTATUS openStatus = IoGetDriverDirectory(DadaGpuDriverObject, DriverDirectoryImage, 0, &directory);
-    if (!NT_SUCCESS(openStatus)) return openStatus;
+    /* Search order:
+     *   1. External override directory (\SystemRoot\System32\drivers\dada-gpu\)
+     *   2. Adreno UMD extension DriverStore directory (HKR\FirmwareDir / UserModeDriverCompiler)
+     *   3. Own KMD DriverStore directory (%13%) fallback */
+    {
+        WCHAR extBuf[128];
+        UNICODE_STRING extPath;
+        RtlInitEmptyUnicodeString(&extPath, extBuf, sizeof(extBuf));
+        if (NT_SUCCESS(RtlAppendUnicodeToString(&extPath, L"\\SystemRoot\\System32\\drivers\\dada-gpu\\")) &&
+            NT_SUCCESS(RtlAppendUnicodeToString(&extPath, name))) {
+            InitializeObjectAttributes(&attr, &extPath, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+            status = ZwCreateFile(&file, FILE_GENERIC_READ, &attr, &io, NULL, 0, FILE_SHARE_READ, FILE_OPEN,
+                                  FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+        }
+    }
+    if (!NT_SUCCESS(status)) {
+        WCHAR umdBuf[300];
+        if (GpuBuildUmdFirmwarePath(name, umdBuf, RTL_NUMBER_OF(umdBuf))) {
+            UNICODE_STRING umdPath;
+            RtlInitUnicodeString(&umdPath, umdBuf);
+            InitializeObjectAttributes(&attr, &umdPath, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+            status = ZwCreateFile(&file, FILE_GENERIC_READ, &attr, &io, NULL, 0, FILE_SHARE_READ, FILE_OPEN,
+                                  FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+        }
+    }
+    if (!NT_SUCCESS(status)) {
+        NTSTATUS openStatus = IoGetDriverDirectory(DadaGpuDriverObject, DriverDirectoryImage, 0, &directory);
+        if (!NT_SUCCESS(openStatus)) return openStatus;
+        InitializeObjectAttributes(&attr,&path,OBJ_KERNEL_HANDLE|OBJ_CASE_INSENSITIVE,directory,NULL);
+        status=ZwCreateFile(&file,FILE_GENERIC_READ,&attr,&io,NULL,0,FILE_SHARE_READ,FILE_OPEN,FILE_SYNCHRONOUS_IO_NONALERT|FILE_NON_DIRECTORY_FILE,NULL,0);
+        if (directory) ZwClose(directory);
+    }
+#else
+    InitializeObjectAttributes(&attr,&path,OBJ_KERNEL_HANDLE|OBJ_CASE_INSENSITIVE,directory,NULL);
+    status=ZwCreateFile(&file,FILE_GENERIC_READ,&attr,&io,NULL,0,FILE_SHARE_READ,FILE_OPEN,FILE_SYNCHRONOUS_IO_NONALERT|FILE_NON_DIRECTORY_FILE,NULL,0);
 #endif
-    OBJECT_ATTRIBUTES attr;InitializeObjectAttributes(&attr,&path,OBJ_KERNEL_HANDLE|OBJ_CASE_INSENSITIVE,directory,NULL);
-    IO_STATUS_BLOCK io;HANDLE file;
-    NTSTATUS status=ZwCreateFile(&file,FILE_GENERIC_READ,&attr,&io,NULL,0,FILE_SHARE_READ,FILE_OPEN,FILE_SYNCHRONOUS_IO_NONALERT|FILE_NON_DIRECTORY_FILE,NULL,0);
-    if (directory) ZwClose(directory);
     if(!NT_SUCCESS(status))return status;
     FILE_STANDARD_INFORMATION info;
     status=ZwQueryInformationFile(file,&io,&info,sizeof(info),FileStandardInformation);

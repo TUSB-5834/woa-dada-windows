@@ -80,9 +80,14 @@ WcnReadFile (
     *Data = NULL;
     *Size = 0;
 
+    /* Prefer external extracted firmware (\SystemRoot\System32\drivers\dada-wlan\),
+     * falling back to DriverStore (%13%\dada-wlan\). */
+    RtlInitUnicodeString (&Name, Path);
+    InitializeObjectAttributes (&Attributes, &Name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    Status = ZwCreateFile (&File, GENERIC_READ | SYNCHRONIZE, &Attributes, &Iosb, NULL, FILE_ATTRIBUTE_NORMAL,
+                           FILE_SHARE_READ, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
 #ifdef DADA_WLAN
-    /* Prefer firmware packaged in DriverStore (%13%\dada-wlan\). */
-    {
+    if (!NT_SUCCESS(Status)) {
         const WCHAR *leaf = Path;
         for (const WCHAR *p = Path; *p; p++) {
             if (*p == L'\\' || *p == L'/') leaf = p + 1;
@@ -93,22 +98,24 @@ WcnReadFile (
         RtlInitEmptyUnicodeString(&relU, rel, sizeof(rel));
         if (*leaf &&
             NT_SUCCESS(RtlAppendUnicodeToString(&relU, L"dada-wlan\\")) &&
-            NT_SUCCESS(RtlAppendUnicodeToString(&relU, leaf)) &&
-            DadaPkgDirBuildPath(rel, pkgPath, RTL_NUMBER_OF(pkgPath))) {
-            RtlInitUnicodeString(&Name, pkgPath);
-            InitializeObjectAttributes(&Attributes, &Name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
-            Status = ZwCreateFile(&File, GENERIC_READ | SYNCHRONIZE, &Attributes, &Iosb, NULL, FILE_ATTRIBUTE_NORMAL,
-                                  FILE_SHARE_READ, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+            NT_SUCCESS(RtlAppendUnicodeToString(&relU, leaf))) {
+            /* 2. DadaFirmware extension INF DriverStore (%13%\dada-wlan\) */
+            if (DadaFwDirBuildPath(rel, pkgPath, RTL_NUMBER_OF(pkgPath))) {
+                RtlInitUnicodeString(&Name, pkgPath);
+                InitializeObjectAttributes(&Attributes, &Name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+                Status = ZwCreateFile(&File, GENERIC_READ | SYNCHRONIZE, &Attributes, &Iosb, NULL, FILE_ATTRIBUTE_NORMAL,
+                                      FILE_SHARE_READ, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+            }
+            /* 3. Own DriverStore (%13%\dada-wlan\) fallback */
+            if (!NT_SUCCESS(Status) && DadaPkgDirBuildPath(rel, pkgPath, RTL_NUMBER_OF(pkgPath))) {
+                RtlInitUnicodeString(&Name, pkgPath);
+                InitializeObjectAttributes(&Attributes, &Name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+                Status = ZwCreateFile(&File, GENERIC_READ | SYNCHRONIZE, &Attributes, &Iosb, NULL, FILE_ATTRIBUTE_NORMAL,
+                                      FILE_SHARE_READ, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+            }
         }
     }
-    if (!NT_SUCCESS(Status))
 #endif
-    {
-        RtlInitUnicodeString (&Name, Path);
-        InitializeObjectAttributes (&Attributes, &Name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
-        Status = ZwCreateFile (&File, GENERIC_READ | SYNCHRONIZE, &Attributes, &Iosb, NULL, FILE_ATTRIBUTE_NORMAL,
-                               FILE_SHARE_READ, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
-    }
     if (!NT_SUCCESS (Status)) {
         return Status;
     }

@@ -7,6 +7,7 @@
 #include "qtee_svc.h"
 #include <winioctl.h>
 #include <string.h>
+#include "../platform/fw_dir_um.h"
 
 #ifndef IOCTL_STORAGE_RPMB_COMMAND
 #define IOCTL_STORAGE_RPMB_COMMAND 0x002D1C98u
@@ -528,14 +529,21 @@ static dm_u32 qs_seed_tree_if_missing(const WCHAR *src_dir, const WCHAR *dst_dir
 }
 
 static void qs_seed_fp_persist_from_pkg(DADA_QTEE_SVC *svc) {
-    WCHAR pkg_dir[260];
-    if (!qs_query_service_dir(L"SYSTEM\\CurrentControlSet\\Services\\DadaFpOverlay", pkg_dir, 260u) &&
-        !qs_query_service_dir(L"SYSTEM\\CurrentControlSet\\Services\\dada_fp", pkg_dir, 260u)) {
-        return;
-    }
     WCHAR src_dir[MAX_PATH];
-    if (!qs_append_rel_w(src_dir, MAX_PATH, pkg_dir, "persist/fingerprint")) return;
-    if (!qs_dir_exists(src_dir)) return;
+    src_dir[0] = 0;
+    /* 1. Prefer DadaFirmware extension INF (%13%\fp\persist\fingerprint) */
+    if (!DadaFwUmBuildPath(L"fp\\persist\\fingerprint", src_dir, MAX_PATH) || !qs_dir_exists(src_dir)) {
+        src_dir[0] = 0;
+        /* 2. Fallback to dada_fp DriverStore (%13%\persist\fingerprint) */
+        WCHAR pkg_dir[260];
+        if ((qs_query_service_dir(L"SYSTEM\\CurrentControlSet\\Services\\DadaFpOverlay", pkg_dir, 260u) ||
+             qs_query_service_dir(L"SYSTEM\\CurrentControlSet\\Services\\dada_fp", pkg_dir, 260u)) &&
+            qs_append_rel_w(src_dir, MAX_PATH, pkg_dir, "persist/fingerprint") &&
+            !qs_dir_exists(src_dir)) {
+            src_dir[0] = 0;
+        }
+    }
+    if (!src_dir[0]) return;
 
     const WCHAR *dst_dir = L"C:\\ProgramData\\Dada\\Fp\\persist\\fingerprint";
     if (!qs_dir_exists(dst_dir) && qs_dir_exists(L"C:\\Dada\\fp\\persist\\fingerprint")) {

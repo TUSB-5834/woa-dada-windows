@@ -22,28 +22,35 @@ static NTSTATUS Load(PCWSTR name, BLOB *b) {
     IO_STATUS_BLOCK io;
     HANDLE f = NULL;
     NTSTATUS status = STATUS_OBJECT_NAME_NOT_FOUND;
-    /* Prefer firmware packaged in DriverStore (%13%\dada-bt\). */
-    WCHAR rel[96];
-    RtlInitEmptyUnicodeString(&u, rel, sizeof(rel));
-    if (NT_SUCCESS(RtlAppendUnicodeToString(&u, L"dada-bt\\")) &&
-        NT_SUCCESS(RtlAppendUnicodeToString(&u, name)) &&
-        DadaPkgDirBuildPath(rel, path, RTL_NUMBER_OF(path))) {
-        RtlInitUnicodeString(&u, path);
+    /* Prefer external extracted firmware (\SystemRoot\System32\drivers\dada-bt\),
+     * falling back to DriverStore (%13%\dada-bt\). */
+    RtlInitEmptyUnicodeString(&u, path, sizeof(path));
+    if (NT_SUCCESS(RtlAppendUnicodeToString(&u, QBT_FW_ROOT)) &&
+        NT_SUCCESS(RtlAppendUnicodeToString(&u, name))) {
         InitializeObjectAttributes(&oa, &u, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
         status = ZwCreateFile(&f, FILE_READ_DATA | SYNCHRONIZE, &oa, &io, NULL, 0, FILE_SHARE_READ, FILE_OPEN,
                               FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
     }
     if (!NT_SUCCESS(status)) {
-        RtlInitEmptyUnicodeString(&u, path, sizeof(path));
-        status = RtlAppendUnicodeToString(&u, QBT_FW_ROOT);
-        if (!NT_SUCCESS(status))
-            return status;
-        status = RtlAppendUnicodeToString(&u, name);
-        if (!NT_SUCCESS(status))
-            return status;
-        InitializeObjectAttributes(&oa, &u, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
-        status = ZwCreateFile(&f, FILE_READ_DATA | SYNCHRONIZE, &oa, &io, NULL, 0, FILE_SHARE_READ, FILE_OPEN,
-                              FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+        WCHAR rel[96];
+        RtlInitEmptyUnicodeString(&u, rel, sizeof(rel));
+        if (NT_SUCCESS(RtlAppendUnicodeToString(&u, L"dada-bt\\")) &&
+            NT_SUCCESS(RtlAppendUnicodeToString(&u, name))) {
+            /* 2. DadaFirmware extension INF DriverStore (%13%\dada-bt\) */
+            if (DadaFwDirBuildPath(rel, path, RTL_NUMBER_OF(path))) {
+                RtlInitUnicodeString(&u, path);
+                InitializeObjectAttributes(&oa, &u, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+                status = ZwCreateFile(&f, FILE_READ_DATA | SYNCHRONIZE, &oa, &io, NULL, 0, FILE_SHARE_READ, FILE_OPEN,
+                                      FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+            }
+            /* 3. Own DriverStore (%13%\dada-bt\) fallback */
+            if (!NT_SUCCESS(status) && DadaPkgDirBuildPath(rel, path, RTL_NUMBER_OF(path))) {
+                RtlInitUnicodeString(&u, path);
+                InitializeObjectAttributes(&oa, &u, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+                status = ZwCreateFile(&f, FILE_READ_DATA | SYNCHRONIZE, &oa, &io, NULL, 0, FILE_SHARE_READ, FILE_OPEN,
+                                      FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+            }
+        }
         if (!NT_SUCCESS(status))
             return status;
     }

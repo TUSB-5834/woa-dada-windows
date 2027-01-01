@@ -1126,14 +1126,19 @@ NTSTATUS DadaMpssBootFromWindows(DADA_MODEM_BOOT_REPLY *reply) {
         return STATUS_DEVICE_BUSY;
     }
 
+    /* Search order: external (C:\ProgramData\Dada\Modem\ro\firmware) -> DadaFirmware (%13%\modem\ro\firmware) -> own %13%\ro\firmware. */
+    WCHAR fw_dir[DADA_PKG_DIR_MAX_CHARS];
     WCHAR pkg_fw_dir[DADA_PKG_DIR_MAX_CHARS];
-    const WCHAR *kDirs[3];
+    const WCHAR *kDirs[4];
     ULONG kDirCount = 0u;
+    kDirs[kDirCount++] = L"\\??\\C:\\ProgramData\\Dada\\Modem\\ro\\firmware";
+    kDirs[kDirCount++] = L"\\??\\C:\\ProgramData\\Dada\\Modem\\firmware";
+    if (DadaFwDirBuildPath(L"modem\\ro\\firmware", fw_dir, RTL_NUMBER_OF(fw_dir))) {
+        kDirs[kDirCount++] = fw_dir;
+    }
     if (DadaPkgDirBuildPath(L"ro\\firmware", pkg_fw_dir, RTL_NUMBER_OF(pkg_fw_dir))) {
         kDirs[kDirCount++] = pkg_fw_dir;
     }
-    kDirs[kDirCount++] = L"\\??\\C:\\ProgramData\\Dada\\Modem\\ro\\firmware";
-    kDirs[kDirCount++] = L"\\??\\C:\\ProgramData\\Dada\\Modem\\firmware";
     const WCHAR *chosen_dir = NULL;
     for (ULONG i = 0; i < kDirCount; i++) {
         HANDLE h = NULL;
@@ -1572,14 +1577,19 @@ NTSTATUS DadaPasBootIpaFws(DADA_MODEM_BOOT_REPLY *reply) {
         return STATUS_INVALID_LEVEL;
     }
 
+    /* Search order: external (C:\ProgramData\Dada\Modem\ro\firmware) -> DadaFirmware (%13%\modem\ro\firmware) -> own %13%\ro\firmware. */
+    WCHAR fw_dir[DADA_PKG_DIR_MAX_CHARS];
     WCHAR pkg_fw_dir[DADA_PKG_DIR_MAX_CHARS];
-    const WCHAR *kDirs[3];
+    const WCHAR *kDirs[4];
     ULONG kDirCount = 0u;
+    kDirs[kDirCount++] = L"\\??\\C:\\ProgramData\\Dada\\Modem\\ro\\firmware";
+    kDirs[kDirCount++] = L"\\??\\C:\\ProgramData\\Dada\\Modem\\firmware";
+    if (DadaFwDirBuildPath(L"modem\\ro\\firmware", fw_dir, RTL_NUMBER_OF(fw_dir))) {
+        kDirs[kDirCount++] = fw_dir;
+    }
     if (DadaPkgDirBuildPath(L"ro\\firmware", pkg_fw_dir, RTL_NUMBER_OF(pkg_fw_dir))) {
         kDirs[kDirCount++] = pkg_fw_dir;
     }
-    kDirs[kDirCount++] = L"\\??\\C:\\ProgramData\\Dada\\Modem\\ro\\firmware";
-    kDirs[kDirCount++] = L"\\??\\C:\\ProgramData\\Dada\\Modem\\firmware";
     const WCHAR *chosen_dir = NULL;
     for (ULONG i = 0; i < kDirCount; i++) {
         HANDLE h = NULL;

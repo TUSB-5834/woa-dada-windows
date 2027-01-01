@@ -542,12 +542,52 @@ static BOOLEAN SyncExecDirql(PVOID host, GPU_DIRQL_ROUTINE routine, PVOID contex
     return routine(context);
 }
 
+static BOOLEAN QueryRegStringValue(HANDLE key, PCWSTR valName, WCHAR *outBuf, SIZE_T outChars) {
+    UCHAR raw[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + 520 * sizeof(WCHAR)];
+    PKEY_VALUE_PARTIAL_INFORMATION info = (PKEY_VALUE_PARTIAL_INFORMATION)raw;
+    UNICODE_STRING uname;
+    ULONG needed = 0;
+    RtlInitUnicodeString(&uname, valName);
+    NTSTATUS st = ZwQueryValueKey(key, &uname, KeyValuePartialInformation, info, sizeof(raw), &needed);
+    if (!NT_SUCCESS(st) || (info->Type != REG_SZ && info->Type != REG_EXPAND_SZ) || info->DataLength < sizeof(WCHAR)) {
+        return FALSE;
+    }
+    SIZE_T chars = info->DataLength / sizeof(WCHAR);
+    const WCHAR *src = (const WCHAR *)info->Data;
+    while (chars > 0 && src[chars - 1] == L'\0') chars--;
+    if (chars == 0 || chars >= outChars) return FALSE;
+    RtlCopyMemory(outBuf, src, chars * sizeof(WCHAR));
+    outBuf[chars] = L'\0';
+    return TRUE;
+}
+
+static VOID ReadUmdFirmwareDirFromRegistry(PDEVICE_OBJECT device) {
+    HANDLE key = NULL;
+    if (!NT_SUCCESS(IoOpenDeviceRegistryKey(device, PLUGPLAY_REGKEY_DRIVER, KEY_QUERY_VALUE, &key))) return;
+    WCHAR dirBuf[260];
+    if (QueryRegStringValue(key, L"FirmwareDir", dirBuf, RTL_NUMBER_OF(dirBuf))) {
+        GpuSetUmdFirmwareDir(dirBuf);
+    } else if (QueryRegStringValue(key, L"UserModeDriverCompiler", dirBuf, RTL_NUMBER_OF(dirBuf))) {
+        /* Fallback: strip filename from "%13%\qcdx12arm64xum.dll" -> "%13%" */
+        WCHAR *lastSlash = NULL;
+        for (WCHAR *p = dirBuf; *p; p++) {
+            if (*p == L'\\' || *p == L'/') lastSlash = p;
+        }
+        if (lastSlash && lastSlash > dirBuf) {
+            *lastSlash = L'\0';
+            GpuSetUmdFirmwareDir(dirBuf);
+        }
+    }
+    ZwClose(key);
+}
+
 static NTSTATUS AddDevice(PDEVICE_OBJECT device, PVOID *context) {
     DadaRenderRecord(DadaRenderAddDevice, STATUS_PENDING);
     QCDX_ADAPTER *a = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*a), QCDX_TAG);
     if (!a) return STATUS_INSUFFICIENT_RESOURCES;
 
     RegisterHardwareInfo(device);
+    ReadUmdFirmwareDirFromRegistry(device);
 
     GpuInitialize(&a->Hardware, Synchronize, a);
     a->Hardware.SyncExec = SyncExecDirql;

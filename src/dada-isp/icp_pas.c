@@ -2611,12 +2611,22 @@ static NTSTATUS BootOneIcpCore(ISP_CORE_RUNTIME *core, BOOLEAN set_remstate) {
     }
 
     /* Read .mdt header & validate ELF32 Xtensa segments against 8 MiB carveout.
-     * Prefer firmware packaged in DriverStore (%13%\firmware\). */
+     * Search order: external C:\ProgramData\Dada\Isp\firmware\ -> DadaFirmware (%13%\isp\firmware\) -> own %13%\firmware\. */
     st->Step = 2u;
     WCHAR pkg_prefix[DADA_PKG_DIR_MAX_CHARS];
     WCHAR path[320];
     const WCHAR *fw_prefix = core->FwPrefix;
-    if (DadaPkgDirBuildPath(core->CoreIndex == 0u ? L"firmware\\CAMERA_ICP" : L"firmware\\CAMERA_ICP_1",
+    FormatSegPath(path, RTL_NUMBER_OF(path), fw_prefix, 0u, TRUE);
+    if (!DadaPkgDirFileExists(path) &&
+        DadaFwDirBuildPath(core->CoreIndex == 0u ? L"isp\\firmware\\CAMERA_ICP" : L"isp\\firmware\\CAMERA_ICP_1",
+                           pkg_prefix, RTL_NUMBER_OF(pkg_prefix))) {
+        FormatSegPath(path, RTL_NUMBER_OF(path), pkg_prefix, 0u, TRUE);
+        if (DadaPkgDirFileExists(path)) {
+            fw_prefix = pkg_prefix;
+        }
+    }
+    if (fw_prefix == core->FwPrefix && !DadaPkgDirFileExists(path) &&
+        DadaPkgDirBuildPath(core->CoreIndex == 0u ? L"firmware\\CAMERA_ICP" : L"firmware\\CAMERA_ICP_1",
                             pkg_prefix, RTL_NUMBER_OF(pkg_prefix))) {
         FormatSegPath(path, RTL_NUMBER_OF(path), pkg_prefix, 0u, TRUE);
         if (DadaPkgDirFileExists(path)) {

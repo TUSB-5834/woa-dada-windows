@@ -2,6 +2,7 @@
 #include "voice_audio.h"
 #include <mmsystem.h>
 #include <string.h>
+#include "../platform/fw_dir_um.h"
 
 #define DADA_VOICE_GRAPH_ROOT_W  L"C:\\ProgramData\\Dada\\Modem\\ro\\voice-graph"
 #define DADA_AUDIO_DIAG_PATH_W   L"\\\\.\\DadaAudioDiag"
@@ -94,9 +95,22 @@ static dm_u32 load_and_pack_voice_graph(
     dm_u32 tx_spf_n = 0, tx_conn_n = 0, tx_cal_n = 0, tx_per_n = 0;
     dm_u32 packed_len = 0u;
 
-    /* Prefer voice-graph assets packaged alongside the service in DriverStore (%13%\ro\voice-graph). */
+    /* Search order: external -> DadaFirmware (%13%\modem\ro\voice-graph) -> own %13%\ro\voice-graph. */
     WCHAR vg_root[MAX_PATH] = {0};
-    {
+    if (GetFileAttributesW(L"C:\\ProgramData\\Dada\\Modem\\ro\\voice-graph\\voice-rx\\spf.bin") != INVALID_FILE_ATTRIBUTES) {
+        const WCHAR *fb = DADA_VOICE_GRAPH_ROOT_W;
+        size_t fl = 0u;
+        while (fb[fl]) fl++;
+        memcpy(vg_root, fb, (fl + 1u) * sizeof(WCHAR));
+    }
+    if (!vg_root[0]) {
+        WCHAR fw_probe[MAX_PATH] = {0};
+        if (DadaFwUmBuildPath(L"modem\\ro\\voice-graph\\voice-rx\\spf.bin", fw_probe, MAX_PATH) &&
+            GetFileAttributesW(fw_probe) != INVALID_FILE_ATTRIBUTES) {
+            (void)DadaFwUmBuildPath(L"modem\\ro\\voice-graph", vg_root, MAX_PATH);
+        }
+    }
+    if (!vg_root[0]) {
         WCHAR exe_path[MAX_PATH] = {0}, probe[MAX_PATH] = {0};
         DWORD en = GetModuleFileNameW(NULL, exe_path, MAX_PATH);
         if (en > 0u && en < MAX_PATH) {

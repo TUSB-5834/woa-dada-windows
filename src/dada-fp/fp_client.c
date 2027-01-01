@@ -6,6 +6,7 @@
 #include "fp_client.h"
 #include <stdarg.h>
 #include <string.h>
+#include "../platform/fw_dir_um.h"
 
 static void fmt_append_ch(char *dst, size_t cap, size_t *pos, char c) {
     if (*pos + 1u < cap) dst[(*pos)++] = c;
@@ -525,7 +526,17 @@ static int load_fingerpr_da_ta(void) {
     WCHAR pkg_mdt_path[260];
     const WCHAR *used_mdt_path = kTaMdtPath;
     uint8_t *mdt = NULL;
-    if (build_service_pkg_ta_mdt_path(L"SYSTEM\\CurrentControlSet\\Services\\DadaFpOverlay", pkg_mdt_path, 260u)) {
+    /* Search order: external -> legacy -> DadaFirmware (%13%\fp\firmware\) -> own %13%\firmware\. */
+    mdt = read_file_all(kTaMdtPath, &mdt_len);
+    if (!mdt) {
+        used_mdt_path = kLegacyTaMdtPath;
+        mdt = read_file_all(kLegacyTaMdtPath, &mdt_len);
+    }
+    if (!mdt && DadaFwUmBuildPath(L"fp\\firmware\\fingerpr_da.mdt", pkg_mdt_path, 260u)) {
+        mdt = read_file_all(pkg_mdt_path, &mdt_len);
+        if (mdt) used_mdt_path = pkg_mdt_path;
+    }
+    if (!mdt && build_service_pkg_ta_mdt_path(L"SYSTEM\\CurrentControlSet\\Services\\DadaFpOverlay", pkg_mdt_path, 260u)) {
         mdt = read_file_all(pkg_mdt_path, &mdt_len);
         if (mdt) used_mdt_path = pkg_mdt_path;
     }
@@ -536,14 +547,6 @@ static int load_fingerpr_da_ta(void) {
     if (!mdt && build_pkg_ta_mdt_path(pkg_mdt_path, 260u)) {
         mdt = read_file_all(pkg_mdt_path, &mdt_len);
         if (mdt) used_mdt_path = pkg_mdt_path;
-    }
-    if (!mdt) {
-        used_mdt_path = kTaMdtPath;
-        mdt = read_file_all(kTaMdtPath, &mdt_len);
-    }
-    if (!mdt) {
-        used_mdt_path = kLegacyTaMdtPath;
-        mdt = read_file_all(kLegacyTaMdtPath, &mdt_len);
     }
     if (!mdt) {
         FpClientLog("client", "load_ta: failed to read fingerpr_da.mdt");

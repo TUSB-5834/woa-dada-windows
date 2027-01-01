@@ -4,7 +4,7 @@ Class=Extension
 ClassGuid={e2f84ce7-8efa-411c-aa69-97454ca4cb57}
 Provider=%Provider%
 ExtensionId={D8B19A72-5C44-4E83-B9F1-875018100001}
-DriverVer=12/30/2026,32.0.181.0
+DriverVer=12/31/2026,32.0.181.1
 CatalogFile=qcadreno181_umd.cat
 PnpLockdown=1
 
@@ -27,6 +27,7 @@ HKR,,UserModeDriverCompiler,0x00000000,"%13%\qcdx12arm64xum.dll"
 HKR,,GpuStatisticsDriverName,0x00000000,"%13%\qcdxsdarm64x.dll"
 HKR,,VulkanDriverName,0x00000000,"%13%\qcvk_icd_arm64x.json"
 HKR,,OpenCLDriverName,0x00000000,"%13%\OpenCL_adreno.dll"
+HKR,,FirmwareDir,0x00000000,"%13%"
 
 [DestinationDirs]
 UmdFiles=13
@@ -59,6 +60,10 @@ qcvkarm64xum.dll=1
 qcvk_icd_arm64x.json=1
 qcdx_vk_layer_arm64.dll=1
 qcdx_vk_layer_arm64.json=1
+gen80000_gmu.bin=1
+gen80000_sqe.fw=1
+gen80000_aqe.fw=1
+vpu35_4v.mbn=1
 
 [UmdFiles]
 adreno_utils.dll
@@ -85,6 +90,10 @@ qcvkarm64xum.dll
 qcvk_icd_arm64x.json
 qcdx_vk_layer_arm64.dll
 qcdx_vk_layer_arm64.json
+gen80000_gmu.bin
+gen80000_sqe.fw
+gen80000_aqe.fw
+vpu35_4v.mbn
 
 [Strings]
 Provider="Xiaomi 15 WoA Project"

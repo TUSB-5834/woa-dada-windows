@@ -120,4 +120,90 @@ static __inline BOOLEAN DadaPkgDirFileExists(const WCHAR *ntPath) {
     return FALSE;
 }
 
+/* Query shared DadaFirmware extension INF DriverStore root from
+ * HKLM\SYSTEM\CurrentControlSet\Control\DadaFirmware\RootDir and build an NT path
+ * (\SystemRoot\System32\... or \??\X:\...) with optional relative suffix. */
+static __inline BOOLEAN DadaFwDirBuildPath(const WCHAR *rel, WCHAR *out, ULONG outChars) {
+    if (!out || outChars < 16u) return FALSE;
+    out[0] = L'\0';
+
+    DECLARE_CONST_UNICODE_STRING(keyPath, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\DadaFirmware");
+    DECLARE_CONST_UNICODE_STRING(valName, L"RootDir");
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, (PUNICODE_STRING)&keyPath, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    HANDLE hKey = NULL;
+    if (!NT_SUCCESS(ZwOpenKey(&hKey, KEY_READ, &oa))) return FALSE;
+
+    BOOLEAN ok = FALSE;
+    ULONG bufSize = 1088u;
+    UCHAR *buf = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, bufSize, 'wFkD');
+    if (buf) {
+        ULONG retLen = 0u;
+        NTSTATUS st = ZwQueryValueKey(hKey, (PUNICODE_STRING)&valName, KeyValuePartialInformation,
+                                      buf, bufSize, &retLen);
+        if (NT_SUCCESS(st)) {
+            PKEY_VALUE_PARTIAL_INFORMATION info = (PKEY_VALUE_PARTIAL_INFORMATION)buf;
+            if ((info->Type == REG_SZ || info->Type == REG_EXPAND_SZ) && info->DataLength >= sizeof(WCHAR)) {
+                ULONG wchars = info->DataLength / sizeof(WCHAR);
+                const WCHAR *src = (const WCHAR *)info->Data;
+                while (wchars > 0u && (src[wchars - 1u] == L'\0' || src[wchars - 1u] == L'\\' || src[wchars - 1u] == L'/')) {
+                    wchars--;
+                }
+                if (wchars > 0u) {
+                    /* Normalize X:\Windows\System32\... -> \SystemRoot\System32\... */
+                    ULONG pos = 0u;
+                    ULONG sys32Off = 0u;
+                    BOOLEAN hasSys32 = FALSE;
+                    if (wchars >= 12u && src[1] == L':') {
+                        for (ULONG i = 2u; i + 10u <= wchars; i++) {
+                            if (DadaPkgDirStartsWithCI(src + i, L"\\System32\\")) {
+                                sys32Off = i;
+                                hasSys32 = TRUE;
+                                break;
+                            }
+                        }
+                    }
+                    if (hasSys32) {
+                        const WCHAR *pfx = L"\\SystemRoot";
+                        while (*pfx && pos + 1u < outChars) out[pos++] = *pfx++;
+                        for (ULONG i = sys32Off; i < wchars && pos + 1u < outChars; i++) {
+                            out[pos++] = (src[i] == L'/') ? L'\\' : src[i];
+                        }
+                    } else if (wchars >= 3u && src[1] == L':' && (src[2] == L'\\' || src[2] == L'/')) {
+                        const WCHAR *pfx = L"\\??\\";
+                        while (*pfx && pos + 1u < outChars) out[pos++] = *pfx++;
+                        for (ULONG i = 0u; i < wchars && pos + 1u < outChars; i++) {
+                            out[pos++] = (src[i] == L'/') ? L'\\' : src[i];
+                        }
+                    } else if (src[0] == L'\\') {
+                        for (ULONG i = 0u; i < wchars && pos + 1u < outChars; i++) {
+                            out[pos++] = (src[i] == L'/') ? L'\\' : src[i];
+                        }
+                    }
+                    if (pos > 0u && pos + 1u < outChars) {
+                        if (rel && rel[0]) {
+                            while (*rel == L'\\' || *rel == L'/') rel++;
+                            if (*rel) {
+                                if (pos + 1u < outChars) out[pos++] = L'\\';
+                                while (*rel && pos + 1u < outChars) {
+                                    out[pos++] = (*rel == L'/') ? L'\\' : *rel;
+                                    rel++;
+                                }
+                            }
+                        }
+                        if ((!rel || !*rel) && pos < outChars) {
+                            out[pos] = L'\0';
+                            ok = TRUE;
+                        }
+                    }
+                }
+            }
+        }
+        ExFreePoolWithTag(buf, 'wFkD');
+    }
+    ZwClose(hKey);
+    if (!ok) out[0] = L'\0';
+    return ok;
+}
+
 #endif /* DADA_PLATFORM_PKG_DIR_H */

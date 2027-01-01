@@ -17,6 +17,7 @@
 #include "qtee_svc.h"
 #include "mbim_bridge.h"
 #include "ims_dcm_svc.h"
+#include "../platform/fw_dir_um.h"
 
 static HANDLE gStopEvent = NULL;
 static HANDLE gDev = INVALID_HANDLE_VALUE;
@@ -256,9 +257,20 @@ static void seed_cow_efs(MODEM_SVC_CTX *ctx) {
             continue;
         }
         ensure_dirs_for_file(rw_p);
-        if (GetFileAttributesW(rw_p) == INVALID_FILE_ATTRIBUTES &&
-            GetFileAttributesW(ro_p) != INVALID_FILE_ATTRIBUTES) {
-            CopyFileW(ro_p, rw_p, TRUE);
+        WIN32_FILE_ATTRIBUTE_DATA ro_ad, rw_ad;
+        if (GetFileAttributesExW(ro_p, GetFileExInfoStandard, &ro_ad) &&
+            !(ro_ad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            int need_copy = 0;
+            if (!GetFileAttributesExW(rw_p, GetFileExInfoStandard, &rw_ad)) {
+                need_copy = 1;
+            } else if (rw_ad.nFileSizeHigh < ro_ad.nFileSizeHigh ||
+                       (rw_ad.nFileSizeHigh == ro_ad.nFileSizeHigh && rw_ad.nFileSizeLow < ro_ad.nFileSizeLow)) {
+                /* Re-seed if an earlier boot left a truncated/corrupt EFS file (e.g. 4 MiB vs 8 MiB). */
+                need_copy = 1;
+            }
+            if (need_copy) {
+                CopyFileW(ro_p, rw_p, FALSE);
+            }
         }
     }
 }
@@ -824,10 +836,24 @@ static void run_modem_loop(int no_boot) {
     memset(&ctx, 0, sizeof(ctx));
     memset(&qtee_svc, 0, sizeof(qtee_svc));
     memset(&mink_bridge, 0, sizeof(mink_bridge));
+    /* Search order: external (C:\ProgramData\Dada\Modem\ro) -> DadaFirmware (%13%\modem\ro) -> own %13%\ro.
+     * On first boot (OOBE), PnP may finish applying dada_firmware.inf a couple seconds after SCM starts
+     * dada_modem_service. Wait up to 60s so we NEVER boot MPSS or create empty EFS before firmware is ready. */
     const WCHAR *ro = L"C:\\ProgramData\\Dada\\Modem\\ro";
     const WCHAR *rw = L"C:\\ProgramData\\Dada\\Modem\\rw";
     WCHAR pkg_ro[MAX_PATH] = {0}, pkg_probe[MAX_PATH] = {0}, pkg_pfm[MAX_PATH] = {0};
-    {
+    for (int wait_i = 0; wait_i < 240; wait_i++) {
+        if (GetFileAttributesW(L"C:\\ProgramData\\Dada\\Modem\\ro\\pd") != INVALID_FILE_ATTRIBUTES) {
+            ro = L"C:\\ProgramData\\Dada\\Modem\\ro";
+            break;
+        }
+        if (DadaFwUmBuildPath(L"modem\\ro\\pd", pkg_probe, MAX_PATH) &&
+            GetFileAttributesW(pkg_probe) != INVALID_FILE_ATTRIBUTES &&
+            DadaFwUmBuildPath(L"modem\\ro", pkg_ro, MAX_PATH)) {
+            (void)DadaFwUmBuildPath(L"modem\\ro\\pfm\\licenses", pkg_pfm, MAX_PATH);
+            ro = pkg_ro;
+            break;
+        }
         WCHAR exe_path[MAX_PATH] = {0};
         DWORD en = GetModuleFileNameW(NULL, exe_path, MAX_PATH);
         if (en > 0 && en < MAX_PATH) {
@@ -850,9 +876,12 @@ static void run_modem_loop(int no_boot) {
                 pkg_pfm[p + q] = L'\0';
                 if (GetFileAttributesW(pkg_probe) != INVALID_FILE_ATTRIBUTES) {
                     ro = pkg_ro;
+                    break;
                 }
             }
         }
+        if (gStopEvent && WaitForSingleObject(gStopEvent, 250) == WAIT_OBJECT_0) break;
+        if (!gStopEvent) Sleep(250);
     }
     memcpy(ctx.RoRoot, ro, (w_len(ro) + 1) * sizeof(WCHAR));
     memcpy(ctx.RwRoot, rw, (w_len(rw) + 1) * sizeof(WCHAR));
