@@ -31,7 +31,7 @@ static NTSTATUS MapCoreErr(int rc) {
 }
 
 static VOID DnReadCanceledOnQueue(WDFQUEUE queue, WDFREQUEST request) {
-    DN_KM_CONTEXT *c = DnKmContext(WdfIoQueueGetDevice(queue));
+    DN_KM_CONTEXT *c = DnKmContext(DnControlContext(WdfIoQueueGetDevice(queue))->parent);
     InterlockedDecrement(&c->pending_read_count);
     WdfRequestComplete(request, STATUS_CANCELLED);
 }
@@ -47,7 +47,7 @@ static VOID TryDeliverRxFrames(DN_KM_CONTEXT *c) {
         WDFREQUEST req = NULL;
 
         WdfWaitLockAcquire(c->io_lock, NULL);
-        if (!c->core.running ||
+        if (InterlockedCompareExchange(&c->stopping, 0, 0) != 0 || !c->core.running ||
             (!dn_has_pending_rx(&c->core) && (!c->core.io.get_irq || c->core.io.get_irq(c) <= 0))) {
             WdfWaitLockRelease(c->io_lock);
             return;
@@ -59,17 +59,20 @@ static VOID TryDeliverRxFrames(DN_KM_CONTEXT *c) {
         }
         InterlockedDecrement(&c->pending_read_count);
         rc = dn_receive_nci(&c->core, frame, &frame_len);
-        WdfWaitLockRelease(c->io_lock);
-
         if (rc == DN_ERR_SKIP) {
-            /* Filtered ST diagnostic notification: re-queue the caller's read request */
-            NTSTATUS fwd = WdfRequestForwardToIoQueue(req, c->pending_reads);
-            if (NT_SUCCESS(fwd))
-                InterlockedIncrement(&c->pending_read_count);
-            else
-                WdfRequestComplete(req, fwd);
+            /* A retrieved manual-queue request must be requeued, not forwarded to itself.
+             * Publish the count before WDF can invoke the cancellation callback. Keep
+             * io_lock until the request is queued so session stop cannot miss it. */
+            InterlockedIncrement(&c->pending_read_count);
+            NTSTATUS requeue = WdfRequestRequeue(req);
+            if (!NT_SUCCESS(requeue))
+                InterlockedDecrement(&c->pending_read_count);
+            WdfWaitLockRelease(c->io_lock);
+            if (!NT_SUCCESS(requeue))
+                WdfRequestComplete(req, requeue);
             continue;
         }
+        WdfWaitLockRelease(c->io_lock);
 
         if (rc != DN_OK) {
             WdfRequestComplete(req, MapCoreErr(rc));
@@ -158,14 +161,19 @@ static VOID DnControlIoctl(WDFQUEUE queue, WDFREQUEST request, size_t out_len, s
             WdfRequestComplete(request, STATUS_BUFFER_TOO_SMALL);
             return;
         }
+        /* Serialize the running check and enqueue with session/D0 shutdown. */
+        WdfWaitLockAcquire(c->io_lock, NULL);
         if (InterlockedCompareExchange(&c->stopping, 0, 0) != 0 || !c->core.running) {
+            WdfWaitLockRelease(c->io_lock);
             WdfRequestComplete(request, STATUS_DEVICE_NOT_READY);
             return;
         }
         InterlockedIncrement(&c->pending_read_count);
         status = WdfRequestForwardToIoQueue(request, c->pending_reads);
-        if (!NT_SUCCESS(status)) {
+        if (!NT_SUCCESS(status))
             InterlockedDecrement(&c->pending_read_count);
+        WdfWaitLockRelease(c->io_lock);
+        if (!NT_SUCCESS(status)) {
             WdfRequestComplete(request, status);
             return;
         }
@@ -199,8 +207,13 @@ static VOID DnControlIoctl(WDFQUEUE queue, WDFREQUEST request, size_t out_len, s
             WdfRequestComplete(request, STATUS_INVALID_PARAMETER);
             return;
         }
-        PurgePendingReads(c);
         WdfWaitLockAcquire(c->io_lock, NULL);
+        if (InterlockedCompareExchange(&c->stopping, 0, 0) != 0) {
+            WdfWaitLockRelease(c->io_lock);
+            WdfRequestComplete(request, STATUS_DEVICE_NOT_READY);
+            return;
+        }
+        PurgePendingReads(c);
         status = DnHardwarePowerOn(c);
         if (NT_SUCCESS(status)) {
             int rc = dn_open(&c->core);
@@ -222,8 +235,8 @@ static VOID DnControlIoctl(WDFQUEUE queue, WDFREQUEST request, size_t out_len, s
         }
         WdfWaitLockAcquire(c->io_lock, NULL);
         dn_close(&c->core);
-        WdfWaitLockRelease(c->io_lock);
         PurgePendingReads(c);
+        WdfWaitLockRelease(c->io_lock);
         KeSetEvent(&c->poll_wake, IO_NO_INCREMENT, FALSE);
         WdfRequestComplete(request, STATUS_SUCCESS);
         return;
@@ -238,7 +251,7 @@ static VOID DnControlIoctl(WDFQUEUE queue, WDFREQUEST request, size_t out_len, s
         status = WdfRequestRetrieveOutputBuffer(request, sizeof(*res), (PVOID *)&res, NULL);
         if (NT_SUCCESS(status)) {
             WdfWaitLockAcquire(c->io_lock, NULL);
-            if (c->core.running) {
+            if (InterlockedCompareExchange(&c->stopping, 0, 0) != 0 || c->core.running) {
                 WdfWaitLockRelease(c->io_lock);
                 WdfRequestComplete(request, STATUS_DEVICE_BUSY);
                 return;
@@ -309,12 +322,28 @@ static VOID DnControlCleanup(WDFOBJECT object) {
         WdfObjectDereference(parent);
 }
 
+static VOID StopPollThread(DN_KM_CONTEXT *c) {
+    InterlockedExchange(&c->stopping, 1);
+    KeSetEvent(&c->poll_wake, IO_NO_INCREMENT, FALSE);
+    if (c->poll_thread) {
+        KeWaitForSingleObject(c->poll_thread, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(c->poll_thread);
+        c->poll_thread = NULL;
+    }
+}
+
 static VOID DestroyControlDevice(DN_KM_CONTEXT *c) {
+    /* Also covers partial Add/D0Entry failure paths before normal D0Exit. */
+    StopPollThread(c);
     if (c->control_device) {
         WDFQUEUE q = WdfDeviceGetDefaultQueue(c->control_device);
         if (q)
             WdfIoQueuePurgeSynchronously(q);
+        /* Drain forwarded reads and cancellation callbacks before deleting their owner. */
+        if (c->pending_reads)
+            WdfIoQueuePurgeSynchronously(c->pending_reads);
         WdfObjectDelete(c->control_device);
+        c->pending_reads = NULL;
         c->control_device = NULL;
     }
 }
@@ -369,6 +398,15 @@ static NTSTATUS CreateControlDevice(WDFDRIVER driver, WDFDEVICE parent, DN_KM_CO
     if (!NT_SUCCESS(status))
         return status;
 
+    WDF_IO_QUEUE_CONFIG rqcfg;
+    WDF_IO_QUEUE_CONFIG_INIT(&rqcfg, WdfIoQueueDispatchManual);
+    rqcfg.PowerManaged = WdfFalse;
+    rqcfg.EvtIoCanceledOnQueue = DnReadCanceledOnQueue;
+    /* Forwarded reads must stay on the same WDFDEVICE as the default queue. */
+    status = WdfIoQueueCreate(ctrl, &rqcfg, WDF_NO_OBJECT_ATTRIBUTES, &c->pending_reads);
+    if (!NT_SUCCESS(status))
+        return status;
+
     WdfControlFinishInitializing(ctrl);
     return STATUS_SUCCESS;
 }
@@ -395,17 +433,36 @@ static NTSTATUS DnKmStart(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
     DN_KM_CONTEXT *c = DnKmContext(device);
 
     /* Never touch hardware MMIO automatically inside D0Entry; power on only on IOCTL demand */
+    /* Do not admit sessions/reads until both creation and thread tracking succeed. */
+    WdfWaitLockAcquire(c->io_lock, NULL);
     InterlockedExchange(&c->stopping, 0);
     if (!c->poll_thread) {
         HANDLE h = NULL;
-        NTSTATUS st = PsCreateSystemThread(&h, THREAD_ALL_ACCESS, NULL, NULL, NULL, PollWorkerThread, c);
+        PKTHREAD thread = NULL;
+        OBJECT_ATTRIBUTES thread_attrs;
+        InitializeObjectAttributes(&thread_attrs, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+        NTSTATUS st = PsCreateSystemThread(&h, THREAD_ALL_ACCESS, &thread_attrs, NULL, NULL, PollWorkerThread, c);
         if (!NT_SUCCESS(st)) {
+            InterlockedExchange(&c->stopping, 1);
+            WdfWaitLockRelease(c->io_lock);
             DnRecordProbe(c, st);
             return st;
         }
-        ObReferenceObjectByHandle(h, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID *)&c->poll_thread, NULL);
+        st = ObReferenceObjectByHandle(h, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID *)&thread, NULL);
+        if (!NT_SUCCESS(st)) {
+            InterlockedExchange(&c->stopping, 1);
+            KeSetEvent(&c->poll_wake, IO_NO_INCREMENT, FALSE);
+            WdfWaitLockRelease(c->io_lock);
+            /* The handle still owns the thread even when object referencing fails. */
+            (void)ZwWaitForSingleObject(h, FALSE, NULL);
+            ZwClose(h);
+            DnRecordProbe(c, st);
+            return st;
+        }
+        c->poll_thread = thread;
         ZwClose(h);
     }
+    WdfWaitLockRelease(c->io_lock);
 
     DnRecordProbe(c, STATUS_SUCCESS);
     return STATUS_SUCCESS;
@@ -414,18 +471,12 @@ static NTSTATUS DnKmStart(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
 static NTSTATUS DnKmStop(WDFDEVICE device, WDF_POWER_DEVICE_STATE target) {
     UNREFERENCED_PARAMETER(target);
     DN_KM_CONTEXT *c = DnKmContext(device);
-    InterlockedExchange(&c->stopping, 1);
-    KeSetEvent(&c->poll_wake, IO_NO_INCREMENT, FALSE);
-    if (c->poll_thread) {
-        KeWaitForSingleObject(c->poll_thread, Executive, KernelMode, FALSE, NULL);
-        ObDereferenceObject(c->poll_thread);
-        c->poll_thread = NULL;
-    }
+    StopPollThread(c);
     WdfWaitLockAcquire(c->io_lock, NULL);
     dn_close(&c->core);
     DnHardwarePowerOff(c);
-    WdfWaitLockRelease(c->io_lock);
     PurgePendingReads(c);
+    WdfWaitLockRelease(c->io_lock);
     return STATUS_SUCCESS;
 }
 
@@ -458,6 +509,7 @@ static NTSTATUS DnKmAdd(WDFDRIVER driver, PWDFDEVICE_INIT init) {
 
     DN_KM_CONTEXT *c = DnKmContext(device);
     c->device = device;
+    c->stopping = 1;
     KeInitializeEvent(&c->poll_wake, SynchronizationEvent, FALSE);
 
     DN_IO io;
@@ -467,14 +519,6 @@ static NTSTATUS DnKmAdd(WDFDRIVER driver, PWDFDEVICE_INIT init) {
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
     attrs.ParentObject = device;
     st = WdfWaitLockCreate(&attrs, &c->io_lock);
-    if (!NT_SUCCESS(st))
-        return st;
-
-    WDF_IO_QUEUE_CONFIG rqcfg;
-    WDF_IO_QUEUE_CONFIG_INIT(&rqcfg, WdfIoQueueDispatchManual);
-    rqcfg.PowerManaged = WdfFalse;
-    rqcfg.EvtIoCanceledOnQueue = DnReadCanceledOnQueue;
-    st = WdfIoQueueCreate(device, &rqcfg, WDF_NO_OBJECT_ATTRIBUTES, &c->pending_reads);
     if (!NT_SUCCESS(st))
         return st;
 
