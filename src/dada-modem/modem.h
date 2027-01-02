@@ -88,6 +88,8 @@
 #define DADA_IPA_SMMU_SID_1         0x4A2u
 
 /* Transport (SMEM / SMP2P / GLINK / QRTR / AT) */
+VOID DadaModemTransportInitialize(VOID);
+VOID DadaModemTransportResume(VOID);
 NTSTATUS DadaModemTransportStart(VOID);
 VOID DadaModemTransportStop(VOID);
 VOID DadaModemTransportWake(VOID);

@@ -363,6 +363,7 @@ static NTSTATUS ModemD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) 
     MODEM_DEVICE_CONTEXT *ctx = ModemContext(device);
     /* Lazy init: touch zero hardware / allocate zero pool / start zero threads at OS boot. */
     DadaIpaSetDevice(device);
+    DadaModemTransportResume();
     ctx->Active = 1u;
     return STATUS_SUCCESS;
 }
@@ -371,16 +372,16 @@ static NTSTATUS ModemD0Exit(WDFDEVICE device, WDF_POWER_DEVICE_STATE target) {
     UNREFERENCED_PARAMETER(target);
     MODEM_DEVICE_CONTEXT *ctx = ModemContext(device);
     ctx->Active = 0u;
-    DadaIpaStop();
     DadaModemTransportStop();
+    DadaIpaStop();
     return STATUS_SUCCESS;
 }
 
 static VOID ModemCleanup(WDFOBJECT object) {
     UNREFERENCED_PARAMETER(object);
     DadaQteeCleanup();
-    DadaIpaStop();
     DadaModemTransportStop();
+    DadaIpaStop();
     DadaMpssCleanup();
 }
 
@@ -422,6 +423,7 @@ static NTSTATUS ModemDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init) {
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING path) {
+    DadaModemTransportInitialize();
     WDF_DRIVER_CONFIG config;
     WDF_DRIVER_CONFIG_INIT(&config, ModemDeviceAdd);
     config.DriverPoolTag = 'MdaD';
