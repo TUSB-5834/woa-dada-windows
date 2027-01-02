@@ -12,6 +12,9 @@ typedef unsigned long ULONG;
 typedef unsigned long ULONG_PTR;
 typedef long LONG;
 typedef int WDF_POWER_DEVICE_STATE;
+typedef void *HANDLE;
+typedef void *PKTHREAD;
+typedef struct { int flags; } OBJECT_ATTRIBUTES;
 typedef struct device *WDFDEVICE;
 typedef struct queue *WDFQUEUE;
 typedef struct request *WDFREQUEST;
@@ -64,6 +67,9 @@ struct request {
 #define IO_NO_INCREMENT 0
 #define Executive 0
 #define KernelMode 0
+#define THREAD_ALL_ACCESS 1
+#define OBJ_KERNEL_HANDLE 2
+#define InitializeObjectAttributes(a,n,f,r,s) ((a)->flags = (f))
 #define UNREFERENCED_PARAMETER(x) ((void)(x))
 #define RtlCopyMemory memcpy
 #define RtlZeroMemory(p,n) memset(p, 0, n)
@@ -72,6 +78,9 @@ static DN_KM_CONTEXT c;
 static struct device parent, ctrl;
 static struct queue incoming, pending;
 static int lock, cancel_on_submit, fail_submit, stop_on_acquire, stop_after_receive;
+static int fail_thread_create, fail_thread_reference, thread_waits, thread_closes;
+static void *thread_type;
+static void **PsThreadType = &thread_type;
 static uint8_t stream[64];
 static size_t stream_pos, stream_len;
 static void DnReadCanceledOnQueue(WDFQUEUE q, WDFREQUEST r);
@@ -137,6 +146,24 @@ static void KeWaitForSingleObject(void *thread, int reason, int mode, int alert,
     (void)thread; (void)reason; (void)mode; (void)alert; (void)timeout; assert(c.stopping);
 }
 static void ObDereferenceObject(void *thread) { (void)thread; }
+static void PollWorkerThread(PVOID ctx) { (void)ctx; }
+static NTSTATUS PsCreateSystemThread(HANDLE *h, int access, OBJECT_ATTRIBUTES *attrs,
+                                    void *process, void *id, void (*entry)(PVOID), PVOID ctx) {
+    (void)access; (void)process; (void)id; (void)entry; (void)ctx;
+    assert(lock && attrs->flags == OBJ_KERNEL_HANDLE);
+    if (fail_thread_create) return STATUS_UNSUCCESSFUL;
+    *h = &thread_type; return STATUS_SUCCESS;
+}
+static NTSTATUS ObReferenceObjectByHandle(HANDLE h, int access, void *type,
+                                         int mode, PVOID *out, void *info) {
+    (void)access; (void)type; (void)mode; (void)info; assert(lock);
+    if (fail_thread_reference) return STATUS_UNSUCCESSFUL;
+    *out = h; return STATUS_SUCCESS;
+}
+static NTSTATUS ZwWaitForSingleObject(HANDLE h, int alert, void *timeout) {
+    (void)h; (void)alert; (void)timeout; assert(c.stopping && !lock); ++thread_waits; return STATUS_SUCCESS;
+}
+static void ZwClose(HANDLE h) { (void)h; ++thread_closes; }
 static WDFQUEUE WdfDeviceGetDefaultQueue(WDFDEVICE d) { return d->default_queue; }
 static void WdfIoQueuePurgeSynchronously(WDFQUEUE q) {
     assert(c.stopping && !c.poll_thread);
@@ -169,6 +196,7 @@ static void setup(void) {
     memset(&ctrl, 0, sizeof(ctrl)); memset(&incoming, 0, sizeof(incoming));
     memset(&pending, 0, sizeof(pending));
     lock = cancel_on_submit = fail_submit = stop_on_acquire = stop_after_receive = 0;
+    fail_thread_create = fail_thread_reference = thread_waits = thread_closes = 0;
     stream_pos = stream_len = 0;
     parent.km = &c; ctrl.control = 1; ctrl.ctx.parent = &parent;
     incoming.device = pending.device = &ctrl; pending.manual = 1;
@@ -222,6 +250,23 @@ int main(void) {
     submit(&r); assert(r.completed && r.status == STATUS_DEVICE_NOT_READY);
     setup(); submit(&r); c.poll_thread = &r; DestroyControlDevice(&c);
     assert(r.completed && !c.pending_read_count && ctrl.deleted && !c.pending_reads && !c.control_device);
+    /* Failed D0 startup never leaves an untracked worker or admits new reads. */
+    setup(); fail_thread_create = 1;
+    assert(DnKmStart(&parent, 0) == STATUS_UNSUCCESSFUL && c.stopping && !c.poll_thread && !lock);
+    assert(!thread_waits && !thread_closes);
+    setup(); fail_thread_reference = 1;
+    assert(DnKmStart(&parent, 0) == STATUS_UNSUCCESSFUL && c.stopping && !c.poll_thread && !lock);
+    assert(thread_waits == 1 && thread_closes == 1);
+    submit(&r); assert(r.completed && r.status == STATUS_DEVICE_NOT_READY);
+    setup(); assert(DnKmStart(&parent, 0) == STATUS_SUCCESS && !c.stopping && c.poll_thread && !lock);
+    assert(!thread_waits && thread_closes == 1); DnKmStop(&parent, 0);
+    /* Multiple outstanding reads retain balanced counts through queued cancellation. */
+    struct request second, cancelled;
+    setup(); submit(&r); submit(&second); submit(&cancelled);
+    assert(c.pending_read_count == 3 && pending.count == 3);
+    --pending.count; cancelled.queued = 0; DnReadCanceledOnQueue(&pending, &cancelled);
+    feed(frame, sizeof(frame)); feed(frame, sizeof(frame)); TryDeliverRxFrames(&c);
+    assert(r.completed && second.completed && cancelled.completed && !c.pending_read_count && !pending.count);
     puts("NFC queue ownership, delivery, cancellation and shutdown passed");
     return 0;
 }

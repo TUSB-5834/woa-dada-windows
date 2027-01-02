@@ -37,7 +37,7 @@ def main():
     assert "WdfIoQueueCreate(device," not in source
     functions = ["MapCoreErr", "DnReadCanceledOnQueue", "TryDeliverRxFrames",
                  "PurgePendingReads", "DnControlIoctl", "StopPollThread",
-                 "DestroyControlDevice", "DnKmStop"]
+                 "DestroyControlDevice", "DnKmStart", "DnKmStop"]
     with tempfile.TemporaryDirectory(prefix="dada-nfc-queue-") as temp:
         temp = Path(temp)
         (temp / "km_queue_handlers.h").write_text(

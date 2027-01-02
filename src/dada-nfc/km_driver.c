@@ -433,17 +433,36 @@ static NTSTATUS DnKmStart(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
     DN_KM_CONTEXT *c = DnKmContext(device);
 
     /* Never touch hardware MMIO automatically inside D0Entry; power on only on IOCTL demand */
+    /* Do not admit sessions/reads until both creation and thread tracking succeed. */
+    WdfWaitLockAcquire(c->io_lock, NULL);
     InterlockedExchange(&c->stopping, 0);
     if (!c->poll_thread) {
         HANDLE h = NULL;
-        NTSTATUS st = PsCreateSystemThread(&h, THREAD_ALL_ACCESS, NULL, NULL, NULL, PollWorkerThread, c);
+        PKTHREAD thread = NULL;
+        OBJECT_ATTRIBUTES thread_attrs;
+        InitializeObjectAttributes(&thread_attrs, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+        NTSTATUS st = PsCreateSystemThread(&h, THREAD_ALL_ACCESS, &thread_attrs, NULL, NULL, PollWorkerThread, c);
         if (!NT_SUCCESS(st)) {
+            InterlockedExchange(&c->stopping, 1);
+            WdfWaitLockRelease(c->io_lock);
             DnRecordProbe(c, st);
             return st;
         }
-        ObReferenceObjectByHandle(h, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID *)&c->poll_thread, NULL);
+        st = ObReferenceObjectByHandle(h, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID *)&thread, NULL);
+        if (!NT_SUCCESS(st)) {
+            InterlockedExchange(&c->stopping, 1);
+            KeSetEvent(&c->poll_wake, IO_NO_INCREMENT, FALSE);
+            WdfWaitLockRelease(c->io_lock);
+            /* The handle still owns the thread even when object referencing fails. */
+            (void)ZwWaitForSingleObject(h, FALSE, NULL);
+            ZwClose(h);
+            DnRecordProbe(c, st);
+            return st;
+        }
+        c->poll_thread = thread;
         ZwClose(h);
     }
+    WdfWaitLockRelease(c->io_lock);
 
     DnRecordProbe(c, STATUS_SUCCESS);
     return STATUS_SUCCESS;
