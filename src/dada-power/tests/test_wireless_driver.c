@@ -17,7 +17,7 @@ enum { DP_PROP_WLS_SUSPEND, DP_PROP_WLS_ICL, DP_PROP_INPUT_SUSPEND,
 typedef struct { dp_u32 PowerGood, CommOk, RxTempC, PowerMode, VoutMv; } TELEMETRY;
 typedef struct {
     int Pmic, Lock, I2c11;
-    BOOLEAN HasApplied, WlsFodApplied, WlsWpcGateEn, Sc8585OvpGateEn;
+    BOOLEAN HasApplied, WlsFodApplied, WlsWpcGateEn, Sc8585OvpGateEn, WlsNeedsCleanup;
     BOOLEAN Gpio57, Gpio94;
     LONG WlsEnabled;
     TELEMETRY WlsTelem;
@@ -135,6 +135,18 @@ int main(void) {
     c.Gpio57 = 1; c.WlsEnabled = 0;
     t = target(&c, &s, 0, &icl); assert(icl == -1 && !t.EnableCharging);
     c.WlsEnabled = 1; assert(run_wireless_step(&c, TRUE, &s) == -1);
+    /* A failed first Qi apply retains cleanup ownership even with no successful cache. */
+    memset(&c, 0, sizeof(c)); c.WlsEnabled = 1; c.Gpio57 = 1;
+    t = target(&c, &s, 0, &icl);
+    fail_prop = DP_PROP_WLS_ICL; write_count = 0;
+    apply_buck_target(&c, &t, icl, FALSE);
+    assert(!c.HasApplied && c.WlsNeedsCleanup && c.WlsAppliedIclMa == 0);
+    c.Gpio57 = 0; t = target(&c, &s, 0, &icl);
+    assert(icl == -1 && c.WlsNeedsCleanup);
+    write_count = 0; apply_buck_target(&c, &t, icl, FALSE);
+    assert_write(DP_PROP_ENABLE_CHARGING, 0);
+    assert_write(DP_PROP_WLS_SUSPEND, 1);
+    assert(c.HasApplied && !c.WlsNeedsCleanup);
     puts("wireless driver regression tests passed");
     return 0;
 }

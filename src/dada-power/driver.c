@@ -66,6 +66,7 @@ typedef struct {
     DP_NU1652_TELEM WlsTelem;
     BOOLEAN WlsFodApplied;
     BOOLEAN WlsWpcGateEn;
+    BOOLEAN WlsNeedsCleanup;
     dp_i32 WlsAppliedIclMa;
 
     volatile LONG AutoBuckEnabled;
@@ -383,6 +384,7 @@ static VOID apply_buck_target(DP_CONTEXT *c, const DP_BUCK_TARGET *t, dp_i32 wls
     ULONG errs = 0u;
     /* Wireless and USB share the buck charger. Apply a single selected target,
      * including a wireless suspend on USB takeover, before enabling charging. */
+    if (wls_icl > 0) c->WlsNeedsCleanup = TRUE;
     if (!DpPmicMcaWriteU8(&c->Pmic, DP_PROP_WLS_SUSPEND, wls_icl > 0 ? 0u : 1u, on_pmic_notify, c)) errs++;
     if (wls_icl > 0 && !DpPmicMcaWriteI32(&c->Pmic, DP_PROP_WLS_ICL, wls_icl, on_pmic_notify, c)) errs++;
     if (!DpPmicMcaWriteU8(&c->Pmic, DP_PROP_INPUT_SUSPEND, (dp_u8)t->InputSuspend, on_pmic_notify, c)) errs++;
@@ -402,6 +404,7 @@ static VOID apply_buck_target(DP_CONTEXT *c, const DP_BUCK_TARGET *t, dp_i32 wls
     if (errs == 0u) {
         c->LastApplied = *t;
         c->WlsAppliedIclMa = wls_icl;
+        c->WlsNeedsCleanup = (wls_icl > 0);
         c->HasApplied = TRUE;
     }
 }
@@ -811,7 +814,7 @@ static VOID worker_tick(DP_CONTEXT *c, ULONG tick_no) {
     DpBuckComputePolicy(&c->BuckState, &bin, &tgt);
     /* Sample Qi before choosing the shared charger properties. OTG also owns
      * the wired path and must never be combined with wireless charging. */
-    dp_i32 wls_icl = run_wireless_step(c, s.UsbOnline != 0 || otg_mode, &s);
+    dp_i32 wls_icl = run_wireless_step(c, s.UsbOnline != 0 || otg_mode || fcact.BuckFastChgActive, &s);
     select_charging_target(&tgt, wls_icl);
 
     s.JeitaZone       = tgt.JeitaZone;
@@ -825,7 +828,7 @@ static VOID worker_tick(DP_CONTEXT *c, ULONG tick_no) {
 
     BOOLEAN force = FALSE;
     if (ready && c->SyncDone &&
-        (s.AutoBuckEnabled || wls_icl >= 0 || c->WlsAppliedIclMa > 0)) {
+        (s.AutoBuckEnabled || wls_icl >= 0 || c->WlsNeedsCleanup)) {
         c->ApplyRefreshCounter++;
         ULONG refresh_period = fcact.BuckFastChgActive ? 30u : 10u;
         force = (c->ApplyRefreshCounter >= refresh_period) || (c->DirtyFromNotify != 0u);
