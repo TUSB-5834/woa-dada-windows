@@ -127,6 +127,67 @@ static struct {
     DADA_MODEM_QRTR_SERVER Servers[DADA_MODEM_MAX_QRTR_SERVERS];
 } gModem;
 
+/* These guards survive every reset of gModem. Initialized before WDF callbacks. */
+typedef enum {
+    TransportStopped,
+    TransportStarting,
+    TransportRunning,
+    TransportStopping
+} TRANSPORT_STATE;
+
+static KMUTEX gTransportLifecycle;
+static KSPIN_LOCK gTransportAccess;
+static KEVENT gTransportDrained;
+static TRANSPORT_STATE gTransportState;
+static ULONG gTransportUsers;
+static BOOLEAN gTransportAllowed;
+
+VOID DadaModemTransportInitialize(VOID) {
+    KeInitializeMutex(&gTransportLifecycle, 0);
+    KeInitializeSpinLock(&gTransportAccess);
+    KeInitializeEvent(&gTransportDrained, NotificationEvent, TRUE);
+    gTransportState = TransportStopped;
+    gTransportUsers = 0;
+    gTransportAllowed = FALSE;
+}
+
+/* Readers never take the lifecycle mutex: Stop must be able to join the worker
+ * and unregister the power callback while holding it. */
+static BOOLEAN TransportAcquire(VOID) {
+    KIRQL irql;
+    BOOLEAN acquired = FALSE;
+    KeAcquireSpinLock(&gTransportAccess, &irql);
+    if (gTransportState == TransportRunning) {
+        if (gTransportUsers++ == 0) KeClearEvent(&gTransportDrained);
+        acquired = TRUE;
+    }
+    KeReleaseSpinLock(&gTransportAccess, irql);
+    return acquired;
+}
+
+static VOID TransportRelease(VOID) {
+    KIRQL irql;
+    KeAcquireSpinLock(&gTransportAccess, &irql);
+    NT_ASSERT(gTransportUsers != 0);
+    if (--gTransportUsers == 0) KeSetEvent(&gTransportDrained, IO_NO_INCREMENT, FALSE);
+    KeReleaseSpinLock(&gTransportAccess, irql);
+}
+
+static VOID TransportSetState(TRANSPORT_STATE state) {
+    KIRQL irql;
+    KeAcquireSpinLock(&gTransportAccess, &irql);
+    gTransportState = state;
+    KeReleaseSpinLock(&gTransportAccess, irql);
+}
+
+VOID DadaModemTransportResume(VOID) {
+    KeWaitForSingleObject(&gTransportLifecycle, Executive, KernelMode, FALSE, NULL);
+    gTransportAllowed = TRUE;
+    KeReleaseMutex(&gTransportLifecycle, FALSE);
+}
+
+static VOID TransportStopLocked(VOID);
+
 static __forceinline ULONG Rd32(PUCHAR base, ULONG offset) {
     return READ_REGISTER_ULONG((volatile ULONG *)(base + offset));
 }
@@ -878,7 +939,7 @@ static NTSTATUS NTAPI ModemDisplayPowerCallback(LPCGUID guid, PVOID value, ULONG
     return STATUS_SUCCESS;
 }
 
-BOOLEAN DadaModemIsDisplayOn(VOID) {
+static BOOLEAN DadaModemIsDisplayOnActive(VOID) {
     if (!gModem.Initialized) return TRUE;
     return InterlockedCompareExchange(&gModem.DisplayOn, 0, 0) != 0;
 }
@@ -984,16 +1045,17 @@ static VOID TransportThread(PVOID ctx) {
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
-NTSTATUS DadaModemTransportStart(VOID) {
+static NTSTATUS TransportStartLocked(VOID) {
     if (gModem.Initialized) return STATUS_SUCCESS;
+    TransportSetState(TransportStarting);
     RtlZeroMemory(&gModem, sizeof(gModem));
     KeInitializeSpinLock(&gModem.TxLock);
     KeInitializeSpinLock(&gModem.RxLock);
     KeInitializeSpinLock(&gModem.StateLock);
     KeInitializeEvent(&gModem.WakeEvent, SynchronizationEvent, FALSE);
-    KeInitializeEvent(&gModem.QrtrRxEvent, SynchronizationEvent, FALSE);
-    KeInitializeEvent(&gModem.ClientQrtrRxEvent, SynchronizationEvent, FALSE);
-    KeInitializeEvent(&gModem.AtRxEvent, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&gModem.QrtrRxEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&gModem.ClientQrtrRxEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&gModem.AtRxEvent, NotificationEvent, FALSE);
 
     gModem.Ipcrtr.Cid = DADA_MODEM_IPCRTR_CID;
     gModem.Ipcrtr.Name = "IPCRTR";
@@ -1008,7 +1070,7 @@ NTSTATUS DadaModemTransportStart(VOID) {
     gModem.ClientQrtrRxRing = (QRTR_RX_SLOT *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(QRTR_RX_SLOT) * MODEM_CLIENT_QRTR_RX_SLOTS, 'MdaD');
     gModem.AtRxRing = (AT_RX_SLOT *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(AT_RX_SLOT) * MODEM_AT_RX_SLOTS, 'MdaD');
     if (!gModem.Ipcrtr.ReasmBuf || !gModem.Ds.ReasmBuf || !gModem.QrtrRxRing || !gModem.ClientQrtrRxRing || !gModem.AtRxRing) {
-        DadaModemTransportStop();
+        TransportStopLocked();
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -1020,7 +1082,7 @@ NTSTATUS DadaModemTransportStart(VOID) {
     pa.QuadPart = DADA_IPCC_PHYS;
     gModem.Ipcc = (PUCHAR)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
     if (!gModem.Smem || !gModem.Mutex || !gModem.Ipcc) {
-        DadaModemTransportStop();
+        TransportStopLocked();
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -1031,36 +1093,49 @@ NTSTATUS DadaModemTransportStart(VOID) {
                                          ModemDisplayPowerCallback, NULL,
                                          &gModem.DisplayPowerHandle);
     HANDLE th = NULL;
-    NTSTATUS st = PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL, NULL, NULL, TransportThread, NULL);
+    OBJECT_ATTRIBUTES thread_attrs;
+    InitializeObjectAttributes(&thread_attrs, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+    NTSTATUS st = PsCreateSystemThread(&th, THREAD_ALL_ACCESS, &thread_attrs, NULL, NULL, TransportThread, NULL);
     if (!NT_SUCCESS(st)) {
-        DadaModemTransportStop();
+        TransportStopLocked();
         return st;
     }
-    ObReferenceObjectByHandle(th, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID *)&gModem.Thread, NULL);
+    PKTHREAD thread = NULL;
+    st = ObReferenceObjectByHandle(th, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID *)&thread, NULL);
+    if (!NT_SUCCESS(st)) {
+        /* The thread already runs even if converting its handle fails. */
+        InterlockedExchange(&gModem.Stopping, 1);
+        KeSetEvent(&gModem.WakeEvent, IO_NO_INCREMENT, FALSE);
+        (VOID)ZwWaitForSingleObject(th, FALSE, NULL);
+        ZwClose(th);
+        TransportStopLocked();
+        return st;
+    }
+    gModem.Thread = thread;
     ZwClose(th);
 
     gModem.Initialized = TRUE;
+    TransportSetState(TransportRunning);
     return STATUS_SUCCESS;
 }
 
-VOID DadaModemTransportStop(VOID) {
-    if (!gModem.Initialized && !gModem.Thread && !gModem.DisplayPowerHandle &&
-        !gModem.Smem && !gModem.Mutex && !gModem.Ipcc &&
-        !gModem.QrtrRxRing && !gModem.ClientQrtrRxRing && !gModem.AtRxRing &&
-        !gModem.Ipcrtr.ReasmBuf && !gModem.Ds.ReasmBuf) {
-        return;
-    }
+static VOID TransportStopLocked(VOID) {
+    if (gTransportState == TransportStopped) return;
+    TransportSetState(TransportStopping);
+    KIRQL irql;
+    KeAcquireSpinLock(&gModem.RxLock, &irql);
+    InterlockedExchange(&gModem.Stopping, 1);
+    /* Notification events wake every blocked receiver before draining users. */
+    KeSetEvent(&gModem.WakeEvent, IO_NO_INCREMENT, FALSE);
+    KeSetEvent(&gModem.QrtrRxEvent, IO_NO_INCREMENT, FALSE);
+    KeSetEvent(&gModem.ClientQrtrRxEvent, IO_NO_INCREMENT, FALSE);
+    KeSetEvent(&gModem.AtRxEvent, IO_NO_INCREMENT, FALSE);
+    KeReleaseSpinLock(&gModem.RxLock, irql);
     if (gModem.DisplayPowerHandle) {
         (VOID)PoUnregisterPowerSettingCallback(gModem.DisplayPowerHandle);
         gModem.DisplayPowerHandle = NULL;
     }
-    InterlockedExchange(&gModem.Stopping, 1);
-    if (gModem.Initialized) {
-        KeSetEvent(&gModem.WakeEvent, IO_NO_INCREMENT, FALSE);
-        KeSetEvent(&gModem.QrtrRxEvent, IO_NO_INCREMENT, FALSE);
-        KeSetEvent(&gModem.ClientQrtrRxEvent, IO_NO_INCREMENT, FALSE);
-        KeSetEvent(&gModem.AtRxEvent, IO_NO_INCREMENT, FALSE);
-    }
+    KeWaitForSingleObject(&gTransportDrained, Executive, KernelMode, FALSE, NULL);
     if (gModem.Thread) {
         KeWaitForSingleObject(gModem.Thread, Executive, KernelMode, FALSE, NULL);
         ObDereferenceObject(gModem.Thread);
@@ -1075,20 +1150,21 @@ VOID DadaModemTransportStop(VOID) {
     if (gModem.ClientQrtrRxRing) { ExFreePoolWithTag(gModem.ClientQrtrRxRing, 'MdaD'); gModem.ClientQrtrRxRing = NULL; }
     if (gModem.AtRxRing) { ExFreePoolWithTag(gModem.AtRxRing, 'MdaD'); gModem.AtRxRing = NULL; }
     gModem.Initialized = FALSE;
+    TransportSetState(TransportStopped);
 }
 
-VOID DadaModemTransportWake(VOID) {
+static VOID DadaModemTransportWakeActive(VOID) {
     if (gModem.Initialized) {
         InterlockedExchange64(&gModem.LastActivityTime, (LONG64)KeQueryInterruptTime());
         KeSetEvent(&gModem.WakeEvent, IO_NO_INCREMENT, FALSE);
     }
 }
 
-BOOLEAN DadaModemTransportIsAlive(VOID) {
+static BOOLEAN DadaModemTransportIsAliveActive(VOID) {
     return gModem.VersionReady || ((gModem.Smp2pSlaveBits & 0x2u) != 0);
 }
 
-NTSTATUS DadaModemSmemAllocItem(ULONG item, ULONG size, ULONGLONG *phys_out) {
+static NTSTATUS DadaModemSmemAllocItemActive(ULONG item, ULONG size, ULONGLONG *phys_out) {
     if (phys_out) *phys_out = 0ULL;
     if (!gModem.Initialized || !gModem.Smem) return STATUS_DEVICE_NOT_READY;
     if (!gModem.Partition && !EnsureSmemAndGlinkReady()) return STATUS_DEVICE_NOT_READY;
@@ -1100,7 +1176,7 @@ NTSTATUS DadaModemSmemAllocItem(ULONG item, ULONG size, ULONGLONG *phys_out) {
     return STATUS_SUCCESS;
 }
 
-VOID DadaModemFillSnapshot(DADA_MODEM_SNAPSHOT *snap) {
+static VOID DadaModemFillSnapshotActive(DADA_MODEM_SNAPSHOT *snap) {
     RtlZeroMemory(snap, sizeof(*snap));
     snap->Size = sizeof(*snap);
     snap->Version = DADA_MODEM_ABI_VERSION;
@@ -1160,7 +1236,7 @@ static VOID ReadSmemBytes(PUCHAR src, ULONG src_len, UCHAR *dst, ULONG cap) {
     for (ULONG i = 0; i < n; i++) dst[i] = READ_REGISTER_UCHAR(src + i);
 }
 
-VOID DadaModemDumpSmem(DADA_MODEM_SMEM_DUMP *dump) {
+static VOID DadaModemDumpSmemActive(DADA_MODEM_SMEM_DUMP *dump) {
     RtlZeroMemory(dump, sizeof(*dump));
     dump->Size = sizeof(*dump);
     if (!gModem.Smem) return;
@@ -1193,10 +1269,11 @@ VOID DadaModemDumpSmem(DADA_MODEM_SMEM_DUMP *dump) {
     l = 0; p = SmemFind(DADA_MPSS_SMP2P_OUT_ITEM, &l); dump->Smp2pOutLen = l; ReadSmemBytes(p, l, dump->Smp2pOut, sizeof(dump->Smp2pOut));
 }
 
-NTSTATUS DadaModemQrtrSend(const UCHAR *data, ULONG len) {
+static NTSTATUS DadaModemQrtrSendActive(const UCHAR *data, ULONG len) {
     if (!gModem.Initialized) return STATUS_DEVICE_NOT_READY;
     NTSTATUS st = STATUS_DEVICE_BUSY;
     for (ULONG tries = 0; tries < 50u; tries++) {
+        if (gModem.Stopping) return STATUS_DEVICE_NOT_READY;
         st = GlinkChanSend(&gModem.Ipcrtr, data, len);
         if (st != STATUS_DEVICE_BUSY) break;
         DadaModemTransportWake();
@@ -1214,7 +1291,7 @@ NTSTATUS DadaModemQrtrSend(const UCHAR *data, ULONG len) {
     return st;
 }
 
-NTSTATUS DadaModemQrtrRecv(ULONG timeout_ms, ULONG filter_port, DADA_MODEM_QRTR_RX_REP *rep) {
+static NTSTATUS DadaModemQrtrRecvActive(ULONG timeout_ms, ULONG filter_port, DADA_MODEM_QRTR_RX_REP *rep) {
     RtlZeroMemory(rep, sizeof(*rep));
     if (!gModem.Initialized) return STATUS_DEVICE_NOT_READY;
     BOOLEAN client_q = (filter_port == QRTR_PORT_QMI_CLIENT);
@@ -1240,6 +1317,7 @@ NTSTATUS DadaModemQrtrRecv(ULONG timeout_ms, ULONG filter_port, DADA_MODEM_QRTR_
         }
         rep->RxPackets = gModem.QrtrRxPackets;
         rep->RxDropped = gModem.QrtrRxDropped;
+        if (!gModem.Stopping) KeClearEvent(evt);
         KeReleaseSpinLock(&gModem.RxLock, irql);
 
         if (pass == 0 && timeout_ms > 0 && !gModem.Stopping) {
@@ -1254,7 +1332,7 @@ NTSTATUS DadaModemQrtrRecv(ULONG timeout_ms, ULONG filter_port, DADA_MODEM_QRTR_
     return STATUS_TIMEOUT;
 }
 
-NTSTATUS DadaModemAtSend(const UCHAR *data, ULONG len) {
+static NTSTATUS DadaModemAtSendActive(const UCHAR *data, ULONG len) {
     if (!gModem.Initialized) return STATUS_DEVICE_NOT_READY;
     NTSTATUS st = GlinkChanSend(&gModem.Ds, data, len);
     if (NT_SUCCESS(st)) {
@@ -1267,7 +1345,7 @@ NTSTATUS DadaModemAtSend(const UCHAR *data, ULONG len) {
     return st;
 }
 
-NTSTATUS DadaModemAtRecv(ULONG timeout_ms, DADA_MODEM_AT_RX_REP *rep) {
+static NTSTATUS DadaModemAtRecvActive(ULONG timeout_ms, DADA_MODEM_AT_RX_REP *rep) {
     RtlZeroMemory(rep, sizeof(*rep));
     if (!gModem.Initialized) return STATUS_DEVICE_NOT_READY;
     for (ULONG pass = 0; pass < 2u; pass++) {
@@ -1285,6 +1363,7 @@ NTSTATUS DadaModemAtRecv(ULONG timeout_ms, DADA_MODEM_AT_RX_REP *rep) {
             return STATUS_SUCCESS;
         }
         rep->RxPackets = gModem.AtRxPackets;
+        if (!gModem.Stopping) KeClearEvent(&gModem.AtRxEvent);
         KeReleaseSpinLock(&gModem.RxLock, irql);
 
         if (pass == 0 && timeout_ms > 0 && !gModem.Stopping) {
@@ -1297,4 +1376,96 @@ NTSTATUS DadaModemAtRecv(ULONG timeout_ms, DADA_MODEM_AT_RX_REP *rep) {
         }
     }
     return STATUS_TIMEOUT;
+}
+
+/* Lifecycle entry points stay serialized through startup, rollback and teardown. */
+NTSTATUS DadaModemTransportStart(VOID) {
+    KeWaitForSingleObject(&gTransportLifecycle, Executive, KernelMode, FALSE, NULL);
+    NTSTATUS st = gTransportAllowed ? TransportStartLocked() : STATUS_DEVICE_NOT_READY;
+    KeReleaseMutex(&gTransportLifecycle, FALSE);
+    return st;
+}
+
+VOID DadaModemTransportStop(VOID) {
+    KeWaitForSingleObject(&gTransportLifecycle, Executive, KernelMode, FALSE, NULL);
+    /* D0Exit/Cleanup close admission until the next D0Entry. */
+    gTransportAllowed = FALSE;
+    TransportStopLocked();
+    KeReleaseMutex(&gTransportLifecycle, FALSE);
+}
+
+BOOLEAN DadaModemIsDisplayOn(VOID) {
+    if (!TransportAcquire()) return TRUE;
+    BOOLEAN on = DadaModemIsDisplayOnActive();
+    TransportRelease();
+    return on;
+}
+
+VOID DadaModemTransportWake(VOID) {
+    if (!TransportAcquire()) return;
+    DadaModemTransportWakeActive();
+    TransportRelease();
+}
+
+BOOLEAN DadaModemTransportIsAlive(VOID) {
+    if (!TransportAcquire()) return FALSE;
+    BOOLEAN alive = DadaModemTransportIsAliveActive();
+    TransportRelease();
+    return alive;
+}
+
+NTSTATUS DadaModemSmemAllocItem(ULONG item, ULONG size, ULONGLONG *phys_out) {
+    if (phys_out) *phys_out = 0;
+    if (!TransportAcquire()) return STATUS_DEVICE_NOT_READY;
+    NTSTATUS st = DadaModemSmemAllocItemActive(item, size, phys_out);
+    TransportRelease();
+    return st;
+}
+
+VOID DadaModemFillSnapshot(DADA_MODEM_SNAPSHOT *snap) {
+    RtlZeroMemory(snap, sizeof(*snap));
+    snap->Size = sizeof(*snap);
+    snap->Version = DADA_MODEM_ABI_VERSION;
+    snap->LinkStatus = (dm_i32)STATUS_DEVICE_NOT_READY;
+    if (!TransportAcquire()) return;
+    DadaModemFillSnapshotActive(snap);
+    TransportRelease();
+}
+
+VOID DadaModemDumpSmem(DADA_MODEM_SMEM_DUMP *dump) {
+    RtlZeroMemory(dump, sizeof(*dump));
+    dump->Size = sizeof(*dump);
+    if (!TransportAcquire()) return;
+    DadaModemDumpSmemActive(dump);
+    TransportRelease();
+}
+
+NTSTATUS DadaModemQrtrSend(const UCHAR *data, ULONG len) {
+    if (!TransportAcquire()) return STATUS_DEVICE_NOT_READY;
+    NTSTATUS st = DadaModemQrtrSendActive(data, len);
+    TransportRelease();
+    return st;
+}
+
+NTSTATUS DadaModemQrtrRecv(ULONG timeout_ms, ULONG filter_port, DADA_MODEM_QRTR_RX_REP *rep) {
+    RtlZeroMemory(rep, sizeof(*rep));
+    if (!TransportAcquire()) return STATUS_DEVICE_NOT_READY;
+    NTSTATUS st = DadaModemQrtrRecvActive(timeout_ms, filter_port, rep);
+    TransportRelease();
+    return st;
+}
+
+NTSTATUS DadaModemAtSend(const UCHAR *data, ULONG len) {
+    if (!TransportAcquire()) return STATUS_DEVICE_NOT_READY;
+    NTSTATUS st = DadaModemAtSendActive(data, len);
+    TransportRelease();
+    return st;
+}
+
+NTSTATUS DadaModemAtRecv(ULONG timeout_ms, DADA_MODEM_AT_RX_REP *rep) {
+    RtlZeroMemory(rep, sizeof(*rep));
+    if (!TransportAcquire()) return STATUS_DEVICE_NOT_READY;
+    NTSTATUS st = DadaModemAtRecvActive(timeout_ms, rep);
+    TransportRelease();
+    return st;
 }
