@@ -66,6 +66,7 @@ typedef struct {
     DP_NU1652_TELEM WlsTelem;
     BOOLEAN WlsFodApplied;
     BOOLEAN WlsWpcGateEn;
+    BOOLEAN WlsNeedsCleanup;
     dp_i32 WlsAppliedIclMa;
 
     volatile LONG AutoBuckEnabled;
@@ -366,8 +367,10 @@ static VOID run_adsp_init_sync(DP_CONTEXT *c) {
     c->HasApplied = FALSE;
 }
 
-static VOID apply_buck_target(DP_CONTEXT *c, const DP_BUCK_TARGET *t, BOOLEAN force) {
+static VOID apply_buck_target(DP_CONTEXT *c, const DP_BUCK_TARGET *t, dp_i32 wls_icl, BOOLEAN force) {
+    if (wls_icl < 0) wls_icl = 0;
     BOOLEAN changed = force || !c->HasApplied ||
+        wls_icl          != c->WlsAppliedIclMa ||
         t->InputSuspend   != c->LastApplied.InputSuspend ||
         t->EnableCharging != c->LastApplied.EnableCharging ||
         t->IclMa          != c->LastApplied.IclMa ||
@@ -379,21 +382,29 @@ static VOID apply_buck_target(DP_CONTEXT *c, const DP_BUCK_TARGET *t, BOOLEAN fo
     if (!changed) return;
 
     ULONG errs = 0u;
+    /* Wireless and USB share the buck charger. Apply a single selected target,
+     * including a wireless suspend on USB takeover, before enabling charging. */
+    if (wls_icl > 0) c->WlsNeedsCleanup = TRUE;
+    if (!DpPmicMcaWriteU8(&c->Pmic, DP_PROP_WLS_SUSPEND, wls_icl > 0 ? 0u : 1u, on_pmic_notify, c)) errs++;
+    if (wls_icl > 0 && !DpPmicMcaWriteI32(&c->Pmic, DP_PROP_WLS_ICL, wls_icl, on_pmic_notify, c)) errs++;
     if (!DpPmicMcaWriteU8(&c->Pmic, DP_PROP_INPUT_SUSPEND, (dp_u8)t->InputSuspend, on_pmic_notify, c)) errs++;
     if (!t->InputSuspend) {
         if (!DpPmicMcaWriteI32(&c->Pmic, DP_PROP_INPUT_VOLT_LIMIT, t->VindpmMv, on_pmic_notify, c)) errs++;
-        (void)DpPmicMcaWriteI32(&c->Pmic, DP_PROP_USB_AICL_CONT_THD, (t->VindpmMv <= 5000) ? 4400 : 4500, on_pmic_notify, c);
-        if (!DpPmicMcaWriteI32(&c->Pmic, DP_PROP_TERM_VOLT, t->VtermMv, on_pmic_notify, c)) errs++;
-        if (!DpPmicMcaWriteI32(&c->Pmic, DP_PROP_TERM_CURRENT, t->ItermMa, on_pmic_notify, c)) errs++;
+        if (!DpPmicMcaWriteI32(&c->Pmic, DP_PROP_USB_AICL_CONT_THD, (t->VindpmMv <= 5000) ? 4400 : 4500, on_pmic_notify, c)) errs++;
         if (!DpPmicMcaWriteI32(&c->Pmic, DP_PROP_INPUT_CURR_LIMIT, t->IclMa, on_pmic_notify, c)) errs++;
-        if (!DpPmicMcaWriteI32(&c->Pmic, DP_PROP_CHARGE_CURRENT, t->IchgMa, on_pmic_notify, c)) errs++;
     }
+    if (!DpPmicMcaWriteI32(&c->Pmic, DP_PROP_TERM_VOLT, t->VtermMv, on_pmic_notify, c)) errs++;
+    if (!DpPmicMcaWriteI32(&c->Pmic, DP_PROP_TERM_CURRENT, t->ItermMa, on_pmic_notify, c)) errs++;
+    if (!DpPmicMcaWriteI32(&c->Pmic, DP_PROP_CHARGE_CURRENT, t->IchgMa, on_pmic_notify, c)) errs++;
     if (!DpPmicMcaWriteU8(&c->Pmic, DP_PROP_ENABLE_CHARGING, (dp_u8)t->EnableCharging, on_pmic_notify, c)) errs++;
 
     c->BuckApplyCount++;
     c->BuckWriteErrors += errs;
+    c->HasApplied = FALSE; /* A partial update must be retried even if the target reverts. */
     if (errs == 0u) {
         c->LastApplied = *t;
+        c->WlsAppliedIclMa = wls_icl;
+        c->WlsNeedsCleanup = (wls_icl > 0);
         c->HasApplied = TRUE;
     }
 }
@@ -407,7 +418,9 @@ static dp_u32 compute_desired_orient(const DP_CONTEXT *c, const DADA_POWER_STATU
     return 0u;
 }
 
-static VOID run_wireless_step(DP_CONTEXT *c, BOOLEAN ready, BOOLEAN usb_online, const DADA_POWER_STATUS_REP *s) {
+/* Return -1 when USB/default policy owns the charger, otherwise the Qi ICL
+ * (zero means an attached wireless source must remain suspended). */
+static dp_i32 run_wireless_step(DP_CONTEXT *c, BOOLEAN usb_online, const DADA_POWER_STATUS_REP *s) {
     BOOLEAN wls_en = (InterlockedCompareExchange(&c->WlsEnabled, 0, 0) != 0);
     BOOLEAN pg = read_gpio_in(c->Gpio57);
 
@@ -419,11 +432,7 @@ static VOID run_wireless_step(DP_CONTEXT *c, BOOLEAN ready, BOOLEAN usb_online, 
         if (c->WlsWpcGateEn) {
             (void)sc8585_set_wpcgate(c, FALSE);
         }
-        if (ready && c->WlsAppliedIclMa > 0) {
-            (void)DpPmicMcaWriteU8(&c->Pmic, DP_PROP_WLS_SUSPEND, 1u, on_pmic_notify, c);
-            c->WlsAppliedIclMa = 0;
-        }
-        return;
+        return -1;
     }
 
     /* Wireless attached & no USB: wake NU1652 (sleep-rx GPIO94 active LOW = awake) */
@@ -443,7 +452,7 @@ static VOID run_wireless_step(DP_CONTEXT *c, BOOLEAN ready, BOOLEAN usb_online, 
     if (!c->WlsWpcGateEn)   (void)sc8585_set_wpcgate(c, TRUE);
 
     /* JEITA-guarded Qi buck wireless input current limit (5W..15W safe range) */
-    if (ready && c->SyncDone && s->GaugeValid) {
+    if (s->GaugeValid && c->WlsTelem.CommOk) {
         BOOLEAN temp_ok = (s->TbatDeciC >= 0 && s->TbatDeciC < 480 && c->WlsTelem.RxTempC < 65u);
         dp_i32 wls_icl = 0;
         if (temp_ok && !s->ManualSuspend) {
@@ -451,20 +460,16 @@ static VOID run_wireless_step(DP_CONTEXT *c, BOOLEAN ready, BOOLEAN usb_online, 
             wls_icl = (c->WlsTelem.PowerMode >= 1u || c->WlsTelem.VoutMv >= 7500u) ? 1350 : 900;
             if (s->TbatDeciC >= 400) wls_icl = 700;
         }
-        if (wls_icl != c->WlsAppliedIclMa) {
-            if (wls_icl > 0) {
-                (void)DpPmicMcaWriteU8(&c->Pmic, DP_PROP_WLS_SUSPEND, 0u, on_pmic_notify, c);
-                (void)DpPmicMcaWriteI32(&c->Pmic, DP_PROP_WLS_ICL, wls_icl, on_pmic_notify, c);
-                (void)DpPmicMcaWriteI32(&c->Pmic, DP_PROP_TERM_VOLT, 4480, on_pmic_notify, c);
-                (void)DpPmicMcaWriteI32(&c->Pmic, DP_PROP_CHARGE_CURRENT, 2000, on_pmic_notify, c);
-                (void)DpPmicMcaWriteU8(&c->Pmic, DP_PROP_ENABLE_CHARGING, 1u, on_pmic_notify, c);
-            } else {
-                (void)DpPmicMcaWriteU8(&c->Pmic, DP_PROP_WLS_SUSPEND, 1u, on_pmic_notify, c);
-                (void)DpPmicMcaWriteU8(&c->Pmic, DP_PROP_ENABLE_CHARGING, 0u, on_pmic_notify, c);
-            }
-            c->WlsAppliedIclMa = wls_icl;
-        }
+        return wls_icl;
     }
+    return 0;
+}
+
+static VOID select_charging_target(DP_BUCK_TARGET *t, dp_i32 wls_icl) {
+    if (wls_icl < 0) return;
+    t->EnableCharging = wls_icl > 0 ? 1u : 0u;
+    t->IchgMa = wls_icl > 0 ? 2000 : 0;
+    t->VtermMv = 4480;
 }
 
 static VOID worker_tick(DP_CONTEXT *c, ULONG tick_no) {
@@ -481,6 +486,7 @@ static VOID worker_tick(DP_CONTEXT *c, ULONG tick_no) {
 
     DADA_AUDIO_GPR_STATUS_REP gst;
     BOOLEAN ready = DpPmicQueryReady(&c->Pmic, &gst);
+    if (!ready) c->HasApplied = FALSE;
     if (InterlockedCompareExchange(&c->Stopping, 0, 0) != 0) return;
     s.PmicOpen = DpPmicIsSensorsOpen(&c->Pmic) ? 1u : 0u;
     s.PmicAcked = gst.ChannelAcked;
@@ -806,6 +812,10 @@ static VOID worker_tick(DP_CONTEXT *c, ULONG tick_no) {
 
     DP_BUCK_TARGET tgt;
     DpBuckComputePolicy(&c->BuckState, &bin, &tgt);
+    /* Sample Qi before choosing the shared charger properties. OTG also owns
+     * the wired path and must never be combined with wireless charging. */
+    dp_i32 wls_icl = run_wireless_step(c, s.UsbOnline != 0 || otg_mode || fcact.BuckFastChgActive, &s);
+    select_charging_target(&tgt, wls_icl);
 
     s.JeitaZone       = tgt.JeitaZone;
     s.PolicyEnableChg = tgt.EnableCharging;
@@ -816,10 +826,12 @@ static VOID worker_tick(DP_CONTEXT *c, ULONG tick_no) {
     s.PolicyItermMa   = tgt.ItermMa;
     s.PolicyVindpmMv  = tgt.VindpmMv;
 
-    if (ready && c->SyncDone && s.AutoBuckEnabled) {
+    BOOLEAN force = FALSE;
+    if (ready && c->SyncDone &&
+        (s.AutoBuckEnabled || wls_icl >= 0 || c->WlsNeedsCleanup)) {
         c->ApplyRefreshCounter++;
         ULONG refresh_period = fcact.BuckFastChgActive ? 30u : 10u;
-        BOOLEAN force = (c->ApplyRefreshCounter >= refresh_period) || (c->DirtyFromNotify != 0u);
+        force = (c->ApplyRefreshCounter >= refresh_period) || (c->DirtyFromNotify != 0u);
         if (force) {
             c->ApplyRefreshCounter = 0u;
             c->DirtyFromNotify = 0u;
@@ -827,8 +839,10 @@ static VOID worker_tick(DP_CONTEXT *c, ULONG tick_no) {
         if (bin.UsbOnline && !tgt.InputSuspend && s.AdspIclMa != tgt.IclMa) {
             force = TRUE;
         }
-        apply_buck_target(c, &tgt, force);
+        apply_buck_target(c, &tgt, wls_icl, force);
+    }
 
+    if (ready && c->SyncDone && s.AutoBuckEnabled) {
         if (fcact.PrepareCpRatio != 0u && c->Sc8585Present) {
             WdfWaitLockAcquire(c->Lock, NULL);
             if (!sc8585_probe_locked(c)) {
@@ -865,9 +879,6 @@ static VOID worker_tick(DP_CONTEXT *c, ULONG tick_no) {
             if (DpPmicMcaReadI32(&c->Pmic, DP_PROP_BUS_CURR, &raw_ua, on_pmic_notify, c)) s.BusCurrMa = raw_ua / 1000;
         }
     }
-
-    /* Phase 5: Wireless Charging (NU1652@41) */
-    run_wireless_step(c, ready, s.UsbOnline != 0, &s);
 
     s.FastChgState       = c->FastChg.State;
     s.FastChgRatio       = c->FastChg.ActiveRatio;
