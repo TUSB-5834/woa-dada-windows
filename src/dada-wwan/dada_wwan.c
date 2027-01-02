@@ -88,6 +88,7 @@ typedef struct _WWAN_STATE {
     volatile LONG ModemConnected;
     volatile LONG LastModemStatus;
     volatile LONG ServiceAttached;
+    WDFFILEOBJECT ServiceFile;
 
     ULONG Ipv4HostOrder;
     ULONG GwHostOrder;
@@ -1073,12 +1074,16 @@ static VOID WwanIoControl(WDFQUEUE queue, WDFREQUEST request, size_t out_len, si
         DADA_WWAN_MBIM_ATTACH_REQ *req = NULL;
         st = WdfRequestRetrieveInputBuffer(request, sizeof(*req), (PVOID *)&req, NULL);
         if (NT_SUCCESS(st)) {
+            WDFFILEOBJECT fobj = WdfRequestGetFileObject(request);
+            KIRQL irql;
+            KeAcquireSpinLock(&s->Lock, &irql);
+            s->ServiceFile = req->Attach ? fobj : NULL;
+            if (!req->Attach) {
+                s->CmdHead = s->CmdTail = 0u;
+            }
+            KeReleaseSpinLock(&s->Lock, irql);
             InterlockedExchange(&s->ServiceAttached, req->Attach ? 1 : 0);
             if (!req->Attach) {
-                KIRQL irql;
-                KeAcquireSpinLock(&s->Lock, &irql);
-                s->CmdHead = s->CmdTail = 0u;
-                KeReleaseSpinLock(&s->Lock, irql);
                 KeSetEvent(&s->CmdEvent, IO_NO_INCREMENT, FALSE);
             }
             st = STATUS_SUCCESS;
@@ -1143,6 +1148,45 @@ static NTSTATUS WwanPrepareHardware(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRES
     return STATUS_SUCCESS;
 }
 
+static VOID WwanFileCleanup(WDFFILEOBJECT file) {
+    WDFDEVICE device = WdfFileObjectGetDevice(file);
+    WWAN_STATE *s = device ? WwanGetDevCtx(device)->S : NULL;
+    if (!s) return;
+    BOOLEAN detached = FALSE;
+    KIRQL irql;
+    KeAcquireSpinLock(&s->Lock, &irql);
+    if (s->ServiceFile == file) {
+        s->ServiceFile = NULL;
+        s->CmdHead = s->CmdTail = 0u;
+        detached = TRUE;
+    }
+    KeReleaseSpinLock(&s->Lock, irql);
+    if (detached) {
+        InterlockedExchange(&s->ServiceAttached, 0);
+        KeSetEvent(&s->CmdEvent, IO_NO_INCREMENT, FALSE);
+    }
+}
+
+static NTSTATUS WwanD0Exit(WDFDEVICE device, WDF_POWER_DEVICE_STATE target) {
+    UNREFERENCED_PARAMETER(target);
+    WWAN_STATE *s = WwanGetDevCtx(device)->S;
+    if (!s) return STATUS_SUCCESS;
+    InterlockedExchange(&s->ServiceAttached, 0);
+    KeSetEvent(&s->CmdEvent, IO_NO_INCREMENT, FALSE);
+    KeWaitForSingleObject(&s->StateMutex, Executive, KernelMode, FALSE, NULL);
+    KIRQL irql;
+    KeAcquireSpinLock(&s->Lock, &irql);
+    s->ServiceFile = NULL;
+    s->LinkUp = FALSE;
+    s->TxHead = s->TxTail = 0u;
+    s->RxHead = s->RxTail = 0u;
+    s->CmdHead = s->CmdTail = 0u;
+    KeReleaseSpinLock(&s->Lock, irql);
+    WwanStopWorkersLocked(s);
+    KeReleaseMutex(&s->StateMutex, FALSE);
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS WwanReleaseHardware(WDFDEVICE device, WDFCMRESLIST trans) {
     UNREFERENCED_PARAMETER(trans);
     WWAN_STATE *s = WwanGetDevCtx(device)->S;
@@ -1186,7 +1230,12 @@ static NTSTATUS WwanDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init) {
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
     pnp.EvtDevicePrepareHardware = WwanPrepareHardware;
     pnp.EvtDeviceReleaseHardware = WwanReleaseHardware;
+    pnp.EvtDeviceD0Exit = WwanD0Exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(init, &pnp);
+
+    WDF_FILEOBJECT_CONFIG fcfg;
+    WDF_FILEOBJECT_CONFIG_INIT(&fcfg, WDF_NO_EVENT_CALLBACK, WDF_NO_EVENT_CALLBACK, WwanFileCleanup);
+    WdfDeviceInitSetFileObjectConfig(init, &fcfg, WDF_NO_OBJECT_ATTRIBUTES);
 
     WDF_OBJECT_ATTRIBUTES dev_attr;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&dev_attr, WWAN_DEV_CTX);

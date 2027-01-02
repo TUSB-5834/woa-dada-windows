@@ -101,10 +101,19 @@ NTSTATUS HotspotCapabilities(PWCN_DEVICE D)
     C.DefaultKeyTableSize=H->SaeCapable?6:4;C.NumSupportedUnicastAlgorithms=C.NumSupportedMulticastDataAlgorithms=H->SaeCapable?2:1;C.UnicastAlgorithms=C.MulticastDataAlgorithms=H->AuthPairs;
     NTSTATUS St=WifiDeviceSetWiFiDirectCapabilities(D->Device,&C);return St;
 }
+struct HOTSPOT_DIRECT_CTX { HOTSPOT *H; };
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(HOTSPOT_DIRECT_CTX, HotspotGetDirectCtx);
+static void HotspotDirectDeviceCleanup(WDFOBJECT Obj)
+{
+    auto H=HotspotGetDirectCtx(Obj)->H;
+    if(H&&H->Device==(WIFIDIRECTDEVICE)Obj){H->Device=nullptr;H->DevicePort=MAXULONG;}
+}
 NTSTATUS HotspotDirectDevice(WDFDEVICE Device,WIFIDIRECT_DEVICE_INIT *Init)
 {
     auto H=Hs(WcnGetDevice(Device));if(!H||H->Device)return STATUS_NOT_SUPPORTED;
-    NTSTATUS St=WifiDirectDeviceCreate(Init,WDF_NO_OBJECT_ATTRIBUTES,&H->Device);if(!NT_SUCCESS(St))return St;
+    WDF_OBJECT_ATTRIBUTES A;WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&A,HOTSPOT_DIRECT_CTX);A.EvtCleanupCallback=HotspotDirectDeviceCleanup;
+    NTSTATUS St=WifiDirectDeviceCreate(Init,&A,&H->Device);if(!NT_SUCCESS(St))return St;
+    HotspotGetDirectCtx(H->Device)->H=H;
     St=WifiDirectDeviceInitialize(H->Device);if(NT_SUCCESS(St))H->DevicePort=WifiDirectDeviceGetPortId(H->Device);
     return St;
 }
@@ -645,7 +654,7 @@ extern "C" ULONG WcnHotspotRate(PWCN_DEVICE D)
 void HotspotStop(PWCN_DEVICE D)
 {
     auto H=Hs(D);if(!H)return;H->Running=H->DefaultPending=FALSE;HfinishAdvert(H,STATUS_CANCELLED);Hfinish(H,STATUS_CANCELLED);if(H->DefaultRequest){auto R=H->DefaultRequest;H->DefaultRequest=nullptr;S8Complete(R,STATUS_CANCELLED);}if(H->KeyRequest){auto R=H->KeyRequest;H->KeyRequest=nullptr;S8Complete(R,STATUS_CANCELLED);}RtlSecureZeroMemory(H->Keys,sizeof(H->Keys));RtlSecureZeroMemory(H->GroupKey,sizeof(H->GroupKey));RtlSecureZeroMemory(H->Igtk,sizeof(H->Igtk));for(auto &C:H->Clients){RtlSecureZeroMemory(&C.PairKey,sizeof(C.PairKey));RtlSecureZeroMemory(&C.Sae,sizeof(C.Sae));}
-    if(H->Go){H->Go->Stopped=TRUE;S8SetLink(H->Go,false);}
+    if(H->Go){KIRQL Irql;KeAcquireSpinLock(&H->Go->Lock,&Irql);H->Go->Stopped=TRUE;H->Go->LinkUp=FALSE;H->Go->AssocIndicated=FALSE;KeReleaseSpinLock(&H->Go->Lock,Irql);}
 }
 extern "C" VOID WcnHotspotDmaCleanup(PWCN_DEVICE D)
 {

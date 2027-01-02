@@ -72,6 +72,7 @@ VOID DadaSensorsFillSnapshot(DADA_SENSORS_SNAPSHOT *snap, ULONG hid_active_mask)
 BOOLEAN DadaTransportIsAdspAlive(VOID);
 BOOLEAN DadaTransportIsAdspReady(VOID);
 BOOLEAN DadaTransportIsDisplayOn(VOID);
+BOOLEAN DadaTransportIsStopping(VOID);
 ULONG DadaTransportReadAdspSmp2pBits(VOID);
 VOID DadaTransportWake(VOID);
 NTSTATUS DadaAdspBootFromWindows(DADA_ADSP_BOOT_REPLY *reply);

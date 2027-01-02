@@ -172,6 +172,7 @@ VOID SmThermalUpdate(VOID);
 ULONG SmEffectiveCeiling(ULONG domain);
 VOID SmDdrInitialize(VOID);
 VOID SmDdrUpdate(VOID);
+VOID SmDdrShutdownRestore(VOID);
 VOID SmDdrClose(VOID);
 VOID SmDdrSetMode(ULONG mode);
 VOID SmDdrSetSleepMode(ULONG mode);

@@ -69,6 +69,8 @@ static struct {
     BOOLEAN Initialized;
     BOOLEAN Running;
     volatile LONG Stopping;
+    volatile LONG ActiveIo;
+    KEVENT IoDrainedEvent;
     KEVENT WakeEvent;
     PKTHREAD Thread;
 
@@ -270,9 +272,12 @@ static VOID FifoRead(ULONG offset, UCHAR *data, ULONG length) {
 }
 
 static BOOLEAN GlinkSend(const UCHAR *data, ULONG length) {
-    if (!gBus.Desc || !gBus.TxFifo || gBus.TxLength < 32) return FALSE;
     KIRQL irql;
     KeAcquireSpinLock(&gBus.TxLock, &irql);
+    if (!gBus.Desc || !gBus.TxFifo || gBus.TxLength < 32) {
+        KeReleaseSpinLock(&gBus.TxLock, irql);
+        return FALSE;
+    }
     ULONG head = Rd32(gBus.Desc, 4);
     ULONG tail = Rd32(gBus.Desc, 0);
     if (head >= gBus.TxLength || tail >= gBus.TxLength) {
@@ -1816,7 +1821,7 @@ VOID DadaSensorsFillSnapshot(DADA_SENSORS_SNAPSHOT *snap, ULONG hid_active_mask)
     }
 }
 
-VOID DadaTransportControlIo(WDFQUEUE queue, WDFREQUEST request, size_t out_len, size_t in_len, ULONG code) {
+static VOID DadaTransportControlIoBody(WDFQUEUE queue, WDFREQUEST request, size_t out_len, size_t in_len, ULONG code) {
     UNREFERENCED_PARAMETER(queue);
     if (code == DADA_RPC_INVOKE) {
         HandleRpcInvoke(request, out_len, in_len);
@@ -1947,6 +1952,31 @@ VOID DadaTransportControlIo(WDFQUEUE queue, WDFREQUEST request, size_t out_len, 
     WdfRequestComplete(request, STATUS_INVALID_DEVICE_REQUEST);
 }
 
+VOID DadaTransportControlIo(WDFQUEUE queue, WDFREQUEST request, size_t out_len, size_t in_len, ULONG code) {
+    if (!gBus.Initialized || InterlockedCompareExchange(&gBus.Stopping, 0, 0) != 0) {
+        WdfRequestComplete(request, STATUS_DEVICE_NOT_READY);
+        return;
+    }
+    InterlockedIncrement(&gBus.ActiveIo);
+    KeClearEvent(&gBus.IoDrainedEvent);
+    if (InterlockedCompareExchange(&gBus.Stopping, 0, 0) != 0) {
+        if (InterlockedDecrement(&gBus.ActiveIo) == 0) {
+            KeSetEvent(&gBus.IoDrainedEvent, IO_NO_INCREMENT, FALSE);
+        }
+        WdfRequestComplete(request, STATUS_DEVICE_NOT_READY);
+        return;
+    }
+    DadaTransportControlIoBody(queue, request, out_len, in_len, code);
+    if (InterlockedDecrement(&gBus.ActiveIo) == 0 &&
+        InterlockedCompareExchange(&gBus.Stopping, 0, 0) != 0) {
+        KeSetEvent(&gBus.IoDrainedEvent, IO_NO_INCREMENT, FALSE);
+    }
+}
+
+BOOLEAN DadaTransportIsStopping(VOID) {
+    return (!gBus.Initialized || InterlockedCompareExchange(&gBus.Stopping, 0, 0) != 0) ? TRUE : FALSE;
+}
+
 ULONG DadaTransportReadAdspSmp2pBits(VOID) {
     PUCHAR smp2p = gBus.Smp2pIn;
     ULONG sz = gBus.Smp2pInSize;
@@ -2004,6 +2034,7 @@ NTSTATUS DadaTransportStart(WDFDEVICE filter_device, ULONG axis_sign_mask) {
         status = WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &gBus.AlsLock);
         if (!NT_SUCCESS(status)) return status;
         KeInitializeSpinLock(&gBus.TxLock);
+        KeInitializeEvent(&gBus.IoDrainedEvent, NotificationEvent, TRUE);
         KeInitializeEvent(&gBus.WakeEvent, SynchronizationEvent, FALSE);
         DadaAlsInitDefaultCal(&gBus.AlsCal);
         gBus.DisplayPowerOn = 1;
@@ -2052,12 +2083,15 @@ NTSTATUS DadaTransportStart(WDFDEVICE filter_device, ULONG axis_sign_mask) {
 }
 
 VOID DadaTransportStop(VOID) {
+    InterlockedExchange(&gBus.Stopping, 1);
+    DadaPmicGlinkWakeWaiters();
+    DadaAudioGlinkWakeWaiters();
+
     if (gBus.PowerHandle != NULL) {
         (VOID)PoUnregisterPowerSettingCallback(gBus.PowerHandle);
         gBus.PowerHandle = NULL;
     }
     if (gBus.Thread != NULL) {
-        InterlockedExchange(&gBus.Stopping, 1);
         KeSetEvent(&gBus.WakeEvent, IO_NO_INCREMENT, FALSE);
         KeWaitForSingleObject(gBus.Thread, Executive, KernelMode, FALSE, NULL);
         ObDereferenceObject(gBus.Thread);
@@ -2066,6 +2100,16 @@ VOID DadaTransportStop(VOID) {
     gBus.Running = FALSE;
 
     if (gBus.Initialized) {
+        /* Drain all in-flight \Device\DadaSensorsRpc control IOCTLs before unmapping SMEM/IPCC. */
+        for (ULONG wait_round = 0; wait_round < 40u; wait_round++) {
+            if (InterlockedCompareExchange(&gBus.ActiveIo, 0, 0) <= 0) break;
+            DadaPmicGlinkWakeWaiters();
+            DadaAudioGlinkWakeWaiters();
+            LARGE_INTEGER step;
+            step.QuadPart = -500000LL; /* 50 ms */
+            (VOID)KeWaitForSingleObject(&gBus.IoDrainedEvent, Executive, KernelMode, FALSE, &step);
+        }
+
         WDFREQUEST cancel_reqs[4] = { NULL, NULL, NULL, NULL };
         WdfWaitLockAcquire(gBus.Lock, NULL);
         for (ULONG i = 0; i < RTL_NUMBER_OF(gBus.RpcSessionFile); i++) {
@@ -2110,7 +2154,13 @@ VOID DadaTransportStop(VOID) {
     gBus.SeeOpening = gBus.SeeAcked = gBus.SeeRequested = FALSE;
     gBus.SeeRcid = gBus.SeeCount = gBus.SeeNode = gBus.SeePort = 0;
     gBus.Partition = gBus.PartitionSize = 0;
-    gBus.Smp2pIn = gBus.Smp2pOut = gBus.Desc = gBus.TxFifo = gBus.RxFifo = NULL;
+    {
+        KIRQL irql;
+        KeAcquireSpinLock(&gBus.TxLock, &irql);
+        gBus.Smp2pIn = gBus.Smp2pOut = gBus.Desc = gBus.TxFifo = gBus.RxFifo = NULL;
+        gBus.TxLength = gBus.RxLength = 0;
+        KeReleaseSpinLock(&gBus.TxLock, irql);
+    }
     SeeResetAll(STATUS_DEVICE_NOT_CONNECTED);
 
     if (gBus.FramebufferTop) { MmUnmapIoSpace(gBus.FramebufferTop, DADA_FB_MAP_SIZE); gBus.FramebufferTop = NULL; }

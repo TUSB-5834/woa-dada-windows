@@ -20,6 +20,7 @@ typedef struct {
     HANDLE RxReadyEvent;
     HANDLE RxThread;
     volatile LONG Online;
+    volatile LONG ExitingD0;
     BOOLEAN NfcCxInitialized;
     UCHAR RxBuffer[DADA_NFC_MAX_FRAME_BYTES];
 } DN_UM_CONTEXT;
@@ -74,6 +75,10 @@ static NTSTATUS DnUmInitNfcCx(WDFDEVICE device, DN_UM_CONTEXT *c) {
 }
 
 static VOID SignalFault(DN_UM_CONTEXT *c) {
+    if (InterlockedCompareExchange(&c->ExitingD0, 0, 0) != 0) {
+        InterlockedExchange(&c->Online, 0);
+        return;
+    }
     if (InterlockedExchange(&c->Online, 0) != 0)
         WdfWorkItemEnqueue(c->FaultWork);
 }
@@ -120,6 +125,8 @@ static DWORD WINAPI RxReaderThread(LPVOID param) {
                 if (!GetOverlappedResult(c->RxHandle, &ovl, &got, FALSE)) {
                     DWORD ov_err = GetLastError();
                     if (ov_err == ERROR_OPERATION_ABORTED ||
+                        ov_err == ERROR_NOT_READY ||
+                        InterlockedCompareExchange(&c->ExitingD0, 0, 0) != 0 ||
                         InterlockedCompareExchange(&c->Online, 0, 0) == 0) {
                         break;
                     }
@@ -131,6 +138,8 @@ static DWORD WINAPI RxReaderThread(LPVOID param) {
                     break;
                 }
             } else if (err == ERROR_OPERATION_ABORTED ||
+                       err == ERROR_NOT_READY ||
+                       InterlockedCompareExchange(&c->ExitingD0, 0, 0) != 0 ||
                        InterlockedCompareExchange(&c->Online, 0, 0) == 0) {
                 break;
             } else {
@@ -229,6 +238,7 @@ static VOID DnUmWriteNciPacket(WDFDEVICE device, WDFREQUEST request) {
 static NTSTATUS DnUmD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
     UNREFERENCED_PARAMETER(previous);
     DN_UM_CONTEXT *c = DnUmContext(device);
+    InterlockedExchange(&c->ExitingD0, 0);
     CloseTransportHandles(c);
 
     c->StopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -328,8 +338,11 @@ static NTSTATUS DnUmPostStart(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
 
 static NTSTATUS DnUmPreStop(WDFDEVICE device, WDF_POWER_DEVICE_STATE next) {
     UNREFERENCED_PARAMETER(next);
+    DN_UM_CONTEXT *c = DnUmContext(device);
+    InterlockedExchange(&c->ExitingD0, 1);
     NFC_CX_HARDWARE_EVENT ev = { STATUS_SUCCESS, HostActionStop };
-    return NfcCxHardwareEvent(device, &ev);
+    (VOID)NfcCxHardwareEvent(device, &ev);
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS DnUmD0Exit(WDFDEVICE device, WDF_POWER_DEVICE_STATE next) {

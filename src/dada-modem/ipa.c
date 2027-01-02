@@ -1247,12 +1247,20 @@ NTSTATUS DadaIpaTx(const UCHAR *data, ULONG len) {
 }
 
 NTSTATUS DadaIpaRx(ULONG timeout_ms, DADA_MODEM_IPA_RX_REP *rep) {
-    if (!gIpa.Started || !gIpa.DataEnabled || !gIpa.RxQueue) return STATUS_DEVICE_NOT_READY;
+    if (!gIpa.LockInit || InterlockedCompareExchange(&gIpa.Stopping, 0, 0) != 0 ||
+        !gIpa.Started || !gIpa.DataEnabled) {
+        return STATUS_DEVICE_NOT_READY;
+    }
     if (timeout_ms > 5000u) timeout_ms = 5000u;
 
     for (ULONG pass = 0; pass < 2u; pass++) {
+        if (InterlockedCompareExchange(&gIpa.Stopping, 0, 0) != 0) return STATUS_DEVICE_NOT_READY;
         KIRQL irql;
         KeAcquireSpinLock(&gIpa.RxLock, &irql);
+        if (!gIpa.Started || !gIpa.DataEnabled || !gIpa.RxQueue) {
+            KeReleaseSpinLock(&gIpa.RxLock, irql);
+            return STATUS_DEVICE_NOT_READY;
+        }
         if (gIpa.RxCount > 0u) {
             IPA_RX_QSLOT *s = &gIpa.RxQueue[gIpa.RxTail];
             rep->Bytes = s->Length;
@@ -1270,6 +1278,7 @@ NTSTATUS DadaIpaRx(ULONG timeout_ms, DADA_MODEM_IPA_RX_REP *rep) {
             LARGE_INTEGER to;
             to.QuadPart = -(LONGLONG)timeout_ms * 10000LL;
             NTSTATUS wst = KeWaitForSingleObject(&gIpa.RxEvent, Executive, KernelMode, FALSE, &to);
+            if (InterlockedCompareExchange(&gIpa.Stopping, 0, 0) != 0) return STATUS_DEVICE_NOT_READY;
             if (wst == STATUS_TIMEOUT) return STATUS_IO_TIMEOUT;
         }
     }
@@ -1318,5 +1327,19 @@ VOID DadaIpaStop(VOID) {
     IpaFreeDma(&gIpa.LanRxPoolVirt, IPA_LAN_RX_BUFS * IPA_RX_BUF_SIZE);
     IpaFreeDma(&gIpa.ModemRxPoolVirt, IPA_MODEM_RX_BUFS * IPA_RX_BUF_SIZE);
     IpaFreeDma(&gIpa.ModemTxPoolVirt, IPA_MODEM_TX_BUFS * IPA_TX_BUF_SIZE);
-    if (gIpa.RxQueue) { ExFreePoolWithTag(gIpa.RxQueue, 'IpaD'); gIpa.RxQueue = NULL; }
+    {
+        IPA_RX_QSLOT *rxq = NULL;
+        if (gIpa.LockInit) {
+            KIRQL irql;
+            KeAcquireSpinLock(&gIpa.RxLock, &irql);
+            rxq = gIpa.RxQueue;
+            gIpa.RxQueue = NULL;
+            gIpa.RxHead = gIpa.RxTail = gIpa.RxCount = 0u;
+            KeReleaseSpinLock(&gIpa.RxLock, irql);
+        } else {
+            rxq = gIpa.RxQueue;
+            gIpa.RxQueue = NULL;
+        }
+        if (rxq) ExFreePoolWithTag(rxq, 'IpaD');
+    }
 }

@@ -178,13 +178,21 @@ static VOID DnControlIoctl(WDFQUEUE queue, WDFREQUEST request, size_t out_len, s
             WdfRequestComplete(request, STATUS_INVALID_PARAMETER);
             return;
         }
+        if (InterlockedCompareExchange(&c->stopping, 0, 0) != 0 || !c->core.running) {
+            WdfRequestComplete(request, STATUS_DEVICE_NOT_READY);
+            return;
+        }
         const uint8_t *buf = NULL;
         status = WdfRequestRetrieveInputBuffer(request, in_len, (PVOID *)&buf, NULL);
         if (NT_SUCCESS(status)) {
             WdfWaitLockAcquire(c->io_lock, NULL);
-            int rc = dn_send_nci(&c->core, buf, in_len);
+            if (InterlockedCompareExchange(&c->stopping, 0, 0) != 0 || !c->core.running) {
+                status = STATUS_DEVICE_NOT_READY;
+            } else {
+                int rc = dn_send_nci(&c->core, buf, in_len);
+                status = MapCoreErr(rc);
+            }
             WdfWaitLockRelease(c->io_lock);
-            status = MapCoreErr(rc);
             if (NT_SUCCESS(status)) {
                 info = in_len;
                 KeSetEvent(&c->poll_wake, IO_NO_INCREMENT, FALSE);
@@ -197,6 +205,10 @@ static VOID DnControlIoctl(WDFQUEUE queue, WDFREQUEST request, size_t out_len, s
     if (code == DADA_NFC_SESSION_START_IOCTL) {
         if (in_len != 0u || out_len != 0u) {
             WdfRequestComplete(request, STATUS_INVALID_PARAMETER);
+            return;
+        }
+        if (InterlockedCompareExchange(&c->stopping, 0, 0) != 0) {
+            WdfRequestComplete(request, STATUS_DEVICE_NOT_READY);
             return;
         }
         PurgePendingReads(c);

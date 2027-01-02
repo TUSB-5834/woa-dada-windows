@@ -77,6 +77,7 @@ ds_u32 DadaPmicCorePopRx(
 #include <wdf.h>
 
 VOID DadaPmicGlinkInit(VOID);
+VOID DadaPmicGlinkWakeWaiters(VOID);
 VOID DadaPmicGlinkOnStop(BOOLEAN version_ready, DADA_GLINK_SEND_FN send_fn, void *ctx);
 VOID DadaPmicGlinkPoll(BOOLEAN version_ready, BOOLEAN stopping, DADA_GLINK_SEND_FN send_fn, void *ctx);
 BOOLEAN DadaPmicGlinkHandle(

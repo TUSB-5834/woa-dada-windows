@@ -831,6 +831,33 @@ static NTSTATUS DispatchPnp(PDEVICE_OBJECT dev_obj, PIRP irp) {
     return PcDispatchIrp(dev_obj, irp);
 }
 
+static NTSTATUS DispatchPower(PDEVICE_OBJECT dev_obj, PIRP irp) {
+    if (dev_obj == gDiagDevice) {
+        PoStartNextPowerIrp(irp);
+        irp->IoStatus.Status = STATUS_SUCCESS;
+        irp->IoStatus.Information = 0;
+        IoCompleteRequest(irp, IO_NO_INCREMENT);
+        return STATUS_SUCCESS;
+    }
+    PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(irp);
+    if (sp->MinorFunction == IRP_MN_SET_POWER && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        BOOLEAN is_shutdown =
+            (sp->Parameters.Power.Type == SystemPowerState &&
+             sp->Parameters.Power.State.SystemState >= PowerSystemShutdown) ||
+            (sp->Parameters.Power.Type == DevicePowerState &&
+             sp->Parameters.Power.State.DeviceState != PowerDeviceD0 &&
+             (sp->Parameters.Power.ShutdownType == PowerActionShutdown ||
+              sp->Parameters.Power.ShutdownType == PowerActionShutdownReset ||
+              sp->Parameters.Power.ShutdownType == PowerActionShutdownOff));
+        if (is_shutdown) {
+            DadaBthHfpAdapterStop(dev_obj);
+            PDADA_AUDIO_DEV dev = GetDev(dev_obj);
+            DadaAudioAdapterStop(dev);
+        }
+    }
+    return PcDispatchIrp(dev_obj, irp);
+}
+
 static VOID (*gPortClsUnload)(PDRIVER_OBJECT) = nullptr;
 
 static VOID DadaAudioUnload(PDRIVER_OBJECT driver) {
@@ -844,6 +871,7 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING reg_path)
     NTSTATUS st = PcInitializeAdapterDriver(driver, reg_path, AddDevice);
     if (NT_SUCCESS(st)) {
         driver->MajorFunction[IRP_MJ_PNP] = DispatchPnp;
+        driver->MajorFunction[IRP_MJ_POWER] = DispatchPower;
         driver->MajorFunction[IRP_MJ_CREATE] = DispatchDiagOrPortCls;
         driver->MajorFunction[IRP_MJ_CLOSE] = DispatchDiagOrPortCls;
         driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = DispatchDiagOrPortCls;

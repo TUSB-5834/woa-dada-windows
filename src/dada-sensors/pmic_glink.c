@@ -336,6 +336,12 @@ VOID DadaPmicGlinkInit(VOID) {
     gPmicBroker.Initialized = TRUE;
 }
 
+VOID DadaPmicGlinkWakeWaiters(VOID) {
+    if (gPmicBroker.Initialized) {
+        KeSetEvent(&gPmicBroker.RxEvent, IO_NO_INCREMENT, FALSE);
+    }
+}
+
 VOID DadaPmicGlinkOnStop(BOOLEAN version_ready, DADA_GLINK_SEND_FN send_fn, void *ctx) {
     if (!gPmicBroker.Initialized) return;
     KIRQL irql;
@@ -485,6 +491,10 @@ BOOLEAN DadaPmicGlinkHandleIoctl(
         InterlockedExchange64(&gPmicBroker.ActiveUntil, (LONG64)(KeQueryInterruptTime() + 10000000ULL));
         int rc = 0;
         for (ULONG attempt = 0; attempt < 50u; attempt++) {
+            if (DadaTransportIsStopping()) {
+                WdfRequestComplete(request, STATUS_DEVICE_NOT_READY);
+                return TRUE;
+            }
             KIRQL irql;
             KeAcquireSpinLock(&gPmicBroker.Lock, &irql);
             rc = DadaPmicCoreSend(&gPmicBroker.Core, pkt, (ds_u32)in_len, send_fn, ctx);
@@ -526,6 +536,10 @@ BOOLEAN DadaPmicGlinkHandleIoctl(
 
     RtlZeroMemory(rep, FIELD_OFFSET(DADA_AUDIO_GPR_RX_REP, Data));
     for (;;) {
+        if (DadaTransportIsStopping()) {
+            WdfRequestComplete(request, STATUS_DEVICE_NOT_READY);
+            return TRUE;
+        }
         KIRQL irql;
         KeAcquireSpinLock(&gPmicBroker.Lock, &irql);
         ds_u32 rem = 0;

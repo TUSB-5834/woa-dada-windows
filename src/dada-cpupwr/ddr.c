@@ -1296,6 +1296,40 @@ VOID SmDdrUpdate(VOID) {
     }
 }
 
+VOID SmDdrShutdownRestore(VOID) {
+    if (Sm.Ddr.UsbPhyGated) {
+        if (Sm.Ddr.UsbPhyGdsc && !(Sm.Ddr.SavedUsbPhyGdsc & 1u)) {
+            ULONG pg = DdrRd32(Sm.Ddr.UsbPhyGdsc, 0x0018u);
+            DdrWr32(Sm.Ddr.UsbPhyGdsc, 0x0018u, pg & ~1u);
+            (VOID)DdrRd32(Sm.Ddr.UsbPhyGdsc, 0x0018u);
+            for (ULONG i = 0; i < 200u; i++) {
+                if ((DdrRd32(Sm.Ddr.UsbPhyGdsc, 0x0018u) & 0x80000000u) != 0u)
+                    break;
+                KeStallExecutionProcessor(10);
+            }
+        }
+        if (Sm.Ddr.TcsrUsb) {
+            if (Sm.Ddr.SavedTcsrUsb2 & 1u)
+                DdrWr32(Sm.Ddr.TcsrUsb, 0x0008u, DdrRd32(Sm.Ddr.TcsrUsb, 0x0008u) | 1u);
+            if (Sm.Ddr.SavedTcsrUsb3 & 1u)
+                DdrWr32(Sm.Ddr.TcsrUsb, 0x1008u, DdrRd32(Sm.Ddr.TcsrUsb, 0x1008u) | 1u);
+        }
+        Sm.Ddr.UsbPhyGated = 0u;
+    }
+    if (InterlockedCompareExchange(&Sm.Ddr.QupGated, 0, 0) != 0 && Sm.Ddr.Gcc52) {
+        if (Sm.Ddr.GccQup) {
+            DdrWr32(Sm.Ddr.GccQup, 0x140u, DdrRd32(Sm.Ddr.GccQup, 0x140u) & ~2u);
+            DdrWr32(Sm.Ddr.GccQup, 0x144u, DdrRd32(Sm.Ddr.GccQup, 0x144u) & ~2u);
+        }
+        ULONG mask0 = (1u << 3) | (1u << 4) | (1u << 5) | (1u << 13);
+        DdrWr32(Sm.Ddr.Gcc52, 0x00u, (DdrRd32(Sm.Ddr.Gcc52, 0x00u) & ~mask0) | (Sm.Ddr.SavedGcc52000 & mask0));
+        DdrWr32(Sm.Ddr.Gcc52, 0x08u, (DdrRd32(Sm.Ddr.Gcc52, 0x08u) & ~0x0BBC0000u) | (Sm.Ddr.SavedGcc52008 & 0x0BBC0000u));
+        DdrWr32(Sm.Ddr.Gcc52, 0x10u, (DdrRd32(Sm.Ddr.Gcc52, 0x10u) & ~0x20010000u) | (Sm.Ddr.SavedGcc52010 & 0x20010000u));
+        __dsb(_ARM64_BARRIER_SY);
+        InterlockedExchange(&Sm.Ddr.QupGated, 0);
+    }
+}
+
 VOID SmDdrClose(VOID) {
     if (Sm.Gicr) {
         MmUnmapIoSpace(Sm.Gicr, 0x200000u);

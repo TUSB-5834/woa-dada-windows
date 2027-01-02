@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=Proximity
 ClassGuid={5630831C-06C9-4856-B327-F5D32586E060}
 Provider=%Provider%
-DriverVer=12/30/2026,26.12.30.2
+DriverVer=01/02/2027,27.1.2.1
 CatalogFile=dada_nfc.cat
 PnpLockdown=1
 

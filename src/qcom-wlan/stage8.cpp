@@ -81,7 +81,7 @@ struct S8_HOLDER { S8 *S; };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(S8_HOLDER,S8GetHolder);
 NTSTATUS S8Indicate(S8 *S,const WDI_MESSAGE_HEADER *Original,UINT16 Id,NTSTATUS Status,const UCHAR *Tlv,ULONG N,bool Unsolicited)
 {
-    if(S->AdapterGone&&Original->PortId!=WDI_PORT_ID_ADAPTER)return STATUS_DELETE_PENDING;
+    if(Unsolicited&&S->AdapterGone&&Original->PortId==S->Port)return STATUS_DELETE_PENDING;
     if(N>1024*1024)return STATUS_INVALID_BUFFER_SIZE;
     WDFMEMORY M;UCHAR *P;WDF_OBJECT_ATTRIBUTES A;WDF_OBJECT_ATTRIBUTES_INIT(&A);A.ParentObject=S->D->Device;
     NTSTATUS St=WdfMemoryCreate(&A,NonPagedPoolNx,WCN_TAG,sizeof(WDI_MESSAGE_HEADER)+N,&M,(void**)&P);if(!NT_SUCCESS(St))return St;
@@ -205,15 +205,27 @@ static void S8Cleanup(WDFOBJECT Device)
 extern "C" BOOLEAN WcnStage8ConnectRequested(PWCN_DEVICE D,PWCN_JOIN J){auto S=S8Station(D,J);return S&&S->Connect&&!S->Stopped&&!S->Resetting&&!S->Fatal;}
 void S8SetLink(S8 *S,bool Up)
 {
-    S8_ADAPTER_REF A(S);if(!A.Handle)return;NET_ADAPTER_LINK_STATE L;
+    if(!S||!S->D)return;
+    if(S->D->Stop||S->Stopped||S->AdapterGone){S->LinkUp=FALSE;return;}
+    if(!Up&&!S->LinkUp)return;
+    S8_ADAPTER_REF A(S);if(!A.Handle){S->LinkUp=FALSE;return;}NET_ADAPTER_LINK_STATE L;
     if(Up)NET_ADAPTER_LINK_STATE_INIT(&L,(ULONG64)(S->HotspotRole?WcnHotspotRate(S->D):S->J->Ap.RateKbps)*1000,MediaConnectStateConnected,MediaDuplexStateHalf,NetAdapterPauseFunctionTypeUnsupported,NetAdapterAutoNegotiationFlagNone);
     else NET_ADAPTER_LINK_STATE_INIT_DISCONNECTED(&L);
     if(Up&&!S->LinkUp)S->ReachabilityAt=WcnNowMs();NetAdapterSetLinkState(A.Handle,&L);S->LinkUp=Up;
 }
 static void S8AdapterCleanup(WDFOBJECT A)
 {
-    auto S=S8GetAdapter(A)->S;if(S){KIRQL Irql;KeAcquireSpinLock(&S->Lock,&Irql);S->AdapterGone=TRUE;S->Stopped=TRUE;S->LinkUp=FALSE;KeReleaseSpinLock(&S->Lock,Irql);
-        KeSetEvent(&S->D->WorkEvent,IO_NO_INCREMENT,FALSE);}
+    auto S=S8GetAdapter(A)->S;
+    if(S){
+        KIRQL Irql;KeAcquireSpinLock(&S->Lock,&Irql);
+        S->AdapterGone=TRUE;S->Adapter=nullptr;S->LinkUp=FALSE;
+        KeReleaseSpinLock(&S->Lock,Irql);
+        KeSetEvent(&S->D->WorkEvent,IO_NO_INCREMENT,FALSE);
+#ifdef DADA_WLAN
+        LONG Cnt=InterlockedIncrement((volatile LONG *)&S->D->DadaAdapterCleanupCount);
+        DadaWlanTraceStep(L"LastAdapterCleanup",(ULONG)Cnt);
+#endif
+    }
 }
 static void S8ReceiveFilter(NETADAPTER Adapter,NETRECEIVEFILTER Filter)
 {
@@ -262,9 +274,17 @@ NTSTATUS S8CreateAdapter(S8 *S,NETADAPTER_INIT *Init)
 }
 static void S8Command(WDFDEVICE Device,WIFIREQUEST Request)
 {
-    auto S=(S8*)WcnGetDevice(Device)->Stage8;KIRQL Irql;if(!S){S8Complete(Request,STATUS_DEVICE_NOT_READY,0);return;}
+    auto D=WcnGetDevice(Device);auto S=(S8*)D->Stage8;KIRQL Irql;if(!S){S8Complete(Request,STATUS_DEVICE_NOT_READY,0);return;}
+#ifdef DADA_WLAN
+    InterlockedExchange((volatile LONG *)&D->DadaLastWdiCmd,(LONG)WifiRequestGetMessageId(Request));
+#endif
     KeAcquireSpinLock(&S->Lock,&Irql);ULONG Next=(S->ReqHead+1)%32;
-    if(S->Stopped||Next==S->ReqTail){KeReleaseSpinLock(&S->Lock,Irql);S8Complete(Request,STATUS_DEVICE_BUSY,0);return;}
+    if(S->Stopped||D->Stop||Next==S->ReqTail){
+        BOOLEAN Stopping=(S->Stopped||D->Stop);
+        KeReleaseSpinLock(&S->Lock,Irql);
+        S8Complete(Request,Stopping?STATUS_DEVICE_NOT_READY:STATUS_DEVICE_BUSY,0);
+        return;
+    }
     S->Requests[S->ReqHead]=Request;S->ReqHead=Next;KeReleaseSpinLock(&S->Lock,Irql);KeSetEvent(&S->D->WorkEvent,IO_NO_INCREMENT,FALSE);
 }
 extern "C" VOID WcnStage8Observe(PWCN_DEVICE D,const UCHAR *F,ULONG N,ULONG Frequency,LONG Rssi)
@@ -970,7 +990,16 @@ static void S8ScanService(S8 *S)
 static void S8Service(S8 *S)
 {
     if(!S)return;auto D=S->D;
+    if(D->Stop)return;
     if(S->Stopped&&!S->Secondary&&!S->P2pRole){
+        for(;;){
+            WIFIREQUEST R=nullptr;KIRQL Irql;
+            KeAcquireSpinLock(&S->Lock,&Irql);
+            if(S->ReqTail!=S->ReqHead){R=S->Requests[S->ReqTail];S->ReqTail=(S->ReqTail+1)%32;}
+            KeReleaseSpinLock(&S->Lock,Irql);
+            if(!R)break;
+            S8Complete(R,STATUS_CANCELLED,0);
+        }
         S8CancelDeferredConnect(S,STATUS_CANCELLED);
         return;
     }
@@ -980,10 +1009,11 @@ static void S8Service(S8 *S)
         S8ResetSession(S);
     }
     if(D->Ce.WmiReady)KeSetEvent(&S->ReadyEvent,IO_NO_INCREMENT,FALSE);
-    for(ULONG I=0;I<8;I++){KIRQL Irql;KeAcquireSpinLock(&S->Lock,&Irql);if(S->ReqHead==S->ReqTail){KeReleaseSpinLock(&S->Lock,Irql);break;}
+    for(ULONG I=0;I<8&&!D->Stop;I++){KIRQL Irql;KeAcquireSpinLock(&S->Lock,&Irql);if(S->ReqHead==S->ReqTail){KeReleaseSpinLock(&S->Lock,Irql);break;}
         WIFIREQUEST R=S->Requests[S->ReqTail];S->ReqTail=(S->ReqTail+1)%32;KeReleaseSpinLock(&S->Lock,Irql);S8Handle(S,R);}
+    if(D->Stop)return;
     S8ResetService(S);
-    if(S->Fatal){return;}
+    if(S->Fatal||D->Stop){return;}
     if(S->Resetting){return;}
     S8ScanService(S);
     S8DeferredConnectService(S);
@@ -998,19 +1028,49 @@ static void S8Service(S8 *S)
             WcnStage7Fail(S->J);}
     if(S->ConnectPending&&WcnNowMs()-S->ConnectAt>24000)WcnStage7Fail(S->J);
     if(S->J->Failed&&!S->FailureReported&&!S->Resetting&&!S->Fatal){S->FailureReported=TRUE;S8ResetSession(S);}
+    if(D->Stop)return;
     S8ActionService(S);S8QueuesService(S);S8Signal(S);
 }
 extern "C" VOID WcnStage8ChannelChanged(PWCN_DEVICE D,PWCN_JOIN J)
 {auto S=S8Station(D,J);if(S&&S->LinkUp)S8SetLink(S,true);}
 extern "C" VOID WcnStage8Service(PWCN_DEVICE D)
-{WcnP2pService(D);HotspotService(D);if(D->Stage8)S8Service((S8*)D->Stage8);if(D->SecondaryStage8)S8Service((S8*)D->SecondaryStage8);if(D->P2pClient&&D->RoleStage8)S8Service((S8*)D->RoleStage8);}
+{if(D->Stop)return;WcnP2pService(D);if(D->Stop)return;HotspotService(D);if(D->Stop)return;if(D->Stage8)S8Service((S8*)D->Stage8);if(D->Stop)return;if(D->SecondaryStage8)S8Service((S8*)D->SecondaryStage8);if(D->Stop)return;if(D->P2pClient&&D->RoleStage8)S8Service((S8*)D->RoleStage8);}
 static void S8StopState(S8 *S)
 {
-    if(!S)return;S8ActionCancel(S,STATUS_CANCELLED);if(S->RoamPending){S8Indicate(S,&S->RoamHeader,WDI_INDICATION_ROAM_COMPLETE,STATUS_CANCELLED);S->RoamPending=FALSE;}KIRQL Irql;KeAcquireSpinLock(&S->Lock,&Irql);S->Stopped=TRUE;KeReleaseSpinLock(&S->Lock,Irql);
+    if(!S)return;
+    KIRQL Irql;
+    KeAcquireSpinLock(&S->Lock,&Irql);
+    S->Stopped=TRUE;
+    S->LinkUp=FALSE;
+    S->AssocIndicated=FALSE;
+    KeReleaseSpinLock(&S->Lock,Irql);
+    S8ActionCancel(S,STATUS_CANCELLED);
+    S8CancelPendingRoam(S,STATUS_CANCELLED);
     S8CancelDeferredConnect(S,STATUS_CANCELLED);
-    while(S->ReqTail!=S->ReqHead){auto R=S->Requests[S->ReqTail];S->ReqTail=(S->ReqTail+1)%32;S8Complete(R,STATUS_CANCELLED,0);}
+    if(S->ScanPending)S8ScanFinish(S,STATUS_CANCELLED);
+    if(S->ConnectPending){
+        S->ConnectPending=FALSE;
+        S8ConnectFailure(S,S->ConnectHeader,S->J->Ap.Bssid,WcnIs2g(S->J->Ap.Frequency)?WDI_BAND_ID_2400:WDI_BAND_ID_5000,WDI_ASSOC_STATUS_ABORTED);
+        S8Indicate(S,&S->ConnectHeader,S->Roaming?WDI_INDICATION_ROAM_COMPLETE:WDI_INDICATION_CONNECT_COMPLETE,STATUS_CANCELLED);
+        S->Connect=S->Roaming=FALSE;
+    }
+    if(S->ResetPending){
+        S->ResetPending=FALSE;
+        S->Resetting=FALSE;
+        if(S->ResetMessage==WDI_TASK_SET_RADIO_STATE)S8RadioComplete(S,S->ResetHeader,STATUS_CANCELLED);
+        else S8Indicate(S,&S->ResetHeader,S->ResetMessage==WDI_TASK_DISCONNECT?WDI_INDICATION_DISCONNECT_COMPLETE:WDI_INDICATION_DOT11_RESET_COMPLETE,STATUS_CANCELLED);
+    }
+    for(;;){
+        WIFIREQUEST R=nullptr;
+        KeAcquireSpinLock(&S->Lock,&Irql);
+        if(S->ReqTail!=S->ReqHead){R=S->Requests[S->ReqTail];S->ReqTail=(S->ReqTail+1)%32;}
+        KeReleaseSpinLock(&S->Lock,Irql);
+        if(!R)break;
+        S8Complete(R,STATUS_CANCELLED,0);
+    }
     if(S->KeyRequest){S8Complete(S->KeyRequest,STATUS_CANCELLED,0);S->KeyRequest=nullptr;}
-    RtlSecureZeroMemory(S->Keys,sizeof(S->Keys));S8SetLink(S,false);
+    RtlSecureZeroMemory(S->Keys,sizeof(S->Keys));
+    S->Connect=S->Roaming=S->Resetting=FALSE;
 }
 
 extern "C" VOID WcnStage8Stop(PWCN_DEVICE D)

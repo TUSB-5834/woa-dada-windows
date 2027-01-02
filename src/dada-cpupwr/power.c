@@ -192,10 +192,20 @@ static NTSTATUS Reject(PDEVICE_OBJECT device, PIRP irp) {
 }
 static NTSTATUS Shutdown(PDEVICE_OBJECT device, PIRP irp) {
     UNREFERENCED_PARAMETER(device);
+    /* Disable PSCI deep idle states first so remaining cores stay on simple WFI during final shutdown/reset. */
+    InterlockedExchange(&Sm.AppsPcEnabled, 0);
+    InterlockedExchange(&Sm.PlatformIdleEnabled, 0);
+    InterlockedExchange(&Sm.ClusterIdleMask, 0);
+    InterlockedExchange(&Sm.Retention, 0);
+    if (Sm.DisplayPowerHandle) {
+        (VOID)PoUnregisterPowerSettingCallback(Sm.DisplayPowerHandle);
+        Sm.DisplayPowerHandle = NULL;
+    }
     InterlockedExchange(&Sm.Stopping, 1);
     KeSetEvent(&Sm.Wake, 0, FALSE);
     if (Sm.Thread)
         KeWaitForSingleObject(Sm.Thread, Executive, KernelMode, FALSE, NULL);
+    SmDdrShutdownRestore();
     return Finish(irp, STATUS_SUCCESS);
 }
 #define SM_FDO_MAGIC 0x57504344u /* 'DCPW' */

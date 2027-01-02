@@ -543,8 +543,14 @@ WcnEvtReleaseHardware (
 
     UNREFERENCED_PARAMETER (ResourcesTranslated);
 
+#ifdef DADA_WLAN
+    DadaWlanTraceStep(L"LastReleaseHw", 1u);
+#endif
     WcnStage7Cleanup (Dev);
     WcnDpCleanup (Dev);
+    WcnCeCleanup (Dev);
+    WcnQmiCleanup (Dev);
+    WcnMhiReset (Dev);
     WcnPcieCestaCleanup (Dev);
 #ifdef DADA_WLAN
     DadaWlanUnmap(Dev);
@@ -565,6 +571,9 @@ WcnEvtReleaseHardware (
         MmUnmapIoSpace (Dev->Parf, Dev->ParfLength);
         Dev->Parf = NULL;
     }
+#ifdef DADA_WLAN
+    DadaWlanTraceStep(L"LastReleaseHw", 2u);
+#endif
     return STATUS_SUCCESS;
 }
 
@@ -682,27 +691,66 @@ WcnEvtD0ExitPreInterruptsDisabled (
     )
 {
     PWCN_DEVICE Dev = WcnGetDevice (Device);
+
+    Dev->Stop = TRUE;
+    KeSetEvent (&Dev->WorkEvent, IO_NO_INCREMENT, FALSE);
+#ifdef DADA_WLAN
+    DadaWlanTraceStep(L"LastD0ExitTarget", (ULONG)TargetState);
+    DadaWlanTraceStep(L"LastD0ExitCmd", Dev->DadaLastWdiCmd);
+    DadaWlanTraceStep(L"LastD0ExitStep", 1u);
+#else
     UNREFERENCED_PARAMETER(TargetState);
+#endif
 
     if (Dev->DisplayPowerHandle) {
         (VOID)PoUnregisterPowerSettingCallback (Dev->DisplayPowerHandle);
         Dev->DisplayPowerHandle = NULL;
     }
+#ifdef DADA_WLAN
+    DadaWlanTraceStep(L"LastD0ExitStep", 2u);
+#endif
     if (Dev->Thread != NULL) {
-        Dev->Stop = TRUE;
         KeSetEvent (&Dev->WorkEvent, IO_NO_INCREMENT, FALSE);
         KeWaitForSingleObject (Dev->Thread, Executive, KernelMode, FALSE, NULL);
         ObDereferenceObject (Dev->Thread);
         Dev->Thread = NULL;
     }
+#ifdef DADA_WLAN
+    DadaWlanTraceStep(L"LastD0ExitStep", 3u);
+#endif
 
     WcnStage8Stop (Dev);
+#ifdef DADA_WLAN
+    DadaWlanTraceStep(L"LastD0ExitStep", 4u);
+#endif
 
 #ifndef DADA_WLAN_AUDIT_ONLY
+#ifdef DADA_WLAN
+    InterlockedExchange (&Dev->DadaMsiActive, 0);
+#endif
     WcnMhiEnsureAwake (Dev);
     WcnPcieAspmDisable (Dev);
+    WcnPcieCestaCleanup (Dev);
+#ifdef DADA_WLAN
+    DadaWlanTraceStep(L"LastD0ExitStep", 5u);
+#endif
     WcnMhiPowerDown (Dev);
     WcnTdlsPowerDown (Dev);
+#ifdef DADA_WLAN
+    DadaWlanTraceStep(L"LastD0ExitStep", 6u);
+#endif
+    WcnStage7Cleanup (Dev);
+    WcnDpCleanup (Dev);
+    WcnCeCleanup (Dev);
+    WcnQmiCleanup (Dev);
+    WcnMhiReset (Dev);
+    RtlZeroMemory (&Dev->Qrtr, sizeof (Dev->Qrtr));
+    RtlZeroMemory (&Dev->Scan, sizeof (Dev->Scan));
+    Dev->Secondary.Vdev = 2;
+    Dev->P2pJoin.Vdev = 1;
+#endif
+#ifdef DADA_WLAN
+    DadaWlanTraceStep(L"LastD0ExitStep", 7u);
 #endif
 
     return STATUS_SUCCESS;

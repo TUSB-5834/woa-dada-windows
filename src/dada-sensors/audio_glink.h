@@ -96,6 +96,7 @@ ds_u32 DadaAudioCorePopRx(
 #include <wdf.h>
 
 VOID DadaAudioGlinkInit(VOID);
+VOID DadaAudioGlinkWakeWaiters(VOID);
 VOID DadaAudioGlinkOnStop(BOOLEAN version_ready, DADA_GLINK_SEND_FN send_fn, void *ctx);
 VOID DadaAudioGlinkPoll(BOOLEAN version_ready, BOOLEAN stopping, DADA_GLINK_SEND_FN send_fn, void *ctx);
 BOOLEAN DadaAudioGlinkHandle(

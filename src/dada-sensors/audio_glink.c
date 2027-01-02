@@ -334,6 +334,12 @@ VOID DadaAudioGlinkInit(VOID) {
     gAudioBroker.Initialized = TRUE;
 }
 
+VOID DadaAudioGlinkWakeWaiters(VOID) {
+    if (gAudioBroker.Initialized) {
+        KeSetEvent(&gAudioBroker.RxEvent, IO_NO_INCREMENT, FALSE);
+    }
+}
+
 VOID DadaAudioGlinkOnStop(BOOLEAN version_ready, DADA_GLINK_SEND_FN send_fn, void *ctx) {
     if (!gAudioBroker.Initialized) return;
     KIRQL irql;
@@ -486,6 +492,10 @@ BOOLEAN DadaAudioGlinkHandleIoctl(
         InterlockedExchange64(&gAudioBroker.ActiveUntil, (LONG64)(KeQueryInterruptTime() + 5000000ULL));
         int rc = 0;
         for (ULONG attempt = 0; attempt < 50u; attempt++) {
+            if (DadaTransportIsStopping()) {
+                WdfRequestComplete(request, STATUS_DEVICE_NOT_READY);
+                return TRUE;
+            }
             KIRQL irql;
             KeAcquireSpinLock(&gAudioBroker.Lock, &irql);
             rc = DadaAudioCoreSendGpr(&gAudioBroker.Core, pkt, (ds_u32)in_len, send_fn, ctx);
@@ -527,6 +537,10 @@ BOOLEAN DadaAudioGlinkHandleIoctl(
 
     RtlZeroMemory(rep, FIELD_OFFSET(DADA_AUDIO_GPR_RX_REP, Data));
     for (;;) {
+        if (DadaTransportIsStopping()) {
+            WdfRequestComplete(request, STATUS_DEVICE_NOT_READY);
+            return TRUE;
+        }
         KIRQL irql;
         KeAcquireSpinLock(&gAudioBroker.Lock, &irql);
         ds_u32 rem = 0;

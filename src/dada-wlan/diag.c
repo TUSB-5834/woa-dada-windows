@@ -336,10 +336,23 @@ VOID DadaWlanRecordOk(PWCN_DEVICE d, ULONGLONG startMs)
     WdfRegistryClose(key);
 }
 
+VOID DadaWlanTraceStep(PCWSTR Name, ULONG Value)
+{
+    if (!Name || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    WDFKEY key = NULL;
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_SET_VALUE,
+                                                       WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return;
+    DadaWlanRegSetU32(key, Name, Value);
+    WdfRegistryClose(key);
+}
+
 VOID DadaWlanDeviceCleanup(WDFOBJECT object)
 {
     PWCN_DEVICE d = WcnGetDevice(object);
+    DadaWlanTraceStep(L"LastDeviceCleanup", 1u);
     if (d->DadaDiag) { WdfObjectDelete(d->DadaDiag); d->DadaDiag = NULL; }
+    DadaWlanTraceStep(L"LastDeviceCleanup", 2u);
 }
 
 VOID DadaWlanDiagCleanup(WDFOBJECT object)

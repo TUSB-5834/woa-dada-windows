@@ -527,6 +527,7 @@ typedef struct _WCN_DEVICE {
     volatile ULONG DadaLastMhiCtrlPostReset, DadaLastMhiStatusPostReset;
     volatile ULONG DadaLastBhiSizeWritten, DadaLastBhiSeqWritten;
     volatile ULONG DadaMhiResetClearMs;
+    volatile ULONG DadaLastWdiCmd, DadaAdapterCleanupCount;
 #endif
     PVOID Stage8,SecondaryStage8,RoleStage8,Hotspot,Tdls,P2p;
     BOOLEAN P2pClient;
@@ -700,6 +701,7 @@ NTSTATUS WcnSmmuSetup (PWCN_DEVICE Dev);
 VOID DadaWlanStage(PWCN_DEVICE Dev, ULONG Stage, NTSTATUS Status);
 VOID DadaWlanRecordFailure(PWCN_DEVICE Dev, ULONG Stage, NTSTATUS Status, ULONGLONG StartMs);
 VOID DadaWlanRecordOk(PWCN_DEVICE Dev, ULONGLONG StartMs);
+VOID DadaWlanTraceStep(PCWSTR Name, ULONG Value);
 NTSTATUS DadaWlanDiagCreate(WDFDRIVER Driver, WDFDEVICE Target);
 VOID DadaWlanDeviceCleanup(WDFOBJECT Object);
 NTSTATUS DadaWlanPrepare(PWCN_DEVICE Dev, WDFCMRESLIST Resources);
