@@ -54,18 +54,22 @@ static BOOLEAN DpNu1652ReadTelemetry(int *bus, BOOLEAN pg, TELEMETRY *out) {
 static BOOLEAN DpNu1652ApplyDefaultFod(int *bus) { (void)bus; return TRUE; }
 #include "wireless_driver.inc"
 
-static DP_BUCK_TARGET target(DP_CONTEXT *c, DADA_POWER_STATUS_REP *s, int usb, dp_i32 *icl) {
+static DP_BUCK_TARGET owned_target(DP_CONTEXT *c, DADA_POWER_STATUS_REP *s, int usb, int cp_owned, dp_i32 *icl) {
     DP_BUCK_STATE state;
     DP_BUCK_INPUT in = {0};
     DP_BUCK_TARGET t;
     in.UsbOnline = usb; in.UsbRealType = DP_CHG_DCP;
     in.GaugeValid = s->GaugeValid; in.TbatDeciC = s->TbatDeciC;
     in.ManualSuspend = s->ManualSuspend;
+    in.FastChgActive = cp_owned;
     DpBuckInitState(&state);
     DpBuckComputePolicy(&state, &in, &t);
-    *icl = run_wireless_step(c, usb, s);
+    *icl = run_wireless_step(c, usb || cp_owned, s);
     select_charging_target(&t, *icl);
     return t;
+}
+static DP_BUCK_TARGET target(DP_CONTEXT *c, DADA_POWER_STATUS_REP *s, int usb, dp_i32 *icl) {
+    return owned_target(c, s, usb, FALSE, icl);
 }
 static void assert_write(int prop, int expected) {
     unsigned found = 0;
@@ -147,6 +151,29 @@ int main(void) {
     assert_write(DP_PROP_ENABLE_CHARGING, 0);
     assert_write(DP_PROP_WLS_SUSPEND, 1);
     assert(c.HasApplied && !c.WlsNeedsCleanup);
+    /* While a local CP stop is pending, Qi must yield even after USB goes
+     * offline and the link returns. Only confirmed stop releases ownership. */
+    memset(&c, 0, sizeof(c)); c.WlsEnabled = 1; c.Gpio57 = 1;
+    t = target(&c, &s, 0, &icl);
+    write_count = 0; apply_buck_target(&c, &t, icl, FALSE);
+    assert(c.WlsWpcGateEn && c.WlsNeedsCleanup);
+    for (unsigned tick = 0; tick < 4; ++tick) {
+        write_count = 0;
+        t = owned_target(&c, &s, 0, TRUE, &icl);
+        assert(icl == -1 && !t.EnableCharging && t.IchgMa == 0);
+        assert(!c.WlsWpcGateEn);
+        apply_buck_target(&c, &t, icl, TRUE);
+        assert_write(DP_PROP_WLS_SUSPEND, 1);
+        assert_write(DP_PROP_ENABLE_CHARGING, 0);
+        assert_write(DP_PROP_CHARGE_CURRENT, 0);
+    }
+    write_count = 0;
+    t = owned_target(&c, &s, 0, FALSE, &icl);
+    assert(icl == 1350 && t.EnableCharging && t.IchgMa == 2000);
+    apply_buck_target(&c, &t, icl, FALSE);
+    assert_write(DP_PROP_WLS_SUSPEND, 0);
+    assert_write(DP_PROP_ENABLE_CHARGING, 1);
+    assert_write(DP_PROP_CHARGE_CURRENT, 2000);
     puts("wireless driver regression tests passed");
     return 0;
 }

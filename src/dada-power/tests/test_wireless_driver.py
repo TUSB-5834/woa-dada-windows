@@ -8,6 +8,11 @@ import tempfile
 
 source_dir = Path(__file__).resolve().parents[1]
 source = (source_dir / 'driver.c').read_text(encoding='utf-8')
+worker_selection = re.search(
+    r'run_wireless_step\(c,\s*([^,]+),\s*&s\)', source)
+assert worker_selection, 'Production worker must select wireless ownership'
+assert 'fcact.BuckFastChgActive' in worker_selection.group(1), (
+    'Pending/local CP ownership must suppress wireless in the production worker')
 
 def function(name):
     match = re.search(r'^static [^\n]*\b' + name + r'\([^;]*?\) \{', source, re.M)

@@ -16,6 +16,7 @@
 
 - `python src/dada-power/tests/test_wireless_driver.py`：通过。测试提取生产无线采样、目标选择和属性应用函数，用 GCC C17、`-Wall -Wextra -Werror` 编译，模拟本地 I/O 并记录每次属性写入。
 - 覆盖稳定无线连续 35 轮及每 10 轮强制刷新，验证每次共享使能/电流只有一个写入且不会写入停充或零电流；覆盖温控停止/恢复、人工暂停/恢复、USB 接入/移除、无线移除/禁用、OTG、无效遥测，以及每个受检属性失败后的重试与失败后目标回退。
+- 注入充电泵停用期间的持续控制权，覆盖 USB 已离线而 Qi 仍接入的多轮刷新：无线门控关闭，共享使能/电流保持零；仅在释放 CP 控制权后恢复无线目标。同时检查实际 worker 的无线选择参数包含 `fcact.BuckFastChgActive`，避免测试和生产调用脱节。该用例可独立于 BUG-04 分支执行，验证两者合并后的仲裁接口约定。
 - 原有 `test_buck_policy.c` 和 `test_fastchg.c` 使用 GCC C17、`-Wall -Wextra -Werror` 编译并运行：全部通过。
 - `git diff --check`：通过。
 
