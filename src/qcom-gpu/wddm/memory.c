@@ -65,6 +65,8 @@ NTSTATUS APIENTRY A830CreateAllocation(HANDLE adapter,DXGKARG_CREATEALLOCATION *
     }
     ULONG i=0;NTSTATUS status=STATUS_INVALID_PARAMETER;
     for(;i<p->NumAllocations;i++) {
+        /* A prior shared allocation may have succeeded before this item fails validation. */
+        status=STATUS_INVALID_PARAMETER;
         DXGK_ALLOCATIONINFO *info=p->pAllocationInfo+i;
         if(info->PrivateDriverDataSize!=sizeof(A830_RESOURCE) || !info->pPrivateDriverData)break;
         A830_RESOURCE r=*(A830_RESOURCE *)info->pPrivateDriverData;
