@@ -62,6 +62,8 @@ typedef struct {
     DP_SC8585_TELEM CpTelem;
     ULONG CpReadFailCount;
     BOOLEAN CpPrepared;
+    BOOLEAN CpNeedsStop;       /* Local preparation/enable may have reached hardware. */
+    BOOLEAN CpStopPending;     /* Retained until local I2C shutdown succeeds. */
 
     DP_NU1652_TELEM WlsTelem;
     BOOLEAN WlsFodApplied;
@@ -264,6 +266,33 @@ static BOOLEAN sc8585_set_wpcgate(DP_CONTEXT *c, BOOLEAN enable) {
     }
     WdfWaitLockRelease(c->Lock);
     return ok;
+}
+
+static BOOLEAN sc8585_stop_cp(DP_CONTEXT *c) {
+    if (!c->CpStopPending) return TRUE;
+    c->CpPrepared = FALSE;
+    if (!c->Sc8585Present || !c->I2c5.SdaBase || !c->I2c5.SclBase) return FALSE;
+
+    WdfWaitLockAcquire(c->Lock, NULL);
+    BOOLEAN ok = DpSc8585EnableCharge(&c->I2c5, FALSE);
+    WdfWaitLockRelease(c->Lock);
+    if (ok) {
+        c->CpStopPending = FALSE;
+        c->CpNeedsStop = FALSE;
+        c->CpTelem.Switching = 0u;
+    }
+    return ok;
+}
+
+static VOID sc8585_shutdown_cp(DP_CONTEXT *c) {
+    if (!c->Sc8585Present && !c->CpNeedsStop && !c->CpStopPending) return;
+    c->CpStopPending = TRUE;
+    /* Bounded local-only retries while I2C5 is still mapped. If all fail, leave
+     * the latch and hardware watchdog intact; a later D0 entry retries first. */
+    for (unsigned attempt = 0; attempt < 3u; attempt++) {
+        if (sc8585_stop_cp(c)) break;
+        if (attempt < 2u) sleep_ms(10u);
+    }
 }
 
 static VOID on_pmic_notify(void *ctx, dp_u32 owner, dp_u32 notify_type, const dp_u8 *data, dp_u32 len) {
@@ -492,6 +521,11 @@ static VOID worker_tick(DP_CONTEXT *c, ULONG tick_no) {
         c->UcsiInitDone = FALSE;
         c->HasApplied = FALSE;
     }
+
+    /* A remote link failure must never gate a local CP shutdown. Retrying this
+     * latch also covers an earlier disable failure after the policy became IDLE. */
+    if ((!ready || !c->SyncDone) && c->CpNeedsStop) c->CpStopPending = TRUE;
+    (void)sc8585_stop_cp(c);
 
     if (ready) {
         DpPmicDrainAsync(&c->Pmic, 0u, on_pmic_notify, c);
@@ -736,7 +770,8 @@ static VOID worker_tick(DP_CONTEXT *c, ULONG tick_no) {
     }
 
     /* Phase 4: Wired Fast Charging (PD 9V / QC 9V / PPS 4:1 & 2:1 SC8585 CP with 5s HW WDT) */
-    if (c->Sc8585Present && (c->FastChg.State == DP_FC_PPS_PREPARE || c->FastChg.State == DP_FC_PPS_CP_ACTIVE)) {
+    if (c->CpPrepared && !c->CpStopPending && ready && c->SyncDone && c->Sc8585Present &&
+        (c->FastChg.State == DP_FC_PPS_PREPARE || c->FastChg.State == DP_FC_PPS_CP_ACTIVE)) {
         WdfWaitLockAcquire(c->Lock, NULL);
         (void)DpSc8585PetWatchdog(&c->I2c5);
         BOOLEAN rd_ok = DpSc8585ReadTelemetry(&c->I2c5, &c->CpTelem);
@@ -756,7 +791,8 @@ static VOID worker_tick(DP_CONTEXT *c, ULONG tick_no) {
 
     DP_FASTCHG_INPUT fcin;
     RtlZeroMemory(&fcin, sizeof(fcin));
-    fcin.Enabled       = s.FastChgEnabled;
+    fcin.Enabled       = (s.FastChgEnabled && ready && c->SyncDone && !c->CpStopPending &&
+                         ((c->FastChg.State != DP_FC_PPS_PREPARE && c->FastChg.State != DP_FC_PPS_CP_ACTIVE) || c->CpPrepared)) ? 1u : 0u;
     fcin.UsbOnline     = (s.UsbOnline != 0) ? 1u : 0u;
     fcin.UsbRealType   = s.UsbRealType;
     fcin.OtgActive     = otg_mode ? 1u : 0u;
@@ -782,11 +818,16 @@ static VOID worker_tick(DP_CONTEXT *c, ULONG tick_no) {
     DP_FASTCHG_ACTION fcact;
     DpFastChgStep(&c->FastChg, &fcin, &fcact);
 
-    if (ready && c->SyncDone && fcact.DisableCp && c->Sc8585Present) {
-        WdfWaitLockAcquire(c->Lock, NULL);
-        (void)DpSc8585EnableCharge(&c->I2c5, FALSE);
-        WdfWaitLockRelease(c->Lock);
+    if (fcact.DisableCp) {
         c->CpPrepared = FALSE;
+        if (c->CpNeedsStop) c->CpStopPending = TRUE;
+    }
+    (void)sc8585_stop_cp(c);
+    /* Until hardware is confirmed off, keep buck current at its CP-safe limit. */
+    if (c->CpStopPending) {
+        fcact.BuckFastChgActive = 1u;
+        fcact.PrepareCpRatio = 0u;
+        fcact.PrepareCp2to1 = 0u;
     }
 
     /* Phase 2: Safe JEITA Buck Policy (yields ICL to 100mA BEFORE PPS ramp & while CP is active) */
@@ -835,8 +876,11 @@ static VOID worker_tick(DP_CONTEXT *c, ULONG tick_no) {
                 wake_sc8585_nlpm(c);
                 (void)sc8585_probe_locked(c);
             }
+            c->CpNeedsStop = TRUE;
             c->CpPrepared = DpSc8585Prepare(&c->I2c5, fcact.PrepareCpRatio, 5000u);
+            if (!c->CpPrepared) c->CpStopPending = TRUE;
             WdfWaitLockRelease(c->Lock);
+            (void)sc8585_stop_cp(c);
         }
         if (fcact.RequestFixedPdMv > 0u && c->PdPropsDetected) {
             (void)DpPmicMcaWriteI32(&c->Pmic, get_pd_map(c)->FixedPdVolt, (dp_i32)fcact.RequestFixedPdMv, on_pmic_notify, c);
@@ -844,18 +888,20 @@ static VOID worker_tick(DP_CONTEXT *c, ULONG tick_no) {
         if (fcact.RequestQcMv > 0u) {
             (void)DpPmicMcaWriteI32(&c->Pmic, DP_PROP_QC_VOLT, (dp_i32)fcact.RequestQcMv, on_pmic_notify, c);
         }
-        if (fcact.RequestPpsMv > 0u && fcact.RequestPpsMa > 0u && c->PdPropsDetected) {
+        if (fcact.RequestPpsMv > 0u && fcact.RequestPpsMa > 0u && c->PdPropsDetected && c->CpPrepared && !c->CpStopPending) {
             dp_u32 packed = (fcact.RequestPpsMa / 50u) | ((fcact.RequestPpsMv / 20u) << 16);
             (void)DpPmicMcaWriteI32(&c->Pmic, get_pd_map(c)->SelectPpsPdo, (dp_i32)packed, on_pmic_notify, c);
         }
 
         /* Enable SC8585 CP ONLY AFTER buck ICL has been lowered to 100mA */
-        if (fcact.EnableCp && c->Sc8585Present && c->CpPrepared) {
+        if (fcact.EnableCp && c->Sc8585Present && c->CpPrepared && !c->CpStopPending) {
             WdfWaitLockAcquire(c->Lock, NULL);
             if (!c->CpTelem.Switching) {
-                (void)DpSc8585EnableCharge(&c->I2c5, TRUE);
+                c->CpNeedsStop = TRUE;
+                if (!DpSc8585EnableCharge(&c->I2c5, TRUE)) c->CpStopPending = TRUE;
             }
             WdfWaitLockRelease(c->Lock);
+            (void)sc8585_stop_cp(c);
         }
 
         if (force && bin.UsbOnline) {
@@ -944,11 +990,7 @@ static VOID DpWorkerThread(PVOID ctx) {
     /* Mandatory safe shutdown: disable SC8585 CP switching over local I2C5 before exit.
      * Never issue blocking GLINK IOCTLs to DadaSensorsRpc here, as DadaSensors may already
      * be in D3 during system sleep/shutdown (causing BugCheck 0x9F). */
-    if (c->Sc8585Present && c->FastChg.State != DP_FC_IDLE) {
-        WdfWaitLockAcquire(c->Lock, NULL);
-        (void)DpSc8585EnableCharge(&c->I2c5, FALSE);
-        WdfWaitLockRelease(c->Lock);
-    }
+    sc8585_shutdown_cp(c);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
@@ -1366,6 +1408,7 @@ static NTSTATUS EvtD0Exit(WDFDEVICE device, WDF_POWER_DEVICE_STATE target) {
         ObDereferenceObject(c->WorkerThread);
         c->WorkerThread = NULL;
     }
+    if (c->CpStopPending || c->CpNeedsStop) sc8585_shutdown_cp(c);
     DpPmicClose(&c->Pmic);
 
     DpHwDisable(&c->DpHw, &c->I2c3);

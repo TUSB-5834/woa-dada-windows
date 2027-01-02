@@ -168,15 +168,18 @@ BOOLEAN DpSc8585Prepare2to1(DP_I2C_BUS *bus, dp_u32 bus_ocp_ma) {
 BOOLEAN DpSc8585EnableCharge(DP_I2C_BUS *bus, BOOLEAN enable) {
     if (enable) {
         /* Always pet 5s WDT right before enabling CP switching */
-        (void)DpSc8585PetWatchdog(bus);
+        if (!DpSc8585PetWatchdog(bus)) return FALSE;
         return update_bits(bus, REG_0B_CTRL1, BIT_CHG_EN | BIT_QB_EN, BIT_CHG_EN | BIT_QB_EN) == DP_I2C_OK;
     } else {
         dp_u32 err = update_bits(bus, REG_0B_CTRL1, BIT_CHG_EN | BIT_QB_EN, 0u);
+        if (err != DP_I2C_OK) return FALSE;
+        dp_u8 ctrl = 0u;
+        if (DpI2cReadReg8(bus, SC8585_I2C_ADDR, REG_0B_CTRL1, &ctrl, 1u) != DP_I2C_OK ||
+            (ctrl & (BIT_CHG_EN | BIT_QB_EN)) != 0u) return FALSE;
         /* Cleanly disarm HW watchdog and continuous ADC when CP is intentionally turned off
-         * so the 5s WDT does not expire later and reset OVPGATE registers. */
-        (void)update_bits(bus, REG_0D_CTRL3, 0x07u, 0u);
-        (void)update_bits(bus, REG_15_ADC_CTRL, 0x80u, 0u);
-        return err == DP_I2C_OK;
+         * and read back as disabled. On any unconfirmed disable, retain the WDT fallback. */
+        if (update_bits(bus, REG_0D_CTRL3, 0x07u, 0u) != DP_I2C_OK) return FALSE;
+        return update_bits(bus, REG_15_ADC_CTRL, 0x80u, 0u) == DP_I2C_OK;
     }
 }
 
