@@ -594,6 +594,7 @@ struct QCDX_ADAPTER {
     volatile LONG GmuSlumbered;
     volatile LONG GmuSlumberEnters;
     volatile LONG GmuSlumberExits;
+    volatile LONG GmuSlumberFaultTripped;
     ULONGLONG DisplayGatedSince;
     KMUTEX DisplayPowerLock;
     volatile LONG FlipPending;
@@ -1106,4 +1107,4 @@ VOID QcdxNativeFenceDpcNotify(QCDX_ADAPTER *adapter);
 
 /* qcdx_iris_vpu.c: MDSS GDSC <-> mmcx.lvl RPMh rail coordination */
 BOOLEAN QcdxIrisTryUnvoteMmcxForMdss(QCDX_ADAPTER *adapter, PULONG savedIdxOut);
-VOID QcdxIrisRestoreMmcxForMdss(QCDX_ADAPTER *adapter, ULONG savedIdx);
+BOOLEAN QcdxIrisRestoreMmcxForMdss(QCDX_ADAPTER *adapter, ULONG savedIdx);

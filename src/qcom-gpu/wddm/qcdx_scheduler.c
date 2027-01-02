@@ -1051,6 +1051,7 @@ static NTSTATUS QcdxEnsureGmuAwake(QCDX_ADAPTER *a) {
     (VOID)PlatformGpuMpssBootLockAcquire(&gpuBootGuard);
     NTSTATUS status = STATUS_UNSUCCESSFUL;
     for (ULONG attempt = 0; attempt < 3u; attempt++) {
+        a->Hardware.ResetRetryAttempt = attempt;
         status = GpuStart(&a->Hardware);
         if (NT_SUCCESS(status) ||
             (status != STATUS_INSUFFICIENT_RESOURCES &&
@@ -1062,8 +1063,24 @@ static NTSTATUS QcdxEnsureGmuAwake(QCDX_ADAPTER *a) {
         delay.QuadPart = -500000LL; /* 50 ms */
         KeDelayExecutionThread(KernelMode, FALSE, &delay);
     }
+    a->Hardware.ResetRetryAttempt = 0u;
     if (NT_SUCCESS(status)) status = GpuMap(&a->Hardware, 0, &a->Memory.Segment, QCDX_SEGMENT_ADDRESS);
     if (NT_SUCCESS(status)) status = GpuMap(&a->Hardware, 0, &a->Memory.Commands, QCDX_COMMAND_ADDRESS);
+    if (!NT_SUCCESS(status)) {
+        InterlockedExchange(&a->GmuSlumberFaultTripped, 1);
+        QcdxTraceRecord(a, 0xFCu, 0x20000004u,
+                        (a->Hardware.Stage & 0xFFu) | ((a->Hardware.StartFailSubStage & 0xFFu) << 8),
+                        a->Hardware.StartFailReg0, status);
+        QcdxWriteServiceDwordParam(L"LastSlumberWakeFailStage",
+                                   (a->Hardware.Stage & 0xFFFFu) | ((a->Hardware.StartFailSubStage & 0xFFFFu) << 16));
+        QcdxWriteServiceDwordParam(L"LastSlumberWakeFailStatus", (ULONG)status);
+        QcdxWriteServiceDwordParam(L"LastSlumberWakeFailReg0", a->Hardware.StartFailReg0);
+        QcdxWriteServiceDwordParam(L"LastSlumberWakeFailReg1", a->Hardware.StartFailReg1);
+        QcdxWriteServiceDwordParam(L"LastSlumberWakeFailReg2", a->Hardware.StartFailReg2);
+        QcdxWriteServiceDwordParam(L"LastSlumberWakeFailRscc", a->Hardware.StartFailRscc);
+        QcdxWriteServiceDwordParam(L"LastSlumberWakeFailDbg0", a->Hardware.StartFailDbg0);
+        QcdxWriteServiceDwordParam(L"LastSlumberWakeFailDbg1", a->Hardware.StartFailDbg1);
+    }
     PlatformLockRelease(&gpuBootGuard);
     if (NT_SUCCESS(status)) {
         InterlockedIncrement(&a->KernelMapGen);
@@ -1079,12 +1096,13 @@ static VOID QcdxTryEnterGmuSlumber(QCDX_ADAPTER *a) {
     if (!a || a->Stopping || a->Failed || !a->Hardware.Online) return;
     if (InterlockedCompareExchange(&a->Hardware.DisplayGated, 0, 0) == 0) return;
     if (InterlockedCompareExchange(&a->GmuSlumbered, 0, 0) != 0) return;
+    if (InterlockedCompareExchange(&a->GmuSlumberFaultTripped, 0, 0) != 0) return;
 
     if (a->CachedEnableGmuSlumber < 2u) return;
 
     ULONGLONG now = KeQueryInterruptTime();
-    if (a->DisplayGatedSince && now >= a->DisplayGatedSince && (now - a->DisplayGatedSince) < 20000000ULL) return;
-    if (a->Hardware.LastSubmitTime && now >= a->Hardware.LastSubmitTime && (now - a->Hardware.LastSubmitTime) < 20000000ULL) return;
+    if (!a->DisplayGatedSince || now < a->DisplayGatedSince || (now - a->DisplayGatedSince) < 150000000ULL) return;
+    if (a->Hardware.LastSubmitTime && now >= a->Hardware.LastSubmitTime && (now - a->Hardware.LastSubmitTime) < 150000000ULL) return;
 
     BOOLEAN canSlumber = FALSE;
     KIRQL old;
@@ -1138,13 +1156,15 @@ static PLARGE_INTEGER WorkerTimeout(QCDX_ADAPTER *a, PLARGE_INTEGER timeout) {
         timeout->QuadPart = 0LL;
         return timeout;
     }
-    if (!a->Stopping && !a->Failed && a->Hardware.Online &&
-        (a->Hardware.PerfIndex > 1u ||
-         (InterlockedCompareExchange(&a->Hardware.DisplayGated, 0, 0) != 0 &&
-          (InterlockedCompareExchange(&a->Hardware.StandbyBwZero, 0, 0) == 0 ||
-           (a->CachedEnableGmuSlumber >= 2u &&
-            InterlockedCompareExchange(&a->GmuSlumbered, 0, 0) == 0))))) {
-        if (!wait100ns || 200000ULL < wait100ns) wait100ns = 200000ULL; /* 20 ms DCVS / standby-bw / slumber poll */
+    if (!a->Stopping && !a->Failed && a->Hardware.Online) {
+        if (a->Hardware.PerfIndex > 1u) {
+            if (!wait100ns || 200000ULL < wait100ns) wait100ns = 200000ULL; /* 20 ms DCVS step-down */
+        } else if (InterlockedCompareExchange(&a->Hardware.DisplayGated, 0, 0) != 0 &&
+                   a->CachedEnableGmuSlumber >= 2u &&
+                   InterlockedCompareExchange(&a->GmuSlumberFaultTripped, 0, 0) == 0 &&
+                   InterlockedCompareExchange(&a->GmuSlumbered, 0, 0) == 0) {
+            if (!wait100ns || 5000000ULL < wait100ns) wait100ns = 5000000ULL; /* 500 ms slumber idle check */
+        }
     }
     if (!wait100ns) return NULL;
     timeout->QuadPart = -(LONGLONG)wait100ns;
@@ -1252,6 +1272,11 @@ VOID QcdxWorker(PVOID context) {
             if (!NT_SUCCESS(wakeSt)) {
                 InterlockedExchange(&a->Failed, wakeSt);
             }
+        }
+        if (!a->Failed && !a->Stopping && a->Hardware.Online &&
+            InterlockedCompareExchange(&a->Hardware.DisplayGated, 0, 0) == 0 &&
+            InterlockedCompareExchange(&a->Hardware.StandbyBwZero, 0, 0) != 0) {
+            (VOID)GpuSetStandbyBw(&a->Hardware, FALSE);
         }
 
         if (a->Hardware.Online && !a->Failed && !a->Stopping) {

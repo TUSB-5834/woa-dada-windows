@@ -384,14 +384,15 @@ static BOOLEAN QcdxPhysDpProbeAndConnect(QCDX_ADAPTER *a, BOOLEAN indicateHpd) {
     return TRUE;
 }
 
-static VOID QcdxPanelUngateMdssLocked(QCDX_ADAPTER *a, BOOLEAN deferDpuRestore);
+static BOOLEAN QcdxPanelUngateMdssLocked(QCDX_ADAPTER *a, BOOLEAN deferDpuRestore);
 
 static NTSTATUS QcdxPhysDpEnableStream(QCDX_ADAPTER *a, ULONG w, ULONG h, ULONG hz) {
     if (!a || KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
     if (InterlockedCompareExchange(&a->MdssClocksGated, 0, 0) != 0) {
         KeWaitForSingleObject(&a->DisplayPowerLock, Executive, KernelMode, FALSE, NULL);
-        QcdxPanelUngateMdssLocked(a, FALSE);
+        BOOLEAN ungated = QcdxPanelUngateMdssLocked(a, FALSE);
         KeReleaseMutex(&a->DisplayPowerLock, FALSE);
+        if (!ungated) return STATUS_DEVICE_NOT_READY;
     }
     QCDX_DPU_DP_TIMING t;
     BOOLEAN foundExact = FALSE;
@@ -975,22 +976,27 @@ static VOID QcdxPanelGateMdssLocked(QCDX_ADAPTER *a, ULONG level) {
                 a->MdssDsiSnap = snap;
             }
             if (snap) {
-                RtlZeroMemory(snap, sizeof(*snap));
-                for (ULONG i = 0; i < RTL_NUMBER_OF(snap->Ctrl); i++) {
-                    snap->Ctrl[i] = QcdxReadDispReg(a->PanelDsi0, i * 4u);
-                }
-                for (ULONG i = 0; i < RTL_NUMBER_OF(snap->Phy); i++) {
-                    snap->Phy[i] = QcdxReadDispReg(a->PanelDsi0Phy, i * 4u);
-                }
-                for (ULONG ln = 0; ln < 5u; ln++) {
-                    for (ULONG r = 0; r < 7u; r++) {
-                        snap->Lane[ln][r] = QcdxReadDispReg(a->PanelDsi0Phy, 0x200u + ln * 0x80u + r * 4u);
+                /* Preserve the first valid golden DSI0 PHY/PLL/LANE/CTRL baseline snapshot so
+                 * repeated lock/unlock cycles never overwrite clean UEFI DisplayDxe state with
+                 * transient/degraded register values. */
+                if (!snap->Valid) {
+                    RtlZeroMemory(snap, sizeof(*snap));
+                    for (ULONG i = 0; i < RTL_NUMBER_OF(snap->Ctrl); i++) {
+                        snap->Ctrl[i] = QcdxReadDispReg(a->PanelDsi0, i * 4u);
                     }
+                    for (ULONG i = 0; i < RTL_NUMBER_OF(snap->Phy); i++) {
+                        snap->Phy[i] = QcdxReadDispReg(a->PanelDsi0Phy, i * 4u);
+                    }
+                    for (ULONG ln = 0; ln < 5u; ln++) {
+                        for (ULONG r = 0; r < 7u; r++) {
+                            snap->Lane[ln][r] = QcdxReadDispReg(a->PanelDsi0Phy, 0x200u + ln * 0x80u + r * 4u);
+                        }
+                    }
+                    for (ULONG i = 0; i < RTL_NUMBER_OF(snap->Pll); i++) {
+                        snap->Pll[i] = QcdxReadDispReg(a->PanelDsi0Phy, 0x500u + i * 4u);
+                    }
+                    snap->Valid = (snap->Ctrl[0] == 0x20090000u) ? TRUE : FALSE;
                 }
-                for (ULONG i = 0; i < RTL_NUMBER_OF(snap->Pll); i++) {
-                    snap->Pll[i] = QcdxReadDispReg(a->PanelDsi0Phy, 0x500u + i * 4u);
-                }
-                snap->Valid = (snap->Ctrl[0] == 0x20090000u) ? TRUE : FALSE;
                 if (snap->Valid && QcdxDpuSaveSnapshot(a) && level >= 5u) {
                     canCollapseGdsc = TRUE;
                 }
@@ -1164,26 +1170,23 @@ static VOID QcdxPanelGateMdssLocked(QCDX_ADAPTER *a, ULONG level) {
     a->MdssMmcxUnvoted = FALSE;
     a->MdssSavedMmcxIdx = 0u;
     if (gdscOffOk && level >= 5u) {
-        ULONG unvoteMmcx = 1u;
+        ULONG unvoteMmcx = 0u;
         (VOID)QcdxReadServiceDwordParam(L"EnableMdssMmcxUnvote", &unvoteMmcx);
         if (unvoteMmcx != 0u && QcdxIrisTryUnvoteMmcxForMdss(a, &a->MdssSavedMmcxIdx)) {
             a->MdssMmcxUnvoted = TRUE;
         }
     }
 
-    /* Phase 3B.3: drop GPU GMU DDR/CNOC bandwidth vote (bw=1 UNVOTE on GPU DRV 9)
-     * and record DisplayGatedSince so QcdxWorker can enter true GMU Slumber (GpuStop,
-     * halting GMU Cortex-M3 out of DDR) when EnableGmuSlumber >= 2. */
+    /* Phase 3B.3: record DisplayGatedSince and mark DisplayGated so QcdxWorker handles
+     * OPP step-down and optional GMU Slumber (when EnableGmuSlumber >= 2) asynchronously
+     * without blocking DisplayPowerLock on a synchronous HFI call. */
     {
-        ULONG enableSlumber = 2u;
+        ULONG enableSlumber = 0u;
         (VOID)QcdxReadServiceDwordParam(L"EnableGmuSlumber", &enableSlumber);
         a->CachedEnableGmuSlumber = enableSlumber;
     }
     a->DisplayGatedSince = KeQueryInterruptTime();
     InterlockedExchange(&a->Hardware.DisplayGated, 1);
-    if (InterlockedCompareExchange(&a->GmuSlumbered, 0, 0) == 0) {
-        (VOID)GpuSetStandbyBw(&a->Hardware, TRUE);
-    }
     KeSetEvent(&a->Wake, IO_NO_INCREMENT, FALSE);
 
     a->MdssGateCount++;
@@ -1202,8 +1205,8 @@ static VOID QcdxPanelGateMdssLocked(QCDX_ADAPTER *a, ULONG level) {
                     (NTSTATUS)a->MdssSavedMdpCfgRcgr);
 }
 
-static VOID QcdxPanelUngateMdssLocked(QCDX_ADAPTER *a, BOOLEAN deferDpuRestore) {
-    if (!a || InterlockedCompareExchange(&a->MdssClocksGated, 0, 0) == 0) return;
+static BOOLEAN QcdxPanelUngateMdssLocked(QCDX_ADAPTER *a, BOOLEAN deferDpuRestore) {
+    if (!a || InterlockedCompareExchange(&a->MdssClocksGated, 0, 0) == 0) return TRUE;
 
     ULONG failMask = 0u;
     BOOLEAN wasGdscCollapsed = a->MdssGdscCollapsed;
@@ -1213,7 +1216,14 @@ static VOID QcdxPanelUngateMdssLocked(QCDX_ADAPTER *a, BOOLEAN deferDpuRestore) 
      * DSI_PLL, panel power, and DPU snapshot are completely restored, so prio-15 QcdxWorker
      * never preempts display ungate or contends with mmcx.lvl on AppsRsc! */
     if (a->MdssMmcxUnvoted) {
-        QcdxIrisRestoreMmcxForMdss(a, a->MdssSavedMmcxIdx);
+        if (!QcdxIrisRestoreMmcxForMdss(a, a->MdssSavedMmcxIdx)) {
+            failMask |= (1u << 28);
+            QcdxWriteServiceDwordParam(L"LastMdssUngateFail", failMask);
+            a->MdssUngateCount++;
+            QcdxTraceRecord(a, 0xFDu, 0x80000000u | failMask, a->MdssUngateCount, a->MdssLastGateLevel,
+                            STATUS_IO_TIMEOUT);
+            return FALSE;
+        }
         a->MdssMmcxUnvoted = FALSE;
         a->MdssSavedMmcxIdx = 0u;
     }
@@ -1516,14 +1526,18 @@ static VOID QcdxPanelUngateMdssLocked(QCDX_ADAPTER *a, BOOLEAN deferDpuRestore) 
         InterlockedExchange(&a->MdssClocksGated, 0);
     }
     a->MdssUngateCount++;
+    if (failMask != 0u) {
+        QcdxWriteServiceDwordParam(L"LastMdssUngateFail", failMask);
+    }
     QcdxTraceRecord(a, 0xFDu, 0x80000000u | failMask, a->MdssUngateCount, a->MdssLastGateLevel,
                     failMask ? STATUS_IO_TIMEOUT : STATUS_SUCCESS);
+    return TRUE;
 }
 
 static VOID QcdxPanelStop(QCDX_ADAPTER *a) {
     if (!a) return;
     KeWaitForSingleObject(&a->DisplayPowerLock, Executive, KernelMode, FALSE, NULL);
-    QcdxPanelUngateMdssLocked(a, FALSE);
+    (VOID)QcdxPanelUngateMdssLocked(a, FALSE);
     InterlockedExchange(&a->Hardware.DisplayGated, 0);
     a->PanelReady = FALSE;
     if (a->MdssDsiSnap) {
@@ -1968,7 +1982,7 @@ static VOID QcdxDisplaySyncPanelPowerLocked(QCDX_ADAPTER *a) {
                 a->RefreshSynced = FALSE;
                 a->LtpoActive = FALSE;
                 a->PhysicalRefreshRate = a->RefreshRate ? a->RefreshRate : 120u;
-                ULONG mdssGateLevel = 5u;
+                ULONG mdssGateLevel = 2u;
                 (VOID)QcdxReadServiceDwordParam(L"EnableMdssGating", &mdssGateLevel);
                 if (mdssGateLevel != 0u) {
                     QcdxPanelGateMdssLocked(a, mdssGateLevel);
@@ -1976,7 +1990,12 @@ static VOID QcdxDisplaySyncPanelPowerLocked(QCDX_ADAPTER *a) {
             }
         } else {
             BOOLEAN wasGdsc = a->MdssGdscCollapsed;
-            QcdxPanelUngateMdssLocked(a, wasGdsc);
+            if (!QcdxPanelUngateMdssLocked(a, wasGdsc)) {
+                /* mmcx.lvl rail could not be restored; do not touch unpowered MDSS/DISP_CC/DPU
+                 * MMIO. Leave PanelOn=FALSE so QcdxDisplayWorker retries after 250 ms. */
+                QcdxWakeDisplay(a);
+                return;
+            }
             NTSTATUS clkSt = QcdxPanelStartClocksLocked(a);
             NTSTATUS pwrSt = clkSt;
             BOOLEAN wasSleeping = a->PanelSleeping;
@@ -2043,12 +2062,12 @@ static VOID QcdxDisplaySyncPanelPowerLocked(QCDX_ADAPTER *a) {
             InterlockedExchange(&a->FlipPending, 1);
             QcdxWakeDisplay(a);
             /* Now that mmcx.lvl, MDSS_CORE_GDSC, DSI, DPU, and panel are 100% restored,
-             * clear DisplayGated and wake QcdxWorker (from GMU Slumber if slumbered). */
+             * clear DisplayGated and wake QcdxWorker asynchronously so DisplayPowerLock never
+             * blocks on a synchronous HFI call. */
             InterlockedExchange(&a->Hardware.DisplayGated, 0);
-            if (InterlockedCompareExchange(&a->GmuSlumbered, 0, 0) != 0) {
+            if (InterlockedCompareExchange(&a->GmuSlumbered, 0, 0) != 0 ||
+                InterlockedCompareExchange(&a->Hardware.StandbyBwZero, 0, 0) != 0) {
                 KeSetEvent(&a->Wake, IO_NO_INCREMENT, FALSE);
-            } else if (InterlockedCompareExchange(&a->Hardware.StandbyBwZero, 0, 0) != 0) {
-                (VOID)GpuSetStandbyBw(&a->Hardware, FALSE);
             }
         }
     } else {

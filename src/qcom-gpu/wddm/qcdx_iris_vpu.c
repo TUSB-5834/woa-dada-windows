@@ -1292,7 +1292,7 @@ static NTSTATUS IrisRpmhXfer1(PUCHAR rsc, ULONG address, PULONG val, BOOLEAN wri
     ULONG cmds    = (cfg >> 27) & 31u;
     ULONG irq     = IrisRd(rsc, 0xD00u);
     ULONG slot    = MAXULONG;
-    BOOLEAN triggered = FALSE, done = FALSE;
+    BOOLEAN done  = FALSE;
 
     for (ULONG i = 0; i < 3u; i++) {
         ULONG b = 0xD00u + i * 0x2A0u;
@@ -1333,7 +1333,6 @@ static NTSTATUS IrisRpmhXfer1(PUCHAR rsc, ULONG address, PULONG val, BOOLEAN wri
             st = STATUS_IO_DEVICE_ERROR;
             goto cleanup;
         }
-        triggered = TRUE;
         IrisWr(rsc, b + ctrlOff, 0x1010000u);
         ULONGLONG deadline = KeQueryInterruptTime() + 1000000ULL; /* 100ms */
         do {
@@ -1350,15 +1349,16 @@ static NTSTATUS IrisRpmhXfer1(PUCHAR rsc, ULONG address, PULONG val, BOOLEAN wri
             *val = IrisRd(rsc, b + msgOff + 16u);
         }
 cleanup:
-        if (!triggered || done) {
-            IrisWr(rsc, b + ctrlOff, 0x10000u);
-            IrisWr(rsc, b + ctrlOff, 0u);
-            IrisWr(rsc, b + enOff, 0u);
-            IrisWr(rsc, b + waitOff, 0u);
-            IrisWr(rsc, 0xD08u, 1u << slot);
-            if (NT_SUCCESS(IrisPoll(rsc, 0xD04u, 1u << slot, 0u, 10000u))) {
-                IrisWr(rsc, 0xD00u, irq);
-            }
+        /* Always clean up the TCS slot unconditionally so a timeout never leaks active TCS slots. */
+        IrisWr(rsc, b + ctrlOff, 0x10000u);
+        IrisWr(rsc, b + ctrlOff, 0u);
+        IrisWr(rsc, b + enOff, 0u);
+        IrisWr(rsc, b + waitOff, 0u);
+        IrisWr(rsc, 0xD08u, 1u << slot);
+        if (NT_SUCCESS(IrisPoll(rsc, 0xD04u, 1u << slot, 0u, 10000u))) {
+            IrisWr(rsc, 0xD00u, irq);
+        } else {
+            IrisWr(rsc, 0xD00u, irq);
         }
     }
 out:
@@ -1405,10 +1405,12 @@ BOOLEAN QcdxIrisTryUnvoteMmcxForMdss(QCDX_ADAPTER *a, PULONG savedIdxOut) {
     return unvoted;
 }
 
-VOID QcdxIrisRestoreMmcxForMdss(QCDX_ADAPTER *a, ULONG savedIdx) {
+BOOLEAN QcdxIrisRestoreMmcxForMdss(QCDX_ADAPTER *a, ULONG savedIdx) {
     UNREFERENCED_PARAMETER(a);
-    if (!savedIdx || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    if (!savedIdx) return TRUE;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return FALSE;
 
+    BOOLEAN restored = FALSE;
     PHYSICAL_ADDRESS dbPa, rscPa;
     dbPa.QuadPart = (LONGLONG)IRIS_CMDDB_PHYS;
     rscPa.QuadPart = (LONGLONG)IRIS_RPMH_RSC_PHYS;
@@ -1420,20 +1422,28 @@ VOID QcdxIrisRestoreMmcxForMdss(QCDX_ADAPTER *a, ULONG savedIdx) {
             ((addr >> 16) & 7u) == 3u) {
             ULONG cur = 0u;
             NTSTATUS rdSt = IrisRpmhXfer1(rsc, addr, &cur, FALSE);
-            if (!NT_SUCCESS(rdSt) || cur < savedIdx) {
+            if (NT_SUCCESS(rdSt) && cur >= savedIdx) {
+                restored = TRUE;
+            } else {
                 for (ULONG attempt = 0u; attempt < 5u; attempt++) {
                     ULONG target = savedIdx;
                     NTSTATUS wrSt = IrisRpmhXfer1(rsc, addr, &target, TRUE);
-                    if (NT_SUCCESS(wrSt)) break;
+                    if (NT_SUCCESS(wrSt)) {
+                        restored = TRUE;
+                        break;
+                    }
                     LARGE_INTEGER dt; dt.QuadPart = -20000LL; /* 2 ms retry on AppsRsc busy */
                     KeDelayExecutionThread(KernelMode, FALSE, &dt);
                 }
-                KeStallExecutionProcessor(500);
+                if (restored) {
+                    KeStallExecutionProcessor(500);
+                }
             }
         }
     }
     if (rsc) MmUnmapIoSpace(rsc, IRIS_RPMH_RSC_SIZE);
     if (cmdDb) MmUnmapIoSpace(cmdDb, IRIS_CMDDB_SIZE);
+    return restored;
 }
 
 static NTSTATUS IrisRpmhVoteArc(QCDX_IRIS_STATE *s, const CHAR *name, ULONG cornerLevel) {

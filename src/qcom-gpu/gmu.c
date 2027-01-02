@@ -695,7 +695,11 @@ static VOID GovernLocked(GPU *g) {
     if(displayGated && !pending) {
         if(wasStandbyBw)return;
         if(!active) {
-            /* bw_index = 1 maps to 0x40000000 UNVOTE and satisfies GMU min_bw = 1 clamp. */
+            /* Drop to OPP 1 (PerfIndex=1, bw_index=1) while display is gated off. */
+            if(g->PerfIndex==1u) {
+                InterlockedExchange(&g->StandbyBwZero,1);
+                return;
+            }
             ULONG msg[]={0u,1u,1u,1u};
             if(NT_SUCCESS(Send(g,30,msg,4))) {
                 g->PerfIndex=1u;
@@ -869,10 +873,10 @@ VOID GpuGmuStop(GPU *g) {
                 (VOID)GpuPoll(g->Registers,0x50000u+(0x34Au+t*0xA8u)*4u,1u,1u,10000u);
             }
             /* 3. gen8_gmu_notify_slumber(): disable power counters, send PREPARE_SLUMBER
-             *    with {hdr, bw=1, freq=1}, allow AHB fence, assert FALNEXT_INTF Qactive */
+             *    with {hdr, bw=0 (UNVOTE), freq=0}, allow AHB fence, assert FALNEXT_INTF Qactive */
             Gw(g,REG_A6XX_GMU_POWER_COUNTER_ENABLE,0u);
             {
-                ULONG slumber[]={0u,1u,1u};
+                ULONG slumber[]={0u,0u,0u};
                 (VOID)Send(g,33u,slumber,3u);
             }
             Gw(g,REG_A6XX_GMU_AHB_FENCE_STATUS_CLR,7u);
@@ -1072,7 +1076,18 @@ NTSTATUS GpuSetStandbyBw(GPU *g,BOOLEAN standby) {
                 ULONG bwIdx=(g->PerfBwIndex[idx]>=1u && g->PerfBwIndex[idx]<g->BwCount)?g->PerfBwIndex[idx]:1u;
                 ULONG msg[]={0u,1u,idx,bwIdx};
                 status=Send(g,30,msg,4);
-                InterlockedExchange(&g->StandbyBwZero,0);
+                if(status==STATUS_IO_TIMEOUT && !g->Fault) {
+                    DrainDbgQueue(g);
+                    LARGE_INTEGER retryDelay;
+                    retryDelay.QuadPart=-50000LL; /* 5 ms */
+                    KeDelayExecutionThread(KernelMode,FALSE,&retryDelay);
+                    status=Send(g,30,msg,4);
+                }
+                if(NT_SUCCESS(status)) {
+                    InterlockedExchange(&g->StandbyBwZero,0);
+                } else {
+                    g->Fault=(ULONG)status;
+                }
             }
         }
     }

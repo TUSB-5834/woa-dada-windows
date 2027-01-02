@@ -1517,6 +1517,9 @@ static NTSTATUS ResetToFence(QCDX_ADAPTER *a, ULONG aborted[QCDX_MAX_NODES], BOO
         if (NT_SUCCESS(status)) {
             InterlockedIncrement(&a->KernelMapGen);
             InterlockedExchange(&a->GmuSlumbered, 0);
+            if (prevSlumbered != 0) {
+                InterlockedExchange(&a->GmuSlumberFaultTripped, 1);
+            }
         } else {
             QcdxTraceRecord(a, 0xF1u, 0xBAD00000u | (a->Hardware.Stage & 0xFFu) |
                             ((a->Hardware.StartFailSubStage & 0xFFu) << 8),
@@ -1584,7 +1587,7 @@ static NTSTATUS SetPowerState(PVOID context, ULONG uid, DEVICE_POWER_STATE state
     if (state != PowerDeviceD0) {
         if (a->Thread) StopWorkerInternal(a, FALSE);
         {
-            ULONG enableSlumber = 2u;
+            ULONG enableSlumber = 0u;
             (VOID)QcdxReadServiceDwordParam(L"EnableGmuSlumber", &enableSlumber);
             if (a->Hardware.Online) {
                 if (enableSlumber != 0u) InterlockedExchange(&a->GmuSlumbered, 1);
