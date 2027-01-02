@@ -27,7 +27,7 @@ def main():
     assert "sc8585_shutdown_cp(c);" in thread
     exit_path = between(driver, "static NTSTATUS EvtD0Exit(", "static NTSTATUS EvtDeviceAdd(")
     assert exit_path.index("sc8585_shutdown_cp(c);") < exit_path.index("unmap_io(&c->I2c5")
-    assert "fcact.PrepareCpRatio != 0u && c->Sc8585Present && !c->CpStopPending" in driver
+    assert "fcact.PrepareCpRatio = 0u;" in fragments["cp_stop_action.inc"]
     assert "fcact.EnableCp && c->Sc8585Present && c->CpPrepared && !c->CpStopPending" in driver
     with tempfile.TemporaryDirectory(prefix="cp-shutdown-") as directory:
         temp = Path(directory)

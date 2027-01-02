@@ -127,6 +127,15 @@ static void shutdown_paths(void) {
     reset(DP_FC_IDLE);context.CpPrepared=context.CpNeedsStop=FALSE;
     sc8585_shutdown_cp(&context);assert_off(); /* Detectable hardware is checked even in IDLE. */
 }
+static void suppress_prepare_action(void) {
+    reset(DP_FC_IDLE);
+    DP_CONTEXT *c=&context;
+    c->CpStopPending=TRUE;fail_write_reg=REG_0B_CTRL1;
+    DP_FASTCHG_ACTION fcact={.PrepareCpRatio=2,.PrepareCp2to1=1};
+#include "cp_stop_action.inc"
+    assert(c->CpStopPending && fcact.BuckFastChgActive);
+    assert(!fcact.PrepareCpRatio && !fcact.PrepareCp2to1);
+}
 static void hardware_failures(void) {
     reset(DP_FC_PPS_CP_ACTIVE);fail_write_reg=REG_0B_CTRL1;
     assert(!DpSc8585EnableCharge(&context.I2c5,FALSE));
@@ -142,6 +151,6 @@ static void hardware_failures(void) {
     assert(!writes[REG_0B_CTRL1]); /* An unarmed watchdog must never permit CP enable. */
 }
 int main(void) {
-    link_loss();retry_and_recovery();shutdown_paths();hardware_failures();
+    link_loss();retry_and_recovery();shutdown_paths();hardware_failures();suppress_prepare_action();
     puts("SC8585 local shutdown regression tests: PASS");return 0;
 }

@@ -827,6 +827,7 @@ static VOID worker_tick(DP_CONTEXT *c, ULONG tick_no) {
     if (c->CpStopPending) {
         fcact.BuckFastChgActive = 1u;
         fcact.PrepareCpRatio = 0u;
+        fcact.PrepareCp2to1 = 0u;
     }
 
     /* Phase 2: Safe JEITA Buck Policy (yields ICL to 100mA BEFORE PPS ramp & while CP is active) */
